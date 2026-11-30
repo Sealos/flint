@@ -7,6 +7,11 @@
 //! the current count, `paused-replicas` scales its workload to a count and stops there, and wins
 //! when both are set. Resume removes both, and only them: anything else changed during a hold
 //! (the held count included) is kept.
+//!
+//! KEDA versions read `paused` differently: up to 2.12 its mere presence pauses, later ones read
+//! it with Go's `ParseBool` and pause on a value that is not a boolean. So any value but a false
+//! pauses on every version, and a false is [`HoldState::Unreadable`]: what it does depends on the
+//! version. Pause is refused on such a scaler; Resume removes the annotation.
 
 use serde_json::{Value, json};
 
@@ -62,7 +67,8 @@ pub enum HoldState {
     Paused,
     /// It holds its workload at this count.
     Held(u32),
-    /// A pause annotation the autoscaler cannot read: what it does is not known.
+    /// A pause annotation whose effect is not known: a count KEDA cannot read, or a `paused`
+    /// that only some KEDA versions follow.
     Unreadable,
 }
 
@@ -104,6 +110,21 @@ pub fn state(kind: &KindId, object: &Value) -> Option<HoldState> {
     definition(kind).map(|d| (d.state)(object))
 }
 
+/// Why a pause over a pause annotation whose effect is not known is refused: it would hide
+/// that annotation's effect rather than replace it knowingly.
+pub const UNREADABLE_PAUSE: &str = "has a pause annotation that does not say for certain whether KEDA pauses it: Resume removes it";
+
+/// Why `action` is not offered on an object in `state`, before any count is asked for, after
+/// the object's name: it would change nothing, or it is a pause over [`HoldState::Unreadable`].
+pub fn refused(action: HoldAction, state: HoldState) -> Option<&'static str> {
+    match (action, state) {
+        (HoldAction::Pause, HoldState::Paused) => Some("is paused already"),
+        (HoldAction::Pause, HoldState::Unreadable) => Some(UNREADABLE_PAUSE),
+        (HoldAction::Resume, HoldState::Scaling) => Some("is not paused or held"),
+        _ => None,
+    }
+}
+
 /// Why `change` does nothing to an object in `state`, if it does nothing.
 pub(crate) fn no_change(change: HoldChange, state: HoldState) -> Option<String> {
     match (change, state) {
@@ -133,7 +154,8 @@ fn annotation<'a>(object: &'a Value, name: &str) -> Option<&'a Value> {
     object.pointer("/metadata/annotations")?.get(name)
 }
 
-/// As KEDA reads them: `paused-replicas` wins, as a count; `paused` as Go's `ParseBool`.
+/// As every KEDA version reads them: `paused-replicas` wins, as an `int32` count; `paused`
+/// pauses unless it is a false, whose effect depends on the version (see the module).
 fn keda_state(object: &Value) -> HoldState {
     if let Some(count) = annotation(object, KEDA_PAUSED_REPLICAS) {
         return count
@@ -144,9 +166,10 @@ fn keda_state(object: &Value) -> HoldState {
     }
     match annotation(object, KEDA_PAUSED).map(Value::as_str) {
         None => HoldState::Scaling,
-        Some(Some("1" | "t" | "T" | "true" | "TRUE" | "True")) => HoldState::Paused,
-        Some(Some("0" | "f" | "F" | "false" | "FALSE" | "False")) => HoldState::Scaling,
-        Some(_) => HoldState::Unreadable,
+        Some(Some("0" | "f" | "F" | "false" | "FALSE" | "False")) | Some(None) => {
+            HoldState::Unreadable
+        }
+        Some(Some(_)) => HoldState::Paused,
     }
 }
 
@@ -204,8 +227,9 @@ mod tests {
         }
     }
 
-    // KEDA's rules: paused-replicas wins over paused, a count that is not an int32 of 0 or more
-    // and a paused that is not a boolean are not followed.
+    // KEDA's rules: paused-replicas wins over paused, and a count that is not an int32 of 0 or
+    // more is not followed. Any paused but a false pauses on every KEDA version; a false pauses
+    // up to 2.12 only, so its effect is not known.
     #[test]
     fn the_state_is_read_as_keda_reads_it() {
         let kind = scaled_objects();
@@ -217,8 +241,20 @@ mod tests {
         assert_eq!(read(json!({"other": "x"})), HoldState::Scaling);
         assert_eq!(read(json!({KEDA_PAUSED: "true"})), HoldState::Paused);
         assert_eq!(read(json!({KEDA_PAUSED: "True"})), HoldState::Paused);
-        assert_eq!(read(json!({KEDA_PAUSED: "false"})), HoldState::Scaling);
-        assert_eq!(read(json!({KEDA_PAUSED: "yes"})), HoldState::Unreadable);
+        for value in ["yes", "", "on"] {
+            assert_eq!(
+                read(json!({KEDA_PAUSED: value})),
+                HoldState::Paused,
+                "{value:?}"
+            );
+        }
+        for value in ["false", "False", "0", "f"] {
+            assert_eq!(
+                read(json!({KEDA_PAUSED: value})),
+                HoldState::Unreadable,
+                "{value:?}"
+            );
+        }
         assert_eq!(read(json!({KEDA_PAUSED_REPLICAS: "3"})), HoldState::Held(3));
         assert_eq!(read(json!({KEDA_PAUSED_REPLICAS: "0"})), HoldState::Held(0));
         assert_eq!(
@@ -285,6 +321,15 @@ mod tests {
         assert!(no_change(HoldChange::Hold { replicas: 2 }, HoldState::Paused).is_none());
         assert!(no_change(HoldChange::Resume, HoldState::Scaling).is_some());
         assert!(no_change(HoldChange::Resume, HoldState::Unreadable).is_none());
+        assert_eq!(
+            refused(HoldAction::Pause, HoldState::Unreadable),
+            Some(UNREADABLE_PAUSE)
+        );
+        assert!(refused(HoldAction::Pause, HoldState::Paused).is_some());
+        assert!(refused(HoldAction::Pause, HoldState::Held(2)).is_none());
+        assert!(refused(HoldAction::Hold, HoldState::Unreadable).is_none());
+        assert!(refused(HoldAction::Resume, HoldState::Unreadable).is_none());
+        assert!(refused(HoldAction::Resume, HoldState::Scaling).is_some());
         assert!(HoldChange::Pause.binds_to_state());
         assert!(HoldChange::Hold { replicas: 1 }.binds_to_state());
         assert!(!HoldChange::Resume.binds_to_state());

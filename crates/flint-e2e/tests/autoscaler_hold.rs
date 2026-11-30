@@ -1,4 +1,4 @@
-//! Pause, hold and resume a KEDA ScaledObject (UP-133) through `review_write` and `run_write`,
+//! Pause, hold and resume a KEDA ScaledObject (UP-134) through `review_write` and `run_write`,
 //! against the fake API server serving `keda.sh` from a copy of the fixtures. No cluster needed.
 
 use std::path::Path;
@@ -90,11 +90,19 @@ fn keda_fixtures(root: &Path) {
 /// A server with one ScaledObject whose annotations are `annotations`, and the fixtures it
 /// serves, which must outlive it.
 async fn server_with(annotations: Value) -> (FakeApiServer, tempfile::TempDir) {
+    server_with_options(annotations, Options::default()).await
+}
+
+/// As [`server_with`], with `options` but for its fixtures.
+async fn server_with_options(
+    annotations: Value,
+    options: Options,
+) -> (FakeApiServer, tempfile::TempDir) {
     let fixtures = tempfile::tempdir().unwrap();
     keda_fixtures(fixtures.path());
     let server = FakeApiServer::start_with(Options {
         fixtures: fixtures.path().to_owned(),
-        ..Options::default()
+        ..options
     })
     .await
     .unwrap();
@@ -163,9 +171,13 @@ fn pause(change: HoldChange) -> WriteProposal {
 
 const MERGE: &str = "application/merge-patch+json";
 
-// covers UP-133: each change is a server dry run at review, then one write at run: a JSON Merge
-// Patch of KEDA's two annotations as KEDA reads them, bound to the object's uid. Nothing else of
-// the object is sent.
+fn version(server: &FakeApiServer) -> Value {
+    live(server)["metadata"]["resourceVersion"].clone()
+}
+
+// covers UP-134: each change is a server dry run at review, then one write at run: a JSON Merge
+// Patch of KEDA's two annotations as KEDA reads them, bound to the object's uid and to the
+// `resourceVersion` its recheck read. Nothing else of the object is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
     let (server, _fixtures) = server_with(json!({"team": "web"})).await;
@@ -192,6 +204,7 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
     ];
     for (change, from, sent, stored) in steps {
         let before = server.writes().len();
+        let read = version(&server);
         let review = core
             .handle
             .review_write(target(&server), pause(change))
@@ -201,7 +214,9 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
             change_of(&review),
             ResourceChange::Autoscaler { change, from }
         );
-        let body = json!({"metadata": {"uid": "uid-scaler", "annotations": sent}});
+        let body = json!({"metadata": {
+            "uid": "uid-scaler", "resourceVersion": read, "annotations": sent,
+        }});
         assert_eq!(
             patches(&server, before),
             [(true, MERGE.to_owned(), body.clone())],
@@ -222,7 +237,7 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
     }
 }
 
-// covers UP-133: Resume removes the pause and nothing else: a change made during the hold, to the
+// covers UP-134: Resume removes the pause and nothing else: a change made during the hold, to the
 // held count, another annotation or the spec, is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_keeps_a_change_made_during_the_hold() {
@@ -242,7 +257,7 @@ async fn resume_keeps_a_change_made_during_the_hold() {
     assert_eq!(live(&server)["spec"]["maxReplicaCount"], 20);
 }
 
-// covers UP-133: a pause or a hold is bound to the state it was reviewed from: another pause by
+// covers UP-134: a pause or a hold is bound to the state it was reviewed from: another pause by
 // then is a conflict, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_changed_since_the_review_is_a_conflict() {
@@ -265,7 +280,7 @@ async fn a_pause_changed_since_the_review_is_a_conflict() {
     }
 }
 
-// covers UP-133: a review is bound to the object it read: run for another target, or once the
+// covers UP-134: a review is bound to the object it read: run for another target, or once the
 // object was deleted and created again under its name, nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_is_bound_to_its_target() {
@@ -293,7 +308,7 @@ async fn a_review_is_bound_to_its_target() {
     assert_eq!(annotations(&server), json!({}));
 }
 
-// covers UP-133, UP-54: a protected cluster refuses each change at review, and RBAC refusing the
+// covers UP-134, UP-54: a protected cluster refuses each change at review, and RBAC refusing the
 // patch refuses it at the dry run; nothing is stored either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_change() {
@@ -337,7 +352,7 @@ async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_change() {
     assert_eq!(annotations(&server), json!({}));
 }
 
-// covers UP-133, UP-06: a kubeconfig that can't be read by the time the change runs refuses it,
+// covers UP-134, UP-06: a kubeconfig that can't be read by the time the change runs refuses it,
 // and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_kubeconfig_refuses_the_change() {
@@ -353,5 +368,194 @@ async fn an_unreadable_kubeconfig_refuses_the_change() {
     let result = core.handle.run_write(review.into_intent()).await;
     assert_eq!(result.unwrap_err(), WriteError::KubeconfigUnreadable);
     assert!(patches(&server, before).is_empty());
+    assert_eq!(annotations(&server), json!({}));
+}
+
+/// The same scaler with `annotations`, and a version other than the one read.
+fn changed_to(server: &FakeApiServer, annotations: Value) {
+    let mut changed = live(server);
+    changed["metadata"]["resourceVersion"] = json!("999");
+    changed["metadata"]["annotations"] = annotations;
+    server.set_object(&scaled_objects(), changed);
+}
+
+// covers UP-134: each change is bound to the version its recheck read. A pause set elsewhere
+// between that read and the PATCH is a conflict, the one PATCH sent is refused, and the other
+// pause stays as set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_after_the_recheck_is_a_conflict_not_overwritten() {
+    for (from, change) in [
+        (json!({}), HoldChange::Pause),
+        (json!({}), HoldChange::Hold { replicas: 4 }),
+        (json!({KEDA_PAUSED: "true"}), HoldChange::Resume),
+    ] {
+        let (server, _fixtures) = server_with(from).await;
+        let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+        let review = core
+            .handle
+            .review_write(target(&server), pause(change))
+            .await
+            .unwrap();
+        let before = server.writes().len();
+        let (fault, hold) = Fault::hold();
+        server.inject(fault.on(&scaled_objects()).verb(Verb::Other).times(1));
+        let handle = core.handle.clone();
+        let run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+        hold.reached().await;
+        changed_to(&server, json!({KEDA_PAUSED_REPLICAS: "0"}));
+        hold.release();
+        let result = run.await.unwrap();
+        assert_eq!(result.unwrap_err(), WriteError::Conflict, "{change:?}");
+        let sent = server.writes()[before..].to_vec();
+        assert_eq!(sent.len(), 1, "{change:?}: one PATCH, never retried");
+        assert!(!sent[0].is_dry_run());
+        assert_eq!(sent[0].status, Some(409), "{change:?}");
+        assert_eq!(
+            annotations(&server),
+            json!({KEDA_PAUSED_REPLICAS: "0"}),
+            "{change:?}"
+        );
+    }
+}
+
+// covers UP-134: a cluster that does not keep the annotation sent (a mutating webhook dropping
+// it) is told as altered, not as done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_annotation_is_an_altered_outcome() {
+    let options = Options {
+        dropped_annotation: Some(KEDA_PAUSED),
+        ..Options::default()
+    };
+    let (server, _fixtures) = server_with_options(json!({}), options).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Pause))
+        .await
+        .unwrap();
+    let outcome = core.handle.run_write(review.into_intent()).await.unwrap();
+    assert!(
+        matches!(&outcome.stored, Stored::Altered(why) if why.contains("did not keep")),
+        "{:?}",
+        outcome.stored
+    );
+    assert_eq!(annotations(&server), json!({}));
+}
+
+// covers UP-134: a PATCH that fails is sent once: nothing retries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_patch_is_sent_once() {
+    let (server, _fixtures) = server_with(json!({})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Hold { replicas: 2 }))
+        .await
+        .unwrap();
+    let before = server.writes().len();
+    server.inject(Fault::status(500).on(&scaled_objects()).verb(Verb::Other));
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert!(result.is_err(), "{result:?}");
+    let sent = patches(&server, before);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(!sent[0].0, "the one PATCH is the write");
+    assert_eq!(annotations(&server), json!({}));
+}
+
+// covers UP-134: an admission webhook refusing the dry run stops the review: no confirmation,
+// and nothing but the dry run reaches the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_webhook_refusing_the_dry_run_stops_the_review() {
+    let (server, _fixtures) = server_with(json!({})).await;
+    server
+        .inject(Fault::admission_denied("scaler-guard", "pauses are frozen").on(&scaled_objects()));
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let result = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Pause))
+        .await;
+    assert!(
+        matches!(&result, Err(WriteError::Failed(why)) if why.contains("pauses are frozen")),
+        "{result:?}"
+    );
+    let sent = patches(&server, 0);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].0, "only the dry run was sent");
+    assert_eq!(annotations(&server), json!({}));
+}
+
+// covers UP-134, UP-51: a scaler that a GitOps tool took over since its review is a conflict,
+// and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gitops_manager_since_the_review_is_a_conflict() {
+    let (server, _fixtures) = server_with(json!({})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Pause))
+        .await
+        .unwrap();
+    let mut managed = live(&server);
+    managed["metadata"]["labels"] = json!({
+        "kustomize.toolkit.fluxcd.io/name": "apps",
+        "kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+    });
+    server.set_object(&scaled_objects(), managed);
+    let before = server.writes().len();
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert!(patches(&server, before).is_empty());
+    assert_eq!(annotations(&server), json!({}));
+}
+
+// covers UP-134: a resume whose scaler was resumed another way since its review says so, and
+// writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_after_a_resume_elsewhere_says_so() {
+    let (server, _fixtures) = server_with(json!({KEDA_PAUSED: "true"})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Resume))
+        .await
+        .unwrap();
+    changed_to(&server, json!({}));
+    let before = server.writes().len();
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert!(
+        matches!(&result, Err(WriteError::Rejected(why)) if why.contains("resumed since")),
+        "{result:?}"
+    );
+    assert!(patches(&server, before).is_empty());
+}
+
+// covers UP-134: a `paused: "false"` pauses on some KEDA versions only: Pause is refused over
+// it, and Resume removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_false_pause_is_refused_a_pause_and_resumed() {
+    let (server, _fixtures) = server_with(json!({KEDA_PAUSED: "false"})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let result = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Pause))
+        .await;
+    assert!(
+        matches!(&result, Err(WriteError::Rejected(why)) if why.starts_with("Can't pause it")),
+        "{result:?}"
+    );
+    assert!(server.writes().is_empty());
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Resume))
+        .await
+        .unwrap();
+    assert_eq!(
+        change_of(&review),
+        ResourceChange::Autoscaler {
+            change: HoldChange::Resume,
+            from: HoldState::Unreadable,
+        }
+    );
+    core.handle.run_write(review.into_intent()).await.unwrap();
     assert_eq!(annotations(&server), json!({}));
 }

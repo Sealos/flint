@@ -89,6 +89,9 @@ pub struct Options {
     /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
+    /// A mutating admission webhook that takes this annotation out of every `PATCH` it would
+    /// store, dry runs included. None by default.
+    pub dropped_annotation: Option<&'static str>,
     /// A mutating admission webhook that puts back what is stored at this JSON pointer
     /// (`/spec`, `/spec/replicas`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
     /// that is not a dry run. None by default.
@@ -114,6 +117,7 @@ impl Default for Options {
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
             restart_webhook: false,
+            dropped_annotation: None,
             revert_webhook: None,
             normalizes: false,
         }

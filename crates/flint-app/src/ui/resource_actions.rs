@@ -1,4 +1,4 @@
-//! The resource actions of a selected row (UP-53, UP-54, UP-133): delete, scale, rollout
+//! The resource actions of a selected row (UP-53, UP-54, UP-134): delete, scale, rollout
 //! restart, cordon, uncordon, drain, and an autoscaler's pause, hold and resume.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
@@ -419,22 +419,22 @@ pub(in crate::ui) fn check(
     }
 }
 
-/// Why an autoscaler's Pause or Resume would change nothing, or cannot tell yet. Hold asks for
-/// its count first, and its review says whether that is the count held already.
+/// Why an autoscaler's Pause, Hold or Resume is not offered: its state is not known yet, or
+/// ([`autoscaler_hold::refused`]) the action would change nothing or pause over an annotation
+/// whose effect is not known. Hold asks for its count first, and its review says whether that
+/// is the count held already.
 fn pause_refusal(action: ResourceAction, detail: &DetailView) -> Option<String> {
-    if !matches!(action, ResourceAction::Pause | ResourceAction::Resume) {
-        return None;
-    }
-    let name = &detail.object().name;
-    match (action, detail.hold_state()) {
-        (_, Err(why)) => Some(why),
-        (ResourceAction::Pause, Ok(Some(HoldState::Paused))) => {
-            Some(format!("{name} is paused already"))
-        }
-        (ResourceAction::Resume, Ok(Some(HoldState::Scaling))) => {
-            Some(format!("{name} is not paused or held"))
-        }
-        _ => None,
+    let hold = match action {
+        ResourceAction::Pause => HoldAction::Pause,
+        ResourceAction::HoldReplicas => HoldAction::Hold,
+        ResourceAction::Resume => HoldAction::Resume,
+        _ => return None,
+    };
+    match detail.hold_state() {
+        Err(why) => Some(why),
+        Ok(Some(state)) => autoscaler_hold::refused(hold, state)
+            .map(|why| format!("{} {why}", detail.object().name)),
+        Ok(None) => None,
     }
 }
 
@@ -718,9 +718,6 @@ struct ReviewedObject {
     /// For a restart: the pod template's `restartedAt` as reviewed. Another one shows a restart
     /// ran since, which this one would repeat.
     restarted_at: Option<Option<String>>,
-    /// For a pause or a hold: the autoscaler's state as reviewed. A resume has none: it keeps
-    /// whatever changed during the hold.
-    hold: Option<HoldState>,
     /// Whether the pane showed this very object when the review came back. One that did not (a
     /// review of an object created again under the name) cannot say it changed: the server's
     /// checks of the uid and the count still hold.
@@ -731,15 +728,6 @@ impl ReviewedObject {
     /// `asked`: when the review was asked for. A copy fetched since may be newer than its read.
     fn of(ws: &Workspace, review: &WriteReview, asked: jiff::Timestamp, cx: &App) -> Self {
         let target = review.target();
-        let hold = match review.action() {
-            WriteAction::Resource(action) => match action.change() {
-                ResourceChange::Autoscaler { change, from } if change.binds_to_state() => {
-                    Some(*from)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
         let (count, restarted_at) = match review.action() {
             WriteAction::Resource(action) => {
                 let count = match action.change() {
@@ -769,7 +757,6 @@ impl ReviewedObject {
             count,
             at: asked,
             restarted_at,
-            hold,
             watched,
         }
     }
@@ -811,12 +798,8 @@ impl ReviewedObject {
         {
             return changed();
         }
-        if self
-            .hold
-            .is_some_and(|from| autoscaler_hold::state(&self.key.kind, object) != Some(from))
-        {
-            return changed();
-        }
+        // An autoscaler's pause is not checked here: the write rechecks its live state and binds
+        // its patch to the version it read, so a pause changed since is a conflict there.
         match &self.count {
             Some((from, Some(paths))) if paths.replicas(object) == Some(*from) => None,
             Some(_) => changed(),
@@ -1171,7 +1154,10 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
         HoldState::Scaling => "scaling by its triggers".to_owned(),
         HoldState::Paused => "paused at its current replicas".to_owned(),
         HoldState::Held(n) => format!("held at {n} replicas"),
-        HoldState::Unreadable => "paused by an annotation KEDA cannot read".to_owned(),
+        HoldState::Unreadable => {
+            "marked by a pause annotation that does not say for certain whether KEDA pauses it"
+                .to_owned()
+        }
     }
 }
 
@@ -1633,7 +1619,7 @@ mod tests {
         );
     }
 
-    // covers UP-133: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
+    // covers UP-134: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
     // actions even where it cannot be deleted; a ScaledJob and an HPA offer none of them.
     #[test]
     fn a_scaled_object_offers_pause_hold_and_resume() {

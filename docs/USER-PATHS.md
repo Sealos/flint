@@ -910,20 +910,28 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
 - Tests: unit, ui.
 
-### UP-133 Pause, hold or resume a KEDA scaler
+### UP-134 Pause, hold or resume a KEDA scaler
 - **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
 - **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
   any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
   stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
   changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
-  refusing it shows before the confirmation. A pause or a hold whose scaler was paused another way since its review is
-  refused, and nothing is written; a protected cluster, a kubeconfig that can't be read or a refused permission
-  disables or refuses each action as for UP-53 and UP-54. Pause is disabled on a paused scaler and Resume on one that
-  is not paused. The actions are for one object on one cluster: none runs across a cluster set. A paused scaler is
-  not a problem.
-- Tests: unit (`autoscaler_hold.rs`, `write_actions.rs`), ui (`resource_actions.rs`, `write_confirm.rs`), e2e
-  (`flint-e2e/tests/autoscaler_hold.rs`).
+  refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
+  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
+  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
+  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
+  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
+  Resume on one that is not paused or held.
+- **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
+  it is a false. So any `paused` value but a false reads as paused, and a false, or a `paused-replicas` that is not a
+  count, reads as a pause whose effect is not known. On such a scaler Pause is disabled; Hold replaces it and Resume
+  removes it.
+- The actions are for one object on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
 
 ## M6: Install
 

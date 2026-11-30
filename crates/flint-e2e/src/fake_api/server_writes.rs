@@ -308,6 +308,13 @@ fn patch(
     if inner.options.restart_webhook && super::rollouts::is_workload(gvr) {
         strip_restart(&mut object);
     }
+    if let Some(name) = inner.options.dropped_annotation
+        && let Some(annotations) = object
+            .pointer_mut("/metadata/annotations")
+            .and_then(Value::as_object_mut)
+    {
+        annotations.remove(name);
+    }
     // Checked first, so a dry run refuses what the write would, and a refusal moves no version.
     state
         .row_for_object(gvr, &mut object, &[])

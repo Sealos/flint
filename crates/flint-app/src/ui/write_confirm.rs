@@ -9,8 +9,8 @@ use flint_core::CoreHandle;
 use flint_core::autoscaler_hold::{HoldChange, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::write::{
-    DrainProgress, ResourceChange, WriteAction, WriteError, WriteOutcome, WriteReview, WriteTarget,
-    WriteWarning,
+    DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
+    WriteTarget, WriteWarning,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
@@ -28,6 +28,8 @@ struct Wording {
     ok: &'static str,
     /// Enter cancels: for what cannot be got back.
     deliberate: bool,
+    /// The count the title names after the object: "Hold web at 3 replicas on prod?".
+    at_replicas: Option<u32>,
 }
 
 fn wording(action: &WriteAction) -> Wording {
@@ -36,6 +38,7 @@ fn wording(action: &WriteAction) -> Wording {
             title: "Apply changes to",
             ok: "Apply",
             deliberate: false,
+            at_replicas: None,
         },
         WriteAction::Resource(action) => change_wording(action.change()),
         // An action this version does not word: the careful default.
@@ -48,6 +51,7 @@ const CAREFUL: Wording = Wording {
     title: "Change",
     ok: "Confirm",
     deliberate: true,
+    at_replicas: None,
 };
 
 /// What a drain does whatever its options: as `kubectl drain`, it removes pods that have ended,
@@ -71,10 +75,18 @@ fn change_wording(change: &ResourceChange) -> Wording {
         },
         _ => return CAREFUL,
     };
+    let at_replicas = match change {
+        ResourceChange::Autoscaler {
+            change: HoldChange::Hold { replicas },
+            ..
+        } => Some(*replicas),
+        _ => None,
+    };
     Wording {
         title,
         ok,
         deliberate,
+        at_replicas,
     }
 }
 
@@ -238,9 +250,12 @@ fn dialog_text_saying(
         lines.push(String::new());
     }
     lines.extend(target_lines(target));
+    let at = wording
+        .at_replicas
+        .map_or(String::new(), |n| format!(" at {n} replicas"));
     DialogText {
         title: format!(
-            "{} {} on {}?",
+            "{} {}{at} on {}?",
             wording.title,
             confirm::title_name(&single_line(&target.name)),
             confirm::title_name(shown)
@@ -383,18 +398,34 @@ pub(in crate::ui) fn confirmation(
 /// How long the notice of a write that went through stays shown.
 const DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// What a write that went through says: feedback only, nothing it did depends on it.
-pub(in crate::ui) fn done_text(target: &WriteTarget, action: &WriteAction) -> String {
+/// What a write that went through says: feedback only, nothing it did depends on it. A write
+/// the cluster stored otherwise than sent ([`Stored::Altered`]) does not claim it was done: it
+/// says what the cluster changed, as a warning (`true`).
+pub(in crate::ui) fn done_text(
+    target: &WriteTarget,
+    action: &WriteAction,
+    stored: &Stored,
+) -> (String, bool) {
     // Where it was done, so that a notice over another cluster's `web` is not read as its.
     let name = match &target.namespace {
         Some(ns) => format!("{ns}/{}", single_line(&target.name)),
         None => single_line(&target.name),
     };
     let name = format!("{name} on {}", single_line(target.cluster.as_str()));
-    match action {
+    let done = match action {
         WriteAction::ApplyYaml(_) => format!("Applied changes to {name}."),
         WriteAction::Resource(action) => change_done(action.change(), &name),
         _ => format!("Changed {name}."),
+    };
+    stored_text(&name, stored, done)
+}
+
+/// `done`, what a write to `name` did, unless the cluster stored it otherwise than sent: then
+/// what it changed, as a warning (`true`).
+fn stored_text(name: &str, stored: &Stored, done: String) -> (String, bool) {
+    match stored {
+        Stored::Altered(why) => (format!("Sent to {name}, but {}.", single_line(why)), true),
+        _ => (done, false),
     }
 }
 
@@ -421,6 +452,8 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
 #[derive(Default)]
 struct DoneNotice {
     text: Option<String>,
+    /// The cluster stored the write otherwise than sent: shown as a warning.
+    altered: bool,
     /// Which notice this is: an older one's timer must not clear a newer one.
     generation: u64,
 }
@@ -432,10 +465,11 @@ fn say_done(target: &WriteTarget, action: &WriteAction, outcome: &WriteOutcome, 
     if outcome.drain.is_some() {
         return;
     }
-    let text = done_text(target, action);
+    let (text, altered) = done_text(target, action, &outcome.stored);
     let generation = cx.update_default_global::<DoneNotice, _>(|notice, _| {
         notice.generation += 1;
         notice.text = Some(text);
+        notice.altered = altered;
         notice.generation
     });
     cx.refresh_windows();
@@ -460,9 +494,15 @@ fn say_done(target: &WriteTarget, action: &WriteAction, outcome: &WriteOutcome, 
 
 /// The notice for the strips over the dock: what the latest write that went through did.
 pub(in crate::ui) fn done_strip(theme: &Theme, cx: &App) -> Option<AnyElement> {
-    let text = cx.try_global::<DoneNotice>()?.text.clone()?;
+    let done = cx.try_global::<DoneNotice>()?;
+    let text = done.text.clone()?;
+    let color = if done.altered {
+        theme.warning
+    } else {
+        theme.success
+    };
     Some(
-        notice("write-done", text.clone(), theme.success)
+        notice("write-done", text.clone(), color)
             .aria_label(text)
             .test_support()
             .into_any_element(),
@@ -494,6 +534,7 @@ mod tests {
         title: "Apply changes to",
         ok: "Apply",
         deliberate: false,
+        at_replicas: None,
     };
 
     fn target() -> WriteTarget {
@@ -849,7 +890,7 @@ mod tests {
         );
     }
 
-    // covers UP-133: a pause, hold or resume says the state it starts from, what KEDA will do
+    // covers UP-134: a pause, hold or resume says the state it starts from, what KEDA will do
     // and the annotations it writes; none of them takes the button, and each says what it did.
     #[test]
     fn an_autoscalers_pause_is_worded_with_its_state_and_annotations() {
@@ -857,18 +898,27 @@ mod tests {
 
         use super::change_done;
         let change = |change, from| ResourceChange::Autoscaler { change, from };
-        for (change, ok) in [
-            (change(HoldChange::Pause, HoldState::Scaling), "Pause"),
+        for (change, ok, title) in [
+            (
+                change(HoldChange::Pause, HoldState::Scaling),
+                "Pause",
+                "Pause web on prod?",
+            ),
             (
                 change(HoldChange::Hold { replicas: 3 }, HoldState::Paused),
                 "Hold",
+                "Hold web at 3 replicas on prod?",
             ),
-            (change(HoldChange::Resume, HoldState::Held(3)), "Resume"),
+            (
+                change(HoldChange::Resume, HoldState::Held(3)),
+                "Resume",
+                "Resume web on prod?",
+            ),
         ] {
             let wording = change_wording(&change);
             assert_eq!((wording.ok, wording.deliberate), (ok, false));
             let text = dialog_text_saying(&target(), wording, &[], &change_lines(&change), "prod");
-            assert_eq!(text.title, format!("{ok} web on prod?"));
+            assert_eq!(text.title, title);
         }
         assert_eq!(
             change_lines(&change(
@@ -906,6 +956,36 @@ mod tests {
         assert_eq!(
             say(change(HoldChange::Resume, HoldState::Paused)),
             "Resumed web."
+        );
+    }
+
+    // covers UP-134, UP-53: a write the cluster stored otherwise than sent (a webhook dropping
+    // the pause annotation, say) does not claim it was done: it warns with what changed.
+    #[test]
+    fn an_altered_write_warns_instead_of_claiming_success() {
+        use flint_core::autoscaler_hold::{HoldChange, HoldState};
+        use flint_core::write::Stored;
+
+        use super::{change_done, stored_text};
+        let pause = ResourceChange::Autoscaler {
+            change: HoldChange::Pause,
+            from: HoldState::Scaling,
+        };
+        let name = "demo/web on prod";
+        assert_eq!(
+            stored_text(name, &Stored::Generation(2), change_done(&pause, name)),
+            ("Paused demo/web on prod.".to_owned(), false)
+        );
+        let altered =
+            Stored::Altered("the cluster did not keep the pause annotations sent".to_owned());
+        assert_eq!(
+            stored_text(name, &altered, change_done(&pause, name)),
+            (
+                "Sent to demo/web on prod, but the cluster did not keep the pause annotations \
+                 sent."
+                    .to_owned(),
+                true
+            )
         );
     }
 

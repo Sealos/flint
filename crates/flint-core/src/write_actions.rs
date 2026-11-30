@@ -8,7 +8,9 @@
 //! to open again. Before an action runs, the live object is read again: another uid or GitOps
 //! manager than the review saw is a conflict too. A fleet action also holds its write to the
 //! `resourceVersion` of that read ([`Held`]), which a single-cluster action does not, for the
-//! reason above. Nothing here retries.
+//! reason above, except an autoscaler's pause: a merge patch of annotations has no test of its
+//! own, so it is bound to that version, and even a status update between the read and the write
+//! is a conflict. Nothing here retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -25,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::action_kinds::{self, ScalePaths};
 use crate::api_path::{self, PathError};
-use crate::autoscaler_hold::{self, HoldChange};
+use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
 use crate::gitops::{self, Identity, ManagedBy};
 use crate::protection::WriteRefusal;
@@ -172,6 +174,12 @@ pub(crate) fn review(
             }
             if let Some(why) = autoscaler_hold::no_change(change, from) {
                 return Err(WriteError::Rejected(format!("Nothing to change: {why}.")));
+            }
+            if change == HoldChange::Pause && from == HoldState::Unreadable {
+                return Err(WriteError::Rejected(format!(
+                    "Can't pause it: it {}.",
+                    autoscaler_hold::UNREADABLE_PAUSE
+                )));
             }
             Ok(ResourceChange::Autoscaler { change, from })
         }
@@ -361,6 +369,11 @@ async fn recheck(
     {
         return Err(WriteError::Conflict);
     }
+    if resumed_since(kind, change, &live) {
+        return Err(WriteError::Rejected(
+            "Nothing to change: it was resumed since the review.".to_owned(),
+        ));
+    }
     if let ResourceChange::Scale { .. } = change {
         // The write tests and sets the field reviewed; a definition that moved since is a
         // conflict before it, too.
@@ -380,6 +393,18 @@ fn pause_moved(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a resume finds `live` scaling already: resumed another way since its review, so it
+/// has nothing to write.
+fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
+    matches!(
+        change,
+        ResourceChange::Autoscaler {
+            change: HoldChange::Resume,
+            ..
+        }
+    ) && autoscaler_hold::state(&kind.id(), live) == Some(HoldState::Scaling)
 }
 
 /// The object `target` names, by the uid its review read.
@@ -975,8 +1000,9 @@ fn restart_patch(uid: &str, held: Option<&Held>, metadata: &Value, now: &str) ->
 }
 
 /// Pauses, holds or resumes an autoscaler: a JSON Merge Patch of its pause annotations alone,
-/// bound to its uid, so nothing else changed since is written back. A held change names the
-/// version of its recheck too.
+/// so nothing else changed since is written back, bound to its uid and to the `resourceVersion`
+/// of `live`, the recheck's read: an object changed after that read (another pause, say) is a
+/// conflict and a new review, never overwritten.
 async fn send_hold(
     gate: &mut impl ActionGate,
     kind: &KindInfo,
@@ -996,9 +1022,15 @@ async fn send_hold(
     }
     let mut patch =
         autoscaler_hold::patch(&kind.id(), &object.uid, change, live).ok_or_else(unsupported)?;
-    if let Some(held) = mode.held {
-        patch["metadata"]["resourceVersion"] = held.resource_version.clone().into();
-    }
+    let Some(version) = live
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+    else {
+        return Err(ActionError::Conflict(
+            "the object read has no resourceVersion to bind the change to".to_owned(),
+        ));
+    };
+    patch["metadata"]["resourceVersion"] = version.into();
     send_patch(
         gate,
         object,
@@ -1805,8 +1837,9 @@ mod tests {
         }
     }
 
-    // covers UP-133: a pause, hold or resume is for a ScaledObject only, from the state its
-    // annotations say, and one that would change nothing, or a count past an int32, is refused.
+    // covers UP-134: a pause, hold or resume is for a ScaledObject only, from the state its
+    // annotations say, and one that would change nothing, a pause over a `paused: "false"`, or a
+    // count past an int32, is refused.
     #[test]
     fn a_review_of_a_pause_reads_the_state_and_checks_the_kind() {
         use crate::autoscaler_hold::{HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
@@ -1820,7 +1853,19 @@ mod tests {
         let scaling = json!({"metadata": {"name": "web"}});
         let held = json!({"metadata": {"annotations": {KEDA_PAUSED_REPLICAS: "2"}}});
         let paused = json!({"metadata": {"annotations": {KEDA_PAUSED: "true"}}});
+        let unreadable = json!({"metadata": {"annotations": {KEDA_PAUSED: "false"}}});
         let hold = |replicas| WriteProposal::Autoscaler(HoldChange::Hold { replicas });
+        assert_eq!(
+            review(
+                &scaled,
+                &unreadable,
+                WriteProposal::Autoscaler(HoldChange::Resume)
+            ),
+            Ok(ResourceChange::Autoscaler {
+                change: HoldChange::Resume,
+                from: HoldState::Unreadable,
+            })
+        );
         assert_eq!(
             review(&scaled, &scaling, hold(3)),
             Ok(ResourceChange::Autoscaler {
@@ -1849,6 +1894,7 @@ mod tests {
         for (live, proposal) in [
             (&held, hold(2)),
             (&paused, WriteProposal::Autoscaler(HoldChange::Pause)),
+            (&unreadable, WriteProposal::Autoscaler(HoldChange::Pause)),
             (&scaling, WriteProposal::Autoscaler(HoldChange::Resume)),
             (&scaling, hold(i32::MAX as u32 + 1)),
         ] {
