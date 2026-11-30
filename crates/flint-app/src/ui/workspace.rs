@@ -2,6 +2,7 @@
 //! with a header (breadcrumb, namespace filter, watch mode), the resource list, and the detail
 //! pane, above the bottom dock (log tabs, which outlive cluster switches).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1328,7 +1329,15 @@ impl Workspace {
                 None => Task::ready(()),
             };
         }
+        let listed: HashSet<ClusterId> = self
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .map(|c| c.info.name.clone())
+            .collect();
         self.nav.update(cx, |nav, cx| {
+            nav.retain_clusters(|cluster| listed.contains(cluster));
             nav.set_connection_failed(failed, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(

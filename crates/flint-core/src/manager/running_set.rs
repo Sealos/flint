@@ -322,12 +322,15 @@ impl ClusterManager {
         contexts
     }
 
-    /// Forgets the hub of `kind` if no watch runs for it and nobody reads it.
+    /// Forgets the hub of `kind` if no watch runs for it and nobody reads it. A watch that keeps
+    /// running with nobody reading (All mode) is told, so it lets go of the rows it published.
     pub(super) fn release_hub_if_unwatched(&self, cluster: &str, kind: &crate::KindId) {
         let running = self
             .cluster(cluster)
             .is_some_and(|slot| slot.watches.is_running(kind));
-        if !running {
+        if running {
+            self.hubs.wake_if_unread(cluster, kind);
+        } else {
             self.hubs.release(cluster, kind);
         }
     }

@@ -13,7 +13,7 @@ use super::super::view_state::{
     Banner, Focus, Level, ListState, RowState, SortState, error_text, sync_word,
 };
 use super::combined::{self, CombinedResourceList};
-use super::{ResourceList, limited_text, list_model, problems};
+use super::{ResourceList, limited_banner, list_model, problems};
 
 #[cfg_attr(
     not(test),
@@ -283,14 +283,12 @@ impl ResourceList {
                 text,
             ));
         }
-        if let Some(limit) = &snapshot.limited_to
-            && !limit.listed.is_empty()
+        if let Some(text) = snapshot
+            .limited_to
+            .as_ref()
+            .and_then(|limit| limited_banner(&self.label, limit))
         {
-            banners.push(Banner::new(
-                "list-limited",
-                Level::Info,
-                limited_text(&self.label, limit),
-            ));
+            banners.push(Banner::new("list-limited", Level::Info, text));
         }
         let has_rows = !snapshot.rows.is_empty();
         let state = match &snapshot.state {
