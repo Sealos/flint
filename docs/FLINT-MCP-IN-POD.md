@@ -166,4 +166,12 @@ Call `list_resource_kinds` with `cluster: "pod-api"` to see the scoped kinds. Us
 pod, `get_pod_logs` for its logs, and `get_events` with `object_kind: "Pod"` for pod events. A pod read in a
 different namespace should return an out-of-scope error.
 
-This setup has not yet been tested in a running pod.
+An end-to-end test (`crates/flint-e2e/tests/mcp_coverage/pod_service_account.rs`) runs `flint-mcp` against a fake
+API server with a kubeconfig using the same fields (`tokenFile` and `certificate-authority`, pinned by
+`settings.toml`; the test server is on 127.0.0.1, not `kubernetes.default.svc`). It checks that every request carries
+the token file's contents as a bearer token, that pods are read only through the namespaced path, that in-scope
+reads (including `get_events`) work, that an out-of-scope read is refused, and that the server offers only its
+read-only tools.
+
+Not tested: that Kubernetes enforces the Role, mounting the files from a ConfigMap with `subPath`, the pod
+`securityContext`, and a real pod. Token rotation is not tested either.
