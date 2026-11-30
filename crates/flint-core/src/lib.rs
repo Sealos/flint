@@ -78,10 +78,10 @@ pub use handle::{
     WatchTiming,
 };
 pub use logs::{
-    FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
-    LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
-    LogTarget, PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind,
-    WorkloadPod, WorkloadTarget,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineSelection,
+    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogRange, LogSearch, LogSince,
+    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, SearchQuery, Severity,
+    StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{

@@ -101,7 +101,7 @@ impl Workspace {
             banners.push(Banner::new(
                 "copied-name",
                 Level::Info,
-                format!("Copied {name}"),
+                super::copied_text(name),
             ));
         }
 
@@ -312,8 +312,9 @@ fn row_action_states(ws: &Workspace, cx: &App) -> Vec<ActionAvailability> {
 }
 
 /// The context menu or drop-down drawn in the last frame, if any (read from the drawn
-/// elements: GPUI keeps a menu's items to itself). A row's menu is described from the row's
-/// actions, which it follows while open ([`row_menu::menu_state`]); a menu that recorded what
+/// elements: GPUI keeps a menu's items to itself). A row's menu is described from the actions
+/// it was last built with, which stay on its row ([`row_menu::shown_row_actions`],
+/// [`row_menu::menu_state`]); a menu that recorded what
 /// it was built with ([`menu_record`]: a log tab's toolbar menus, the detail pane's pickers, the
 /// dock's tab list) by that; any other by its drawn entries, where a note cannot be told from a
 /// disabled entry.
@@ -331,7 +332,8 @@ fn open_menu(ws: &Workspace, window: &Window, cx: &App) -> Option<MenuState> {
         _ => None,
     });
     if let Some(row) = row
-        && let Some(actions) = row_menu::row_actions(ws, cx)
+        && let Some(actions) =
+            row_menu::shown_row_actions(cx).or_else(|| row_menu::row_actions(ws, cx))
     {
         let (note, entries) = row_menu::menu_state(&actions);
         return Some(MenuState {

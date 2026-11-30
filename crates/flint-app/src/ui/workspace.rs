@@ -4528,35 +4528,21 @@ impl Render for Workspace {
     }
 }
 
-/// What a row's Copy Name copied: a row of its own, as the reason a Logs or Shell did not open is,
-/// saying "Copied" with the name.
+/// What a row's Copy Name copied, as its strip and the window's state say it.
+pub(in crate::ui) fn copied_text(name: &str) -> String {
+    format!("Copied {name}")
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
 fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
-    h_flex()
-        .id("copied-name")
-        .flex_none()
-        .w_full()
-        .gap_2()
-        .px_3()
-        .py_1()
-        .text_xs()
-        .bg(theme.info.opacity(0.1))
-        .border_t_1()
-        .border_color(theme.border)
-        .child(
-            Icon::new(IconName::Check)
-                .xsmall()
-                .flex_none()
-                .text_color(theme.info),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.foreground)
-                .child(format!("Copied {name}")),
-        )
-        .test_support()
+    status_strip(
+        "copied-name",
+        IconName::Check,
+        theme.info,
+        copied_text(name),
+        theme,
+    )
+    .test_support()
 }
 
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
@@ -4564,33 +4550,45 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
 /// high whatever it says (the full sentence is in its tooltip), with a warning icon.
 fn refusal_strip(why: String, theme: &Theme) -> impl IntoElement {
     let full: SharedString = why.clone().into();
+    status_strip(
+        "action-error",
+        IconName::TriangleAlert,
+        theme.warning,
+        why,
+        theme,
+    )
+    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+    .test_support()
+}
+
+/// A one-line strip between the main area and the dock: an icon in `color`, then `text`.
+fn status_strip(
+    id: &'static str,
+    icon: IconName,
+    color: Hsla,
+    text: String,
+    theme: &Theme,
+) -> Stateful<Div> {
     h_flex()
-        .id("action-error")
+        .id(id)
         .flex_none()
         .w_full()
         .gap_2()
         .px_3()
         .py_1()
         .text_xs()
-        .bg(theme.warning.opacity(0.1))
+        .bg(color.opacity(0.1))
         .border_t_1()
         .border_color(theme.border)
-        .child(
-            Icon::new(IconName::TriangleAlert)
-                .xsmall()
-                .flex_none()
-                .text_color(theme.warning),
-        )
+        .child(Icon::new(icon).xsmall().flex_none().text_color(color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(theme.foreground)
-                .child(why),
+                .child(text),
         )
-        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        .test_support()
 }
 
 /// How long the reason a Logs or Shell did not open stays shown.

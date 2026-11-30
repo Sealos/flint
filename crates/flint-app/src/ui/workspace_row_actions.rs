@@ -1,21 +1,24 @@
 //! What a row's menu does beyond Logs and Shell (#251): Copy Name, Show Pods of a workload, and
 //! the logs of a CronJob's latest Job. Each action names the row it was chosen on, so it stays on
-//! that row, and for the reads its cluster, whatever gets selected while the menu is open.
+//! that row whatever gets selected while the menu is open; the reads also name the connection
+//! the row was read on ([`ReadPin`]), and are refused once its context is no longer on it.
 
 // module-tests: row_actions_tests.rs
 
 use std::sync::Arc;
 
+use flint_core::handle::ReadPin;
 use flint_core::{
-    Freshness, KindId, LogSubject, PodSet, WorkloadKind, WorkloadPod, WorkloadTarget,
+    Freshness, JOB_UID_LABELS, KindId, LogSubject, PodSet, WorkloadKind, WorkloadPod,
+    WorkloadTarget,
 };
 use gpui_kit::*;
 
-use super::super::detail::{Opening, reason, refused};
+use super::super::detail::{ObjectRef, Opening, reason, refused};
 use super::super::list::{CountedObjects, FoundBy, ObjectFilter};
 use super::super::log_view::LogRequest;
 use super::super::registry::{ActionError, Bind, CopyRowName, Guards, OpenJobLogs, ShowPods};
-use super::super::row_menu::{row_name_text, show_pods_refused};
+use super::super::row_menu::show_pods_refused;
 use super::Workspace;
 
 /// How long "Copied" stays shown.
@@ -25,6 +28,15 @@ pub(in crate::ui) const COPIED_NAME_SHOWN: std::time::Duration = std::time::Dura
 fn workload_kind(kind: &str) -> Option<WorkloadKind> {
     let (plural, group) = kind.split_once('.').unwrap_or((kind, ""));
     WorkloadKind::from_kind(&KindId::new(group, plural))
+}
+
+/// Where the person was when Show Pods asked for the pods: an answer that arrives after they
+/// went elsewhere is dropped.
+#[derive(PartialEq)]
+struct ShownAt {
+    navigation: u64,
+    list: Option<EntityId>,
+    row: Option<ObjectRef>,
 }
 
 impl Workspace {
@@ -47,15 +59,45 @@ impl Workspace {
             .add::<OpenJobLogs>(|_, _| true, |_, a, _| check_job_logs(a))
     }
 
+    /// The connection a row of `cluster` was read on, as it stands now: the open cluster on the
+    /// slot its views are of, or a set's member still at the server it was admitted on. `None`
+    /// when neither holds. A row menu binds its reads to this when it opens.
+    pub(in crate::ui) fn row_pin(&self, cluster: &str, cx: &App) -> Option<ReadPin> {
+        let summary = self.cluster_summary(cluster, cx)?;
+        match self.sets.member(cluster) {
+            Some(member) => {
+                let on_admitted = summary.info.server.as_deref() == Some(member.server())
+                    && member.same_endpoint(summary)
+                    && self.set_row_refusal(cluster, cx).is_none();
+                on_admitted.then(|| summary.read_pin())
+            }
+            None => (self.cluster.as_deref() == Some(cluster)
+                && self.generation == Some(summary.generation))
+            .then(|| summary.read_pin()),
+        }
+    }
+
+    /// Why a read bound to `pin` on `cluster` cannot run now: the context is no longer on it.
+    pub(in crate::ui) fn row_pin_changed(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        cx: &App,
+    ) -> Option<String> {
+        (self.row_pin(cluster, cx).as_ref() != Some(pin)).then(|| {
+            let shown = self.cluster_names(cx).exact(cluster);
+            format!("{shown} has changed since this row was read")
+        })
+    }
+
     pub(super) fn copy_row_name(
         &mut self,
         a: &CopyRowName,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = row_name_text(a.namespace.as_deref(), &a.name);
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.copied_name = Some(text);
+        cx.write_to_clipboard(ClipboardItem::new_string(a.name.clone()));
+        self.copied_name = Some(a.name.clone());
         let shown = cx.background_executor().timer(COPIED_NAME_SHOWN);
         self._copied_name = cx.spawn(async move |this, cx| {
             shown.await;
@@ -68,7 +110,8 @@ impl Workspace {
     }
 
     /// The workload kind of `a`, if its pods can be shown now: the row's cluster is the one
-    /// open (a set's rows are of its members, whose pods are not this list), connected.
+    /// open (a set's rows are of its members, whose pods are not this list), connected, and
+    /// still on the connection the row was read on.
     fn check_show_pods(&self, a: &ShowPods, cx: &App) -> Result<WorkloadKind, ActionError> {
         let Some(kind) = workload_kind(&a.kind) else {
             return Err(ActionError::rejected::<ShowPods>(
@@ -80,7 +123,10 @@ impl Workspace {
                 "give the namespace and the name",
             ));
         }
-        if let Some(why) = self.show_pods_blocked(&a.cluster, cx) {
+        if let Some(why) = self
+            .show_pods_blocked(&a.cluster, cx)
+            .or_else(|| self.row_pin_changed(&a.cluster, &a.pin(), cx))
+        {
             return Err(ActionError::rejected::<ShowPods>(why));
         }
         Ok(kind)
@@ -99,6 +145,14 @@ impl Workspace {
         None
     }
 
+    fn shown_at(&self, cx: &App) -> ShownAt {
+        ShownAt {
+            navigation: self.model.read(cx).navigation_epoch,
+            list: self.list.as_ref().map(|l| l.entity_id()),
+            row: self.detail.as_ref().map(|d| d.read(cx).object().clone()),
+        }
+    }
+
     pub(super) fn show_pods(&mut self, a: &ShowPods, window: &mut Window, cx: &mut Context<Self>) {
         let kind = match self.check_show_pods(a, cx) {
             Ok(kind) => kind,
@@ -111,27 +165,39 @@ impl Workspace {
             kind,
             name: a.name.clone(),
         };
-        // A quorum read: the list shown is what the workload has now.
+        // A quorum read, on the connection the row was read on: the list shown is what the
+        // workload has now.
         let core = self.model.read(cx).core().clone();
+        let pin = a.pin();
         #[cfg(test)]
         let listed = match cx.try_global::<super::super::detail::TestPodLister>() {
             Some(lister) => (lister.0)(&a.cluster, &a.namespace, pods, Freshness::Current),
-            None => {
-                Box::pin(core.workload_pods(&a.cluster, &a.namespace, pods, Freshness::Current))
-            }
+            None => Box::pin(core.workload_pods_at(
+                &a.cluster,
+                &pin,
+                &a.namespace,
+                pods,
+                Freshness::Current,
+            )),
         };
         #[cfg(not(test))]
-        let listed = core.workload_pods(&a.cluster, &a.namespace, pods, Freshness::Current);
+        let listed =
+            core.workload_pods_at(&a.cluster, &pin, &a.namespace, pods, Freshness::Current);
         let action = a.clone();
+        let asked_at = self.shown_at(cx);
         self._show_pods = cx.spawn_in(window, async move |this, cx| {
             let listed = listed.await;
             let _ = this.update_in(cx, |ws, window, cx| {
-                ws.pods_to_show(&action, listed, window, cx)
+                // The person went elsewhere meanwhile: the answer is no longer wanted.
+                if ws.shown_at(cx) == asked_at {
+                    ws.pods_to_show(&action, listed, window, cx)
+                }
             });
         });
     }
 
-    /// The pods of the workload arrived: opens the pods list narrowed to them.
+    /// The pods of the workload arrived: opens the pods list narrowed to them, by UID, so a
+    /// pod replaced under the same name since is not one of them.
     fn pods_to_show(
         &mut self,
         a: &ShowPods,
@@ -139,16 +205,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The row's cluster may have gone, or another been opened, while the list was read.
+        // The row's cluster may have gone, moved, or another been opened, while the list was
+        // read.
         if let Err(e) = self.check_show_pods(a, cx) {
             self.refuse(show_pods_refused(&reason(&e)), cx);
             return;
         }
         let pods = match listed {
-            Ok(pods) if pods.is_empty() => {
-                self.refuse(show_pods_refused(&format!("{} has no pods", a.name)), cx);
-                return;
-            }
             Ok(pods) => pods,
             Err(e) => {
                 self.refuse(
@@ -160,7 +223,13 @@ impl Workspace {
         };
         let mut objects = CountedObjects::default();
         for pod in &pods {
-            objects.insert(Some(&a.namespace), &pod.name, None);
+            if let Some(uid) = pod.uid.as_deref().filter(|uid| !uid.is_empty()) {
+                objects.insert(Some(&a.namespace), &pod.name, Some(uid));
+            }
+        }
+        if objects.len() == 0 {
+            self.refuse(show_pods_refused(&format!("{} has no pods", a.name)), cx);
+            return;
         }
         let filter = ObjectFilter {
             label: "pods".to_owned(),
@@ -194,7 +263,9 @@ impl Workspace {
         }
     }
 
-    /// Opens the merged logs of a Job's pods, on the cluster of the CronJob row it was chosen on.
+    /// Opens the merged logs of a Job's pods, selected by the Job's UID, on the connection the
+    /// CronJob's row was read on: pinned to its server, and through the set's admitted member
+    /// for a set's row. Refused once the context is no longer on it.
     pub(super) fn open_job_logs(
         &mut self,
         a: &OpenJobLogs,
@@ -205,22 +276,35 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &reason(&e)), cx);
             return;
         }
-        // The Job controller labels the pods of a Job with its name.
+        if let Some(why) = self
+            .sessions_blocked(&a.cluster, cx)
+            .or_else(|| self.row_pin_changed(&a.cluster, &a.pin(), cx))
+        {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let member = match self.session_member(&a.cluster, cx) {
+            Ok(member) => member,
+            Err(why) => {
+                self.refuse(refused(Opening::Logs, &why), cx);
+                return;
+            }
+        };
         let request = LogRequest {
             cluster: a.cluster.clone(),
             subject: LogSubject::Workload(WorkloadTarget {
                 namespace: a.namespace.clone(),
-                pods: PodSet::Selector(format!("job-name={}", a.job)),
+                pods: PodSet::Selector(format!("{}={}", a.uid_label, a.job_uid)),
                 container: None,
             }),
             previous: false,
         };
-        self.open_logs(request, true, window, cx);
+        self.open_logs_bound(request, member, Some(a.server.clone()), true, window, cx);
     }
 }
 
-/// [`OpenJobLogs`] takes a namespace and a Job name, as Kubernetes names them: the name goes
-/// into a label selector, so nothing else may reach it.
+/// [`OpenJobLogs`] takes names and a UID as Kubernetes makes them, and one of the Job
+/// controller's UID labels: they go into a label selector, so nothing else may reach it.
 fn check_job_logs(a: &OpenJobLogs) -> Result<(), ActionError> {
     let name = |s: &str| {
         !s.is_empty()
@@ -228,9 +312,18 @@ fn check_job_logs(a: &OpenJobLogs) -> Result<(), ActionError> {
             && s.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
     };
-    if !name(&a.namespace) || !name(&a.job) || a.cluster.is_empty() {
+    let uid = |s: &str| {
+        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !name(&a.namespace)
+        || !name(&a.job)
+        || !uid(&a.job_uid)
+        || !JOB_UID_LABELS.contains(&a.uid_label.as_str())
+        || a.cluster.is_empty()
+        || a.server.is_empty()
+    {
         return Err(ActionError::rejected::<OpenJobLogs>(
-            "give the cluster, the namespace and the Job's name",
+            "give the cluster and its server, the namespace, and the Job's name, UID and UID label",
         ));
     }
     Ok(())

@@ -16,7 +16,8 @@
 //!
 //! The menu is built a frame after the right-click, usually before the object (or a
 //! workload's pods, which opening the menu lists) has arrived. While it is open it is built
-//! again whenever what it shows changes.
+//! again whenever what it shows changes, always for the row and connection it was opened on; it
+//! closes once another row is shown.
 //!
 //! The list holds and draws the open menu ([`OpenRowMenu`]) from its root, so the menu outlives
 //! a change to the row's size; the workspace hands it the builder ([`row_menu`]) for the kinds
@@ -28,6 +29,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use flint_core::KindId;
+use flint_core::handle::ReadPin;
 use flint_core::redact::first_line;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -35,8 +37,8 @@ use gpui_kit::*;
 
 use super::compare;
 use super::detail::{
-    ObjectRef, Opening, PROTECTED_NOTE, ShellPod, Subject, log_item, reason, refused, shell_item,
-    shell_label,
+    DetailView, ObjectRef, Opening, PROTECTED_NOTE, ShellPod, Subject, log_item, reason, refused,
+    shell_item, shell_label,
 };
 use super::fleet_plan::FleetChoice;
 use super::fleet_view;
@@ -192,9 +194,9 @@ const MAX_REASON: usize = 200;
 /// The most of a pod's name the Shell entry shows, with its key, inside the menu's width.
 const SHELL_POD_NAME: usize = 28;
 
-/// Whether rows of `kind` get the menu: pods, workloads, CronJobs (Logs), services (Forward Port), and kinds with
-/// a resource action (`deletable`: discovery lists the `delete` verb; `scalable`: the kind has
-/// Scale on its cluster).
+/// Whether rows of `kind` get the menu: pods, workloads, CronJobs (Logs), services (Forward
+/// Port), and kinds with a resource action (`deletable`: discovery lists the `delete` verb;
+/// `scalable`: the kind has Scale on its cluster).
 pub fn has_row_actions(kind: &KindId, scalable: bool, deletable: bool) -> bool {
     Subject::of(kind) != Subject::Other
         || *kind == KindId::new("", "services")
@@ -251,7 +253,8 @@ pub struct RowActions {
     pub copy_name: CopyRowName,
 }
 
-/// The Show Pods entry of a workload's menu: the exact workload it lists the pods of.
+/// The Show Pods entry of a workload's menu: the exact workload it lists the pods of, on the
+/// connection the menu was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowPodsEntry {
     pub action: ShowPods,
@@ -259,7 +262,8 @@ pub struct ShowPodsEntry {
 }
 
 /// The Logs entry of a CronJob's menu: the logs of its latest Job's pods. The Job the menu was
-/// drawn with is the one the entry opens; without one the entry cannot run, and `can` says why.
+/// drawn with, read on the connection the menu was opened on, is the one the entry opens;
+/// without one the entry cannot run, and `can` says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronLogsEntry {
     pub action: OpenJobLogs,
@@ -302,11 +306,41 @@ fn compare_object(object: &ObjectRef) -> CompareObject {
     }
 }
 
-/// [`row_actions`] for a menu opened on `object`: its Compare entry stays on that object.
-fn row_actions_on(ws: &Workspace, object: &CompareObject, cx: &App) -> Option<RowActions> {
-    let mut actions = row_actions(ws, cx)?;
-    actions.compare = compare_entry(ws, object.clone(), cx);
-    Some(actions)
+/// The row a menu was opened on, which its entries stay on: the detail pane that showed it, the
+/// object, and the connection its cluster was on then ([`Workspace::row_pin`]).
+#[derive(Clone)]
+struct OpenedOn {
+    detail: Entity<DetailView>,
+    object: ObjectRef,
+    pin: Option<ReadPin>,
+}
+
+impl OpenedOn {
+    fn now(ws: &Workspace, cx: &App) -> Option<Self> {
+        let detail = ws.detail_view()?;
+        let object = detail.read(cx).object().clone();
+        let pin = ws.row_pin(&object.cluster, cx);
+        Some(OpenedOn {
+            detail,
+            object,
+            pin,
+        })
+    }
+
+    /// Whether the workspace still shows the row: the same pane, on the same object.
+    fn still_shown(&self, ws: &Workspace, cx: &App) -> bool {
+        ws.detail_view().as_ref() == Some(&self.detail)
+            && *self.detail.read(cx).object() == self.object
+    }
+}
+
+/// [`row_actions`] for a menu opened on `opened`, or `None` once another row is shown: every
+/// entry stays on that row and its connection.
+fn row_actions_on(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowActions> {
+    if !opened.still_shown(ws, cx) {
+        return None;
+    }
+    row_actions_for(ws, opened, cx)
 }
 
 /// The Unlock entry of a protected cluster's row menu.
@@ -327,8 +361,11 @@ fn unlock_tip(context: &str, server: Option<&str>) -> String {
 /// What the selected row's actions can do now, if its kind has any. The actions' guards
 /// (`workspace_actions`) use the same checks.
 pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
-    let detail = ws.detail_view()?;
-    let detail = detail.read(cx);
+    row_actions_for(ws, &OpenedOn::now(ws, cx)?, cx)
+}
+
+fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowActions> {
+    let detail = opened.detail.read(cx);
     let subject = detail.subject();
     let writes: Vec<WriteEntry> = resource_actions::offered(ws, detail, cx)
         .into_iter()
@@ -372,38 +409,61 @@ pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
         None => checked.map_err(|e| first_line(&reason(&e), MAX_REASON)),
     };
     let namespace = object.namespace.clone().unwrap_or_default();
-    // Reads of the row's own cluster, not the selected one: each action names it.
-    let show_pods = detail.show_pods_check().map(|can| ShowPodsEntry {
-        can: match ws.show_pods_blocked(&object.cluster, cx) {
+    // Reads of the row's own cluster, on the connection the menu was opened on: each action
+    // names both, and is refused once the context has left it.
+    let pin = opened.pin.clone();
+    let server = pin
+        .as_ref()
+        .and_then(|p| p.server.clone())
+        .unwrap_or_default();
+    let definition = pin.as_ref().map_or(0, |p| p.definition);
+    let moved = || match &pin {
+        Some(pin) => ws.row_pin_changed(&object.cluster, pin, cx),
+        None => Some(format!(
+            "{} is not on the connection this row was read on",
+            ws.cluster_names(cx).exact(&object.cluster)
+        )),
+    };
+    let show_pods = detail.is_workload().then(|| ShowPodsEntry {
+        can: match ws.show_pods_blocked(&object.cluster, cx).or_else(moved) {
             Some(why) => Err(first_line(&why, MAX_REASON)),
-            None => can.map_err(|why| first_line(&why, MAX_REASON)),
+            None => Ok(()),
         },
         action: ShowPods {
             cluster: object.cluster.clone(),
+            server: server.clone(),
+            definition,
             kind: object.kind.as_str().to_owned(),
             namespace: namespace.clone(),
             name: object.name.clone(),
         },
     });
-    let cron_logs = detail.cron_logs().map(|latest| {
+    let cron_logs = pin.as_ref().map_or_else(
+        || detail.is_cronjob().then(|| Err(String::new())),
+        |pin| detail.cron_logs(pin),
+    );
+    let cron_logs = cron_logs.map(|latest| {
         let (job, can) = match latest {
-            Ok(job) => (job, Ok(())),
-            Err(why) => (String::new(), Err(why)),
+            Ok(job) => (Some(job), Ok(())),
+            Err(why) => (None, Err(why)),
         };
         CronLogsEntry {
-            can: match &blocked {
-                Some(why) => Err(why.clone()),
+            can: match blocked.clone().or_else(moved) {
+                Some(why) => Err(first_line(&why, MAX_REASON)),
                 None => can.map_err(|why| first_line(&why, MAX_REASON)),
             },
             action: OpenJobLogs {
                 cluster: object.cluster.clone(),
+                server: server.clone(),
+                definition,
                 namespace: namespace.clone(),
-                job,
+                job: job.as_ref().map(|j| j.name.clone()).unwrap_or_default(),
+                job_uid: job.as_ref().map(|j| j.uid.clone()).unwrap_or_default(),
+                uid_label: job.map(|j| j.uid_label).unwrap_or_default(),
             },
         }
     });
     let copy_name = CopyRowName {
-        namespace: object.namespace.clone(),
         name: object.name.clone(),
     };
     Some(RowActions {
@@ -491,14 +551,19 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
         let Some(detail) = ws.read(cx).detail_view() else {
             return menu;
         };
-        // The pod a workload's shell opens in, for the Shell entry.
+        // The row and connection this menu stays on, whichever row gets selected while it is
+        // open.
+        let Some(opened) = OpenedOn::now(ws.read(cx), cx) else {
+            return menu;
+        };
+        // The pod a workload's shell opens in, for the Shell entry; a CronJob's latest Job.
         detail.update(cx, |detail, cx| {
             detail.ensure_pods_listed(cx);
-            detail.ensure_latest_job(cx);
+            if let Some(pin) = &opened.pin {
+                detail.ensure_latest_job(pin, cx);
+            }
         });
-        // What this menu compares, whichever row gets selected while it is open.
-        let bound = compare_object(detail.read(cx).object());
-        let shown = Rc::new(RefCell::new(row_actions_on(ws.read(cx), &bound, cx)));
+        let shown = Rc::new(RefCell::new(row_actions_on(ws.read(cx), &opened, cx)));
         // Where the arrow keys put the highlight, kept through the rebuilds below.
         let cursor = Rc::new(RefCell::new(MenuCursor::new(cursor_entries(
             shown.borrow().as_ref(),
@@ -506,8 +571,8 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
         // Where the pointer was when the menu opened: the menu highlights what it passes over.
         let pointer = window.mouse_position();
         // Built again whenever what it shows changes while it is open (the object or the pods
-        // arrived, the cluster disconnected, another row got selected). The observers are
-        // dropped when the menu is dismissed.
+        // arrived, the cluster disconnected); dismissed once another row is shown, as its
+        // entries would act on that one. The observers are dropped when the menu is dismissed.
         let rebuild = {
             let workspace = workspace.clone();
             let shown = shown.clone();
@@ -516,7 +581,11 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
                 let Some(ws) = workspace.upgrade() else {
                     return;
                 };
-                let now = row_actions_on(ws.read(cx), &bound, cx);
+                if !opened.still_shown(ws.read(cx), cx) {
+                    cx.emit(DismissEvent);
+                    return;
+                }
+                let now = row_actions_on(ws.read(cx), &opened, cx);
                 if *shown.borrow() == now {
                     return;
                 }
@@ -594,6 +663,7 @@ fn fill(
     let Some(a) = actions else {
         return menu;
     };
+    record_shown(&a, cx);
     let mut menu = fit_menu(menu, window);
     if let Some(why) = &a.blocked {
         menu = say(menu, why).separator();
@@ -716,12 +786,28 @@ fn fill(
     }
 }
 
-/// What Copy Name puts on the clipboard: `namespace/name`, or `name` when cluster-scoped.
-pub(in crate::ui) fn row_name_text(namespace: Option<&str>, name: &str) -> String {
-    match namespace {
-        Some(namespace) => format!("{namespace}/{name}"),
-        None => name.to_owned(),
-    }
+/// What the row menu last built shows, while it lives: its entries stay on the row and
+/// connection it was opened on, which the selected row's actions may no longer be.
+#[cfg(any(test, feature = "automation"))]
+struct ShownRowMenu(WeakEntity<PopupMenu>, RowActions);
+
+#[cfg(any(test, feature = "automation"))]
+impl Global for ShownRowMenu {}
+
+/// Records what the menu `cx` builds shows, for the automation state. Release builds record
+/// nothing.
+#[cfg_attr(not(any(test, feature = "automation")), allow(unused_variables))]
+fn record_shown(a: &RowActions, cx: &mut Context<PopupMenu>) {
+    #[cfg(any(test, feature = "automation"))]
+    cx.set_global(ShownRowMenu(cx.weak_entity(), a.clone()));
+}
+
+/// What the open row menu shows, if one was built and lives: what the automation state reports
+/// for it.
+#[cfg(any(test, feature = "automation"))]
+pub(in crate::ui) fn shown_row_actions(cx: &App) -> Option<RowActions> {
+    let ShownRowMenu(menu, actions) = cx.try_global::<ShownRowMenu>()?;
+    menu.upgrade().map(|_| actions.clone())
 }
 
 /// Why Show Pods did not open, as one sentence.
@@ -1269,10 +1355,7 @@ pub(in crate::ui) mod tests {
             forward_protected: false,
             show_pods: None,
             cron_logs: None,
-            copy_name: super::CopyRowName {
-                namespace: Some("ns".into()),
-                name: "app".into(),
-            },
+            copy_name: super::CopyRowName { name: "app".into() },
         }
     }
 

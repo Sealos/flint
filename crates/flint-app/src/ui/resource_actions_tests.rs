@@ -130,6 +130,7 @@ fn list_one_pod(cx: &mut TestAppContext) {
             Box::pin(async {
                 Ok(vec![flint_core::WorkloadPod {
                     name: "web-1".to_owned(),
+                    uid: Some("uid-web-1".to_owned()),
                     ready: true,
                     containers: vec!["app".to_owned()],
                     default_container: Some("app".to_owned()),

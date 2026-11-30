@@ -866,39 +866,67 @@ pub struct OpenSelectorLogs {
     pub selector: String,
 }
 
-/// Put a row's name on the clipboard: `namespace/name`, or `name` when cluster-scoped. A row's
-/// menu opens it, so it copies the row's own name whatever gets selected while the menu is open.
+/// Put a row's name on the clipboard. A row's menu opens it, so it copies the row's own name
+/// whatever gets selected while the menu is open.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = row, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct CopyRowName {
-    #[serde(default)]
-    pub namespace: Option<String>,
     pub name: String,
 }
 
 /// Open the pods of one workload as a list, narrowed to them. Read-only. A row's menu opens it,
-/// so it stays on the row's cluster and workload whatever gets selected while the menu is open.
+/// bound to the row it was opened on: its cluster, as that cluster's `server` and confirmed
+/// `definition` were then, and its workload. Refused once the cluster is no longer on both.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = row, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ShowPods {
     pub cluster: String,
+    pub server: String,
+    pub definition: u64,
     /// `plural`, or `plural.group`.
     pub kind: String,
     pub namespace: String,
     pub name: String,
 }
 
-/// Open the merged logs of the pods of one Job, on its cluster: what a CronJob row's Logs opens,
-/// the Job being the CronJob's latest. Read-only.
+impl ShowPods {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+/// Open the merged logs of the pods of one Job, selected by the Job's UID: what a CronJob row's
+/// Logs opens, the Job being the CronJob's latest. Read-only. Bound, as [`ShowPods`] is, to the
+/// connection the row was read on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = row, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct OpenJobLogs {
     pub cluster: String,
+    pub server: String,
+    pub definition: u64,
     pub namespace: String,
     pub job: String,
+    pub job_uid: String,
+    /// One of [`flint_core::JOB_UID_LABELS`]: the label the Job's pods carry its UID under.
+    pub uid_label: String,
+}
+
+impl OpenJobLogs {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+fn read_pin(server: &str, definition: u64) -> flint_core::handle::ReadPin {
+    flint_core::handle::ReadPin {
+        definition,
+        server: Some(server.to_owned()),
+    }
 }
 
 /// Select the text of a shell tab's screen from one cell to another (inclusive), as dragging
@@ -2484,17 +2512,19 @@ const SELECTOR: &[Arg] = &[
         ArgKind::Text,
     ),
 ];
-const COPY_ROW_NAME: &[Arg] = &[
-    Arg {
-        name: "namespace",
-        description: "the object's namespace; left out for a cluster-scoped object",
-        required: false,
-        kind: ArgKind::Namespace,
-    },
-    arg("name", "the object's name", ArgKind::Text),
-];
+const COPY_ROW_NAME: &[Arg] = &[arg("name", "the object's name", ArgKind::Text)];
 const SHOW_PODS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
     arg(
         "kind",
         "the workload's kind, as plural or plural.group",
@@ -2505,8 +2535,24 @@ const SHOW_PODS: &[Arg] = &[
 ];
 const JOB_LOGS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
     arg("namespace", "namespace name", ArgKind::Namespace),
     arg("job", "the Job's name", ArgKind::Text),
+    arg("job_uid", "the Job's UID", ArgKind::Text),
+    arg(
+        "uid_label",
+        "the label the Job's pods carry its UID under",
+        ArgKind::Choice(&flint_core::JOB_UID_LABELS),
+    ),
 ];
 const SHELL_CONTAINER: &[Arg] = &[
     arg("container", "container name", ArgKind::Container),
@@ -3709,7 +3755,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Workspace),
         Spec::with_args::<CopyRowName>(
             "Copy Name…",
-            "Copy a row's name, with its namespace when it has one, to the clipboard.",
+            "Copy a row's name to the clipboard.",
             COPY_ROW_NAME,
         )
         .of(C::Detail, S::Workspace)

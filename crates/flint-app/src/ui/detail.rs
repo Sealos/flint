@@ -254,7 +254,7 @@ pub struct DetailView {
     _sync: Task<()>,
     _show_pods: Task<()>,
     /// A CronJob's latest Job, for its row menu's Logs.
-    latest_job: cronjob::LatestJob,
+    latest_job: cronjob::LatestJobLookup,
     _yaml: Task<()>,
     /// A pod's or node's use against its budget, from the cluster feed's metrics poll.
     usage: usage::DetailUsage,
@@ -2175,7 +2175,7 @@ pub(in crate::ui) use actions::{
     Opening, PROTECTED_NOTE, ShellPod, protected_reason, reason, refused,
 };
 #[cfg(test)]
-pub(in crate::ui) use cronjob::TestJobLister;
+pub(in crate::ui) use cronjob::{JOB_LOOKUP_DEADLINE, TestJobLister};
 pub(in crate::ui) use pods::Pods;
 #[cfg(test)]
 pub(in crate::ui) use pods::RELIST_DELAY;

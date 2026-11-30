@@ -338,6 +338,7 @@ fn shell_button_disabled(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<b
 fn workload_pod(name: &str, ready: bool, containers: &[&str]) -> WorkloadPod {
     WorkloadPod {
         name: name.into(),
+        uid: Some(format!("uid-{name}")),
         ready,
         containers: containers.iter().map(|c| (*c).to_owned()).collect(),
         default_container: containers.first().map(|c| (*c).to_owned()),
@@ -705,7 +706,6 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
             "Logs",
             "Shell",
             "Show Pods",
-            "listing its pods",
             "",
             "Copy Name",
             "",
@@ -3011,23 +3011,45 @@ fn cronjobs(names: &[&str]) -> Arc<KindSnapshot> {
     })
 }
 
-/// Answers a CronJob's latest-job lookup by the CronJob's name.
-fn serve_jobs(cx: &mut TestAppContext, answers: &[(&str, Result<Option<String>, String>)]) {
-    let answers: Vec<(String, Result<Option<String>, String>)> = answers
+/// A CronJob's latest Job `name`, with `pods` pods left.
+fn latest_job(name: &str, pods: usize) -> flint_core::LatestJob {
+    flint_core::LatestJob {
+        name: name.into(),
+        uid: format!("uid-{name}"),
+        uid_label: "batch.kubernetes.io/controller-uid".into(),
+        pods,
+    }
+}
+
+type JobAnswer = Option<Result<Option<flint_core::LatestJob>, String>>;
+
+/// Answers a CronJob's latest-job lookup by the CronJob's name (`None`: never answers), and
+/// counts the lookups, with the UID each asked for.
+fn serve_jobs(cx: &mut TestAppContext, answers: &[(&str, JobAnswer)]) -> Rc<RefCell<Vec<String>>> {
+    let answers: Vec<(String, JobAnswer)> = answers
         .iter()
         .map(|(name, found)| ((*name).to_owned(), found.clone()))
         .collect();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let log = asked.clone();
     cx.update(|cx| {
         cx.set_global(crate::ui::detail::TestJobLister(Rc::new(
-            move |_, _, name| {
+            move |_, _, name, uid| {
+                log.borrow_mut().push(uid.to_owned());
                 let found = answers
                     .iter()
                     .find(|(asked, _)| asked == name)
-                    .map_or(Ok(None), |(_, found)| found.clone());
-                Box::pin(async move { found })
+                    .map_or(Some(Ok(None)), |(_, found)| found.clone());
+                Box::pin(async move {
+                    match found {
+                        Some(found) => found,
+                        None => std::future::pending().await,
+                    }
+                })
             },
         )))
     });
+    asked
 }
 
 /// The open row menu's entries as the state reports them: label, enabled and why not.
@@ -3041,6 +3063,18 @@ fn menu_entries(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<(String, bool
         .collect()
 }
 
+/// The open menu's entry labelled `label`.
+fn menu_entry(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    label: &str,
+) -> (String, bool, Option<String>) {
+    menu_entries(cx, t)
+        .into_iter()
+        .find(|e| e.0 == label)
+        .unwrap_or_else(|| panic!("no entry {label}"))
+}
+
 /// Clicks the open menu's entry labelled `label`.
 fn click_labelled(cx: &mut TestAppContext, t: &TestWorkspace, label: &str) {
     let ix = menu(cx, t)
@@ -3050,8 +3084,60 @@ fn click_labelled(cx: &mut TestAppContext, t: &TestWorkspace, label: &str) {
     click_entry(cx, t, ix);
 }
 
-// covers #251: Copy Name puts `namespace/name` (or the bare name of a cluster-scoped object) on
-// the clipboard and says "Copied" for a moment.
+/// The connection a row of `cluster` is read on now.
+fn row_pin(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+) -> flint_core::handle::ReadPin {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.row_pin(cluster, cx))
+        .expect("the cluster's rows have a connection")
+}
+
+/// Re-points `kind-alpha` at `server`, as a kubeconfig edit does.
+fn repoint_alpha(cx: &mut TestAppContext, t: &TestWorkspace, server: &str) {
+    t.model.update(cx, |model, cx| {
+        if let Some(c) = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+        {
+            c.info.server = Some(server.into());
+        }
+        cx.notify();
+    });
+    draw(cx, t);
+}
+
+/// A server `kind-alpha` is moved to.
+const MOVED: &str = "https://moved.example:6443";
+
+/// Show Pods of workload `name` on `kind-alpha`, bound to `pin`.
+fn show_pods_of(name: &str, pin: &flint_core::handle::ReadPin) -> Value {
+    json!({"cluster": "kind-alpha", "server": pin.server, "definition": pin.definition,
+        "kind": "deployments.apps", "namespace": "demo", "name": name})
+}
+
+/// The Logs of Job `job` on `kind-alpha`, bound to `pin`.
+fn job_logs_of(job: &str, pin: &flint_core::handle::ReadPin) -> Value {
+    json!({"cluster": "kind-alpha", "server": pin.server, "definition": pin.definition,
+        "namespace": "demo", "job": job, "job_uid": format!("uid-{job}"),
+        "uid_label": "batch.kubernetes.io/controller-uid"})
+}
+
+/// The kind the list shows, and what it is narrowed to.
+fn shown_list(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> (KindId, Option<crate::ui::list::ObjectFilter>) {
+    t.workspace.read_with(cx, |ws, cx| {
+        let list = ws.list.as_ref().unwrap().read(cx);
+        (list.kind().clone(), list.only().cloned())
+    })
+}
+
+// covers #251: Copy Name puts the row's name on the clipboard and says "Copied" for a moment.
 #[gpui_kit::test]
 async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3063,7 +3149,7 @@ async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
     click_labelled(cx, &t, "Copy Name");
     assert_eq!(
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
-        Some("demo/web")
+        Some("web")
     );
     let copied = |cx: &mut TestAppContext| {
         app_state(cx, &t)
@@ -3072,7 +3158,7 @@ async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
             .find(|b| b.id == "copied-name")
             .map(|b| b.text)
     };
-    assert_eq!(copied(cx).as_deref(), Some("Copied demo/web"));
+    assert_eq!(copied(cx).as_deref(), Some("Copied web"));
     cx.executor()
         .advance_clock(crate::ui::workspace::row_actions::COPIED_NAME_SHOWN);
     draw(cx, &t);
@@ -3086,9 +3172,9 @@ async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
     assert!(dispatch(cx, &t, "row::CopyRowName", json!({"name": " "})).is_err());
 }
 
-// covers #251: Show Pods on a workload row lists its pods (a current read) and opens the Pods
-// list narrowed to them; its entry waits, disabled, until the pods are known and says why when
-// there are none; the action stays on the row's cluster and on workloads.
+// covers #251: Show Pods on a workload row reads its pods when chosen (a current read) and
+// opens the Pods list narrowed to them by UID; a workload with none says so after the read, and
+// the action stays on the row's cluster and on workloads.
 #[gpui_kit::test]
 async fn show_pods_opens_the_pods_of_a_workload(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3105,31 +3191,32 @@ async fn show_pods_opens_the_pods_of_a_workload(cx: &mut TestAppContext) {
         "empty",
     )
     .await;
-    let entry = |cx: &mut TestAppContext| {
-        menu_entries(cx, &t)
-            .into_iter()
-            .find(|e| e.0 == "Show Pods")
-            .expect("a Show Pods entry")
-    };
-    let listed = || {
+    let mut without_uid = workload_pod("web-c", true, &["app"]);
+    without_uid.uid = None;
+    let listed = move || {
         Ok(vec![
             workload_pod("web-a", true, &["app"]),
             workload_pod("web-b", false, &["app"]),
+            without_uid.clone(),
         ])
     };
-    right_click(cx, &t, "web").await;
-    assert_eq!(
-        entry(cx),
-        ("Show Pods".into(), false, Some("listing its pods".into()))
-    );
-    pods.answer(cx, &t, listed());
-    assert_eq!(entry(cx), ("Show Pods".into(), true, None));
-
+    // Enabled before any pod is known, and when the last list found none: it reads them.
     right_click(cx, &t, "empty").await;
+    assert_eq!(
+        menu_entry(cx, &t, "Show Pods"),
+        ("Show Pods".into(), true, None)
+    );
     pods.answer(cx, &t, Ok(Vec::new()));
     assert_eq!(
-        entry(cx),
-        ("Show Pods".into(), false, Some("it has no pods".into()))
+        menu_entry(cx, &t, "Show Pods"),
+        ("Show Pods".into(), true, None)
+    );
+    click_labelled(cx, &t, "Show Pods");
+    assert_eq!(pods.waiting(), [Freshness::Current]);
+    pods.answer(cx, &t, Ok(Vec::new()));
+    assert_eq!(
+        refusal(cx, &t).as_deref(),
+        Some("Can't show the pods: empty has no pods.")
     );
 
     right_click(cx, &t, "web").await;
@@ -3144,10 +3231,7 @@ async fn show_pods_opens_the_pods_of_a_workload(cx: &mut TestAppContext) {
         }
     );
     pods.answer(cx, &t, listed());
-    let (kind, only) = t.workspace.read_with(cx, |ws, cx| {
-        let list = ws.list.as_ref().unwrap().read(cx);
-        (list.kind().clone(), list.only().cloned())
-    });
+    let (kind, only) = shown_list(cx, &t);
     assert_eq!(kind, KindId::pods());
     let only = only.expect("the list is narrowed");
     assert_eq!(only.label, "pods");
@@ -3155,40 +3239,94 @@ async fn show_pods_opens_the_pods_of_a_workload(cx: &mut TestAppContext) {
         only.found_by,
         crate::ui::list::FoundBy::Workload("web".into())
     );
-    assert_eq!(only.objects.len(), 2, "every pod of the workload");
-
-    // A workload that has no pods when they are read opens nothing and says so.
-    let ask = json!({"cluster": "kind-alpha", "kind": "deployments.apps",
-        "namespace": "demo", "name": "web"});
-    dispatch(cx, &t, "row::ShowPods", ask.clone()).unwrap();
-    pods.answer(cx, &t, Ok(Vec::new()));
     assert_eq!(
-        refusal(cx, &t).as_deref(),
-        Some("Can't show the pods: web has no pods.")
+        only.objects.len(),
+        2,
+        "the pods with a UID: one without could be another of the same name"
     );
 
-    // The row's cluster, not another: nothing is asked for a cluster that is not the open one.
+    // The row's cluster, not another; workloads only: nothing is asked.
+    let pin = row_pin(cx, &t, "kind-alpha");
     let asked = pods.asked();
-    let mut other = ask;
+    let mut other = show_pods_of("web", &pin);
     other["cluster"] = json!("kind-beta");
     assert!(dispatch(cx, &t, "row::ShowPods", other).is_err());
-    let config_map = json!({"cluster": "kind-alpha", "kind": "configmaps",
-        "namespace": "demo", "name": "web"});
+    let mut config_map = show_pods_of("web", &pin);
+    config_map["kind"] = json!("configmaps");
     assert!(dispatch(cx, &t, "row::ShowPods", config_map).is_err());
     assert_eq!(pods.asked(), asked);
 }
 
-// covers #251: a CronJob row's Logs open the logs of its latest Job's pods, on the row's cluster;
-// disabled, saying why, while it has no Job or the Jobs could not be listed.
+// covers #251: Show Pods stays on the connection its row was read on. A context re-pointed
+// between the menu opening and the click is refused before any read; one re-pointed while the
+// pods are read drops what they were; and an answer that comes after the person went elsewhere
+// opens nothing.
+#[gpui_kit::test]
+async fn show_pods_is_bound_to_the_rows_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    crate::ui::support_tests::serve_pods(cx, &t);
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    let listed = || Ok(vec![workload_pod("web-a", true, &["app"])]);
+    let pin = row_pin(cx, &t, "kind-alpha");
+
+    // Re-pointed while the menu is open: the entry says so, and the action is refused unread.
+    right_click(cx, &t, "web").await;
+    pods.answer(cx, &t, listed());
+    assert_eq!(menu_entry(cx, &t, "Show Pods").1, true);
+    repoint_alpha(cx, &t, MOVED);
+    let (_, enabled, why) = menu_entry(cx, &t, "Show Pods");
+    assert!(!enabled);
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("has changed since this row was read")),
+        "{why:?}"
+    );
+    let asked = pods.asked();
+    assert!(dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).is_err());
+    assert_eq!(pods.asked(), asked, "nothing is read");
+    press(cx, &t, "escape");
+
+    // Re-pointed while the read runs: what it found is not shown.
+    let pin = row_pin(cx, &t, "kind-alpha");
+    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
+    repoint_alpha(cx, &t, "https://again.example:6443");
+    pods.answer(cx, &t, listed());
+    assert_ne!(shown_list(cx, &t).0, KindId::pods(), "the list stays");
+    let why = refusal(cx, &t).unwrap_or_default();
+    assert!(why.contains("has changed since this row was read"), "{why}");
+
+    // Another cluster opened while the read runs: the answer is dropped.
+    let pin = row_pin(cx, &t, "kind-alpha");
+    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
+    activate(cx, &t, "kind-beta").await;
+    pods.answer(cx, &t, listed());
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws
+                .list
+                .as_ref()
+                .map(|l| l.read(cx).only().is_none()))
+            .unwrap_or(true),
+        "nothing is narrowed on the cluster now open"
+    );
+}
+
+// covers #251: a CronJob row's Logs open the logs of its latest Job's pods, selected by the
+// Job's UID, pinned to the row's server; disabled, saying why, while it has no Job, the Jobs
+// could not be listed, or the Job's pods are gone.
 #[gpui_kit::test]
 async fn a_cronjob_rows_logs_open_its_latest_jobs_pods(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    serve_jobs(
+    let asked = serve_jobs(
         cx,
         &[
-            ("broken", Err("forbidden".into())),
-            ("nightly", Ok(Some("nightly-2882".into()))),
+            ("broken", Some(Err("forbidden".into()))),
+            ("done", Some(Ok(Some(latest_job("done-7", 0))))),
+            ("nightly", Some(Ok(Some(latest_job("nightly-2882", 2))))),
         ],
     );
     activate(cx, &t, "kind-alpha").await;
@@ -3196,11 +3334,11 @@ async fn a_cronjob_rows_logs_open_its_latest_jobs_pods(cx: &mut TestAppContext) 
         cx,
         &t,
         cronjobs_entry(),
-        cronjobs(&["broken", "idle", "nightly"]),
+        cronjobs(&["broken", "done", "idle", "nightly"]),
         "broken",
     )
     .await;
-    let logs = |cx: &mut TestAppContext| menu_entries(cx, &t).into_iter().next().unwrap();
+    let logs = |cx: &mut TestAppContext| menu_entry(cx, &t, "Logs");
     right_click(cx, &t, "idle").await;
     cx.run_until_parked();
     assert_eq!(
@@ -3211,40 +3349,44 @@ async fn a_cronjob_rows_logs_open_its_latest_jobs_pods(cx: &mut TestAppContext) 
             Some("it has created no job yet".into())
         )
     );
+    assert_eq!(asked.borrow().last().map(String::as_str), Some("uid-idle"));
     click_entry(cx, &t, 0);
     assert_eq!(dock_tab_count(cx, &t), 0, "a disabled entry opens nothing");
 
-    // A lookup that failed says so.
+    // Each menu is closed first: an open one covers the rows below it.
+    press(cx, &t, "escape");
     right_click(cx, &t, "broken").await;
     cx.run_until_parked();
     assert_eq!(
-        logs(cx),
-        (
-            "Logs".into(),
-            false,
-            Some("its jobs could not be listed: forbidden".into())
-        )
+        logs(cx).2.as_deref(),
+        Some("its jobs could not be listed: forbidden")
+    );
+    press(cx, &t, "escape");
+    right_click(cx, &t, "done").await;
+    cx.run_until_parked();
+    assert_eq!(
+        logs(cx).2.as_deref(),
+        Some("its latest job, done-7, has no pods left")
     );
 
-    // A Job was created: the menu finds it.
+    press(cx, &t, "escape");
     right_click(cx, &t, "nightly").await;
     cx.run_until_parked();
     assert_eq!(logs(cx), ("Logs".into(), true, None));
-    click_entry(cx, &t, 0);
+    click_labelled(cx, &t, "Logs");
     assert_eq!(dock_tab_count(cx, &t), 1);
-    let request = t.workspace.read_with(cx, |ws, cx| {
+    let pin = row_pin(cx, &t, "kind-alpha");
+    let (request, server) = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
-        match dock
-            .tab(dock.active_id().unwrap())
-            .unwrap()
-            .item(cx)
-            .tab_key()
-        {
-            TabKey::Logs(request) => request,
+        let id = dock.active_id().unwrap();
+        let server = dock.tab_cluster(id).and_then(|(c, _)| c.server.clone());
+        match dock.tab(id).unwrap().item(cx).tab_key() {
+            TabKey::Logs(request) => (request, server),
             _ => panic!("not a log tab"),
         }
     });
     assert_eq!(request.cluster, "kind-alpha");
+    assert_eq!(server, pin.server, "pinned to the row's server");
     assert!(!request.previous);
     let flint_core::LogSubject::Workload(target) = request.subject else {
         panic!("a workload tab");
@@ -3252,32 +3394,170 @@ async fn a_cronjob_rows_logs_open_its_latest_jobs_pods(cx: &mut TestAppContext) 
     assert_eq!(target.namespace, "demo");
     assert_eq!(
         target.pods,
-        PodSet::Selector("job-name=nightly-2882".into())
+        PodSet::Selector("batch.kubernetes.io/controller-uid=uid-nightly-2882".into())
     );
 }
 
-// covers #251: the Job's logs go to the cluster the action names, and a name that is not a Job's
-// is refused before it reaches a selector.
+// covers #251: a CronJob's Logs stay on the connection its row was read on. Re-pointed between
+// the menu opening and the click, the entry is disabled and the action refused; the Job found
+// before is not offered on the new connection, which is asked again; and a lookup that never
+// answers fails after its deadline and is asked again by the next menu.
+#[gpui_kit::test]
+async fn cronjob_logs_are_bound_to_the_rows_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let asked = serve_jobs(
+        cx,
+        &[
+            ("nightly", Some(Ok(Some(latest_job("nightly-1", 1))))),
+            ("stuck", None),
+        ],
+    );
+    activate(cx, &t, "kind-alpha").await;
+    open_list(
+        cx,
+        &t,
+        cronjobs_entry(),
+        cronjobs(&["nightly", "stuck"]),
+        "nightly",
+    )
+    .await;
+    let pin = row_pin(cx, &t, "kind-alpha");
+    right_click(cx, &t, "nightly").await;
+    cx.run_until_parked();
+    assert_eq!(menu_entry(cx, &t, "Logs").1, true);
+    repoint_alpha(cx, &t, MOVED);
+    let (_, enabled, why) = menu_entry(cx, &t, "Logs");
+    assert!(!enabled);
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("has changed since this row was read")),
+        "{why:?}"
+    );
+    click_labelled(cx, &t, "Logs");
+    assert_eq!(dock_tab_count(cx, &t), 0);
+    dispatch(cx, &t, "row::OpenJobLogs", job_logs_of("nightly-1", &pin)).unwrap();
+    assert_eq!(
+        dock_tab_count(cx, &t),
+        0,
+        "nothing opens on the other server"
+    );
+    let why = refusal(cx, &t).unwrap_or_default();
+    assert!(why.contains("has changed since this row was read"), "{why}");
+    press(cx, &t, "escape");
+
+    // On the new connection the Job is looked up again before it is offered.
+    let lookups = asked.borrow().len();
+    right_click(cx, &t, "nightly").await;
+    assert_eq!(asked.borrow().len(), lookups + 1, "asked again");
+    cx.run_until_parked();
+    assert_eq!(menu_entry(cx, &t, "Logs").1, true);
+    press(cx, &t, "escape");
+
+    // A lookup that never answers fails at its deadline; the next menu asks again.
+    right_click(cx, &t, "stuck").await;
+    cx.run_until_parked();
+    assert_eq!(
+        menu_entry(cx, &t, "Logs").2.as_deref(),
+        Some("looking for its latest job")
+    );
+    cx.executor()
+        .advance_clock(crate::ui::detail::JOB_LOOKUP_DEADLINE);
+    draw(cx, &t);
+    assert_eq!(
+        menu_entry(cx, &t, "Logs").2.as_deref(),
+        Some("its jobs could not be listed: the lookup took too long")
+    );
+    press(cx, &t, "escape");
+    let lookups = asked.borrow().len();
+    right_click(cx, &t, "stuck").await;
+    assert_eq!(asked.borrow().len(), lookups + 1, "asked again");
+}
+
+// covers #251: the Job's logs take only Kubernetes names, a UID and the Job controller's UID
+// labels, which go into a selector; and nothing opens on a cluster that is not connected.
 #[gpui_kit::test]
 async fn job_logs_stay_on_their_cluster_and_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     activate(cx, &t, "kind-alpha").await;
+    let pin = row_pin(cx, &t, "kind-alpha");
     for job in ["", "a,b", "a=b", "A", "a b"] {
-        let bad = json!({"cluster": "kind-alpha", "namespace": "demo", "job": job});
         assert!(
-            dispatch(cx, &t, "row::OpenJobLogs", bad).is_err(),
+            dispatch(cx, &t, "row::OpenJobLogs", job_logs_of(job, &pin)).is_err(),
             "{job:?}"
         );
     }
+    let mut label = job_logs_of("nightly-1", &pin);
+    label["uid_label"] = json!("app");
+    assert!(dispatch(cx, &t, "row::OpenJobLogs", label).is_err());
+    let mut uid = job_logs_of("nightly-1", &pin);
+    uid["job_uid"] = json!("a,b");
+    assert!(dispatch(cx, &t, "row::OpenJobLogs", uid).is_err());
     // A cluster that is not connected: nothing opens, and the refusal says so.
+    let mut beta = job_logs_of("nightly-1", &pin);
+    beta["cluster"] = json!("kind-beta");
+    dispatch(cx, &t, "row::OpenJobLogs", beta).unwrap();
+    assert_eq!(dock_tab_count(cx, &t), 0);
+    assert!(refusal(cx, &t).is_some());
+}
+
+// covers #251: a cluster set's rows do not show pods (the list is the set's, not the member's),
+// and a Job's logs on a member open only on the server it was admitted on.
+#[gpui_kit::test]
+async fn set_rows_refuse_show_pods_and_other_servers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+    let pin = row_pin(cx, &t, "kind-alpha");
+    let asked = pods.asked();
+    assert!(dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).is_err());
+    assert_eq!(pods.asked(), asked, "nothing is read");
+
+    let mut elsewhere = pin.clone();
+    elsewhere.server = Some(MOVED.into());
     dispatch(
         cx,
         &t,
         "row::OpenJobLogs",
-        json!({"cluster": "kind-beta", "namespace": "demo", "job": "nightly-1"}),
+        job_logs_of("nightly-1", &elsewhere),
     )
     .unwrap();
-    assert_eq!(dock_tab_count(cx, &t), 0);
+    assert_eq!(dock_tab_count(cx, &t), 0, "not on another server");
     assert!(refusal(cx, &t).is_some());
+}
+
+// covers #251: an open menu stays on the row it was opened on: once another row is selected
+// (from the keys, say) it closes, rather than offer entries that would act on that row.
+#[gpui_kit::test]
+async fn an_open_menu_closes_when_another_row_is_selected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let _pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(
+        cx,
+        &t,
+        deployments_entry(),
+        deployments(&["db", "web"]),
+        "db",
+    )
+    .await;
+    right_click(cx, &t, "web").await;
+    assert!(menu_open(cx, &t));
+    select_row(cx, &t, "db");
+    assert!(!menu_open(cx, &t), "the menu of web is gone");
 }
