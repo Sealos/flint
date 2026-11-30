@@ -224,6 +224,18 @@ enum MainPanes {
 /// Pane widths are written to `state.toml` once a drag has paused this long.
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(400);
 
+/// How long pane changes pause before they are saved: [`PANE_SAVE_DELAY`], or the test harness's.
+fn pane_save_delay() -> Duration {
+    #[cfg(feature = "automation")]
+    if let Some(ms) = std::env::var(super::automation::PANE_SAVE_DELAY_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    PANE_SAVE_DELAY
+}
+
 /// The most characters the namespace filter's button shows: a longer name ends in an ellipsis.
 const NAMESPACE_LABEL_MAX_CHARS: usize = 18;
 
@@ -413,6 +425,15 @@ impl Workspace {
                 flush.finish().await;
             }
         });
+        // Closing the last window drops the workspace (and with it the 400 ms pane save and the
+        // quit hook above) before the app quits, so the window's release saves what is pending.
+        let on_release = cx.on_release(|this: &mut Self, _| {
+            let changed = this.ui_state.set_panes(this.panes);
+            let pending = this.saving.take().is_some();
+            if let Some(save) = changed.or_else(|| pending.then(|| this.ui_state.snapshot())) {
+                ui_state::save(save);
+            }
+        });
         let namespace_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a namespace by name…"));
         let on_namespace_input = cx.subscribe_in(
@@ -533,6 +554,7 @@ impl Workspace {
                 appearance,
                 on_namespace_input,
                 on_quit,
+                on_release,
                 on_focus_lost,
                 on_dock,
                 on_nav,
@@ -631,7 +653,7 @@ impl Workspace {
     fn save_panes_later(&mut self, cx: &mut Context<Self>) {
         let panes = self.panes;
         self._save_panes = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PANE_SAVE_DELAY).await;
+            cx.background_executor().timer(pane_save_delay()).await;
             let _ = this.update(cx, |this, cx| {
                 let save = this.ui_state.set_panes(panes);
                 this.persist(save, cx);
