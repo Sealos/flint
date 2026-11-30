@@ -71,10 +71,28 @@ pub struct ProblemList {
 /// known controller. They rank by severity and newest known start (unknown starts last), then
 /// by cluster ID, problem kind and group name. The newest problem supplies the row's subject,
 /// summary and reason. Equal starts are resolved by subject identity and reason code.
+///
+/// Each cluster ID must appear in at most one input; a repeated ID would be counted twice and
+/// could appear both in the rows and in `not_covered`. This is checked in debug builds.
+///
+/// [`ProblemOwner`] carries no UID, so two controllers that reuse a name within one namespace
+/// (a CronJob deleted and recreated while the old Jobs still fail) group together.
 pub fn build<'a>(
     inputs: impl IntoIterator<Item = ClusterInput<'a>>,
     now: Timestamp,
 ) -> ProblemList {
+    let inputs: Vec<_> = inputs.into_iter().collect();
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::new();
+            inputs.iter().all(|input| match input {
+                ClusterInput::Covered { cluster, .. } | ClusterInput::NoData { cluster } => {
+                    seen.insert(*cluster)
+                }
+            })
+        },
+        "each cluster ID must appear in at most one input"
+    );
     let mut groups = HashMap::new();
     let mut total_problems = 0;
     let mut covered_clusters = 0;
@@ -275,6 +293,7 @@ mod tests {
         ClusterInput::Covered { cluster, problems }
     }
 
+    // Home and set dashboard: three crashing pods of one Deployment read as one row with a count.
     #[test]
     fn crashing_pods_of_one_deployment_collapse_and_use_the_newest_problem() {
         let mut newest = crashing_pod("dev", "default", "shop-2", Some(80));
@@ -299,6 +318,7 @@ mod tests {
         assert_eq!(row.age, Some(SignedDuration::from_secs(20)));
     }
 
+    // Home: the same app failing in two clusters shows once per cluster.
     #[test]
     fn the_same_owner_in_two_clusters_stays_two_rows() {
         let dev = [crashing_pod("dev", "default", "shop-1", Some(80))];
@@ -310,6 +330,7 @@ mod tests {
         assert_eq!(list.rows[1].cluster, "prod");
     }
 
+    // Home: a down workload is listed above a newer, milder problem.
     #[test]
     fn critical_ranks_above_a_newer_warning() {
         let mut warning = crashing_pod("dev", "default", "shop-1", Some(90));
@@ -323,6 +344,7 @@ mod tests {
         assert_eq!(list.rows[1].severity, ProblemSeverity::Warning);
     }
 
+    // Home: among equally severe problems the newest comes first; unknown ages go last.
     #[test]
     fn newer_groups_rank_first_within_a_severity_and_unknown_starts_rank_last() {
         let problems = [
@@ -340,6 +362,7 @@ mod tests {
         assert_eq!(list.rows[2].reason, None);
     }
 
+    // Home and set dashboard: the list order is stable however the clusters hand over their problems.
     #[test]
     fn equal_ranks_use_kind_and_name_and_keep_namespaces_distinct() {
         let since = Some(80);
@@ -365,6 +388,7 @@ mod tests {
         assert_eq!(list, build([covered("dev", &problems)], at(100)));
     }
 
+    // Home: with many problems the list shows 20 and still reports the full total.
     #[test]
     fn twenty_five_groups_keep_the_twenty_highest_ranked_rows_and_the_total() {
         let problems: Vec<_> = (0..25)
@@ -380,6 +404,7 @@ mod tests {
         assert_eq!(list.rows[19].subject, problems[5].id.subject);
     }
 
+    // Set dashboard: a member without data reads "not covered", never all healthy.
     #[test]
     fn a_cluster_without_data_is_distinct_from_one_with_no_problems() {
         let unavailable = build([ClusterInput::NoData { cluster: "dev" }], at(100));
@@ -395,6 +420,7 @@ mod tests {
         assert_ne!(healthy, no_clusters);
     }
 
+    // Home: a row disappears on the next build once its problem clears.
     #[test]
     fn a_problem_that_clears_drops_its_row_on_the_next_build() {
         let problems = [unready_node("worker", Some(80))];
@@ -406,6 +432,7 @@ mod tests {
         assert_eq!((after.total, after.total_problems), (0, 0));
     }
 
+    // Home: two unready nodes are two rows, not one group.
     #[test]
     fn ownerless_nodes_stay_separate() {
         let problems = [
@@ -422,6 +449,7 @@ mod tests {
         );
     }
 
+    // Set dashboard: pods whose Deployment could not be resolved are not merged under a guess.
     #[test]
     fn pods_with_an_unresolved_owner_stay_separate() {
         let mut problems = [
@@ -446,6 +474,7 @@ mod tests {
         );
     }
 
+    // Home: clock skew never shows a negative age.
     #[test]
     fn a_future_start_has_zero_age() {
         let problems = [unready_node("worker", Some(110))];

@@ -45,8 +45,12 @@ use super::view_state::SettingsState;
 /// The key context of the Settings view, outside any text field.
 pub const SETTINGS_KEYS: &str = "SettingsView && !Input";
 
-/// The key context of a text field in the Settings view.
-pub const SETTINGS_INPUT_KEYS: &str = "SettingsView > Input";
+/// The key context of the open threshold field in the Settings view. Only that field has one, so
+/// the other fields keep the text field's own Escape, which leaves them for the view.
+pub const SETTINGS_INPUT_KEYS: &str = "ThresholdEntry > Input";
+
+/// The element key context [`SETTINGS_INPUT_KEYS`] matches.
+pub const THRESHOLD_ENTRY: &str = "ThresholdEntry";
 
 actions!(
     flint,

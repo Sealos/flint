@@ -278,13 +278,21 @@ impl Workspace {
             .watched
             .into_iter()
             .map(|(cluster, status)| {
-                let server = self
-                    .cluster_summary(&cluster, cx)
-                    .and_then(|summary| summary.info.server.as_deref());
+                let summary = self.cluster_summary(&cluster, cx);
+                let server = summary.and_then(|summary| summary.info.server.as_deref());
+                let now = summary.and_then(|summary| summary.info.grant_server());
+                let route = home::CardRoute {
+                    now: now.as_deref(),
+                    kept: model
+                        .settings
+                        .watched_cluster(&cluster)
+                        .map(|entry| entry.server.as_str()),
+                };
                 let sign_in = home::card_sign_in(
                     &cluster,
                     model.keep_watching(&cluster),
                     server,
+                    route,
                     active == Some(cluster.as_str()) || in_set(&cluster),
                 );
                 WatchedCard {
@@ -472,6 +480,7 @@ impl Workspace {
             &target.server,
             target.definition,
             target.shown,
+            std::time::Instant::now(),
         );
         self.home.sign_in_error = None;
         cx.spawn(async move |ws, cx| {
@@ -550,7 +559,11 @@ impl Workspace {
                     status: home::status_word(watched.status),
                     card: watched.card.map(|card| card.card.description()),
                     version: watched.card.and_then(|card| card.version.clone()),
-                    sign_in: watched.sign_in.is_some(),
+                    sign_in: matches!(watched.sign_in, Some(Ok(_))),
+                    sign_in_disabled: watched
+                        .sign_in
+                        .as_ref()
+                        .and_then(|s| s.as_ref().err().copied()),
                 })
                 .collect(),
             unwatched: view

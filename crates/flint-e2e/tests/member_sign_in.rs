@@ -5,7 +5,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flint_core::Settings;
 use flint_core::handle::{AdmittedMember, Command, MemberStatus};
@@ -131,7 +131,12 @@ impl Fixture {
         let view = self.core.handle.keep_watching().await["b"].clone();
         self.core
             .handle
-            .sign_in_member(&self.member, view.definition, shown(view.shown_sign_in))
+            .sign_in_member(
+                &self.member,
+                view.definition,
+                shown(view.shown_sign_in),
+                Instant::now(),
+            )
             .await
     }
 }
@@ -244,7 +249,13 @@ impl Watched {
         let server = self.b.url();
         self.core
             .handle
-            .sign_in_watched("b", &server, view.definition, shown(view.shown_sign_in))
+            .sign_in_watched(
+                "b",
+                &server,
+                view.definition,
+                shown(view.shown_sign_in),
+                Instant::now(),
+            )
             .await
     }
 }

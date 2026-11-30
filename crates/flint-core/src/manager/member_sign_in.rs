@@ -27,6 +27,38 @@ use crate::keep_watching::{KeepWatching, PluginConsent, SignIn};
 /// one that starts later runs nothing, and the cluster asks for a sign-in again.
 const SIGN_IN_WINDOW: Duration = Duration::from_secs(60);
 
+/// A click made at `clicked`, as the sign-in window counts it, while that window is still open:
+/// never later than now, so a click can't stretch it. `None` once it is [`SIGN_IN_WINDOW`] old.
+fn click_in_time(clicked: Instant) -> Option<Instant> {
+    let asked = clicked.min(Instant::now());
+    (asked.elapsed() < SIGN_IN_WINDOW).then_some(asked)
+}
+
+/// `launch`, the launch check of a sign-in clicked at `asked`, also refused once that click is
+/// [`SIGN_IN_WINDOW`] old: before the files are read, and again after, since reading them may
+/// take a while. Both entry points start their one plugin run under it.
+fn within_window(asked: Instant, launch: SendCheck) -> SendCheck {
+    SendCheck::new(move || {
+        let launch = launch.clone();
+        Box::pin(async move {
+            let too_old = || "its sign-in was asked for too long ago; sign in again".to_owned();
+            if asked.elapsed() >= SIGN_IN_WINDOW {
+                return Err(too_old());
+            }
+            launch.refusal().await?;
+            if asked.elapsed() >= SIGN_IN_WINDOW {
+                return Err(too_old());
+            }
+            Ok(())
+        })
+    })
+}
+
+/// The refusal of a click [`click_in_time`] no longer counts.
+fn click_too_old(id: &str) -> String {
+    format!("\"{id}\": that Sign in was clicked too long ago. Sign in again.")
+}
+
 /// A sign-in the person asked for, until the member's next attempt takes it.
 pub(super) struct PendingSignIn {
     /// Sealed over the plugin definition the view showed, and the program it ran then.
@@ -34,23 +66,28 @@ pub(super) struct PendingSignIn {
     /// The context's whole definition when asked.
     fingerprint: Option<u64>,
     server: ServerIdentity,
-    asked: Instant,
+    /// The click's instant: the sign-in window runs from here.
+    pub(super) asked: Instant,
 }
 
 impl ClusterManager {
     /// Signs member `member` in once, now, if it waits for a sign-in and is still exactly what
     /// the view showed: the member admitted to the open set, on the definition `definition` and,
     /// for an exec plugin, the plugin definition `shown`, both as its
-    /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. Anything else is
-    /// refused and runs nothing.
+    /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. The sign-in window runs
+    /// from `clicked`, the click's instant. Anything else is refused and runs nothing.
     pub(super) fn sign_in_member(
         &mut self,
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
+        clicked: Instant,
     ) -> Result<(), String> {
         let id = member.context();
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
+        let Some(asked) = click_in_time(clicked) else {
+            return Err(click_too_old(id));
+        };
         if let Some(why) = self.member_changed(member) {
             return Err(why);
         }
@@ -82,7 +119,7 @@ impl ClusterManager {
                         consent: Arc::new(consent),
                         fingerprint,
                         server: ServerIdentity::new(member.server()),
-                        asked: Instant::now(),
+                        asked,
                     },
                 );
             }
@@ -150,8 +187,9 @@ impl ClusterManager {
     /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. Its kept connection
     /// starts at once, with access for that one start of the plugin
     /// ([`Self::start_kept_once`]). `revoked` is the count of `id`'s ended grants at the click:
-    /// a stop or disconnect since refuses it. Anything else is refused and runs nothing. A
-    /// member of the open set signs in from the set view ([`Self::sign_in_member`]).
+    /// a stop or disconnect since refuses it. The sign-in window runs from `clicked`, the click's
+    /// instant. Anything else is refused and runs nothing. A member of the open set signs in from
+    /// the set view ([`Self::sign_in_member`]).
     pub(super) fn sign_in_watched(
         &mut self,
         id: &str,
@@ -159,8 +197,12 @@ impl ClusterManager {
         definition: Option<u64>,
         shown: Option<u64>,
         revoked: u64,
+        clicked: Instant,
     ) -> Result<(), String> {
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
+        let Some(asked) = click_in_time(clicked) else {
+            return Err(click_too_old(id));
+        };
         let Some(slot) = self.cluster(id) else {
             return Err(format!("cluster \"{id}\" no longer exists"));
         };
@@ -217,7 +259,7 @@ impl ClusterManager {
             }
             SignIn::Unknown => return Err(format!("\"{id}\" has a user Flint can't read.")),
         };
-        if !self.start_kept_once(id, consent, Instant::now(), revoked) {
+        if !self.start_kept_once(id, consent, asked, revoked) {
             return Err(format!("\"{id}\" can't sign in now."));
         }
         Ok(())
@@ -226,7 +268,7 @@ impl ClusterManager {
     /// Starts `id`'s kept connection under `consent`, the seal of a click at `asked`, with access
     /// for one start of its plugin and no input ([`CredentialAccess::signed_in_once`]). Right
     /// before the plugin starts, the click must be under [`SIGN_IN_WINDOW`] old and the files as
-    /// they are then must still define what it sealed ([`Self::launch_check`]). A second start is
+    /// they are then must still define what it sealed ([`within_window`]). A second start is
     /// refused and stops the feed as a failure ([`Self::kept_failed`]), so nothing retries it and
     /// the cluster waits for a sign-in again. Returns whether the feed started: nothing starts
     /// for a cluster whose kept feed may not run now.
@@ -241,21 +283,7 @@ impl ClusterManager {
             return false;
         }
         let consent = Arc::new(consent);
-        let launch = self.launch_check(id, Arc::clone(&consent));
-        let verify = SendCheck::new(move || {
-            let launch = launch.clone();
-            Box::pin(async move {
-                if asked.elapsed() >= SIGN_IN_WINDOW {
-                    return Err("its sign-in was asked for too long ago; sign in again".to_owned());
-                }
-                launch.refusal().await?;
-                // Reading the files may take a while: still in time once they are read.
-                if asked.elapsed() >= SIGN_IN_WINDOW {
-                    return Err("its sign-in was asked for too long ago; sign in again".to_owned());
-                }
-                Ok(())
-            })
-        });
+        let verify = within_window(asked, self.launch_check(id, Arc::clone(&consent)));
         let attempt = self.next_kept_attempt();
         let spent = self.internal_tx.clone();
         let cluster = id.to_owned();
@@ -308,17 +336,24 @@ impl ClusterManager {
                 SignIn::Plugin(definition) if pending.consent.holds(definition)
             );
         if !in_time || !holds {
-            let why = if holds {
-                format!("\"{id}\" did not start its sign-in in time. Sign in again.")
+            if holds {
+                // A member with standing keep-watching consent signs in under it instead
+                // (`request_member_attempt`): nothing to sign in again.
+                if self.member_consent(id).is_none() {
+                    self.emit(Event::Error(format!(
+                        "\"{id}\" did not start its sign-in in time. Sign in again."
+                    )));
+                }
             } else {
-                format!("\"{id}\" changed before its sign-in started. Sign in again.")
-            };
-            self.emit(Event::Error(why));
+                self.emit(Event::Error(format!(
+                    "\"{id}\" changed before its sign-in started. Sign in again."
+                )));
+            }
             return None;
         }
         // The launch check reads the files again right before the program starts, as a
-        // background sign-in's does.
-        let check = self.launch_check(id, pending.consent);
+        // background sign-in's does, and the click must still be in its window then.
+        let check = within_window(pending.asked, self.launch_check(id, pending.consent));
         let spent = self.internal_tx.clone();
         let grants = self.kept_grants();
         let cluster = id.to_owned();

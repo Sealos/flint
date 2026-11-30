@@ -2,8 +2,9 @@
 //! entry, cards only for the clusters kept watching, and the active cluster kept meanwhile.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching, WatchedCluster};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
@@ -261,9 +262,30 @@ fn plugin_view(status: KeepWatching, sign_in: BackgroundSignIn) -> KeepWatchView
     }
 }
 
+/// `kind-beta` kept watching with `view`, its Keep Watching turned on for the route it has now.
 fn keep_watching_beta(cx: &mut TestAppContext, t: &TestWorkspace, view: KeepWatchView) {
+    let route = t.model.read_with(cx, |model, _| {
+        let beta = model.clusters.iter().find(|c| c.info.name == "kind-beta");
+        beta.and_then(|c| c.info.grant_server()).expect("a server")
+    });
+    keep_watching_beta_on(cx, t, view, &route);
+}
+
+/// `kind-beta` kept watching with `view`, its Keep Watching turned on for `route`.
+fn keep_watching_beta_on(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: KeepWatchView,
+    route: &str,
+) {
     let views = BTreeMap::from([("kind-beta".to_owned(), view)]);
     t.model.update(cx, |model, cx| {
+        let mut settings = (*model.settings).clone();
+        settings.watched_clusters = vec![WatchedCluster {
+            context: "kind-beta".to_owned(),
+            server: route.to_owned(),
+        }];
+        model.settings = Arc::new(settings);
         model.set_keep_watching_for_test(views);
         cx.notify();
     });
@@ -312,6 +334,30 @@ async fn only_an_exec_plugin_card_needing_a_sign_in_offers_sign_in(cx: &mut Test
         assert_eq!(shown(cx, &t, "home-sign-in-kind-beta"), offered);
         assert!(shown(cx, &t, "home-open-kind-beta"), "Open stays");
     }
+}
+
+// A card whose cluster's server or proxy changed since Keep Watching was turned on shows its Sign
+// in disabled, saying why: the core would refuse the click.
+#[gpui_kit::test]
+async fn a_card_whose_route_changed_disables_sign_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching_beta_on(
+        cx,
+        &t,
+        plugin_view(KeepWatching::NeedsConfirming, BackgroundSignIn::Off),
+        "https://moved.example:6443",
+    );
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+
+    let Main::Home { watched, .. } = state(cx, &t).main else {
+        panic!("not the home screen");
+    };
+    let card = watched.iter().find(|c| c.cluster == "kind-beta").unwrap();
+    assert!(!card.sign_in, "not offered");
+    assert_eq!(card.sign_in_disabled, Some(crate::ui::home::ROUTE_CHANGED));
+    assert!(shown(cx, &t, "home-sign-in-kind-beta"), "shown disabled");
 }
 
 // The card's Sign in is a button: Down reaches it as the card's other buttons, and Enter sends
