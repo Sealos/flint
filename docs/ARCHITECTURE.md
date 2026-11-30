@@ -1258,8 +1258,9 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   (`ContextPin::same_definition_on_any_route` and the definition revision), and only through the gate a new forward
   takes on the new route; otherwise, or when its cluster does not come back before the report, it ends saying why.
   A forward on a running set's member ends if its route moved. One on a cluster kept watching but not selected
-  connects that cluster's slot again in the background, as its kept feed reads only: a plugin runs there only under
-  the cluster's background sign-in consent. An attempt already running when the setting changes
+  that is not in the running set connects that cluster's slot again in the background, as its kept feed reads only,
+  with no sign-in program: one whose cluster signs in through a command ends, saying to select it and start the
+  forward again. An attempt already running when the setting changes
   goes on under the
   setting of its load (`connection::proxy::pinned_to`), plugin environment included, and its result is dropped with
   its slot; background sign-in consent holds only on the route keep watching was turned on for. The caller gets the
