@@ -313,8 +313,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Jump to Newest Line) follows again; while it does not follow, the toolbar says "Not following" beside Jump. The tab
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
-  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server) with the
-  server's text under them; an unreachable node is told apart from an unreachable API server. Once a stream has
+  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
+  reveals the full error with credentials hidden, and Copy error copies it. A permission refusal offers Copy error
+  instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
   stays one row in a narrow dock (the toggles and Save move into a "⋯" menu), and one notice line at a time shows
@@ -334,11 +335,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cmd-V (Ctrl-Shift-C and Ctrl-Shift-V on Linux) copy the mouse selection and paste. The wheel scrolls back through
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
-  in this pod." or "Flint couldn't sign in to the cluster.", then what the server said in full), and the output
-  stays readable and copyable until I close the tab; Restart shell (Cmd-R; Ctrl+Shift+R on Linux) starts a new shell
-  in a tab beside it. The tab and its toolbar name the cluster the shell runs on, and two clusters never read the
-  same. Pasting several lines into a shell that would run each one as it arrives asks first, and a huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why.
+  in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
+  hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
+  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
+  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
+  API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
@@ -352,9 +354,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
   and loses any unapplied YAML edit. Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. With many tabs, the tab I open or show stays in view, also when the window is resized, and the tab list
-  (Shift-Cmd-J, or the button at the strip's end) shows every tab with its cluster and status. Opening the same logs
-  or shell again shows its tab while it runs; once it ended or failed, a fresh tab opens beside it, and Reconnect
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
+  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
+  strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
+  Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens beside it, and Reconnect
   (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's output. An empty dock says
   how to open logs or a shell. Log tabs share one memory budget (`log_total_mib`): over it, the tabs I looked at least
   recently drop their oldest lines first, never the one shown, keep streaming, and say "Older lines dropped to save
@@ -381,8 +385,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open logs for a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job (Logs on its row or in its detail
   pane, or Cmd-L), or for a label selector (Open Logs by Label Selector in the palette, which asks for the namespace
   and then the selector).
-- **Then** one tab, titled with the kind and name, shows the lines of every pod and container merged in arrival order, each prefixed with its pod (the
-  part of its name that tells it from the others, and its container when it has several) in a colour of its own; the
+- **Then** one tab, titled `Deployment/web` for a workload or `-l app=web` for a selector, shows the lines of every
+  matching pod and container merged in arrival order. If a container was named, the title adds it as ` · app`.
+  Each line is prefixed with the part of the pod's name that tells it from the others, and its container when it
+  has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
   live, failed or over the limit. Search, severity, timestamps and selection work as for one pod.

@@ -57,11 +57,12 @@ use super::confirm::{self, DialogText};
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
-use super::notice::notice;
+use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
 use super::registry::{
     self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
     RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
-    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    ToggleLogErrorDetails, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -137,6 +138,7 @@ pub struct LogView {
     session: LogSession,
     /// The snapshot drawn. The list has exactly one item per line in it.
     snapshot: Arc<LogSnapshot>,
+    show_error_details: bool,
     /// Why Reconnect cannot run now (`Workspace::sessions_blocked`): disabled, saying so.
     reconnect_blocked: Option<String>,
     list: ListState,
@@ -239,16 +241,22 @@ impl LogView {
         }
     }
 
-    /// What an ended or failed tab offers beside its error: copy it, and open the stream again.
+    /// What an ended or failed tab offers beside its headline.
     fn error_controls(&self) -> Option<Div> {
-        let copy = self.error_text().is_some();
+        let copy = self.has_error();
         let reconnect = self.can_restart();
         (copy || reconnect).then(|| {
             h_flex()
                 .flex_none()
                 .gap_1()
                 .when(copy, |el| {
-                    el.child(super::theme::copy_error_button("log-copy-error"))
+                    el.child(details_button(
+                        "log-toggle-details",
+                        self.show_error_details,
+                        self.focus.clone(),
+                        ToggleLogErrorDetails,
+                    ))
+                    .child(theme::copy_error_button("log-copy-error"))
                 })
                 .when(reconnect, |el| el.child(self.reconnect_button()))
         })
@@ -257,21 +265,15 @@ impl LogView {
     /// Reconnect Logs, in an ended or failed tab's banner. Disabled, saying why, while the
     /// tab's cluster takes no new sessions.
     fn reconnect_button(&self) -> Button {
-        let button = Button::new("log-reconnect")
-            .xsmall()
-            .label(log_model::reconnect_label(
-                &self.snapshot.state,
-                !self.is_workload(),
-            ))
+        let button = theme::retry_button("log-reconnect", ReconnectLogs)
+            .label("Reconnect")
             .tab_stop(false);
         match &self.reconnect_blocked {
             Some(why) => button.disabled(true).tooltip(why.clone()),
-            None => button
-                .tooltip(format!(
-                    "Open the logs again in a new tab beside this one ({})",
-                    registry::key_hint("secondary-r")
-                ))
-                .on_click(registry::on_click(ReconnectLogs)),
+            None => button.tooltip(format!(
+                "Open the logs again in a new tab beside this one ({})",
+                registry::key_hint("secondary-r")
+            )),
         }
     }
 
@@ -348,6 +350,7 @@ impl LogView {
             server,
             core,
             session,
+            show_error_details: false,
             snapshot: Arc::new(LogSnapshot {
                 lines: Default::default(),
                 ..(*snapshot).clone()
@@ -572,6 +575,9 @@ impl LogView {
                 }
             }
             ListChange::Reset(count) => self.list.reset(count),
+        }
+        if self.show_error_details && self.snapshot.state != snapshot.state {
+            self.show_error_details = false;
         }
         let previous = std::mem::replace(&mut self.snapshot, snapshot);
         if previous.lines.first_id() < self.snapshot.lines.first_id() {
@@ -1074,8 +1080,11 @@ impl LogView {
         }
     }
 
-    /// The error a failed session ended with, as the server said it: the banner and the empty
-    /// state word it in plain, and this is all of it.
+    fn has_error(&self) -> bool {
+        matches!(self.snapshot.state, LogState::Ended { error: Some(_), .. })
+    }
+
+    /// The full error a failed session ended with, with credentials hidden.
     pub(super) fn error_text(&self) -> Option<String> {
         match &self.snapshot.state {
             LogState::Ended { error, .. } => error
@@ -1083,6 +1092,14 @@ impl LogView {
                 .map(flint_core::redact::hide_server_credentials),
             _ => None,
         }
+    }
+
+    fn expanded_error_detail(&self, theme: &Theme) -> Option<impl IntoElement> {
+        if !self.show_error_details {
+            return None;
+        }
+        self.error_text()
+            .map(|text| error_detail("log-ended-detail", text, theme.muted_foreground))
     }
 
     /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
@@ -1958,8 +1975,8 @@ impl LogView {
         )
     }
 
-    /// An ended session's error, over lines it read: what it means in plain words, and the
-    /// server's text under it, wrapped. (Without lines, the empty state says it.)
+    /// An ended session's headline over the lines it read, with its error in a disclosure.
+    /// The empty state uses the same controls when there are no lines.
     fn render_banner(&self, theme: &Theme) -> Option<AnyElement> {
         let LogState::Ended {
             error,
@@ -1976,59 +1993,27 @@ impl LogView {
         {
             return None;
         }
-        let (color, headline, detail) = match (error, self.snapshot.state.previous_not_available())
-        {
-            (_, Some(said)) => (
-                theme.warning,
-                log_model::PREVIOUS_NOT_AVAILABLE.to_owned(),
-                Some(said.to_owned()),
-            ),
+        let (color, headline) = match (error, self.snapshot.state.previous_not_available()) {
+            (_, Some(_)) => (theme.warning, log_model::PREVIOUS_NOT_AVAILABLE.to_owned()),
             (Some(error), None) => {
                 let explained = log_model::explain(error, *hop, !self.is_workload());
                 (
                     theme.danger,
                     format!("The stream ended. {}", explained.headline),
-                    explained.detail,
                 )
             }
-            (None, None) => (theme.muted_foreground, "The stream ended.".to_owned(), None),
+            (None, None) => (theme.muted_foreground, "The stream ended.".to_owned()),
         };
         Some(
-            h_flex()
-                .id("log-ended")
-                .px_3()
-                .py_1()
-                .gap_2()
-                .items_start()
-                .flex_none()
-                .text_xs()
-                .bg(color.opacity(0.08))
-                .border_b_1()
-                .border_color(color.opacity(0.3))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_color(color)
-                                .child(headline.clone())
-                                .test_text(headline),
-                        )
-                        .when_some(detail, |el, detail| {
-                            el.child(
-                                div()
-                                    .id("log-ended-detail")
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail)
-                                    .test_support(),
-                            )
-                        }),
-                )
-                .children(self.error_controls())
-                .test_support()
-                .into_any_element(),
+            notice_with_disclosure(
+                "log-ended",
+                headline,
+                self.expanded_error_detail(theme),
+                color,
+                div().children(self.error_controls()),
+            )
+            .test_support()
+            .into_any_element(),
         )
     }
 
@@ -2089,18 +2074,15 @@ impl LogView {
                 hop,
                 ..
             } => match state.previous_not_available() {
-                Some(kubelet) => (
+                Some(_) => (
                     false,
                     theme.warning,
                     log_model::PREVIOUS_NOT_AVAILABLE.to_owned(),
-                    Some(format!(
-                        "The container may still be restarting. {} said: {kubelet}",
-                        log_model::previous_speaker(kubelet)
-                    )),
+                    None,
                 ),
                 None => {
                     let explained = log_model::explain(e, *hop, pod);
-                    (false, theme.danger, explained.headline, explained.detail)
+                    (false, theme.danger, explained.headline, None)
                 }
             },
             // The log was read; the pod just logged nothing before it was deleted.
@@ -2116,14 +2098,14 @@ impl LogView {
         };
         // The tab is empty because its lines were given back, not because the pod logged none.
         let (text, detail) = if log_model::all_lines_dropped(&self.snapshot) {
-            let failed = matches!(&self.snapshot.state, LogState::Ended { error: Some(_), .. });
-            log_model::with_lines_dropped(text, detail, failed)
+            log_model::with_lines_dropped(text, detail, self.has_error())
         } else {
             (text, detail)
         };
         v_flex()
             .id("log-empty")
             .flex_1()
+            .min_h_0()
             .items_center()
             .justify_center()
             .gap_1()
@@ -2149,6 +2131,15 @@ impl LogView {
                 )
             })
             .children(self.error_controls())
+            .children(self.expanded_error_detail(theme).map(|detail| {
+                div()
+                    .id("log-error-scroll")
+                    .max_w(px(640.))
+                    .max_h(relative(0.5))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .child(detail)
+            }))
             .test_support()
             .into_any_element()
     }
@@ -2249,6 +2240,10 @@ impl DockItem for LogView {
         TabKey::Logs(self.request.clone())
     }
 
+    fn tab_kind(&self) -> Option<(IconName, &'static str)> {
+        Some((IconName::FileText, "Logs"))
+    }
+
     fn tab_title(&self) -> SharedString {
         log_model::tab_title(&self.request.subject, self.request.previous).into()
     }
@@ -2294,9 +2289,8 @@ impl DockItem for LogView {
         self.focus.clone()
     }
 
-    /// Not a deleted pod's: there is nothing to reconnect to.
     fn can_restart(&self) -> bool {
-        log_model::can_reconnect(&self.snapshot.state)
+        log_model::can_reconnect(&self.snapshot.state, !self.is_workload())
     }
 }
 

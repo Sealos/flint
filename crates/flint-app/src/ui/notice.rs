@@ -3,10 +3,13 @@
 
 // module-tests: list_tests.rs (the Reconnecting and Failed view tests render these banners)
 
-use gpui_kit::base::TestTextExt as _;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
+use super::registry;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 /// The most lines a notice or a caption wraps to: enough for a server's sentence in a narrow
@@ -54,10 +57,7 @@ fn with_control(text: impl IntoElement, control: impl IntoElement) -> Div {
         .child(div().flex_none().child(control))
 }
 
-/// A tinted strip in `color` with a plain `headline` and, under it, `detail` (what a server
-/// said) in full, wrapping as long as its share of the pane allows and scrolling past that: a
-/// long RBAC message keeps its user, verb and namespace readable in a narrow pane. `control`
-/// (a button) sits at its end.
+/// A tinted strip with a headline and a second line, with a control at its end.
 pub fn notice_detail(
     id: impl Into<ElementId>,
     headline: impl Into<SharedString>,
@@ -66,7 +66,6 @@ pub fn notice_detail(
     muted: Hsla,
     control: impl IntoElement,
 ) -> Stateful<Div> {
-    let (headline, detail): (SharedString, SharedString) = (headline.into(), detail.into());
     strip(id, color, TWO_LINE_HEIGHT).child(with_control(
         div()
             .flex_1()
@@ -74,20 +73,68 @@ pub fn notice_detail(
             .flex()
             .flex_col()
             .gap_0p5()
-            .child(
-                div()
-                    .text_color(color)
-                    .child(headline.clone())
-                    .test_text(headline),
-            )
-            .child(
-                div()
-                    .text_color(muted)
-                    .child(detail.clone())
-                    .test_text(detail),
-            ),
+            .child(notice_text(headline, color))
+            .child(notice_text(detail, muted)),
         control,
     ))
+}
+
+/// A tinted strip with a headline and controls, and the expanded detail beneath them.
+/// The detail wraps in full and scrolls when it exceeds the strip's share of the pane.
+pub fn notice_with_disclosure(
+    id: impl Into<ElementId>,
+    headline: impl Into<SharedString>,
+    detail: Option<impl IntoElement>,
+    color: Hsla,
+    control: impl IntoElement,
+) -> Stateful<Div> {
+    let least = if detail.is_some() {
+        TWO_LINE_HEIGHT
+    } else {
+        ONE_LINE_HEIGHT
+    };
+    strip(id, color, least)
+        .child(with_control(
+            div().flex_1().min_w_0().child(notice_text(headline, color)),
+            control,
+        ))
+        .children(detail.map(|detail| div().mt_0p5().child(detail)))
+}
+
+fn notice_text(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    let text = text.into();
+    div().text_color(color).child(text.clone()).test_text(text)
+}
+
+/// The expanded error text, with wrapping and the full message available to read.
+pub fn error_detail(
+    id: impl Into<ElementId>,
+    detail: impl Into<SharedString>,
+    muted: Hsla,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .min_w_0()
+        .child(notice_text(detail, muted))
+        .test_support()
+}
+
+/// Shows or hides the error details in the tab that owns this control.
+pub fn details_button(
+    id: impl Into<ElementId>,
+    shown: bool,
+    focus: FocusHandle,
+    action: impl Action,
+) -> Button {
+    Button::new(id)
+        .label(if shown {
+            "Hide details"
+        } else {
+            "Show details"
+        })
+        .xsmall()
+        .ghost()
+        .on_click(registry::on_click_in(focus, action))
 }
 
 /// A tinted strip in `color` with `text` wrapped to at most [`MAX_NOTICE_LINES`] lines; the

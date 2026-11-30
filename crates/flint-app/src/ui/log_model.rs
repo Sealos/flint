@@ -133,16 +133,6 @@ pub fn day_separator<'a>(
     }
 }
 
-/// Who said why a previous instance's log is not available: the API server, when it found no
-/// previous terminated container, else the kubelet (its one-line answer instead of the log).
-pub fn previous_speaker(detail: &str) -> &'static str {
-    if detail.contains("previous terminated container") {
-        "The API server"
-    } else {
-        "The kubelet"
-    }
-}
-
 /// The time zone timestamps show in, and its name for the toolbar: the system's, or UTC said as
 /// such when the system's cannot be read.
 pub fn system_zone() -> (TimeZone, String) {
@@ -747,27 +737,26 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
     Explained {
         short,
         headline: headline.to_owned(),
-        detail: Some(error.to_owned()),
+        detail: Some(flint_core::redact::hide_server_credentials(error)),
     }
 }
 
-/// Whether a session in `state` can be opened again: it ended and its pod is not deleted.
-pub fn can_reconnect(state: &LogState) -> bool {
+/// Whether an ended session can be opened again with its pod and permissions as they are.
+pub fn can_reconnect(state: &LogState, pod: bool) -> bool {
     matches!(state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+        && !reconnect_is_pointless(state, pod)
 }
 
-/// The label of the button that opens the session again. After a permission refusal it is "Try
-/// again" (it fails the same way until the permission is granted, but the tab is never a dead
-/// end); a sign-in problem and any other error keep "Reconnect".
-pub fn reconnect_label(state: &LogState, pod: bool) -> &'static str {
-    match state {
+/// Whether opening the session again would fail until the cluster grants permission.
+pub fn reconnect_is_pointless(state: &LogState, pod: bool) -> bool {
+    matches!(
+        state,
         LogState::Ended {
             error: Some(error),
             hop,
             ..
-        } if explain(error, *hop, pod).short == "no permission" => "Try again",
-        _ => "Reconnect",
-    }
+        } if explain(error, *hop, pod).short == "no permission"
+    )
 }
 
 /// What the status line says: a few words in a tone, and the full story for its tooltip.
@@ -801,7 +790,7 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
             tone: Tone::Warning,
             text: BACK_OFF.to_owned(),
             tooltip: Some(match error {
-                Some(e) => format!("The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.\n{e}"),
+                Some(e) => format!("The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.\n{}", flint_core::redact::hide_server_credentials(e)),
                 None => "The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.".to_owned(),
             }),
         },
@@ -816,7 +805,7 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
                 StatusText {
                     tone: Tone::Warning,
                     text: match ex.short {
-                        "error" => format!("Reconnecting (attempt {attempt}) · {}", gist(e)),
+                        "error" => format!("Reconnecting (attempt {attempt}) · {}", gist(ex.detail.as_deref().unwrap_or_default())),
                         short => format!("Reconnecting (attempt {attempt}) · {short}"),
                     },
                     tooltip: Some(tooltip),
@@ -825,19 +814,18 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
             None => status(Tone::Warning, &format!("Reconnecting (attempt {attempt})")),
         },
         LogState::Ended { .. } if state.previous_not_available().is_some() => {
-            let kubelet = state.previous_not_available().unwrap_or_default();
             StatusText {
                 tone: Tone::Warning,
                 text: "Ended · not available".to_owned(),
-                tooltip: Some(format!("{PREVIOUS_NOT_AVAILABLE}\n{kubelet}")),
+                tooltip: Some(PREVIOUS_NOT_AVAILABLE.to_owned()),
             }
         }
         LogState::Ended { error: Some(e), hop, .. } => {
-            let (ex, tooltip) = explained(e, *hop);
+            let ex = explain(e, *hop, pod);
             StatusText {
                 tone: Tone::Danger,
                 text: format!("Ended · {}", ex.short),
-                tooltip: Some(tooltip),
+                tooltip: Some(ex.headline),
             }
         }
         // An ordinary end, not a failure: the pod went after everything it logged was read.
@@ -1453,12 +1441,11 @@ fn subject_name(subject: &LogSubject) -> (String, Option<&str>) {
 /// terminated instance.
 pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
     let (name, container) = match subject {
-        // `web (Deployment)`: the name first, as for a pod; the kind after it.
         LogSubject::Workload(WorkloadTarget {
             pods: PodSet::Workload { kind, name },
             container,
             ..
-        }) => (format!("{name} ({})", kind.name()), container.as_deref()),
+        }) => (format!("{}/{name}", kind.name()), container.as_deref()),
         _ => subject_name(subject),
     };
     let mut title = match container {
@@ -1972,30 +1959,36 @@ mod tests {
         assert_eq!(thousands(1_000), "1,000");
     }
 
-    // covers UP-40: an ended tab can always be opened again; after a 403 the button says "Try
-    // again", after a 401 or any other error it says "Reconnect".
+    // covers UP-40: an ended session can be reconnected unless its pod was deleted or the
+    // server refused permission to read logs.
     #[test]
-    fn an_ended_tab_always_offers_a_way_out() {
+    fn reconnecting_requires_a_pod_and_permission() {
         let ended = |error: Option<&str>, pod_deleted| LogState::Ended {
             hop: Default::default(),
             error: error.map(str::to_owned),
             pod_deleted,
         };
-        assert!(can_reconnect(&ended(None, false)));
-        assert!(can_reconnect(&ended(
-            Some("Forbidden: pods is forbidden"),
-            false
-        )));
-        assert!(!can_reconnect(&ended(None, true)));
-        assert!(!can_reconnect(&LogState::Streaming));
-        let label = |error: Option<&str>| reconnect_label(&ended(error, false), true);
-        assert_eq!(label(Some("Forbidden: pods is forbidden")), "Try again");
-        assert_eq!(
-            label(Some("Unauthorized: the server rejected the credentials")),
-            "Reconnect"
-        );
-        assert_eq!(label(Some("EOF")), "Reconnect");
-        assert_eq!(label(None), "Reconnect");
+        for pod in [true, false] {
+            for error in [
+                "Forbidden: pods is forbidden",
+                "the API server denied access (403 Forbidden)",
+            ] {
+                let state = ended(Some(error), false);
+                assert!(reconnect_is_pointless(&state, pod));
+                assert!(!can_reconnect(&state, pod));
+            }
+            for error in [
+                Some("Unauthorized: the server rejected the credentials"),
+                Some("EOF"),
+                None,
+            ] {
+                let state = ended(error, false);
+                assert!(!reconnect_is_pointless(&state, pod));
+                assert!(can_reconnect(&state, pod));
+            }
+            assert!(!can_reconnect(&ended(None, true), pod));
+            assert!(!can_reconnect(&LogState::Streaming, pod));
+        }
     }
 
     // covers UP-40: a 403 or an unreachable server is said in plain words, once, with the
@@ -2156,17 +2149,6 @@ mod tests {
         assert_eq!(
             sep(&[&summer], &winter, &rome).as_deref(),
             Some("Sunday 25 October 2026 · CET (UTC+01:00)")
-        );
-        // Who said the previous instance's log is not available.
-        assert_eq!(
-            previous_speaker(
-                "BadRequest: previous terminated container \"app\" in pod \"p\" not found"
-            ),
-            "The API server"
-        );
-        assert_eq!(
-            previous_speaker("unable to retrieve container logs for containerd://c54f"),
-            "The kubelet"
         );
     }
 
@@ -2510,12 +2492,28 @@ mod tests {
             },
             container: None,
         });
-        assert_eq!(tab_title(&workload, false), "web (Deployment)");
+        assert_eq!(tab_title(&workload, false), "Deployment/web");
         assert_eq!(suggested_file_name(&workload, false), "deployment_web.log");
+        let LogSubject::Workload(workload) = workload else {
+            unreachable!();
+        };
+        let workload = LogSubject::Workload(WorkloadTarget {
+            container: Some("app".into()),
+            ..workload
+        });
+        assert_eq!(tab_title(&workload, false), "Deployment/web · app");
         let selector = LogSubject::Workload(WorkloadTarget {
             namespace: "demo".into(),
             pods: PodSet::Selector("app=web".into()),
+            container: None,
+        });
+        assert_eq!(tab_title(&selector, false), "-l app=web");
+        let LogSubject::Workload(selector) = selector else {
+            unreachable!();
+        };
+        let selector = LogSubject::Workload(WorkloadTarget {
             container: Some("app".into()),
+            ..selector
         });
         assert_eq!(tab_title(&selector, false), "-l app=web · app");
         assert_eq!(suggested_file_name(&selector, false), "app_web_app.log");

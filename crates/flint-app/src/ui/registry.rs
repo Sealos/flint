@@ -332,7 +332,9 @@ actions!(
         /// Scroll the shell tab to the oldest line kept.
         ScrollToTop,
         /// Scroll the shell tab back to the bottom, where new output appears.
-        ScrollToBottom
+        ScrollToBottom,
+        /// Show or hide the full error text of a failed shell tab.
+        ToggleShellErrorDetails
     ]
 );
 actions!(
@@ -359,6 +361,8 @@ actions!(
 actions!(
     logs,
     [
+        /// Show or hide the full error text of a failed log tab.
+        ToggleLogErrorDetails,
         /// Pause following (new lines are held back), or resume it.
         TogglePause,
         /// Scroll to the newest line and keep following.
@@ -3768,6 +3772,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             .of(C::View, S::Workspace)
             .hidden(),
         // A log tab.
+        Spec::unit::<ToggleLogErrorDetails>(
+            "Toggle Log Error Details",
+            "Show or hide the full error text of a failed log tab.",
+        )
+        .of(C::Logs, S::Logs)
+        .hidden(),
         Spec::unit::<TogglePause>(
             "Toggle Pause",
             "Pause following (new lines are held back), or resume it.",
@@ -3951,6 +3961,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs)
         .hidden(),
         // A shell tab.
+        Spec::unit::<ToggleShellErrorDetails>(
+            "Toggle Shell Error Details",
+            "Show or hide the full error text of a failed shell tab.",
+        )
+        .of(C::Terminal, S::Terminal)
+        .hidden(),
         Spec::unit::<CopyText>(
             "Copy Terminal Selection",
             "Copy the text selected in the shell tab.",
