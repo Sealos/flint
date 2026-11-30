@@ -121,6 +121,16 @@ impl SettingsDraft {
         self.edits.contains_key(field) || self.rejected.contains_key(field)
     }
 
+    /// The edit of `field`, if any.
+    pub fn edit_of(&self, field: &Field) -> Option<&Change> {
+        self.edits.get(field)
+    }
+
+    /// Every edit, in a stable order.
+    pub fn changes(&self) -> impl Iterator<Item = &Change> + '_ {
+        self.edits.values()
+    }
+
     /// Every field with an edit or a rejected value.
     pub fn touched(&self) -> impl Iterator<Item = &Field> + '_ {
         self.edits.keys().chain(self.rejected.keys())

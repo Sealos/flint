@@ -817,8 +817,17 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
   definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits.
-- Tests: e2e (`flint-e2e/tests/keep_watching.rs`).
+  lasts until the app quits. One sign-in that may open a browser runs at a time, ahead of background sign-ins
+  still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
+  cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
+  click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
+  that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
+  the wait runs nothing.
+- Tests: e2e (`flint-e2e/tests/keep_watching.rs`), core (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`,
+  `manager/keep_watching_tests.rs`, `manager/watched_sign_in_tests.rs`), ui
+  (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`,
+  `ui/workspace_sets_tests.rs::a_waiting_members_chip_names_the_sign_in_and_offers_cancel`,
+  `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
 - **Given** desktop notifications turned on (they are off by default and need `Flint.app`), for all clusters or one.
@@ -1067,6 +1076,27 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
   `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
+
+### UP-138 Keep clusters watched from Settings
+- **When** I open Settings > Cluster overrides.
+- **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
+  cluster kept watched has a row. There is no global default: a cluster without a row is off. Changing it waits in
+  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is. A
+  context saved for a server it no longer points to shows Off until turned on again.
+- A cluster the overview's toggle could not turn on now (disconnected, an unreadable kubeconfig, no server) can't be
+  turned on here either, by click, keyboard or action; turning one off always can, and ends what runs under its
+  background sign-in at once, as the toggle does.
+- A Save that would keep more than 32 clusters watched is refused whole, with the same message as the toggle. A
+  cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
+  the kubeconfig files at once.
+- Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
+  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
+  entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
+  (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
+- Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
+  (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 
 ## M6: Install
 

@@ -52,6 +52,7 @@ use super::list::combined::{
     ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
 };
 pub use super::pending_threshold::SetPendingThreshold;
+pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
     AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
@@ -430,6 +431,15 @@ pub struct ExposeToAi {
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleKeepWatching {
+    pub cluster: String,
+}
+
+/// Withdraw a cluster's Sign in while it waits for another sign-in to finish. Nothing runs, and
+/// the cluster asks for a sign-in again. This never lets a sign-in command run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CancelSignIn {
     pub cluster: String,
 }
 
@@ -2218,6 +2228,10 @@ const EDIT_CLUSTER_WATCH_MODE: &[Arg] = &[
         ArgKind::Choice(&["default", "all", "on_view"]),
     ),
 ];
+const EDIT_CLUSTER_KEEP_WATCHING: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg("enabled", "true or false", ArgKind::Bool),
+];
 const RESET_CLUSTER_OVERRIDES: &[Arg] =
     &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const ADD_CLUSTER_OVERRIDE: &[Arg] = &[Arg {
@@ -2758,6 +2772,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             EDIT_CLUSTER_WATCH_MODE,
         )
         .of(C::Flint, S::Settings),
+        Spec::with_args::<EditClusterKeepWatching>(
+            "Edit Cluster Keep Watching…",
+            "Keep one cluster watched in the background, or stop, in the Settings draft. A \
+             cluster whose sign-in runs a command also needs its background sign-in switch.",
+            EDIT_CLUSTER_KEEP_WATCHING,
+        )
+        .of(C::Flint, S::Settings),
         Spec::with_args::<ResetClusterOverrides>(
             "Reset Cluster Overrides…",
             "Clear one cluster's thresholds, alerts and watch mode overrides in the Settings draft.",
@@ -2924,6 +2945,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<CancelSignIn>(
+            "Cancel Waiting Sign-in…",
+            "Withdraw a cluster's sign-in while it waits for another sign-in to finish.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),

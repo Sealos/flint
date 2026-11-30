@@ -182,6 +182,13 @@ pub struct OverrideRowState {
     pub alerts: &'static str,
     /// `default`, `all` or `on_view`.
     pub watch_mode: &'static str,
+    /// Whether it is kept watched in the background, with the draft on top.
+    pub keep_watching: bool,
+    /// Why the last Save left Keep watching off, if it did.
+    pub keep_watching_note: Option<String>,
+    /// While the draft turns it on and its sign-in runs a command: whether its background
+    /// sign-in switch is on. `null` when no switch is shown.
+    pub sign_in_consent: Option<bool>,
 }
 
 /// A value typed that its setting does not accept.
@@ -481,6 +488,8 @@ pub struct ClusterState {
     /// The sidebar's keyboard cursor is on it (shown with the focus ring while the sidebar
     /// has focus).
     pub cursor: bool,
+    /// What its sign-in waits for, if it waits ("waiting for the sign-in of …").
+    pub sign_in_wait: Option<String>,
 }
 
 /// What the main area shows.
@@ -526,6 +535,9 @@ pub struct HomeCardState {
     pub sign_in: bool,
     /// Why its Sign in is shown disabled, if so.
     pub sign_in_disabled: Option<&'static str>,
+    /// What its sign-in waits for, if it waits ("waiting for the sign-in of …"): the card says
+    /// so in place of `status`, with a Cancel in place of its Sign in.
+    pub sign_in_wait: Option<String>,
 }
 
 /// A cluster not kept watching, in the home screen's list.
