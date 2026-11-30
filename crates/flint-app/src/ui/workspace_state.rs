@@ -205,6 +205,7 @@ impl Workspace {
                 .map(|alerts| alerts.0.read(cx).view_state()),
             sets: self.sets_view_state(cx),
             settings: self.settings_view_state(cx),
+            window_move_requests: super::theme::window_move_requests(),
         }
     }
 

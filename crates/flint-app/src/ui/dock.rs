@@ -49,7 +49,7 @@ use super::menu_record;
 use super::port_forward_view::PortForwardsView;
 use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
-    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock,
+    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
 use super::terminal_model::ShellRequest;
 use super::terminal_view::TerminalView;
@@ -121,6 +121,10 @@ impl TabKey {
 /// What the dock needs from a tab's view.
 pub trait DockItem {
     fn tab_key(&self) -> TabKey;
+    /// The icon and spoken name that distinguish session types with the same title.
+    fn tab_kind(&self) -> Option<(IconName, &'static str)> {
+        None
+    }
     fn tab_title(&self) -> SharedString;
     fn tab_tooltip(&self) -> SharedString;
     fn tab_status(&self) -> TabStatus;
@@ -519,6 +523,15 @@ impl Dock {
         }
     }
 
+    /// Shows or hides the full error text of the shown tab, when it has one.
+    fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab().filter(|_| self.visible).cloned() {
+            Some(DockTab::Shell(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            Some(DockTab::Logs(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            _ => {}
+        }
+    }
+
     /// Puts the shown tab's error on the clipboard, saying so in the tab.
     fn copy_error(&mut self, cx: &mut Context<Self>) {
         match self.active_tab().filter(|_| self.visible).cloned() {
@@ -580,8 +593,13 @@ impl Dock {
     #[cfg(test)]
     pub fn full_title(&self, id: u64, cx: &App) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
-        let title = dock_model::copy_title(&tab.tab.item(cx).tab_title(), tab.copy);
-        Some(dock_model::full_title(&title, &tab.cluster))
+        let item = tab.tab.item(cx);
+        let title = dock_model::copy_title(&item.tab_title(), tab.copy);
+        Some(dock_model::full_title(
+            item.tab_kind().map(|(_, kind)| kind),
+            &title,
+            &tab.cluster,
+        ))
     }
 
     /// What the tab list says of tab `id`: its title, its cluster's chip and its status.
@@ -589,6 +607,7 @@ impl Dock {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
+            item.tab_kind().map(|(_, kind)| kind),
             &item.tab_title(),
             tab.copy,
             &self.label(&tab.cluster.context),
@@ -1027,6 +1046,7 @@ impl Dock {
                 None => cx.propagate(),
             })
             .bind::<CopyTabError>(|dock, _, _, cx| dock.copy_error(cx))
+            .bind::<ToggleTabErrorDetails>(|dock, _, _, cx| dock.toggle_error_details(cx))
             .bind::<CloseTab>(|dock, action, window, cx| {
                 match dock.check_tab::<CloseTab>(action.tab) {
                     Ok(()) => dock.close(action.tab, window, cx),
@@ -1039,7 +1059,12 @@ impl Dock {
         let item = tab.tab.item(cx);
         let active = self.active == Some(tab.id);
         let title = item.tab_title();
-        let label = dock_model::full_title(&dock_model::copy_title(&title, tab.copy), &tab.cluster);
+        let kind = item.tab_kind();
+        let label = dock_model::full_title(
+            kind.as_ref().map(|(_, word)| *word),
+            &dock_model::copy_title(&title, tab.copy),
+            &tab.cluster,
+        );
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -1063,6 +1088,7 @@ impl Dock {
             .h_full()
             .flex_none()
             .pl_2()
+            .when(kind.is_some(), |el| el.pl(px(6.)))
             .pr_1()
             .gap_1()
             .text_xs()
@@ -1070,7 +1096,9 @@ impl Dock {
             .border_color(theme.border)
             .cursor_pointer()
             .relative()
+            .role(Role::Tab)
             .aria_label(label)
+            .aria_selected(active)
             .map(|el| {
                 if active {
                     el.bg(theme.tab_active)
@@ -1092,8 +1120,10 @@ impl Dock {
                 }
             })
             .on_click(registry::on_click(ActivateTab { tab: id }))
+            .when_some(kind, |el, (icon, _)| {
+                el.child(Icon::new(icon).xsmall().flex_none())
+            })
             .child(super::theme::status_dot(dot, true).flex_none())
-            // The cluster first: a shell on production must not pass for one on a dev cluster.
             // The tab's own tooltip names the context and server.
             .child(cluster_chip(
                 ("dock-tab-cluster", id as usize),
@@ -1107,7 +1137,10 @@ impl Dock {
                     .flex_none()
                     .whitespace_nowrap()
                     .font_family(theme.mono_font_family.clone())
-                    .child(dock_model::shown_copy_title(&title, tab.copy)),
+                    .map(|el| {
+                        let title = dock_model::shown_copy_title(&title, tab.copy);
+                        el.child(title.clone()).test_text(title)
+                    }),
             )
             .child(
                 Button::new(("dock-tab-close", id as usize))

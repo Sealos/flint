@@ -123,6 +123,84 @@ async fn a_nodes_menu_follows_whether_it_is_cordoned(cx: &mut TestAppContext) {
     assert!(t.available(cx).contains(&"workspace::UncordonNode"));
 }
 
+// covers UP-140: Protect from Disruption and Allow Disruption are offered only on a cluster that
+// serves Karpenter, on a node Karpenter manages once it has loaded, whichever applies.
+#[gpui_kit::test]
+async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+    use flint_core::karpenter_protect::{DO_NOT_DISRUPT, NODE_POOL_LABEL};
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    const ACTIONS: [&str; 2] = ["workspace::ProtectNode", "workspace::UnprotectNode"];
+    let karpenter_node = |annotations: Value| {
+        fetched(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "node-1", "uid": "uid-node-1",
+                         "labels": {NODE_POOL_LABEL: "general"}, "annotations": annotations},
+            "spec": {},
+        }))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+
+    // A cluster that does not serve Karpenter offers neither, even on a node labelled as its.
+    connect_deletable(cx, &t).await;
+    open_nodes(cx, &t).await;
+    right_click(cx, &t, "node-1").await;
+    show_fetched(cx, &t, karpenter_node(json!({})));
+    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(offered(cx), [false, false]);
+    t.press(cx, "escape");
+
+    let mut sections = standard_sections();
+    sections.push(section(
+        "karpenter.sh",
+        SectionKind::ApiGroup,
+        vec![entry(
+            "karpenter.sh",
+            "nodeclaims",
+            "NodeClaim",
+            "NodeClaims",
+            false,
+        )],
+    ));
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false, false], "nothing before the node loads");
+    show_fetched(cx, &t, node("node-1", false));
+    assert_eq!(
+        offered(cx),
+        [false, false],
+        "a node Karpenter does not manage"
+    );
+    show_fetched(cx, &t, karpenter_node(json!({})));
+    assert_eq!(offered(cx), [true, false]);
+    right_click(cx, &t, "node-1").await;
+    assert_eq!(
+        menu(cx, &t),
+        ["Cordon…", "Drain…", "Protect from Disruption…"]
+    );
+    t.press(cx, "escape");
+    show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "true"})));
+    assert_eq!(offered(cx), [false, true]);
+    show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "false"})));
+    assert_eq!(offered(cx), [true, false], "only \"true\" protects");
+}
+
 /// Answers the detail pane's pod lists with one ready pod, `web-1`.
 fn list_one_pod(cx: &mut TestAppContext) {
     cx.update(|cx| {
