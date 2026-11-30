@@ -11,7 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 
@@ -349,6 +349,8 @@ pub(crate) enum Request {
         member: AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
+        /// When the person clicked: the sign-in window runs from here.
+        clicked: Instant,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs `cluster`, kept watching, in once, now, if it is still at `server` on the
@@ -360,6 +362,8 @@ pub(crate) enum Request {
         shown: Option<u64>,
         /// How many times its grant had been ended when clicked.
         revoked: u64,
+        /// When the person clicked: the sign-in window runs from here.
+        clicked: Instant,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// The read client of `member`, checked in the same step.
@@ -1071,19 +1075,22 @@ impl CoreHandle {
     /// plugin, on the plugin definition `shown`
     /// ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)). The click is the
     /// consent for that one start of the program: nothing is saved, nothing retries it, and it
-    /// turns no background sign-in on. A change since refuses it, and nothing runs. Resolves once
-    /// the attempt is asked for; its result arrives as the member's status.
+    /// turns no background sign-in on. A change since refuses it, and nothing runs. Its program
+    /// must start within a minute of `clicked`, the click's instant, or it runs nothing. Resolves
+    /// once the attempt is asked for; its result arrives as the member's status.
     pub fn sign_in_member(
         &self,
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
+        clicked: Instant,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInMember {
             member: member.clone(),
             definition,
             shown,
+            clicked,
             reply,
         });
         async move {
@@ -1102,7 +1109,8 @@ impl CoreHandle {
     /// ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)), as the card was
     /// drawn. The same rules as [`Self::sign_in_member`]: the click is the consent for that one
     /// start of the program, with no input; nothing is saved, nothing retries it, and it turns no
-    /// background sign-in on. A change since refuses it, and nothing runs. Resolves once the
+    /// background sign-in on. A change since refuses it, and nothing runs. Its program must start
+    /// within a minute of `clicked`, the click's instant, or it runs nothing. Resolves once the
     /// connection is started; its result arrives as the cluster's keep-watching state.
     pub fn sign_in_watched(
         &self,
@@ -1110,6 +1118,7 @@ impl CoreHandle {
         server: &str,
         definition: Option<u64>,
         shown: Option<u64>,
+        clicked: Instant,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInWatched {
@@ -1120,6 +1129,7 @@ impl CoreHandle {
             // A stop or disconnect sent after this ends grants at once, outside the queues:
             // the click is refused if one came first.
             revoked: self.kept.revocations(cluster),
+            clicked,
             reply,
         });
         async move {

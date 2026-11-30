@@ -1080,9 +1080,10 @@ impl ClusterManager {
                 member,
                 definition,
                 shown,
+                clicked,
                 reply,
             } => {
-                let _ = reply.send(self.sign_in_member(&member, definition, shown));
+                let _ = reply.send(self.sign_in_member(&member, definition, shown, clicked));
             }
             Request::SignInWatched {
                 cluster,
@@ -1090,9 +1091,11 @@ impl ClusterManager {
                 definition,
                 shown,
                 revoked,
+                clicked,
                 reply,
             } => {
-                let signed = self.sign_in_watched(&cluster, &server, definition, shown, revoked);
+                let signed =
+                    self.sign_in_watched(&cluster, &server, definition, shown, revoked, clicked);
                 let _ = reply.send(signed);
             }
             Request::HelmPin { cluster, reply } => {

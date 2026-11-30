@@ -1297,7 +1297,7 @@ fn dev_member(manager: &ClusterManager) -> AdmittedMember {
 fn click_sign_in(manager: &mut ClusterManager) -> Result<(), String> {
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(manager);
-    manager.sign_in_member(&member, view.definition, view.shown_sign_in)
+    manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now())
 }
 
 // The click runs the member's plugin once, with no input, and grants nothing more: no consent
@@ -1342,6 +1342,58 @@ async fn a_signed_out_member_signs_in_once_from_the_set_view() {
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
 }
 
+// The sign-in window runs from the click: the sign-in held for the member's attempt counts from
+// the click's instant, and a click already older than the window is refused and holds nothing.
+#[tokio::test]
+async fn a_sign_in_window_runs_from_the_click() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let view = manager.keep_watching_views()["dev"].clone();
+    let member = dev_member(&manager);
+
+    let expired = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    let refused = manager.sign_in_member(&member, view.definition, view.shown_sign_in, expired);
+    assert!(refused.unwrap_err().contains("too long ago"));
+    assert!(manager.signing_in.is_empty());
+
+    let clicked = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+    manager
+        .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
+        .expect("in time");
+    assert_eq!(
+        manager.signing_in["dev"].asked, clicked,
+        "not when it arrived"
+    );
+}
+
+// A click admitted to its attempt just inside the window, whose program would start after it,
+// runs nothing: the launch check counts the window from the click too.
+#[tokio::test]
+async fn a_window_ending_before_the_launch_runs_nothing() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let view = manager.keep_watching_views()["dev"].clone();
+    let member = dev_member(&manager);
+    let clicked = Instant::now()
+        .checked_sub(Duration::from_millis(59_800))
+        .unwrap();
+    manager
+        .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
+        .expect("in time");
+
+    let access = manager
+        .take_member_sign_in("dev", Role::Background, 0)
+        .expect("admitted in time");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    let refused = lease.launch_refusal().await.expect("refused at the launch");
+    assert!(refused.contains("too long ago"), "{refused}");
+    assert!(plugin.starts().is_empty());
+}
+
 // A click made on a view that no longer shows the definition is refused, and runs nothing.
 #[tokio::test]
 async fn a_stale_sign_in_click_is_refused() {
@@ -1353,9 +1405,11 @@ async fn a_stale_sign_in_click_is_refused() {
     let shown = view.shown_sign_in.unwrap();
     let definition = view.definition.unwrap();
 
-    let stale_plugin = manager.sign_in_member(&member, view.definition, Some(shown ^ 1));
-    let stale_definition = manager.sign_in_member(&member, Some(definition ^ 1), Some(shown));
-    let no_plugin = manager.sign_in_member(&member, view.definition, None);
+    let stale_plugin =
+        manager.sign_in_member(&member, view.definition, Some(shown ^ 1), Instant::now());
+    let stale_definition =
+        manager.sign_in_member(&member, Some(definition ^ 1), Some(shown), Instant::now());
+    let no_plugin = manager.sign_in_member(&member, view.definition, None, Instant::now());
 
     for refused in [stale_plugin, stale_definition, no_plugin] {
         assert!(refused.unwrap_err().contains("changed"));
@@ -1422,7 +1476,7 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
     let other = members[1].clone();
     let view = manager.keep_watching_views()["other"].clone();
-    let refused = manager.sign_in_member(&other, view.definition, None);
+    let refused = manager.sign_in_member(&other, view.definition, None, Instant::now());
     assert!(
         refused.unwrap_err().contains("not waiting"),
         "other connects"
@@ -1434,7 +1488,7 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     manager.set_running_set(Vec::new());
     assert!(manager.signing_in.is_empty(), "leaving forgets it");
     let view = manager.keep_watching_views()["dev"].clone();
-    let gone = manager.sign_in_member(&member, view.definition, view.shown_sign_in);
+    let gone = manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now());
     assert!(gone.is_err(), "no longer a member");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(plugin.starts().is_empty());
