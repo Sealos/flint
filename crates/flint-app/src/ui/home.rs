@@ -25,7 +25,7 @@ use super::dashboard::cluster_card::{
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::focus::link_focus_then;
 use super::keep_watching;
-use super::registry::{self, SelectCluster, ToggleKeepWatching};
+use super::registry::{self, CancelSignIn, SelectCluster, ToggleKeepWatching};
 
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -269,6 +269,10 @@ pub(super) struct WatchedCard<'a> {
     pub card: Option<&'a HomeCard>,
     /// Its Sign in, or why it is disabled.
     pub sign_in: Option<Result<CardSignIn, &'static str>>,
+    /// The cluster whose sign-in its sign-in waits for, if it waits.
+    pub waiting_for: Option<String>,
+    /// Whether its waiting Sign in click can be withdrawn here: a Cancel in place of Sign in.
+    pub cancel: bool,
 }
 
 /// What the home screen draws.
@@ -333,6 +337,19 @@ fn disabled_sign_in_button(cluster: &str, why: &'static str) -> Button {
         .tooltip(why)
 }
 
+/// The Cancel of a card whose Sign in click waits for the sign-in slot: it withdraws the click,
+/// and nothing runs.
+fn cancel_sign_in_button(cluster: &str) -> Button {
+    Button::new(SharedString::from(format!("home-cancel-sign-in-{cluster}")))
+        .xsmall()
+        .ghost()
+        .label("Cancel")
+        .tooltip("Withdraw this sign-in before it starts.")
+        .on_click(registry::on_click(CancelSignIn {
+            cluster: cluster.to_owned(),
+        }))
+}
+
 fn render_watched(
     watched: &WatchedCard<'_>,
     actions: &CardActions,
@@ -347,8 +364,13 @@ fn render_watched(
         session,
         card,
         sign_in,
+        waiting_for,
+        cancel,
     } = watched;
-    let status_text = card_status(*status, *session);
+    let status_text = SharedString::from(match waiting_for {
+        Some(wait) => wait.clone(),
+        None => card_status(*status, *session),
+    });
     let status_color = match status {
         KeepWatching::Watching => theme.success,
         _ => theme.warning,
@@ -409,7 +431,7 @@ fn render_watched(
                                 .id(SharedString::from(format!("home-status-{cluster}")))
                                 .aria_label(status_text.clone())
                                 .text_color(theme.muted_foreground)
-                                .child(status_text)
+                                .child(status_text.clone())
                                 .test_support(),
                         ),
                 )
@@ -417,10 +439,16 @@ fn render_watched(
                     h_flex()
                         .flex_none()
                         .gap_1()
-                        .when_some(sign_in.as_ref(), |el, sign_in| match sign_in {
-                            Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
-                            Err(why) => el.child(disabled_sign_in_button(cluster, why)),
-                        })
+                        // A click waiting for the sign-in slot can be withdrawn, and is never
+                        // clicked again meanwhile.
+                        .when(*cancel, |el| el.child(cancel_sign_in_button(cluster)))
+                        .when_some(
+                            sign_in.as_ref().filter(|_| waiting_for.is_none()),
+                            |el, sign_in| match sign_in {
+                                Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
+                                Err(why) => el.child(disabled_sign_in_button(cluster, why)),
+                            },
+                        )
                         .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
                 ),
         )

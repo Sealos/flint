@@ -63,8 +63,9 @@ use super::super::registry::{
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
-    BackToList, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession, ShowAgentActivity,
-    ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession,
+    ShowAgentActivity, ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching,
+    UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
@@ -150,6 +151,10 @@ impl Workspace {
             });
         })
         .bind::<DisconnectCluster>(Self::ask_disconnect)
+        .bind::<CancelSignIn>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
+        })
         .bind::<EditAiScope>(Self::edit_ai_scope)
         .bind::<ShowAgentActivity>(Self::show_agent_activity)
         .bind::<ShowHelmReleases>(Self::show_helm_releases)
@@ -348,6 +353,10 @@ impl Workspace {
                 |ws, a, cx| ws.check_cluster::<UseSavedKeepWatching>(&a.cluster, cx),
             )
             .add::<DisconnectCluster>(|_, _| true, |ws, a, cx| ws.check_disconnect(&a.cluster, cx))
+            .add::<CancelSignIn>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<CancelSignIn>(&a.cluster, cx),
+            )
             .add::<EditAiScope>(Self::settings_ok, |ws, a, cx| {
                 ws.scope_change(a, cx).map(drop)
             })

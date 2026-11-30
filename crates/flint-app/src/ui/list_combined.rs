@@ -39,8 +39,8 @@ use super::super::list_model::combined::{
 };
 use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths};
 use super::super::registry::{
-    self, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst, SelectFromFilter,
-    SelectLast, SelectNext, SelectPrev,
+    self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
+    SelectFromFilter, SelectLast, SelectNext, SelectPrev,
 };
 use super::super::set_members;
 use super::super::ui_state::set_key;
@@ -143,6 +143,9 @@ pub struct CombinedResourceList {
     /// Members that need a sign-in: their chip says so, and a click signs in through this.
     signed_out: HashSet<ClusterId>,
     member_sign_in: Option<set_members::MemberSignIn>,
+    /// Members whose Sign in click waits for the sign-in slot, with what it waits for: their
+    /// chip says so, with a Cancel that withdraws the click.
+    sign_in_waits: std::collections::HashMap<ClusterId, String>,
     latest: CombinedSource,
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
@@ -234,6 +237,7 @@ impl CombinedResourceList {
             kind_note: None,
             signed_out: HashSet::new(),
             member_sign_in: None,
+            sign_in_waits: std::collections::HashMap::new(),
             shown: source.clone(),
             latest: source,
             view: Arc::new(CombinedView::default()),
@@ -1351,10 +1355,10 @@ impl CombinedResourceList {
                             .font_features(tabular_figures())
                             .child(member.row_count().to_string()),
                     )
-                    .child(if signed_out {
-                        self.render_member_sign_in(&cluster, theme)
-                    } else {
-                        state_chip(member.state(), self.shown.feeds[i], theme)
+                    .child(match self.sign_in_waits.get(&cluster) {
+                        Some(wait) => render_member_wait(&cluster, wait, theme),
+                        None if signed_out => self.render_member_sign_in(&cluster, theme),
+                        None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
                     .when_some(self.shown.coverage[i].limit.as_ref(), |el, limit| {
                         let note = SharedString::from(model::limited_note(limit));
@@ -1379,6 +1383,7 @@ impl CombinedResourceList {
 
     /// A signed-out member's "Sign-in needed", which signs it in when clicked: on its own, so
     /// the chip's name and count still toggle the filter.
+    /// (A member whose click waits for the sign-in slot shows [`render_member_wait`] instead.)
     fn render_member_sign_in(&self, cluster: &str, theme: &Theme) -> AnyElement {
         let chip = sign_in_chip(theme);
         match &self.member_sign_in {
@@ -1395,16 +1400,19 @@ impl CombinedResourceList {
         }
     }
 
-    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`.
+    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`, and
+    /// those whose Sign in waits for the sign-in slot (`waits`, with what each waits for).
     pub(in super::super) fn set_signed_out(
         &mut self,
         members: HashSet<ClusterId>,
         sign_in: set_members::MemberSignIn,
+        waits: std::collections::HashMap<ClusterId, String>,
         cx: &mut Context<Self>,
     ) {
         self.member_sign_in = Some(sign_in);
-        if self.signed_out != members {
+        if self.signed_out != members || self.sign_in_waits != waits {
             self.signed_out = members;
+            self.sign_in_waits = waits;
             cx.notify();
         }
     }
@@ -1543,6 +1551,39 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
             list.find_row(member, &id.uid)
                 .is_some_and(|row| !keep.keeps(member, row))
         })
+}
+
+/// A member whose Sign in click waits for the sign-in slot: what it waits for (`wait`, "waiting
+/// for the sign-in of …"), and a Cancel that withdraws the click. The Cancel stops its click
+/// there, so it never also toggles the chip's filter.
+fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
+    let action = CancelSignIn {
+        cluster: cluster.to_owned(),
+    };
+    h_flex()
+        .gap_1()
+        .flex_none()
+        .child(
+            div()
+                .id(SharedString::from(format!("member-sign-in-wait-{cluster}")))
+                .text_color(theme.warning)
+                .child(wait.to_owned())
+                .aria_label(wait.to_owned())
+                .test_support(),
+        )
+        .child(
+            Button::new(SharedString::from(format!(
+                "member-cancel-sign-in-{cluster}"
+            )))
+            .xsmall()
+            .ghost()
+            .label("Cancel")
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                registry::on_click(action.clone())(event, window, cx);
+            }),
+        )
+        .into_any_element()
 }
 
 /// What a limited member's rows cover, in full. The set's list has no namespace filter of its

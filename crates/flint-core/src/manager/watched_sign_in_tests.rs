@@ -400,3 +400,66 @@ async fn a_click_watches_after_voided_consent() {
     assert!(manager.keep.voided.contains("dev"));
     assert!(!manager.keep.consents.contains_key("dev"));
 }
+
+/// Waits until `dev`'s sign-in waits for the app's sign-in slot.
+async fn dev_waits_for_the_slot(manager: &ClusterManager) {
+    let mut waits = manager.kept_grants().runs().queue().sign_in_waits();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        waits.wait_for(|waits| waits.contains_key("dev")),
+    )
+    .await
+    .expect("dev waits for the slot")
+    .unwrap();
+}
+
+// ADR-0022 follow-up 2: a card's click takes no connection permit, so kept connections waiting
+// for theirs do not hold it back from the sign-in slot it goes ahead at.
+#[tokio::test]
+async fn a_card_click_needs_no_connection_permit() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let all = u32::try_from(super::CONCURRENT_CONNECTS).unwrap();
+    let _taken = std::sync::Arc::clone(&manager.keep.connects)
+        .acquire_many_owned(all)
+        .await
+        .unwrap();
+
+    click(&mut manager).unwrap();
+
+    wait_for_a_start(&plugin).await;
+}
+
+// ADR-0022 follow-up 2: Cancel withdraws a card's click while it waits for the sign-in slot.
+// Nothing starts, nothing is spent, and the card can be clicked again.
+#[tokio::test]
+async fn a_queued_card_click_can_be_withdrawn() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let queue = manager.kept_grants().runs().queue().clone();
+    let ahead = queue.sign_in("other".to_owned()).await;
+    click(&mut manager).unwrap();
+    let once = manager.keep.feeds["dev"]
+        .access
+        .grant(CredentialSource::Plugin);
+    dev_waits_for_the_slot(&manager).await;
+
+    manager.cancel_sign_in("dev");
+
+    assert!(!manager.keep.has_feed("dev"));
+    assert!(!once.allowed());
+    assert_ne!(manager.keep_status("dev"), KeepWatching::Watching);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        queue.sign_in_waits().wait_for(|waits| waits.is_empty()),
+    )
+    .await
+    .expect("its wait ended")
+    .unwrap();
+    drop(ahead);
+    nothing_starts(&plugin).await;
+    click(&mut manager).expect("the card asks for a sign-in again");
+    wait_for_a_start(&plugin).await;
+}

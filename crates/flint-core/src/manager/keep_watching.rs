@@ -300,6 +300,42 @@ fn launch_verdict(config: &LaunchFiles, context: &str, consent: &PluginConsent) 
     }
 }
 
+/// What the files the saved settings name give `context` now, for the selected cluster's run:
+/// [`LaunchVerdict::Same`] only for the whole context definition `fingerprint` and the plugin
+/// definition and program `seal` was made over. Unlike a consent's check, another file list is no
+/// change by itself: only what defines the context counts. A file that could not be read is no
+/// reason to refuse only when it comes after every file that loaded, so it can't shadow any part
+/// of the definition; otherwise nothing is confirmed.
+fn selected_verdict(
+    config: &LaunchFiles,
+    context: &str,
+    fingerprint: u64,
+    seal: &PluginConsent,
+) -> LaunchVerdict {
+    let Ok(settings) = crate::settings::load_settings(&config.settings_dir) else {
+        return LaunchVerdict::Unconfirmed;
+    };
+    let listed =
+        crate::kubeconfig::paths_for_settings(&config.base, &settings, config.home.as_deref());
+    let loaded = crate::kubeconfig::load(&listed);
+    let at = |path: &PathBuf| listed.iter().position(|p| p == path);
+    let last_loaded = loaded.defines.iter().filter_map(|(path, _)| at(path)).max();
+    let shadows = loaded
+        .errors
+        .iter()
+        .any(|(path, _)| at(path).is_none_or(|at| last_loaded.is_some_and(|last| at < last)));
+    if shadows {
+        return LaunchVerdict::Unconfirmed;
+    }
+    if cluster::context_fingerprint(&loaded.merged, context) != Some(fingerprint) {
+        return LaunchVerdict::Changed;
+    }
+    match &sign_in_of(&loaded.merged, context) {
+        SignIn::Plugin(definition) if seal.verify(definition) => LaunchVerdict::Same,
+        _ => LaunchVerdict::Changed,
+    }
+}
+
 /// Where a launch check reads the current definition from.
 #[derive(Clone)]
 struct LaunchFiles {
@@ -797,12 +833,7 @@ impl ClusterManager {
     /// are now must still define what was agreed to, whether or not a change has been noticed.
     /// A confirmed difference ends the consent at once, so undoing it later brings nothing back.
     pub(super) fn launch_check(&self, id: &str, consent: Arc<PluginConsent>) -> cluster::SendCheck {
-        let files = LaunchFiles {
-            paths: self.kubeconfig_paths.clone(),
-            base: self.config.kubeconfig_base.clone(),
-            home: self.config.home.clone(),
-            settings_dir: self.config.config_dir.clone(),
-        };
+        let files = self.launch_files();
         let context = id.to_owned();
         let wake = self.internal_tx.clone();
         cluster::SendCheck::new(move || {
@@ -825,6 +856,55 @@ impl ClusterManager {
                 Err("its definition is no longer the one confirmed".to_owned())
             })
         })
+    }
+
+    /// Where a launch check reads the current definition from.
+    fn launch_files(&self) -> LaunchFiles {
+        LaunchFiles {
+            paths: self.kubeconfig_paths.clone(),
+            base: self.config.kubeconfig_base.clone(),
+            home: self.config.home.clone(),
+            settings_dir: self.config.config_dir.clone(),
+        }
+    }
+
+    /// The check the selected cluster's plugin run asks once the sign-in slot came, right before
+    /// it starts: the files as they are then must still give the context the whole definition
+    /// (`fingerprint`) its attempt started on, and the same plugin definition and program
+    /// ([`selected_verdict`]). A slot wait can be long, and the definition may change during it.
+    /// Files that define something else do not matter. `None` for a cluster whose credential
+    /// runs no plugin; anything that can't be confirmed refuses the start.
+    pub(super) fn selected_launch_check(&self, id: &str) -> Option<cluster::SendCheck> {
+        let SignIn::Plugin(definition) = &*self.sign_in(id) else {
+            return None;
+        };
+        let refuse = |why: &'static str| {
+            cluster::SendCheck::new(move || Box::pin(async move { Err(why.to_owned()) }))
+        };
+        let (Some(seal), Some(fingerprint)) = (
+            PluginConsent::seal(definition),
+            self.cluster(id).and_then(|slot| slot.fingerprint),
+        ) else {
+            return Some(refuse(
+                "Flint could not check its sign-in command before running it",
+            ));
+        };
+        let (files, seal) = (self.launch_files(), Arc::new(seal));
+        let context = id.to_owned();
+        Some(cluster::SendCheck::new(move || {
+            let (files, context, seal) = (files.clone(), context.clone(), Arc::clone(&seal));
+            Box::pin(async move {
+                let verdict = tokio::task::spawn_blocking(move || {
+                    selected_verdict(&files, &context, fingerprint, &seal)
+                })
+                .await
+                .unwrap_or(LaunchVerdict::Unconfirmed);
+                match verdict {
+                    LaunchVerdict::Same => Ok(()),
+                    _ => Err("its definition changed while it waited; try again".to_owned()),
+                }
+            })
+        }))
     }
 
     /// `id`'s background sign-in consent, if it holds for the definition shown now. A pause does
@@ -963,11 +1043,17 @@ impl ClusterManager {
         let shown = self.cluster(id).and_then(|slot| slot.info.server.clone());
         let pin = self.contexts.pin(id, shown.as_deref());
         let (name, task_access) = (id.to_owned(), access.clone());
-        let connects = Arc::clone(&self.keep.connects);
+        // A Sign in click's connection takes no permit: queued behind kept connections waiting
+        // for theirs, it would not reach the sign-in slot, which goes ahead of them.
+        let connects = (!access.signed_in_once_access()).then(|| Arc::clone(&self.keep.connects));
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
-            let Ok(_turn) = connects.acquire_owned().await else {
-                return;
+            let _turn = match connects {
+                Some(connects) => match connects.acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return,
+                },
+                None => None,
             };
             // Under the proxy setting this load chose its routes with.
             let result = crate::connection::proxy::pinned_to(
@@ -1122,6 +1208,25 @@ impl ClusterManager {
                 .is_some_and(|kept| kept.access.ran_out_of_time());
             self.stop_kept(id, out_of_time);
         }
+    }
+
+    /// Ends `id`'s kept feed signed in once from its home card if its program has not started
+    /// (its run still waits for the sign-in slot), and leaves the cluster waiting for a sign-in,
+    /// with nothing counted as failed. `Some(true)` if it did, `Some(false)` if its program had
+    /// already started (decided with the start, [`CredentialAccess::withdraw`]), `None` without
+    /// such a feed.
+    pub(super) fn cancel_kept_sign_in(&mut self, id: &str) -> Option<bool> {
+        let kept = self.keep.feeds.get(id).filter(|kept| kept.once.is_some())?;
+        if !kept.access.withdraw() {
+            return Some(false);
+        }
+        kept.access.revoke();
+        if self.keep.stopped.contains_key(id) {
+            self.keep.feeds.remove(id);
+        } else {
+            self.stop_kept(id, false);
+        }
+        Some(true)
     }
 
     /// Stops `id` until the person acts, keeping its last values in memory, marked with their age.
