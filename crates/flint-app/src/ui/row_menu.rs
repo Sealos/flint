@@ -675,8 +675,15 @@ fn session_entries(
             let workspace = workspace.clone();
             menu.submenu(label, window, cx, move |sub, window, cx| {
                 let sub = fit_picker(sub, window, cx).label("Pod");
-                pods.iter().enumerate().fold(sub, |sub, (ix, pod)| {
-                    shell_pod_entry(sub, pod, ix == 0, &workspace, window, cx)
+                pod_choices(&pods).into_iter().fold(sub, |sub, choice| {
+                    let key: Option<Box<dyn Action>> =
+                        choice.key.then(|| Box::new(OpenShell) as Box<dyn Action>);
+                    sub.item(
+                        picker_item(choice.label, key).on_click(registry::on_click_or(
+                            Box::new(choice.action),
+                            refuse_in(&workspace),
+                        )),
+                    )
                 })
             })
         }
@@ -712,50 +719,45 @@ fn pod_picker(a: &RowActions) -> Option<&[ShellPod]> {
         .then_some(a.shell_pods.as_slice())
 }
 
-/// A pod's entry in the Shell pod picker: it opens the pod's default container at once, or
-/// is a submenu of its containers when it has several. The first pod is the one the key opens.
-fn shell_pod_entry(
-    sub: PopupMenu,
-    pod: &ShellPod,
-    first: bool,
-    workspace: &WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    let label = pod_label(&pod.pod, first);
-    if pod.containers.len() > 1 {
-        let (pod, workspace) = (pod.clone(), workspace.clone());
-        return sub.submenu(label, window, cx, move |sub, window, cx| {
-            let sub = fit_picker(sub, window, cx).label("Container");
-            pod.containers.iter().fold(sub, |sub, name| {
-                let default = *name == pod.default;
-                // Only the first pod's default container is what the Shell key opens.
-                let key: Option<Box<dyn Action>> =
-                    (first && default).then(|| Box::new(OpenShell) as Box<dyn Action>);
-                let item = picker_item(shell_label(name, default, true), key);
-                let action = OpenContainerShell {
-                    container: name.clone(),
-                    pod: Some(pod.pod.clone()),
-                };
-                sub.item(item.on_click(registry::on_click_or(
-                    Box::new(action),
-                    refuse_in(&workspace),
-                )))
-            })
-        });
-    }
-    let action = OpenContainerShell {
-        container: pod.default.clone(),
-        pod: Some(pod.pod.clone()),
-    };
-    let key: Option<Box<dyn Action>> = first.then(|| Box::new(OpenShell) as Box<dyn Action>);
-    sub.item(picker_item(label, key).on_click(registry::on_click_or(
-        Box::new(action),
-        refuse_in(workspace),
-    )))
+/// One row of the Shell pod picker: a container of a pod, which opens a shell in it.
+struct PodChoice {
+    label: String,
+    action: OpenContainerShell,
+    /// The row the Shell key opens: the first pod's default container.
+    key: bool,
 }
 
-/// A pod's entry in the Shell pod picker; the one the key opens says so.
+/// The rows of the Shell pod picker: a pod with one container is one row, a pod with several is
+/// a row per container, so the picker has no nested menu (whose keys depend on the side it
+/// opens at, and which costs a menu and a window observer per pod).
+fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
+    let mut choices = Vec::new();
+    for (ix, pod) in pods.iter().enumerate() {
+        let several = pod.containers.len() > 1;
+        let names = match several {
+            true => pod.containers.as_slice(),
+            false => std::slice::from_ref(&pod.default),
+        };
+        for name in names {
+            let key = ix == 0 && *name == pod.default;
+            let label = match several {
+                true => format!("{} \u{b7} {}", pod.pod, shell_label(name, key, true)),
+                false => pod_label(&pod.pod, key),
+            };
+            choices.push(PodChoice {
+                label,
+                action: OpenContainerShell {
+                    container: name.clone(),
+                    pod: Some(pod.pod.clone()),
+                },
+                key,
+            });
+        }
+    }
+    choices
+}
+
+/// A pod's row in the Shell pod picker; the one the key opens says so.
 fn pod_label(pod: &str, first: bool) -> String {
     match first {
         true => format!("{pod} (default)"),
@@ -999,10 +1001,9 @@ fn listed(a: &RowActions) -> Vec<Listed> {
         let mut shell = match &a.shell_pod {
             Some(_) if pod_picker(a).is_some() => picker(
                 label,
-                a.shell_pods
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, pod)| (pod_label(&pod.pod, ix == 0), true))
+                pod_choices(&a.shell_pods)
+                    .into_iter()
+                    .map(|c| (c.label, true))
                     .collect(),
             ),
             Some(shell) if a.shell_picker && a.blocked.is_none() => picker(

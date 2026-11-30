@@ -242,20 +242,17 @@ impl ResourceList {
         cx.notify();
     }
 
-    /// Enter on the rows: asks for the selected row as a click does, so a narrow window brings
-    /// its detail to the front. The key stays with a control or dialog that has focus, and a
-    /// selection that is not among the rows shown opens nothing.
-    /// Shift-F10 or the Menu key on the rows: the selected row's menu, as a right-click opens
-    /// it. The key stays with a control or dialog that has focus.
+    /// Shift-F10 or the Menu key, or Show Row Menu from the palette: the selected row's menu, as a
+    /// right-click opens it, wherever focus is. The keys only reach here from the rows (their
+    /// binding needs the list alone in focus), so a control that has focus keeps them; a dialog
+    /// keeps everything.
     fn show_selected_row_menu(
         &mut self,
         _: &ShowRowMenu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus.is_focused(window)
-            || gpui_kit::component::WindowExt::has_active_dialog(window, cx)
-        {
+        if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
             cx.propagate();
             return;
         }
@@ -267,6 +264,9 @@ impl ResourceList {
         self.show_row_menu(uid, position, window, cx);
     }
 
+    /// Enter on the rows: asks for the selected row as a click does, so a narrow window brings
+    /// its detail to the front. The key stays with a control or dialog that has focus, and a
+    /// selection that is not among the rows shown opens nothing.
     fn open_selected_row(
         &mut self,
         _: &OpenSelectedRow,

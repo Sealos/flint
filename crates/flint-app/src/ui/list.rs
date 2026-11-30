@@ -556,16 +556,16 @@ impl ResourceList {
     }
 
     /// Where the selected row's menu opens from the keyboard: just under the row's first cells,
-    /// in the visible part of the list.
+    /// in the part of the table that is shown.
     fn selected_row_menu_position(&self) -> Option<Point<Pixels>> {
         let ix = self.position_of(&self.selected.as_ref()?.uid)?;
-        let base = self.scroll.0.borrow().base_handle.clone();
-        let viewport = base.bounds();
-        let row = viewport.top() + base.offset().y + px(ROW_HEIGHT * ix as f32);
-        let row = row
-            .max(viewport.top())
-            .min(viewport.bottom() - px(ROW_HEIGHT));
-        Some(point(viewport.left() + px(32.), row + px(ROW_HEIGHT)))
+        let rows = self.scroll.0.borrow().base_handle.clone();
+        Some(row_menu_anchor(
+            self.hscroll.bounds(),
+            rows.bounds(),
+            rows.offset().y,
+            ix,
+        ))
     }
 
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
@@ -2284,6 +2284,23 @@ fn sign_in_chip(theme: &Theme) -> AnyElement {
         .child("Sign-in needed")
         .tooltip(|window, cx| Tooltip::new("Click to sign in").build(window, cx))
         .into_any_element()
+}
+
+/// Where the menu of row `ix` opens from the keyboard. `shown` is the table as the pane shows
+/// it (its left edge stays put when the columns are scrolled sideways, while the `rows` inside
+/// it move with them) and `scrolled` how far the rows are scrolled up (negative).
+pub(super) fn row_menu_anchor(
+    shown: Bounds<Pixels>,
+    rows: Bounds<Pixels>,
+    scrolled: Pixels,
+    ix: usize,
+) -> Point<Pixels> {
+    let top = rows.top().max(shown.top());
+    let bottom = rows.bottom().min(shown.bottom());
+    let row = (rows.top() + scrolled + px(ROW_HEIGHT * ix as f32))
+        .max(top)
+        .min(bottom - px(ROW_HEIGHT));
+    point(shown.left() + px(32.), row + px(ROW_HEIGHT))
 }
 
 impl Render for ResourceList {

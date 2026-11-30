@@ -443,8 +443,7 @@ impl DetailView {
     ) -> Result<Option<ShellPod>, ActionError> {
         match pod {
             Some(name) if name != self.object.name => Err(ActionError::rejected::<A>(format!(
-                "{} is not a pod of a workload",
-                self.object.name
+                "a pod's shell opens in that pod only, not in {name}"
             ))),
             _ => Ok(self.shell_pod()),
         }
