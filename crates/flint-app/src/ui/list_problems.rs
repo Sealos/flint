@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use flint_core::problems::{ProblemId, ProblemSubject, WorkloadKind};
+use flint_core::problems::{ProblemId, ProblemSubject, Scaler, WorkloadKind};
 use flint_core::telemetry::{
     Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
 };
@@ -47,17 +47,26 @@ pub enum ProblemListKind {
     Deployments,
     StatefulSets,
     DaemonSets,
+    Hpas,
 }
 
 impl ProblemListKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
         Self::Deployments,
         Self::StatefulSets,
         Self::DaemonSets,
+        Self::Hpas,
     ];
+
+    /// The list of an autoscaler's objects.
+    const fn of_scaler(scaler: Scaler) -> Self {
+        match scaler {
+            Scaler::Hpa => Self::Hpas,
+        }
+    }
 
     /// The problem kind of a list, by exact API group: a CRD also named `pods` is not one.
     pub fn of(kind: &KindId) -> Option<Self> {
@@ -68,6 +77,7 @@ impl ProblemListKind {
             "deployments.apps" => Some(Self::Deployments),
             "statefulsets.apps" => Some(Self::StatefulSets),
             "daemonsets.apps" => Some(Self::DaemonSets),
+            "horizontalpodautoscalers.autoscaling" => Some(Self::Hpas),
             _ => None,
         }
     }
@@ -80,6 +90,7 @@ impl ProblemListKind {
             Self::Deployments => KindId::new("apps", "deployments"),
             Self::StatefulSets => KindId::new("apps", "statefulsets"),
             Self::DaemonSets => KindId::new("apps", "daemonsets"),
+            Self::Hpas => KindId::new(Scaler::Hpa.group(), Scaler::Hpa.resource()),
         }
     }
 
@@ -91,6 +102,7 @@ impl ProblemListKind {
             Self::Deployments => WatchedKind::Deployments,
             Self::StatefulSets => WatchedKind::StatefulSets,
             Self::DaemonSets => WatchedKind::DaemonSets,
+            Self::Hpas => WatchedKind::HorizontalPodAutoscalers,
         }
     }
 }
@@ -133,6 +145,17 @@ fn subject(subject: &ProblemSubject) -> (ProblemListKind, Option<&str>, &str, Op
             };
             (kind, Some(namespace), name, uid.as_deref())
         }
+        ProblemSubject::Scaler {
+            scaler,
+            namespace,
+            name,
+            uid,
+        } => (
+            ProblemListKind::of_scaler(*scaler),
+            Some(namespace.as_str()).filter(|namespace| !namespace.is_empty()),
+            name,
+            uid.as_deref(),
+        ),
     }
 }
 

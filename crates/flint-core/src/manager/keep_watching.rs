@@ -948,11 +948,11 @@ impl ClusterManager {
         );
     }
 
-    /// Gives each background feed its Pending threshold.
-    pub(super) fn apply_kept_pending_thresholds(&self) {
+    /// Gives each background feed its problem waits.
+    pub(super) fn apply_kept_problem_waits(&self) {
         for (id, kept) in &self.keep.feeds {
             if let Some(feed) = &kept.feed {
-                feed.set_pending_after(self.pending_after(id));
+                feed.set_waits(self.problem_waits(id));
             }
         }
     }
@@ -965,7 +965,7 @@ impl ClusterManager {
         attempt: u64,
         result: Result<kube::Client, bool>,
     ) {
-        let pending_after = self.pending_after(id);
+        let waits = self.problem_waits(id);
         let current = self.cluster(id).and_then(|slot| slot.fingerprint);
         let hours = self.history_hours(id);
         let Some(kept) = self.keep.feeds.get_mut(id) else {
@@ -1001,7 +1001,7 @@ impl ClusterManager {
                     Arc::clone(&trends),
                     self.telemetry_timing,
                     requests,
-                    pending_after,
+                    waits,
                 );
                 // A slot gone by now has no generation a summary could match.
                 let generation = kept.generation.unwrap_or(u64::MAX);

@@ -73,7 +73,7 @@ pub const COVERAGE: &str =
 pub const NOT_COVERED: &str = "Other clusters have no background detection.";
 
 /// Every kind of problem.
-const ALL_KINDS: [ProblemKind; 7] = ProblemKind::ALL;
+const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 
 /// Turn desktop notifications on or off.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]

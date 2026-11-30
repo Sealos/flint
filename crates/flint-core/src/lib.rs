@@ -26,6 +26,7 @@ pub mod display;
 pub mod env_path;
 pub mod events;
 pub mod exec;
+pub mod external_secrets;
 pub mod fleet;
 pub mod gitops;
 pub mod handle;
@@ -88,7 +89,7 @@ pub use logs::{
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
     Classifier, Problem, ProblemId, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity,
-    ProblemSubject, ReplicaSetIndex,
+    ProblemSubject, ProblemWaits, ReplicaSetIndex, Scaler, ScalingIssue,
 };
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
 pub use read::{KindId, KindInfo, ObjectDetail};

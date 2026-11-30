@@ -1,4 +1,13 @@
 //! Process diagnostics for the desktop app and the stdio MCP server.
+//!
+//! Whatever `FLINT_LOG` or `RUST_LOG` say, neither output carries an event from the dependency
+//! modules that print a response ([`RESPONSE_PRINTING_TARGETS`]): `kube_client::client` logs a
+//! body it cannot decode at warn, a `Status` body at trace and an error body or `Status` at debug,
+//! and `kube_runtime::watcher` logs a refused watch's `Status` at warn. Stderr drops those modules
+//! and the log file keeps only Flint's own events. Flint's own warnings can still name a server's
+//! `Status` message, on purpose and after the usual credential redaction. A test drives the real
+//! client and watcher paths, so a kube upgrade that moves one of those logs to another module
+//! fails it.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -652,6 +661,139 @@ mod tests {
             "shown flint module trace",
         ] {
             assert!(output.contains(shown), "{shown}: {output}");
+        }
+    }
+
+    /// A client whose server answers every request with `status` and `body`.
+    #[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+    fn answering(status: u16, body: &'static str) -> kube::Client {
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .body(kube::client::Body::from(body.as_bytes().to_vec()))
+                    .unwrap(),
+            ))
+        });
+        kube::Client::new(service, "default")
+    }
+
+    /// Runs the kube-client paths that log a response body: an undecodable object, an
+    /// undecodable `Status`, an undecodable object from `request_status`, a plain-text error, a
+    /// JSON `Status` error, and a watch the API refuses. The stub client skips kube's real
+    /// builder stack, so hyper, h2 and tower-http are covered structurally instead: stderr drops
+    /// non-Flint events below warn and the file keeps only Flint's targets.
+    async fn drive_body_logging_paths() {
+        use futures::StreamExt as _;
+        use k8s_openapi::api::core::v1::Pod;
+        let get = || {
+            http::Request::get("/api/v1/namespaces/default/pods/p")
+                .body(Vec::new())
+                .unwrap()
+        };
+        let undecodable = answering(200, "not json BODY-SENTINEL");
+        assert!(undecodable.request::<Pod>(get()).await.is_err());
+        let bad_status = answering(200, r#"{"kind":"Status","code":"BODY-SENTINEL"}"#);
+        assert!(bad_status.request_status::<Pod>(get()).await.is_err());
+        let bad_object = answering(200, r#"{"kind":"Pod","metadata":"BODY-SENTINEL"}"#);
+        assert!(bad_object.request_status::<Pod>(get()).await.is_err());
+        let plain_error = answering(500, "BODY-SENTINEL plain-text error");
+        assert!(plain_error.request::<Pod>(get()).await.is_err());
+        let refused = answering(
+            403,
+            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"BODY-SENTINEL","reason":"Forbidden","code":403}"#,
+        );
+        assert!(refused.request::<Pod>(get()).await.is_err());
+        let pods = kube::Api::<Pod>::namespaced(refused, "default");
+        // The watcher first announces `Init`, then fails its list on the refused request.
+        let mut watch =
+            kube::runtime::watcher(pods, kube::runtime::watcher::Config::default()).boxed();
+        let first = watch.next().await;
+        assert!(matches!(first, Some(Ok(_))), "{first:?}");
+        let refusal = watch.next().await;
+        assert!(matches!(refusal, Some(Err(_))), "{refusal:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn kube_client_response_bodies_reach_neither_stderr_nor_the_file_at_trace() {
+        // Unfiltered, the client does log the bodies, and only from the listed targets: a kube
+        // upgrade that logs one from another module fails here.
+        let everything = Captured::default();
+        let writer = everything.clone();
+        let unfiltered = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        {
+            let _default = tracing::subscriber::set_default(unfiltered);
+            drive_body_logging_paths().await;
+        }
+        let everything = everything.text();
+        let bodies: Vec<_> = everything
+            .lines()
+            .filter(|line| line.contains("BODY-SENTINEL"))
+            .collect();
+        assert!(bodies.len() >= 6, "{everything}");
+        assert!(
+            bodies
+                .iter()
+                .any(|line| line.contains(" kube_runtime::watcher: ")),
+            "{everything}"
+        );
+        for line in bodies {
+            assert!(
+                RESPONSE_PRINTING_TARGETS
+                    .iter()
+                    .any(|target| line.contains(&format!(" {target}: "))),
+                "a body logged from an unlisted target: {line}"
+            );
+        }
+
+        // Flint's subscriber, as `FLINT_LOG=trace` sets it up.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flint.log");
+        let log = FileLog::spawn(path.clone(), MAX_BYTES).unwrap();
+        let queue = log.queue.clone();
+        let stderr = Captured::default();
+        let writer = stderr.clone();
+        let flint = subscriber(
+            crate::bootstrap::log_filter(Some("trace"), None, false),
+            crate::bootstrap::log_filter(Some("trace"), None, true),
+            Some(log),
+            move || writer.clone(),
+        );
+        {
+            let _default = tracing::subscriber::set_default(flint);
+            drive_body_logging_paths().await;
+            tracing::warn!("flint marker");
+        }
+        flush_queue(&queue);
+        let file = fs::read_to_string(path).unwrap();
+        let stderr = stderr.text();
+        for (name, output) in [("stderr", &stderr), ("file", &file)] {
+            assert!(output.contains("flint marker"), "{name}: {output}");
+            assert!(!output.contains("BODY-SENTINEL"), "{name}: {output}");
         }
     }
 
