@@ -76,10 +76,34 @@ async fn up_61_metrics_from_metrics_server() {
     .await;
     assert!(pods.values().all(|sample| sample.usage.memory.bytes() > 0));
 
-    // Refresh: metrics-server scrapes again and the feed shows the newer window.
-    until("a newer pod reading", &feed, |feed| {
-        match feed.side_reads().pod_usage {
-            UsageRead::Current(now) if *now != *pods => Some(()),
+    // Refresh: metrics-server scrapes again and the feed shows a newer window for every pod
+    // checked: a missing pod or an empty reading is not a refresh.
+    let first: Vec<_> = pods
+        .iter()
+        .filter(|((namespace, _), _)| namespace == "kube-system")
+        .filter_map(|(key, sample)| Some((key.clone(), sample.window_start()?)))
+        .collect();
+    assert!(!first.is_empty(), "no kube-system pod reported a window");
+    until("a newer window for every pod", &feed, |feed| {
+        let UsageRead::Current(now) = feed.side_reads().pod_usage else {
+            return None;
+        };
+        first
+            .iter()
+            .all(|(key, start)| {
+                now.get(key)
+                    .and_then(|sample| sample.window_start())
+                    .is_some_and(|newer| newer > *start)
+            })
+            .then_some(())
+    })
+    .await;
+
+    // The feed publishes a node reading only when it changes, so one that differs from the
+    // first is from a later scrape.
+    until("a newer node reading", &feed, |feed| {
+        match feed.side_reads().node_usage {
+            UsageRead::Current(now) if !now.is_empty() && *now != *nodes => Some(()),
             _ => None,
         }
     })

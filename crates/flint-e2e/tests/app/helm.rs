@@ -8,12 +8,17 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
-/// The rows of the Helm releases tab, if one is open.
-fn helm_rows(state: &Value) -> Option<Vec<String>> {
-    let tab = state["dock"]["tabs"]
+/// The Helm releases tab, if one is open.
+fn helm_tab(state: &Value) -> Option<&Value> {
+    state["dock"]["tabs"]
         .as_array()?
         .iter()
-        .find(|t| t["kind"] == "helm_releases")?;
+        .find(|t| t["kind"] == "helm_releases")
+}
+
+/// The rows of the Helm releases tab, if one is open.
+fn helm_rows(state: &Value) -> Option<Vec<String>> {
+    let tab = helm_tab(state)?;
     Some(
         tab["activity"]["rows"]
             .as_array()?
@@ -29,7 +34,15 @@ fn helm_rows(state: &Value) -> Option<Vec<String>> {
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_72_no_helm_installed() -> Result<()> {
     let cluster = TestCluster::fake(Options::default())?;
-    let app = App::launch(AppOptions::new(&cluster.kubeconfig).env("PATH", "/nonexistent"))?;
+    // An empty directory is the whole `PATH`, in the environment and in the settings (which
+    // replace the app's own `PATH` at startup), so no `helm` on this machine can be found.
+    let empty = tempfile::tempdir()?;
+    let path = empty.path().to_str().expect("a UTF-8 temp path");
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&format!("path = \"{path}\"\n"))
+            .env("PATH", path),
+    )?;
     connect(&app, &cluster.context)?;
     app.dispatch(
         "workspace::ShowHelmReleases",
@@ -48,6 +61,16 @@ fn up_72_no_helm_installed() -> Result<()> {
     assert!(
         rows[0].contains("https://helm.sh/docs/intro/install/"),
         "no install hint: {rows:?}"
+    );
+    // The tab is neutral, not failed: it has ended with the hint as its reason.
+    let state = app.state()?;
+    let tab = helm_tab(&state).expect("the Helm tab");
+    assert_eq!(tab["status"]["state"], "ended", "{tab}");
+    assert!(
+        tab["status"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("https://helm.sh/docs/intro/install/")),
+        "{tab}"
     );
     // Nothing else broke: the cluster is still connected.
     app.wait_for(
