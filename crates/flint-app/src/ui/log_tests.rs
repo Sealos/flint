@@ -1304,7 +1304,7 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
     cx.update_window(window, |_, window, _| {
         assert!(
             window.try_find("log-reconnect").is_some(),
-            "Reconnect in the banner"
+            "a refused tab can be tried again"
         );
     })
     .unwrap();
@@ -1465,7 +1465,7 @@ async fn a_waiting_tab_says_why_and_the_list_says_the_same(cx: &mut TestAppConte
             assert_eq!(v.tab_status(), status);
             assert_eq!(v.tab_status_text(), text);
             let listed =
-                crate::ui::dock_model::list_label("Logs: web", "dev", &v.tab_status_text());
+                crate::ui::dock_model::list_label("Logs: web", 1, "dev", &v.tab_status_text());
             assert_eq!(listed, format!("Logs: web — dev · {text}"));
         });
     }

@@ -179,6 +179,9 @@ struct Tab {
     cluster: TabCluster,
     /// Its context was re-pointed at another server since it opened.
     repointed: bool,
+    /// Which copy of its session this is: 1 for the first, one more than the highest copy beside
+    /// it for a restarted or reconnected one ([`dock_model::copy_title`]).
+    copy: u32,
     /// The title and status drawn, so the tab bar redraws only when they change, not for every
     /// snapshot of a chatty session.
     shown: (SharedString, TabStatus),
@@ -426,6 +429,19 @@ impl Dock {
         (kind && tab.item(cx).can_restart()).then_some(id)
     }
 
+    /// The copy number of a new tab for `key`: one more than the highest copy of the same
+    /// session open now, so two tabs never show the same title. Closing the highest copy frees
+    /// its number: the next one reuses it.
+    fn next_copy(&self, key: &TabKey, cx: &App) -> u32 {
+        1 + self
+            .tabs
+            .iter()
+            .filter(|t| &t.tab.item(cx).tab_key() == key)
+            .map(|t| t.copy)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Opens a new session built by `build`, on `cluster`, in a tab right after tab `id`, and
     /// shows it (Reconnect Logs, Restart Shell). The ended tab stays, with its lines or
     /// scrollback, until it is closed: starting again never discards output. Returns the new
@@ -440,6 +456,7 @@ impl Dock {
     ) -> Option<u64> {
         let ix = self.tabs.iter().position(|t| t.id == id)?;
         let tab = build(window, cx);
+        let copy = self.next_copy(&tab.item(cx).tab_key(), cx);
         let new = self.next_id;
         self.next_id += 1;
         let shown = tab_shown(&tab, cx);
@@ -451,6 +468,7 @@ impl Dock {
                 tab,
                 cluster,
                 repointed: false,
+                copy,
                 shown,
             },
         );
@@ -463,7 +481,7 @@ impl Dock {
     #[cfg(test)]
     pub fn full_title(&self, id: u64, cx: &App) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
-        let title = tab.tab.item(cx).tab_title();
+        let title = dock_model::copy_title(&tab.tab.item(cx).tab_title(), tab.copy);
         Some(dock_model::full_title(&title, &tab.cluster))
     }
 
@@ -473,6 +491,7 @@ impl Dock {
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
             &item.tab_title(),
+            tab.copy,
             &self.label(&tab.cluster.context),
             &item.tab_status_text(),
         ))
@@ -636,6 +655,7 @@ impl Dock {
             return id;
         }
         let tab = build(window, cx);
+        let copy = self.next_copy(&tab.item(cx).tab_key(), cx);
         let id = self.next_id;
         self.next_id += 1;
         let shown = tab_shown(&tab, cx);
@@ -645,6 +665,7 @@ impl Dock {
             tab,
             cluster,
             repointed: false,
+            copy,
             shown,
         });
         self.tab_added(self.tabs.len() - 1, cx);
@@ -918,7 +939,7 @@ impl Dock {
         let item = tab.tab.item(cx);
         let active = self.active == Some(tab.id);
         let title = item.tab_title();
-        let label = dock_model::full_title(&title, &tab.cluster);
+        let label = dock_model::full_title(&dock_model::copy_title(&title, tab.copy), &tab.cluster);
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -986,7 +1007,7 @@ impl Dock {
                     .flex_none()
                     .whitespace_nowrap()
                     .font_family(theme.mono_font_family.clone())
-                    .child(dock_model::shown_title(&title)),
+                    .child(dock_model::shown_copy_title(&title, tab.copy)),
             )
             .child(
                 Button::new(("dock-tab-close", id as usize))

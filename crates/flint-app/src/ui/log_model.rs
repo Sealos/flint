@@ -751,6 +751,25 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
     }
 }
 
+/// Whether a session in `state` can be opened again: it ended and its pod is not deleted.
+pub fn can_reconnect(state: &LogState) -> bool {
+    matches!(state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+}
+
+/// The label of the button that opens the session again. After a permission refusal it is "Try
+/// again" (it fails the same way until the permission is granted, but the tab is never a dead
+/// end); a sign-in problem and any other error keep "Reconnect".
+pub fn reconnect_label(state: &LogState, pod: bool) -> &'static str {
+    match state {
+        LogState::Ended {
+            error: Some(error),
+            hop,
+            ..
+        } if explain(error, *hop, pod).short == "no permission" => "Try again",
+        _ => "Reconnect",
+    }
+}
+
 /// What the status line says: a few words in a tone, and the full story for its tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusText {
@@ -1842,6 +1861,32 @@ mod tests {
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000), "1,000");
+    }
+
+    // covers UP-40: an ended tab can always be opened again; after a 403 the button says "Try
+    // again", after a 401 or any other error it says "Reconnect".
+    #[test]
+    fn an_ended_tab_always_offers_a_way_out() {
+        let ended = |error: Option<&str>, pod_deleted| LogState::Ended {
+            hop: Default::default(),
+            error: error.map(str::to_owned),
+            pod_deleted,
+        };
+        assert!(can_reconnect(&ended(None, false)));
+        assert!(can_reconnect(&ended(
+            Some("Forbidden: pods is forbidden"),
+            false
+        )));
+        assert!(!can_reconnect(&ended(None, true)));
+        assert!(!can_reconnect(&LogState::Streaming));
+        let label = |error: Option<&str>| reconnect_label(&ended(error, false), true);
+        assert_eq!(label(Some("Forbidden: pods is forbidden")), "Try again");
+        assert_eq!(
+            label(Some("Unauthorized: the server rejected the credentials")),
+            "Reconnect"
+        );
+        assert_eq!(label(Some("EOF")), "Reconnect");
+        assert_eq!(label(None), "Reconnect");
     }
 
     // covers UP-40: a 403 or an unreachable server is said in plain words, once, with the

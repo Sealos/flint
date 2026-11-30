@@ -803,7 +803,7 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         labels(cx),
-        ["web · app on kind-alpha", "web · app on kind-alpha"]
+        ["web · app on kind-alpha", "web · app #2 on kind-alpha"]
     );
     let active = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);

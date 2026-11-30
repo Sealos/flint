@@ -244,7 +244,10 @@ impl LogView {
     fn reconnect_button(&self) -> Button {
         let button = Button::new("log-reconnect")
             .xsmall()
-            .label("Reconnect")
+            .label(log_model::reconnect_label(
+                &self.snapshot.state,
+                !self.is_workload(),
+            ))
             .tab_stop(false);
         match &self.reconnect_blocked {
             Some(why) => button.disabled(true).tooltip(why.clone()),
@@ -2184,7 +2187,7 @@ impl DockItem for LogView {
 
     /// Not a deleted pod's: there is nothing to reconnect to.
     fn can_restart(&self) -> bool {
-        matches!(self.snapshot.state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+        log_model::can_reconnect(&self.snapshot.state)
     }
 }
 
