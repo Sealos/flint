@@ -27,6 +27,7 @@ pub mod display;
 pub mod env_path;
 pub mod events;
 pub mod exec;
+pub mod external_secrets;
 pub mod fleet;
 pub mod gitops;
 pub mod handle;
@@ -60,6 +61,8 @@ pub mod view;
 mod watch;
 pub mod write;
 mod write_actions;
+pub mod yaml_check;
+pub mod yaml_schema;
 
 pub use alerts::{
     Alert, AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSubject, AlertSummary,
