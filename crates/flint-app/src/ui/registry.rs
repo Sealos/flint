@@ -316,7 +316,13 @@ actions!(
         /// and confirm it.
         HoldReplicas,
         /// Let the selected autoscaler scale again, after a review and a confirmation.
-        ResumeAutoscaler
+        ResumeAutoscaler,
+        /// Protect the selected Karpenter node from disruption, after a review and a
+        /// confirmation.
+        ProtectNode,
+        /// Remove the selected Karpenter node's protection from disruption, after a review and a
+        /// confirmation.
+        UnprotectNode
     ]
 );
 actions!(
@@ -354,7 +360,9 @@ actions!(
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Copy the full error text of the active shell or log tab that failed.
-        CopyTabError
+        CopyTabError,
+        /// Show or hide the full error text of the active shell or log tab that failed.
+        ToggleTabErrorDetails
     ]
 );
 actions!(
@@ -3733,6 +3741,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::unit::<ProtectNode>(
+            "Protect Selected Node from Disruption",
+            "Keep Karpenter from consolidating the selected node it manages or replacing it for \
+             drift, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<UnprotectNode>(
+            "Allow Disruption of Selected Node",
+            "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
             "Compare Across Clusters",
             "Compare the selected object across the connected clusters. Read-only.",
@@ -3823,6 +3842,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
              it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
+        Spec::unit::<ToggleTabErrorDetails>(
+            "Toggle Tab Error Details",
+            "Show or hide the full error text the active shell or log tab that failed was given \
+             (the headline stays).",
         )
         .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
