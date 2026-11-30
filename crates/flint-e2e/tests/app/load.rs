@@ -4,7 +4,9 @@
 //!
 //! Nightly only (`macos-load` in `memory.yml`): the PR and master suite skips it by name. It
 //! records its numbers and fails only on a gross regression: a round-trip over the live-list
-//! latency bound in docs/TESTING.md. Memory is recorded, not gated. Set `FLINT_E2E_LOAD_REPORT`
+//! latency bound in docs/TESTING.md, or a burst input latency over its own bound (`FLINT_TEST_INPUT_LATENCY_MS`). Memory is recorded, not
+//! gated. Input latency is the time `press_key` takes, which dispatches the key and draws the
+//! window before it answers: the time from an input to the next rendered frame. Set `FLINT_E2E_LOAD_REPORT`
 //! to a path to keep the numbers as JSON, written for a failed burst too.
 
 use std::io::{Read as _, Write as _};
@@ -24,6 +26,15 @@ use crate::support::*;
 const DEFAULT_PODS: usize = 10_000;
 const BURST: usize = 200;
 const NAMESPACE: &str = "demo";
+/// Keys sent after the burst, so the input latency has samples whatever the burst's length.
+const QUIET_KEYS: usize = 100;
+/// Fewest keys that must get through during the burst, or the burst's input latency is unmeasured.
+const MIN_BURST_KEYS: usize = 3;
+/// How long the quiet keys may take in all, so a slow app fails with a report, not a job timeout.
+const QUIET_DEADLINE: Duration = Duration::from_secs(60);
+/// The keys the input latency is measured with: the list cursor and scrolling. Whether the list
+/// handles one does not matter; the window draws a frame after each either way.
+const KEYS: [&str; 4] = ["down", "down", "pagedown", "up"];
 /// A pod of the fixtures with a log, followed during the soak.
 const LOGGED_POD: &str = "web-69c6f74b8b-qv4xv";
 const SOAK_LINE_EVERY: Duration = Duration::from_millis(100);
@@ -109,6 +120,21 @@ fn latency_bound() -> Duration {
     Duration::from_millis(ms)
 }
 
+/// The bound on the p95 of one key's latency: 500 ms, 1.5 s under `CI`, or
+/// `FLINT_TEST_INPUT_LATENCY_MS`. Tighter than [`latency_bound`], which is for a whole live-list
+/// round-trip: a key press only draws one frame.
+fn input_latency_bound() -> Duration {
+    let ms = std::env::var("FLINT_TEST_INPUT_LATENCY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if std::env::var_os("CI").is_some() {
+            1500
+        } else {
+            500
+        });
+    Duration::from_millis(ms)
+}
+
 /// The resident memory of process `pid`, in KiB.
 pub(crate) fn rss_kib(pid: u32) -> Result<u64> {
     let out = std::process::Command::new("ps")
@@ -124,6 +150,13 @@ pub(crate) fn rss_kib(pid: u32) -> Result<u64> {
 fn percentile_us(sorted: &[Duration], percent: usize) -> Option<u64> {
     let last = sorted.len().checked_sub(1)?;
     Some(sorted[last * percent / 100].as_micros() as u64)
+}
+
+/// Presses a key and returns how long the app took to answer, that is, to draw the frame after it.
+fn key_latency(app: &App, index: usize) -> Result<Duration> {
+    let sent = Instant::now();
+    app.press_key(KEYS[index % KEYS.len()])?;
+    Ok(sent.elapsed())
 }
 
 /// The app's state, or an error once `limit` has passed. On its own connection because
@@ -317,6 +350,8 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     let rss_samples = AtomicU64::new(0);
     let burst_started = Instant::now();
     let mut round_trips = Vec::new();
+    let mut burst_keys = Vec::new();
+    let mut burst_key_error = None;
     let outcome = std::thread::scope(|scope| -> Result<Value> {
         scope.spawn(|| {
             for index in 0..BURST {
@@ -333,21 +368,93 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
                 std::thread::sleep(RSS_SAMPLE_EVERY);
             }
         });
+        let keys = scope.spawn(|| {
+            let mut latencies = Vec::new();
+            let mut error = None;
+            while !sampling_done.load(Ordering::Acquire) {
+                match key_latency(&app, latencies.len()) {
+                    Ok(latency) => latencies.push(latency),
+                    Err(e) => {
+                        error = Some(format!("{e:#}"));
+                        break;
+                    }
+                }
+            }
+            (latencies, error)
+        });
         let outcome = await_convergence(&app, after, &burst_done, burst_started, &mut round_trips);
         sampling_done.store(true, Ordering::Release);
+        match keys.join() {
+            Ok((latencies, error)) => {
+                burst_keys = latencies;
+                burst_key_error = error;
+            }
+            Err(_) => burst_key_error = Some("the key thread panicked".to_owned()),
+        }
         outcome
     });
+    // Convergence and memory are read before the quiet keys, which would add to both.
     let converged_in = burst_started.elapsed();
     let rss_after = rss_kib(pid).ok();
     let rss_peak = rss_after.map_or(rss_peak.load(Ordering::Relaxed), |rss| {
         rss.max(rss_peak.load(Ordering::Relaxed))
     });
+    // Keys on the converged list, reported on their own: fast replies here must not hide slow
+    // ones during the burst. Under a deadline, so the report is written before a job timeout.
+    let mut quiet_keys = Vec::new();
+    let mut quiet_error = None;
+    let quiet_started = Instant::now();
+    for index in 0..QUIET_KEYS {
+        if quiet_started.elapsed() > QUIET_DEADLINE {
+            quiet_error = Some(format!(
+                "only {} of {QUIET_KEYS} quiet keys were answered in {QUIET_DEADLINE:?}",
+                quiet_keys.len()
+            ));
+            break;
+        }
+        match key_latency(&app, index) {
+            Ok(latency) => quiet_keys.push(latency),
+            Err(e) => {
+                quiet_error = Some(format!("a quiet key failed: {e:#}"));
+                break;
+            }
+        }
+    }
+    burst_keys.sort();
+    quiet_keys.sort();
 
     round_trips.sort();
     let slowest = round_trips.last().copied();
     let bound = latency_bound();
+    let input_bound = input_latency_bound();
     let burst_verdict = outcome
         .and_then(|state| check_converged(&state))
+        .and_then(|()| match &burst_key_error {
+            Some(error) => bail!("a key sent during the burst failed: {error}"),
+            None => Ok(()),
+        })
+        .and_then(|()| {
+            ensure!(
+                burst_keys.len() >= MIN_BURST_KEYS,
+                "only {} keys were answered during the burst, fewer than {MIN_BURST_KEYS}",
+                burst_keys.len()
+            );
+            let p95 = percentile_us(&burst_keys, 95).context("a burst input latency")?;
+            ensure!(
+                p95 <= input_bound.as_micros() as u64,
+                "the p95 input latency during the burst was {p95} us, over the {input_bound:?} bound"
+            );
+            let max = *burst_keys.last().context("a burst input latency")?;
+            ensure!(
+                max <= bound,
+                "the slowest key during the burst took {max:?}, over the {bound:?} bound"
+            );
+            Ok(())
+        })
+        .and_then(|()| match &quiet_error {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
+        })
         .and_then(|()| {
             let slowest = slowest.context("a round-trip")?;
             ensure!(
@@ -384,6 +491,17 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
         "round_trip_p99_us": percentile_us(&round_trips, 99),
         "round_trip_max_us": slowest.map(|d| d.as_micros() as u64),
         "round_trip_bound_ms": bound.as_millis() as u64,
+        "burst_keys": burst_keys.len(),
+        "burst_key_error": burst_key_error,
+        "burst_input_p50_us": percentile_us(&burst_keys, 50),
+        "burst_input_p95_us": percentile_us(&burst_keys, 95),
+        "burst_input_max_us": burst_keys.last().map(|d| d.as_micros() as u64),
+        "input_p95_bound_ms": input_bound.as_millis() as u64,
+        "quiet_keys": quiet_keys.len(),
+        "quiet_key_error": quiet_error,
+        "quiet_input_p50_us": percentile_us(&quiet_keys, 50),
+        "quiet_input_p95_us": percentile_us(&quiet_keys, 95),
+        "quiet_input_max_us": quiet_keys.last().map(|d| d.as_micros() as u64),
         "rss_before_burst_kib": rss_before,
         "rss_peak_during_burst_kib": rss_peak,
         "rss_samples_during_burst": rss_samples.load(Ordering::Relaxed),
