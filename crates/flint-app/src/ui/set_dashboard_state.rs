@@ -28,6 +28,7 @@ fn state_name(card: &SetCard) -> &'static str {
 impl SetDashboardModel {
     pub(in crate::ui) fn view_state(&self) -> SetDashboardState {
         SetDashboardState {
+            problems: self.problems.view_state(),
             cards: self
                 .cards
                 .iter()

@@ -225,6 +225,28 @@ pub struct SetDashboardState {
     pub totals: Vec<SetTotalState>,
     /// Names the members a total lacks, when one does.
     pub partial: Option<String>,
+    pub problems: CrossClusterProblemsState,
+}
+
+/// The ranked list and coverage shared by Home and the set dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrossClusterProblemsState {
+    pub rows: Vec<CrossClusterProblemState>,
+    pub total: usize,
+    pub not_covered: Vec<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrossClusterProblemState {
+    pub id: String,
+    pub cluster: String,
+    pub object: String,
+    pub severity: &'static str,
+    pub summary: &'static str,
+    pub reason: Option<&'static str>,
+    pub age: String,
+    pub count: usize,
 }
 
 /// One member's card.
@@ -468,6 +490,7 @@ pub enum Main {
         watched: Vec<HomeCardState>,
         /// The other clusters, in sidebar order.
         unwatched: Vec<HomeRowState>,
+        problems: CrossClusterProblemsState,
     },
     /// No kubeconfig file had a context: where Flint looked and what to do.
     NoContexts,

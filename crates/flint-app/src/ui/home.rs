@@ -22,7 +22,8 @@ use super::cluster_tag::tag_dot;
 use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, ClusterCard, ClusterRead, render_card,
 };
-use super::focus::link_focus;
+use super::dashboard::cross_cluster::CrossClusterProblems;
+use super::focus::link_focus_then;
 use super::keep_watching;
 use super::registry::{self, SelectCluster, ToggleKeepWatching};
 
@@ -207,8 +208,7 @@ impl HomeCard {
     }
 }
 
-/// The cards of `reads`, in their order. Runs off the UI thread; the objects behind the counts
-/// are dropped here.
+/// The cards of `reads`, in their order. Runs off the UI thread.
 pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
     reads
         .into_iter()
@@ -264,6 +264,7 @@ pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
     pub unwatched: Vec<HomeRow>,
+    pub problems: CrossClusterProblems,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -496,6 +497,7 @@ pub(super) fn render(
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
     scope: &FocusHandle,
+    scroll: &ScrollHandle,
     theme: &Theme,
 ) -> AnyElement {
     let mut content = v_flex()
@@ -547,6 +549,8 @@ pub(super) fn render(
                 ),
         );
     }
+    let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
+    content = content.child(problems);
     if !view.unwatched.is_empty() {
         content = content.child(
             v_flex()
@@ -562,12 +566,13 @@ pub(super) fn render(
                 ),
         );
     }
-    link_focus(v_flex().id("home"), scope)
+    link_focus_then(v_flex().id("home"), scope, reveal)
         .track_focus(scope)
         .flex_1()
         .min_w_0()
         .h_full()
         .overflow_y_scroll()
+        .track_scroll(scroll)
         .p_6()
         .child(content)
         .test_support()

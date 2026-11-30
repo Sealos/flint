@@ -84,6 +84,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home.navigated();
         if let Err(e) = self.check_disconnect(&action.cluster, cx) {
             tracing::warn!("{e}");
             return;

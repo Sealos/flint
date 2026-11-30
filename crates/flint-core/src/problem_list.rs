@@ -15,6 +15,9 @@ use crate::problems::{
     WorkloadKind,
 };
 
+/// The most problem rows shown in a dashboard.
+pub const MAX_PROBLEM_ROWS: usize = 20;
+
 /// The available problem data for one cluster in the list's scope.
 #[derive(Clone, Copy, Debug)]
 pub enum ClusterInput<'a> {
@@ -78,8 +81,6 @@ pub fn build<'a>(
     inputs: impl IntoIterator<Item = ClusterInput<'a>>,
     now: Timestamp,
 ) -> ProblemList {
-    const MAX_ROWS: usize = 20;
-
     let inputs: Vec<_> = inputs.into_iter().collect();
     debug_assert!(
         {
@@ -132,7 +133,7 @@ pub fn build<'a>(
     ProblemList {
         rows: groups
             .into_iter()
-            .take(MAX_ROWS)
+            .take(MAX_PROBLEM_ROWS)
             .map(|((cluster, kind, _), (problem, count))| ProblemRow {
                 cluster: cluster.to_owned(),
                 kind,
