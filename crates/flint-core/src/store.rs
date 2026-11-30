@@ -235,7 +235,7 @@ fn row_strings(row: &Row) -> impl Iterator<Item = &Arc<str>> {
         .chain(
             row.controller_owner
                 .iter()
-                .flat_map(|owner| [&owner.kind, &owner.uid]),
+                .flat_map(|owner| [&owner.group, &owner.kind, &owner.uid]),
         )
         .chain(row.labels.iter().flat_map(|(k, v)| [k, v]))
         .chain(row.cells.iter().filter_map(|cell| match cell {

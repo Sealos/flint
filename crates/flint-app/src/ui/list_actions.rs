@@ -42,7 +42,7 @@ impl ResourceList {
     fn row_position(&self, namespace: Option<&str>, name: &str) -> Option<usize> {
         let row = find_row(&self.shown, namespace, name)?;
         let row = &self.shown.rows[row];
-        if self.old_revision_hidden(&self.shown, row) {
+        if self.revision_excluded(row) {
             return None;
         }
         self.position_of(&row.uid)
@@ -185,7 +185,6 @@ impl ResourceList {
             return;
         }
         self.show_old_revisions = !self.show_old_revisions;
-        self.reconcile_revision_selection(cx);
         cx.emit(super::ListEvent::ShowOldRevisionsChanged(
             self.show_old_revisions,
         ));

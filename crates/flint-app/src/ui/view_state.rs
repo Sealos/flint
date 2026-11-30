@@ -639,7 +639,7 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
-    /// Search revealed an old ReplicaSet revision.
+    /// An old ReplicaSet revision shown while its list hides old revisions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dimmed: bool,
     /// Cell text as drawn (Secret cells masked), one per column.

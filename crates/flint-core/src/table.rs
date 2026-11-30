@@ -139,6 +139,7 @@ pub enum Cell {
 /// The controller owner reference's interned identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerOwner {
+    pub group: Arc<str>,
     pub kind: Arc<str>,
     pub uid: Arc<str>,
 }
@@ -406,7 +407,10 @@ pub(crate) struct WireMeta {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WireOwnerReference {
+    #[serde(default)]
+    api_version: String,
     #[serde(default)]
     kind: String,
     #[serde(default)]
@@ -885,6 +889,7 @@ pub(crate) fn build_row(
         .flatten()
         .find(|owner| owner.controller == Some(true))
         .map(|owner| ControllerOwner {
+            group: interner.intern(crate::discovery::api_group(&owner.api_version)),
             kind: interner.intern(&owner.kind),
             uid: interner.intern(&owner.uid),
         });
@@ -1350,6 +1355,42 @@ pub(crate) mod tests {
         let watched_owner = updated[0].controller_owner.as_ref().unwrap();
         assert!(Arc::ptr_eq(&owner.kind, &watched_owner.kind));
         assert!(Arc::ptr_eq(&owner.uid, &watched_owner.uid));
+    }
+
+    #[test]
+    fn table_rows_parse_and_intern_controller_api_groups() {
+        let mut table = pod_table(
+            &[
+                ("u1", "demo", "built-in", "Running"),
+                ("u2", "demo", "custom-1", "Running"),
+                ("u3", "demo", "custom-2", "Running"),
+                ("u4", "demo", "core", "Running"),
+            ],
+            true,
+            "10",
+        );
+        for (i, api_version) in ["apps/v1", "example.com/v1", "example.com/v2", "v1"]
+            .into_iter()
+            .enumerate()
+        {
+            table["rows"][i]["object"]["metadata"]["ownerReferences"] = json!([
+                {"apiVersion": "other.example.com/v1", "kind": "Other", "uid": "other"},
+                {"apiVersion": api_version, "kind": "Deployment", "uid": "owner", "controller": true}
+            ]);
+        }
+        let rows = object_rows(
+            parse(table),
+            true,
+            RowKind::default(),
+            &mut None,
+            &mut Interner::default(),
+            0,
+        );
+        let group = |i: usize| &rows[i].controller_owner.as_ref().unwrap().group;
+        assert_eq!(group(0).as_ref(), "apps");
+        assert_eq!(group(1).as_ref(), "example.com");
+        assert!(Arc::ptr_eq(group(1), group(2)));
+        assert!(group(3).is_empty());
     }
 
     // covers UP-20: a watch that keeps resuming through churn does not keep dead strings (#257).

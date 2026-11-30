@@ -236,7 +236,7 @@ impl ResourceList {
     pub fn focus_in(&self, window: &Window, cx: &App) -> Option<Focus> {
         if self.focus.is_focused(window) {
             Some(Focus::List)
-        } else if self.filter_focused(window, cx) {
+        } else if self.filter.focus_handle(cx).is_focused(window) {
             Some(Focus::ListFilter)
         } else {
             None

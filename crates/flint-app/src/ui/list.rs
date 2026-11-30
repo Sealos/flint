@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::detail::DetailView;
 use super::list_usage::{self, ListUsage, UsageSource, UsageSubject};
 use super::list_usage_bar;
 use flint_core::redact::{is_masked_column, is_secret_list};
@@ -68,7 +69,7 @@ pub struct Selected {
 /// A selection as it stood, to put back.
 struct SelectionBefore {
     selected: Option<Selected>,
-    ix: Option<usize>,
+    revealed_revision: Option<Box<str>>,
     seen: Option<u64>,
     gone: bool,
 }
@@ -76,6 +77,8 @@ struct SelectionBefore {
 pub enum ListEvent {
     /// The user selected an object (open its detail), or cleared the selection.
     Selected(Option<Selected>),
+    /// The selected ReplicaSet was hidden by the old-revision filter.
+    OldRevisionHidden,
     /// The selected object changed on the server: its resource version moved.
     SelectedChanged,
     /// The selected object is gone from a synced list (deleted).
@@ -220,6 +223,10 @@ pub struct ResourceList {
     show_wide: bool,
     show_old_revisions: bool,
     old_revisions: OldRevisions,
+    /// The one old revision kept in view for a named open or an unapplied edit.
+    revealed_revision: Option<Box<str>>,
+    /// The open pane, checked before filtering out its old revision.
+    revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
@@ -434,6 +441,8 @@ impl ResourceList {
             show_wide: false,
             show_old_revisions,
             old_revisions: OldRevisions::default(),
+            revealed_revision: None,
+            revision_detail: None,
             saved_widths: widths,
             selected: None,
             selected_ix: None,
@@ -852,11 +861,6 @@ impl ResourceList {
         };
         self.missing = None;
         let row = Arc::clone(&self.latest.rows[row]);
-        if self.old_revision_hidden(&self.latest, &row) {
-            return;
-        }
-        self.selection_before = Some(self.selection_now());
-        self.selected_seen = rows_revision(&self.latest, namespace);
         if self.problems.hides(&self.kind, &self.cluster, &row) {
             // Named from outside the list: a row the filter hides is not a target.
             self.clear_selection(cx);
@@ -865,13 +869,18 @@ impl ResourceList {
             return;
         }
         self.problems.clear_hidden_pick();
+        self.selection_before = Some(self.selection_now());
+        self.selected_seen = rows_revision(&self.latest, namespace);
+        self.revealed_revision = (self.revealed_revision.as_deref() == Some(&row.uid)
+            || self.old_revision_hidden(&self.latest, &row))
+        .then(|| row.uid.clone());
         self.selected = Some(Selected {
             uid: row.uid.clone(),
             name: row.name.to_string(),
             namespace: row.namespace.as_deref().map(str::to_owned),
             resource_version: row.resource_version.clone(),
         });
-        self.selected_ix = None;
+        self.selected_ix = self.position_of(&row.uid);
         self.selected_gone = false;
         self.reveal_selected = true;
         cx.emit(ListEvent::Selected(self.selected.clone()));
@@ -888,6 +897,15 @@ impl ResourceList {
         self.computing = true;
         self.dirty = false;
         let snapshot = self.latest.clone();
+        let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
+        let revealed_revision = self.revealed_revision.clone();
+        let reveal = revealed_revision.as_ref().and_then(|uid| {
+            let columns = revision_columns?;
+            let selected = self.selected.as_ref()?;
+            find_row(&snapshot, selected.namespace.as_deref(), &selected.name)
+                .filter(|&i| snapshot.rows[i].uid == *uid && columns.is_old(&snapshot.rows[i]))
+                .map(|i| i as u32)
+        });
         let columns = self.usage.columns_for(&snapshot.columns);
         let usage_source = self.usage.source().clone();
         let usage_generation = self.usage.generation();
@@ -901,7 +919,12 @@ impl ResourceList {
         // The core sorts by the cells rows hold. The usage columns are sorted below.
         let query = ViewQuery {
             namespaces: namespaces.clone(),
-            text: self.query.text.clone(),
+            // With a revealed row, apply the text filter below so it can admit that row too.
+            text: if reveal.is_some() {
+                String::new()
+            } else {
+                job_text.clone()
+            },
             sort: job_sort.filter(|sort| sort.column < snapshot.columns.len()),
         };
         self.sort_drawn = job_sort.is_some();
@@ -916,9 +939,9 @@ impl ResourceList {
         let job_only = only.clone();
         let job_measured = self.measured.clone();
         let job_problems = self.problems.row_filter(&self.kind, &self.cluster);
-        let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
         let show_old_revisions = self.show_old_revisions;
         let searching = !job_text.trim().is_empty();
+        let search_revealed = (searching && reveal.is_some()).then(|| job_text.clone());
         #[cfg(test)]
         let gate = self.compute_gate.clone();
         let job = cx.background_spawn(async move {
@@ -927,6 +950,15 @@ impl ResourceList {
                 let _ = gate.recv().await;
             }
             let rows = view.await;
+            let rows = if let Some(text) = search_revealed {
+                let matches = flint_core::view::text_filter(&job_snapshot, &text, unix_now());
+                rows.iter()
+                    .copied()
+                    .filter(|&i| reveal == Some(i) || matches(&job_snapshot.rows[i as usize]))
+                    .collect()
+            } else {
+                rows
+            };
             let rows: Arc<[u32]> = match &job_only {
                 Some(objects) => rows
                     .iter()
@@ -953,6 +985,7 @@ impl ResourceList {
                     &namespaces,
                     show_old_revisions,
                     searching,
+                    reveal,
                 )
             } else {
                 (rows, OldRevisions::default())
@@ -1017,11 +1050,18 @@ impl ResourceList {
                 if now != job_sort
                     || usage_generation != list.usage.generation()
                     || only_now != only.as_ref()
+                    || revealed_revision != list.revealed_revision
                     || (list.restoring_filter && job_text != list.query.text)
                     || (revision_columns.is_some()
                         && (show_old_revisions != list.show_old_revisions
                             || (!show_old_revisions && job_text != list.query.text)))
                 {
+                    list.remeasure |= restart;
+                    list.recompute(cx);
+                    return None;
+                }
+                if list.reconcile_revision_selection(&snapshot, cx) {
+                    // Keep the currently highlighted row while recomputing with its reveal.
                     list.remeasure |= restart;
                     list.recompute(cx);
                     return None;
@@ -1099,7 +1139,6 @@ impl ResourceList {
         self.reconcile_problem_selection(cx);
         self.shown = snapshot;
         self.rows = rows;
-        self.reconcile_revision_selection(cx);
         // `drawn` indexes into the snapshot's columns, and the automation state and `SortBy` read
         // it before the next frame lays it out, so lay it out again for these columns now.
         let (drawn, dropped) = self.layout(self.laid_out_width);
@@ -1185,24 +1224,53 @@ impl ResourceList {
                 || !flint_core::view::text_filter(snapshot, &self.query.text, unix_now())(row))
     }
 
-    fn hides_revision_selection(&self, selected: &Selected) -> bool {
-        if self.show_old_revisions || self.kind.as_str() != list_model::OLD_REVISION_KIND {
+    fn hides_revision_selection(&self, snapshot: &KindSnapshot, selected: &Selected) -> bool {
+        if self.show_old_revisions
+            || self.kind.as_str() != list_model::OLD_REVISION_KIND
+            || self.revealed_revision.as_deref() == Some(&selected.uid)
+        {
             return false;
         }
-        find_row(&self.shown, selected.namespace.as_deref(), &selected.name)
-            .map(|i| &self.shown.rows[i])
+        find_row(snapshot, selected.namespace.as_deref(), &selected.name)
+            .map(|i| &snapshot.rows[i])
             .filter(|row| row.uid == selected.uid)
-            .is_some_and(|row| self.old_revision_hidden(&self.shown, row))
+            .is_some_and(|row| self.old_revision_hidden(snapshot, row))
     }
 
-    fn reconcile_revision_selection(&mut self, cx: &mut Context<Self>) {
-        if self
+    /// Keeps an edited revision visible before publishing rows that would hide it.
+    /// Returns true when the rows need recomputing with the reveal.
+    fn reconcile_revision_selection(
+        &mut self,
+        snapshot: &KindSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selected) = self
             .selected
             .as_ref()
-            .is_some_and(|selected| self.hides_revision_selection(selected))
+            .filter(|selected| self.hides_revision_selection(snapshot, selected))
+        else {
+            return false;
+        };
+        if self
+            .revision_detail
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|detail| {
+                let detail = detail.read(cx);
+                detail.object().uid == selected.uid && detail.has_unapplied_edit(cx)
+            })
         {
-            self.hidden_selected = None;
-            self.clear_selection(cx);
+            self.revealed_revision = Some(selected.uid.clone());
+            return true;
+        }
+        self.hidden_selected = None;
+        self.clear_selection_as(ListEvent::OldRevisionHidden, cx);
+        false
+    }
+
+    pub(in crate::ui) fn track_revision_detail(&mut self, detail: &Entity<DetailView>) {
+        if self.kind.as_str() == list_model::OLD_REVISION_KIND {
+            self.revision_detail = Some(detail.downgrade());
         }
     }
 
@@ -1210,8 +1278,9 @@ impl ResourceList {
         self.old_revisions.in_scope > 0 || self.show_old_revisions
     }
 
-    pub(in crate::ui) fn filter_focused(&self, window: &Window, cx: &App) -> bool {
-        self.filter.focus_handle(cx).is_focused(window)
+    fn revision_excluded(&self, row: &Row) -> bool {
+        self.revealed_revision.as_deref() != Some(&row.uid)
+            && self.old_revision_hidden(&self.shown, row)
     }
 
     fn select_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1220,9 +1289,7 @@ impl ResourceList {
         };
         let row = &self.shown.rows[row_ix as usize];
         // Drawn from an earlier filter, with the new rows still being computed.
-        if self.problems.hides(&self.kind, &self.cluster, row)
-            || self.old_revision_hidden(&self.shown, row)
-        {
+        if self.problems.hides(&self.kind, &self.cluster, row) || self.revision_excluded(row) {
             return;
         }
         self.problems.clear_hidden_pick();
@@ -1246,6 +1313,11 @@ impl ResourceList {
         if self.selected.as_ref() != Some(&selected) {
             self.selection_before = Some(before);
             self.selected = Some(selected.clone());
+            if self.revealed_revision.as_deref() != Some(&selected.uid)
+                && self.revealed_revision.take().is_some()
+            {
+                self.recompute(cx);
+            }
             cx.emit(ListEvent::Selected(Some(selected)));
         }
         cx.notify();
@@ -1259,6 +1331,10 @@ impl ResourceList {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection_as(ListEvent::Selected(None), cx);
+    }
+
+    fn clear_selection_as(&mut self, event: ListEvent, cx: &mut Context<Self>) {
         // An object still waited for would be selected later, out of the blue.
         self.pending_select = None;
         self.select_first_in = None;
@@ -1267,7 +1343,10 @@ impl ResourceList {
             self.selection_before = Some(self.selection_now());
             self.selected = None;
             self.selected_ix = None;
-            cx.emit(ListEvent::Selected(None));
+            cx.emit(event);
+            if self.revealed_revision.take().is_some() {
+                self.recompute(cx);
+            }
             cx.notify();
         }
     }
@@ -1279,7 +1358,7 @@ impl ResourceList {
     fn selection_now(&self) -> SelectionBefore {
         SelectionBefore {
             selected: self.selected.clone(),
-            ix: self.selected_ix,
+            revealed_revision: self.revealed_revision.clone(),
             seen: self.selected_seen,
             gone: self.selected_gone,
         }
@@ -1290,15 +1369,17 @@ impl ResourceList {
         let Some(before) = self.selection_before.take() else {
             return false;
         };
-        if before
-            .selected
-            .as_ref()
-            .is_some_and(|selected| self.hides_revision_selection(selected))
+        self.revealed_revision = before.revealed_revision;
+        if let Some(selected) = &before.selected
+            && self.hides_revision_selection(&self.shown, selected)
         {
-            return false;
+            self.revealed_revision = Some(selected.uid.clone());
         }
         self.selected = before.selected;
-        self.selected_ix = before.ix;
+        self.selected_ix = self
+            .selected
+            .as_ref()
+            .and_then(|s| self.position_of(&s.uid));
         self.selected_seen = before.seen;
         self.selected_gone = before.gone;
         self.reveal_selected = true;

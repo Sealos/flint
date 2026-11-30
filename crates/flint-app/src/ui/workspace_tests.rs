@@ -15,8 +15,8 @@ use crate::ui::list::ResourceList;
 use crate::ui::nav::NavPanel;
 use crate::ui::registry::{self, ActionError};
 use crate::ui::support_tests::{
-    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_window_over,
-    open_workspace,
+    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_replicaset_workspace,
+    open_window_over, open_workspace, replicasets,
 };
 use crate::ui::view_state::Focus;
 
@@ -251,6 +251,121 @@ async fn clicks_keep_focus_and_keys_follow(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(t.workspace.read_with(cx, |ws, _| ws.detail.is_none()));
+}
+
+#[gpui_kit::test]
+async fn opening_an_old_revision_by_name_reveals_only_that_row(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("active", 1), ("old-a", 0), ("old-b", 0)])
+        .await;
+    let list = t.list(cx).unwrap();
+    let changes = Rc::new(Cell::new(0));
+    let recorded = changes.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&list, move |_, event, _| {
+            if matches!(
+                event,
+                crate::ui::list::ListEvent::ShowOldRevisionsChanged(_)
+            ) {
+                recorded.set(recorded.get() + 1);
+            }
+        })
+    });
+
+    t.click(cx, "list-filter");
+    t.type_text(cx, "active");
+    t.dispatch(
+        cx,
+        "workspace::OpenObject",
+        json!({"kind": "replicasets", "namespace": "demo", "name": "old-a"}),
+    )
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_some()
+    })
+    .await;
+
+    let name = t
+        .detail(cx)
+        .unwrap()
+        .read_with(cx, |detail, _| detail.object().name.clone());
+    assert_eq!(name, "old-a");
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.filter, "active");
+    assert_eq!(state.show_old_revisions, Some(false));
+    assert_eq!(state.old_revisions_hidden, Some(1));
+    assert_eq!(state.count, "2");
+    assert_eq!(state.rows.len(), 2);
+    assert!(
+        state
+            .rows
+            .iter()
+            .any(|row| row.name == "old-a" && row.selected && row.dimmed)
+    );
+
+    t.click(cx, "row-uid-active");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_none()
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.count, "1");
+    assert_eq!(state.old_revisions_hidden, Some(2));
+    assert_eq!(changes.get(), 0);
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.ui_state.show_old_revisions("kind-alpha"))
+    );
+}
+
+#[gpui_kit::test]
+async fn hiding_a_selected_revision_preserves_dock_focus_and_returns_detail_focus(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("revision", 1)]).await;
+    let list = t.list(cx).unwrap();
+    let (_id, _shell) = open_fake_shell(cx, &t);
+    let shell_focus = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock
+            .read(cx)
+            .active_terminal()
+            .unwrap()
+            .read(cx)
+            .tab_focus()
+    });
+    for (version, focus_detail) in [(2, false), (4, true)] {
+        t.feed_list(cx, replicasets(&[("revision", 1)], version))
+            .await;
+        t.click(cx, "row-uid-revision");
+        let detail = t.detail(cx).unwrap();
+        let focus = if focus_detail {
+            detail.read_with(cx, |detail, _| detail.focus_handle().clone())
+        } else {
+            shell_focus.clone()
+        };
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        t.feed_list(cx, replicasets(&[("revision", 0)], version + 1))
+            .await;
+        assert!(t.detail(cx).is_none());
+        assert_eq!(t.selected(cx), None);
+        assert_eq!(t.row_count(cx), 0);
+        cx.update_window(t.window, |_, window, cx| {
+            let expected = if focus_detail {
+                list.read(cx).focus_handle()
+            } else {
+                &shell_focus
+            };
+            assert!(
+                expected.is_focused(window),
+                "detail initially focused: {focus_detail}"
+            );
+        })
+        .unwrap();
+    }
 }
 
 // A cluster switch drops the focused list; focus comes back to the workspace, so its actions

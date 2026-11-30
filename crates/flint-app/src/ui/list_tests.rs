@@ -6,7 +6,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::table::ControllerOwner;
 use flint_core::{
     Cell, Column, ColumnRole, ColumnType, ConnectionState, CoreConfig, CoreHandle, KindId,
     KindSnapshot, RefusalCause, Row, Settings, SyncState,
@@ -19,7 +18,7 @@ use gpui_kit::{
 };
 
 use super::{Remembered, ResourceList};
-use crate::ui::support_tests::open_workspace_with;
+use crate::ui::support_tests::{open_workspace_with, replicasets};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -188,37 +187,8 @@ async fn old_revisions_hide_by_default_and_search_reveals_matches_dimmed(cx: &mu
         "Replica Sets",
         900.,
     );
-    let mut snapshot = Arc::unwrap_or_clone(pods(
-        &[
-            ("demo", "web-a", 0),
-            ("demo", "web-b", 0),
-            ("demo", "web-c", 0),
-        ],
-        SyncState::Synced,
-        1,
-    ));
-    snapshot.kind = KindId::new("apps", "replicasets");
-    snapshot.columns = [
-        column("Name", ColumnRole::Name, ColumnType::String, 0),
-        column("Namespace", ColumnRole::Namespace, ColumnType::String, 0),
-        column("Current", ColumnRole::Value, ColumnType::Integer, 0),
-        column("Desired", ColumnRole::Value, ColumnType::Integer, 0),
-    ]
-    .into();
-    for (row, current) in snapshot.rows.iter_mut().zip([0, 0, 1]) {
-        let row = Arc::make_mut(row);
-        row.controller_owner = Some(ControllerOwner {
-            kind: "Deployment".into(),
-            uid: "deployment-uid".into(),
-        });
-        row.cells = Box::new([
-            Cell::Name,
-            Cell::Namespace,
-            Cell::Int(current),
-            Cell::Int(0),
-        ]);
-    }
-    list.update(cx, |list, cx| list.set_snapshot(Arc::new(snapshot), cx));
+    let snapshot = replicasets(&[("web-a", 0), ("web-b", 0), ("web-c", 1)], 1);
+    list.update(cx, |list, cx| list.set_snapshot(snapshot, cx));
 
     let ids = ["uid-web-a", "uid-web-b", "uid-web-c"];
     cx.wait_for(window, WAIT, move |window, _| {
@@ -278,6 +248,41 @@ async fn old_revisions_hide_by_default_and_search_reveals_matches_dimmed(cx: &mu
     })
     .await;
     assert_eq!(list.read_with(cx, |list, _| list.selected_name()), None);
+}
+
+#[gpui_kit::test]
+async fn the_old_revision_key_toggles_only_the_replicaset_list(cx: &mut TestAppContext) {
+    use crate::ui::support_tests::open_replicaset_workspace;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("active", 1), ("old", 0)]).await;
+    let key = "secondary-shift-y";
+    assert_eq!(t.row_count(cx), 1);
+    t.press(cx, key);
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old").is_some()
+    })
+    .await;
+    t.press(cx, key);
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old").is_none()
+    })
+    .await;
+
+    t.open_kind(
+        cx,
+        "pods",
+        crate::ui::support_tests::pods(&[("demo", "pod", 0)]),
+    )
+    .await;
+    let list = t.list(cx).unwrap();
+    let before = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(before.show_old_revisions, None);
+    t.press(cx, key);
+    let after = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(after.show_old_revisions, None);
+    assert_eq!(after.rows, before.rows);
+    assert!(t.detail(cx).is_none());
 }
 
 // covers UP-21: beside an open detail pane the list is about 280 px wide, and a long kind name

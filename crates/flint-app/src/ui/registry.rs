@@ -3318,7 +3318,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Toggle Old ReplicaSet Revisions",
             "Show or hide old ReplicaSet revisions on the active cluster.",
         )
-        .of(C::List, S::List),
+        .of(C::List, S::List)
+        .keys(&["secondary-shift-y"], Some(LIST_ALONE)),
         Spec::unit::<ToggleProblemsOnly>(
             "Toggle Problems Only",
             "Show only the rows with problems, in a list of pods, workloads or nodes.",

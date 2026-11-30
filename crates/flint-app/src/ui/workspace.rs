@@ -1762,29 +1762,31 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ListEvent::Selected(None) => {
+            ListEvent::Selected(None) | ListEvent::OldRevisionHidden => {
+                let revision_hidden = matches!(event, ListEvent::OldRevisionHidden);
                 if self.unapplied_edit(cx).is_some() {
                     if list.update(cx, |list, cx| list.undo_selection(cx)) {
-                        let list = list.clone();
-                        self.asks_before_leaving(window, cx, move |_, _, cx| {
-                            list.update(cx, |list, cx| list.clear_selection(cx));
-                        });
+                        if !revision_hidden {
+                            let list = list.clone();
+                            self.asks_before_leaving(window, cx, move |_, _, cx| {
+                                list.update(cx, |list, cx| list.clear_selection(cx));
+                            });
+                        }
                     } else {
-                        // A newly hidden revision cannot be selected again. Keep its edit open.
                         self.drop_pane_unless_edited(cx);
                     }
                     return;
                 }
                 self.menu_row_pending = false;
                 self.clear_action_error(cx);
+                let detail_focused = self.detail.as_ref().is_some_and(|detail| {
+                    detail.read(cx).focus_handle().contains_focused(window, cx)
+                });
                 self.detail = None;
                 self._detail_subscriptions.clear();
                 self.close_changed_confirmations(window, cx);
-                let list = list.read(cx);
-                if list.kind().as_str() != super::list_model::OLD_REVISION_KIND
-                    || !list.filter_focused(window, cx)
-                {
-                    let focus = list.focus_handle().clone();
+                let focus = list.read(cx).focus_handle().clone();
+                if !revision_hidden || detail_focused || focus.is_focused(window) {
                     window.focus(&focus, cx);
                 }
                 // The closed pane's YAML, if it had focus.
@@ -1844,6 +1846,7 @@ impl Workspace {
                     }
                     detail
                 });
+                list.update(cx, |list, _| list.track_revision_detail(&detail));
                 self._detail_subscriptions =
                     vec![
                         Self::close_confirmations_on_change(&detail, window, cx),

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::unapplied::dialog;
 use crate::ui::closing::Quits;
 use crate::ui::detail::{DetailView, ObjectRef};
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
+use crate::ui::support_tests::{TestWorkspace, WAIT, open_replicaset_workspace, open_workspace};
 
 /// The workspace with pods `web` and `api` listed, `web` open with an edit typed.
 async fn editing(
@@ -40,10 +40,17 @@ pub(super) fn type_edit(
     namespace: &str,
     name: &str,
 ) {
+    let (api_version, kind) = detail.read_with(cx, |detail, _| {
+        if detail.object().kind.as_str() == "replicasets.apps" {
+            ("apps/v1", "ReplicaSet")
+        } else {
+            ("v1", "Pod")
+        }
+    });
     let object = ObjectDetail {
         object: json!({
-            "apiVersion": "v1",
-            "kind": "Pod",
+            "apiVersion": api_version,
+            "kind": kind,
             "metadata": {
                 "name": name, "namespace": namespace, "uid": format!("uid-{name}"),
                 "resourceVersion": "1",
@@ -144,6 +151,69 @@ async fn selecting_another_row_asks(cx: &mut TestAppContext) {
     t.click(cx, "ok");
     answered(cx, &t).await;
     assert_eq!(shown_name(cx, &t).as_deref(), Some("api"));
+}
+
+#[gpui_kit::test]
+async fn a_search_revealed_revision_stays_highlighted_until_its_edit_is_discarded(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("active", 1), ("old", 0)]).await;
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.click(cx, "list-filter");
+    t.type_text(cx, "old");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old").is_some()
+    })
+    .await;
+    t.click(cx, "row-uid-old");
+    let detail = t.detail(cx).unwrap();
+    type_edit(cx, &t, &detail, "demo", "old");
+    assert!(has_edit(cx, &detail));
+
+    t.click(cx, "list-filter");
+    t.press(cx, "secondary-a");
+    t.type_text(cx, "active");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-active").is_some()
+    })
+    .await;
+    let list = t.list(cx).unwrap();
+    let highlighted = |cx: &mut TestAppContext| {
+        list.read_with(cx, |list, _| {
+            list.view_state()
+                .rows
+                .into_iter()
+                .find(|row| row.selected)
+                .map(|row| row.name)
+        })
+    };
+    assert!(!t.has_dialog(cx));
+    assert_eq!(highlighted(cx), shown_name(cx, &t));
+    assert_eq!(highlighted(cx).as_deref(), Some("old"));
+
+    t.click(cx, "row-uid-active");
+    asked(cx, &t).await;
+    assert_eq!(highlighted(cx).as_deref(), Some("old"));
+    assert_eq!(highlighted(cx), shown_name(cx, &t));
+    t.press(cx, "escape");
+    answered(cx, &t).await;
+    assert!(has_edit(cx, &detail));
+    assert!(editor_focused(cx, &t, &detail));
+    assert_eq!(highlighted(cx), shown_name(cx, &t));
+
+    t.click(cx, "row-uid-active");
+    asked(cx, &t).await;
+    t.click(cx, "ok");
+    answered(cx, &t).await;
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old").is_none()
+    })
+    .await;
+    assert_eq!(highlighted(cx).as_deref(), Some("active"));
+    assert_eq!(highlighted(cx), shown_name(cx, &t));
+    assert!(!has_edit(cx, &detail));
 }
 
 // #394: closing the pane asks, by key and by the same action its button sends. Enter keeps.

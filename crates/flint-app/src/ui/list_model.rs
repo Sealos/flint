@@ -36,7 +36,7 @@ impl OldRevisionColumns {
     pub fn is_old(self, row: &Row) -> bool {
         row.controller_owner
             .as_ref()
-            .is_some_and(|owner| &*owner.kind == "Deployment")
+            .is_some_and(|owner| &*owner.kind == "Deployment" && &*owner.group == "apps")
             && matches!(row.cells.get(self.desired), Some(Cell::Int(0)))
             && matches!(row.cells.get(self.current), Some(Cell::Int(0)))
     }
@@ -49,6 +49,7 @@ impl OldRevisionColumns {
         namespaces: &[String],
         show: bool,
         searching: bool,
+        reveal: Option<u32>,
     ) -> (Arc<[u32]>, OldRevisions) {
         let total = snapshot.rows.iter().filter(|row| self.is_old(row)).count();
         let in_scope = if namespaces.is_empty() || !snapshot.namespaced {
@@ -60,15 +61,20 @@ impl OldRevisionColumns {
                 .count()
         };
         let is_old = |index: u32| self.is_old(&snapshot.rows[index as usize]);
-        let revealed = if !show && searching {
-            rows.iter().filter(|&&i| is_old(i)).count()
-        } else {
-            0
-        };
         let rows = if !show && !searching && in_scope > 0 {
-            rows.iter().copied().filter(|&i| !is_old(i)).collect()
+            rows.iter()
+                .copied()
+                .filter(|&i| reveal == Some(i) || !is_old(i))
+                .collect()
         } else {
             rows
+        };
+        let revealed = if show {
+            0
+        } else if searching {
+            rows.iter().filter(|&&i| is_old(i)).count()
+        } else {
+            usize::from(reveal.is_some_and(|i| rows.contains(&i)))
         };
         (
             rows,
@@ -76,7 +82,7 @@ impl OldRevisionColumns {
                 in_scope,
                 hidden_in_scope: if show { 0 } else { in_scope - revealed },
                 hidden_total: if show { 0 } else { total - revealed },
-                dimmed: (!show && searching).then_some(self),
+                dimmed: (!show).then_some(self),
             },
         )
     }
@@ -1650,12 +1656,26 @@ mod tests {
         ] {
             let mut row = Arc::unwrap_or_clone(row(name, ""));
             row.controller_owner = owner_kind.map(|kind| ControllerOwner {
+                group: "apps".into(),
                 kind: kind.into(),
                 uid: "owner".into(),
             });
             row.cells = cells.into();
             assert_eq!(counts.is_old(&row), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_replicaset_owned_by_a_custom_deployment_stays_visible() {
+        let mut snapshot =
+            Arc::unwrap_or_clone(crate::ui::support_tests::replicasets(&[("old", 0)], 1));
+        let row = Arc::make_mut(&mut snapshot.rows[0]);
+        row.controller_owner.as_mut().unwrap().group = "example.com".into();
+        let columns =
+            OldRevisionColumns::for_list(snapshot.kind.as_str(), &snapshot.columns).unwrap();
+        let (shown, revisions) = columns.filter(&snapshot, Arc::from([0]), &[], false, false, None);
+        assert_eq!(&*shown, [0]);
+        assert_eq!(revisions.hidden_text(), None);
     }
 
     #[test]
