@@ -9,6 +9,7 @@
 //! that is refused, at once or once loaded, says why ([`DetailEvent::Refused`]).
 
 use flint_core::action_kinds::ScalePaths;
+use flint_core::autoscaler_hold::{self, HoldState};
 use flint_core::port_forward::{DeclaredPort, ForwardTarget, declared_ports};
 use flint_core::{KindId, LogSubject, LogTarget, PodSet, WorkloadPod, WorkloadTarget};
 use gpui_kit::*;
@@ -724,6 +725,18 @@ impl DetailView {
                 .pointer("/spec/unschedulable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)),
+        }
+    }
+
+    /// How the autoscaler shown is paused, once fetched (`None`: its kind has no pause); `Err`
+    /// says why it is not known.
+    pub(in crate::ui) fn hold_state(&self) -> Result<Option<HoldState>, String> {
+        match &self.fetch {
+            Fetch::Loading => Err(format!("{} is still loading", self.object.name)),
+            Fetch::Failed(e) => Err(format!("it could not be fetched: {e}")),
+            Fetch::Loaded { detail, .. } => {
+                Ok(autoscaler_hold::state(&self.object.kind, &detail.object))
+            }
         }
     }
 

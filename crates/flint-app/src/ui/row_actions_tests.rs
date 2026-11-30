@@ -193,7 +193,7 @@ pub(super) fn show_fetched(cx: &mut TestAppContext, t: &TestWorkspace, object: O
 }
 
 /// Shows the detail pane's object as still loading, as on a slow server.
-fn show_loading(cx: &mut TestAppContext, t: &TestWorkspace) {
+pub(super) fn show_loading(cx: &mut TestAppContext, t: &TestWorkspace) {
     let detail = t
         .workspace
         .read_with(cx, |ws, _| ws.detail.clone().unwrap());

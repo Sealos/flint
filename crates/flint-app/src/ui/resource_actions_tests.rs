@@ -472,6 +472,87 @@ async fn a_custom_resource_offers_scale_with_readable_paths(cx: &mut TestAppCont
     assert!(text.starts_with("Replicas now: 4."), "{text}");
 }
 
+// covers UP-134: Pause, Hold Replicas and Resume all wait for the scaler to load; once it has,
+// Pause is disabled on a paused scaler or over a `paused: "false"`, whose effect depends on the
+// KEDA version, and Resume on one that scales.
+#[gpui_kit::test]
+async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let mut sections = standard_sections();
+    sections.push(section(
+        "keda.sh",
+        SectionKind::ApiGroup,
+        vec![entry(
+            "keda.sh",
+            "scaledobjects",
+            "ScaledObject",
+            "ScaledObjects",
+            true,
+        )],
+    ));
+    t.connect_alpha(cx, sections.clone()).await;
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    let scalers = objects(
+        KindId::new("keda.sh", "scaledobjects"),
+        &[("demo", "web", 0)],
+        SyncState::Synced,
+        1,
+    );
+    t.open_kind(cx, "scaledobjects.keda.sh", scalers).await;
+    right_click(cx, &t, "web").await;
+    t.press(cx, "escape");
+    const ACTIONS: [&str; 3] = [
+        "workspace::PauseAutoscaler",
+        "workspace::HoldReplicas",
+        "workspace::ResumeAutoscaler",
+    ];
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false; 3], "nothing before the scaler loads");
+    let scaler = |annotations: Value| {
+        fetched(json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web",
+                         "annotations": annotations},
+        }))
+    };
+    for (annotations, expected) in [
+        (json!({}), [true, true, false]),
+        (
+            json!({"autoscaling.keda.sh/paused": "true"}),
+            [false, true, true],
+        ),
+        (
+            json!({"autoscaling.keda.sh/paused": "false"}),
+            [false, true, true],
+        ),
+        (
+            json!({"autoscaling.keda.sh/paused-replicas": "2"}),
+            [true, true, true],
+        ),
+    ] {
+        show_fetched(cx, &t, scaler(annotations.clone()));
+        assert_eq!(offered(cx), expected, "{annotations}");
+    }
+}
+
 // covers UP-53: a drain's two options start unchecked and each says what is lost.
 #[gpui_kit::test]
 async fn the_drain_dialog_says_what_each_option_loses(cx: &mut TestAppContext) {
