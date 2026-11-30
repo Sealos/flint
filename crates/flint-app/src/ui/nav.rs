@@ -168,7 +168,9 @@ impl NavPanel {
         div().absolute().inset_0().child(
             Scrollbar::vertical(&self.scroll)
                 .id("nav-scrollbar")
-                .mode(ScrollbarMode::Hover),
+                .mode(ScrollbarMode::Hover)
+                // Over its own column, not over the list the handle belongs to.
+                .viewport_from_layout(),
         )
     }
 
