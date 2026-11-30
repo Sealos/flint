@@ -746,6 +746,7 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state: LogState::Streaming,
+        queued: false,
     };
     let status = PodSetStatus {
         selector: Some("app=web".into()),
@@ -2825,6 +2826,7 @@ async fn open_web_workload(
             source: Arc::new(LineSource::new("web-1", "app")),
             uid: "uid-web-1".into(),
             state: LogState::Streaming,
+            queued: false,
         }],
         ..Default::default()
     };
@@ -2956,6 +2958,77 @@ async fn a_stale_stream_row_does_not_open_the_replacement_pod(cx: &mut TestAppCo
     assert_eq!(dock_tab_count(cx, &t), 1);
     let why = refusal_shown(cx, &t);
     assert!(why.contains("web-1 is no longer the pod listed"), "{why}");
+}
+
+// covers #268: Retry from a workload tab's streams list needs a workload tab shown and a pod, its
+// uid and a container; it reads that tab's own session again (no tab opens), and is refused for a
+// pod listed no more or once the tab's context points at another server.
+#[gpui_kit::test]
+async fn a_streams_retry_is_checked_before_it_runs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let retry = json!({"pod": "web-1", "container": "app", "uid": "uid-web-1"});
+    activate(cx, &t, "kind-alpha").await;
+    assert_eq!(
+        dispatch(cx, &t, "logs::RetryPodStream", retry.clone()),
+        Err(ActionError::NotAvailable("logs::RetryPodStream".into())),
+        "no workload tab shown"
+    );
+    let _workload = open_web_workload(cx, &t).await;
+    assert!(matches!(
+        dispatch(
+            cx,
+            &t,
+            "logs::RetryPodStream",
+            json!({"pod": "web-1", "container": " ", "uid": "uid-web-1"})
+        ),
+        Err(ActionError::Rejected { .. })
+    ));
+    dispatch(cx, &t, "logs::RetryPodStream", retry.clone()).unwrap();
+    draw(cx, &t);
+    assert_eq!(dock_tab_count(cx, &t), 1, "no tab opens: it is a retry");
+    assert_eq!(refusal_shown(cx, &t), "");
+
+    // A pod recreated under the listed name.
+    let _ = dispatch(
+        cx,
+        &t,
+        "logs::RetryPodStream",
+        json!({"pod": "web-1", "container": "app", "uid": "uid-before"}),
+    );
+    let why = refusal_shown(cx, &t);
+    assert!(why.contains("web-1 is no longer the pod listed"), "{why}");
+}
+
+// covers #268: Retry reads on the connection the tab opened on: once its context points at
+// another server, it is refused rather than read there.
+#[gpui_kit::test]
+async fn a_streams_retry_is_refused_once_the_context_moved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let _workload = open_web_workload(cx, &t).await;
+    t.model.update(cx, |model, cx| {
+        if let Some(c) = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+        {
+            c.info.server = Some("https://moved.example:6443".into());
+        }
+        cx.notify();
+    });
+    draw(cx, &t);
+    let _ = dispatch(
+        cx,
+        &t,
+        "logs::RetryPodStream",
+        json!({"pod": "web-1", "container": "app", "uid": "uid-web-1"}),
+    );
+    let why = refusal_shown(cx, &t);
+    assert!(
+        why.contains("has changed since this log tab opened"),
+        "{why}"
+    );
 }
 
 // covers #265: automation gets a range the tab can't read refused, and a workload tab's newest

@@ -727,11 +727,31 @@ pub(in crate::ui) fn lists_of(
         (ProblemCategory::ShortWorkloads, short),
     ]);
     for (scaler, objects) in Scaler::ALL.into_iter().zip(scalers) {
-        let label = scaler_list_label(scaler);
         let category = ProblemCategory::of_scaler(scaler);
-        lists.insert(category, vec![list(scaler.resource(), label, objects)]);
+        // Karpenter's count covers NodePools and NodeClaims and opens one list: the NodePools
+        // when one of them has a problem, as the cause of its NodeClaims', else the NodeClaims.
+        if lists
+            .get(&category)
+            .and_then(|lists| lists.first())
+            .is_some_and(|shown| shown.filter.objects.len() > 0)
+        {
+            continue;
+        }
+        let shown = list(scaler_list_kind(scaler), scaler_list_label(scaler), objects);
+        lists.insert(category, vec![shown]);
     }
     lists
+}
+
+/// The kind an autoscaler's count opens, as `OpenView` takes it. Karpenter's are named with
+/// their group: another add-on, such as Crossplane's GKE provider, serves a `nodepools` too.
+pub(in crate::ui) const fn scaler_list_kind(scaler: Scaler) -> &'static str {
+    match scaler {
+        Scaler::Hpa => "horizontalpodautoscalers",
+        Scaler::Keda => "scaledobjects",
+        Scaler::NodePool => "nodepools.karpenter.sh",
+        Scaler::NodeClaim => "nodeclaims.karpenter.sh",
+    }
 }
 
 /// What the list an autoscaler's count opens is filtered to.
@@ -739,6 +759,8 @@ const fn scaler_list_label(scaler: Scaler) -> &'static str {
     match scaler {
         Scaler::Hpa => "HPAs that cannot scale or sit at their maximum",
         Scaler::Keda => "ScaledObjects that cannot scale or sit at their maximum",
+        Scaler::NodePool => "NodePools that cannot launch nodes or sit at a limit",
+        Scaler::NodeClaim => "NodeClaims whose node is stuck joining",
     }
 }
 

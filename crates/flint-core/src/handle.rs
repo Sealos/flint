@@ -473,6 +473,8 @@ pub(crate) enum Request {
         /// Registered when the session was opened, so whether it is shown counts from the
         /// start; the session keeps it while it runs.
         budget: crate::logs::Budgeted,
+        /// Requests to read one failed stream of a workload session again.
+        retries: crate::logs::RetryReceiver,
     },
     CloseLogs {
         id: u64,
@@ -1550,6 +1552,7 @@ impl CoreHandle {
         let (snapshots, mut rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
         rx.mark_changed();
         let (paused, paused_rx) = watch::channel(false);
+        let (retry, retries) = tokio::sync::mpsc::unbounded_channel();
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let budget = crate::logs::Budgeted::new(self.log_budget.clone(), id);
         let trim_cutoff = budget.cutoff();
@@ -1564,8 +1567,10 @@ impl CoreHandle {
             snapshots,
             paused: paused_rx,
             budget,
+            retries,
         });
         LogSession {
+            retry,
             id,
             cluster: cluster.to_owned(),
             subject,
@@ -2191,6 +2196,7 @@ impl std::fmt::Debug for Subscription {
 /// A running log session, from [`CoreHandle::open_logs`]. Holds only the newest snapshot, so a
 /// slow reader skips intermediate ones. Dropping it stops the session.
 pub struct LogSession {
+    retry: tokio::sync::mpsc::UnboundedSender<crate::logs::StreamRetry>,
     id: u64,
     cluster: ClusterId,
     subject: LogSubject,
@@ -2261,6 +2267,25 @@ impl LogSession {
 
     pub fn is_paused(&self) -> bool {
         *self.paused.borrow()
+    }
+
+    /// Reads one stream of a workload session again, if it is the one listed (`uid` is the
+    /// pod's, as [`crate::StreamStatus::uid`] says) and ended on an error. No other stream is
+    /// touched. Does nothing for a pod session, or when the stream is not failed by the time
+    /// the core takes the request.
+    pub fn retry_stream(&self, pod: &str, uid: &str, container: &str) {
+        let _ = self.retry.send(crate::logs::StreamRetry {
+            pod: pod.to_owned(),
+            uid: uid.to_owned(),
+            container: container.to_owned(),
+        });
+    }
+
+    /// Whether [`LogSession::retry_stream`] can still reach the session: not once it was stopped
+    /// (its cluster disconnected) or the core has stopped. A tab whose session ended this way
+    /// is reopened to read again.
+    pub fn can_retry(&self) -> bool {
+        !self.retry.is_closed()
     }
 
     /// Whether this session's tab is the one shown. The shared log memory budget trims the
