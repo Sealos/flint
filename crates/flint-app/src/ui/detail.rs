@@ -151,9 +151,11 @@ pub(in crate::ui) enum Pending {
     Logs {
         previous: bool,
     },
-    /// In the named container, or the default one.
+    /// In the named container, or the default one, of the named pod of a workload, or of the
+    /// first ready one.
     Shell {
         container: Option<String>,
+        pod: Option<String>,
     },
 }
 
@@ -1047,7 +1049,7 @@ impl DetailView {
         }
         // A pod whose default container is not running still offers the others.
         let picker = self.shell_picker();
-        if let Err(e) = self.shell_check::<OpenShell>(None)
+        if let Err(e) = self.shell_check::<OpenShell>(None, None)
             && picker.is_none()
         {
             return Some(
@@ -1156,7 +1158,7 @@ impl DetailView {
             .map(|e| actions::reason(&e));
         // A picker that still offers a running container says nothing against Shell.
         let shell = self
-            .shell_check::<OpenShell>(None)
+            .shell_check::<OpenShell>(None, None)
             .err()
             .filter(|_| self.shell_picker().is_none())
             .map(|e| actions::reason(&e));
@@ -2019,6 +2021,7 @@ pub(in crate::ui) fn shell_item(
     let item = picker_item(shell_label(name, default, running), key).disabled(!running);
     let action = OpenContainerShell {
         container: name.to_owned(),
+        pod: None,
     };
     (item, action)
 }

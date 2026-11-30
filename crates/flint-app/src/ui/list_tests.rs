@@ -1979,3 +1979,25 @@ async fn a_missing_namespace_is_named_with_a_way_out(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+// covers #251: the keyboard menu anchors to the shown table, not to the rows inside it, which
+// move left when the columns are scrolled sideways.
+#[test]
+fn the_keyboard_row_menu_anchors_inside_the_shown_table() {
+    use gpui_kit::{point, px, size};
+
+    let shown = Bounds::new(point(px(200.), px(40.)), size(px(600.), px(300.)));
+    // The rows are wider than the pane and scrolled 120 px to the left.
+    let rows = Bounds::new(point(px(80.), px(64.)), size(px(1200.), px(276.)));
+    let at = |scrolled: f32, ix: usize| super::row_menu_anchor(shown, rows, px(scrolled), ix);
+    let p = at(0., 2);
+    assert_eq!(
+        p.x,
+        px(232.),
+        "the shown table's left edge, not the scrolled rows'"
+    );
+    assert_eq!(p.y, px(64. + 48. + 24.), "under the row");
+    // A row scrolled out above or below is kept inside the shown rows.
+    assert_eq!(at(-480., 0).y, px(64. + 24.));
+    assert_eq!(at(0., 40).y, px(340.));
+}
