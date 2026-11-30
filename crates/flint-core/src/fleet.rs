@@ -22,12 +22,12 @@
 //!
 //! After a member's write to a kind with rollouts (Deployments, StatefulSets, DaemonSets), the
 //! run waits for that rollout ([`crate::rollout::rollout_wait`]) before the next member. The wait
-//! is tied to the generation the write answered with, so a spec changed again at any point after
-//! the write, before the first read too, is superseded; a write whose generation is not known
-//! does not pass. A rollout that fails or does not finish within the plan's timeout fails the
-//! member and stops the run. The wait only reads, each time through the gate the write went through: the same
-//! member, pin and credential identity, and refused after a disconnect. A delete waits for
-//! nothing.
+//! is tied to the generation the cluster showed for the write, so a spec changed again at any
+//! point after the write, before the first read too, is superseded; a write whose generation the
+//! cluster did not show, or whose change the cluster altered, does not pass. A rollout that fails
+//! or does not finish within the plan's timeout fails the member and stops the run. The wait only
+//! reads, each time through the gate the write went through: the same member, pin and credential
+//! identity, and refused after a disconnect. A delete waits for nothing.
 //!
 //! To add an action: a [`FleetAction`] variant and its [`WriteProposal`]. The run loop does not
 //! change.
@@ -45,8 +45,8 @@ use crate::handle::{AdmittedMember, CoreHandle};
 use crate::read::KindId;
 use crate::rollout::{RolloutWait, rollout_wait};
 use crate::write::{
-    ResourceChange, ReviewedEdit, WriteAction, WriteError, WriteIntent, WriteProposal, WriteTarget,
-    WriteWarning,
+    ResourceChange, ReviewedEdit, Stored, WriteAction, WriteError, WriteIntent, WriteProposal,
+    WriteTarget, WriteWarning,
 };
 
 /// What a fleet action does to the object on each cluster.
@@ -438,18 +438,17 @@ impl CoreHandle {
                 rollout_timeout,
             } = plan;
             // Nothing here changes a cluster, so one slow member does not hold up the others.
-            // `join_all` answers in the order it was given: the set's.
-            let reviews = members.iter().map(|member| {
+            let (core, action_ref, object_ref) = (&core, &action, &object);
+            let reviews = each_at_once(members, |member| {
                 let uid = shown
                     .as_ref()
                     .filter(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
-                review_member(&core, member, &action, &object, uid)
-            });
-            let reviews = futures::future::join_all(reviews).await;
-            let entries = members
+                async move { review_member(core, &member, action_ref, object_ref, uid).await }
+            })
+            .await;
+            let entries = reviews
                 .into_iter()
-                .zip(reviews)
                 .map(|(member, review)| FleetPreviewEntry {
                     member,
                     review,
@@ -511,7 +510,7 @@ impl CoreHandle {
                 let wait = Rollout {
                     core: bound,
                     uid: written.uid.or_else(|| intent.target.uid.clone()),
-                    generation: written.generation,
+                    stored: written.stored,
                     intent,
                     kind,
                     disconnects,
@@ -543,7 +542,7 @@ struct Rollout {
     /// The object the write changed, and the generation it changed it to, as the write
     /// answered: a read of any other is not this change rolling out.
     uid: Option<String>,
-    generation: Option<i64>,
+    stored: Stored,
     kind: KindId,
     /// [`CoreHandle::disconnects_of`] the member before the write.
     disconnects: u64,
@@ -567,7 +566,7 @@ impl Rollout {
         let failed = FleetStatus::RolloutFailed;
         let deadline = Instant::now() + self.timeout;
         let poll = ROLLOUT_POLL.min(self.timeout / 4).max(CANCEL_TICK);
-        let (uid, generation) = match written(self.uid.as_deref(), self.generation) {
+        let (uid, generation) = match written(self.uid.as_deref(), &self.stored) {
             Ok(written) => written,
             Err(failure) => return failed(failure),
         };
@@ -622,16 +621,26 @@ impl Rollout {
     }
 }
 
+/// Runs `review` on every member at once, and pairs each member with its answer in the
+/// members' order, whatever order they answer in.
+async fn each_at_once<M, R, F>(members: Vec<M>, review: impl FnMut(M) -> F) -> Vec<(M, R)>
+where
+    M: Clone,
+    F: Future<Output = R>,
+{
+    let answers = futures::future::join_all(members.iter().cloned().map(review)).await;
+    members.into_iter().zip(answers).collect()
+}
+
 /// The object a member's write changed and the generation it changed it to, which its wait is
 /// tied to. Not knowing either fails the wait: a change made between the write and the first
 /// read would pass for this one.
-fn written(uid: Option<&str>, generation: Option<i64>) -> Result<(&str, i64), RolloutFailure> {
-    match (uid, generation) {
-        (Some(uid), Some(generation)) => Ok((uid, generation)),
-        _ => Err(RolloutFailure::Unread(WriteError::Failed(
-            "the cluster's answer did not say which version of the object the change made"
-                .to_owned(),
-        ))),
+fn written<'a>(uid: Option<&'a str>, stored: &Stored) -> Result<(&'a str, i64), RolloutFailure> {
+    let failed = |why: &str| Err(RolloutFailure::Unread(WriteError::Failed(why.to_owned())));
+    match (uid, stored) {
+        (_, Stored::Altered(why)) => failed(why),
+        (Some(uid), Stored::Generation(generation)) => Ok((uid, *generation)),
+        _ => failed("the cluster did not show which version of the object the change made"),
     }
 }
 

@@ -379,6 +379,13 @@ fn patch_scale(
         "spec": spec,
     });
     apply_json_patch(&mut scale, operations)?;
+    if let Some(count) = inner.options.scale_webhook {
+        scale["spec"] = if count > 0 {
+            json!({ "replicas": count })
+        } else {
+            json!({})
+        };
+    }
     if dry_run {
         drop(state);
         return Ok(rebased(inner, scale));

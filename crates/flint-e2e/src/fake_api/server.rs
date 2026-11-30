@@ -82,6 +82,9 @@ pub struct Options {
     /// What a stored write to a Deployment, StatefulSet or DaemonSet does to its generation
     /// and status (`rollouts`). Untouched by default.
     pub rollouts: Rollouts,
+    /// A mutating admission webhook that sets the count of every `PATCH` of `scale`, dry runs
+    /// included, to this one. None by default.
+    pub scale_webhook: Option<u32>,
 }
 
 impl Default for Options {
@@ -98,6 +101,7 @@ impl Default for Options {
             hidden: Vec::new(),
             scaled: Vec::new(),
             rollouts: Rollouts::Untouched,
+            scale_webhook: None,
         }
     }
 }

@@ -329,18 +329,70 @@ fn refused_clusters_are_dropped_and_never_run() {
     assert_eq!(preview.unresolved(), ["a"]);
 }
 
-// covers #879: a wait is tied to the object and generation its write made; a write that does
-// not say either fails the wait instead of taking the first read for its own.
+// covers #879: a wait is tied to the object and generation its write stored; a write the cluster
+// did not show, or altered, fails the wait instead of taking the first read for its own.
 #[test]
 fn a_wait_needs_the_object_and_generation_its_write_made() {
-    assert_eq!(written(Some("uid-1"), Some(3)), Ok(("uid-1", 3)));
-    for (uid, generation) in [(None, Some(3)), (Some("uid-1"), None), (None, None)] {
+    let known = Stored::Generation(3);
+    assert_eq!(written(Some("uid-1"), &known), Ok(("uid-1", 3)));
+    let altered = Stored::Altered("the cluster did not keep the 5 replicas asked for".to_owned());
+    assert_eq!(
+        written(Some("uid-1"), &altered),
+        Err(RolloutFailure::Unread(WriteError::Failed(
+            "the cluster did not keep the 5 replicas asked for".to_owned()
+        )))
+    );
+    for (uid, stored) in [(None, &known), (Some("uid-1"), &Stored::Unknown)] {
         assert!(
             matches!(
-                written(uid, generation),
+                written(uid, stored),
                 Err(RolloutFailure::Unread(WriteError::Failed(_)))
             ),
-            "{uid:?} {generation:?}"
+            "{uid:?} {stored:?}"
         );
     }
+}
+
+// covers #882: members are reviewed at once, and each keeps its place in the set when they answer
+// in the reverse order.
+#[tokio::test]
+async fn members_answering_out_of_order_keep_the_sets_order() {
+    let (senders, receivers): (Vec<_>, Vec<_>) = (0..3)
+        .map(|_| tokio::sync::oneshot::channel::<()>())
+        .unzip();
+    let receivers = RefCell::new(receivers.into_iter().map(Some).collect::<Vec<_>>());
+    let answered = RefCell::new(Vec::new());
+    let reviews = each_at_once(vec!["a", "b", "c"], |member| {
+        let index = usize::from(member.as_bytes()[0] - b'a');
+        let receiver = receivers.borrow_mut()[index].take().unwrap();
+        let answered = &answered;
+        async move {
+            receiver.await.unwrap();
+            answered.borrow_mut().push(member);
+            format!("review of {member}")
+        }
+    });
+    let answer = async {
+        for sender in senders.into_iter().rev() {
+            sender.send(()).unwrap();
+            // Lets that member answer before the next one is let go.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let (reviews, ()) = futures::join!(reviews, answer);
+    assert_eq!(
+        *answered.borrow(),
+        ["c", "b", "a"],
+        "they answered in reverse"
+    );
+    assert_eq!(
+        reviews,
+        [
+            ("a", "review of a".to_owned()),
+            ("b", "review of b".to_owned()),
+            ("c", "review of c".to_owned()),
+        ]
+    );
 }

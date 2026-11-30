@@ -31,7 +31,8 @@ use crate::protection::WriteRefusal;
 use crate::read::{KindId, KindInfo};
 use crate::redact;
 use crate::write::{
-    RequestGate, ResourceChange, WriteError, WriteOutcome, WriteProposal, WriteTarget, read_live,
+    RequestGate, ResourceChange, Stored, WriteError, WriteOutcome, WriteProposal, WriteTarget,
+    read_live,
 };
 
 /// How long one request of an action may take.
@@ -394,10 +395,10 @@ pub(crate) async fn run(
     progress: Option<async_channel::Sender<DrainProgress>>,
 ) -> Result<WriteOutcome, WriteError> {
     let object = action_object(kind, target)?;
-    let done = |drain, generation| WriteOutcome {
+    let done = |drain, stored| WriteOutcome {
         resource_version: None,
         uid: Some(object.uid.clone()),
-        generation,
+        stored,
         drain,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
@@ -405,17 +406,17 @@ pub(crate) async fn run(
         dry_run: false,
         held: checked.held.as_ref(),
     };
-    let mut generation = None;
+    let mut stored = Stored::Unknown;
     match change {
         ResourceChange::Delete => send_delete(gate, &object, mode).await?,
         ResourceChange::Scale { from, to } => {
             let paths = reviewed.scale.as_ref();
             let answer = send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
-            generation = generation_after(&answer, &checked, from != to);
+            stored = scale_stored(gate, kind, target, paths, &answer, &checked, *from, *to).await;
         }
         ResourceChange::RolloutRestart => {
             let answer = send_restart(gate, &object, &checked.live, mode).await?;
-            generation = generation_after(&answer, &checked, true);
+            stored = generation_of(&answer).map_or(Stored::Unknown, Stored::Generation);
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -447,30 +448,83 @@ pub(crate) async fn run(
             {
                 return Err(error);
             }
-            return Ok(done(Some(report), None));
+            return Ok(done(Some(report), Stored::Unknown));
         }
     }
-    Ok(done(None, generation))
+    Ok(done(None, stored))
 }
 
-/// The object's generation after a write that `answer` answered. A `Scale` answer carries none;
-/// then, if the write held the version `read` found, nothing came between that read and the
-/// write, so it is the read's generation, one up if the write changed the spec: the API server
-/// moves a workload's generation on by one with each change to its spec. `None` where neither
-/// says.
-fn generation_after(answer: &Value, read: &Rechecked, changed: bool) -> Option<i64> {
-    if let Some(written) = answer
+fn generation_of(object: &Value) -> Option<i64> {
+    object
         .pointer("/metadata/generation")
         .and_then(Value::as_i64)
-    {
-        return Some(written);
+}
+
+/// What a scale to `to` stored, `answer` being the PATCH's answer. A custom resource's answer is
+/// the object itself. A built-in kind's is its `Scale`, which has no generation, so the object is
+/// read right after: its generation is taken only if it still has the count sent, and if it is
+/// the version the write answered with, or, for a held write, one change on from the version it
+/// held. A count other than the one sent, in the answer or the read, is the cluster's change.
+#[allow(clippy::too_many_arguments)]
+async fn scale_stored(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    target: &WriteTarget,
+    paths: Option<&ScalePaths>,
+    answer: &Value,
+    read: &Rechecked,
+    from: u32,
+    to: u32,
+) -> Stored {
+    let built_in = action_kinds::scales_built_in(&kind.id());
+    let pointer = match (built_in, paths) {
+        (true, _) => "/spec/replicas",
+        (false, Some(paths)) => paths.spec_pointer(),
+        (false, None) => return Stored::Unknown,
+    };
+    // A `Scale` leaves `replicas` out at zero.
+    let sent = |object: &Value, pointer: &str| {
+        let count = object.pointer(pointer).and_then(Value::as_u64);
+        count.unwrap_or(0) == u64::from(to) && (count.is_some() || built_in)
+    };
+    let altered = || {
+        Stored::Altered(format!(
+            "the cluster did not keep the {to} replicas asked for"
+        ))
+    };
+    if !sent(answer, pointer) {
+        return altered();
     }
-    read.held.as_ref()?;
-    let before = read
-        .live
-        .pointer("/metadata/generation")
-        .and_then(Value::as_i64)?;
-    Some(if changed { before + 1 } else { before })
+    if !built_in {
+        return generation_of(answer).map_or(Stored::Unknown, Stored::Generation);
+    }
+    let Ok(client) = gate.client().await else {
+        return Stored::Unknown;
+    };
+    let Ok(object) = read_live(&client, kind, target).await else {
+        return Stored::Unknown;
+    };
+    if object.pointer("/metadata/uid") != answer.pointer("/metadata/uid") {
+        return Stored::Unknown;
+    }
+    if !sent(&object, pointer) {
+        return altered();
+    }
+    let Some(generation) = generation_of(&object) else {
+        return Stored::Unknown;
+    };
+    let version = |v: &Value| v.pointer("/metadata/resourceVersion").cloned();
+    let as_answered = version(&object).is_some() && version(&object) == version(answer);
+    // Held: the write applied to the version read before it, whose spec it changed if the count
+    // did; a generation further on is a later change's.
+    let one_change_on = read.held.is_some()
+        && generation_of(&read.live).map(|before| before + i64::from(from != to))
+            == Some(generation);
+    if as_answered || one_change_on {
+        Stored::Generation(generation)
+    } else {
+        Stored::Unknown
+    }
 }
 
 impl From<ActionError> for WriteError {
@@ -1421,30 +1475,6 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-
-    // covers #879: a write's generation comes from its answer; a `Scale` answer has none, so a
-    // held scale's is the generation it held, one up if the count changed, and an unheld
-    // one's is not known.
-    #[test]
-    fn a_writes_generation_is_its_answers_or_follows_from_the_version_it_held() {
-        let read = |held: bool| Rechecked {
-            live: json!({"metadata": {"generation": 4, "resourceVersion": "7"}}),
-            held: held.then(|| Held {
-                resource_version: "7".to_owned(),
-            }),
-        };
-        let object = json!({"kind": "Deployment", "metadata": {"generation": 9}});
-        let scale = json!({"kind": "Scale", "metadata": {"resourceVersion": "8"}});
-        assert_eq!(generation_after(&object, &read(false), true), Some(9));
-        assert_eq!(generation_after(&scale, &read(true), true), Some(5));
-        assert_eq!(generation_after(&scale, &read(true), false), Some(4));
-        assert_eq!(generation_after(&scale, &read(false), true), None);
-        let unread = Rechecked {
-            live: json!({"metadata": {}}),
-            ..read(true)
-        };
-        assert_eq!(generation_after(&scale, &unread, true), None);
-    }
 
     async fn scale(
         gate: &mut impl ActionGate,

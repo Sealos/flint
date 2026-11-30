@@ -288,9 +288,9 @@ pub struct WriteOutcome {
     pub resource_version: Option<String>,
     /// The uid of the object written, where the write knows it.
     pub uid: Option<String>,
-    /// The object's `metadata.generation` after the write, where the write established it:
+    /// The object's `metadata.generation` as the write stored it, as the cluster showed it:
     /// what a wait for its rollout is tied to.
-    pub generation: Option<i64>,
+    pub stored: Stored,
     /// What a drain did, also when it stopped early.
     pub drain: Option<DrainReport>,
 }
@@ -301,10 +301,26 @@ impl WriteOutcome {
         Self {
             resource_version: written.metadata.resource_version.clone(),
             uid: written.metadata.uid.clone(),
-            generation: written.metadata.generation,
+            stored: written
+                .metadata
+                .generation
+                .map_or(Stored::Unknown, Stored::Generation),
             drain: None,
         }
     }
+}
+
+/// The generation a write stored, as the cluster showed it. Never inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stored {
+    /// The object as this write stored it has this `metadata.generation`.
+    Generation(i64),
+    /// The cluster stored something other than what was sent (a mutating admission webhook,
+    /// say), in these words.
+    Altered(String),
+    /// The cluster did not show the object as this write stored it.
+    Unknown,
 }
 
 /// Why a review or a write did not go through.
