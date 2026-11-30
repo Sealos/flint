@@ -5,7 +5,7 @@
 //! and every kind stays unchecked. Each round asks only whether the resources problems are read
 //! from are served, and what it found is kept as a [`KeptCoverage`] of fixed size.
 //!
-//! A round sends at most seven requests, one at a time, and every feed takes
+//! A round sends at most eight requests, one at a time, and every feed takes
 //! its turns from one [`DiscoveryPace`]. Every request and every publication asks the connection's
 //! grant first, so ending the grant stops discovery without waiting for the manager.
 
@@ -49,6 +49,8 @@ const DAEMON_SETS: u16 = 1 << 5;
 const JOBS: u16 = 1 << 6;
 const HPAS: u16 = 1 << 7;
 const SCALED_OBJECTS: u16 = 1 << 8;
+const NODE_POOLS: u16 = 1 << 9;
+const NODE_CLAIMS: u16 = 1 << 10;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 ///
@@ -68,7 +70,7 @@ impl Group {
     }
 }
 
-const GROUPS: [Group; 5] = [
+const GROUPS: [Group; 6] = [
     Group {
         name: "",
         version: "v1",
@@ -104,6 +106,12 @@ const GROUPS: [Group; 5] = [
         resources: &[("scaledobjects", SCALED_OBJECTS)],
         optional: true,
     },
+    Group {
+        name: "karpenter.sh",
+        version: "v1",
+        resources: &[("nodepools", NODE_POOLS), ("nodeclaims", NODE_CLAIMS)],
+        optional: true,
+    },
 ];
 
 /// The resources `kind` is read from. A pod's owner is read through its ReplicaSet.
@@ -119,6 +127,8 @@ const fn needs(kind: ProblemKind) -> u16 {
         ProblemKind::Scaling(Scaler::Hpa, _) => HPAS,
         // A ScaledObject's own conditions, and its HPA's.
         ProblemKind::Scaling(Scaler::Keda, _) => SCALED_OBJECTS | HPAS,
+        ProblemKind::Scaling(Scaler::NodePool, _) => NODE_POOLS,
+        ProblemKind::Scaling(Scaler::NodeClaim, _) => NODE_CLAIMS,
     }
 }
 
@@ -721,8 +731,14 @@ mod tests {
         let original = apis(&["jobs"]).to_string();
         let changed = apis(&["cronjobs"]).to_string();
         // KEDA is not installed, which the full list confirms.
-        let expected =
-            REPLICA_SETS | DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS | HPAS | SCALED_OBJECTS;
+        let expected = REPLICA_SETS
+            | DEPLOYMENTS
+            | STATEFUL_SETS
+            | DAEMON_SETS
+            | HPAS
+            | SCALED_OBJECTS
+            | NODE_POOLS
+            | NODE_CLAIMS;
         assert_eq!(
             cache.read(&original, decode).unwrap(),
             (Some(expected | JOBS), false)
@@ -908,8 +924,14 @@ mod tests {
                 ProblemKind::Scaling(Scaler::Hpa, crate::problems::ScalingIssue::AtMaximum),
                 ProblemKind::Scaling(Scaler::Keda, crate::problems::ScalingIssue::CannotScale),
                 ProblemKind::Scaling(Scaler::Keda, crate::problems::ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(Scaler::NodePool, crate::problems::ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::NodePool, crate::problems::ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(
+                    Scaler::NodeClaim,
+                    crate::problems::ScalingIssue::CannotScale
+                ),
             ],
-            "only the kinds read from the group that ran out of time are unchecked"
+            "only the kinds read from the groups the round did not reach are unchecked"
         );
     }
 
@@ -971,7 +993,9 @@ mod tests {
             | DAEMON_SETS
             | JOBS
             | HPAS
-            | SCALED_OBJECTS;
+            | SCALED_OBJECTS
+            | NODE_POOLS
+            | NODE_CLAIMS;
         let core = served_in_core(&list(core())).unwrap();
         let mut reported = apis(&["jobs"]);
         let items = reported["items"].as_array_mut().unwrap();
@@ -1000,6 +1024,35 @@ mod tests {
 
     // KEDA is an add-on: served or confirmed missing, discovery vouches for it. Only an answer
     // that cannot be trusted leaves it unchecked.
+    // Karpenter is an add-on like KEDA: served or confirmed missing, both its kinds are vouched
+    // for, and only the group's own kinds depend on it.
+    #[test]
+    fn karpenter_is_vouched_for_when_served_or_confirmed_missing() {
+        let karpenter = NODE_POOLS | NODE_CLAIMS;
+        let with = |group: Value| {
+            let mut reported = apis(&["jobs"]);
+            reported["items"].as_array_mut().unwrap().push(group);
+            served_in_apis(&list(reported)) & karpenter
+        };
+        assert_eq!(
+            with(group_at("karpenter.sh", "v1", &["nodepools", "nodeclaims"])),
+            karpenter
+        );
+        assert_eq!(
+            served_in_apis(&list(apis(&["jobs"]))) & karpenter,
+            karpenter
+        );
+        let mut stale = group_at("karpenter.sh", "v1", &["nodepools", "nodeclaims"]);
+        stale["versions"][0]["freshness"] = "Stale".into();
+        assert_eq!(with(stale), 0);
+        let pool = ProblemKind::Scaling(Scaler::NodePool, crate::problems::ScalingIssue::AtMaximum);
+        let claim = ProblemKind::Scaling(
+            Scaler::NodeClaim,
+            crate::problems::ScalingIssue::CannotScale,
+        );
+        assert_eq!((needs(pool), needs(claim)), (NODE_POOLS, NODE_CLAIMS));
+    }
+
     #[test]
     fn keda_is_vouched_for_when_served_or_confirmed_missing() {
         let with = |keda: Value| {
@@ -1036,6 +1089,6 @@ mod tests {
     #[test]
     fn coverage_is_a_small_fixed_size_value() {
         assert!(size_of::<KeptCoverage>() <= 32);
-        assert_eq!(MAX_REQUESTS_PER_ROUND, 7);
+        assert_eq!(MAX_REQUESTS_PER_ROUND, 8);
     }
 }

@@ -78,6 +78,35 @@ fn scaled_object(name: &str, issue: ScalingIssue) -> Problem {
     observation(ProblemKind::Scaling(Scaler::Keda, issue), subject, None)
 }
 
+/// A Karpenter NodePool `name` with `issue`.
+fn node_pool(name: &str, issue: ScalingIssue) -> Problem {
+    let subject = ProblemSubject::Scaler {
+        scaler: Scaler::NodePool,
+        namespace: String::new(),
+        name: name.into(),
+        uid: Some(format!("uid-{name}")),
+    };
+    observation(ProblemKind::Scaling(Scaler::NodePool, issue), subject, None)
+}
+
+/// A stuck NodeClaim `name` of NodePool `pool`.
+fn node_claim(name: &str, pool: &str) -> Problem {
+    let subject = ProblemSubject::Scaler {
+        scaler: Scaler::NodeClaim,
+        namespace: String::new(),
+        name: name.into(),
+        uid: Some(format!("uid-{name}")),
+    };
+    let kind = ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale);
+    let mut problem = observation(kind, subject, None);
+    problem.owner = Some(ProblemOwner {
+        group: "karpenter.sh".into(),
+        kind: "NodePool".into(),
+        name: pool.into(),
+    });
+    problem
+}
+
 /// A compact form of an event for the expectation tables.
 fn render(event: &AlertEvent) -> String {
     let name = |alert: &Alert| match &alert.key.subject {
@@ -204,6 +233,52 @@ fn scenarios() {
                 ),
                 Step(4, Up(vec![]), &[]),
                 Step(14, Up(vec![]), &["resolve so"]),
+            ],
+        ),
+        (
+            "a NodePool switching between its issues stays one alert",
+            config(),
+            vec![
+                Step(0, Up(vec![]), &[]),
+                Step(
+                    1,
+                    Up(vec![node_pool("general", ScalingIssue::AtMaximum)]),
+                    &["raise general x1"],
+                ),
+                Step(
+                    2,
+                    Up(vec![node_pool("general", ScalingIssue::CannotScale)]),
+                    &[],
+                ),
+                Step(
+                    3,
+                    Up(vec![node_pool("general", ScalingIssue::AtMaximum)]),
+                    &[],
+                ),
+                Step(4, Up(vec![]), &[]),
+                Step(14, Up(vec![]), &["resolve general"]),
+            ],
+        ),
+        (
+            "many stuck NodeClaims of one NodePool are one alert",
+            config(),
+            vec![
+                Step(0, Up(vec![]), &[]),
+                Step(
+                    1,
+                    Up((0..30)
+                        .map(|i| node_claim(&format!("general-{i}"), "general"))
+                        .collect()),
+                    &["raise general x30"],
+                ),
+                Step(
+                    2,
+                    Up(vec![
+                        node_claim("general-0", "general"),
+                        node_claim("gpu-0", "gpu"),
+                    ]),
+                    &["raise gpu x1"],
+                ),
             ],
         ),
         (
