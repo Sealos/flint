@@ -90,7 +90,7 @@ pub struct Options {
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
     /// A mutating admission webhook that puts back what is stored at this JSON pointer
-    /// (`/spec`, `/spec/replicas`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
+    /// (`/spec`, `/spec/replicas`, `/metadata/annotations`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
     /// that is not a dry run. None by default.
     pub revert_webhook: Option<&'static str>,
     /// Stores a written `spec` as the API server encodes it: empty lists and maps left out, and

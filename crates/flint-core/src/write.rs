@@ -255,6 +255,9 @@ pub struct ReviewedEdit {
     /// if it showed none), to which the write's must be equal: other than it, the cluster did not
     /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
     reviewed_spec: Option<Value>,
+    /// The labels and annotations the same dry run stored ([`kept_metadata`]), to which the
+    /// write's must be equal too. None for a Secret.
+    reviewed_metadata: Option<Value>,
     before: String,
     after: String,
 }
@@ -766,6 +769,7 @@ async fn prepare_create(
         before: String::new(),
         after: render(&shown_value(&result, false))?,
         reviewed_spec: reviewed_spec(&body, &result),
+        reviewed_metadata: Some(kept_metadata(result.get("metadata"))),
         body,
         secret: false,
         creates: true,
@@ -908,6 +912,7 @@ async fn prepare(
         } else {
             reviewed_spec(&body, &result)
         },
+        reviewed_metadata: (!secret).then(|| kept_metadata(result.get("metadata"))),
         body,
         secret,
         creates: false,
@@ -920,6 +925,19 @@ fn reviewed_spec(body: &Value, result: &Value) -> Option<Value> {
         (None, None) => None,
         (_, spec) => Some(spec.cloned().unwrap_or(Value::Null)),
     }
+}
+
+/// The labels and annotations in an object's `metadata`, an empty map the same as none: the
+/// metadata an apply sets, for [`ReviewedEdit::reviewed_metadata`].
+fn kept_metadata(metadata: Option<&Value>) -> Value {
+    let field = |name: &str| {
+        metadata
+            .and_then(|metadata| metadata.get(name))
+            .filter(|value| value.as_object().is_none_or(|map| !map.is_empty()))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    serde_json::json!({"labels": field("labels"), "annotations": field("annotations")})
 }
 
 async fn execute(
@@ -961,6 +979,15 @@ async fn execute(
                     );
                 }
                 _ => {}
+            }
+            if let Some(reviewed) = &edit.reviewed_metadata {
+                // Written either way: an answer it cannot read is not taken for the one reviewed.
+                let metadata = serde_json::to_value(&written.metadata).ok();
+                if metadata.is_none() || kept_metadata(metadata.as_ref()) != *reviewed {
+                    outcome.stored = Stored::Altered(
+                        "the cluster did not keep the change as reviewed".to_owned(),
+                    );
+                }
             }
             Ok(outcome)
         }

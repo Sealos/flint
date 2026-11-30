@@ -335,6 +335,15 @@ async fn a_scale_knows_its_generation_after_a_status_update() {
     let stored = live(&server);
     assert_eq!(stored["metadata"]["generation"], 2);
     assert_eq!(scale.stored(&stored), Stored::Generation(2), "as answered");
+    // Held to the answer's version alone, not one change on from the version read before: the
+    // `Scale` answer carries the version the object was stored at.
+    let mut answered = stored.clone();
+    answered["metadata"]["generation"] = json!(7);
+    assert_eq!(
+        scale.stored(&answered),
+        Stored::Generation(7),
+        "the answer's version is the stored object's"
+    );
 
     server.finish_rollout(&deployments(), Some("demo"), "act");
     let updated = live(&server);

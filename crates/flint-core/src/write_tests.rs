@@ -114,6 +114,7 @@ fn reviewed() -> ReviewedEdit {
         secret: true,
         creates: false,
         reviewed_spec: None,
+        reviewed_metadata: None,
         before: String::new(),
         after: String::new(),
     }
@@ -473,4 +474,22 @@ fn an_apply_keeps_the_spec_its_dry_run_stored() {
         reviewed_spec(&json!({"spec": {}}), &json!({})),
         Some(Value::Null)
     );
+}
+
+// covers #904: the labels and annotations an apply's dry run stored are what its write must
+// keep, an empty map the same as none.
+#[test]
+fn kept_metadata_is_the_labels_and_annotations() {
+    let metadata = json!({"name": "web", "labels": {"app": "web"}, "annotations": {}});
+    assert_eq!(
+        kept_metadata(Some(&metadata)),
+        json!({"labels": {"app": "web"}, "annotations": null})
+    );
+    assert_eq!(
+        kept_metadata(None),
+        json!({"labels": null, "annotations": null})
+    );
+    let stripped = json!({"labels": {"app": "web"}, "annotations": {"note": "kept"}});
+    let added = json!({"labels": {"app": "web"}, "annotations": {"note": "kept", "next": "1"}});
+    assert_ne!(kept_metadata(Some(&stripped)), kept_metadata(Some(&added)));
 }
