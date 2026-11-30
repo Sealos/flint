@@ -3,7 +3,7 @@
 
 use gpui_kit::*;
 
-use super::super::view_state::{Banner, DetailState, Level, SectionCount, error_text};
+use super::super::view_state::{Banner, DetailState, EditProblem, Level, SectionCount, error_text};
 use super::{DetailTab, DetailView, Fetch};
 
 impl DetailView {
@@ -80,6 +80,25 @@ impl DetailView {
                 .and_then(|edit| edit.error.as_deref())
                 .map(error_text),
             edit_blocked: self.edit_blocked().map(|why| error_text(&why)),
+            edit_problems: self
+                .edit
+                .as_ref()
+                .map(|edit| {
+                    edit.check
+                        .problems
+                        .iter()
+                        .map(|p| EditProblem {
+                            line: p.line + 1,
+                            column: p.start + 1,
+                            severity: match p.severity {
+                                flint_core::yaml_check::Severity::Error => "error",
+                                flint_core::yaml_check::Severity::Warning => "warning",
+                            },
+                            message: p.message.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
