@@ -619,19 +619,25 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
     })
     .await
     .unwrap();
-    // The ScaledObjects feed asks discovery once, on a new token like its other first reads,
-    // whether the cluster serves them; it does not, so it asks again only ten minutes later.
-    f.b.wait_for_request(WAIT, |request| request.path == "/apis")
-        .await
-        .unwrap();
+    // The feeds of the optional kinds (ScaledObjects, NodePools, NodeClaims) each ask discovery
+    // once, on a new token like their other first reads, whether the cluster serves them; it
+    // does not, so each asks again only ten minutes later.
+    const OPTIONAL_FEEDS: usize = 3;
+    tokio::time::timeout(WAIT, async {
+        while discovery_requests(&f.b) < OPTIONAL_FEEDS {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the optional feeds should have asked discovery");
     let runs = runs_once_settled(&f).await;
     // Past discovery's first retries: each would need a new token.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        1,
-        "nothing was sent without a token, past the feed's own question"
+        OPTIONAL_FEEDS,
+        "nothing was sent without a token, past the feeds' own questions"
     );
     assert!(vouches_for_none(&f));
     assert_eq!(

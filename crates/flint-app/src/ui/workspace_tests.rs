@@ -517,7 +517,8 @@ fn click_compare_entry(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
 }
 
-// covers #449: the menu compares the row it opened on, even if the selection moved since.
+// covers #449: the menu compares the row it opened on; once the selection moves to another row
+// it closes rather than compare either row.
 #[gpui_kit::test]
 async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -533,6 +534,18 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     )
     .unwrap();
     cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_none(),
+            "the menu closes once another row is shown"
+        );
+    })
+    .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.dock.read(cx).active_compare().is_none());
+    });
+    right_click_row(cx, t.window, "web").await;
     click_compare_entry(cx, &t);
     let key = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
