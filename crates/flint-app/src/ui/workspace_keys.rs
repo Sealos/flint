@@ -413,6 +413,7 @@ impl Workspace {
         if self.asks_before_leaving(window, cx, |ws, window, cx| ws.go_back(&GoBack, window, cx)) {
             return;
         }
+        self.navigated(cx);
         self.step_place(false, window, cx);
     }
 
@@ -431,6 +432,7 @@ impl Workspace {
         }) {
             return;
         }
+        self.navigated(cx);
         self.step_place(true, window, cx);
     }
 
@@ -543,6 +545,7 @@ impl Workspace {
         {
             return;
         }
+        self.navigated(cx);
         let target = Place {
             kind: entry.id.clone(),
             object: Some((namespace.clone(), name.clone())),

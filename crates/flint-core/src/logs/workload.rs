@@ -56,6 +56,9 @@ pub struct PodSetStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStatus {
     pub source: Arc<LineSource>,
+    /// The uid of the pod read: a pod recreated under the same name (a StatefulSet's) has
+    /// another, so a stream listed before the change is not taken for its replacement's.
+    pub uid: String,
     /// `Streaming` while reading, `Reconnecting` while waiting to reopen (the container may be
     /// restarting), `Ended` when done (with an error when it failed).
     pub state: LogState,
@@ -507,6 +510,7 @@ impl WorkloadFeed {
                         .tag()
                         .cloned()
                         .expect("workload streams are tagged"),
+                    uid: e.key.uid.clone(),
                     state: e.stream.state().clone(),
                 };
                 (order, status)

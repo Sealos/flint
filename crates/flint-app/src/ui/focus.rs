@@ -12,6 +12,7 @@ pub type AfterMove = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Makes `element` a "Dashboard" scope: Up and Down move focus between the links inside `scope`,
 /// as on the cluster overview. For the set dashboard and Home, whose cards are made of buttons.
+#[cfg(test)]
 pub fn link_focus<E: InteractiveElement>(element: E, scope: &FocusHandle) -> E {
     link_focus_then(element, scope, Rc::new(|_, _| {}))
 }

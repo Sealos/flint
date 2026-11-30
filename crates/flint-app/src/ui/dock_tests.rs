@@ -755,6 +755,12 @@ async fn a_failed_log_tab_reconnects_beside_itself(cx: &mut TestAppContext) {
     assert_eq!(dock.read_with(cx, |d, _| d.active_id()), Some(new));
     assert!(old.upgrade().is_some(), "the ended tab keeps its output");
     assert_eq!(status(cx), super::dock::TabStatus::Failed);
+    // The copy is numbered, so the two tabs of one request can be told apart.
+    let entry =
+        |cx: &mut TestAppContext, id| dock.read_with(cx, |d, cx| d.list_entry(id, cx).unwrap());
+    let (first, second) = (entry(cx, id), entry(cx, new));
+    assert!(!first.contains('#'), "{first}");
+    assert!(second.contains(" #2 — "), "{second}");
 }
 
 // covers UP-45: a deleted pod's ended log tab offers no Reconnect, by key, palette or button:
@@ -817,6 +823,42 @@ async fn an_exited_shell_asks_to_restart(cx: &mut TestAppContext) {
     .unwrap();
     draw(cx, window);
     assert_eq!(*restarts.borrow(), [id, id]);
+}
+
+// covers UP-42: a shell opened again from the pod list while its ended tab stays open is
+// numbered, so two ended tabs never show the same title; closing the highest copy frees its
+// number for the next one.
+#[gpui_kit::test]
+async fn reopened_tabs_are_numbered_and_never_share_a_title(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (first, mut fake1) = open_shell_in(cx, window, &dock, "web-1");
+    fake1.set_state(ExecState::Exited { code: Some(0) });
+    draw(cx, window);
+    let (second, mut fake2) = open_shell_in(cx, window, &dock, "web-1");
+    fake2.set_state(ExecState::Exited { code: Some(0) });
+    draw(cx, window);
+    let (third, _fake3) = open_shell_in(cx, window, &dock, "web-1");
+    assert!(
+        first != second && second != third,
+        "each reopening is a tab"
+    );
+    let titles = |cx: &mut TestAppContext| -> Vec<String> {
+        dock.read_with(cx, |d, cx| {
+            [first, second, third]
+                .iter()
+                .filter_map(|id| d.full_title(*id, cx))
+                .collect()
+        })
+    };
+    let all = titles(cx);
+    assert!(all[0].starts_with("Shell: web-1 · app on"), "{all:?}");
+    assert!(all[1].starts_with("Shell: web-1 · app #2 on"), "{all:?}");
+    assert!(all[2].starts_with("Shell: web-1 · app #3 on"), "{all:?}");
+    // Closing #3 frees its number: the next copy is #3 again.
+    close(cx, window, third);
+    let (fourth, _fake4) = open_shell_in(cx, window, &dock, "web-1");
+    let title = dock.read_with(cx, |d, cx| d.full_title(fourth, cx).unwrap());
+    assert!(title.starts_with("Shell: web-1 · app #3 on"), "{title}");
 }
 
 const PROD: &str = "arn:aws:eks:eu-west-1:111111111111:cluster/main";

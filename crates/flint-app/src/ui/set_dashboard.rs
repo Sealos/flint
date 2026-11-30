@@ -24,7 +24,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::super::focus::link_focus;
+use super::super::focus::link_focus_then;
 pub use super::cluster_card::CardState;
 use super::cluster_card::{CardActions, CardTarget, card, count_link, render_card};
 pub use super::cluster_card::{ClusterCard as SetCard, ClusterRead as MemberRead};
@@ -271,6 +271,13 @@ pub struct SetDashboardView {
     pub(in crate::ui) drawn_feeds: u64,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// A problem row went with a rebuild while focus was inside: focus goes back to the
+    /// dashboard if the row held it. Counts the frames left to look.
+    refocus: u8,
+    /// Focus was inside the dashboard when it was last drawn.
+    focus_inside: bool,
+    /// The problem row that held focus when it was last drawn.
+    held_row: Option<FocusHandle>,
     #[cfg(test)]
     pub(in crate::ui) test_feeds: Option<TestFeeds>,
     /// A build is running.
@@ -295,6 +302,9 @@ impl SetDashboardView {
             drawn_feeds: 0,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            refocus: 0,
+            focus_inside: false,
+            held_row: None,
             #[cfg(test)]
             test_feeds: None,
             reading: false,
@@ -306,8 +316,18 @@ impl SetDashboardView {
     }
 
     /// Shows `model`, redrawing only if it differs.
-    pub fn set_model(&mut self, model: SetDashboardModel, cx: &mut Context<Self>) {
+    pub fn set_model(&mut self, mut model: SetDashboardModel, cx: &mut Context<Self>) {
+        // A row keeps its focus across rebuilds.
+        model.problems = model.problems.with_focus(&self.model.problems, cx);
         if self.model != model {
+            // Only a row that held focus gives it back: focus the person put elsewhere stays.
+            if self
+                .held_row
+                .as_ref()
+                .is_some_and(|held| model.problems.dropped_row_held(&self.model.problems, held))
+            {
+                self.refocus = 3;
+            }
             let feeds_moved = self.model.cards.len() != model.cards.len()
                 || model.cards.iter().any(|card| {
                     self.model
@@ -339,7 +359,21 @@ impl SetDashboardView {
 }
 
 impl Render for SetDashboardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A problem row that held focus went with a rebuild: focus falls back to the dashboard,
+        // so Up and Down keep moving through what is left. Only the frames right after the
+        // rebuild count, so focus the person moved elsewhere is left alone.
+        let inside = self.focus.contains_focused(window, cx);
+        if self.refocus > 0 {
+            self.refocus -= 1;
+            if self.focus_inside && !inside {
+                self.refocus = 0;
+                let scope = self.focus.clone();
+                window.defer(cx, move |window, cx| window.focus(&scope, cx));
+            }
+        }
+        self.focus_inside = inside;
+        self.held_row = self.model.problems.focused_row(window, cx);
         let theme = cx.theme();
         let members = self.model.cards.len();
         let drawn = self.drawn_feeds;
@@ -358,7 +392,11 @@ impl Render for SetDashboardView {
                 }),
             })
         });
-        link_focus(v_flex().id("set-dashboard"), focus)
+        let (problems, reveal) = self
+            .model
+            .problems
+            .render_scrolling(focus, &self.scroll, theme);
+        link_focus_then(v_flex().id("set-dashboard"), focus, reveal)
             .track_focus(focus)
             .size_full()
             .min_h_0()
@@ -428,7 +466,7 @@ impl Render for SetDashboardView {
                     )
                     .test_support(),
             )
-            .child(self.model.problems.render(focus, theme))
+            .child(problems)
             .test_support()
     }
 }
