@@ -148,6 +148,64 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     assert!(!shown(cx, &t, "home-no-watched"));
 }
 
+// ADR-0022: a cluster whose sign-in waits for another cluster's says whose, on its card and in
+// the cluster list, and says nothing of it once the wait ends.
+#[gpui_kit::test]
+async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(cx, &t, &[("kind-beta", KeepWatching::SignInNeeded)]);
+    let waits = |waits: &[(&str, &str)]| -> BTreeMap<String, String> {
+        waits
+            .iter()
+            .map(|(waiting, holder)| ((*waiting).to_owned(), (*holder).to_owned()))
+            .collect()
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_sign_in_waits_for_test(waits(&[("kind-beta", "kind-alpha")]));
+        cx.notify();
+    });
+    render(cx, &t);
+    let s = state(cx, &t);
+    let Main::Home { watched, .. } = s.main else {
+        panic!("not the home screen");
+    };
+    assert_eq!(
+        watched[0].waiting_for_sign_in_of.as_deref(),
+        Some("kind-alpha")
+    );
+    let beta = s.clusters.iter().find(|c| c.name == "kind-beta").unwrap();
+    assert_eq!(beta.waiting_for_sign_in_of.as_deref(), Some("kind-alpha"));
+    let alpha = s.clusters.iter().find(|c| c.name == "kind-alpha").unwrap();
+    assert_eq!(
+        alpha.waiting_for_sign_in_of, None,
+        "the one signing in waits for nobody"
+    );
+    let label = cx
+        .update_window(t.window, |_, window, _| {
+            window
+                .try_find("home-status-kind-beta")
+                .and_then(|node| node.label().map(str::to_owned))
+        })
+        .unwrap();
+    assert_eq!(
+        label.as_deref(),
+        Some("waiting for the sign-in of kind-alpha")
+    );
+
+    t.model.update(cx, |model, cx| {
+        model.set_sign_in_waits_for_test(waits(&[]));
+        cx.notify();
+    });
+    render(cx, &t);
+    let s = state(cx, &t);
+    let Main::Home { watched, .. } = s.main else {
+        panic!("not the home screen");
+    };
+    assert_eq!(watched[0].waiting_for_sign_in_of, None);
+    assert_eq!(watched[0].status, "sign-in needed");
+}
+
 // covers UP-03: Home opens over the active cluster without disconnecting it, and selecting the
 // cluster again goes back to its view.
 #[gpui_kit::test]

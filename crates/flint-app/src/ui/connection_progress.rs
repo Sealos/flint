@@ -35,6 +35,28 @@ fn connecting_text(server: Option<&str>, elapsed: Duration) -> Option<String> {
     })
 }
 
+/// What a cluster whose sign-in waits for `holder`'s says. `holder` comes from a kubeconfig, so
+/// it is kept on one line.
+pub(super) fn sign_in_wait_text(holder: &str) -> String {
+    format!(
+        "Waiting for the sign-in of {}",
+        display::single_line(holder)
+    )
+}
+
+/// The line for an attempt under way: at once while its sign-in waits for `waiting_for`'s,
+/// else once it has run for [`DETAIL_AFTER`].
+fn attempt_text(
+    server: Option<&str>,
+    progress: Option<&ConnectionProgress>,
+    waiting_for: Option<&str>,
+) -> Option<String> {
+    match waiting_for {
+        Some(holder) => Some(sign_in_wait_text(holder)),
+        None => connecting_text(server, progress?.since.elapsed()),
+    }
+}
+
 /// The line for a failure with an automatic retry waiting. Rounded up, so it never reads 0s
 /// before the retry has started.
 fn retry_text(progress: &ConnectionProgress, now: Instant) -> Option<String> {
@@ -55,14 +77,15 @@ fn cancel_button() -> impl IntoElement {
         .on_click(registry::on_click(CancelConnection))
 }
 
-/// The main area while the selected cluster connects.
+/// The main area while the selected cluster connects. Its Cancel also ends a wait for another
+/// cluster's sign-in (`waiting_for`).
 pub(super) fn connecting(
     cluster: &ClusterSummary,
     progress: Option<&ConnectionProgress>,
+    waiting_for: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let detail =
-        progress.and_then(|p| connecting_text(cluster.info.server.as_deref(), p.since.elapsed()));
+    let detail = attempt_text(cluster.info.server.as_deref(), progress, waiting_for);
     let Some(detail) = detail else {
         return div()
             .text_sm()
@@ -89,9 +112,10 @@ pub(super) fn connecting(
 pub(super) fn connecting_notice(
     cluster: &ClusterSummary,
     progress: Option<&ConnectionProgress>,
+    waiting_for: Option<&str>,
     theme: &Theme,
 ) -> Option<AnyElement> {
-    let text = connecting_text(cluster.info.server.as_deref(), progress?.since.elapsed())?;
+    let text = attempt_text(cluster.info.server.as_deref(), progress, waiting_for)?;
     Some(
         h_flex()
             .px_3()
@@ -137,7 +161,7 @@ mod tests {
 
     use flint_core::ConnectionProgress;
 
-    use super::{connecting_text, elapsed_text, retry_text};
+    use super::{attempt_text, connecting_text, elapsed_text, retry_text};
 
     fn progress(now: Instant, next_retry: Option<Duration>) -> ConnectionProgress {
         ConnectionProgress {
@@ -155,6 +179,23 @@ mod tests {
         assert_eq!(connecting_text(server, Duration::from_millis(4_999)), None);
         let text = connecting_text(server, Duration::from_secs(5)).unwrap();
         assert_eq!(text, "Connecting to https://example.test:6443 · 5s");
+    }
+
+    // A sign-in waiting for another cluster's says whose at once, on one line.
+    #[test]
+    fn a_wait_for_another_sign_in_names_it_at_once() {
+        let now = Instant::now();
+        let started = progress(now, None);
+        let server = Some("https://example.test:6443");
+        assert_eq!(attempt_text(server, Some(&started), None), None);
+        assert_eq!(
+            attempt_text(server, Some(&started), Some("eks\nprod")).as_deref(),
+            Some("Waiting for the sign-in of eks\\u{a}prod")
+        );
+        assert_eq!(
+            attempt_text(server, None, Some("gke")).as_deref(),
+            Some("Waiting for the sign-in of gke")
+        );
     }
 
     #[test]

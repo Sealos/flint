@@ -1,23 +1,31 @@
-//! The app's queue for unattended exec plugin runs: refreshes and sign-ins under a cluster's
-//! keep-watching consent, which nobody watches (`docs/adr/0022-several-cloud-logins-at-once.md`).
+//! The app's queue for exec plugin runs (`docs/adr/0022-several-cloud-logins-at-once.md`).
 //!
-//! One `aws`, `gcloud` or `kubelogin` binary serves every context of its cloud and shares a cache
-//! between them, and launch or a network change asks every kept cluster for a token at once. So
-//! runs of one resolved program take turns across every connection of the app, and at most
-//! [`AT_ONCE`] unattended runs of any programs go at once. None starts while a prompting sign-in
-//! holds the sign-in slot ([`RunQueue::hold_sign_in`]), since an unattended run may open a
-//! browser too.
+//! **Unattended runs** are refreshes and sign-ins under a cluster's keep-watching consent, which
+//! nobody watches. One `aws`, `gcloud` or `kubelogin` binary serves every context of its cloud and
+//! shares a cache between them, and launch or a network change asks every kept cluster for a token
+//! at once. So runs of one resolved program take turns across every connection of the app, and at
+//! most [`AT_ONCE`] unattended runs of any programs go at once.
+//!
+//! **Prompting runs** are a selection's sign-in and a Sign in click's run: someone is there, so
+//! their program may open a browser. One app-wide sign-in slot admits one of them at a time
+//! ([`RunQueue::sign_in`]). A prompting run waiting for the slot goes ahead of every queued
+//! unattended run: none starts while one waits or holds the slot, since an unattended run may
+//! open a browser too. It still waits for the unattended runs already going, which their own
+//! deadline bounds, so a prompting run never runs beside any other run.
 //!
 //! The queue only delays a run: whoever waits still checks its access and consent after its turn
 //! comes, right before the program starts. Dropping the wait (the access ended, the deadline
-//! passed) leaves the queue at once, and dropping a [`Turn`] lets the next run go.
+//! passed, a Cancel) leaves the queue at once, and dropping a [`Turn`] or a [`SignInHold`] lets
+//! the next run go.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+use crate::cluster::ClusterId;
 
 /// How long an unattended run may take, its time in the queue included. A plugin still running
 /// then most likely waits for a person, on a browser login nobody sees.
@@ -26,25 +34,49 @@ pub(crate) const UNATTENDED_DEADLINE: Duration = crate::keep_watching::BACKGROUN
 /// The most unattended runs of any programs that go at once.
 pub(crate) const AT_ONCE: usize = 2;
 
-/// The queue every unattended run of one app waits in. Clones share it.
-#[derive(Clone, Default)]
-pub(crate) struct RunQueue(Arc<Mutex<Lanes>>);
+/// Which cluster each cluster waiting for the sign-in slot waits for: the one signing in now.
+pub(crate) type SignInWaits = BTreeMap<ClusterId, ClusterId>;
+
+/// The queue every plugin run of one app waits in. Clones share it.
+#[derive(Clone)]
+pub(crate) struct RunQueue {
+    lanes: Arc<Mutex<Lanes>>,
+    /// [`SignInWaits`], as of the last change.
+    waits: Arc<watch::Sender<SignInWaits>>,
+}
+
+impl Default for RunQueue {
+    fn default() -> Self {
+        RunQueue {
+            lanes: Arc::default(),
+            waits: Arc::new(watch::channel(SignInWaits::new()).0),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Lanes {
-    /// The programs running now: at most one run of each.
+    /// The programs of the unattended runs going now: at most one run of each.
     running: Vec<PathBuf>,
-    /// In the order they asked.
+    /// Unattended runs, in the order they asked.
     waiting: VecDeque<Waiter>,
     next_ticket: u64,
-    /// How many holds of the sign-in slot are alive.
-    sign_in_holds: usize,
+    /// The prompting run holding the sign-in slot: its ticket and cluster.
+    signing_in: Option<(u64, ClusterId)>,
+    /// Prompting runs waiting for the slot, in the order they asked.
+    prompting: VecDeque<Prompting>,
 }
 
 struct Waiter {
     ticket: u64,
     program: PathBuf,
     turn: oneshot::Sender<Turn>,
+}
+
+struct Prompting {
+    ticket: u64,
+    cluster: ClusterId,
+    hold: oneshot::Sender<SignInHold>,
 }
 
 /// An unattended run's turn: `program` counts as running until this is dropped.
@@ -56,66 +88,49 @@ pub(crate) struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let next = {
+        let untaken = {
             let mut lanes = self.queue.lanes();
             if let Some(at) = lanes.running.iter().position(|p| *p == self.program) {
                 lanes.running.swap_remove(at);
             }
-            lanes.dispatch(&self.queue)
+            self.queue.dispatch(&mut lanes)
         };
         // Outside the lock: a turn nobody took releases itself on drop.
-        drop(next);
+        drop(untaken);
     }
 }
 
-/// Holds the sign-in slot: no unattended run starts while one is alive. Runs already going are
-/// not stopped.
+/// A prompting run's hold of the sign-in slot: no other prompting run and no unattended run
+/// starts while it is alive.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the prompting sign-in slot (#922) takes it")
-)]
-pub(crate) struct SignInHold(RunQueue);
+pub(crate) struct SignInHold {
+    queue: RunQueue,
+    ticket: u64,
+}
 
 impl Drop for SignInHold {
     fn drop(&mut self) {
-        let next = {
-            let mut lanes = self.0.lanes();
-            lanes.sign_in_holds -= 1;
-            lanes.dispatch(&self.0)
+        let untaken = {
+            let mut lanes = self.queue.lanes();
+            if lanes
+                .signing_in
+                .as_ref()
+                .is_some_and(|(ticket, _)| *ticket == self.ticket)
+            {
+                lanes.signing_in = None;
+            }
+            self.queue.dispatch(&mut lanes)
         };
-        drop(next);
+        drop(untaken);
     }
 }
 
-impl Lanes {
-    /// Gives a turn to each waiter, oldest first, that may start now. Returns the turns no one
-    /// took, to be dropped once the lock is released.
-    fn dispatch(&mut self, queue: &RunQueue) -> Vec<Turn> {
-        let mut untaken = Vec::new();
-        if self.sign_in_holds > 0 {
-            return untaken;
-        }
-        let mut at = 0;
-        while at < self.waiting.len() && self.running.len() < AT_ONCE {
-            if self.running.contains(&self.waiting[at].program) {
-                at += 1;
-                continue;
-            }
-            let Some(waiter) = self.waiting.remove(at) else {
-                break;
-            };
-            self.running.push(waiter.program.clone());
-            let turn = Turn {
-                queue: queue.clone(),
-                program: waiter.program,
-            };
-            if let Err(turn) = waiter.turn.send(turn) {
-                untaken.push(turn);
-            }
-        }
-        untaken
-    }
+/// Turns and holds handed to waits that had already left: dropped once the lock is released,
+/// which hands them on.
+#[derive(Default)]
+struct Untaken {
+    turns: Vec<Turn>,
+    holds: Vec<SignInHold>,
 }
 
 /// A place in the queue: dropped before its turn came, it leaves the queue.
@@ -126,22 +141,101 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut lanes = self.queue.lanes();
-        lanes.waiting.retain(|waiter| waiter.ticket != self.ticket);
+        let untaken = {
+            let mut lanes = self.queue.lanes();
+            lanes.waiting.retain(|waiter| waiter.ticket != self.ticket);
+            let before = lanes.prompting.len();
+            lanes
+                .prompting
+                .retain(|waiter| waiter.ticket != self.ticket);
+            // A prompting run that stops waiting may free the unattended runs it held back.
+            if lanes.prompting.len() == before {
+                Untaken::default()
+            } else {
+                self.queue.dispatch(&mut lanes)
+            }
+        };
+        drop(untaken);
     }
 }
 
 impl RunQueue {
     fn lanes(&self) -> MutexGuard<'_, Lanes> {
-        self.0
+        self.lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Hands out what may start now, then publishes who waits for whom. Prompting runs first:
+    /// the oldest one waiting gets the slot once it is free and no unattended run is going.
+    /// Unattended runs start only while no prompting run waits for or holds the slot, oldest
+    /// first, but a run of a program that is free may pass an older one waiting for its own.
+    fn dispatch(&self, lanes: &mut Lanes) -> Untaken {
+        let mut untaken = Untaken::default();
+        if lanes.signing_in.is_none()
+            && lanes.running.is_empty()
+            && let Some(waiter) = lanes.prompting.pop_front()
+        {
+            lanes.signing_in = Some((waiter.ticket, waiter.cluster));
+            let hold = SignInHold {
+                queue: self.clone(),
+                ticket: waiter.ticket,
+            };
+            // A wait that left meanwhile: its hold's drop, once the lock is released, frees the
+            // slot for the next.
+            if let Err(hold) = waiter.hold.send(hold) {
+                untaken.holds.push(hold);
+            }
+        }
+        if lanes.signing_in.is_none() && lanes.prompting.is_empty() {
+            let mut at = 0;
+            while at < lanes.waiting.len() && lanes.running.len() < AT_ONCE {
+                if lanes.running.contains(&lanes.waiting[at].program) {
+                    at += 1;
+                    continue;
+                }
+                let Some(waiter) = lanes.waiting.remove(at) else {
+                    break;
+                };
+                lanes.running.push(waiter.program.clone());
+                let turn = Turn {
+                    queue: self.clone(),
+                    program: waiter.program,
+                };
+                if let Err(turn) = waiter.turn.send(turn) {
+                    untaken.turns.push(turn);
+                }
+            }
+        }
+        self.publish(lanes);
+        untaken
+    }
+
+    /// Publishes [`SignInWaits`] if they changed.
+    fn publish(&self, lanes: &Lanes) {
+        let waits: SignInWaits = match &lanes.signing_in {
+            Some((_, holder)) => lanes
+                .prompting
+                .iter()
+                .filter(|waiter| waiter.cluster != *holder)
+                .map(|waiter| (waiter.cluster.clone(), holder.clone()))
+                .collect(),
+            None => SignInWaits::new(),
+        };
+        self.waits.send_if_modified(|shown| {
+            let changed = *shown != waits;
+            if changed {
+                *shown = waits;
+            }
+            changed
+        });
+    }
+
     /// Waits for `program`'s turn: no other run of it going, fewer than [`AT_ONCE`] runs going,
-    /// and the sign-in slot free. Turns come oldest first, but a run of a program that is free
-    /// may pass an older one waiting for its own program. Cancel-safe: dropping the future leaves
-    /// the queue, and a turn given meanwhile goes to the next.
+    /// and no prompting run waiting for or holding the sign-in slot. Turns come oldest first, but
+    /// a run of a program that is free may pass an older one waiting for its own program.
+    /// Cancel-safe: dropping the future leaves the queue, and a turn given meanwhile goes to the
+    /// next.
     pub(crate) async fn turn(&self, program: PathBuf) -> Turn {
         let (sender, receiver) = oneshot::channel();
         let (place, untaken) = {
@@ -157,7 +251,7 @@ impl RunQueue {
                 queue: self.clone(),
                 ticket,
             };
-            (place, lanes.dispatch(self))
+            (place, self.dispatch(&mut lanes))
         };
         drop(untaken);
         let turn = receiver.await;
@@ -170,21 +264,122 @@ impl RunQueue {
         }
     }
 
-    /// Holds the sign-in slot until the result is dropped.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the prompting sign-in slot (#922) takes it")
-    )]
-    pub(crate) fn hold_sign_in(&self) -> SignInHold {
-        self.lanes().sign_in_holds += 1;
-        SignInHold(self.clone())
+    /// Waits for the sign-in slot, for a prompting run of `cluster`: no other prompting run
+    /// holding it or asking before, and no unattended run going. From the moment it asks, no
+    /// unattended run starts. Cancel-safe: dropping the future leaves the queue, and a slot given
+    /// meanwhile goes to the next. The slot is held until the result is dropped.
+    pub(crate) async fn sign_in(&self, cluster: ClusterId) -> SignInHold {
+        let (sender, receiver) = oneshot::channel();
+        let (place, untaken) = {
+            let mut lanes = self.lanes();
+            let ticket = lanes.next_ticket;
+            lanes.next_ticket += 1;
+            lanes.prompting.push_back(Prompting {
+                ticket,
+                cluster,
+                hold: sender,
+            });
+            let place = Place {
+                queue: self.clone(),
+                ticket,
+            };
+            (place, self.dispatch(&mut lanes))
+        };
+        drop(untaken);
+        let hold = receiver.await;
+        drop(place);
+        match hold {
+            Ok(hold) => hold,
+            // As for `turn`: this does not happen, and if it did, nothing starts.
+            Err(_) => std::future::pending().await,
+        }
     }
 
-    /// How many runs are going and waiting now.
+    /// Who waits for whom to sign in, now and as it changes.
+    pub(crate) fn sign_in_waits(&self) -> watch::Receiver<SignInWaits> {
+        self.waits.subscribe()
+    }
+
+    /// How many unattended runs are going and waiting now.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn counts(&self) -> (usize, usize) {
         let lanes = self.lanes();
         (lanes.running.len(), lanes.waiting.len())
+    }
+}
+
+/// How long the runs of one access have spent waiting for the sign-in slot, which the time they
+/// are bounded by leaves out ([`timeout_excluding_waits`]). Clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct SlotWaits(Arc<Mutex<WaitClock>>);
+
+#[derive(Default)]
+struct WaitClock {
+    /// Waits that ended.
+    waited: Duration,
+    /// Waits going now, and since when one has been.
+    waiting: usize,
+    since: Option<tokio::time::Instant>,
+}
+
+impl SlotWaits {
+    fn clock(&self) -> MutexGuard<'_, WaitClock> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// All the time spent waiting, the wait going now included.
+    fn total(&self) -> Duration {
+        let clock = self.clock();
+        clock.waited + clock.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Counts a wait from now until the result is dropped.
+    pub(crate) fn waiting(&self) -> Waiting {
+        let mut clock = self.clock();
+        clock.waiting += 1;
+        if clock.since.is_none() {
+            clock.since = Some(tokio::time::Instant::now());
+        }
+        Waiting(self.clone())
+    }
+}
+
+/// A wait for the sign-in slot, counted in [`SlotWaits`] until dropped.
+pub(crate) struct Waiting(SlotWaits);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut clock = self.0.clock();
+        clock.waiting = clock.waiting.saturating_sub(1);
+        if clock.waiting == 0
+            && let Some(since) = clock.since.take()
+        {
+            clock.waited += since.elapsed();
+        }
+    }
+}
+
+/// `running`, ended once it has taken `timeout` beyond the time `waits` count from now on: a
+/// prompting run's wait for the sign-in slot does not use up the time its connection or refresh
+/// has, so once it starts it has all of it. `None` if it ran out of time.
+pub(crate) async fn timeout_excluding_waits<F: Future>(
+    waits: &SlotWaits,
+    timeout: Duration,
+    running: F,
+) -> Option<F::Output> {
+    let start = tokio::time::Instant::now();
+    let before = waits.total();
+    let deadline = || start + timeout + waits.total().saturating_sub(before);
+    tokio::pin!(running);
+    loop {
+        if let Ok(output) = tokio::time::timeout_at(deadline(), running.as_mut()).await {
+            return Some(output);
+        }
+        if tokio::time::Instant::now() >= deadline() {
+            return None;
+        }
     }
 }
 
@@ -265,12 +460,158 @@ mod tests {
     #[tokio::test]
     async fn no_run_starts_while_the_sign_in_slot_is_held() {
         let queue = RunQueue::default();
-        let hold = queue.hold_sign_in();
+        let hold = queue.sign_in("a".into()).await;
         let waiting = queue.turn(program("aws"));
         tokio::pin!(waiting);
         assert!(waiting.as_mut().now_or_never().is_none());
         drop(hold);
         let _turn = waiting.now_or_never().expect("the slot is free");
+    }
+
+    #[tokio::test]
+    async fn one_prompting_run_holds_the_slot_at_a_time() {
+        let queue = RunQueue::default();
+        let first = queue.sign_in("a".into()).await;
+        let second = queue.sign_in("b".into());
+        tokio::pin!(second);
+        assert!(second.as_mut().now_or_never().is_none(), "a is signing in");
+        drop(first);
+        let _second = second.now_or_never().expect("the slot is free");
+    }
+
+    #[tokio::test]
+    async fn a_prompting_run_goes_ahead_of_queued_unattended_runs() {
+        let queue = RunQueue::default();
+        let aws = queue.turn(program("aws")).await;
+        let second_aws = queue.turn(program("aws"));
+        tokio::pin!(second_aws);
+        assert!(second_aws.as_mut().now_or_never().is_none());
+        let prompting = queue.sign_in("a".into());
+        tokio::pin!(prompting);
+        assert!(
+            prompting.as_mut().now_or_never().is_none(),
+            "it waits for the unattended run going"
+        );
+        let gcloud = queue.turn(program("gcloud"));
+        tokio::pin!(gcloud);
+        assert!(
+            gcloud.as_mut().now_or_never().is_none(),
+            "nothing new starts while a prompting run waits"
+        );
+        drop(aws);
+        assert!(
+            second_aws.as_mut().now_or_never().is_none(),
+            "the queued unattended run stays behind it"
+        );
+        let hold = prompting.now_or_never().expect("its turn comes first");
+        assert!(gcloud.as_mut().now_or_never().is_none());
+        drop(hold);
+        assert!(second_aws.now_or_never().is_some());
+        assert!(gcloud.now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_for_the_slot_leaves_it() {
+        let queue = RunQueue::default();
+        let first = queue.sign_in("a".into()).await;
+        let mut waits = queue.sign_in_waits();
+        {
+            let cancelled = queue.sign_in("b".into());
+            tokio::pin!(cancelled);
+            assert!(cancelled.as_mut().now_or_never().is_none());
+            assert_eq!(
+                *waits.borrow_and_update(),
+                SignInWaits::from([("b".to_owned(), "a".to_owned())]),
+                "b waits for the sign-in of a"
+            );
+        }
+        assert!(
+            waits.borrow_and_update().is_empty(),
+            "the Cancel ended b's wait"
+        );
+        drop(first);
+        let unattended = queue.turn(program("aws")).now_or_never();
+        assert!(unattended.is_some(), "nobody is left waiting for the slot");
+        drop(unattended);
+        let _next = queue
+            .sign_in("c".into())
+            .now_or_never()
+            .expect("b holds no slot");
+    }
+
+    #[tokio::test]
+    async fn the_waits_name_who_is_signing_in() {
+        let queue = RunQueue::default();
+        let waits = queue.sign_in_waits();
+        let first = queue.sign_in("a".into()).await;
+        assert!(waits.borrow().is_empty());
+        let second = queue.sign_in("b".into());
+        let third = queue.sign_in("c".into());
+        tokio::pin!(second, third);
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+        assert_eq!(
+            *waits.borrow(),
+            SignInWaits::from([
+                ("b".to_owned(), "a".to_owned()),
+                ("c".to_owned(), "a".to_owned()),
+            ])
+        );
+        drop(first);
+        let second = second.now_or_never().expect("b asked first");
+        assert_eq!(
+            *waits.borrow(),
+            SignInWaits::from([("c".to_owned(), "b".to_owned())])
+        );
+        drop(second);
+        let _third = third.now_or_never().expect("c is next");
+        assert!(waits.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_the_slot_past_its_deadline_gets_nothing() {
+        let queue = RunQueue::default();
+        let first = queue.sign_in("a".into()).await;
+        let waited = tokio::time::timeout(Duration::from_secs(60), queue.sign_in("b".into())).await;
+        assert!(waited.is_err());
+        assert!(queue.sign_in_waits().borrow().is_empty());
+        drop(first);
+        let _next = queue
+            .sign_in("c".into())
+            .now_or_never()
+            .expect("the slot is free, and b holds none of it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_started_prompting_run_keeps_its_whole_time() {
+        let queue = RunQueue::default();
+        let waits = SlotWaits::default();
+        let first = queue.sign_in("a".into()).await;
+        let timeout = Duration::from_secs(60);
+        let run = async {
+            let hold = {
+                let _waiting = waits.waiting();
+                queue.sign_in("b".into()).await
+            };
+            // Started once the slot came: it runs for most of its own time.
+            tokio::time::sleep(timeout - Duration::from_secs(1)).await;
+            drop(hold);
+        };
+        let ended = async {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            drop(first);
+        };
+        let (finished, ()) = tokio::join!(timeout_excluding_waits(&waits, timeout, run), ended);
+        assert!(finished.is_some(), "45 s of waiting did not count");
+
+        let never = timeout_excluding_waits(&waits, timeout, std::future::pending::<()>());
+        let started = tokio::time::Instant::now();
+        assert!(never.await.is_none());
+        assert_eq!(
+            started.elapsed(),
+            timeout,
+            "without a wait, the plain timeout"
+        );
     }
 
     #[tokio::test(start_paused = true)]

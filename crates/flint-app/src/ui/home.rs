@@ -47,6 +47,14 @@ pub(super) fn plan<'a>(clusters: impl IntoIterator<Item = (&'a str, KeepWatching
     plan
 }
 
+/// What the card of a cluster whose sign-in waits for `holder`'s says in place of its state.
+pub(super) fn waiting_word(holder: &str) -> String {
+    format!(
+        "waiting for the sign-in of {}",
+        flint_core::display::single_line(holder)
+    )
+}
+
 /// The card's word for a watched cluster's state.
 pub(super) fn status_word(status: KeepWatching) -> &'static str {
     keep_watching::badge(status).unwrap_or(match status {
@@ -262,6 +270,8 @@ pub(super) struct WatchedCard<'a> {
     pub card: Option<&'a HomeCard>,
     /// Its Sign in, or why it is disabled.
     pub sign_in: Option<Result<CardSignIn, &'static str>>,
+    /// The cluster whose sign-in its sign-in waits for, if it waits.
+    pub waiting_for: Option<String>,
 }
 
 /// What the home screen draws.
@@ -339,8 +349,12 @@ fn render_watched(
         status,
         card,
         sign_in,
+        waiting_for,
     } = watched;
-    let status_text = status_word(*status);
+    let status_text = SharedString::from(match waiting_for {
+        Some(holder) => waiting_word(holder),
+        None => status_word(*status).to_owned(),
+    });
     let status_color = match status {
         KeepWatching::Watching => theme.success,
         _ => theme.warning,
@@ -399,9 +413,9 @@ fn render_watched(
                         .child(
                             div()
                                 .id(SharedString::from(format!("home-status-{cluster}")))
-                                .aria_label(status_text)
+                                .aria_label(status_text.clone())
                                 .text_color(theme.muted_foreground)
-                                .child(status_text)
+                                .child(status_text.clone())
                                 .test_support(),
                         ),
                 )

@@ -478,6 +478,8 @@ pub struct ClusterState {
     /// The sidebar's keyboard cursor is on it (shown with the focus ring while the sidebar
     /// has focus).
     pub cursor: bool,
+    /// The cluster whose sign-in its sign-in waits for, if it waits.
+    pub waiting_for_sign_in_of: Option<String>,
 }
 
 /// What the main area shows.
@@ -523,6 +525,9 @@ pub struct HomeCardState {
     pub sign_in: bool,
     /// Why its Sign in is shown disabled, if so.
     pub sign_in_disabled: Option<&'static str>,
+    /// The cluster whose sign-in its sign-in waits for, if it waits: the card says so in place
+    /// of `status`.
+    pub waiting_for_sign_in_of: Option<String>,
 }
 
 /// A cluster not kept watching, in the home screen's list.

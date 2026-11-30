@@ -800,8 +800,11 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
   definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits.
-- Tests: e2e (`flint-e2e/tests/keep_watching.rs`).
+  lasts until the app quits. One sign-in that may open a browser runs at a time: a selected cluster or a Sign in
+  click whose sign-in waits for another cluster's says "waiting for the sign-in of" that cluster, Cancel ends the
+  wait, and a click that waited past its 60 s asks for a sign-in again without running anything.
+- Tests: e2e (`flint-e2e/tests/keep_watching.rs`), core (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`), ui
+  (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`, `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
 - **Given** desktop notifications turned on (they are off by default and need `Flint.app`), for all clusters or one.

@@ -296,6 +296,8 @@ impl ClusterManager {
                 });
             }),
             self.kept_grants().runs(),
+            id.to_owned(),
+            asked + SIGN_IN_WINDOW,
         );
         self.launch_kept(id, attempt, access, Some((consent, revoked)));
         self.publish_keep_watching();
@@ -366,6 +368,8 @@ impl ClusterManager {
                 });
             }),
             grants.runs(),
+            id.to_owned(),
+            pending.asked + SIGN_IN_WINDOW,
         );
         // Held with the members' grants: a quit or a new kubeconfig file list kills its program.
         grants.admit_member(id, &access);

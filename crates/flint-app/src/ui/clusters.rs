@@ -62,6 +62,8 @@ pub struct ClustersModel {
     keep_watching: Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>>,
     /// The selected cluster's connection attempts, while it is not connected.
     connection_progress: Option<flint_core::ConnectionProgress>,
+    /// Which cluster each cluster's sign-in waits for, as the core last reported it.
+    sign_in_waits: Arc<std::collections::BTreeMap<ClusterId, ClusterId>>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
     startup_cluster: Option<String>,
     /// How many times the person navigated (`Workspace::navigated`),
@@ -116,6 +118,7 @@ impl ClustersModel {
             ahead: HashMap::new(),
             agent_activity: Arc::default(),
             connection_progress: None,
+            sign_in_waits: Arc::default(),
             activity_keys: Default::default(),
             keep_watching: Arc::default(),
             startup_cluster,
@@ -159,6 +162,7 @@ impl ClustersModel {
                 }
             }
             Event::ConnectionProgress(progress) => self.connection_progress = progress,
+            Event::SignInWaits(waits) => self.sign_in_waits = waits,
             Event::WritesEnded {
                 cluster,
                 write_epoch,
@@ -319,6 +323,21 @@ impl ClustersModel {
     /// removes it). Written to `settings.toml`; the change comes back as a settings event.
     pub fn set_watch_mode(&mut self, cluster: Option<ClusterId>, mode: Option<WatchMode>) {
         self.send(Command::SetWatchMode { cluster, mode });
+    }
+
+    /// The cluster whose sign-in `cluster`'s sign-in waits for, if it waits: one sign-in that
+    /// may prompt runs at a time.
+    pub fn sign_in_waits_for(&self, cluster: &str) -> Option<&str> {
+        self.sign_in_waits.get(cluster).map(String::as_str)
+    }
+
+    /// Sets the sign-in waits as the core would report them.
+    #[cfg(test)]
+    pub fn set_sign_in_waits_for_test(
+        &mut self,
+        waits: std::collections::BTreeMap<ClusterId, ClusterId>,
+    ) {
+        self.sign_in_waits = Arc::new(waits);
     }
 
     /// `cluster`'s keep-watching toggle, once the core has reported it.
@@ -787,6 +806,9 @@ fn cluster_details_without_source(
         ),
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
+        (_, ConnectionState::Connecting) if let Some(holder) = model.sign_in_waits_for(name) => {
+            super::connection_progress::sign_in_wait_text(holder)
+        }
         (_, other) => state_label(other).to_owned(),
     };
     let exposure = match model.ai_exposure(cluster) {

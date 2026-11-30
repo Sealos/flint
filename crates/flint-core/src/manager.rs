@@ -717,8 +717,13 @@ impl ClusterManager {
         self.reload_activity().await;
         self.reload_kubeconfig().await;
         self.sync_keep_watching();
+        let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         loop {
             tokio::select! {
+                Ok(()) = sign_in_waits.changed() => {
+                    let waits = sign_in_waits.borrow_and_update().clone();
+                    self.emit(Event::SignInWaits(Arc::new(waits)));
+                }
                 command = commands.recv() => match command {
                     Ok(command) => self.handle_command(command).await,
                     // Every CoreHandle is gone.
@@ -2799,7 +2804,9 @@ impl ClusterManager {
         let access = match (once, consent) {
             (Some(once), _) => once,
             (None, Some(consent)) => self.member_access(id, attempt, consent),
-            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role),
+            // The selected cluster's program may prompt: it waits for the app's sign-in slot.
+            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role)
+                .prompting(self.kept_grants().runs().queue().clone(), id.to_owned()),
         };
         // A kept connection's program and one signed in once from the set view get no input.
         let no_prompt = access.takes_no_input().then(|| {

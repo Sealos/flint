@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tokio::sync::watch;
 
-use crate::auth_plugin::RunQueue;
-use crate::cluster::SendCheck;
+use crate::auth_plugin::{RunQueue, SlotWaits};
+use crate::cluster::{ClusterId, SendCheck};
 use crate::credential::CredentialSource;
 
 /// What a connection is to the app right now.
@@ -190,6 +190,21 @@ pub(crate) struct CredentialAccess {
     on_spent: Option<OnCredentialFailure>,
     /// How its latest unattended run was ended at its deadline, if it was ([`DeadlineEnd`]).
     deadline_end: Arc<AtomicU8>,
+    /// The sign-in slot its prompting runs wait for: a selection's and a Sign in click's.
+    sign_in_slot: Option<SignInSlot>,
+    /// How long its runs waited for that slot.
+    slot_waits: SlotWaits,
+}
+
+/// The app's sign-in slot ([`RunQueue::sign_in`]), as one access's prompting runs wait for it.
+#[derive(Clone)]
+pub(crate) struct SignInSlot {
+    pub(crate) queue: RunQueue,
+    /// The cluster its runs sign in, which the clusters waiting behind them are told.
+    pub(crate) cluster: ClusterId,
+    /// The latest a wait for the slot may end: a Sign in click's window. A run past it starts
+    /// nothing.
+    pub(crate) by: Option<tokio::time::Instant>,
 }
 
 /// How an unattended run was ended at its deadline
@@ -233,7 +248,21 @@ impl CredentialAccess {
             once: false,
             on_spent: None,
             deadline_end: Arc::default(),
+            sign_in_slot: None,
+            slot_waits: SlotWaits::default(),
         }
+    }
+
+    /// This access, its runs waiting for the app's sign-in slot in `queue` first, for `cluster`:
+    /// the selected cluster's, whose program may prompt. A kept connection's runs never take the
+    /// slot: they wait in the unattended queue.
+    pub(crate) fn prompting(mut self, queue: RunQueue, cluster: ClusterId) -> Self {
+        self.sign_in_slot = Some(SignInSlot {
+            queue,
+            cluster,
+            by: None,
+        });
+        self
     }
 
     /// Access for a connection kept in the background with the person's consent. The first
@@ -280,14 +309,23 @@ impl CredentialAccess {
     /// or a failed run, retires it the same way. The manager never keeps this access on a
     /// selected cluster.
     /// Its running program is counted in `runs`, so a quit waits for it to be killed.
+    /// Its run is a prompting run of `cluster`: it waits for the app's sign-in slot first, until
+    /// `window_ends` at the latest (the click's window), and then starts nothing if it is past.
     pub(crate) fn signed_in_once(
         verify: SendCheck,
         on_spent: OnCredentialFailure,
         runs: PluginRuns,
+        cluster: ClusterId,
+        window_ends: std::time::Instant,
     ) -> Self {
         let used = AtomicBool::new(false);
         let mut access = Self::new(Arc::new(SignedInOnce), Role::Background);
         access.once = true;
+        access.sign_in_slot = Some(SignInSlot {
+            queue: runs.queue().clone(),
+            cluster,
+            by: Some(tokio::time::Instant::from_std(window_ends)),
+        });
         access.plugin_runs = Some(runs);
         access.on_spent = Some(Arc::clone(&on_spent));
         // Weak: the check is held by the access it looks at.
@@ -375,6 +413,12 @@ impl CredentialAccess {
     /// [`AlwaysAllow`], for a connection in the foreground.
     pub(crate) fn always() -> Self {
         Self::new(Arc::new(AlwaysAllow), Role::Foreground)
+    }
+
+    /// How long its runs waited for the sign-in slot, which the time a connection has leaves
+    /// out.
+    pub(crate) fn slot_waits(&self) -> &SlotWaits {
+        &self.slot_waits
     }
 
     /// [`Self::always`], with `check` asked right before a credential's program starts.
@@ -590,6 +634,21 @@ impl CredentialLease {
             .access
             .deadline_end
             .store(DeadlineEnd::code(end), Ordering::Relaxed);
+    }
+
+    /// The sign-in slot this lease's program waits for before it starts: a prompting run's, which
+    /// someone asked for. `None` for a kept connection's, whose run nobody watches.
+    pub(crate) fn sign_in_slot(&self) -> Option<&SignInSlot> {
+        let access = &self.grant.access;
+        access
+            .sign_in_slot
+            .as_ref()
+            .filter(|_| !access.unattended())
+    }
+
+    /// How long this lease's access has waited for the sign-in slot.
+    pub(crate) fn slot_waits(&self) -> &SlotWaits {
+        &self.grant.access.slot_waits
     }
 
     /// The queue this lease's program waits in before it starts: a kept connection's, whose run

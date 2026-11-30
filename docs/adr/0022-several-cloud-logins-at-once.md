@@ -108,11 +108,12 @@ The 20 s comes from follow-up 3.
 - **Prompting runs.** These are a selection's sign-in and a Sign in click's run.
   - One app-wide sign-in slot admits one prompting run at a time. A second one waits and says which cluster is
     signing in (follow-up 2).
-  - A prompting run does not wait in the unattended queue: it goes ahead of every queued unattended run. If an
-    unattended run of the same program is already running, it waits for that run, which the 20 s deadline bounds.
+  - A prompting run does not wait in the unattended queue: it goes ahead of every queued unattended run. If
+    unattended runs are already running, it waits for them, which the 20 s deadline bounds.
   - A Sign in click's wait for the slot counts against the click's 60 s window. If the slot does not come free in
     time, the click's run starts nothing and the card asks for a sign-in again, as it does today.
   - Once started, a prompting run has the foreground deadline (`CONNECT_TIMEOUT`, 60 s), never the unattended 20 s.
+    Its wait for the slot does not count against that deadline.
 
 So Flint never runs a prompting run together with any other run that could open a browser.
 

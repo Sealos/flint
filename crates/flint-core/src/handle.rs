@@ -770,6 +770,9 @@ pub enum Event {
     /// The selected cluster's connection attempts, while it is not connected. `None` once there
     /// is nothing to show.
     ConnectionProgress(Option<ConnectionProgress>),
+    /// Clusters whose sign-in waits for another cluster's, each with the cluster signing in now:
+    /// one sign-in that may prompt runs at a time. Sent whole whenever it changes.
+    SignInWaits(Arc<std::collections::BTreeMap<ClusterId, ClusterId>>),
     /// Settings were loaded, reloaded, or written. When `settings.toml` cannot be read, `error`
     /// says why and `settings` are the defaults (nothing exposed), as the MCP server also treats
     /// an unreadable file as nothing exposed.

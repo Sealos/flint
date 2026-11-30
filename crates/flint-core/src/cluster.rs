@@ -1134,7 +1134,7 @@ pub async fn connect_and_check(
     context: &str,
     timeout: Duration,
 ) -> Result<(Client, ServerVersion), ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, None, async {
         let client = connect(kubeconfig, context).await?;
         let version = server_version(&client).await?;
         Ok((client, version))
@@ -1162,7 +1162,7 @@ pub(crate) async fn connect_gated_and_check_with_policy(
     timeout: Duration,
     access: &CredentialAccess,
 ) -> Result<(GatedConnection, ServerVersion), ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, Some(access), async {
         let connection = connect_gated_with_policy(kubeconfig, context, access).await?;
         let version = server_version(&connection.clients.read).await?;
         Ok((connection, version))
@@ -1178,7 +1178,7 @@ pub(crate) async fn connect_read_only_with_policy(
     timeout: Duration,
     access: &CredentialAccess,
 ) -> Result<Client, ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, Some(access), async {
         let ready = prepare(kubeconfig, context, access).await?;
         let target = ready.target;
         let (mut config, token, grant) = (ready.config, ready.token, ready.grant);
@@ -1206,17 +1206,25 @@ pub(crate) async fn connect_read_only_with_policy(
     .await
 }
 
-/// `attempt`, bounded by `timeout`, its error naming `context`'s server.
+/// `attempt`, bounded by `timeout`, its error naming `context`'s server. The time a prompting
+/// run under `access` waits for the app's sign-in slot is left out: once its plugin starts, the
+/// connection still has all of `timeout`.
 async fn bounded<T>(
     kubeconfig: &Kubeconfig,
     context: &str,
     timeout: Duration,
+    access: Option<&CredentialAccess>,
     attempt: impl Future<Output = Result<T, ClusterError>>,
 ) -> Result<T, ClusterError> {
     let target = Target::of(kubeconfig, context);
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .unwrap_or_else(|_| Err(ClusterError::timeout(timeout, None)))
+    let ended = match access {
+        Some(access) => {
+            crate::auth_plugin::timeout_excluding_waits(access.slot_waits(), timeout, attempt).await
+        }
+        None => tokio::time::timeout(timeout, attempt).await.ok(),
+    };
+    ended
+        .unwrap_or_else(|| Err(ClusterError::timeout(timeout, None)))
         .map_err(|e| e.for_target(&target))
 }
 
