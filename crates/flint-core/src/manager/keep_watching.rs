@@ -550,7 +550,11 @@ impl ClusterManager {
     /// again until the person acts.
     pub(super) fn member_signed_out(&mut self, id: &str) {
         if self.keep_watching(id) && self.member_consent(id).is_some() {
-            self.stop_kept(id);
+            // The member's current access, whose run just failed.
+            let out_of_time = self
+                .cluster(id)
+                .is_some_and(|slot| slot.access.unattended() && slot.access.ran_out_of_time());
+            self.stop_kept(id, out_of_time);
         }
     }
 
@@ -916,7 +920,8 @@ impl ClusterManager {
         }
     }
 
-    /// A background connection finished. A plugin's cluster never retries by itself.
+    /// A background connection finished. A plugin's cluster never retries by itself, unless its
+    /// sign-in only waited behind others' until its deadline: its plugin never ran.
     pub(super) fn kept_connected(
         &mut self,
         id: &str,
@@ -973,8 +978,14 @@ impl ClusterManager {
                 );
                 kept.feed = Some(feed);
             }
-            Err(sign_in) if !kept.interrupted && (sign_in || kept.runs_plugin) => {
-                self.stop_kept(id);
+            // A sign-in that only waited behind others ran nothing: it is tried again below.
+            Err(sign_in)
+                if !kept.interrupted
+                    && !kept.access.waited_out()
+                    && (sign_in || kept.runs_plugin) =>
+            {
+                let out_of_time = kept.access.ran_out_of_time();
+                self.stop_kept(id, out_of_time);
             }
             Err(_) => {
                 self.keep.feeds.remove(id);
@@ -1006,24 +1017,22 @@ impl ClusterManager {
         if self.kept_feed_handed_over(id) {
             self.keep.feeds.remove(id);
         } else {
-            self.stop_kept(id);
+            let out_of_time = self
+                .keep
+                .feeds
+                .get(id)
+                .is_some_and(|kept| kept.access.ran_out_of_time());
+            self.stop_kept(id, out_of_time);
         }
     }
 
     /// Stops `id` until the person acts, keeping its last values in memory, marked with their age.
-    fn stop_kept(&mut self, id: &str) {
+    /// `out_of_time`: the access that failed ran out of time in a background sign-in, read from
+    /// that access alone, so an older one's says nothing of this failure.
+    fn stop_kept(&mut self, id: &str, out_of_time: bool) {
         self.telemetry.hold(id);
         let fingerprint = self.cluster(id).and_then(|slot| slot.fingerprint);
         self.keep.stopped.insert(id.to_owned(), fingerprint);
-        // The feed's own access, or a member connection's made under the same consent.
-        let out_of_time = self
-            .keep
-            .feeds
-            .get(id)
-            .is_some_and(|kept| kept.access.ran_out_of_time())
-            || self
-                .cluster(id)
-                .is_some_and(|slot| slot.access.unattended() && slot.access.ran_out_of_time());
         if out_of_time {
             self.keep.out_of_time.insert(id.to_owned());
         } else {

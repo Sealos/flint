@@ -61,14 +61,14 @@ pub(super) fn blocked_reason(status: KeepWatching, may_need_browser: bool) -> Op
     match status {
         KeepWatching::Watching | KeepWatching::Off => None,
         KeepWatching::SignInNeeded if may_need_browser => Some(format!(
-            "Sign-in needed: {} Open the cluster to sign in.",
+            "Sign-in needed: {} Select the cluster to sign in.",
             keep_watching::OUT_OF_TIME
         )),
         KeepWatching::SignInNeeded => {
-            Some("Sign-in needed: its sign-in failed. Open the cluster to sign in.".to_owned())
+            Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
         }
         KeepWatching::NeedsConfirming => {
-            Some("Sign-in needed: open the cluster and allow its background sign-in.".to_owned())
+            Some("Sign-in needed: select the cluster and allow its background sign-in.".to_owned())
         }
         KeepWatching::Paused => {
             Some("Paused: a kubeconfig file defining it can't be read.".to_owned())
@@ -653,6 +653,30 @@ mod tests {
         }
         let out_of_time = blocked_reason(KeepWatching::SignInNeeded, true).unwrap();
         assert!(out_of_time.contains("may need a browser"), "{out_of_time}");
+    }
+
+    // The card says what the tooltip and the core say: select the cluster to sign in.
+    #[test]
+    fn the_card_names_the_same_step_as_the_tooltip() {
+        for (status, may_need_browser) in [
+            (KeepWatching::SignInNeeded, true),
+            (KeepWatching::SignInNeeded, false),
+            (KeepWatching::NeedsConfirming, false),
+        ] {
+            let reason = blocked_reason(status, may_need_browser).unwrap();
+            assert!(
+                reason.to_lowercase().contains("select the cluster"),
+                "{reason}"
+            );
+            assert!(
+                !reason.to_lowercase().contains("open the cluster"),
+                "{reason}"
+            );
+            let tip = super::keep_watching::toggle_tip(status, may_need_browser);
+            if status == KeepWatching::SignInNeeded {
+                assert!(tip.contains("Select the cluster to sign in"), "{tip}");
+            }
+        }
     }
 
     #[test]

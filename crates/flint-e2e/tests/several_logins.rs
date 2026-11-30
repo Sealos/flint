@@ -10,8 +10,8 @@
 //! observed, for the ADR, and asserts only what must hold: no unattended run prompts, a failure
 //! in the background stops that cluster alone with no retry, and selecting it is what runs it
 //! again. Unattended runs queue (follow-ups 1 and 3): no run meets another run of the same
-//! program, at most two go at once, and one still waiting or running at its 20 s deadline ends
-//! with a sign-in that may need a browser.
+//! program, at most two go at once, and one still running at its 20 s deadline ends with a
+//! sign-in that may need a browser, while one still waiting for its turn is tried again.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -464,6 +464,8 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     let asked = tokio::time::Instant::now();
     f.turn_on(&["c1", "c2", "c3"]).await;
     f.until_runs("c1", 1).await;
+    // c2 and c3 wait for their turns behind c1.
+    until_queue(&f, |(running, waiting)| running == 1 && waiting == 2).await;
     // c3's sign-in is turned off while it waits: it leaves the queue and never runs.
     f.core
         .handle
@@ -475,12 +477,12 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     })
     .await
     .expect("turning the sign-in off stops the watch");
+    until_queue(&f, |(_, waiting)| waiting <= 1).await;
 
-    // c2 waited behind c1 for c1's whole run: its queued time counts, so it ends with c1, not a
-    // whole deadline later.
-    for cluster in ["c1", "c2"] {
-        f.until_status(cluster, KeepWatching::SignInNeeded).await;
-    }
+    // c2 waited behind c1 for c1's whole run: its queued time counts, so it ends by its own
+    // deadline from when it asked, not a whole deadline after its wait.
+    f.until_status("c1", KeepWatching::SignInNeeded).await;
+    until_queue(&f, |counts| counts == (0, 0)).await;
     let ended = asked.elapsed();
     tokio::time::sleep(QUIET).await;
     let measured = measure(&f.log);
@@ -492,15 +494,39 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     );
     assert_unattended(&measured);
     assert_eq!(measured.runs_of("c1"), 1, "{measured:?}");
-    assert!(measured.runs_of("c2") <= 1, "{measured:?}");
     assert_eq!(
         measured.runs_of("c3"),
         0,
         "an ended sign-in never runs: {measured:?}"
     );
-    for cluster in ["c1", "c2"] {
-        assert!(f.may_need_browser(cluster).await, "{cluster}");
+    assert!(f.may_need_browser("c1").await);
+    // c2's turn came as c1 ended, close to c2's own deadline: started before it, c2 ran out of
+    // time and may need a browser; still waiting at it, c2 never ran, so it says nothing of a
+    // browser and is tried again rather than stopped.
+    if measured.runs_of("c2") == 1 {
+        f.until_status("c2", KeepWatching::SignInNeeded).await;
+        assert!(f.may_need_browser("c2").await);
+    } else {
+        assert_eq!(measured.runs_of("c2"), 0, "{measured:?}");
+        assert_eq!(f.status("c2").await, KeepWatching::Watching);
+        assert!(!f.may_need_browser("c2").await);
     }
     assert_ne!(f.status("c3").await, KeepWatching::SignInNeeded);
     assert!(!f.may_need_browser("c3").await);
+}
+
+/// Waits until the app's queue of unattended runs (running, waiting) is as `wanted` says.
+async fn until_queue(f: &Fixture, wanted: impl Fn((usize, usize)) -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !wanted(f.core.handle.plugin_queue_for_tests()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the queue never got there: {:?}",
+            f.core.handle.plugin_queue_for_tests()
+        )
+    });
 }

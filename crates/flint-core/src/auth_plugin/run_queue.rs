@@ -181,7 +181,7 @@ impl RunQueue {
     }
 
     /// How many runs are going and waiting now.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn counts(&self) -> (usize, usize) {
         let lanes = self.lanes();
         (lanes.running.len(), lanes.waiting.len())
