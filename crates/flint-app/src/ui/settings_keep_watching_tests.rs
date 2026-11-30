@@ -280,18 +280,27 @@ async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
     assert!(!state(cx, &t).settings.dirty);
 }
 
-/// Seeds `cluster`'s background sign-in switch with the core's offer over the definition its
-/// view shows, as its click would, and waits for it. Builds with the automation channel refuse
-/// that click, so this seeds it directly and the consent path runs in both.
-async fn switch_on(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
-    let model = t.model.clone();
-    let shown = model.read_with(cx, |m, _| {
-        m.keep_watching(cluster).and_then(|view| view.shown_sign_in)
-    });
-    let shown = shown.expect("a sign-in command");
-    t.workspace.update(cx, |ws, cx| {
-        ws.seed_settings_sign_in(cluster, shown, cx);
-    });
+/// Turns on `cluster`'s background sign-in switch (element `switch`) and waits for the core's
+/// offer. Builds with the automation channel refuse that click, so there it is seeded directly,
+/// as the click would, and the consent path runs in both.
+async fn switch_on(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+    switch: &'static str,
+) {
+    if cfg!(feature = "automation") {
+        let model = t.model.clone();
+        let shown = model.read_with(cx, |m, _| {
+            m.keep_watching(cluster).and_then(|view| view.shown_sign_in)
+        });
+        let shown = shown.expect("a sign-in command");
+        t.workspace.update(cx, |ws, cx| {
+            ws.seed_settings_sign_in(cluster, shown, cx);
+        });
+    } else {
+        t.click(cx, switch);
+    }
     let (workspace, name) = (t.workspace.clone(), cluster.to_owned());
     cx.wait_for(t.window, WAIT, move |_, cx| {
         let ws = workspace.read(cx);
@@ -327,10 +336,7 @@ async fn a_sign_in_command_with_consent_is_watched(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_overrides(cx, dir.path(), "", plugin_clusters).await;
     set(cx, &t, "kind-alpha", true);
-    if cfg!(not(feature = "automation")) {
-        t.click(cx, "settings-override-0-sign-in");
-    }
-    switch_on(cx, &t, "kind-alpha").await;
+    switch_on(cx, &t, "kind-alpha", "settings-override-0-sign-in").await;
     assert_eq!(
         row(cx, &t, "kind-alpha").unwrap().sign_in_consent,
         Some(true)
