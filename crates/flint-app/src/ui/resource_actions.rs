@@ -1,4 +1,4 @@
-//! The resource actions of a selected row (UP-53, UP-54, UP-134): delete, scale, rollout
+//! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135): delete, scale, rollout
 //! restart, cordon, uncordon, drain, and an autoscaler's pause, hold and resume.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use flint_core::KindId;
 use flint_core::action_kinds;
-use flint_core::autoscaler_hold::{self, HoldAction, HoldChange, HoldState};
+use flint_core::autoscaler_hold::{
+    self, HPA_HELD, HoldAction, HoldChange, HoldState, ReplicaRange,
+};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
 use flint_core::redact::first_line;
 use flint_core::write::{
@@ -1158,16 +1160,56 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             "marked by a pause annotation that does not say for certain whether KEDA pauses it"
                 .to_owned()
         }
+        HoldState::Range { now, saved: None } => {
+            format!("scaling between {}", range_text(now))
+        }
+        HoldState::Range {
+            now,
+            saved: Some(saved),
+        } if saved.restores(now) => format!(
+            "held at {} replicas; Resume restores {}",
+            saved.held,
+            range_text(saved.range)
+        ),
+        HoldState::Range {
+            now,
+            saved: Some(saved),
+        } => format!(
+            "held at {} replicas, then set to {} during the hold; {} was saved before it",
+            saved.held,
+            range_text(now),
+            range_text(saved.range)
+        ),
+        HoldState::UnreadableRange => format!(
+            "marked by a saved hold or a replica range that can't be read for certain \
+             ({HPA_HELD})"
+        ),
+        HoldState::ScaledByKeda => "run by a KEDA ScaledObject".to_owned(),
     }
+}
+
+/// An HPA's range in a dialog: "2 and 10 replicas", "3 and 3 replicas".
+pub(in crate::ui) fn range_text(range: ReplicaRange) -> String {
+    format!("{} and {} replicas", range.min, range.max)
 }
 
 fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
     let now = state.map_or("not known yet".to_owned(), hold_state_text);
+    let does = match state {
+        Some(HoldState::Range { saved: Some(_), .. }) => {
+            "Sets its minimum and maximum replicas to this count; Resume still restores the \
+             range saved by the first hold."
+        }
+        Some(HoldState::Range { .. }) => {
+            "Sets its minimum and maximum replicas to this count and saves the range it has \
+             now, which Resume restores."
+        }
+        _ => "KEDA scales its workload to this many replicas and stops scaling it until Resume.",
+    };
     DialogText {
         title: format!("Hold {}", pre_review_title_name(target)),
         text: format!(
-            "Now: {now}. KEDA scales its workload to this many replicas and stops scaling it \
-             until Resume. The next step shows the change to confirm.\n\n{}",
+            "Now: {now}. {does} The next step shows the change to confirm.\n\n{}",
             object_lines(target)
         ),
         ok: "Continue".into(),
@@ -1191,6 +1233,7 @@ fn open_hold(
         .and_then(|detail| detail.read(cx).hold_state().ok().flatten());
     let held = match state {
         Some(HoldState::Held(n)) => n.to_string(),
+        Some(HoldState::Range { now, .. }) => now.fixed().map_or(String::new(), |n| n.to_string()),
         _ => String::new(),
     };
     let input = cx.new(|cx| {
@@ -1633,19 +1676,57 @@ mod tests {
             [A::Pause, A::HoldReplicas, A::Resume].map(A::label),
             ["Pause…", "Hold Replicas…", "Resume…"]
         );
-        for other in [
-            KindId::new("keda.sh", "scaledjobs"),
-            KindId::new("autoscaling", "horizontalpodautoscalers"),
-        ] {
-            assert_eq!(
-                offered_for(&other, false, true, None),
-                [A::Delete],
-                "{other}"
-            );
-        }
+        let jobs = KindId::new("keda.sh", "scaledjobs");
+        assert_eq!(offered_for(&jobs, false, true, None), [A::Delete]);
         for action in [A::Pause, A::HoldReplicas, A::Resume] {
             assert_eq!(A::of(&*action.boxed()), Some(action));
         }
+    }
+
+    // covers UP-135: an HPA offers Hold Replicas and Resume, and no Pause; its state reads with
+    // its range, and a resume over a range changed during the hold says both.
+    #[test]
+    fn an_hpa_offers_hold_and_resume() {
+        use flint_core::autoscaler_hold::{HoldState, ReplicaRange, SavedHold};
+
+        use super::hold_state_text;
+        let hpas = KindId::new("autoscaling", "horizontalpodautoscalers");
+        assert_eq!(
+            offered_for(&hpas, false, true, None),
+            [A::HoldReplicas, A::Resume, A::Delete]
+        );
+        assert!(super::kind_has_actions(&hpas, false, false));
+        let range = |min, max| ReplicaRange { min, max };
+        let saved = Some(SavedHold {
+            range: range(2, 10),
+            held: 3,
+        });
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(2, 10),
+                saved: None
+            }),
+            "scaling between 2 and 10 replicas"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(3, 3),
+                saved
+            }),
+            "held at 3 replicas; Resume restores 2 and 10 replicas"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(1, 4),
+                saved
+            }),
+            "held at 3 replicas, then set to 1 and 4 replicas during the hold; 2 and 10 \
+             replicas was saved before it"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::ScaledByKeda),
+            "run by a KEDA ScaledObject"
+        );
     }
 
     // covers UP-53: the replica count is a non-negative whole number the API can hold.

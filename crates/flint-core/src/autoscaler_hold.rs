@@ -1,6 +1,6 @@
-//! Pause, hold and resume an autoscaler (#936): which kinds have them, what their state is, and
-//! what each change writes. One `Definition` per kind; a kind added here gets the actions it
-//! lists, and the write path (`write_actions`) runs them through the write gate like any other
+//! Pause, hold and resume an autoscaler (#936, #938): which kinds have them, what their state
+//! is, and what each change writes. One `Definition` per kind; a kind added here gets the actions
+//! it lists, and the write path (`write_actions`) runs them through the write gate like any other
 //! resource action.
 //!
 //! A KEDA ScaledObject is paused and held by KEDA's own annotations: `paused` stops scaling at
@@ -12,7 +12,16 @@
 //! it with Go's `ParseBool` and pause on a value that is not a boolean. So any value but a false
 //! pauses on every version, and a false is [`HoldState::Unreadable`]: what it does depends on the
 //! version. Pause is refused on such a scaler; Resume removes the annotation.
+//!
+//! A HorizontalPodAutoscaler has no pause of its own: a hold sets its `minReplicas` and
+//! `maxReplicas` to the count, and saves the range it had in [`HPA_HELD`], in the same write.
+//! Holding a held one keeps the range saved first. Resume restores that range and removes the
+//! annotation, unless the range changed during the hold: then it keeps the range and only removes
+//! the annotation. The annotation is server data, read strictly: an HPA whose annotation Flint
+//! can't read, or one a KEDA ScaledObject runs (hold the scaler instead), is refused every
+//! action. A held HPA's minimum equals its maximum, so it is never reported as at its maximum.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::read::KindId;
@@ -22,6 +31,13 @@ pub const KEDA_PAUSED: &str = "autoscaling.keda.sh/paused";
 
 /// KEDA's annotation that scales a ScaledObject's workload to a count and stops there.
 pub const KEDA_PAUSED_REPLICAS: &str = "autoscaling.keda.sh/paused-replicas";
+
+/// Flint's annotation on a held HorizontalPodAutoscaler: the range Resume restores and the count
+/// held, as JSON (`{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}`).
+pub const HPA_HELD: &str = "flint.dev/held-replicas";
+
+/// The longest [`HPA_HELD`] value read: three `int32` counts and their names fit well within it.
+const HPA_HELD_MAX_LEN: usize = 128;
 
 /// What a menu offers for an autoscaler, before any count is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,10 +67,44 @@ impl HoldChange {
         }
     }
 
-    /// Whether the live state must still be the one reviewed when the change runs. A pause or
-    /// a hold replaces what it reviewed; a resume removes the pause whatever it became since.
-    pub fn binds_to_state(self) -> bool {
-        !matches!(self, HoldChange::Resume)
+    fn verb(self) -> &'static str {
+        match self {
+            HoldChange::Pause => "pause",
+            HoldChange::Hold { .. } => "hold",
+            HoldChange::Resume => "resume",
+        }
+    }
+}
+
+/// A HorizontalPodAutoscaler's replica range. An unset `minReplicas` reads as 1, as Kubernetes
+/// defaults it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl ReplicaRange {
+    /// The count a range with equal ends holds at.
+    pub fn fixed(self) -> Option<u32> {
+        (self.min == self.max).then_some(self.min)
+    }
+}
+
+/// What a hold saved on a HorizontalPodAutoscaler ([`HPA_HELD`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedHold {
+    /// The range Resume restores.
+    pub range: ReplicaRange,
+    /// The count the latest hold set.
+    pub held: u32,
+}
+
+impl SavedHold {
+    /// Whether Resume restores [`SavedHold::range`] over `now`: only while `now` is the range the
+    /// hold set. A range set another way during the hold is kept.
+    pub fn restores(self, now: ReplicaRange) -> bool {
+        now.fixed() == Some(self.held)
     }
 }
 
@@ -70,6 +120,15 @@ pub enum HoldState {
     /// A pause annotation whose effect is not known: a count KEDA cannot read, or a `paused`
     /// that only some KEDA versions follow.
     Unreadable,
+    /// A HorizontalPodAutoscaler's range now, and what a hold saved on it if it is held.
+    Range {
+        now: ReplicaRange,
+        saved: Option<SavedHold>,
+    },
+    /// A HorizontalPodAutoscaler whose range or saved hold can't be read for certain.
+    UnreadableRange,
+    /// A HorizontalPodAutoscaler a KEDA ScaledObject runs: KEDA writes its range back.
+    ScaledByKeda,
 }
 
 /// One kind's pause, hold and resume.
@@ -78,23 +137,42 @@ struct Definition {
     kind: &'static str,
     /// What it offers, in menu order.
     actions: &'static [HoldAction],
+    /// The least count it can hold at.
+    least_held: u32,
+    /// Whether a resume, as a pause and a hold do, needs the live state to be the one reviewed
+    /// when it runs: what it writes depends on that state.
+    resume_binds: bool,
     /// Its state, as an object of this kind says it.
     state: fn(&Value) -> HoldState,
-    /// The JSON Merge Patch of `change` to the live object, without the uid it is bound to.
-    patch: fn(HoldChange, &Value) -> Value,
-    /// The state `change` leaves.
-    after: fn(HoldChange) -> HoldState,
+    /// The JSON Merge Patch of `change` to an object in `from`, without the uid it is bound to:
+    /// none when `from` gives nothing to write.
+    patch: fn(HoldChange, HoldState) -> Option<Value>,
+    /// The state `change` leaves an object in `from` in.
+    after: fn(HoldChange, HoldState) -> Option<HoldState>,
 }
 
 const KEDA_SCALED_OBJECT: Definition = Definition {
     kind: "scaledobjects.keda.sh",
     actions: &[HoldAction::Pause, HoldAction::Hold, HoldAction::Resume],
+    least_held: 0,
+    resume_binds: false,
     state: keda_state,
     patch: keda_patch,
     after: keda_after,
 };
 
-const DEFINITIONS: [Definition; 1] = [KEDA_SCALED_OBJECT];
+const HORIZONTAL_POD_AUTOSCALER: Definition = Definition {
+    kind: "horizontalpodautoscalers.autoscaling",
+    actions: &[HoldAction::Hold, HoldAction::Resume],
+    // `maxReplicas` is at least 1.
+    least_held: 1,
+    resume_binds: true,
+    state: hpa_state,
+    patch: hpa_patch,
+    after: hpa_after,
+};
+
+const DEFINITIONS: [Definition; 2] = [KEDA_SCALED_OBJECT, HORIZONTAL_POD_AUTOSCALER];
 
 fn definition(kind: &KindId) -> Option<&'static Definition> {
     DEFINITIONS.iter().find(|d| d.kind == kind.as_str())
@@ -114,13 +192,25 @@ pub fn state(kind: &KindId, object: &Value) -> Option<HoldState> {
 /// that annotation's effect rather than replace it knowingly.
 pub const UNREADABLE_PAUSE: &str = "has a pause annotation that does not say for certain whether KEDA pauses it: Resume removes it";
 
+/// Why nothing is offered on an HPA whose range or saved hold can't be read.
+pub const UNREADABLE_RANGE: &str = "has a replica range or a saved hold (flint.dev/held-replicas) that can't be read for certain: correct or remove it in its YAML";
+
+/// Why nothing is offered on an HPA a KEDA ScaledObject runs.
+pub const SCALED_BY_KEDA: &str =
+    "is run by a KEDA ScaledObject, which writes its range back: hold the ScaledObject instead";
+
 /// Why `action` is not offered on an object in `state`, before any count is asked for, after
-/// the object's name: it would change nothing, or it is a pause over [`HoldState::Unreadable`].
+/// the object's name: it would change nothing, it is a pause over [`HoldState::Unreadable`], or
+/// it is an HPA that can't be read for certain or that KEDA runs.
 pub fn refused(action: HoldAction, state: HoldState) -> Option<&'static str> {
     match (action, state) {
+        (_, HoldState::ScaledByKeda) => Some(SCALED_BY_KEDA),
+        (_, HoldState::UnreadableRange) => Some(UNREADABLE_RANGE),
         (HoldAction::Pause, HoldState::Paused) => Some("is paused already"),
         (HoldAction::Pause, HoldState::Unreadable) => Some(UNREADABLE_PAUSE),
+        (HoldAction::Pause, HoldState::Range { .. }) => Some("has no pause: hold it instead"),
         (HoldAction::Resume, HoldState::Scaling) => Some("is not paused or held"),
+        (HoldAction::Resume, HoldState::Range { saved: None, .. }) => Some("is not held"),
         _ => None,
     }
 }
@@ -132,22 +222,61 @@ pub(crate) fn no_change(change: HoldChange, state: HoldState) -> Option<String> 
         (HoldChange::Hold { replicas }, HoldState::Held(held)) if replicas == held => {
             Some(format!("it is held at {held} replicas already"))
         }
+        (HoldChange::Hold { replicas }, HoldState::Range { now, saved })
+            if now.fixed() == Some(replicas)
+                && saved.is_none_or(|saved| saved.held == replicas) =>
+        {
+            Some(match saved {
+                Some(_) => format!("it is held at {replicas} replicas already"),
+                None => format!("its minimum and maximum are {replicas} replicas already"),
+            })
+        }
         (HoldChange::Resume, HoldState::Scaling) => Some("it is not paused or held".to_owned()),
+        (HoldChange::Resume, HoldState::Range { saved: None, .. }) => {
+            Some("it is not held".to_owned())
+        }
         _ => None,
     }
 }
 
-/// The JSON Merge Patch of `change` to `live`, of `kind`, bound to the object's `uid`.
+/// Why `change` to an object of `kind` in `from` is refused, if it is, as the whole message: a
+/// count this kind can't hold at, or what [`refused`] says.
+pub(crate) fn invalid(kind: &KindId, change: HoldChange, from: HoldState) -> Option<String> {
+    let definition = definition(kind)?;
+    let why = match change {
+        // Kubernetes and KEDA read counts as `int32`s.
+        HoldChange::Hold { replicas } if i32::try_from(replicas).is_err() => {
+            format!("{replicas} replicas is more than Kubernetes can keep")
+        }
+        HoldChange::Hold { replicas } if replicas < definition.least_held => format!(
+            "it holds at least {} replica: scale its workload instead",
+            definition.least_held
+        ),
+        _ => format!("it {}", refused(change.action(), from)?),
+    };
+    Some(format!("Can't {} it: {why}.", change.verb()))
+}
+
+/// Whether `change` to an object of `kind` needs the live state to be the one reviewed when it
+/// runs. A pause or a hold replaces what it reviewed; a KEDA resume removes the pause whatever it
+/// became since, and an HPA's resume writes what its reviewed state says.
+pub(crate) fn binds_to_state(kind: &KindId, change: HoldChange) -> bool {
+    change != HoldChange::Resume || definition(kind).is_some_and(|d| d.resume_binds)
+}
+
+/// The JSON Merge Patch of `change` to `live`, of `kind`, bound to the object's `uid`: none for
+/// a kind without these actions, or a state that gives nothing to write.
 pub(crate) fn patch(kind: &KindId, uid: &str, change: HoldChange, live: &Value) -> Option<Value> {
     let definition = definition(kind)?;
-    let mut patch = (definition.patch)(change, live);
+    let mut patch = (definition.patch)(change, (definition.state)(live))?;
     patch["metadata"]["uid"] = uid.into();
     Some(patch)
 }
 
-/// Whether `written`, of `kind`, is in the state `change` leaves: the cluster kept the change.
-pub(crate) fn kept(kind: &KindId, change: HoldChange, written: &Value) -> bool {
-    definition(kind).is_some_and(|d| (d.state)(written) == (d.after)(change))
+/// Whether `written`, of `kind`, is in the state `change` to an object in `from` leaves: the
+/// cluster kept the change.
+pub(crate) fn kept(kind: &KindId, change: HoldChange, from: HoldState, written: &Value) -> bool {
+    definition(kind).is_some_and(|d| (d.after)(change, from) == Some((d.state)(written)))
 }
 
 fn annotation<'a>(object: &'a Value, name: &str) -> Option<&'a Value> {
@@ -175,27 +304,186 @@ fn keda_state(object: &Value) -> HoldState {
 
 /// Each change sets the whole pause: the other annotation goes, so the one set is the one KEDA
 /// follows.
-fn keda_patch(change: HoldChange, _live: &Value) -> Value {
+fn keda_patch(change: HoldChange, _from: HoldState) -> Option<Value> {
     let (paused, replicas) = match change {
         HoldChange::Pause => (Value::from("true"), Value::Null),
         HoldChange::Hold { replicas } => (Value::Null, replicas.to_string().into()),
         HoldChange::Resume => (Value::Null, Value::Null),
     };
-    json!({
+    Some(json!({
         "metadata": {
             "annotations": {
                 KEDA_PAUSED: paused,
                 KEDA_PAUSED_REPLICAS: replicas,
             }
         }
-    })
+    }))
 }
 
-fn keda_after(change: HoldChange) -> HoldState {
-    match change {
+fn keda_after(change: HoldChange, _from: HoldState) -> Option<HoldState> {
+    Some(match change {
         HoldChange::Pause => HoldState::Paused,
         HoldChange::Hold { replicas } => HoldState::Held(replicas),
         HoldChange::Resume => HoldState::Scaling,
+    })
+}
+
+/// [`HPA_HELD`] as written and read: every field required, none other allowed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct HeldRecord {
+    min_replicas: i64,
+    max_replicas: i64,
+    held_replicas: i64,
+}
+
+impl HeldRecord {
+    fn of(saved: SavedHold) -> Self {
+        HeldRecord {
+            min_replicas: saved.range.min.into(),
+            max_replicas: saved.range.max.into(),
+            held_replicas: saved.held.into(),
+        }
+    }
+
+    /// As an HPA could have it: `int32` counts of 0 or more, a maximum and a held count of 1 or
+    /// more, and a minimum no larger than the maximum.
+    fn saved(&self) -> Option<SavedHold> {
+        let range = ReplicaRange {
+            min: count(self.min_replicas)?,
+            max: count(self.max_replicas)?,
+        };
+        let held = count(self.held_replicas)?;
+        (range.max >= 1 && range.min <= range.max && held >= 1).then_some(SavedHold { range, held })
+    }
+}
+
+/// `n` as a count Kubernetes keeps: an `int32` of 0 or more.
+fn count(n: i64) -> Option<u32> {
+    i32::try_from(n).ok().and_then(|n| u32::try_from(n).ok())
+}
+
+/// A saved hold, strictly: a string of at most [`HPA_HELD_MAX_LEN`] bytes holding exactly a
+/// [`HeldRecord`] an HPA could have. Anything else is not read.
+fn saved_hold(value: &Value) -> Option<SavedHold> {
+    let text = value.as_str()?;
+    if text.len() > HPA_HELD_MAX_LEN {
+        return None;
+    }
+    serde_json::from_str::<HeldRecord>(text).ok()?.saved()
+}
+
+/// An HPA's range: `maxReplicas` of 1 or more, `minReplicas` 1 when unset, both counts, and
+/// the minimum no larger than the maximum.
+fn replica_range(object: &Value) -> Option<ReplicaRange> {
+    let spec = object.get("spec")?;
+    let max = spec.get("maxReplicas")?.as_i64().and_then(count)?;
+    let min = match spec.get("minReplicas") {
+        None | Some(Value::Null) => 1,
+        Some(min) => min.as_i64().and_then(count)?,
+    };
+    (max >= 1 && min <= max).then_some(ReplicaRange { min, max })
+}
+
+/// Whether a KEDA ScaledObject runs this HPA: it owns it, or KEDA's label names it.
+fn scaled_by_keda(object: &Value) -> bool {
+    let owned = object
+        .pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+        .is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                owner.get("kind").and_then(Value::as_str) == Some("ScaledObject")
+                    && owner
+                        .get("apiVersion")
+                        .and_then(Value::as_str)
+                        .is_some_and(|version| version.starts_with("keda.sh/"))
+            })
+        });
+    let labelled = object
+        .pointer("/metadata/labels")
+        .and_then(|labels| labels.get("scaledobject.keda.sh/name"))
+        .is_some();
+    owned || labelled
+}
+
+fn hpa_state(object: &Value) -> HoldState {
+    if scaled_by_keda(object) {
+        return HoldState::ScaledByKeda;
+    }
+    let Some(now) = replica_range(object) else {
+        return HoldState::UnreadableRange;
+    };
+    match annotation(object, HPA_HELD).map(saved_hold) {
+        None => HoldState::Range { now, saved: None },
+        Some(Some(saved)) => HoldState::Range {
+            now,
+            saved: Some(saved),
+        },
+        Some(None) => HoldState::UnreadableRange,
+    }
+}
+
+/// The hold a hold at `replicas` saves on an HPA at `now`: the range saved first if it is held
+/// already.
+fn hpa_saved(replicas: u32, now: ReplicaRange, saved: Option<SavedHold>) -> SavedHold {
+    SavedHold {
+        range: saved.map_or(now, |saved| saved.range),
+        held: replicas,
+    }
+}
+
+/// A hold sets both ends of the range and saves the hold; a resume restores the saved range while
+/// the hold's is set ([`SavedHold::restores`]), and removes the annotation either way. Nothing for
+/// a pause, which an HPA has not, or a state that is not a readable range.
+fn hpa_patch(change: HoldChange, from: HoldState) -> Option<Value> {
+    let HoldState::Range { now, saved } = from else {
+        return None;
+    };
+    match change {
+        HoldChange::Pause => None,
+        HoldChange::Hold { replicas } => {
+            let record = HeldRecord::of(hpa_saved(replicas, now, saved));
+            Some(json!({
+                "metadata": {"annotations": {HPA_HELD: serde_json::to_string(&record).ok()?}},
+                "spec": {"minReplicas": replicas, "maxReplicas": replicas},
+            }))
+        }
+        HoldChange::Resume => {
+            let saved = saved?;
+            let mut patch = json!({"metadata": {"annotations": {HPA_HELD: null}}});
+            if saved.restores(now) {
+                patch["spec"] =
+                    json!({"minReplicas": saved.range.min, "maxReplicas": saved.range.max});
+            }
+            Some(patch)
+        }
+    }
+}
+
+fn hpa_after(change: HoldChange, from: HoldState) -> Option<HoldState> {
+    let HoldState::Range { now, saved } = from else {
+        return None;
+    };
+    match change {
+        HoldChange::Pause => None,
+        HoldChange::Hold { replicas } => Some(HoldState::Range {
+            now: ReplicaRange {
+                min: replicas,
+                max: replicas,
+            },
+            saved: Some(hpa_saved(replicas, now, saved)),
+        }),
+        HoldChange::Resume => {
+            let saved = saved?;
+            Some(HoldState::Range {
+                now: if saved.restores(now) {
+                    saved.range
+                } else {
+                    now
+                },
+                saved: None,
+            })
+        }
     }
 }
 
@@ -207,19 +495,23 @@ mod tests {
         KindId::new("keda.sh", "scaledobjects")
     }
 
+    fn hpas() -> KindId {
+        KindId::new("autoscaling", "horizontalpodautoscalers")
+    }
+
     fn with(annotations: Value) -> Value {
         json!({"metadata": {"name": "web", "annotations": annotations}})
     }
 
     #[test]
-    fn only_scaled_objects_offer_them() {
+    fn scaled_objects_and_hpas_offer_them() {
         assert_eq!(
             offered(&scaled_objects()),
             [HoldAction::Pause, HoldAction::Hold, HoldAction::Resume]
         );
+        assert_eq!(offered(&hpas()), [HoldAction::Hold, HoldAction::Resume]);
         for kind in [
             KindId::new("keda.sh", "scaledjobs"),
-            KindId::new("autoscaling", "horizontalpodautoscalers"),
             KindId::new("apps", "deployments"),
         ] {
             assert!(offered(&kind).is_empty(), "{kind}");
@@ -301,13 +593,15 @@ mod tests {
     fn a_change_is_kept_when_the_written_object_is_in_its_state() {
         let kind = scaled_objects();
         let held = with(json!({KEDA_PAUSED_REPLICAS: "4"}));
-        assert!(kept(&kind, HoldChange::Hold { replicas: 4 }, &held));
-        assert!(!kept(&kind, HoldChange::Hold { replicas: 5 }, &held));
-        assert!(!kept(&kind, HoldChange::Resume, &held));
-        assert!(kept(&kind, HoldChange::Resume, &with(json!({}))));
+        let from = HoldState::Scaling;
+        assert!(kept(&kind, HoldChange::Hold { replicas: 4 }, from, &held));
+        assert!(!kept(&kind, HoldChange::Hold { replicas: 5 }, from, &held));
+        assert!(!kept(&kind, HoldChange::Resume, from, &held));
+        assert!(kept(&kind, HoldChange::Resume, from, &with(json!({}))));
         assert!(kept(
             &kind,
             HoldChange::Pause,
+            from,
             &with(json!({KEDA_PAUSED: "true"}))
         ));
     }
@@ -330,8 +624,270 @@ mod tests {
         assert!(refused(HoldAction::Hold, HoldState::Unreadable).is_none());
         assert!(refused(HoldAction::Resume, HoldState::Unreadable).is_none());
         assert!(refused(HoldAction::Resume, HoldState::Scaling).is_some());
-        assert!(HoldChange::Pause.binds_to_state());
-        assert!(HoldChange::Hold { replicas: 1 }.binds_to_state());
-        assert!(!HoldChange::Resume.binds_to_state());
+        let kind = scaled_objects();
+        assert!(binds_to_state(&kind, HoldChange::Pause));
+        assert!(binds_to_state(&kind, HoldChange::Hold { replicas: 1 }));
+        assert!(!binds_to_state(&kind, HoldChange::Resume));
+        assert!(binds_to_state(&hpas(), HoldChange::Resume));
+    }
+
+    fn hpa(min: Option<i64>, max: i64, annotations: Value) -> Value {
+        let mut spec = json!({"maxReplicas": max, "scaleTargetRef": {"name": "web"}});
+        if let Some(min) = min {
+            spec["minReplicas"] = min.into();
+        }
+        json!({"metadata": {"name": "web", "annotations": annotations}, "spec": spec})
+    }
+
+    fn range(min: u32, max: u32) -> ReplicaRange {
+        ReplicaRange { min, max }
+    }
+
+    fn saved(min: u32, max: u32, held: u32) -> SavedHold {
+        SavedHold {
+            range: range(min, max),
+            held,
+        }
+    }
+
+    fn record(min: i64, max: i64, held: i64) -> String {
+        format!(r#"{{"minReplicas":{min},"maxReplicas":{max},"heldReplicas":{held}}}"#)
+    }
+
+    // covers UP-135: an HPA's range is read as Kubernetes defaults it, and its saved hold
+    // strictly: anything but exactly the three counts an HPA could have is not read, so neither
+    // Hold nor Resume is offered over it.
+    #[test]
+    fn an_hpas_saved_hold_is_read_strictly() {
+        let read = |object: Value| state(&hpas(), &object).unwrap();
+        assert_eq!(
+            read(hpa(None, 10, json!({}))),
+            HoldState::Range {
+                now: range(1, 10),
+                saved: None
+            }
+        );
+        assert_eq!(
+            read(hpa(Some(3), 3, json!({HPA_HELD: record(2, 10, 3)}))),
+            HoldState::Range {
+                now: range(3, 3),
+                saved: Some(saved(2, 10, 3)),
+            }
+        );
+        assert_eq!(
+            read(hpa(Some(0), 4, json!({HPA_HELD: record(0, 4, 1)}))),
+            HoldState::Range {
+                now: range(0, 4),
+                saved: Some(saved(0, 4, 1)),
+            }
+        );
+        let long = format!(
+            r#"{{"minReplicas":2,"maxReplicas":10,"heldReplicas":3{}}}"#,
+            " ".repeat(HPA_HELD_MAX_LEN)
+        );
+        for bad in [
+            json!(record(2, 10, 0)),
+            json!(record(11, 10, 3)),
+            json!(record(2, 0, 3)),
+            json!(record(-1, 10, 3)),
+            json!(record(2, 2_147_483_648, 3)),
+            json!(r#"{"minReplicas":2,"maxReplicas":10}"#),
+            json!(r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3,"x":1}"#),
+            json!(r#"{"minReplicas":"2","maxReplicas":10,"heldReplicas":3}"#),
+            json!(r#"{"minReplicas":2.5,"maxReplicas":10,"heldReplicas":3}"#),
+            json!("2-10"),
+            json!(""),
+            json!(long),
+            json!(3),
+            Value::Null,
+        ] {
+            assert_eq!(
+                read(hpa(Some(3), 3, json!({HPA_HELD: bad}))),
+                HoldState::UnreadableRange,
+                "{bad}"
+            );
+        }
+        for spec in [
+            json!({}),
+            json!({"maxReplicas": 0}),
+            json!({"maxReplicas": "3"}),
+        ] {
+            let object = json!({"metadata": {"name": "web"}, "spec": spec});
+            assert_eq!(read(object), HoldState::UnreadableRange, "{spec}");
+        }
+        assert_eq!(read(hpa(Some(5), 3, json!({}))), HoldState::UnreadableRange);
+        for action in [HoldAction::Hold, HoldAction::Resume] {
+            assert_eq!(
+                refused(action, HoldState::UnreadableRange),
+                Some(UNREADABLE_RANGE)
+            );
+        }
+    }
+
+    // covers UP-135: an HPA a KEDA ScaledObject owns or names is refused every action.
+    #[test]
+    fn an_hpa_run_by_keda_is_refused() {
+        let owned = json!({
+            "metadata": {"name": "keda-hpa-web", "ownerReferences": [{
+                "apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web",
+                "uid": "u",
+            }]},
+            "spec": {"minReplicas": 1, "maxReplicas": 5},
+        });
+        let labelled = json!({
+            "metadata": {"name": "keda-hpa-web", "labels": {"scaledobject.keda.sh/name": "web"}},
+            "spec": {"minReplicas": 1, "maxReplicas": 5},
+        });
+        let other_owner = json!({
+            "metadata": {"name": "web", "ownerReferences": [{
+                "apiVersion": "example.com/v1", "kind": "ScaledObject", "name": "web", "uid": "u",
+            }]},
+            "spec": {"minReplicas": 1, "maxReplicas": 5},
+        });
+        assert_eq!(state(&hpas(), &owned), Some(HoldState::ScaledByKeda));
+        assert_eq!(state(&hpas(), &labelled), Some(HoldState::ScaledByKeda));
+        assert!(matches!(
+            state(&hpas(), &other_owner),
+            Some(HoldState::Range { .. })
+        ));
+        for action in [HoldAction::Hold, HoldAction::Resume] {
+            assert_eq!(
+                refused(action, HoldState::ScaledByKeda),
+                Some(SCALED_BY_KEDA)
+            );
+        }
+        let why = invalid(
+            &hpas(),
+            HoldChange::Hold { replicas: 2 },
+            HoldState::ScaledByKeda,
+        )
+        .unwrap();
+        assert!(
+            why.starts_with("Can't hold it: it is run by a KEDA"),
+            "{why}"
+        );
+    }
+
+    // covers UP-135: a hold sets both ends and saves the range, keeping the one saved first on a
+    // held HPA; a resume restores it while the hold's range is set, and otherwise only removes
+    // the annotation.
+    #[test]
+    fn an_hpas_hold_and_resume_write_its_range_and_annotation() {
+        let kind = hpas();
+        let scaling = hpa(Some(2), 10, json!({"keep": "me"}));
+        assert_eq!(
+            patch(&kind, "uid-1", HoldChange::Hold { replicas: 3 }, &scaling),
+            Some(json!({
+                "metadata": {"uid": "uid-1", "annotations": {HPA_HELD: record(2, 10, 3)}},
+                "spec": {"minReplicas": 3, "maxReplicas": 3},
+            }))
+        );
+        let held = hpa(Some(3), 3, json!({HPA_HELD: record(2, 10, 3)}));
+        assert_eq!(
+            patch(&kind, "uid-1", HoldChange::Hold { replicas: 5 }, &held),
+            Some(json!({
+                "metadata": {"uid": "uid-1", "annotations": {HPA_HELD: record(2, 10, 5)}},
+                "spec": {"minReplicas": 5, "maxReplicas": 5},
+            })),
+            "a second hold keeps the range saved first"
+        );
+        assert_eq!(
+            patch(&kind, "uid-1", HoldChange::Resume, &held),
+            Some(json!({
+                "metadata": {"uid": "uid-1", "annotations": {HPA_HELD: null}},
+                "spec": {"minReplicas": 2, "maxReplicas": 10},
+            }))
+        );
+        let changed = hpa(Some(1), 4, json!({HPA_HELD: record(2, 10, 3)}));
+        assert_eq!(
+            patch(&kind, "uid-1", HoldChange::Resume, &changed),
+            Some(json!({"metadata": {"uid": "uid-1", "annotations": {HPA_HELD: null}}})),
+            "a range changed during the hold is kept"
+        );
+        let refixed = hpa(Some(4), 4, json!({HPA_HELD: record(2, 10, 3)}));
+        assert_eq!(
+            patch(&kind, "uid-1", HoldChange::Resume, &refixed),
+            Some(json!({"metadata": {"uid": "uid-1", "annotations": {HPA_HELD: null}}})),
+            "so is one fixed at another count"
+        );
+        assert_eq!(patch(&kind, "uid-1", HoldChange::Pause, &held), None);
+        assert_eq!(patch(&kind, "uid-1", HoldChange::Resume, &scaling), None);
+        let bad = hpa(Some(3), 3, json!({HPA_HELD: "x"}));
+        let hold = HoldChange::Hold { replicas: 2 };
+        assert_eq!(patch(&kind, "uid-1", hold, &bad), None);
+        assert_eq!(patch(&kind, "uid-1", HoldChange::Resume, &bad), None);
+    }
+
+    // covers UP-135: the cluster kept a hold or a resume when the written HPA has the range and
+    // the saved hold the change leaves.
+    #[test]
+    fn an_hpa_change_is_kept_when_written_as_sent() {
+        let kind = hpas();
+        let from = HoldState::Range {
+            now: range(2, 10),
+            saved: None,
+        };
+        let hold = HoldChange::Hold { replicas: 3 };
+        let saved_hold = json!({HPA_HELD: record(2, 10, 3)});
+        assert!(kept(
+            &kind,
+            hold,
+            from,
+            &hpa(Some(3), 3, saved_hold.clone())
+        ));
+        assert!(!kept(&kind, hold, from, &hpa(Some(3), 3, json!({}))));
+        assert!(!kept(&kind, hold, from, &hpa(Some(2), 10, saved_hold)));
+        let held = HoldState::Range {
+            now: range(3, 3),
+            saved: Some(saved(2, 10, 3)),
+        };
+        let resume = HoldChange::Resume;
+        assert!(kept(&kind, resume, held, &hpa(Some(2), 10, json!({}))));
+        assert!(!kept(&kind, resume, held, &hpa(Some(3), 3, json!({}))));
+        let changed = HoldState::Range {
+            now: range(1, 4),
+            saved: Some(saved(2, 10, 3)),
+        };
+        assert!(kept(&kind, resume, changed, &hpa(Some(1), 4, json!({}))));
+    }
+
+    // covers UP-135: a hold to the range already fixed, or a resume of an HPA not held, changes
+    // nothing; an HPA has no pause, and holds at 1 replica or more.
+    #[test]
+    fn an_hpa_change_that_does_nothing_or_cannot_be_is_refused() {
+        let kind = hpas();
+        let fixed = HoldState::Range {
+            now: range(3, 3),
+            saved: None,
+        };
+        let held = HoldState::Range {
+            now: range(3, 3),
+            saved: Some(saved(2, 10, 3)),
+        };
+        let refixed = HoldState::Range {
+            now: range(4, 4),
+            saved: Some(saved(2, 10, 3)),
+        };
+        assert!(no_change(HoldChange::Hold { replicas: 3 }, fixed).is_some());
+        assert!(no_change(HoldChange::Hold { replicas: 3 }, held).is_some());
+        assert!(no_change(HoldChange::Hold { replicas: 4 }, held).is_none());
+        assert!(no_change(HoldChange::Hold { replicas: 4 }, refixed).is_none());
+        assert!(no_change(HoldChange::Resume, fixed).is_some());
+        assert!(no_change(HoldChange::Resume, held).is_none());
+        assert_eq!(refused(HoldAction::Resume, fixed), Some("is not held"));
+        assert!(refused(HoldAction::Resume, held).is_none());
+        assert!(refused(HoldAction::Hold, held).is_none());
+        assert!(refused(HoldAction::Pause, fixed).is_some());
+        assert_eq!(
+            invalid(&kind, HoldChange::Hold { replicas: 0 }, fixed).as_deref(),
+            Some("Can't hold it: it holds at least 1 replica: scale its workload instead.")
+        );
+        assert_eq!(
+            invalid(&kind, HoldChange::Hold { replicas: 1 }, fixed),
+            None
+        );
+        let keda = scaled_objects();
+        let zero = HoldChange::Hold { replicas: 0 };
+        assert_eq!(invalid(&keda, zero, HoldState::Scaling), None);
     }
 }
