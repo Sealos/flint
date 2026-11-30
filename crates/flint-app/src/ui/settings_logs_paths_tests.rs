@@ -233,6 +233,47 @@ async fn open_protected(cx: &mut TestAppContext, dir: &Path) -> TestWorkspace {
     t
 }
 
+/// Tabs until the keyboard cursor is on `id`: the field then has focus.
+fn tab_to(cx: &mut TestAppContext, t: &TestWorkspace, id: &str) {
+    for _ in 0..40 {
+        if state(cx, t).settings.cursor.as_deref() == Some(id) {
+            return;
+        }
+        t.press(cx, "tab");
+    }
+    panic!("Tab never reached {id}");
+}
+
+// covers #890: Esc leaves a Logs or Paths text field for the view, and a second Esc closes Settings.
+#[gpui_kit::test]
+async fn escape_leaves_a_logs_and_a_paths_field_then_closes_settings(cx: &mut TestAppContext) {
+    for (section, field) in [
+        ("logs", "settings-log-buffer-lines"),
+        ("paths", "settings-path"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_settings(cx, dir.path()).await;
+        show(cx, &t, section);
+        tab_to(cx, &t, field);
+        t.press(cx, "escape");
+        let s = state(cx, &t);
+        assert!(
+            s.settings.open,
+            "{field}: the first Esc only leaves the field"
+        );
+        t.type_text(cx, "7");
+        assert!(
+            state(cx, &t).settings.edited.is_empty(),
+            "{field}: typing after Esc must not reach the field"
+        );
+        t.press(cx, "escape");
+        assert!(
+            !state(cx, &t).settings.open,
+            "{field}: the second Esc closes Settings"
+        );
+    }
+}
+
 // covers UP-127: a log limit typed into its field is an edit; out of range it is an error that
 // keeps Save disabled; Save writes it to settings.toml.
 #[gpui_kit::test]
