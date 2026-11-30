@@ -103,7 +103,13 @@ actions!(
         /// Open the active cluster's overview.
         OpenClusterOverview,
         /// Show the fleet home screen. The active cluster stays connected.
-        OpenHome
+        OpenHome,
+        /// Collapse the cluster sidebar to its status markers or expand it.
+        ToggleClusterSidebar,
+        /// Hide or show the navigation pane.
+        ToggleNavigation,
+        /// Fill the main area with the visible dock or restore its height.
+        MaximizeDock
     ]
 );
 actions!(
@@ -3194,6 +3200,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<GoForward>("Go Forward", "Go forward to the kind and object Go Back left.")
             .of(C::View, S::Workspace)
             .keys(&["secondary-]"], Some(WORKSPACE)),
+        Spec::unit::<ToggleClusterSidebar>(
+            "Toggle Cluster Sidebar",
+            "Collapse the cluster sidebar to status markers or expand it.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-b"], Some(WORKSPACE)),
+        Spec::unit::<ToggleNavigation>("Toggle Navigation Pane", "Hide or show the navigation pane.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-b"], Some(WORKSPACE)),
         Spec::unit::<BackToList>(
             "Back to List",
             "In a narrow window, return from the detail to the list, keeping the selection.",
@@ -3714,6 +3729,9 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleDock>("Toggle Dock", "Show or hide the bottom dock.")
             .of(C::View, S::Dock)
             .keys(&["secondary-j"], Some(WORKSPACE)),
+        Spec::unit::<MaximizeDock>("Maximize Dock", "Fill the main area with the dock or restore its height.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-j"], Some(WORKSPACE)),
         Spec::unit::<CloseActiveTab>(
             "Close Dock Tab",
             "Close the dock's active tab, ending its session. Its key, Cmd-W, closes the window \

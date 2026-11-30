@@ -148,11 +148,12 @@ impl UiState {
         Some(self.to_save())
     }
 
+    /// The saved pane sizes and which side panes are collapsed.
     pub fn panes(&self) -> PaneWidths {
         self.state.panes
     }
 
-    /// Remembers the pane widths. Returns what to save, or `None` if nothing changed.
+    /// Remembers pane sizes and collapse state. Returns what to save if anything changed.
     pub fn set_panes(&mut self, panes: PaneWidths) -> Option<(PathBuf, State)> {
         if self.state.panes == panes {
             return None;
@@ -300,6 +301,7 @@ mod tests {
             navigation: Some(260),
             detail: None,
             dock: Some(240),
+            ..Default::default()
         };
         save(ui.set_panes(panes).unwrap());
         assert!(ui.set_panes(panes).is_none());

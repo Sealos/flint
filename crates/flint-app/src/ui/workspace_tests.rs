@@ -1456,3 +1456,107 @@ async fn a_cluster_that_starts_over_closes_its_views(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(t.list(cx).is_none(), "the old slot's view closed");
 }
+
+/// Whether the collapsed sidebar's dot for `kind-alpha` is on screen.
+fn alpha_dot_shown(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, _| {
+        window
+            .try_find("collapsed-cluster-dot-kind-alpha")
+            .is_some()
+    })
+    .unwrap()
+}
+
+// covers UP-158: collapsing the cluster sidebar and the navigation pane gives the list their
+// width, the keys and menu actions do it, and collapsed panes cannot be resized.
+#[gpui_kit::test]
+async fn collapsing_both_side_panes_gives_the_list_their_width(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    let main_width =
+        |cx: &mut TestAppContext| t.workspace.read_with(cx, |ws, cx| ws.main_width(1280., cx));
+    let expanded = main_width(cx);
+    assert!(!alpha_dot_shown(cx, &t));
+
+    press(cx, &t, "secondary-b");
+    assert!(main_width(cx) > expanded + 100.);
+    assert!(alpha_dot_shown(cx, &t));
+    press(cx, &t, "secondary-alt-b");
+    assert!(main_width(cx) >= expanded + 200. + 220. - 36.);
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.panes.navigation_collapsed)
+    );
+    assert!(matches!(
+        t.dispatch(
+            cx,
+            "workspace::SetPaneWidth",
+            json!({"pane": "clusters", "width": 240})
+        ),
+        Err(ActionError::Rejected { .. })
+    ));
+
+    // The menu items and the palette dispatch the same actions, and toggle back.
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    assert_eq!(main_width(cx), expanded);
+    assert!(!alpha_dot_shown(cx, &t));
+}
+
+// covers UP-158: the collapsed state is kept in state.toml and read back at launch.
+#[gpui_kit::test]
+async fn collapsed_side_panes_survive_a_relaunch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let path = dir.path().join(flint_core::settings::STATE_FILE);
+    cx.wait_for(t.window, WAIT, |_, _| {
+        std::fs::read_to_string(&path).is_ok_and(|s| {
+            s.contains("clusters_collapsed = true") && s.contains("navigation_collapsed = true")
+        })
+    })
+    .await;
+    let panes = crate::ui::ui_state::UiState::load(dir.path().to_owned()).panes();
+    assert!(panes.clusters_collapsed && panes.navigation_collapsed);
+
+    let relaunched = open_workspace(cx, dir.path()).await;
+    relaunched.workspace.read_with(cx, |ws, _| {
+        assert!(ws.panes.clusters_collapsed && ws.panes.navigation_collapsed)
+    });
+}
+
+// covers UP-158: the maximise key fills the main column with the dock, is refused without a
+// dock, and is cleared when the dock hides.
+#[gpui_kit::test]
+async fn maximize_dock_needs_the_dock_and_resets_when_it_hides(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.focus_workspace(cx);
+    assert!(
+        t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
+            .is_err()
+    );
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    assert!((t.workspace.read_with(cx, |ws, _| ws.dock_height(700.)) - 700.).abs() < 1.);
+    press(cx, &t, "secondary-alt-j");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    press(cx, &t, "secondary-alt-j");
+    press(cx, &t, "secondary-j");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+}

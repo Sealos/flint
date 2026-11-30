@@ -114,8 +114,8 @@ use clusters::ClustersModel;
 use gpui_kit::component::input;
 use registry::{
     About, AppearanceDark, AppearanceLight, AppearanceSystem, GoBack, GoForward, Hide, HideOthers,
-    MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleCommandPalette,
-    ToggleResourceSwitcher, ZoomWindow,
+    MaximizeDock, MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleClusterSidebar,
+    ToggleCommandPalette, ToggleDock, ToggleNavigation, ToggleResourceSwitcher, ZoomWindow,
 };
 use ui_state::UiState;
 use workspace::Workspace;
@@ -332,7 +332,7 @@ fn all_menus(inputs: &app_menus::MenuInputs, enabled: app_menus::Enabled) -> Vec
         ]),
         app_menus::file_menu(enabled),
         edit_menu(),
-        view_menu(inputs.appearance),
+        view_menu(inputs.appearance, enabled),
         app_menus::cluster_menu(inputs, enabled),
         app_menus::resource_menu(enabled),
         Menu::new("Window").items([
@@ -377,8 +377,8 @@ fn edit_menu() -> Menu {
     ])
 }
 
-/// View: Show Command Palette, Go to Resource, Go Back, Go Forward, and Appearance.
-fn view_menu(appearance: Appearance) -> Menu {
+/// View: the palette, navigation history, appearance and pane controls.
+fn view_menu(appearance: Appearance, enabled: app_menus::Enabled) -> Menu {
     Menu::new("View").items([
         MenuItem::action(
             registry::label::<ToggleCommandPalette>(),
@@ -392,6 +392,11 @@ fn view_menu(appearance: Appearance) -> Menu {
         MenuItem::action(registry::label::<GoForward>(), GoForward),
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
+        MenuItem::separator(),
+        app_menus::item(ToggleClusterSidebar, enabled),
+        app_menus::item(ToggleNavigation, enabled),
+        app_menus::item(ToggleDock, enabled),
+        app_menus::item(MaximizeDock, enabled),
     ])
 }
 

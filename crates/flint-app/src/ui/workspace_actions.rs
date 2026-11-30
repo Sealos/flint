@@ -45,20 +45,21 @@ use super::super::registry::{
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideFromAi, HideOthers, JumpToEnd,
-    JumpToStart, LeaveSearch, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
-    OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
-    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream,
-    ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
-    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster,
-    SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine,
-    SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
-    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
-    ToggleErrorsOnly, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
-    ToggleNamespace, ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
-    ToggleSecretValue, ToggleSources, ToggleTimestamps, ToggleWide, ToggleWrap,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    JumpToStart, LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs,
+    OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
+    PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection,
+    RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
+    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
+    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
+    ToggleClusterSidebar, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels, ToggleLogRegex,
+    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
+    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -259,6 +260,13 @@ impl Workspace {
         .bind::<NamespacePickerPrevious>(|this, _, window, cx| {
             this.move_in_namespace_picker(false, window, cx)
         })
+        .bind::<ToggleClusterSidebar>(|this, _, _, cx| {
+            this.panes.clusters_collapsed = !this.panes.clusters_collapsed;
+            this.save_panes_later(cx);
+            cx.notify();
+        })
+        .bind::<ToggleNavigation>(Self::toggle_navigation)
+        .bind::<MaximizeDock>(Self::toggle_dock_maximized)
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
         .bind::<OpenPodLogs>(Self::open_pod_logs)
@@ -392,6 +400,9 @@ impl Workspace {
             .when::<OpenNamespaceFilter>(|ws, cx| ws.namespace_filter_shown(cx))
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
+            .when::<ToggleClusterSidebar>(|_, _| true)
+            .when::<ToggleNavigation>(Self::nav_shown)
+            .when::<MaximizeDock>(|ws, cx| ws.dock.read(cx).is_visible())
             .add::<SetPaneWidth>(|_, _| true, |ws, a, _| ws.check_pane_width(a))
             .add::<ToggleNavSection>(
                 |ws, cx| ws.nav.read(cx).has_sections(),
@@ -631,7 +642,7 @@ impl Workspace {
                 |ws, cx| ws.dock.read(cx).tab_count() > 0,
                 |ws, a, cx| ws.dock.read(cx).check_tab::<CloseTab>(a.tab),
             )
-            .add::<SetDockHeight>(|_, _| true, |_, a, _| check_dock_height(a))
+            .add::<SetDockHeight>(|ws, _| !ws.dock_maximized, |_, a, _| check_dock_height(a))
             // The active shell tab's.
             .when::<CopyText>(view_open!(shell, TerminalView::has_selection))
             .when::<PasteText>(view_open!(shell, TerminalView::is_live))
@@ -1176,6 +1187,7 @@ impl Workspace {
         }
     }
 
+    /// Checks the requested width and whether the pane can be resized.
     fn check_pane_width(&self, action: &SetPaneWidth) -> Result<(), ActionError> {
         if !action.width.is_finite() || action.width <= 0. {
             return Err(ActionError::rejected::<SetPaneWidth>(
@@ -1185,6 +1197,14 @@ impl Workspace {
         if action.pane == PaneName::Detail && self.detail.is_none() {
             return Err(ActionError::rejected::<SetPaneWidth>(
                 "no detail pane is open",
+            ));
+        }
+        if Pane::from(action.pane)
+            .collapsed_width(&self.panes)
+            .is_some()
+        {
+            return Err(ActionError::rejected::<SetPaneWidth>(
+                "the pane is collapsed",
             ));
         }
         Ok(())
@@ -2052,6 +2072,55 @@ impl Workspace {
         self.set_namespace_filter(ui_state::normalize(next), cx);
     }
 
+    /// Hides or restores navigation, moving focus if the pane being hidden held it.
+    fn toggle_navigation(
+        &mut self,
+        _: &ToggleNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.nav_shown(cx) {
+            cx.propagate();
+            return;
+        }
+        self.panes.navigation_collapsed = !self.panes.navigation_collapsed;
+        if self.panes.navigation_collapsed
+            && self
+                .nav
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+        {
+            self.recover_focus(window, cx);
+        }
+        self.save_panes_later(cx);
+        cx.notify();
+    }
+
+    /// Maximizes or restores the visible dock while preserving focus within it.
+    fn toggle_dock_maximized(
+        &mut self,
+        _: &MaximizeDock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock = self.dock.read(cx);
+        if !dock.is_visible() {
+            cx.propagate();
+            return;
+        }
+        self.dock_maximized = !self.dock_maximized;
+        if self.dock_maximized {
+            self.namespace_popover_open = false;
+            if !dock.has_focus(window, cx) {
+                let focus = dock.visible_focus(cx);
+                window.focus(&focus, cx);
+                release_unfocused_input(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Sets a pane's width, as dragging its edge does (same limits, same delayed save).
     fn set_pane_width(
         &mut self,
@@ -2063,13 +2132,8 @@ impl Workspace {
             tracing::warn!("{e}");
             return;
         }
-        let pane = match action.pane {
-            PaneName::Clusters => Pane::Clusters,
-            PaneName::Navigation => Pane::Navigation,
-            PaneName::Detail => Pane::Detail,
-        };
         let window_width = f32::from(window.viewport_size().width);
-        self.resize_pane(pane, action.width, window_width, cx);
+        self.resize_pane(Pane::from(action.pane), action.width, window_width, cx);
     }
 }
 

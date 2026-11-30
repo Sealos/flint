@@ -207,9 +207,8 @@ fn tab_shown(tab: &DockTab, cx: &App) -> (SharedString, TabStatus) {
 }
 
 pub enum DockEvent {
-    /// The dock hid (or closed its last tab) while it had focus: focus should go back to the
-    /// main area.
-    Blurred,
+    /// The dock opened or closed. If it lost focus on close, the workspace takes focus back.
+    VisibilityChanged { visible: bool, lost_focus: bool },
     /// Reconnect Logs or Restart Shell asked for tab `0`'s session to start again: the
     /// workspace builds the new session, in a tab beside it ([`Dock::open_beside`]).
     Restart(u64),
@@ -770,7 +769,7 @@ impl Dock {
         self.tab_added(self.tabs.len() - 1, cx);
         if self.active.is_none() {
             self.active = Some(id);
-            self.visible = true;
+            self.set_visible(true, false, cx);
             self.reveal_active();
         }
         self.sync_shown_log(cx);
@@ -827,7 +826,7 @@ impl Dock {
             return;
         }
         self.active = Some(id);
-        self.visible = true;
+        self.set_visible(true, false, cx);
         self.reveal_active();
         self.focus_active(window, cx);
         self.sync_shown_log(cx);
@@ -838,6 +837,23 @@ impl Dock {
         if let Some(tab) = self.active_tab() {
             let focus = tab.item(cx).tab_focus();
             window.focus(&focus, cx);
+        }
+    }
+
+    /// The focus target of the visible dock, including when it is empty.
+    pub(super) fn visible_focus(&self, cx: &App) -> FocusHandle {
+        self.shown_tab_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
+    /// Reports visibility changes even when focus is elsewhere.
+    fn set_visible(&mut self, visible: bool, lost_focus: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
+            cx.emit(DockEvent::VisibilityChanged {
+                visible,
+                lost_focus,
+            });
         }
     }
 
@@ -860,11 +876,10 @@ impl Dock {
                     self.focus_active(window, cx);
                 }
             } else {
-                self.visible = false;
+                self.set_visible(false, had_focus, cx);
                 if had_focus {
                     // Not left on the closed tab: the dock holds it until its owner takes it.
                     window.focus(&self.focus, cx);
-                    cx.emit(DockEvent::Blurred);
                 }
             }
         }
@@ -877,14 +892,9 @@ impl Dock {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lost_focus = self.visible && self.has_focus(window, cx);
+        self.set_visible(!self.visible, lost_focus, cx);
         if self.visible {
-            let had_focus = self.focus.contains_focused(window, cx);
-            self.visible = false;
-            if had_focus {
-                cx.emit(DockEvent::Blurred);
-            }
-        } else {
-            self.visible = true;
             self.focus_active(window, cx);
         }
         // Hidden, the dock is not drawn, so it says so here.
@@ -915,7 +925,7 @@ impl Dock {
         if self.tabs.is_empty() {
             return;
         }
-        self.visible = true;
+        self.set_visible(true, false, cx);
         let entries: Vec<(u64, String, bool)> = self
             .tabs
             .iter()

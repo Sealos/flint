@@ -61,7 +61,7 @@ actions!(
 pub(super) type Enabled<'a> = &'a mut dyn FnMut(&dyn Action) -> bool;
 
 /// A menu item for `action`, named by the registry and disabled unless `enabled` says so.
-fn item<A: Action>(action: A, enabled: Enabled) -> MenuItem {
+pub(super) fn item<A: Action>(action: A, enabled: Enabled) -> MenuItem {
     named(registry::label::<A>(), action, enabled, false)
 }
 
