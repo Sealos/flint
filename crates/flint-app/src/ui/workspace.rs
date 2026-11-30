@@ -53,9 +53,9 @@ use super::palette::CommandPalette;
 use super::registry::{
     self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
-    LockCluster, OnView, OpenClusterOverview, OpenObject, OpenSettings, OpenView, RenameCluster,
-    RetryConnection, SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces,
-    ShowHelmReleases, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
+    LockCluster, OnView, OpenClusterOverview, OpenObject, OpenView, RenameCluster, RetryConnection,
+    SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces, ShowHelmReleases,
+    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
     UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::resource_actions;
@@ -343,6 +343,10 @@ pub struct Workspace {
     /// that change, and the list reopening after it, must not take it away.
     action_error_held: bool,
     _action_error: Task<()>,
+    /// The searched kubeconfig path last copied from the sidebar (its button says "Copied"), and
+    /// the timer that takes the mark away.
+    pub(super) copied_path: Option<PathBuf>,
+    pub(super) _copied_path: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
@@ -515,6 +519,8 @@ impl Workspace {
             action_error: None,
             action_error_held: false,
             _action_error: Task::ready(()),
+            copied_path: None,
+            _copied_path: Task::ready(()),
             _write_review: Task::ready(()),
             startup_view,
             saving: None,
@@ -1861,7 +1867,7 @@ impl Workspace {
                     .child("Loading kubeconfig…"),
             );
         } else if model.clusters.is_empty() {
-            list = list.child(empty_state(model, theme));
+            list = list.child(empty_state(model, self.copied_path.as_deref(), theme));
         }
         // The keyboard cursor shows only while the sidebar has focus.
         let cursor = focused.then(|| self.sidebar_cursor(cx)).flatten();
@@ -1907,6 +1913,29 @@ impl Workspace {
                 ),
                 theme,
             ));
+        }
+        // With contexts listed the empty state is not drawn, so a configured file that is not
+        // there is named here.
+        if !model.clusters.is_empty() {
+            for (i, (path, _)) in model
+                .kubeconfig_paths
+                .iter()
+                .filter(|(_, exists)| !exists)
+                .enumerate()
+            {
+                let text = format!("Not found: {}", path.display());
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("kubeconfig-missing-{i}")))
+                        .aria_label(text.clone())
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                        .test_support(),
+                );
+            }
         }
         for (i, (path, error)) in model.kubeconfig_errors.iter().enumerate() {
             // Only a sanitized summary, here and in the tooltip: the full parse error can quote
@@ -3827,7 +3856,11 @@ fn pane_handle(id: &'static str, pane: Pane, edge: HandleEdge) -> impl IntoEleme
 }
 
 /// What to show when no contexts were found: the files searched and the `KUBECONFIG` value.
-fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
+fn empty_state(
+    model: &ClustersModel,
+    copied: Option<&std::path::Path>,
+    theme: &Theme,
+) -> AnyElement {
     let kubeconfig_env = match &model.kubeconfig_env {
         Some(v) if !v.is_empty() => v.to_string_lossy().into_owned(),
         Some(_) => "(set but empty)".to_owned(),
@@ -3864,7 +3897,9 @@ fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
                 .kubeconfig_paths
                 .iter()
                 .enumerate()
-                .map(|(i, (path, exists))| searched_path_row(i, path, *exists, theme)),
+                .map(|(i, (path, exists))| {
+                    searched_path_row(i, path, *exists, copied == Some(path.as_path()), theme)
+                }),
         )
         .when(model.kubeconfig_paths.is_empty(), |el| {
             el.child(div().text_xs().pl_2().child("(no paths: HOME is not set)"))
@@ -3875,16 +3910,35 @@ fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
                 .ghost()
                 .label("Open Settings")
                 .tooltip("Add or change the kubeconfig files Flint reads")
-                .on_click(registry::on_click(OpenSettings)),
+                .on_click(registry::on_click(ShowSettingsSection {
+                    section: super::settings_view::Section::Paths,
+                })),
         )
         .into_any_element()
 }
 
-/// One searched kubeconfig file: its whole path, wrapped rather than cut, a note when the file
-/// is not there, and a button that copies the path.
-fn searched_path_row(i: usize, path: &std::path::Path, exists: bool, theme: &Theme) -> AnyElement {
+/// One searched kubeconfig file: its whole path, broken at `/` and wrapped rather than cut, a
+/// note when the file is not there, and a button that copies the path (saying "Copied" after).
+/// The button is keyed by the path, so a press held across a reload still copies the path it
+/// was pressed on.
+fn searched_path_row(
+    i: usize,
+    path: &std::path::Path,
+    exists: bool,
+    copied: bool,
+    theme: &Theme,
+) -> AnyElement {
     let text = searched_path_text(path, exists);
-    let copy = path.display().to_string();
+    // A path that is not UTF-8 cannot be put on the clipboard as it is: no other path is copied
+    // in its place.
+    let copyable = path.to_str().map(str::to_owned);
+    let button = Button::new(SharedString::from(format!(
+        "copy-searched-path-{}",
+        path.display()
+    )))
+    .xsmall()
+    .ghost()
+    .label(if copied { "Copied" } else { "Copy Path" });
     v_flex()
         .pl_2()
         .gap_0p5()
@@ -3893,17 +3947,25 @@ fn searched_path_row(i: usize, path: &std::path::Path, exists: bool, theme: &The
                 .id(("searched-path", i))
                 .aria_label(text.clone())
                 .text_xs()
+                .min_w_0()
                 .when(!exists, |el| el.text_color(theme.danger))
                 .child(text)
                 .test_support(),
         )
-        .child(
-            Button::new(("copy-searched-path", i))
-                .xsmall()
-                .ghost()
-                .label("Copy Path")
-                .on_click(registry::on_click(CopyKubeconfigPath { path: copy })),
-        )
+        .child(match copyable {
+            Some(path) => button
+                .on_click(registry::on_click(CopyKubeconfigPath { path }))
+                .into_any_element(),
+            None => v_flex()
+                .child(button.disabled(true))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("This path is not valid UTF-8, so it cannot be copied."),
+                )
+                .into_any_element(),
+        })
         .into_any_element()
 }
 
