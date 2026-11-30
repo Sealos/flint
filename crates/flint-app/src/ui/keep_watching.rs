@@ -24,6 +24,11 @@ pub(super) fn badge(status: KeepWatching) -> Option<&'static str> {
     }
 }
 
+/// Why a cluster needs a sign-in when its background sign-in ran out of time
+/// ([`flint_core::keep_watching::BACKGROUND_SIGN_IN_DEADLINE`]).
+pub(super) const OUT_OF_TIME: &str =
+    "Its background sign-in did not finish within 20 seconds, so it may need a browser.";
+
 /// The keep-watching control's label.
 pub(super) fn toggle_label(status: KeepWatching, sign_in: BackgroundSignIn) -> &'static str {
     match status {
@@ -36,11 +41,16 @@ pub(super) fn toggle_label(status: KeepWatching, sign_in: BackgroundSignIn) -> &
     }
 }
 
-/// What the control's tooltip says about `status`.
-pub(super) fn toggle_tip(status: KeepWatching) -> &'static str {
+/// What the control's tooltip says about `status`. `may_need_browser`: its background sign-in
+/// ran out of time ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
+pub(super) fn toggle_tip(status: KeepWatching, may_need_browser: bool) -> &'static str {
     match status {
         KeepWatching::Off => "Gather overview data and alerts while this cluster is not selected.",
         KeepWatching::Watching => "Watching in the background. Click to stop.",
+        KeepWatching::SignInNeeded if may_need_browser => {
+            "Its background sign-in did not finish within 20 seconds, so it may need a browser. \
+             Select the cluster to sign in, or click to stop."
+        }
         KeepWatching::SignInNeeded => {
             "Its sign-in failed, so nothing runs. Select the cluster to sign in, or click to stop."
         }
@@ -86,8 +96,9 @@ pub(super) fn sign_in_tip(status: KeepWatching, sign_in: BackgroundSignIn) -> &'
         }
         _ if status == KeepWatching::Off => "Turn on Keep Watching first.",
         _ => {
-            "Runs without a terminal or input until you quit Flint. Flint cannot stop a command \
-             from opening a browser by itself. A change to this context turns it off."
+            "Runs without a terminal or input until you quit Flint. Some sign-in commands open a \
+             browser when their session has ended; Flint stops waiting after 20 seconds and shows \
+             \"sign-in needed\". A change to this context turns it off."
         }
     }
 }
@@ -98,7 +109,20 @@ mod tests {
 
     #[test]
     fn a_paused_cluster_is_called_paused_in_its_tooltip() {
-        assert!(toggle_tip(KeepWatching::Paused).starts_with("Paused:"));
+        assert!(toggle_tip(KeepWatching::Paused, false).starts_with("Paused:"));
+    }
+
+    #[test]
+    fn the_background_sign_in_texts_name_its_deadline() {
+        let deadline = flint_core::keep_watching::BACKGROUND_SIGN_IN_DEADLINE.as_secs();
+        let named = format!("{deadline} seconds");
+        let consent = sign_in_tip(KeepWatching::Watching, BackgroundSignIn::Off);
+        assert!(consent.contains(&named), "{consent}");
+        assert!(consent.contains("open a browser"), "{consent}");
+        assert!(OUT_OF_TIME.contains(&named));
+        let tip = toggle_tip(KeepWatching::SignInNeeded, true);
+        assert!(tip.contains(&named) && tip.contains("browser"), "{tip}");
+        assert!(!toggle_tip(KeepWatching::SignInNeeded, false).contains("browser"));
     }
 
     #[test]
