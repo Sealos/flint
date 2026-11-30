@@ -245,7 +245,7 @@ fn retire_spent(roles: &watch::Sender<RoleState>, on_spent: &OnCredentialFailure
     }
 }
 
-/// The app's sign-in slot ([`RunQueue::sign_in`]), as one access's prompting runs wait for it.
+/// The app's sign-in slot ([`RunQueue::reserve`]), as one access's prompting runs wait for it.
 #[derive(Clone)]
 pub(crate) struct SignInSlot {
     pub(crate) queue: RunQueue,

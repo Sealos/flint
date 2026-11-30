@@ -8,7 +8,7 @@
 //!
 //! **Prompting runs** are a selection's sign-in and a Sign in click's run: someone is there, so
 //! their program may open a browser. One app-wide sign-in slot admits one of them at a time
-//! ([`RunQueue::sign_in`]). A prompting run waiting for the slot goes ahead of every queued
+//! ([`RunQueue::reserve`]). A prompting run waiting for the slot goes ahead of every queued
 //! unattended run: none starts while one waits or holds the slot, since an unattended run may
 //! open a browser too. It still waits for the unattended runs already going, which their own
 //! deadline bounds, so a prompting run never runs beside any other run.
@@ -142,7 +142,7 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// Waits for the slot. Cancel-safe, as [`RunQueue::sign_in`].
+    /// Waits for the slot. Cancel-safe: dropping the future leaves the line, and a slot given meanwhile goes to the next.
     pub(crate) async fn hold(self) -> SignInHold {
         let Reservation { receiver, place } = self;
         let hold = receiver.await;
@@ -291,6 +291,7 @@ impl RunQueue {
     /// holding it or asking before, and no unattended run going. From the moment it asks, no
     /// unattended run starts. Cancel-safe: dropping the future leaves the queue, and a slot given
     /// meanwhile goes to the next. The slot is held until the result is dropped.
+    #[cfg(test)]
     pub(crate) async fn sign_in(&self, cluster: ClusterId) -> SignInHold {
         self.reserve(cluster).hold().await
     }
