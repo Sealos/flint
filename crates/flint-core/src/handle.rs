@@ -87,6 +87,10 @@ pub enum Command {
     /// Ends the selected cluster's connection attempt and its automatic retries, if it is still
     /// the slot `generation`. It stays failed until selected or retried.
     CancelConnection { cluster: ClusterId, generation: u64 },
+    /// Withdraws `cluster`'s Sign in click (home card or set view) while its run still waits for
+    /// the sign-in slot: nothing starts, and the cluster asks for a sign-in again. Ignored once
+    /// its program has started.
+    CancelSignIn(ClusterId),
     /// Stops everything Flint runs for a cluster (watches, feeds, retries, log streams, clients)
     /// and ends its keep-watching consent. Nothing connects it again until it is selected or a
     /// set with it is opened. Shells are the front end's to end.
@@ -571,6 +575,16 @@ pub enum ConnectionState {
     AwaitingConfirmation,
 }
 
+/// What a sign-in that may prompt waits for: one such sign-in runs at a time, and none beside a
+/// background sign-in (ADR-0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInWait {
+    /// The sign-in of this cluster, going now. It may be the waiting cluster's own earlier one.
+    Behind(ClusterId),
+    /// Background sign-ins already going, which their own deadline ends.
+    Background,
+}
+
 /// How the selected cluster's connection has been going since it was selected or last retried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionProgress {
@@ -779,9 +793,9 @@ pub enum Event {
     /// The selected cluster's connection attempts, while it is not connected. `None` once there
     /// is nothing to show.
     ConnectionProgress(Option<ConnectionProgress>),
-    /// Clusters whose sign-in waits for another cluster's, each with the cluster signing in now:
-    /// one sign-in that may prompt runs at a time. Sent whole whenever it changes.
-    SignInWaits(Arc<std::collections::BTreeMap<ClusterId, ClusterId>>),
+    /// Clusters whose sign-in that may prompt waits, each with what it waits for: one such
+    /// sign-in runs at a time. Sent whole whenever it changes.
+    SignInWaits(Arc<std::collections::BTreeMap<ClusterId, SignInWait>>),
     /// Settings were loaded, reloaded, or written. When `settings.toml` cannot be read, `error`
     /// says why and `settings` are the defaults (nothing exposed), as the MCP server also treats
     /// an unreadable file as nothing exposed.

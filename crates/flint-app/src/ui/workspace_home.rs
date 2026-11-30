@@ -423,7 +423,7 @@ impl Workspace {
                 WatchedCard {
                     card: self.home_card(&cluster, status, cx),
                     shown: names.exact(&cluster),
-                    waiting_for: model.sign_in_waits_for(&cluster).map(ToOwned::to_owned),
+                    waiting_for: model.sign_in_waits_for(&cluster),
                     cluster,
                     status,
                     sign_in,
@@ -874,13 +874,16 @@ impl Workspace {
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
                     status: home::status_word(watched.status),
-                    waiting_for_sign_in_of: watched.waiting_for.clone(),
+                    sign_in_wait: watched.waiting_for.clone(),
                     card: watched.card.map(|card| card.card.description()),
                     version: watched.card.and_then(|card| card.version.clone()),
-                    sign_in: matches!(watched.sign_in, Some(Ok(_))),
+                    // A click waiting for the sign-in slot shows its Cancel instead.
+                    sign_in: watched.waiting_for.is_none()
+                        && matches!(watched.sign_in, Some(Ok(_))),
                     sign_in_disabled: watched
                         .sign_in
                         .as_ref()
+                        .filter(|_| watched.waiting_for.is_none())
                         .and_then(|s| s.as_ref().err().copied()),
                 })
                 .collect(),

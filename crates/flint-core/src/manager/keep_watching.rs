@@ -699,6 +699,37 @@ impl ClusterManager {
     /// are now must still define what was agreed to, whether or not a change has been noticed.
     /// A confirmed difference ends the consent at once, so undoing it later brings nothing back.
     pub(super) fn launch_check(&self, id: &str, consent: Arc<PluginConsent>) -> cluster::SendCheck {
+        self.files_check(id, consent, true)
+    }
+
+    /// The check the selected cluster's plugin run asks once the sign-in slot came, right before
+    /// it starts: the files as they are then must still define the plugin definition and program
+    /// its attempt was started on ([`ClusterManager::files_check`]). A slot wait can be long, and
+    /// the definition may change during it. `None` for a cluster whose credential runs no plugin;
+    /// one whose program can't be found now is refused at its start.
+    pub(super) fn selected_launch_check(&self, id: &str) -> Option<cluster::SendCheck> {
+        let SignIn::Plugin(definition) = &*self.sign_in(id) else {
+            return None;
+        };
+        Some(match PluginConsent::seal(definition) {
+            Some(seal) => self.files_check(id, Arc::new(seal), false),
+            None => cluster::SendCheck::new(|| {
+                Box::pin(async {
+                    Err("Flint could not check its sign-in command before running it".to_owned())
+                })
+            }),
+        })
+    }
+
+    /// Asked right before a start of `id`'s plugin: the saved file list and the files as they are
+    /// now must still define what `consent` sealed. With `voids`, a confirmed difference ends the
+    /// consent at once, and keep watching is looked at again.
+    fn files_check(
+        &self,
+        id: &str,
+        consent: Arc<PluginConsent>,
+        voids: bool,
+    ) -> cluster::SendCheck {
         let files = LaunchFiles {
             paths: self.kubeconfig_paths.clone(),
             base: self.config.kubeconfig_base.clone(),
@@ -718,11 +749,11 @@ impl ClusterManager {
                         .unwrap_or(LaunchVerdict::Unconfirmed);
                 match verdict {
                     LaunchVerdict::Same => return Ok(()),
-                    LaunchVerdict::Changed => {
+                    LaunchVerdict::Changed if voids => {
                         consent.void();
                         let _ = wake.send(Internal::KeepWatchRetry);
                     }
-                    LaunchVerdict::Unconfirmed => {}
+                    LaunchVerdict::Changed | LaunchVerdict::Unconfirmed => {}
                 }
                 Err("its definition is no longer the one confirmed".to_owned())
             })
@@ -865,11 +896,17 @@ impl ClusterManager {
         let shown = self.cluster(id).and_then(|slot| slot.info.server.clone());
         let pin = self.contexts.pin(id, shown.as_deref());
         let (name, task_access) = (id.to_owned(), access.clone());
-        let connects = Arc::clone(&self.keep.connects);
+        // A Sign in click's connection takes no permit: queued behind kept connections waiting
+        // for theirs, it would not reach the sign-in slot, which goes ahead of them.
+        let connects = (!access.signed_in_once_access()).then(|| Arc::clone(&self.keep.connects));
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
-            let Ok(_turn) = connects.acquire_owned().await else {
-                return;
+            let _turn = match connects {
+                Some(connects) => match connects.acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return,
+                },
+                None => None,
             };
             // Under the proxy setting this load chose its routes with.
             let result = crate::connection::proxy::pinned_to(
@@ -1024,6 +1061,29 @@ impl ClusterManager {
                 .is_some_and(|kept| kept.access.ran_out_of_time());
             self.stop_kept(id, out_of_time);
         }
+    }
+
+    /// Ends `id`'s kept feed signed in once from its home card if its program has not started
+    /// (its run still waits for the sign-in slot), and leaves the cluster waiting for a sign-in,
+    /// with nothing counted as failed. Returns whether it did.
+    pub(super) fn cancel_kept_sign_in(&mut self, id: &str) -> bool {
+        let queued = self
+            .keep
+            .feeds
+            .get(id)
+            .is_some_and(|kept| kept.once.is_some() && !kept.access.launched());
+        if !queued {
+            return false;
+        }
+        if let Some(kept) = self.keep.feeds.get(id) {
+            kept.access.revoke();
+        }
+        if self.keep.stopped.contains_key(id) {
+            self.keep.feeds.remove(id);
+        } else {
+            self.stop_kept(id, false);
+        }
+        true
     }
 
     /// Stops `id` until the person acts, keeping its last values in memory, marked with their age.

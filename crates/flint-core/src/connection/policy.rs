@@ -194,6 +194,26 @@ pub(crate) struct CredentialAccess {
     sign_in_slot: Option<SignInSlot>,
     /// How long its runs waited for that slot.
     slot_waits: SlotWaits,
+    /// Set once one of its programs started.
+    launched: Arc<AtomicBool>,
+    /// Set once the one start of an access signed in once was asked for, or the click was used
+    /// up without it ([`Self::signed_in_once`]).
+    once_used: Arc<AtomicBool>,
+}
+
+/// Retires a used-up access signed in once, and tells `on_spent` the first time.
+fn retire_spent(roles: &watch::Sender<RoleState>, on_spent: &OnCredentialFailure) {
+    let retired = roles.send_if_modified(|state| {
+        let live = state.role != Role::Retired;
+        if live {
+            state.role = Role::Retired;
+            state.entered[Role::Retired as usize] += 1;
+        }
+        live
+    });
+    if retired {
+        on_spent();
+    }
 }
 
 /// The app's sign-in slot ([`RunQueue::sign_in`]), as one access's prompting runs wait for it.
@@ -250,19 +270,35 @@ impl CredentialAccess {
             deadline_end: Arc::default(),
             sign_in_slot: None,
             slot_waits: SlotWaits::default(),
+            launched: Arc::default(),
+            once_used: Arc::default(),
         }
     }
 
     /// This access, its runs waiting for the app's sign-in slot in `queue` first, for `cluster`:
     /// the selected cluster's, whose program may prompt. A kept connection's runs never take the
-    /// slot: they wait in the unattended queue.
-    pub(crate) fn prompting(mut self, queue: RunQueue, cluster: ClusterId) -> Self {
+    /// slot: they wait in the unattended queue. `check`, if given, is asked once the slot came,
+    /// right before the program starts: the definition may have changed during the wait.
+    pub(crate) fn prompting(
+        mut self,
+        queue: RunQueue,
+        cluster: ClusterId,
+        check: Option<SendCheck>,
+    ) -> Self {
         self.sign_in_slot = Some(SignInSlot {
             queue,
             cluster,
             by: None,
         });
+        if check.is_some() {
+            self.launch_check = check;
+        }
         self
+    }
+
+    /// Whether a program of this access has been started.
+    pub(crate) fn launched(&self) -> bool {
+        self.launched.load(Ordering::SeqCst)
     }
 
     /// Access for a connection kept in the background with the person's consent. The first
@@ -318,8 +354,8 @@ impl CredentialAccess {
         cluster: ClusterId,
         window_ends: std::time::Instant,
     ) -> Self {
-        let used = AtomicBool::new(false);
         let mut access = Self::new(Arc::new(SignedInOnce), Role::Background);
+        let used = Arc::clone(&access.once_used);
         access.once = true;
         access.sign_in_slot = Some(SignInSlot {
             queue: runs.queue().clone(),
@@ -333,17 +369,7 @@ impl CredentialAccess {
         access.launch_check = Some(SendCheck::new(move || {
             let first = !used.swap(true, Ordering::SeqCst);
             if !first && let Some(roles) = roles.upgrade() {
-                let retired = roles.send_if_modified(|state| {
-                    let live = state.role != Role::Retired;
-                    if live {
-                        state.role = Role::Retired;
-                        state.entered[Role::Retired as usize] += 1;
-                    }
-                    live
-                });
-                if retired {
-                    on_spent();
-                }
+                retire_spent(&roles, &on_spent);
             }
             let verify = verify.clone();
             Box::pin(async move {
@@ -591,7 +617,30 @@ impl CredentialLease {
     /// (a spawn from a network mount) and a role change must never wait on it. A change that lands
     /// after this check finds `start` already begun, and [`Self::revoked`] then ends what it began.
     pub(crate) fn start_if_held<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
-        self.holds().then(start)
+        self.holds().then(|| {
+            self.grant.access.launched.store(true, Ordering::SeqCst);
+            start()
+        })
+    }
+
+    /// Whether this is the access of a click whose one start was already asked for or used up
+    /// ([`CredentialAccess::signed_in_once`]): a run under it can only be refused.
+    pub(crate) fn once_used(&self) -> bool {
+        let access = &self.grant.access;
+        access.once && access.once_used.load(Ordering::SeqCst)
+    }
+
+    /// Uses up the click of an access signed in once without starting anything: retires it and
+    /// tells its `on_spent`, so the cluster asks for a sign-in again. Nothing for another access.
+    pub(crate) fn spend_once(&self) {
+        let access = &self.grant.access;
+        if !access.once {
+            return;
+        }
+        access.once_used.store(true, Ordering::SeqCst);
+        if let Some(on_spent) = &access.on_spent {
+            retire_spent(&access.role, on_spent);
+        }
     }
 
     /// Why the credential's program must not start now, if the access has a check that says so.

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use flint_core::SignInWait;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching, WatchedCluster};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -149,17 +150,28 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
 }
 
 // ADR-0022: a cluster whose sign-in waits for another cluster's says whose, on its card and in
-// the cluster list, and says nothing of it once the wait ends.
+// the cluster list, and says nothing of it once the wait ends. While it waits, its card offers
+// Cancel and no Sign in, so no second click is spent.
 #[gpui_kit::test]
 async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     keep_watching(cx, &t, &[("kind-beta", KeepWatching::SignInNeeded)]);
-    let waits = |waits: &[(&str, &str)]| -> BTreeMap<String, String> {
+    let waits = |waits: &[(&str, &str)]| -> BTreeMap<String, SignInWait> {
         waits
             .iter()
-            .map(|(waiting, holder)| ((*waiting).to_owned(), (*holder).to_owned()))
+            .map(|(waiting, holder)| {
+                let wait = match *holder {
+                    "" => SignInWait::Background,
+                    holder => SignInWait::Behind(holder.to_owned()),
+                };
+                ((*waiting).to_owned(), wait)
+            })
             .collect()
+    };
+    let shown = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(t.window, |_, window, _| window.try_find(id).is_some())
+            .unwrap()
     };
     t.model.update(cx, |model, cx| {
         model.set_sign_in_waits_for_test(waits(&[("kind-beta", "kind-alpha")]));
@@ -170,15 +182,14 @@ async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
     let Main::Home { watched, .. } = s.main else {
         panic!("not the home screen");
     };
-    assert_eq!(
-        watched[0].waiting_for_sign_in_of.as_deref(),
-        Some("kind-alpha")
-    );
+    let waiting = Some("waiting for the sign-in of kind-alpha");
+    assert_eq!(watched[0].sign_in_wait.as_deref(), waiting);
+    assert!(!watched[0].sign_in, "no second click while it waits");
     let beta = s.clusters.iter().find(|c| c.name == "kind-beta").unwrap();
-    assert_eq!(beta.waiting_for_sign_in_of.as_deref(), Some("kind-alpha"));
+    assert_eq!(beta.sign_in_wait.as_deref(), waiting);
     let alpha = s.clusters.iter().find(|c| c.name == "kind-alpha").unwrap();
     assert_eq!(
-        alpha.waiting_for_sign_in_of, None,
+        alpha.sign_in_wait, None,
         "the one signing in waits for nobody"
     );
     let label = cx
@@ -188,9 +199,22 @@ async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
                 .and_then(|node| node.label().map(str::to_owned))
         })
         .unwrap();
+    assert_eq!(label.as_deref(), waiting);
+    assert!(shown(cx, "home-cancel-sign-in-kind-beta"));
+    assert!(!shown(cx, "home-sign-in-kind-beta"));
+
+    t.model.update(cx, |model, cx| {
+        model.set_sign_in_waits_for_test(waits(&[("kind-beta", "")]));
+        cx.notify();
+    });
+    render(cx, &t);
+    let s = state(cx, &t);
+    let Main::Home { watched, .. } = s.main else {
+        panic!("not the home screen");
+    };
     assert_eq!(
-        label.as_deref(),
-        Some("waiting for the sign-in of kind-alpha")
+        watched[0].sign_in_wait.as_deref(),
+        Some("waiting for background sign-ins to finish")
     );
 
     t.model.update(cx, |model, cx| {
@@ -202,8 +226,9 @@ async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
     let Main::Home { watched, .. } = s.main else {
         panic!("not the home screen");
     };
-    assert_eq!(watched[0].waiting_for_sign_in_of, None);
+    assert_eq!(watched[0].sign_in_wait, None);
     assert_eq!(watched[0].status, "sign-in needed");
+    assert!(!shown(cx, "home-cancel-sign-in-kind-beta"));
 }
 
 // covers UP-03: Home opens over the active cluster without disconnecting it, and selecting the

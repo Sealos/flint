@@ -3214,7 +3214,7 @@ impl Workspace {
                 connection_progress::connecting_notice(
                     &cluster,
                     model.active_progress(),
-                    model.sign_in_waits_for(&cluster.info.name),
+                    model.sign_in_waits_for(&cluster.info.name).as_deref(),
                     theme,
                 )
             });
@@ -3327,7 +3327,7 @@ impl Workspace {
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
-                model.sign_in_waits_for(&cluster.info.name),
+                model.sign_in_waits_for(&cluster.info.name).as_deref(),
                 theme,
             )),
         };

@@ -424,6 +424,15 @@ pub struct ToggleKeepWatching {
     pub cluster: String,
 }
 
+/// Withdraw a cluster's Sign in while it waits for another sign-in to finish. Nothing runs, and
+/// the cluster asks for a sign-in again. This never lets a sign-in command run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CancelSignIn {
+    pub cluster: String,
+}
+
 /// Stop everything Flint runs for a cluster until it is selected again. Asks first while it would
 /// end a live shell.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -2879,6 +2888,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<CancelSignIn>(
+            "Cancel Waiting Sign-in…",
+            "Withdraw a cluster's sign-in while it waits for another sign-in to finish.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),

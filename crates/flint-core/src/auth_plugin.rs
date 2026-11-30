@@ -271,13 +271,20 @@ async fn take_turn(queue: &RunQueue, exec: &ExecConfig, program: &str) -> Turn {
 }
 
 /// Waits for the app's sign-in slot, for a prompting run under `lease`: until the slot's `by` at
-/// the latest, a Sign in click's window. Past it, the click is used up as one that came too late
-/// ([`CredentialLease::launch_refusal`]), and nothing starts whatever that answers. The wait is
-/// counted in the access's [`SlotWaits`], which the time it is bounded by leaves out.
+/// the latest, a Sign in click's window. Past it, the click is used up
+/// ([`CredentialLease::spend_once`]), so the cluster asks for a sign-in again, and nothing
+/// starts. A click already used up is refused before it waits for anything. The wait is counted
+/// in the access's [`SlotWaits`], which the time it is bounded by leaves out.
 async fn wait_for_sign_in(
     lease: &CredentialLease,
     slot: &SignInSlot,
 ) -> Result<SignInHold, AuthError> {
+    // A refresh under a spent click (its token due) would only be refused after its turn.
+    if lease.once_used()
+        && let Some(refusal) = lease.launch_refusal().await
+    {
+        return Err(AuthError::AuthExec(refusal));
+    }
     let _waiting = lease.slot_waits().waiting();
     let wait = slot.queue.sign_in(slot.cluster.clone());
     let Some(by) = slot.by else {
@@ -286,10 +293,10 @@ async fn wait_for_sign_in(
     if let Ok(hold) = tokio::time::timeout_at(by, wait).await {
         return Ok(hold);
     }
-    let refusal = lease.launch_refusal().await;
-    Err(AuthError::AuthExec(refusal.unwrap_or_else(|| {
-        "another sign-in took its whole window; sign in again".to_owned()
-    })))
+    lease.spend_once();
+    Err(AuthError::AuthExec(
+        "other sign-ins went on past its window; sign in again".to_owned(),
+    ))
 }
 
 /// Runs `exec` once and reads its `ExecCredential`, unless `lease` has ended by the moment it
@@ -791,12 +798,14 @@ impl Drop for Running {
         if matches!(held, (None, None)) {
             return;
         }
-        // A plugin that ended by itself is gone. One killed (cancelled, timed out) keeps its
-        // turn until it and its group are, within [`REAP_BOUND`], so the next run of the
-        // program does not meet them on its cache lock.
-        let (Some(child), Some(pgid), true) = (self.child.take(), self.pid, self.killed) else {
+        // Its turn or slot is kept until the plugin and its group are gone, within
+        // [`REAP_BOUND`]: one killed (cancelled, timed out) until they are reaped and ended, one
+        // that ended by itself until a helper it left in its group (a login's callback server)
+        // has ended too. So the next run does not meet them on a cache lock or a callback port.
+        let Some(pgid) = self.pid else {
             return;
         };
+        let child = self.child.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(REAP_BOUND, gone(child, pgid)).await;
@@ -806,9 +815,12 @@ impl Drop for Running {
     }
 }
 
-/// Resolves once killed plugin `child` is reaped and no process of its group `pgid` is left.
-async fn gone(mut child: tokio::process::Child, pgid: libc::pid_t) {
-    let _ = child.wait().await;
+/// Resolves once plugin `child`, if not reaped yet, is, and no process of its group `pgid` is
+/// left.
+async fn gone(child: Option<tokio::process::Child>, pgid: libc::pid_t) {
+    if let Some(mut child) = child {
+        let _ = child.wait().await;
+    }
     // SAFETY: signal 0 only checks that some process of the group exists.
     while unsafe { libc::killpg(pgid, 0) } == 0 {
         tokio::time::sleep(EXIT_POLL).await;

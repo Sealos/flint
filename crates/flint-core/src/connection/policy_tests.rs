@@ -824,15 +824,21 @@ fn prompting_runs_take_the_sign_in_slot_and_unattended_ones_do_not() {
         "it does not queue as unattended"
     );
 
-    let selected = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground)
-        .prompting(runs.queue().clone(), "selected".to_owned());
+    let selected = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground).prompting(
+        runs.queue().clone(),
+        "selected".to_owned(),
+        None,
+    );
     let lease = selected.grant(CredentialSource::Plugin).lease();
     let slot = lease.sign_in_slot().expect("the selection's run prompts");
     assert_eq!(slot.cluster, "selected");
     assert!(slot.by.is_none(), "Cancel or its connection ends its wait");
 
-    let kept = CredentialAccess::consented(Arc::new(|| {}), None, runs.clone())
-        .prompting(runs.queue().clone(), "kept".to_owned());
+    let kept = CredentialAccess::consented(Arc::new(|| {}), None, runs.clone()).prompting(
+        runs.queue().clone(),
+        "kept".to_owned(),
+        None,
+    );
     let lease = kept.grant(CredentialSource::Plugin).lease();
     assert!(lease.sign_in_slot().is_none(), "nobody watches it");
     assert!(lease.run_queue().is_some());

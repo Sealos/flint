@@ -63,7 +63,7 @@ pub struct ClustersModel {
     /// The selected cluster's connection attempts, while it is not connected.
     connection_progress: Option<flint_core::ConnectionProgress>,
     /// Which cluster each cluster's sign-in waits for, as the core last reported it.
-    sign_in_waits: Arc<std::collections::BTreeMap<ClusterId, ClusterId>>,
+    sign_in_waits: Arc<std::collections::BTreeMap<ClusterId, flint_core::SignInWait>>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
     startup_cluster: Option<String>,
     /// How many times the person navigated (`Workspace::navigated`),
@@ -325,17 +325,24 @@ impl ClustersModel {
         self.send(Command::SetWatchMode { cluster, mode });
     }
 
-    /// The cluster whose sign-in `cluster`'s sign-in waits for, if it waits: one sign-in that
-    /// may prompt runs at a time.
-    pub fn sign_in_waits_for(&self, cluster: &str) -> Option<&str> {
-        self.sign_in_waits.get(cluster).map(String::as_str)
+    /// What `cluster`'s sign-in waits for, if it waits, as a lowercase phrase ("waiting for the
+    /// sign-in of …"): one sign-in that may prompt runs at a time.
+    pub fn sign_in_waits_for(&self, cluster: &str) -> Option<String> {
+        self.sign_in_waits
+            .get(cluster)
+            .map(|wait| super::connection_progress::sign_in_wait_phrase(cluster, wait))
+    }
+
+    /// Withdraws `cluster`'s Sign in click while it waits for the sign-in slot: nothing runs.
+    pub fn cancel_sign_in(&mut self, cluster: ClusterId) {
+        self.send(Command::CancelSignIn(cluster));
     }
 
     /// Sets the sign-in waits as the core would report them.
     #[cfg(test)]
     pub fn set_sign_in_waits_for_test(
         &mut self,
-        waits: std::collections::BTreeMap<ClusterId, ClusterId>,
+        waits: std::collections::BTreeMap<ClusterId, flint_core::SignInWait>,
     ) {
         self.sign_in_waits = Arc::new(waits);
     }
@@ -804,10 +811,14 @@ fn cluster_details_without_source(
             "Connected, Kubernetes {}. Idle: not watched while another cluster is active",
             v.git_version
         ),
+        // A refresh of its sign-in waiting for the sign-in slot.
+        (_, ConnectionState::Connected(v)) if let Some(wait) = model.sign_in_waits_for(name) => {
+            format!("Connected, Kubernetes {}. Sign-in {wait}", v.git_version)
+        }
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
-        (_, ConnectionState::Connecting) if let Some(holder) = model.sign_in_waits_for(name) => {
-            super::connection_progress::sign_in_wait_text(holder)
+        (_, ConnectionState::Connecting) if let Some(wait) = model.sign_in_waits_for(name) => {
+            super::connection_progress::sign_in_wait_text(&wait)
         }
         (_, other) => state_label(other).to_owned(),
     };

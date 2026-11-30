@@ -25,7 +25,7 @@ use super::dashboard::cluster_card::{
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::focus::link_focus_then;
 use super::keep_watching;
-use super::registry::{self, SelectCluster, ToggleKeepWatching};
+use super::registry::{self, CancelSignIn, SelectCluster, ToggleKeepWatching};
 
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,14 +45,6 @@ pub(super) fn plan<'a>(clusters: impl IntoIterator<Item = (&'a str, KeepWatching
         }
     }
     plan
-}
-
-/// What the card of a cluster whose sign-in waits for `holder`'s says in place of its state.
-pub(super) fn waiting_word(holder: &str) -> String {
-    format!(
-        "waiting for the sign-in of {}",
-        flint_core::display::single_line(holder)
-    )
 }
 
 /// The card's word for a watched cluster's state.
@@ -336,6 +328,19 @@ fn disabled_sign_in_button(cluster: &str, why: &'static str) -> Button {
         .tooltip(why)
 }
 
+/// The Cancel of a card whose Sign in click waits for the sign-in slot: it withdraws the click,
+/// and nothing runs.
+fn cancel_sign_in_button(cluster: &str) -> Button {
+    Button::new(SharedString::from(format!("home-cancel-sign-in-{cluster}")))
+        .xsmall()
+        .ghost()
+        .label("Cancel")
+        .tooltip("Withdraw this sign-in before it starts.")
+        .on_click(registry::on_click(CancelSignIn {
+            cluster: cluster.to_owned(),
+        }))
+}
+
 fn render_watched(
     watched: &WatchedCard<'_>,
     actions: &CardActions,
@@ -352,7 +357,7 @@ fn render_watched(
         waiting_for,
     } = watched;
     let status_text = SharedString::from(match waiting_for {
-        Some(holder) => waiting_word(holder),
+        Some(wait) => wait.clone(),
         None => status_word(*status).to_owned(),
     });
     let status_color = match status {
@@ -423,10 +428,18 @@ fn render_watched(
                     h_flex()
                         .flex_none()
                         .gap_1()
-                        .when_some(sign_in.as_ref(), |el, sign_in| match sign_in {
-                            Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
-                            Err(why) => el.child(disabled_sign_in_button(cluster, why)),
+                        // A click waiting for the sign-in slot can be withdrawn, and is never
+                        // clicked again meanwhile.
+                        .when(waiting_for.is_some(), |el| {
+                            el.child(cancel_sign_in_button(cluster))
                         })
+                        .when_some(
+                            sign_in.as_ref().filter(|_| waiting_for.is_none()),
+                            |el, sign_in| match sign_in {
+                                Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
+                                Err(why) => el.child(disabled_sign_in_button(cluster, why)),
+                            },
+                        )
                         .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
                 ),
         )

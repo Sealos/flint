@@ -759,6 +759,7 @@ impl ClusterManager {
                 cluster,
                 generation,
             } => self.cancel_connection(&cluster, generation),
+            Command::CancelSignIn(cluster) => self.cancel_sign_in(&cluster),
             Command::DisconnectCluster(cluster) => self.disconnect_cluster(cluster).await,
             Command::SetRunningSet(ids) => self.set_running_set(ids),
             Command::SetKeepWatching {
@@ -2727,11 +2728,17 @@ impl ClusterManager {
         }
         self.apply_member(&id, MemberEvent::Activated, Instant::now());
         // A member signed in once from the set view connects anew as the selected cluster: the
-        // click covered one start in the background, and nothing more.
-        if self
-            .cluster(&id)
-            .is_some_and(|slot| slot.access.signed_in_once_access())
-        {
+        // click covered one start in the background, and nothing more. So does a member whose
+        // background attempt under its consent has not started its program yet: the selected
+        // cluster's sign-in goes ahead of queued background runs, with the foreground deadline.
+        let runs_a_command = self.definition_runs_a_command(&id);
+        if self.cluster(&id).is_some_and(|slot| {
+            slot.access.signed_in_once_access()
+                || (runs_a_command
+                    && slot.access.unattended()
+                    && matches!(slot.state, ConnectionState::Connecting)
+                    && !slot.access.launched())
+        }) {
             self.reconnect_selected(&id);
         }
         self.ensure_connected(&id);
@@ -2837,9 +2844,13 @@ impl ClusterManager {
         let access = match (once, consent) {
             (Some(once), _) => once,
             (None, Some(consent)) => self.member_access(id, attempt, consent),
-            // The selected cluster's program may prompt: it waits for the app's sign-in slot.
-            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role)
-                .prompting(self.kept_grants().runs().queue().clone(), id.to_owned()),
+            // The selected cluster's program may prompt: it waits for the app's sign-in slot, and
+            // then the files must still define the plugin this attempt started on.
+            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role).prompting(
+                self.kept_grants().runs().queue().clone(),
+                id.to_owned(),
+                self.selected_launch_check(id),
+            ),
         };
         // A kept connection's program and one signed in once from the set view get no input.
         let no_prompt = access.takes_no_input().then(|| {
@@ -8958,10 +8969,10 @@ users:
         std::fs::write(&path, yaml).unwrap();
         let (events, _rx) = crate::events::channel();
         let config = CoreConfig {
-            config_dir: PathBuf::from("/nonexistent"),
+            config_dir: plugin.dir.path().join("config"),
             settings: Settings::default(),
             settings_error: None,
-            kubeconfig_base: Vec::new(),
+            kubeconfig_base: vec![path.clone()],
             home: None,
             watch_files: false,
             watch_timing: Default::default(),
@@ -8969,6 +8980,8 @@ users:
         let hubs = HubRegistry::default();
         let mut manager =
             ClusterManager::new(config, events, hubs.clone(), SessionUnlocks::default());
+        // The selected cluster's launch check reads the files it was loaded from.
+        manager.kubeconfig_paths = vec![path.clone()];
         let loaded = kubeconfig::load(&[path]);
         let slot = Cluster::new(
             loaded.contexts[0].clone(),

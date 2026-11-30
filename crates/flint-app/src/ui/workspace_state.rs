@@ -68,9 +68,7 @@ impl Workspace {
                     protection: model.protection(cluster).name(),
                     kubeconfig_unreadable: model.writes_paused(cluster),
                     cursor: cursor.as_deref() == Some(cluster.info.name.as_str()),
-                    waiting_for_sign_in_of: model
-                        .sign_in_waits_for(&cluster.info.name)
-                        .map(ToOwned::to_owned),
+                    sign_in_wait: model.sign_in_waits_for(&cluster.info.name),
                 }
             })
             .collect();

@@ -76,8 +76,8 @@ pub use exec::{
 pub use handle::{
     ClusterSummary, ClustersSnapshot, Command, ConnectionProgress, ConnectionState, CoreConfig,
     CoreHandle, Event, ForwardReconnect, LogSession, LogUpdates, OverviewInterest,
-    PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SlotBinding, Subscription,
-    WatchTiming,
+    PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
+    Subscription, WatchTiming,
 };
 pub use logs::{
     FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,

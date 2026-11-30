@@ -26,6 +26,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 use crate::cluster::ClusterId;
+use crate::handle::SignInWait;
 
 /// How long an unattended run may take, its time in the queue included. A plugin still running
 /// then most likely waits for a person, on a browser login nobody sees.
@@ -34,8 +35,9 @@ pub(crate) const UNATTENDED_DEADLINE: Duration = crate::keep_watching::BACKGROUN
 /// The most unattended runs of any programs that go at once.
 pub(crate) const AT_ONCE: usize = 2;
 
-/// Which cluster each cluster waiting for the sign-in slot waits for: the one signing in now.
-pub(crate) type SignInWaits = BTreeMap<ClusterId, ClusterId>;
+/// What each cluster waiting for the sign-in slot waits for: the one signing in now, or the
+/// unattended runs already going.
+pub(crate) type SignInWaits = BTreeMap<ClusterId, SignInWait>;
 
 /// The queue every plugin run of one app waits in. Clones share it.
 #[derive(Clone)]
@@ -211,17 +213,18 @@ impl RunQueue {
         untaken
     }
 
-    /// Publishes [`SignInWaits`] if they changed.
+    /// Publishes [`SignInWaits`] if they changed. Every prompting run waiting is shown, one of
+    /// the cluster signing in now (a refresh behind its own sign-in) too.
     fn publish(&self, lanes: &Lanes) {
-        let waits: SignInWaits = match &lanes.signing_in {
-            Some((_, holder)) => lanes
-                .prompting
-                .iter()
-                .filter(|waiter| waiter.cluster != *holder)
-                .map(|waiter| (waiter.cluster.clone(), holder.clone()))
-                .collect(),
-            None => SignInWaits::new(),
+        let waits_for = match &lanes.signing_in {
+            Some((_, holder)) => SignInWait::Behind(holder.clone()),
+            None => SignInWait::Background,
         };
+        let waits: SignInWaits = lanes
+            .prompting
+            .iter()
+            .map(|waiter| (waiter.cluster.clone(), waits_for.clone()))
+            .collect();
         self.waits.send_if_modified(|shown| {
             let changed = *shown != waits;
             if changed {
@@ -521,7 +524,7 @@ mod tests {
             assert!(cancelled.as_mut().now_or_never().is_none());
             assert_eq!(
                 *waits.borrow_and_update(),
-                SignInWaits::from([("b".to_owned(), "a".to_owned())]),
+                behind(&[("b", "a")]),
                 "b waits for the sign-in of a"
             );
         }
@@ -550,22 +553,46 @@ mod tests {
         tokio::pin!(second, third);
         assert!(second.as_mut().now_or_never().is_none());
         assert!(third.as_mut().now_or_never().is_none());
-        assert_eq!(
-            *waits.borrow(),
-            SignInWaits::from([
-                ("b".to_owned(), "a".to_owned()),
-                ("c".to_owned(), "a".to_owned()),
-            ])
-        );
+        assert_eq!(*waits.borrow(), behind(&[("b", "a"), ("c", "a")]));
         drop(first);
         let second = second.now_or_never().expect("b asked first");
-        assert_eq!(
-            *waits.borrow(),
-            SignInWaits::from([("c".to_owned(), "b".to_owned())])
-        );
+        assert_eq!(*waits.borrow(), behind(&[("c", "b")]));
         drop(second);
         let _third = third.now_or_never().expect("c is next");
         assert!(waits.borrow().is_empty());
+    }
+
+    // A prompting run that waits only for unattended runs going says so, and a cluster's run
+    // behind its own sign-in is shown too.
+    #[tokio::test]
+    async fn the_waits_show_background_runs_and_a_clusters_own_sign_in() {
+        let queue = RunQueue::default();
+        let waits = queue.sign_in_waits();
+        let aws = queue.turn(program("aws")).await;
+        let prompting = queue.sign_in("a".into());
+        tokio::pin!(prompting);
+        assert!(prompting.as_mut().now_or_never().is_none());
+        assert_eq!(
+            *waits.borrow(),
+            SignInWaits::from([("a".to_owned(), SignInWait::Background)])
+        );
+        drop(aws);
+        let hold = prompting.now_or_never().expect("the unattended run ended");
+        let refresh = queue.sign_in("a".into());
+        tokio::pin!(refresh);
+        assert!(refresh.as_mut().now_or_never().is_none());
+        assert_eq!(*waits.borrow(), behind(&[("a", "a")]), "not hidden");
+        drop(hold);
+        let _refresh = refresh.now_or_never().expect("its own sign-in ended");
+        assert!(waits.borrow().is_empty());
+    }
+
+    /// Waits of each cluster behind the sign-in of another.
+    fn behind(waits: &[(&str, &str)]) -> SignInWaits {
+        waits
+            .iter()
+            .map(|(waiting, holder)| ((*waiting).to_owned(), SignInWait::Behind((*holder).into())))
+            .collect()
     }
 
     #[tokio::test(start_paused = true)]
