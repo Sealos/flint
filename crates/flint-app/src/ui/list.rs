@@ -544,6 +544,30 @@ impl ResourceList {
         self.show_row_menu(uid.to_owned(), Point::default(), window, cx);
     }
 
+    /// Whether the selected row is listed and rows have a menu: what [`ShowRowMenu`] needs.
+    ///
+    /// [`ShowRowMenu`]: super::registry::ShowRowMenu
+    pub(in crate::ui) fn can_show_row_menu(&self) -> bool {
+        self.row_menu.is_some()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|s| self.position_of(&s.uid).is_some())
+    }
+
+    /// Where the selected row's menu opens from the keyboard: just under the row's first cells,
+    /// in the visible part of the list.
+    fn selected_row_menu_position(&self) -> Option<Point<Pixels>> {
+        let ix = self.position_of(&self.selected.as_ref()?.uid)?;
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let viewport = base.bounds();
+        let row = viewport.top() + base.offset().y + px(ROW_HEIGHT * ix as f32);
+        let row = row
+            .max(viewport.top())
+            .min(viewport.bottom() - px(ROW_HEIGHT));
+        Some(point(viewport.left() + px(32.), row + px(ROW_HEIGHT)))
+    }
+
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
         self.open_row_menu.is_some()
     }

@@ -35,17 +35,19 @@ use gpui_kit::*;
 use super::compare;
 use super::detail::{
     ObjectRef, Opening, PROTECTED_NOTE, ShellPod, Subject, log_item, reason, refused, shell_item,
+    shell_label,
 };
 use super::fleet_plan::FleetChoice;
 use super::fleet_view;
 use super::list::ResourceList;
 use super::menu_fit::{
-    dismiss_when_shrunk, fit_menu, fit_picker, note_width, pod_name_chars, wrapped_label,
+    dismiss_when_shrunk, fit_menu, fit_picker, note_width, picker_item, pod_name_chars,
+    wrapped_label,
 };
 use super::object::PodContainer;
 use super::registry::{
-    self, CompareObject, ForwardPort, OpenCompare, OpenContainerLogs, OpenLogs, OpenPreviousLogs,
-    OpenShell, UnlockCluster,
+    self, CompareObject, ForwardPort, OpenCompare, OpenContainerLogs, OpenContainerShell, OpenLogs,
+    OpenPreviousLogs, OpenShell, UnlockCluster,
 };
 use super::resource_actions::{self, ResourceAction, has_sessions};
 use super::row_menu_cursor::{CursorEntry, MenuCursor};
@@ -219,6 +221,9 @@ pub struct RowActions {
     /// The Shell entry is a container picker: the pod has several containers and one of them
     /// takes a shell now, even if the default one does not.
     pub shell_picker: bool,
+    /// A workload's ready pods, by name, once listed: Shell is a pod picker when there are
+    /// several (each with its containers, when it has several).
+    pub shell_pods: Vec<ShellPod>,
     /// A pod's containers (init ones too), once fetched: what Logs and Previous Logs pick
     /// from.
     pub log_containers: Vec<PodContainer>,
@@ -346,12 +351,13 @@ pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
         logs: gate(detail.log_plan::<OpenLogs>(None, false).map(drop)),
         previous: (subject == Subject::Pod)
             .then(|| gate(detail.log_plan::<OpenPreviousLogs>(None, true).map(drop))),
-        shell: gate(detail.shell_check::<OpenShell>(None)),
+        shell: gate(detail.shell_check::<OpenShell>(None, None)),
         shell_protected: blocked.is_none() && detail.shell_protected(),
         forward: forwards.then(|| gate(detail.forward_check::<ForwardPort>())),
         forward_protected: blocked.is_none() && detail.forward_protected(),
         shell_pod: detail.shell_pod(),
         shell_picker: detail.shell_picker().is_some(),
+        shell_pods: detail.shell_pods(),
         log_containers: match subject {
             Subject::Pod => detail.log_containers().to_vec(),
             _ => Vec::new(),
@@ -663,6 +669,17 @@ fn session_entries(
     let shell_shown = shell_in_menu(a);
     let says_shell = says_why && !(once && says_protected(&shell_shown));
     match a.shell_pod.clone() {
+        // The pod picker, then the containers of a pod that has several.
+        Some(_) if pod_picker(a).is_some() => {
+            let pods = a.shell_pods.clone();
+            let workspace = workspace.clone();
+            menu.submenu(label, window, cx, move |sub, window, cx| {
+                let sub = fit_picker(sub, window, cx).label("Pod");
+                pods.iter().enumerate().fold(sub, |sub, (ix, pod)| {
+                    shell_pod_entry(sub, pod, ix == 0, &workspace, window, cx)
+                })
+            })
+        }
         // The container picker.
         Some(shell) if a.shell_picker && a.blocked.is_none() => {
             let workspace = workspace.clone();
@@ -685,6 +702,64 @@ fn session_entries(
             &shell_shown,
             says_shell,
         ),
+    }
+}
+
+/// The pods Shell picks from, when it is a pod picker: a workload with several ready pods, and
+/// Shell can run.
+fn pod_picker(a: &RowActions) -> Option<&[ShellPod]> {
+    (a.shell_pods.len() > 1 && a.blocked.is_none() && shell_in_menu(a).is_ok())
+        .then_some(a.shell_pods.as_slice())
+}
+
+/// A pod's entry in the Shell pod picker: it opens the pod's default container at once, or
+/// is a submenu of its containers when it has several. The first pod is the one the key opens.
+fn shell_pod_entry(
+    sub: PopupMenu,
+    pod: &ShellPod,
+    first: bool,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let label = pod_label(&pod.pod, first);
+    if pod.containers.len() > 1 {
+        let (pod, workspace) = (pod.clone(), workspace.clone());
+        return sub.submenu(label, window, cx, move |sub, window, cx| {
+            let sub = fit_picker(sub, window, cx).label("Container");
+            pod.containers.iter().fold(sub, |sub, name| {
+                let default = *name == pod.default;
+                // Only the first pod's default container is what the Shell key opens.
+                let key: Option<Box<dyn Action>> =
+                    (first && default).then(|| Box::new(OpenShell) as Box<dyn Action>);
+                let item = picker_item(shell_label(name, default, true), key);
+                let action = OpenContainerShell {
+                    container: name.clone(),
+                    pod: Some(pod.pod.clone()),
+                };
+                sub.item(item.on_click(registry::on_click_or(
+                    Box::new(action),
+                    refuse_in(&workspace),
+                )))
+            })
+        });
+    }
+    let action = OpenContainerShell {
+        container: pod.default.clone(),
+        pod: Some(pod.pod.clone()),
+    };
+    let key: Option<Box<dyn Action>> = first.then(|| Box::new(OpenShell) as Box<dyn Action>);
+    sub.item(picker_item(label, key).on_click(registry::on_click_or(
+        Box::new(action),
+        refuse_in(workspace),
+    )))
+}
+
+/// A pod's entry in the Shell pod picker; the one the key opens says so.
+fn pod_label(pod: &str, first: bool) -> String {
+    match first {
+        true => format!("{pod} (default)"),
+        false => pod.to_owned(),
     }
 }
 
@@ -716,6 +791,8 @@ fn say(menu: PopupMenu, text: &str) -> PopupMenu {
 /// to fit a narrow window.
 fn shell_entry_label_within(a: &RowActions, pod_chars: usize) -> String {
     match (&a.shell_pod, a.subject) {
+        // A pod picker names no pod: the submenu does.
+        (Some(_), Subject::Workload(_)) if pod_picker(a).is_some() => "Shell".to_owned(),
         (Some(shell), Subject::Workload(_)) => {
             let pod = flint_core::display::middle_truncate(&shell.pod, pod_chars);
             format!("Shell in {pod}")
@@ -881,7 +958,7 @@ struct Listed {
 
 /// The entries of the menu for `a`, without the notes between them.
 fn listed(a: &RowActions) -> Vec<Listed> {
-    use super::detail::{container_label, shell_label};
+    use super::detail::container_label;
 
     let entry = |label: String, can: &Availability| Listed {
         label,
@@ -920,6 +997,14 @@ fn listed(a: &RowActions) -> Vec<Listed> {
         }
         let label = shell_entry_label_within(a, SHELL_POD_NAME);
         let mut shell = match &a.shell_pod {
+            Some(_) if pod_picker(a).is_some() => picker(
+                label,
+                a.shell_pods
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, pod)| (pod_label(&pod.pod, ix == 0), true))
+                    .collect(),
+            ),
             Some(shell) if a.shell_picker && a.blocked.is_none() => picker(
                 label,
                 shell
@@ -1032,6 +1117,7 @@ pub(in crate::ui) mod tests {
             shell_protected: false,
             shell_pod: None,
             shell_picker: false,
+            shell_pods: Vec::new(),
             log_containers: vec![container("app", true, false)],
             unlock: None,
             compare: None,

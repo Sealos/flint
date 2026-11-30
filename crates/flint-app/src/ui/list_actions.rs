@@ -7,8 +7,8 @@ use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, CloseDetail, FocusFilter, FocusRows, OnView, OpenSelectedRow, SelectFirst,
-    SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, SortBy, SortByAscending,
-    SortByDescending, ToggleProblemsOnly, ToggleWide,
+    SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, ShowRowMenu, SortBy,
+    SortByAscending, SortByDescending, ToggleProblemsOnly, ToggleWide,
 };
 use super::{ResourceList, find_row, list_model};
 
@@ -30,6 +30,7 @@ impl ResourceList {
             .bind::<FocusRows>(Self::focus_rows)
             .bind::<SelectFromFilter>(Self::select_from_filter)
             .bind::<OpenSelectedRow>(Self::open_selected_row)
+            .bind::<ShowRowMenu>(Self::show_selected_row_menu)
     }
 
     pub(super) fn register_actions<E: InteractiveElement>(element: E, cx: &Context<Self>) -> E {
@@ -244,6 +245,28 @@ impl ResourceList {
     /// Enter on the rows: asks for the selected row as a click does, so a narrow window brings
     /// its detail to the front. The key stays with a control or dialog that has focus, and a
     /// selection that is not among the rows shown opens nothing.
+    /// Shift-F10 or the Menu key on the rows: the selected row's menu, as a right-click opens
+    /// it. The key stays with a control or dialog that has focus.
+    fn show_selected_row_menu(
+        &mut self,
+        _: &ShowRowMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus.is_focused(window)
+            || gpui_kit::component::WindowExt::has_active_dialog(window, cx)
+        {
+            cx.propagate();
+            return;
+        }
+        let (Some(selected), Some(position)) = (&self.selected, self.selected_row_menu_position())
+        else {
+            return;
+        };
+        let uid = selected.uid.to_string();
+        self.show_row_menu(uid, position, window, cx);
+    }
+
     fn open_selected_row(
         &mut self,
         _: &OpenSelectedRow,

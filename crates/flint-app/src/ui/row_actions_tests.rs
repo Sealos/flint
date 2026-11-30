@@ -836,14 +836,16 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             workload_pod("web-b", true, &["app"]),
         ]),
     );
+    // Two ready pods: Shell is a pod picker, which names none.
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Shell in web-b", "", "Scale…", "Rollout Restart…"]
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
+    press(cx, &t, "escape");
 
-    // Chosen, Shell lists the pods once more, as they are now: web-b went meanwhile.
-    click_entry(cx, &t, 1);
+    // Asked for, Shell lists the pods once more, as they are now: web-b went meanwhile.
+    dispatch(cx, &t, "detail::OpenShell", Value::Null).unwrap();
     assert_eq!(pods.waiting(), [Freshness::Current]);
     assert_eq!(
         dock_tabs(cx, &t).0,
@@ -2532,4 +2534,103 @@ async fn a_refused_entry_says_why_in_words(cx: &mut TestAppContext) {
         why,
         "Can't open a shell: kind-alpha is not connected: connection refused."
     );
+}
+
+// covers #251: a workload with several ready pods offers its Shell as a pod picker, by name,
+// the first being what the key opens; a pod with several containers is a submenu of them, and
+// the choice opens in that pod, not the first one.
+#[gpui_kit::test]
+async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    select_row(cx, &t, "web");
+    let_pods_list(cx, &t);
+    // (The harness cannot address the rows of a menu with a nested one, so the pods have one
+    // container here.)
+    let listed = || {
+        Ok(vec![
+            workload_pod("web-c", true, &["app"]),
+            workload_pod("web-b", true, &["app"]),
+            workload_pod("web-a", false, &["app"]),
+            workload_pod("web-d", true, &["app"]),
+        ])
+    };
+    pods.answer(cx, &t, listed());
+    right_click(cx, &t, "web").await;
+    assert_eq!(
+        menu(cx, &t),
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"],
+        "several pods: no pod is named in the entry"
+    );
+    click_entry(cx, &t, 1);
+    assert_eq!(
+        submenu(cx, &t),
+        ["web-b (default)", "web-c", "web-d"],
+        "the ready pods by name"
+    );
+    // A pod with one container opens in it at once, once the pods were listed again.
+    click_submenu(cx, &t, 2);
+    assert_eq!(pods.waiting(), [Freshness::Current]);
+    pods.answer(cx, &t, listed());
+    assert_eq!(dock_tabs(cx, &t).0, ["Shell: web-c · app"]);
+
+    // A pod with several containers is a submenu of them.
+    right_click(cx, &t, "web").await;
+    click_entry(cx, &t, 1);
+    // The choice of a container goes through the registry, as the nested entry's click does
+    // (the harness cannot address a nested menu's rows).
+    press(cx, &t, "escape");
+    dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-b"}),
+    )
+    .unwrap();
+    pods.answer(cx, &t, listed());
+    assert_eq!(
+        dock_tabs(cx, &t).0,
+        ["Shell: web-c · app", "Shell: web-b · app"]
+    );
+
+    // A pod that is gone by the time the pods are listed again is refused, saying so.
+    dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-d"}),
+    )
+    .unwrap();
+    pods.answer(cx, &t, Ok(vec![workload_pod("web-c", true, &["app"])]));
+    assert_eq!(dock_tabs(cx, &t).0.len(), 2);
+    assert_eq!(
+        refusal(cx, &t).as_deref(),
+        Some("Can't open a shell: pod web-d is gone.")
+    );
+}
+
+// covers #251: Shift-F10 and the Menu key open the menu of the selected row, and focus and
+// Escape behave as with a right-click.
+#[gpui_kit::test]
+async fn keys_open_the_menu_of_the_selected_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    focused_pods(cx, &t).await;
+    assert!(!menu_open(cx, &t));
+    for key in ["shift-f10", "menu"] {
+        press(cx, &t, key);
+        assert!(menu_open(cx, &t), "{key} opens the menu");
+        assert_ne!(app_state(cx, &t).focus, Focus::List, "the menu has focus");
+        assert_eq!(
+            menu(cx, &t).first().map(String::as_str),
+            Some("Logs"),
+            "on the selected row"
+        );
+        press(cx, &t, "escape");
+        assert!(!menu_open(cx, &t));
+        assert_eq!(app_state(cx, &t).focus, Focus::List);
+    }
 }
