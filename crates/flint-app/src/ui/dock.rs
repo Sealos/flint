@@ -429,6 +429,19 @@ impl Dock {
         (kind && tab.item(cx).can_restart()).then_some(id)
     }
 
+    /// The copy number of a new tab for `key`: one more than the highest copy of the same
+    /// session open now, so two tabs never show the same title. Closing the highest copy frees
+    /// its number: the next one reuses it.
+    fn next_copy(&self, key: &TabKey, cx: &App) -> u32 {
+        1 + self
+            .tabs
+            .iter()
+            .filter(|t| &t.tab.item(cx).tab_key() == key)
+            .map(|t| t.copy)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Opens a new session built by `build`, on `cluster`, in a tab right after tab `id`, and
     /// shows it (Reconnect Logs, Restart Shell). The ended tab stays, with its lines or
     /// scrollback, until it is closed: starting again never discards output. Returns the new
@@ -443,14 +456,7 @@ impl Dock {
     ) -> Option<u64> {
         let ix = self.tabs.iter().position(|t| t.id == id)?;
         let tab = build(window, cx);
-        let key = tab.item(cx).tab_key();
-        let copy = 1 + self
-            .tabs
-            .iter()
-            .filter(|t| t.tab.item(cx).tab_key() == key)
-            .map(|t| t.copy)
-            .max()
-            .unwrap_or(0);
+        let copy = self.next_copy(&tab.item(cx).tab_key(), cx);
         let new = self.next_id;
         self.next_id += 1;
         let shown = tab_shown(&tab, cx);
@@ -484,7 +490,8 @@ impl Dock {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
-            &dock_model::copy_title(&item.tab_title(), tab.copy),
+            &item.tab_title(),
+            tab.copy,
             &self.label(&tab.cluster.context),
             &item.tab_status_text(),
         ))
@@ -639,6 +646,7 @@ impl Dock {
             return id;
         }
         let tab = build(window, cx);
+        let copy = self.next_copy(&tab.item(cx).tab_key(), cx);
         let id = self.next_id;
         self.next_id += 1;
         let shown = tab_shown(&tab, cx);
@@ -648,7 +656,7 @@ impl Dock {
             tab,
             cluster,
             repointed: false,
-            copy: 1,
+            copy,
             shown,
         });
         self.tab_added(self.tabs.len() - 1, cx);

@@ -751,23 +751,22 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
     }
 }
 
-/// Whether Reconnect can help a session in `state`: it ended, its pod is not deleted, and the
-/// server did not refuse it for good. A permission or credential error fails the same way again.
-pub fn reconnect_can_help(state: &LogState, pod: bool) -> bool {
+/// Whether a session in `state` can be opened again: it ended and its pod is not deleted.
+pub fn can_reconnect(state: &LogState) -> bool {
+    matches!(state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+}
+
+/// The label of the button that opens the session again. After a permission refusal it is "Try
+/// again" (it fails the same way until the permission is granted, but the tab is never a dead
+/// end); a sign-in problem and any other error keep "Reconnect".
+pub fn reconnect_label(state: &LogState, pod: bool) -> &'static str {
     match state {
-        LogState::Ended {
-            pod_deleted: true, ..
-        } => false,
         LogState::Ended {
             error: Some(error),
             hop,
             ..
-        } => !matches!(
-            explain(error, *hop, pod).short,
-            "no permission" | "credentials rejected"
-        ),
-        LogState::Ended { .. } => true,
-        _ => false,
+        } if explain(error, *hop, pod).short == "no permission" => "Try again",
+        _ => "Reconnect",
     }
 }
 
@@ -1621,36 +1620,30 @@ mod tests {
         assert_eq!(thousands(1_000), "1,000");
     }
 
-    // covers UP-40: Reconnect is offered where it can help, not on a refusal that repeats.
+    // covers UP-40: an ended tab can always be opened again; after a 403 the button says "Try
+    // again", after a 401 or any other error it says "Reconnect".
     #[test]
-    fn reconnect_is_not_offered_for_a_refusal() {
+    fn an_ended_tab_always_offers_a_way_out() {
         let ended = |error: Option<&str>, pod_deleted| LogState::Ended {
             hop: Default::default(),
             error: error.map(str::to_owned),
             pod_deleted,
         };
-        assert!(reconnect_can_help(&ended(None, false), true));
-        assert!(reconnect_can_help(&ended(Some("EOF"), false), true));
-        assert!(reconnect_can_help(
-            &ended(
-                Some("can't reach the API server: connection refused"),
-                false
-            ),
-            true
-        ));
-        assert!(!reconnect_can_help(&ended(None, true), true));
-        assert!(!reconnect_can_help(
-            &ended(Some("Forbidden: pods is forbidden"), false),
-            true
-        ));
-        assert!(!reconnect_can_help(
-            &ended(
-                Some("Unauthorized: the server rejected the credentials"),
-                false
-            ),
+        assert!(can_reconnect(&ended(None, false)));
+        assert!(can_reconnect(&ended(
+            Some("Forbidden: pods is forbidden"),
             false
-        ));
-        assert!(!reconnect_can_help(&LogState::Streaming, true));
+        )));
+        assert!(!can_reconnect(&ended(None, true)));
+        assert!(!can_reconnect(&LogState::Streaming));
+        let label = |error: Option<&str>| reconnect_label(&ended(error, false), true);
+        assert_eq!(label(Some("Forbidden: pods is forbidden")), "Try again");
+        assert_eq!(
+            label(Some("Unauthorized: the server rejected the credentials")),
+            "Reconnect"
+        );
+        assert_eq!(label(Some("EOF")), "Reconnect");
+        assert_eq!(label(None), "Reconnect");
     }
 
     // covers UP-40: a 403 or an unreachable server is said in plain words, once, with the
