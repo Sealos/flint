@@ -85,6 +85,14 @@ pub struct AddKubeconfigPath {
     pub path: String,
 }
 
+/// Copy a kubeconfig file's path to the clipboard (the sidebar's list of searched files).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = settings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyKubeconfigPath {
+    pub path: String,
+}
+
 /// Drop a kubeconfig file from the list in the Settings draft.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = settings, no_json)]
