@@ -8,6 +8,7 @@ mod activity;
 mod boundary;
 mod exact_markers;
 mod kubeconfig_files;
+mod pod_service_account;
 mod redaction;
 mod scope;
 mod support;

@@ -585,6 +585,19 @@ fn discovery_requests(server: &FakeApiServer) -> usize {
         .count()
 }
 
+/// The number of discovery requests once it has not changed for a second.
+async fn discovery_settled(server: &FakeApiServer) -> usize {
+    let mut seen = discovery_requests(server);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = discovery_requests(server);
+        if now == seen {
+            return seen;
+        }
+        seen = now;
+    }
+}
+
 // covers #210
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_connection_discovers_on_the_token_it_holds() {
@@ -619,19 +632,40 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
     })
     .await
     .unwrap();
-    // The ScaledObjects feed asks discovery once, on a new token like its other first reads,
-    // whether the cluster serves them; it does not, so it asks again only ten minutes later.
+    // Each add-on feed (KEDA, Karpenter, ...) asks discovery whether the cluster serves its kinds,
+    // on a new token like its other first reads; none is served, so each asks again only ten
+    // minutes later. How many ask is not this test's business: that each carried a token is.
     f.b.wait_for_request(WAIT, |request| request.path == "/apis")
         .await
         .unwrap();
     let runs = runs_once_settled(&f).await;
-    // Past discovery's first retries: each would need a new token.
+    let asked = discovery_settled(&f.b).await;
+    // Past kept discovery's first retries: each would need a new token, so none is sent.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        1,
-        "nothing was sent without a token, past the feed's own question"
+        asked,
+        "kept discovery sent a request"
+    );
+    let tokenless: Vec<_> =
+        f.b.requests()
+            .into_iter()
+            .filter(|request| matches!(request.path.as_str(), "/api" | "/apis"))
+            .filter(|request| {
+                !request
+                    .authorization
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("Bearer ") && value.len() > 7)
+            })
+            .map(|request| request.path)
+            .collect();
+    assert!(tokenless.is_empty(), "sent without a token: {tokenless:?}");
+    // Kept discovery starts at the core group, which no add-on feed asks for: on a token that
+    // is due it sends nothing at all, not even at startup before the quiet period above.
+    assert!(
+        f.b.requests().iter().all(|request| request.path != "/api"),
+        "kept discovery sent a request on a due token"
     );
     assert!(vouches_for_none(&f));
     assert_eq!(

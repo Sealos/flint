@@ -29,12 +29,22 @@ impl Workspace {
             .collect();
         let signed_out = self.signed_out_members(run, cx);
         let sign_in = self.member_sign_in(run, cx);
+        let waits = {
+            let model = self.model.read(cx);
+            run.members
+                .iter()
+                .filter_map(|m| {
+                    let wait = model.sign_in_waits_for(m.context())?;
+                    Some((m.context().to_owned(), wait))
+                })
+                .collect()
+        };
         let note = self.nav.update(cx, |nav, cx| {
             nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
         list.update(cx, |list, cx| {
-            list.set_signed_out(signed_out, sign_in, cx);
+            list.set_signed_out(signed_out, sign_in, waits, cx);
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
