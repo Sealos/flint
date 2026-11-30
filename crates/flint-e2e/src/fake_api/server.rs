@@ -89,6 +89,9 @@ pub struct Options {
     /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
+    /// A mutating admission webhook that takes this annotation out of every `PATCH` it would
+    /// store, dry runs included. None by default.
+    pub dropped_annotation: Option<&'static str>,
     /// A mutating admission webhook that puts back what is stored at this JSON pointer
     /// (`/spec`, `/spec/replicas`, `/metadata/annotations`) on every `PUT` that is not a dry
     /// run, of any kind. None by default.
@@ -118,6 +121,7 @@ impl Default for Options {
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
             restart_webhook: false,
+            dropped_annotation: None,
             revert_webhook: None,
             stamp_webhook: None,
             normalizes: false,
@@ -184,6 +188,8 @@ pub struct WriteRecord {
     pub status: Option<u16>,
     /// The connection it came on ([`RequestRecord::connection`]).
     pub connection: u64,
+    /// When it was recorded, to order writes that reached different servers.
+    pub arrived: std::time::Instant,
 }
 
 impl WriteRecord {
@@ -1029,6 +1035,7 @@ fn record_write(inner: &Inner, request: &RequestRecord, write: &writes::WriteReq
         body: write.body.clone(),
         status: None,
         connection: request.connection,
+        arrived: std::time::Instant::now(),
     });
     records.len() - 1
 }

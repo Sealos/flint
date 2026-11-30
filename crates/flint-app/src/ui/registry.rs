@@ -308,7 +308,14 @@ actions!(
         /// Ask what a drain of the selected node may evict, then review and confirm it.
         DrainNode,
         /// Open the report of the latest drain that ended.
-        ShowDrainReport
+        ShowDrainReport,
+        /// Stop the selected autoscaler scaling, after a review and a confirmation.
+        PauseAutoscaler,
+        /// Ask for a replica count to hold the selected autoscaler's workload at, then review
+        /// and confirm it.
+        HoldReplicas,
+        /// Let the selected autoscaler scale again, after a review and a confirmation.
+        ResumeAutoscaler
     ]
 );
 actions!(
@@ -3600,6 +3607,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ShowDrainReport>(
             "Show Drain Report",
             "Open what the latest drain did, also when it stopped early.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<PauseAutoscaler>(
+            "Pause Selected Autoscaler",
+            "Stop the selected KEDA ScaledObject scaling, at its current replicas, after a \
+             confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<HoldReplicas>(
+            "Hold Selected Autoscaler's Replicas",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
+             review and confirm it.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ResumeAutoscaler>(
+            "Resume Selected Autoscaler",
+            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
