@@ -395,10 +395,7 @@ impl Workspace {
                 };
                 this.open_view(&open, window, cx);
             }
-            NavEvent::OpenOverview => {
-                this.leave_home();
-                this.open_overview(window, cx)
-            }
+            NavEvent::OpenOverview => this.open_overview(window, cx),
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -1269,7 +1266,11 @@ impl Workspace {
                 && previous_cluster
                     .as_deref()
                     .is_some_and(|c| self.sets.member_disconnected(c));
-            if !self.sets.has_member(active.as_deref()) && !member_left {
+            // A cluster an alert click moved to after the person navigated is no one's choice:
+            // the open set stays until the selection is restored.
+            let stale_alert =
+                self.sets.is_open() && self.alert_click_cancelled(active.as_deref(), cx);
+            if !self.sets.has_member(active.as_deref()) && !member_left && !stale_alert {
                 self.close_list(cx);
             }
             // Its filter or YAML, if one had focus that has moved on (to a dock tab, say): focus
@@ -1309,6 +1310,10 @@ impl Workspace {
         self.refresh_set_kinds(cx);
         // An open switcher follows the active cluster and its discovery.
         self.refresh_switcher(cx);
+        // Nothing opens for a cluster a cancelled alert click moved to, over an open set.
+        if self.sets.is_open() && self.alert_click_cancelled(self.cluster.as_deref(), cx) {
+            return;
+        }
         if self.finish_cross_cluster_problem(moved, window, cx) {
             return;
         }
@@ -1443,6 +1448,30 @@ impl Workspace {
         self.ui_state.namespace_filter(cluster).to_vec()
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn show_alert_overview_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_alert_overview(false, window, cx);
+    }
+
+    /// Whether `cluster` is where an alert click moved the selection after the person had
+    /// navigated: the click is cancelled, and its answer asks for the earlier selection again.
+    fn alert_click_cancelled(&self, cluster: Option<&str>, cx: &App) -> bool {
+        let (Some(cluster), Some(center)) = (
+            cluster,
+            cx.try_global::<super::alert_center::Alerts>()
+                .map(|alerts| alerts.0.clone()),
+        ) else {
+            return false;
+        };
+        center
+            .read(cx)
+            .cancelled_activation_of(cluster, self.model.read(cx).navigation_epoch)
+    }
+
     /// Shows the overview an opened alert asked for, once this is its cluster. A move to another
     /// cluster first drops the request.
     fn show_alert_overview(&mut self, moved: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1461,7 +1490,9 @@ impl Workspace {
             center.update(cx, |center, _| center.clear_overview());
         }
         if here {
-            // Asked for by opening the alert: in front of Home too.
+            // Asked for by opening the alert: in front of Home too, and a problem click waiting
+            // on this cluster is over.
+            self.navigated(cx);
             self.leave_home();
             self.open_dashboard(window, cx);
         }
@@ -1563,6 +1594,7 @@ impl Workspace {
             );
             return;
         };
+        self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
             list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
@@ -2988,12 +3020,12 @@ impl Workspace {
 
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.navigated();
         // A key reaches this without the registry's guard.
         if self.main_panes(cx) != MainPanes::DetailAlone {
             cx.propagate();
             return;
         }
+        self.navigated(cx);
         self.list_in_front = true;
         if let Some(list) = &self.list {
             let focus = list.read(cx).focus_handle().clone();
