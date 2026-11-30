@@ -27,6 +27,18 @@ use crate::keep_watching::{KeepWatching, PluginConsent, SignIn};
 /// one that starts later runs nothing, and the cluster asks for a sign-in again.
 const SIGN_IN_WINDOW: Duration = Duration::from_secs(60);
 
+/// A click made at `clicked`, as the sign-in window counts it, while that window is still open:
+/// never later than now, so a click can't stretch it. `None` once it is [`SIGN_IN_WINDOW`] old.
+fn click_in_time(clicked: Instant) -> Option<Instant> {
+    let asked = clicked.min(Instant::now());
+    (asked.elapsed() < SIGN_IN_WINDOW).then_some(asked)
+}
+
+/// The refusal of a click [`click_in_time`] no longer counts.
+fn click_too_old(id: &str) -> String {
+    format!("\"{id}\": that Sign in was clicked too long ago. Sign in again.")
+}
+
 /// A sign-in the person asked for, until the member's next attempt takes it.
 pub(super) struct PendingSignIn {
     /// Sealed over the plugin definition the view showed, and the program it ran then.
@@ -34,23 +46,28 @@ pub(super) struct PendingSignIn {
     /// The context's whole definition when asked.
     fingerprint: Option<u64>,
     server: ServerIdentity,
-    asked: Instant,
+    /// The click's instant: the sign-in window runs from here.
+    pub(super) asked: Instant,
 }
 
 impl ClusterManager {
     /// Signs member `member` in once, now, if it waits for a sign-in and is still exactly what
     /// the view showed: the member admitted to the open set, on the definition `definition` and,
     /// for an exec plugin, the plugin definition `shown`, both as its
-    /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. Anything else is
-    /// refused and runs nothing.
+    /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. The sign-in window runs
+    /// from `clicked`, the click's instant. Anything else is refused and runs nothing.
     pub(super) fn sign_in_member(
         &mut self,
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
+        clicked: Instant,
     ) -> Result<(), String> {
         let id = member.context();
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
+        let Some(asked) = click_in_time(clicked) else {
+            return Err(click_too_old(id));
+        };
         if let Some(why) = self.member_changed(member) {
             return Err(why);
         }
@@ -82,7 +99,7 @@ impl ClusterManager {
                         consent: Arc::new(consent),
                         fingerprint,
                         server: ServerIdentity::new(member.server()),
-                        asked: Instant::now(),
+                        asked,
                     },
                 );
             }
@@ -150,8 +167,9 @@ impl ClusterManager {
     /// [`KeepWatchView`](crate::keep_watching::KeepWatchView) names them. Its kept connection
     /// starts at once, with access for that one start of the plugin
     /// ([`Self::start_kept_once`]). `revoked` is the count of `id`'s ended grants at the click:
-    /// a stop or disconnect since refuses it. Anything else is refused and runs nothing. A
-    /// member of the open set signs in from the set view ([`Self::sign_in_member`]).
+    /// a stop or disconnect since refuses it. The sign-in window runs from `clicked`, the click's
+    /// instant. Anything else is refused and runs nothing. A member of the open set signs in from
+    /// the set view ([`Self::sign_in_member`]).
     pub(super) fn sign_in_watched(
         &mut self,
         id: &str,
@@ -159,8 +177,12 @@ impl ClusterManager {
         definition: Option<u64>,
         shown: Option<u64>,
         revoked: u64,
+        clicked: Instant,
     ) -> Result<(), String> {
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
+        let Some(asked) = click_in_time(clicked) else {
+            return Err(click_too_old(id));
+        };
         let Some(slot) = self.cluster(id) else {
             return Err(format!("cluster \"{id}\" no longer exists"));
         };
@@ -217,7 +239,7 @@ impl ClusterManager {
             }
             SignIn::Unknown => return Err(format!("\"{id}\" has a user Flint can't read.")),
         };
-        if !self.start_kept_once(id, consent, Instant::now(), revoked) {
+        if !self.start_kept_once(id, consent, asked, revoked) {
             return Err(format!("\"{id}\" can't sign in now."));
         }
         Ok(())

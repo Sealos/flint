@@ -84,16 +84,31 @@ pub(super) struct CardSignIn {
     pub shown: Option<u64>,
 }
 
-/// The Sign in of a watched cluster's card, if it offers one: only for a cluster that needs a
+/// The route a card is drawn for: the cluster's server with its proxy as the kubeconfig names
+/// them now, and as Keep Watching was turned on for them (`grant_server` and the watched entry).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CardRoute<'a> {
+    pub now: Option<&'a str>,
+    pub kept: Option<&'a str>,
+}
+
+/// Why a card's Sign in is disabled when its cluster's route changed since Keep Watching was
+/// turned on: the core refuses such a click, so the card does not offer it.
+pub(super) const ROUTE_CHANGED: &str =
+    "Its server or proxy changed since Keep Watching was turned on. Turn Keep Watching on again.";
+
+/// The Sign in of a watched cluster's card, if it shows one: only for a cluster that needs a
 /// sign-in through an exec plugin and does not sign in `elsewhere`: the selected cluster signs
 /// in as the selected cluster, and a member of the open set from the set view. One signing in
-/// through an auth provider keeps "select the cluster to sign in".
+/// through an auth provider keeps "select the cluster to sign in". A cluster whose `route`
+/// changed since Keep Watching was turned on gets a disabled one, with why.
 pub(super) fn card_sign_in(
     cluster: &str,
     view: Option<&KeepWatchView>,
     server: Option<&str>,
+    route: CardRoute<'_>,
     elsewhere: bool,
-) -> Option<CardSignIn> {
+) -> Option<Result<CardSignIn, &'static str>> {
     let view = view?;
     let waiting = matches!(
         view.status,
@@ -102,12 +117,18 @@ pub(super) fn card_sign_in(
     let plugin = matches!(view.sign_in, BackgroundSignIn::Off | BackgroundSignIn::On);
     let server = server.filter(|server| !server.is_empty())?;
     let drawn = view.shown_sign_in.is_some() && view.definition.is_some();
-    (waiting && plugin && drawn && !elsewhere).then(|| CardSignIn {
+    if !(waiting && plugin && drawn && !elsewhere) {
+        return None;
+    }
+    if route.now.is_none() || route.now != route.kept {
+        return Some(Err(ROUTE_CHANGED));
+    }
+    Some(Ok(CardSignIn {
         cluster: cluster.to_owned(),
         server: server.to_owned(),
         definition: view.definition,
         shown: view.shown_sign_in,
-    })
+    }))
 }
 
 /// Runs a card's Sign in.
@@ -234,7 +255,8 @@ pub(super) struct WatchedCard<'a> {
     pub status: KeepWatching,
     /// Its card once read; until then its name and state stand in.
     pub card: Option<&'a HomeCard>,
-    pub sign_in: Option<CardSignIn>,
+    /// Its Sign in, or why it is disabled.
+    pub sign_in: Option<Result<CardSignIn, &'static str>>,
 }
 
 /// What the home screen draws.
@@ -286,6 +308,16 @@ fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Bu
         cx.stop_propagation();
         on_sign_in(target.clone(), cx);
     })
+}
+
+/// A card's Sign in that can't be used now, saying why ([`card_sign_in`]).
+fn disabled_sign_in_button(cluster: &str, why: &'static str) -> Button {
+    Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
+        .xsmall()
+        .outline()
+        .label("Sign in")
+        .disabled(true)
+        .tooltip(why)
 }
 
 fn render_watched(
@@ -371,8 +403,9 @@ fn render_watched(
                     h_flex()
                         .flex_none()
                         .gap_1()
-                        .when_some(sign_in.as_ref(), |el, target| {
-                            el.child(sign_in_button(target, shown, on_sign_in))
+                        .when_some(sign_in.as_ref(), |el, sign_in| match sign_in {
+                            Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
+                            Err(why) => el.child(disabled_sign_in_button(cluster, why)),
                         })
                         .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
                 ),
@@ -549,8 +582,8 @@ mod tests {
 
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
-        CardSignIn, HomeCard, HomeRead, blocked_reason, build, card_sign_in, keep_button, plan,
-        status_word,
+        CardRoute, CardSignIn, HomeCard, HomeRead, ROUTE_CHANGED, blocked_reason, build,
+        card_sign_in, keep_button, plan, status_word,
     };
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
@@ -675,7 +708,13 @@ mod tests {
         plugin.sign_in = BackgroundSignIn::Off;
         plugin.shown_sign_in = Some(9);
         let server = Some("https://127.0.0.1:6443");
-        let target = card_sign_in("eks", Some(&plugin), server, false).expect("offered");
+        let route = CardRoute {
+            now: server,
+            kept: server,
+        };
+        let target = card_sign_in("eks", Some(&plugin), server, route, false)
+            .expect("shown")
+            .expect("offered");
         assert_eq!(
             target,
             CardSignIn {
@@ -686,20 +725,37 @@ mod tests {
             }
         );
         // Signed in elsewhere, no server, or not drawn with a plugin definition: nothing.
-        assert!(card_sign_in("eks", Some(&plugin), server, true).is_none());
-        assert!(card_sign_in("eks", Some(&plugin), None, false).is_none());
-        assert!(card_sign_in("eks", Some(&plugin), Some(""), false).is_none());
-        assert!(card_sign_in("eks", None, server, false).is_none());
+        assert!(card_sign_in("eks", Some(&plugin), server, route, true).is_none());
+        assert!(card_sign_in("eks", Some(&plugin), None, route, false).is_none());
+        assert!(card_sign_in("eks", Some(&plugin), Some(""), route, false).is_none());
+        assert!(card_sign_in("eks", None, server, route, false).is_none());
         let mut unnamed = plugin.clone();
         unnamed.shown_sign_in = None;
-        assert!(card_sign_in("eks", Some(&unnamed), server, false).is_none());
+        assert!(card_sign_in("eks", Some(&unnamed), server, route, false).is_none());
         // An auth provider keeps "select the cluster"; a watching card needs nothing.
         let mut provider = plugin.clone();
         provider.sign_in = BackgroundSignIn::Unavailable;
-        assert!(card_sign_in("eks", Some(&provider), server, false).is_none());
-        let mut watching = plugin;
+        assert!(card_sign_in("eks", Some(&provider), server, route, false).is_none());
+        let mut watching = plugin.clone();
         watching.status = KeepWatching::Watching;
-        assert!(card_sign_in("eks", Some(&watching), server, false).is_none());
+        assert!(card_sign_in("eks", Some(&watching), server, route, false).is_none());
+        // A route changed since Keep Watching was turned on: disabled, saying why.
+        let moved = CardRoute {
+            now: Some("https://127.0.0.1:6443"),
+            kept: Some("https://127.0.0.1:6444"),
+        };
+        assert_eq!(
+            card_sign_in("eks", Some(&plugin), server, moved, false),
+            Some(Err(ROUTE_CHANGED))
+        );
+        let unkept = CardRoute {
+            kept: None,
+            ..route
+        };
+        assert_eq!(
+            card_sign_in("eks", Some(&plugin), server, unkept, false),
+            Some(Err(ROUTE_CHANGED))
+        );
     }
 
     #[test]

@@ -28,7 +28,14 @@ async fn waiting_dev(plugin: &FakePlugin, config_dir: std::path::PathBuf) -> Clu
 fn click(manager: &mut ClusterManager) -> Result<(), String> {
     let view = manager.keep_watching_views()["dev"].clone();
     let revoked = revoked(manager);
-    manager.sign_in_watched("dev", SERVER, view.definition, view.shown_sign_in, revoked)
+    manager.sign_in_watched(
+        "dev",
+        SERVER,
+        view.definition,
+        view.shown_sign_in,
+        revoked,
+        Instant::now(),
+    )
 }
 
 /// How many times `dev`'s grant was ended, as the handle reads it at a click.
@@ -124,21 +131,61 @@ async fn a_stale_card_click_is_refused() {
     let r = revoked(&manager);
 
     let refused = [
-        manager.sign_in_watched("dev", SERVER, Some(definition), Some(shown ^ 1), r),
-        manager.sign_in_watched("dev", SERVER, Some(definition ^ 1), Some(shown), r),
-        manager.sign_in_watched("dev", SERVER, Some(definition), None, r),
+        manager.sign_in_watched(
+            "dev",
+            SERVER,
+            Some(definition),
+            Some(shown ^ 1),
+            r,
+            Instant::now(),
+        ),
+        manager.sign_in_watched(
+            "dev",
+            SERVER,
+            Some(definition ^ 1),
+            Some(shown),
+            r,
+            Instant::now(),
+        ),
+        manager.sign_in_watched("dev", SERVER, Some(definition), None, r, Instant::now()),
         manager.sign_in_watched(
             "dev",
             "http://127.0.0.1:2",
             Some(definition),
             Some(shown),
             r,
+            Instant::now(),
         ),
     ];
 
     for refused in refused {
         assert!(refused.unwrap_err().contains("changed"));
     }
+    assert!(!manager.keep.has_feed("dev"));
+    nothing_starts(&plugin).await;
+}
+
+// The sign-in window runs from the click, not from when the core reads it: a click that waited
+// past the window before reaching the core is refused, and nothing runs.
+#[tokio::test]
+async fn a_click_older_than_the_window_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let r = revoked(&manager);
+    let clicked = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+
+    let refused = manager.sign_in_watched(
+        "dev",
+        SERVER,
+        view.definition,
+        view.shown_sign_in,
+        r,
+        clicked,
+    );
+
+    assert!(refused.unwrap_err().contains("too long ago"));
     assert!(!manager.keep.has_feed("dev"));
     nothing_starts(&plugin).await;
 }
@@ -255,8 +302,14 @@ async fn a_stop_after_the_click_wins() {
     let at_click = revoked(&manager);
 
     manager.kept_grants().revoke("dev");
-    let refused =
-        manager.sign_in_watched("dev", SERVER, view.definition, view.shown_sign_in, at_click);
+    let refused = manager.sign_in_watched(
+        "dev",
+        SERVER,
+        view.definition,
+        view.shown_sign_in,
+        at_click,
+        Instant::now(),
+    );
     assert!(
         refused.unwrap_err().contains("stopped"),
         "queued behind the stop"

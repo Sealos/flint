@@ -1325,6 +1325,7 @@ impl Workspace {
             &target.member,
             target.definition,
             target.shown,
+            std::time::Instant::now(),
         );
         self.sets.error = None;
         cx.spawn(async move |ws, cx| {

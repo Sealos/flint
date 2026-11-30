@@ -498,6 +498,8 @@ pub struct HomeCardState {
     pub version: Option<String>,
     /// Whether it offers a Sign in that runs its sign-in command once.
     pub sign_in: bool,
+    /// Why its Sign in is shown disabled, if so.
+    pub sign_in_disabled: Option<&'static str>,
 }
 
 /// A cluster not kept watching, in the home screen's list.
