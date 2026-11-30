@@ -4181,7 +4181,7 @@ mod tests {
         );
     }
 
-    // covers UP-136: Settings saves keep watching per context and server, reloads it, and a
+    // covers UP-137: Settings saves keep watching per context and server, reloads it, and a
     // save past the cap is refused whole.
     #[test]
     fn keep_watching_is_saved_reloaded_and_capped() {

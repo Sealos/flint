@@ -115,7 +115,7 @@ fn alpha_watched(server: &str) -> String {
     format!("[[watched_clusters]]\ncontext = \"kind-alpha\"\nserver = \"{server}\"\n")
 }
 
-// covers UP-136: the column shows the saved value, an edit waits in the draft, and Save writes
+// covers UP-137: the column shows the saved value, an edit waits in the draft, and Save writes
 // it, per context and server; turning one off saves its removal.
 #[gpui_kit::test]
 async fn the_keep_watching_column_shows_edits_and_saves(cx: &mut TestAppContext) {
@@ -175,7 +175,7 @@ async fn the_keep_watching_column_shows_edits_and_saves(cx: &mut TestAppContext)
     assert!(t.settings_toml().contains("kind-beta"));
 }
 
-// covers UP-136: Revert drops a Keep watching edit, and Reset leaves Keep watching as it is.
+// covers UP-137: Revert drops a Keep watching edit, and Reset leaves Keep watching as it is.
 #[gpui_kit::test]
 async fn revert_drops_a_keep_watching_edit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -201,7 +201,7 @@ async fn revert_drops_a_keep_watching_edit(cx: &mut TestAppContext) {
     );
 }
 
-// covers UP-136: a Save that would pass the cap is refused whole, with the toggle's words, and
+// covers UP-137: a Save that would pass the cap is refused whole, with the toggle's words, and
 // the edit stays in the draft.
 #[gpui_kit::test]
 async fn a_save_past_the_cap_is_refused(cx: &mut TestAppContext) {
@@ -231,7 +231,7 @@ async fn a_save_past_the_cap_is_refused(cx: &mut TestAppContext) {
     assert_eq!(t.settings_toml(), before, "nothing of the save is written");
 }
 
-// covers UP-136: a cluster whose sign-in runs a command shows the background sign-in switch
+// covers UP-137: a cluster whose sign-in runs a command shows the background sign-in switch
 // when turned on, and a Save without it leaves the cluster off and says why. Nothing runs.
 #[gpui_kit::test]
 async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
@@ -279,7 +279,7 @@ async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
     assert!(!state(cx, &t).settings.dirty);
 }
 
-// covers UP-136: with its switch on, a Save keeps the cluster watched and hands the consent to
+// covers UP-137: with its switch on, a Save keeps the cluster watched and hands the consent to
 // the core as the overview's switch does. Builds with the automation channel refuse that click.
 #[cfg(not(feature = "automation"))]
 #[gpui_kit::test]

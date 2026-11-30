@@ -43,7 +43,7 @@ fn off(id: &str) -> SettingsWrite {
     }
 }
 
-// covers UP-136: a save turns watching on and off as the toggle does. A cluster whose sign-in
+// covers UP-137: a save turns watching on and off as the toggle does. A cluster whose sign-in
 // runs a command is saved on but runs nothing: it waits for its background sign-in toggle.
 #[tokio::test]
 async fn a_settings_save_turns_keep_watching_on_and_off() {
@@ -121,7 +121,7 @@ async fn a_settings_save_over_a_changed_definition_is_refused() {
     assert!(manager.settings.watched_cluster("other").is_none());
 }
 
-// covers UP-136: past the cap a save is refused with the toggle's words; turning one off in the
+// covers UP-137: past the cap a save is refused with the toggle's words; turning one off in the
 // same save makes room.
 #[tokio::test]
 async fn a_settings_save_keeps_the_cap() {
