@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::super::super::list::{CountedObjects, ObjectFilter};
+use super::super::super::registry;
 use super::super::super::support_tests::{TestWorkspace, WAIT, objects, open_workspace};
 use super::super::feed::{FeedId, ProblemList, ProblemLists};
 use super::super::{METRICS_WAITING, NO_VALUE, ProblemTile, category_label};
@@ -756,4 +757,207 @@ async fn closing_the_set_closes_its_dashboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!dashboard_open(cx, &t));
     assert!(!t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()));
+}
+
+fn click_waiting(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.begin_problem_for_test("kind-beta", window, cx)
+        });
+    })
+    .unwrap();
+    assert!(waiting(cx, t), "the click is waiting");
+}
+
+fn waiting(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    t.workspace
+        .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+}
+
+// Every way out of the dashboard ends a problem click that was waiting for its cluster.
+#[gpui_kit::test]
+async fn showing_the_list_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch("cluster_sets::ShowClusterSetList", Value::Null, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn opening_a_member_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch(OPEN_MEMBER, json!({ "cluster": "kind-beta" }), window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn opening_a_set_problem_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch(
+            OPEN_PROBLEM,
+            json!({ "category": "failing_pods", "cluster": "kind-beta" }),
+            window,
+            cx,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn a_dashboard_link_that_opens_nothing_keeps_a_waiting_problem_click(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    // A card of a cluster that is not a member: refused, and nothing opens.
+    let _ = cx
+        .update_window(t.window, |_, window, cx| {
+            registry::dispatch(OPEN_MEMBER, json!({ "cluster": "no-such" }), window, cx)
+        })
+        .unwrap();
+    assert!(waiting(cx, &t));
+}
+
+/// A card of `kind-beta` with one crash-looping pod per name in `pods`.
+fn crashing_card(pods: &[&str]) -> SetCard {
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemReason, ProblemSubject};
+    let mut card = card_with(
+        "kind-beta",
+        CardState::Live,
+        Some(pods.len() as u32),
+        "beta",
+    );
+    card.problems = Some(
+        pods.iter()
+            .map(|pod| Problem {
+                id: ProblemId {
+                    cluster: "kind-beta".into(),
+                    kind: ProblemKind::CrashLoop,
+                    subject: ProblemSubject::Container {
+                        namespace: "demo".into(),
+                        pod: (*pod).into(),
+                        pod_uid: None,
+                        container: "app".into(),
+                    },
+                },
+                owner: None,
+                owner_known: true,
+                reason: Some(ProblemReason::CrashLoopBackOff),
+                since: Some(Timestamp::from_second(1_000).unwrap()),
+            })
+            .collect(),
+    );
+    card
+}
+
+fn show_pods(cx: &mut TestAppContext, view: &Entity<SetDashboardView>, pods: &[&str]) {
+    view.update(cx, |view, cx| {
+        view.set_model(assemble(vec![crashing_card(pods)]), cx)
+    });
+    cx.run_until_parked();
+}
+
+fn render_frame(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+// A problem row that held focus went with a rebuild: focus falls back to the dashboard.
+#[gpui_kit::test]
+async fn focus_falls_back_to_the_dashboard_when_its_row_goes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    show_pods(cx, &view, &["api", "web"]);
+    let row = view.read_with(cx, |view, _| view.model.problems.handle_for_test(0));
+    cx.update_window(t.window, |_, window, cx| window.focus(&row, cx))
+        .unwrap();
+    render_frame(cx, &t);
+    // Rows run worst first, then by name: the first is `api`. It goes.
+    show_pods(cx, &view, &["web"]);
+    render_frame(cx, &t);
+    render_frame(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(view.read(cx).focus.contains_focused(window, cx));
+    })
+    .unwrap();
+}
+
+// Focus the person moved elsewhere is not taken back when a row they were not on goes.
+#[gpui_kit::test]
+async fn a_rebuild_does_not_take_focus_from_elsewhere(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    show_pods(cx, &view, &["api", "web"]);
+    let row = view.read_with(cx, |view, _| view.model.problems.handle_for_test(0));
+    cx.update_window(t.window, |_, window, cx| window.focus(&row, cx))
+        .unwrap();
+    render_frame(cx, &t);
+    // The person moves on to the sidebar, and the row goes before the next frame.
+    let elsewhere = t
+        .workspace
+        .read_with(cx, |ws, _| ws.sidebar_focus_for_test());
+    cx.update_window(t.window, |_, window, cx| window.focus(&elsewhere, cx))
+        .unwrap();
+    show_pods(cx, &view, &["web"]);
+    for _ in 0..4 {
+        render_frame(cx, &t);
+    }
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(!view.read(cx).focus.contains_focused(window, cx));
+    })
+    .unwrap();
+}
+
+// Opening another kind of the set from a problem count ends a waiting click.
+#[gpui_kit::test]
+async fn opening_a_set_problem_of_another_kind_ends_a_waiting_problem_click(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    view.update(cx, |view, _| {
+        let test = view.test_feeds.as_mut().unwrap();
+        test.lists.insert(
+            "kind-beta".to_owned(),
+            short_lists("deployments", "uid-web"),
+        );
+    });
+    click_waiting(cx, &t);
+    t.dispatch(
+        cx,
+        OPEN_PROBLEM,
+        json!({ "category": "short_workloads", "cluster": "kind-beta", "kind": "deployments" }),
+    )
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+// Back to a set overview kept open under Home ends a click waiting from Home.
+#[gpui_kit::test]
+async fn returning_to_the_set_overview_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    click_waiting(cx, &t);
+    t.dispatch(cx, "workspace::OpenClusterOverview", Value::Null)
+        .unwrap();
+    assert!(!waiting(cx, &t));
 }

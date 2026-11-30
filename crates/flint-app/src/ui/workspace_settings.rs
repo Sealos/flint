@@ -176,6 +176,7 @@ impl Workspace {
         if confirm::any_open(window, cx) {
             return;
         }
+        self.navigated(cx);
         self.settings_page.open = true;
         self.settings_page.cursor = None;
         self.ensure_settings_inputs(window, cx);

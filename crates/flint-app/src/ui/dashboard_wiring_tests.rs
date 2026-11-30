@@ -11,7 +11,7 @@ use flint_core::problems::{
 };
 use flint_core::{ClusterDiscovery, ConnectionState, Event, ObjectDetail, ServerVersion};
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{Entity, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -304,6 +304,31 @@ async fn a_read_of_a_stopped_feed_is_not_shown_or_opened(cx: &mut TestAppContext
         assert_eq!(failing(view), None);
         assert!(view.problem_list(ProblemCategory::FailingPods).is_none());
     });
+}
+
+// A tile opening a list is a navigation: a problem click still waiting from Home is over.
+#[gpui_kit::test]
+async fn opening_a_tile_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = open_held(cx, &t).await;
+    show_failing_pods(cx, &view, &[("prod", "api", "uid-api")]);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.begin_problem_for_test("kind-beta", window, cx)
+        });
+    })
+    .unwrap();
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+    );
+    t.dispatch(cx, OPEN_LIST, json!({"category": "failing_pods"}))
+        .unwrap();
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+    );
 }
 
 #[gpui_kit::test]
