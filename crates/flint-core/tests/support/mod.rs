@@ -6,8 +6,33 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flint_core::handle::{ConnectionState, CoreConfig, CoreHandle, Event};
 use flint_core::{Settings, cluster, kubeconfig};
+use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
+use kube::api::{Api, DeleteParams, PostParams};
 use kube::config::{Kubeconfig, NamedContext};
+
+/// Creates the namespace a test works in.
+#[allow(dead_code, reason = "not every cluster test creates its own namespace")]
+pub(super) async fn create_namespace(client: &Client, namespace: &str) {
+    let namespaces: Api<Namespace> = Api::all(client.clone());
+    let ns = serde_json::from_value(serde_json::json!({"metadata": {"name": namespace}})).unwrap();
+    namespaces
+        .create(&PostParams::default(), &ns)
+        .await
+        .unwrap();
+}
+
+/// Deletes a namespace a test made, ignoring a failure so cleanup never hides the test's own.
+#[allow(dead_code, reason = "not every cluster test creates its own namespace")]
+pub(super) async fn delete_namespace(client: &Client, namespace: &str) {
+    let namespaces: Api<Namespace> = Api::all(client.clone());
+    if let Err(e) = namespaces
+        .delete(namespace, &DeleteParams::background().grace_period(0))
+        .await
+    {
+        eprintln!("warning: namespace {namespace} was not deleted: {e}");
+    }
+}
 
 pub(super) fn test_kubeconfig() -> PathBuf {
     match std::env::var_os("FLINT_TEST_KUBECONFIG") {
@@ -19,6 +44,7 @@ pub(super) fn test_kubeconfig() -> PathBuf {
 /// Copies the dev kubeconfig and adds a second context for the same cluster. With an explicit
 /// alias, the current context is preserved. Otherwise the first context is selected and its
 /// name gets a `-second` suffix for the copy. Returns the path and both context names.
+#[allow(dead_code, reason = "not every cluster test needs a second context")]
 pub(super) fn two_context_kubeconfig(dir: &Path, alias: Option<&str>) -> (PathBuf, String, String) {
     let mut config = Kubeconfig::read_from(test_kubeconfig()).unwrap();
     let first = config.contexts[0].clone();
