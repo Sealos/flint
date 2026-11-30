@@ -266,6 +266,8 @@ fn up_50_inline_validation() -> Result<()> {
         },
     )?;
     app.wait_for("/detail/edit_problems", Equals(json!([])))?;
+    // Typing is judged by what arrives from here: the pane opened and read the schema above.
+    let typed_from = fake.arrivals().len();
 
     // A wrong type, on its value, in the schema's words and never the typed value.
     app.press_key("secondary-down")?;
@@ -306,14 +308,21 @@ fn up_50_inline_validation() -> Result<()> {
         Any(json!({"severity": "warning", "line": line})),
     )?;
 
-    // Typing wrote nothing and read only by GET.
+    // Typing wrote nothing and read only by GET. The pane's permission checks for its actions
+    // (SelfSubjectAccessReviews) run on their own timer while it is open, whatever is typed;
+    // every other method is refused.
     assert!(fake.writes().is_empty(), "{:?}", fake.writes());
-    let sent: Vec<_> = fake
-        .requests()
-        .into_iter()
-        .filter(|r| r.method != Method::GET)
+    let sent: Vec<String> = fake.arrivals()[typed_from..]
+        .iter()
+        .filter(|r| r.method != Method::GET && !is_access_review(r))
+        .map(|r| format!("{} {}", r.method, r.path))
         .collect();
     assert!(sent.is_empty(), "{sent:?}");
+    let schema_reads = fake.arrivals()[typed_from..]
+        .iter()
+        .filter(|r| r.path.starts_with("/openapi/"))
+        .count();
+    assert_eq!(schema_reads, 0, "the schema is read once per edit");
 
     // Advisory: Review is not held back, and it asks the server by a dry run alone.
     app.dispatch("detail::ReviewYamlEdit", Value::Null)?;
@@ -329,6 +338,12 @@ fn up_50_inline_validation() -> Result<()> {
     app.quit()?;
     assert!(real(fake).is_empty(), "{:?}", real(fake));
     Ok(())
+}
+
+/// A permission check: a `POST` of a `SelfSubjectAccessReview`, which reads and changes nothing.
+fn is_access_review(request: &RequestRecord) -> bool {
+    request.method == Method::POST
+        && request.path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
 }
 
 // covers UP-51: a webhook refusing the dry run or the write is shown in the editor, keeps the

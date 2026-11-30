@@ -17,9 +17,14 @@ use crate::yaml_schema::{Anchor, ObjectSchemas, Seg};
 pub enum Severity {
     /// The text does not parse: a review will fail.
     Error,
-    /// The schema disagrees. The server decides, so a review still runs.
+    /// The schema disagrees, or the text parses but is stricter YAML than this check reads
+    /// (a duplicate key, a number as a key). The server decides, so a review still runs.
     Warning,
 }
+
+/// How deep the text's nodes are indexed; a deeper node is walked over without recursion and
+/// underlined at its nearest indexed parent.
+const MAX_NESTING: usize = 128;
 
 /// One problem, at a place in the text. Lines and columns count from 0, in characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,22 +36,51 @@ pub struct Problem {
     pub message: String,
 }
 
-/// The problems in `yaml`: its first syntax error, or else what `schemas` find in the object.
-/// With no schema (the cluster's could not be read, or the object's kind is not in it) only the
-/// syntax is checked.
+/// The stack a check runs on. Deserializing a deeply nested object recurses per level (up to the
+/// deserializer's depth budget of 64, at tens of KiB a level in a debug build), more than a
+/// background pool thread's 512 KiB holds.
+pub const STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// [`check`] of the text `text` makes, both on a thread of its own with [`STACK_BYTES`] of stack,
+/// so neither the caller's thread nor its stack carry the work. No problems if the thread cannot
+/// start: the check is advisory.
+pub fn check_on_own_thread(
+    text: impl FnOnce() -> String + Send + 'static,
+    schemas: Option<std::sync::Arc<ObjectSchemas>>,
+) -> impl Future<Output = Vec<Problem>> + Send + 'static {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let started = std::thread::Builder::new()
+        .name("yaml-check".to_owned())
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            // A receiver dropped meanwhile (the text changed again) just discards the answer.
+            let _ = tx.send(check(&text(), schemas.as_deref()));
+        });
+    if let Err(why) = &started {
+        tracing::debug!("cannot start the YAML check: {why}");
+    }
+    async move { rx.await.unwrap_or_default() }
+}
+
+/// The problems in `yaml`, earliest first: its first syntax error, or else what `schemas` find
+/// in the object. With no schema (the cluster's could not be read, or the object's kind is not in
+/// it) only the syntax is checked.
 pub fn check(yaml: &str, schemas: Option<&ObjectSchemas>) -> Vec<Problem> {
     let index = match Index::build(yaml) {
         Ok(index) => index,
         Err(problem) => return vec![problem],
     };
-    let object = match serde_saphyr::from_str::<Value>(yaml) {
+    // The text parses. What the deserializer still refuses (a duplicate key, a number as a
+    // key, more than one document, an alias expanding past its budget) the server may take,
+    // so it is a warning, and the schema is not checked.
+    let object = match serde_saphyr::from_str_with_options::<Value>(yaml, deserializer_options()) {
         Ok(object) => object,
         Err(error) => return vec![parse_problem(yaml, &error)],
     };
     let Some(schemas) = schemas else {
         return Vec::new();
     };
-    schemas
+    let mut problems: Vec<Problem> = schemas
         .check(&object)
         .into_iter()
         .map(|issue| {
@@ -59,10 +93,12 @@ pub fn check(yaml: &str, schemas: Option<&ObjectSchemas>) -> Vec<Problem> {
                 message: issue.message,
             }
         })
-        .collect()
+        .collect();
+    problems.sort_by_key(|p| (p.line, p.start));
+    problems
 }
 
-/// A problem from the deserializer: duplicate keys and the like, which parse as events.
+/// A problem from the deserializer, in text that parses: a warning.
 fn parse_problem(yaml: &str, error: &serde_saphyr::Error) -> Problem {
     let (line, column) = error.location().map_or((0, 0), |at| {
         (
@@ -75,17 +111,47 @@ fn parse_problem(yaml: &str, error: &serde_saphyr::Error) -> Problem {
         line: spot.line,
         start: spot.start,
         end: spot.end,
-        severity: Severity::Error,
-        message: first_line(&error.to_string()),
+        severity: Severity::Warning,
+        message: deserializer_message(error),
     }
 }
 
-/// The first line of a message, without the location the line and column already give.
-fn first_line(message: &str) -> String {
-    let line = message.lines().next().unwrap_or(message).trim();
-    let line = line.split(" at line ").next().unwrap_or(line);
-    let line = line.strip_prefix("error: ").unwrap_or(line);
-    line.trim_end_matches(':').trim().to_owned()
+/// What the deserializer refused, in the editor's words for the common cases, else its own
+/// first line without the location the line and column already give.
+fn deserializer_message(error: &serde_saphyr::Error) -> String {
+    use serde_saphyr::Error;
+    match error {
+        Error::DuplicateMappingKey { .. } => {
+            "this key is already in the mapping; the server may keep only one of them".to_owned()
+        }
+        Error::MultipleDocuments { .. } => "a second document: the edit is one object".to_owned(),
+        Error::Budget { .. } => "too large to check here (aliases expand too far)".to_owned(),
+        other => {
+            let message = other.to_string();
+            let line = message.lines().next().unwrap_or(&message).trim();
+            let line = line.split(" at line ").next().unwrap_or(line);
+            let line = line.strip_prefix("error: ").unwrap_or(line);
+            // "line 2 column 1: ..."
+            let line = match line.split_once(": ") {
+                Some((at, rest)) if at.starts_with("line ") && at.contains(" column ") => rest,
+                _ => line,
+            };
+            line.trim_end_matches(':').trim().to_owned()
+        }
+    }
+}
+
+/// How far the deserializer goes: an alias bomb or a huge object stops at these, and is a
+/// warning rather than a long check.
+fn deserializer_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        with_snippet: false,
+        budget: serde_saphyr::budget! {
+            max_depth: 64,
+            max_nodes: 100_000,
+            max_aliases: 1_000,
+        },
+    }
 }
 
 /// A range on one line.
@@ -220,7 +286,7 @@ impl Walker<'_, '_> {
                 | Event::SequenceStart(..)
                 | Event::Alias(_) => {
                     let record = self.documents <= 1;
-                    self.node(event, span, &path, record)?;
+                    self.node(event, span, &path, record, 0)?;
                 }
                 _ => {}
             }
@@ -234,7 +300,12 @@ impl Walker<'_, '_> {
         span: Span,
         path: &[Seg],
         record: bool,
+        depth: usize,
     ) -> Result<(), Failure> {
+        let opens = matches!(event, Event::MappingStart(..) | Event::SequenceStart(..));
+        if opens && depth >= MAX_NESTING {
+            return self.skip();
+        }
         match event {
             Event::Scalar(..) | Event::Alias(_) => {
                 if record {
@@ -244,13 +315,29 @@ impl Walker<'_, '_> {
                 }
                 Ok(())
             }
-            Event::MappingStart(..) => self.mapping(path, record),
-            Event::SequenceStart(..) => self.sequence(path, record),
+            Event::MappingStart(..) => self.mapping(path, record, depth + 1),
+            Event::SequenceStart(..) => self.sequence(path, record, depth + 1),
             _ => Ok(()),
         }
     }
 
-    fn mapping(&mut self, path: &[Seg], record: bool) -> Result<(), Failure> {
+    /// The rest of a mapping or list just opened, read in a loop and not indexed.
+    fn skip(&mut self) -> Result<(), Failure> {
+        let mut open = 1usize;
+        while open > 0 {
+            let Some((event, _)) = self.next()? else {
+                return Ok(());
+            };
+            match event {
+                Event::MappingStart(..) | Event::SequenceStart(..) => open += 1,
+                Event::MappingEnd | Event::SequenceEnd => open -= 1,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn mapping(&mut self, path: &[Seg], record: bool, depth: usize) -> Result<(), Failure> {
         loop {
             let Some((key, key_span)) = self.next()? else {
                 return Ok(());
@@ -275,21 +362,21 @@ impl Walker<'_, '_> {
                     let Some((value, span)) = self.next()? else {
                         return Ok(());
                     };
-                    self.node(value, span, &child, record)?;
+                    self.node(value, span, &child, record, depth)?;
                 }
                 // A complex key: walked over, and neither it nor its value is indexed.
                 None => {
-                    self.node(key, key_span, path, false)?;
+                    self.node(key, key_span, path, false, depth)?;
                     let Some((value, span)) = self.next()? else {
                         return Ok(());
                     };
-                    self.node(value, span, path, false)?;
+                    self.node(value, span, path, false, depth)?;
                 }
             }
         }
     }
 
-    fn sequence(&mut self, path: &[Seg], record: bool) -> Result<(), Failure> {
+    fn sequence(&mut self, path: &[Seg], record: bool, depth: usize) -> Result<(), Failure> {
         let mut at = 0;
         loop {
             let Some((event, span)) = self.next()? else {
@@ -310,7 +397,7 @@ impl Walker<'_, '_> {
                     },
                 );
             }
-            self.node(event, span, &child, record)?;
+            self.node(event, span, &child, record, depth)?;
             at += 1;
         }
     }

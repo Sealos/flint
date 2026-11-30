@@ -6,24 +6,31 @@
 //! never blocks Review: the server's dry run decides, behind the write gate as before.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use flint_core::yaml_check::{self, Problem, Severity};
 use flint_core::yaml_schema::ObjectSchemas;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::Theme;
-use gpui_kit::component::input::{EditorState, InputEvent, Position};
+use gpui_kit::component::input::{EditorState, InputEdit, InputEditsEvent, Position, Rope};
 use gpui_kit::*;
 
 use super::DetailView;
 use super::edit::Phase;
+
+/// How long typing pauses before the text is checked: a burst of keys is checked once.
+pub(super) const DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// The edit's checks: the schema of its kind, once read, and what the last check found.
 pub(super) struct EditCheck {
     schemas: Option<Arc<ObjectSchemas>>,
     pub problems: Vec<Problem>,
     _fetch: Task<()>,
+    /// The check waiting or running; replacing it drops the one before.
     _run: Task<()>,
+    /// A check is waiting or running and its problems are not shown yet.
+    pub pending: bool,
     _changes: Subscription,
 }
 
@@ -36,10 +43,8 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EditCheck {
-        let changes = cx.subscribe_in(editor, window, |view, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                view.recheck_edit(cx);
-            }
+        let changes = cx.subscribe_in(editor, window, |view, _, event: &InputEditsEvent, _, cx| {
+            view.edit_changed(event.edits(), cx);
         });
         let fetch = match api_version {
             Some(api_version) => {
@@ -70,34 +75,78 @@ impl DetailView {
             problems: Vec::new(),
             _fetch: fetch,
             _run: Task::ready(()),
+            pending: false,
             _changes: changes,
         }
     }
 
-    /// Checks the edit's text off the UI thread. A check still running is dropped.
-    pub(super) fn recheck_edit(&mut self, cx: &mut Context<Self>) {
+    /// The text changed by `edits`: the problems still known move with their lines, those on an
+    /// edited line are dropped, and the text is checked again once typing pauses.
+    pub(super) fn edit_changed(&mut self, edits: &[(InputEdit, Rope)], cx: &mut Context<Self>) {
         let Some(edit) = &mut self.edit else {
             return;
         };
-        let text = edit.editor.read(cx).value().to_string();
-        let schemas = edit.check.schemas.clone();
+        let mut problems = std::mem::take(&mut edit.check.problems);
+        for (change, _) in edits {
+            shift(&mut problems, change);
+        }
+        // The editor cleared its underlines on the edit: the ones still in place are put back.
+        self.show_edit_problems(problems, cx);
+        self.schedule_edit_check(DEBOUNCE, cx);
+    }
+
+    /// Checks the edit's text off the UI thread now. A check still waiting or running is dropped.
+    pub(super) fn recheck_edit(&mut self, cx: &mut Context<Self>) {
+        self.schedule_edit_check(Duration::ZERO, cx);
+    }
+
+    /// Checks the edit's text off the UI thread after `delay`, replacing (and so dropping) the
+    /// check before: only the text as it stands when the delay ends is read and parsed.
+    fn schedule_edit_check(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.edit else {
+            return;
+        };
+        edit.check.pending = true;
         edit.check._run = cx.spawn(async move |view, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            // The rope is shared, not copied: the string is made off the UI thread.
+            let Ok(Some((text, schemas))) = view.update(cx, |view, cx| {
+                view.edit.as_ref().map(|edit| {
+                    (
+                        edit.editor.read(cx).text().clone(),
+                        edit.check.schemas.clone(),
+                    )
+                })
+            }) else {
+                return;
+            };
+            // On a thread and stack of its own: deep nesting recurses past a pool thread's stack.
             let checked = text.clone();
-            let problems = cx
-                .background_spawn(async move { yaml_check::check(&checked, schemas.as_deref()) })
-                .await;
+            let problems =
+                yaml_check::check_on_own_thread(move || checked.to_string(), schemas).await;
             let _ = view.update(cx, |view, cx| view.edit_checked(&text, problems, cx));
         });
     }
 
-    fn edit_checked(&mut self, text: &str, problems: Vec<Problem>, cx: &mut Context<Self>) {
+    fn edit_checked(&mut self, text: &Rope, problems: Vec<Problem>, cx: &mut Context<Self>) {
         let Some(edit) = &mut self.edit else {
             return;
         };
-        // Typed since: a newer check is on its way.
-        if edit.editor.read(cx).value().as_ref() != text {
+        // Changed since: a newer check is on its way.
+        if edit.editor.read(cx).text() != text {
             return;
         }
+        edit.check.pending = false;
+        self.show_edit_problems(problems, cx);
+    }
+
+    /// Underlines `problems` in the editor and keeps them for the bar.
+    fn show_edit_problems(&mut self, problems: Vec<Problem>, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.edit else {
+            return;
+        };
         edit.editor.update(cx, |state, cx| {
             if let Some(set) = state.diagnostics_mut() {
                 set.clear();
@@ -139,6 +188,29 @@ impl DetailView {
                 .into_any_element(),
         )
     }
+}
+
+/// `problems` after `edit`: those below it move by the lines it added or took away, those on a
+/// line it touched are dropped until the next check.
+fn shift(problems: &mut Vec<Problem>, edit: &InputEdit) {
+    let first = edit.start_position.row;
+    let last = edit.old_end_position.row;
+    problems.retain_mut(|problem| {
+        let line = problem.line as usize;
+        if line < first {
+            return true;
+        }
+        if line <= last {
+            return false;
+        }
+        match u32::try_from(line - last + edit.new_end_position.row) {
+            Ok(line) => {
+                problem.line = line;
+                true
+            }
+            Err(_) => false,
+        }
+    });
 }
 
 /// "Line 7: … (2 more)", errors before warnings.

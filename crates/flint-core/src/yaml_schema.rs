@@ -388,18 +388,45 @@ fn document_url(index: &Value, path: &str) -> String {
         .map_or(fallback.clone(), str::to_owned)
 }
 
+/// The most a schema document (or the index) may take. The apps/v1 document is about 0.5 MiB and
+/// the largest built-in one a few MiB; a larger answer is not read on, and the editor falls back
+/// to checking the syntax alone.
+pub const MAX_SCHEMA_BYTES: u64 = 16 * 1024 * 1024;
+
 async fn get_json(client: &kube::Client, url: &str) -> Result<Value, crate::cluster::ClusterError> {
     use crate::cluster::ClusterError;
     let request = http::Request::get(url)
         .header(http::header::ACCEPT, "application/json")
         .body(Vec::new())
         .map_err(|e| ClusterError::Kube(e.to_string()))?;
-    let text = client
-        .request_text(request)
+    let body = client
+        .request_stream(request)
         .await
         .map_err(ClusterError::kube)?;
-    serde_json::from_str(&text)
+    let bytes = read_capped(body, MAX_SCHEMA_BYTES).await?;
+    serde_json::from_slice(&bytes)
         .map_err(|e| ClusterError::Kube(format!("cannot read the schema: {e}")))
+}
+
+/// All of `body`, unless it is longer than `cap` bytes: then an error, after reading one byte
+/// past the cap and no more.
+async fn read_capped(
+    body: impl futures::AsyncRead,
+    cap: u64,
+) -> Result<Vec<u8>, crate::cluster::ClusterError> {
+    use futures::AsyncReadExt as _;
+    let mut bytes = Vec::new();
+    std::pin::pin!(body.take(cap + 1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| crate::cluster::ClusterError::Kube(format!("cannot read the schema: {e}")))?;
+    if bytes.len() as u64 > cap {
+        return Err(crate::cluster::ClusterError::Kube(format!(
+            "the schema is larger than {} MiB",
+            cap / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

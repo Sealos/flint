@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use serde_json::json;
 
-use super::{Problem, Severity, check};
+use super::{Problem, Severity, check, check_on_own_thread};
 use crate::yaml_schema::ObjectSchemas;
 
 const APPS_V1: &str = include_str!("../../flint-e2e/fixtures/openapi/v3/apis/apps/v1.json");
@@ -107,12 +109,50 @@ fn a_bad_indent_is_a_syntax_error() {
     assert_eq!(problems[0].line, 4, "{problems:?}");
 }
 
+// The text parses: a duplicate key is the deserializer's strictness, and the server decides.
 #[test]
-fn a_duplicate_key_is_an_error() {
+fn a_duplicate_key_is_a_warning() {
     let yaml = DEPLOYMENT.replace("  namespace: demo", "  namespace: demo\n  name: again");
     let problems = check(&yaml, None);
     assert_eq!(problems.len(), 1, "{problems:?}");
-    assert_eq!(problems[0].severity, Severity::Error);
+    assert_eq!(problems[0].severity, Severity::Warning);
+    assert_eq!(problems[0].line, 5, "{problems:?}");
+    assert!(problems[0].message.contains("already"), "{problems:?}");
+    assert!(!problems[0].message.contains("again"), "{problems:?}");
+}
+
+// A number as a key (a Service's or ConfigMap's `8080: x`) is what the server takes as a string.
+#[test]
+fn a_number_as_a_key_is_accepted() {
+    let yaml = "apiVersion: v1\nkind: ConfigMap\ndata:\n  8080: x\n  1.5: y\n";
+    assert_eq!(check(yaml, None), vec![]);
+    // Whatever else the deserializer refuses in text that parses is never an error.
+    let yaml = "apiVersion: v1\nkind: ConfigMap\ndata:\n  true: x\n  ~: y\n  [a]: z\n";
+    let problems = check(yaml, None);
+    assert!(
+        problems.iter().all(|p| p.severity == Severity::Warning),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_second_document_is_a_warning() {
+    let yaml = format!("{DEPLOYMENT}---\nkind: Service\n");
+    let problems = check(&yaml, None);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].severity, Severity::Warning);
+}
+
+// The bar names the first problem: they come earliest first, whatever order the schema finds them.
+#[test]
+fn schema_problems_come_earliest_first() {
+    let yaml = DEPLOYMENT.replace("  replicas: 2", "  zz: 2").replace(
+        "        image: nginx",
+        "        image: nginx\n        aa: 1",
+    );
+    let problems = check(&yaml, Some(&apps_v1()));
+    let lines: Vec<u32> = problems.iter().map(|p| p.line).collect();
+    assert_eq!(lines, vec![6, 18], "{problems:?}");
 }
 
 #[test]
@@ -142,4 +182,53 @@ fn checking_a_long_object_is_quick() {
     assert_eq!(check(&yaml, Some(&schemas)), vec![]);
     // Generous for a debug build on a loaded machine; it runs off the UI thread.
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+/// Checks `yaml` as the editor does, on the check's own thread and stack (a deeper recursion
+/// than it allows aborts the test run), and times it.
+async fn bounded(yaml: String) -> (Vec<Problem>, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let problems = check_on_own_thread(move || yaml, Some(Arc::new(apps_v1()))).await;
+    (problems, started.elapsed())
+}
+
+/// Generous for a debug build on a loaded machine.
+const QUICK: std::time::Duration = std::time::Duration::from_secs(3);
+
+// An alias bomb (each alias ten of the one before) stops at the deserializer's budget: a
+// warning, quickly, and the schema never sees the expanded object.
+#[tokio::test]
+async fn an_alias_bomb_stays_bounded() {
+    let mut yaml =
+        String::from("apiVersion: v1\nkind: ConfigMap\na0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+    for at in 1..12 {
+        let p = at - 1;
+        yaml.push_str(&format!(
+            "a{at}: &a{at} [*a{p}, *a{p}, *a{p}, *a{p}, *a{p}, *a{p}, *a{p}, *a{p}, *a{p}, *a{p}]\n"
+        ));
+    }
+    let (problems, took) = bounded(yaml).await;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].severity, Severity::Warning);
+    assert!(took < QUICK, "{took:?}");
+}
+
+// Deep nesting, in flow and block style: up to the deserializer's depth budget it is checked,
+// past it a warning, past the parser's nesting limit an error, and never a recursion per level
+// beyond those.
+#[tokio::test]
+async fn deep_nesting_stays_bounded() {
+    for (depth, found) in [(63, 0), (200, 1), (100_000, 1)] {
+        let flow = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let (problems, took) = bounded(flow).await;
+        assert_eq!(problems.len(), found, "{depth}: {problems:?}");
+        assert!(took < QUICK, "{depth}: {took:?}");
+    }
+    let block: String = (0..2_000)
+        .map(|at| format!("{}a:\n", " ".repeat(at)))
+        .collect();
+    let (problems, took) = bounded(block).await;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].severity, Severity::Error);
+    assert!(took < QUICK, "{took:?}");
 }

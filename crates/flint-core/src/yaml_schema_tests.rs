@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{Anchor, ObjectSchemas, Seg, document_url, path_text};
+use super::{Anchor, ObjectSchemas, Seg, document_url, path_text, read_capped};
 
 /// The apps/v1 document recorded from the kind dev cluster.
 const APPS_V1: &str = include_str!("../../flint-e2e/fixtures/openapi/v3/apis/apps/v1.json");
@@ -226,4 +226,19 @@ fn the_index_url_is_kept_only_below_the_document() {
         document_url(&json!({}), "apis/x/v1"),
         "/openapi/v3/apis/x/v1"
     );
+}
+
+// A schema answer over the cap is refused after reading one byte past it, so the editor falls
+// back to the syntax alone instead of holding an unbounded document.
+#[tokio::test]
+async fn a_schema_over_the_cap_is_refused() {
+    let body = vec![b' '; 2048];
+    let read = read_capped(futures::io::Cursor::new(body.clone()), 2048)
+        .await
+        .expect("at the cap");
+    assert_eq!(read.len(), 2048);
+    let refused = read_capped(futures::io::Cursor::new(body), 2047)
+        .await
+        .expect_err("over the cap");
+    assert!(refused.to_string().contains("larger than"), "{refused}");
 }

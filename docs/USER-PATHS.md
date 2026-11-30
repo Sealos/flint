@@ -440,7 +440,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
   more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
   edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
-  the schema (the cluster does not serve it) only the syntax is checked. Incremental tree-sitter parsing and a schema
+  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
+  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
+  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
+  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
   cached per cluster stay in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
