@@ -367,11 +367,23 @@ fn up_51_review_and_apply() -> Result<()> {
     );
     assert_eq!(writes[0].path, EDITED_PATH);
     assert_eq!(stored(fake)?["immutable"], Value::Null, "a dry run");
+    let reviewed: Value = serde_json::from_slice(&writes[0].body)?;
+    assert_eq!(reviewed["immutable"], true, "the review carries the edit");
+    assert_eq!(reviewed["data"]["a"], "1");
 
     app.dispatch("detail::ApplyYamlEdit", Value::Null)?;
     let state = app.wait_for("/dialog/title", Exists(true))?;
     let text = state["dialog"]["text"].as_str().unwrap_or_default();
     assert!(text.contains(EDITED) && text.contains("demo"), "{text}");
+    let arrived: Vec<_> = fake
+        .arrivals()
+        .into_iter()
+        .filter(|r| r.method != Method::GET && !r.parsed_query().dry_run && !is_access_review(r))
+        .collect();
+    assert!(
+        arrived.is_empty(),
+        "nothing arrived before Confirm: {arrived:?}"
+    );
     assert!(real(fake).is_empty(), "no write before Confirm");
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/detail/edit", Equals(Value::Null))?;
@@ -384,6 +396,7 @@ fn up_51_review_and_apply() -> Result<()> {
         sent[0].body, writes[0].body,
         "the apply sends what was reviewed"
     );
+    assert_eq!(stored(fake)?["data"]["a"], "1", "nothing else lost");
     assert_eq!(stored(fake)?["immutable"], true);
     app.quit()?;
     assert_eq!(real(fake).len(), 1, "{:?}", real(fake));
