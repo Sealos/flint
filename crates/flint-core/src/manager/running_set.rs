@@ -561,7 +561,7 @@ impl ClusterManager {
         self.carry_out(id, action, now);
     }
 
-    fn carry_out(&mut self, id: &str, action: MemberAction, now: Instant) {
+    pub(super) fn carry_out(&mut self, id: &str, action: MemberAction, now: Instant) {
         let key = id.to_owned();
         match action {
             MemberAction::None => {}
