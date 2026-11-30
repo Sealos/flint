@@ -188,6 +188,8 @@ pub struct WriteRecord {
     pub status: Option<u16>,
     /// The connection it came on ([`RequestRecord::connection`]).
     pub connection: u64,
+    /// When it was recorded, to order writes that reached different servers.
+    pub arrived: std::time::Instant,
 }
 
 impl WriteRecord {
@@ -1033,6 +1035,7 @@ fn record_write(inner: &Inner, request: &RequestRecord, write: &writes::WriteReq
         body: write.body.clone(),
         status: None,
         connection: request.connection,
+        arrived: std::time::Instant::now(),
     });
     records.len() - 1
 }
