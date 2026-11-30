@@ -346,13 +346,16 @@ fn a_wait_needs_the_object_and_generation_its_write_made() {
         written(Some("uid-1"), &Stored::Superseded),
         Err(RolloutFailure::Superseded)
     );
-    for (uid, stored) in [(None, &known), (Some("uid-1"), &Stored::Unknown)] {
+    for (case, (uid, stored)) in [(None, &known), (Some("uid-1"), &Stored::Unknown)]
+        .into_iter()
+        .enumerate()
+    {
         assert!(
             matches!(
                 written(uid, stored),
                 Err(RolloutFailure::Unread(WriteError::Failed(_)))
             ),
-            "{uid:?} {stored:?}"
+            "case {case}"
         );
     }
 }
