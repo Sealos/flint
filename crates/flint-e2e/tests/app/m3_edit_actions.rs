@@ -346,6 +346,51 @@ fn is_access_review(request: &RequestRecord) -> bool {
         && request.path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
 }
 
+// covers UP-51: Review sends one dry run and changes nothing; Apply asks, names the object, and
+// then sends one write with the dry run's body.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_51_review_and_apply() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    seed_configmap(fake, "5000", json!({"a": "1"}));
+    let app = launch_unlocked(&cluster)?;
+    start_edit(&app)?;
+    assert!(fake.writes().is_empty(), "typing writes nothing");
+
+    review(&app)?;
+    let writes = fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(
+        writes[0].is_dry_run() && succeeded(&writes[0]),
+        "{writes:?}"
+    );
+    assert_eq!(writes[0].path, EDITED_PATH);
+    assert_eq!(stored(fake)?["immutable"], Value::Null, "a dry run");
+
+    app.dispatch("detail::ApplyYamlEdit", Value::Null)?;
+    let state = app.wait_for("/dialog/title", Exists(true))?;
+    let text = state["dialog"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains(EDITED) && text.contains("demo"), "{text}");
+    assert!(real(fake).is_empty(), "no write before Confirm");
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/detail/edit", Equals(Value::Null))?;
+
+    let sent = answered(fake, 1)?;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].path, EDITED_PATH);
+    assert!(succeeded(&sent[0]), "{sent:?}");
+    assert_eq!(
+        sent[0].body, writes[0].body,
+        "the apply sends what was reviewed"
+    );
+    assert_eq!(stored(fake)?["immutable"], true);
+    app.quit()?;
+    assert_eq!(real(fake).len(), 1, "{:?}", real(fake));
+    assert_eq!(dry_runs(fake), 1);
+    Ok(())
+}
+
 // covers UP-51: a webhook refusing the dry run or the write is shown in the editor, keeps the
 // edit, and is not retried; Cancel sends nothing, and the edit then applies once.
 #[test]
