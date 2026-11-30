@@ -1422,3 +1422,19 @@ fn long_lines_of_quoted_values_are_linear() {
         );
     }
 }
+
+#[test]
+fn credential_names_give_the_kind_of_their_value() {
+    for (name, kind) in [
+        ("DB_PASSWORD", Some("password")),
+        ("API_TOKEN", Some("token")),
+        ("AWS_SECRET_ACCESS_KEY", Some("secret")),
+        ("API_KEY", Some("key")),
+        ("DB_PASS", Some("password")),
+        ("LOG_LEVEL", None),
+        ("PASSWORD_FILE", None),
+        ("PATH", None),
+    ] {
+        assert_eq!(credential_name(name), kind, "{name}");
+    }
+}

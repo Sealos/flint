@@ -12,6 +12,8 @@ const SECRET_TEXT: &str = "placeholder-scoped-text";
 const ANNOTATION_TOKEN: &str = "placeholder-annotation-token";
 const ARG_PASSWORD: &str = "placeholder-arg-password";
 const ENV_PASSWORD: &str = "placeholder-env-password";
+/// Held by variables whose names mark them as credentials, and shaped like nothing.
+const NAMED_VALUE: &str = "hunter2";
 
 fn plant_secret(setup: &Setup, namespace: &str, name: &str) {
     setup.api.set_object(
@@ -95,7 +97,13 @@ fn up_15_an_object_read_carries_exact_markers_and_the_count() -> Result<()> {
                 "name": "web",
                 "image": "example.io/app:1.0",
                 "args": [format!("--password={ARG_PASSWORD}"), "--port=80"],
-                "env": [{"name": "DB", "value": format!("password={ENV_PASSWORD} host=db")}],
+                "env": [
+                    {"name": "DB", "value": format!("password={ENV_PASSWORD} host=db")},
+                    {"name": "DB_PASSWORD", "value": NAMED_VALUE},
+                    {"name": "AWS_SECRET_ACCESS_KEY", "value": NAMED_VALUE},
+                    {"name": "LOG_LEVEL", "value": "debug"},
+                    {"name": "FROM_SECRET", "valueFrom": {"secretKeyRef": {"name": "held", "key": "k"}}},
+                ],
             }]},
         }),
     );
@@ -106,7 +114,7 @@ fn up_15_an_object_read_carries_exact_markers_and_the_count() -> Result<()> {
         json!({"cluster": EXPOSED, "kind": "pod", "namespace": NAMESPACE, "name": "holder"}),
     )?;
     assert!(!got.is_error, "{}", got.text);
-    for value in [ANNOTATION_TOKEN, ARG_PASSWORD, ENV_PASSWORD] {
+    for value in [ANNOTATION_TOKEN, ARG_PASSWORD, ENV_PASSWORD, NAMED_VALUE] {
         assert!(!got.text.contains(value), "{value}: {}", got.text);
     }
     assert!(
@@ -125,6 +133,26 @@ fn up_15_an_object_read_carries_exact_markers_and_the_count() -> Result<()> {
         "{}",
         got.text
     );
-    assert!(got.text.starts_with("# redacted=3\n"), "{}", got.text);
+    // Hidden by name, whatever the value; a harmless variable and a reference stay as written.
+    let variable = |name: &str, value: &str| format!("- name: {name}\n      value: {value}");
+    assert!(
+        got.text
+            .contains(&variable("DB_PASSWORD", "\"[REDACTED:password]\"")),
+        "{}",
+        got.text
+    );
+    assert!(
+        got.text
+            .contains(&variable("AWS_SECRET_ACCESS_KEY", "\"[REDACTED:secret]\"")),
+        "{}",
+        got.text
+    );
+    assert!(
+        got.text.contains(&variable("LOG_LEVEL", "debug")),
+        "{}",
+        got.text
+    );
+    assert!(got.text.contains("secretKeyRef"), "{}", got.text);
+    assert!(got.text.starts_with("# redacted=5\n"), "{}", got.text);
     Ok(())
 }

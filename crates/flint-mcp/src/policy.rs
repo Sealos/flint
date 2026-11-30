@@ -874,18 +874,29 @@ pub fn redact_object_text(value: &mut Value) -> usize {
 /// Redacts a container's `env` list: the `value` of each variable as free text, and every other
 /// field as part of an object.
 fn redact_env(env: &mut [Value]) -> usize {
-    env.iter_mut()
-        .map(|variable| match variable {
-            Value::Object(fields) => fields
-                .iter_mut()
-                .map(|(name, value)| match value {
-                    Value::String(text) if name == "value" => redact_text(text),
-                    other => redact_object_text(other),
-                })
-                .sum(),
-            other => redact_object_text(other),
-        })
-        .sum()
+    let mut count = 0;
+    for variable in env {
+        let Value::Object(fields) = variable else {
+            count += redact_object_text(variable);
+            continue;
+        };
+        // A variable named like a credential is hidden whole, whatever its value looks like.
+        let hidden = fields
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(flint_core::redact::credential_name);
+        for (name, value) in fields.iter_mut() {
+            match (value, hidden) {
+                (Value::String(text), Some(kind)) if name == "value" && !text.is_empty() => {
+                    *text = format!("[REDACTED:{kind}]");
+                    count += 1;
+                }
+                (Value::String(text), None) if name == "value" => count += redact_text(text),
+                (other, _) => count += redact_object_text(other),
+            }
+        }
+    }
+    count
 }
 
 /// Redacts the object `kubectl apply` kept in an annotation as the live object is redacted,
@@ -2289,10 +2300,10 @@ mod tests {
             "spec": {"containers": [{
                 "command": ["/bin/app", "--db-url=postgres://app:hunter2@db/app"],
                 "args": ["--password", "pw2", "--verbose", "--api-key", "k3", "token=t4", "--token"],
-                "env": [{"name": "PASSWORD", "value": "kept"}]
+                "env": [{"name": "PASSWORD", "value": "hunter2"}, {"name": "LOG_LEVEL", "value": "debug"}]
             }]}
         });
-        assert_eq!(sanitize(&mut pod), 4);
+        assert_eq!(sanitize(&mut pod), 5);
         let container = &pod["spec"]["containers"][0];
         assert_eq!(
             container["command"],
@@ -2313,7 +2324,8 @@ mod tests {
                 "--token"
             ])
         );
-        assert_eq!(container["env"][0]["value"], "kept");
+        assert_eq!(container["env"][0]["value"], "[REDACTED:password]");
+        assert_eq!(container["env"][1]["value"], "debug");
     }
 
     // covers UP-15

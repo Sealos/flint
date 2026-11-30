@@ -762,6 +762,16 @@ pub fn credential_flag(arg: &str) -> Option<&'static str> {
     FLAG_ONLY.captures(arg).map(|c| key_kind(&c))
 }
 
+static NAME_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^(?P<k>{KEYS})$")).expect("name rule builds"));
+
+/// When `name` is the name of a credential (an environment variable such as `DB_PASSWORD`,
+/// whatever its value looks like), the marker kind for its value. Uses the same key words as
+/// the `key=value` rule.
+pub fn credential_name(name: &str) -> Option<&'static str> {
+    NAME_ONLY.captures(name).map(|c| key_kind(&c))
+}
+
 /// Runs the line rules over the lines of `text[range]` that hold a trigger word.
 fn redact_lines(text: &str, range: Range<usize>, out: &mut Builder) {
     if range.is_empty() {
