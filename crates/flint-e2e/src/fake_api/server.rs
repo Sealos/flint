@@ -85,6 +85,10 @@ pub struct Options {
     /// A mutating admission webhook that sets the count of every `PATCH` of `scale`, dry runs
     /// included, to this one. None by default.
     pub scale_webhook: Option<u32>,
+    /// A mutating admission webhook that takes `kubectl.kubernetes.io/restartedAt` out of the
+    /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
+    /// included, and an annotation map it leaves empty with it. Off by default.
+    pub restart_webhook: bool,
 }
 
 impl Default for Options {
@@ -102,6 +106,7 @@ impl Default for Options {
             scaled: Vec::new(),
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
+            restart_webhook: false,
         }
     }
 }
@@ -1062,6 +1067,7 @@ fn put_object(
     known(inner, gvr, ns)?;
     let mut object: Value = serde_json::from_slice(&write.body)
         .map_err(|e| ApiError::new(400, "BadRequest", e.to_string()))?;
+    inner.clock.unbase(&mut object);
     let mut state = lock(&inner.state);
     let current = state.object(gvr, ns, name)?;
     let conflict = |field: &str| {

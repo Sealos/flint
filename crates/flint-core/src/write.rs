@@ -319,6 +319,9 @@ pub enum Stored {
     /// The cluster stored something other than what was sent (a mutating admission webhook,
     /// say), in these words.
     Altered(String),
+    /// The cluster stored this write, and the object was changed again (an autoscaler, say)
+    /// before the write could read the generation it made.
+    Superseded,
     /// The cluster did not show the object as this write stored it.
     Unknown,
 }

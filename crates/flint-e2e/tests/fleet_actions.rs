@@ -34,7 +34,10 @@ fn deployment(uid: &str, replicas: u32) -> Value {
     json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": {"name": NAME, "namespace": "demo", "uid": uid, "resourceVersion": "100"},
+        "metadata": {
+            "name": NAME, "namespace": "demo", "uid": uid, "resourceVersion": "100",
+            "generation": 1,
+        },
         "spec": {"replicas": replicas, "template": {"metadata": {}}},
     })
 }
@@ -1434,14 +1437,39 @@ fn hold_read(server: &FakeApiServer) -> RequestHold {
     hold
 }
 
+/// A new image, as a controller or GitOps would write.
+fn new_image(object: &mut Value) {
+    object["spec"]["template"]["spec"] = json!({"containers": [{"name": "app", "image": "next"}]});
+}
+
+/// Another replica count, as an autoscaler would write.
+fn autoscaled(object: &mut Value) {
+    object["spec"]["replicas"] = json!(3);
+}
+
 /// Runs `action` and, on `a`, lets `passed` reads of the object after the write go, then has a
-/// controller change its spec again (rolled out at once) before the next read is answered.
-async fn changed_after_the_write(action: FleetAction, passed: usize) -> Vec<FleetStatus> {
+/// controller `change` its spec again (rolled out at once) before the next read is answered.
+async fn changed_after_the_write(
+    action: FleetAction,
+    passed: usize,
+    change: fn(&mut Value),
+) -> Vec<FleetStatus> {
+    changed_after_the_write_with(action, passed, change, false).await
+}
+
+/// [`changed_after_the_write`], with the run cancelled while that read is held if `cancels`.
+async fn changed_after_the_write_with(
+    action: FleetAction,
+    passed: usize,
+    change: fn(&mut Value),
+    cancels: bool,
+) -> Vec<FleetStatus> {
+    let cancel = FleetCancel::new();
     let fleet = Fleet::start_rolling().await;
     let preview = fleet.preview(action.clone()).await;
     let a = fleet.server("a");
     let write = hold_patch(a, &action);
-    let (run, _heard) = fleet.start_run(preview, FleetCancel::new());
+    let (run, _heard) = fleet.start_run(preview, cancel.clone());
     tokio::time::timeout(WAIT, write.reached()).await.unwrap();
     // The write's own recheck has read the object: the next reads are after the write.
     let mut read = hold_read(a);
@@ -1454,11 +1482,15 @@ async fn changed_after_the_write(action: FleetAction, passed: usize) -> Vec<Flee
     }
     tokio::time::timeout(WAIT, read.reached()).await.unwrap();
     assert_eq!(stored_writes(a), 1, "{action:?}");
-    let changed = change_image(a);
-    let mut changed_again = changed.clone();
+    let mut changed = live(a);
+    change(&mut changed);
     let generation = changed["metadata"]["generation"].as_i64().unwrap();
-    changed_again["metadata"]["generation"] = json!(generation + 1);
-    a.set_object(&deployments(), changed_again);
+    changed["metadata"]["generation"] = json!(generation + 1);
+    changed["metadata"]["resourceVersion"] = json!("101");
+    a.set_object(&deployments(), changed);
+    if cancels {
+        cancel.cancel();
+    }
     a.finish_rollout(&deployments(), Some("demo"), NAME);
     read.release();
 
@@ -1477,7 +1509,7 @@ async fn a_change_before_the_first_wait_read_stops_the_run() {
         (FleetAction::Scale { to: 5 }, 1),
     ] {
         assert_eq!(
-            changed_after_the_write(action.clone(), reads_by_the_write).await,
+            changed_after_the_write(action.clone(), reads_by_the_write, new_image).await,
             [
                 FleetStatus::RolloutFailed(RolloutFailure::Superseded),
                 AFTER_FAILURE,
@@ -1492,7 +1524,7 @@ async fn a_change_before_the_first_wait_read_stops_the_run() {
 // generation unknown: the member fails without taking the later one for its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_before_a_scale_reads_its_generation_stops_the_run() {
-    let results = changed_after_the_write(FleetAction::Scale { to: 5 }, 0).await;
+    let results = changed_after_the_write(FleetAction::Scale { to: 5 }, 0, new_image).await;
     assert_eq!(
         results,
         [
@@ -1537,6 +1569,72 @@ async fn a_scale_the_cluster_changes_stops_the_run() {
         generation,
         "nothing changed"
     );
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #879: an autoscaler that changes the count after the scale was stored, before the scale
+// read the generation it made, supersedes the scale: the cluster kept the count sent, so it is
+// not reported as altered, and the later count is not taken for this scale rolling out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_count_changed_after_a_scale_supersedes_it() {
+    let results = changed_after_the_write(FleetAction::Scale { to: 5 }, 0, autoscaled).await;
+    assert_eq!(
+        results,
+        [
+            FleetStatus::RolloutFailed(RolloutFailure::Superseded),
+            AFTER_FAILURE,
+            AFTER_FAILURE,
+        ]
+    );
+}
+
+// covers #879: a cancel while a scale reads the generation it stored is reported as a cancel,
+// not as the failure that read finds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_a_scale_reads_its_generation_is_a_cancel() {
+    let results =
+        changed_after_the_write_with(FleetAction::Scale { to: 5 }, 0, autoscaled, true).await;
+    assert_eq!(
+        results,
+        [
+            FleetStatus::RolloutNotAwaited,
+            FleetStatus::Skipped(FleetSkip::Cancelled),
+            FleetStatus::Skipped(FleetSkip::Cancelled),
+        ]
+    );
+}
+
+// covers #879: a restart whose `restartedAt` a mutating admission webhook strips leaves the old
+// generation, whose pods are not this restart's: the member fails, saying the cluster changed
+// it, and the run stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_the_cluster_strips_stops_the_run() {
+    let options = Options {
+        rollouts: Rollouts::Finished,
+        restart_webhook: true,
+        ..Options::default()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let a = fleet.server("a");
+    let preview = fleet.preview(FleetAction::RolloutRestart).await;
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(
+        ends(&report),
+        [
+            FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
+                "the cluster did not keep the kubectl.kubernetes.io/restartedAt annotation the \
+                 restart sets"
+                    .to_owned()
+            ))),
+            AFTER_FAILURE,
+            AFTER_FAILURE,
+        ]
+    );
+    assert_eq!(stored_writes(a), 1);
+    assert_eq!(live(a)["metadata"]["generation"], 1, "nothing changed");
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 

@@ -415,8 +415,8 @@ pub(crate) async fn run(
             stored = scale_stored(gate, kind, target, paths, &answer, &checked, *from, *to).await;
         }
         ResourceChange::RolloutRestart => {
-            let answer = send_restart(gate, &object, &checked.live, mode).await?;
-            stored = generation_of(&answer).map_or(Stored::Unknown, Stored::Generation);
+            let (answer, sent) = send_restart(gate, &object, &checked.live, mode).await?;
+            stored = restart_stored(&answer, &sent);
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -454,6 +454,19 @@ pub(crate) async fn run(
     Ok(done(None, stored))
 }
 
+/// What a restart stamped `sent` stored, `answer` being the PATCH's answer. Its generation is
+/// this restart's only if the stored pod template carries the stamp sent: a template the cluster
+/// stripped it from (a mutating admission webhook, say) still has the old generation, and its
+/// old pods would pass for a finished restart.
+fn restart_stored(answer: &Value, sent: &str) -> Stored {
+    if restarted_at(answer).as_deref() != Some(sent) {
+        return Stored::Altered(format!(
+            "the cluster did not keep the {RESTARTED_AT} annotation the restart sets"
+        ));
+    }
+    generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
+}
+
 fn generation_of(object: &Value) -> Option<i64> {
     object
         .pointer("/metadata/generation")
@@ -464,7 +477,9 @@ fn generation_of(object: &Value) -> Option<i64> {
 /// the object itself. A built-in kind's is its `Scale`, which has no generation, so the object is
 /// read right after: its generation is taken only if it still has the count sent, and if it is
 /// the version the write answered with, or, for a held write, one change on from the version it
-/// held. A count other than the one sent, in the answer or the read, is the cluster's change.
+/// held. A count other than the one sent in the answer is the cluster's change to this write; in
+/// the read, once the answer showed the count sent, it is a later change (an autoscaler, say),
+/// which supersedes this one.
 #[allow(clippy::too_many_arguments)]
 async fn scale_stored(
     gate: &mut impl ActionGate,
@@ -501,6 +516,7 @@ async fn scale_stored(
     let Ok(client) = gate.client().await else {
         return Stored::Unknown;
     };
+    // Bounded like every request of the write; a run cancelled meanwhile reports the cancel.
     let Ok(object) = read_live(&client, kind, target).await else {
         return Stored::Unknown;
     };
@@ -508,7 +524,7 @@ async fn scale_stored(
         return Stored::Unknown;
     }
     if !sent(&object, pointer) {
-        return altered();
+        return Stored::Superseded;
     }
     let Some(generation) = generation_of(&object) else {
         return Stored::Unknown;
@@ -839,7 +855,7 @@ async fn send_restart(
     object: &ActionObject,
     live: &Value,
     mode: PatchMode<'_>,
-) -> Result<Value, ActionError> {
+) -> Result<(Value, String), ActionError> {
     let resource = &object.resource;
     if !is_restartable(resource) {
         return Err(ActionError::Unsupported(format!(
@@ -854,11 +870,13 @@ async fn send_restart(
         ));
     };
     // Stamped once the gate has answered, not before a slow check.
+    let mut sent = String::new();
     let body = || {
-        let now = jiff::Timestamp::now().to_string();
-        PatchBody::Json(restart_patch(&object.uid, mode.held, &metadata, &now))
+        sent = jiff::Timestamp::now().to_string();
+        PatchBody::Json(restart_patch(&object.uid, mode.held, &metadata, &sent))
     };
-    send_patch(gate, object, None, body, mode.dry_run).await
+    let answer = send_patch(gate, object, None, body, mode.dry_run).await?;
+    Ok((answer, sent))
 }
 
 /// The JSON Patch of a restart of a pod template whose metadata is `metadata`. It tests the
@@ -2309,6 +2327,30 @@ mod tests {
         assert_eq!(operations[3]["path"], annotations);
         assert_eq!(operations[3]["value"]["keep"], "me");
         assert!(operations[3]["value"][RESTARTED_AT].is_string());
+    }
+
+    // covers #879: a restart's generation is its own only if the stored template carries the
+    // stamp it sent; a stamp stripped or replaced by the cluster leaves the old pods' generation.
+    #[test]
+    fn a_restart_stores_its_generation_only_with_its_stamp() {
+        let answer = |stamp: Option<&str>| {
+            let annotations = stamp.map_or_else(|| json!({}), |s| json!({RESTARTED_AT: s}));
+            json!({"metadata": {"generation": 4},
+                   "spec": {"template": {"metadata": {"annotations": annotations}}}})
+        };
+        assert_eq!(
+            restart_stored(&answer(Some("t2")), "t2"),
+            Stored::Generation(4)
+        );
+        for stamp in [None, Some("t1")] {
+            assert!(
+                matches!(restart_stored(&answer(stamp), "t2"), Stored::Altered(_)),
+                "{stamp:?}"
+            );
+        }
+        let no_generation = json!({"spec": {"template": {"metadata": {
+            "annotations": {RESTARTED_AT: "t2"}}}}});
+        assert_eq!(restart_stored(&no_generation, "t2"), Stored::Unknown);
     }
 
     /// The `restartedAt` a restart's JSON Patch writes.

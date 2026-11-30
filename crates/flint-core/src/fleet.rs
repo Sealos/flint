@@ -566,6 +566,10 @@ impl Rollout {
         let failed = FleetStatus::RolloutFailed;
         let deadline = Instant::now() + self.timeout;
         let poll = ROLLOUT_POLL.min(self.timeout / 4).max(CANCEL_TICK);
+        // A cancel during the write's own reads wins over what they found.
+        if self.cancel.is_cancelled() {
+            return FleetStatus::RolloutNotAwaited;
+        }
         let (uid, generation) = match written(self.uid.as_deref(), &self.stored) {
             Ok(written) => written,
             Err(failure) => return failed(failure),
@@ -639,6 +643,7 @@ fn written<'a>(uid: Option<&'a str>, stored: &Stored) -> Result<(&'a str, i64), 
     let failed = |why: &str| Err(RolloutFailure::Unread(WriteError::Failed(why.to_owned())));
     match (uid, stored) {
         (_, Stored::Altered(why)) => failed(why),
+        (_, Stored::Superseded) => Err(RolloutFailure::Superseded),
         (Some(uid), Stored::Generation(generation)) => Ok((uid, *generation)),
         _ => failed("the cluster did not show which version of the object the change made"),
     }

@@ -342,6 +342,10 @@ fn a_wait_needs_the_object_and_generation_its_write_made() {
             "the cluster did not keep the 5 replicas asked for".to_owned()
         )))
     );
+    assert_eq!(
+        written(Some("uid-1"), &Stored::Superseded),
+        Err(RolloutFailure::Superseded)
+    );
     for (uid, stored) in [(None, &known), (Some("uid-1"), &Stored::Unknown)] {
         assert!(
             matches!(
