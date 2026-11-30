@@ -1,8 +1,7 @@
-//! M3 user paths the other app tests leave open (UP-51, UP-52, UP-53, UP-55, UP-92), read from the
-//! fake API server's write recorder: the YAML editor against a refusing webhook and a competing
-//! edit, the node actions, a drain a PodDisruptionBudget holds back, and how long an unlock lasts.
-//!
-//! Inline validation (UP-50) is not built yet (#31), so it has no test here.
+//! M3 user paths the other app tests leave open (UP-50, UP-51, UP-52, UP-53, UP-55, UP-92), read
+//! from the fake API server's write recorder: the YAML editor's inline validation, the editor
+//! against a refusing webhook and a competing edit, the node actions, a drain a
+//! PodDisruptionBudget holds back, and how long an unlock lasts.
 
 use std::time::Duration;
 
@@ -232,6 +231,103 @@ fn up_51_unapplied_edit_asks_before_closing() -> Result<()> {
     app.wait_for("/detail", Equals(Value::Null))?;
     assert!(fake.writes().is_empty(), "{:?}", fake.writes());
     app.quit()?;
+    Ok(())
+}
+
+// covers UP-50: a wrong type in a Deployment is underlined from the recorded apps/v1 OpenAPI,
+// and a syntax error with its line and column; the schema is read by GET alone, nothing is
+// written while typing, and Review still runs the server's dry run.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_50_inline_validation() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = launch_unlocked(&cluster)?;
+    app.open_view("deployments")?;
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"namespace": "demo", "name": "web"})),
+    )?;
+    app.select_row(Some("demo"), "web")?;
+    app.wait_for("/detail/name", Equals("web".into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    app.dispatch("detail::ShowYaml", Value::Null)?;
+    app.wait_for("/detail/edit_blocked", Equals(Value::Null))?;
+    app.dispatch("detail::EditYaml", Value::Null)?;
+    app.wait_for("/detail/edit", Equals("editing".into()))?;
+    app.wait_for("/focus", Equals("detail_yaml".into()))?;
+    until(
+        "the apps/v1 schema read",
+        || fake.requests(),
+        |requests| {
+            requests
+                .iter()
+                .any(|r| r.path == "/openapi/v3/apis/apps/v1")
+        },
+    )?;
+    app.wait_for("/detail/edit_problems", Equals(json!([])))?;
+
+    // A wrong type, on its value, in the schema's words and never the typed value.
+    app.press_key("secondary-down")?;
+    app.type_text("status: three")?;
+    let state = app.wait_for(
+        "/detail/edit_problems",
+        Any(json!({"severity": "warning", "column": 9})),
+    )?;
+    let problems = state["detail"]["edit_problems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        problems[0]["message"],
+        "\"status\" must be a mapping, not a string"
+    );
+    let line = problems[0]["line"].as_u64().expect("a line");
+    assert!(line > 10, "{problems:?}");
+    app.screenshot("up50-wrong-type")?;
+
+    // A syntax error, with its line and column.
+    app.type_text(": x")?;
+    let state = app.wait_for("/detail/edit_problems", Any(json!({"severity": "error"})))?;
+    let problems = state["detail"]["edit_problems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["line"], line, "{problems:?}");
+    assert!(problems[0]["column"].as_u64() > Some(1), "{problems:?}");
+    app.screenshot("up50-syntax-error")?;
+    for _ in 0..3 {
+        app.press_key("backspace")?;
+    }
+    app.wait_for(
+        "/detail/edit_problems",
+        Any(json!({"severity": "warning", "line": line})),
+    )?;
+
+    // Typing wrote nothing and read only by GET.
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    let sent: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.method != Method::GET)
+        .collect();
+    assert!(sent.is_empty(), "{sent:?}");
+
+    // Advisory: Review is not held back, and it asks the server by a dry run alone.
+    app.dispatch("detail::ReviewYamlEdit", Value::Null)?;
+    until(
+        "the review's dry run",
+        || fake.writes(),
+        |writes| !writes.is_empty(),
+    )?;
+    app.wait_for("/detail/edit", Test::NotEquals("reviewing".into()))?;
+    let writes = fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0].is_dry_run(), "{writes:?}");
+    app.quit()?;
+    assert!(real(fake).is_empty(), "{:?}", real(fake));
     Ok(())
 }
 

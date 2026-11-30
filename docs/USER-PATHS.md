@@ -434,10 +434,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ## M3: Editing and actions
 
 ### UP-50 Edit with inline validation
-- **Status:** planned (#31, After 1.0), not built yet.
 - **When** I edit an object's YAML.
-- **Then** syntax errors are underlined as I type (tree-sitter), and so are schema errors from the cluster's OpenAPI
-  schema: unknown fields, wrong types, missing required fields.
+- **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
+  cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
+  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
+  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
+  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
+  the schema (the cluster does not serve it) only the syntax is checked. Incremental tree-sitter parsing and a schema
+  cached per cluster stay in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
