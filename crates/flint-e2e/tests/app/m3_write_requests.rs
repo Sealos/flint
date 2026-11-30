@@ -2,7 +2,7 @@
 //! API server: each action's exact request, one attempt when it fails, and nothing at all from a
 //! cluster that is protected, locked or re-pointed while its confirmation is open.
 //!
-//! Inline validation (UP-50) is not built yet (#31), so it has no test here.
+//! Inline validation (UP-50) only reads: `m3_edit_actions.rs::up_50_inline_validation` checks it.
 
 use std::time::{Duration, Instant};
 

@@ -60,6 +60,8 @@ pub mod view;
 mod watch;
 pub mod write;
 mod write_actions;
+pub mod yaml_check;
+pub mod yaml_schema;
 
 pub use alerts::{
     Alert, AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSubject, AlertSummary,

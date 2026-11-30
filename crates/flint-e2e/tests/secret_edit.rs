@@ -10,7 +10,7 @@ use flint_core::WatchMode;
 use flint_core::WatchTiming;
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
 use flint_core::secret_edit::MASK;
-use flint_core::write::{WriteAction, WriteError, WriteProposal, WriteTarget};
+use flint_core::write::{WriteAction, WriteError, WriteProposal, WriteTarget, WriteWarning};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb, WriteRecord};
 use serde_json::{Value, json};
 
@@ -323,4 +323,64 @@ async fn a_webhook_echoing_a_value_is_reported_without_its_message() {
             .all(WriteRecord::is_dry_run)
     );
     assert_eq!(stored(&server)["data"], live()["data"]);
+}
+
+/// The Secret an `ExternalSecret` syncs: the operator owns it and has copied Flux's labels from
+/// the `ExternalSecret` onto it.
+fn synced_by_external_secret() -> Value {
+    let mut secret = live();
+    secret["metadata"]["labels"] = json!({"kustomize.toolkit.fluxcd.io/name": "apps"});
+    secret["metadata"]["ownerReferences"] = json!([{
+        "apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+        "name": "db-creds", "uid": "uid-es", "controller": true,
+    }]);
+    secret
+}
+
+// covers UP-132: editing or deleting a Secret an ExternalSecret syncs warns, naming the
+// ExternalSecret and not Flux whose labels the operator copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_or_deleting_a_synced_secret_warns_about_the_external_secret() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.set_object(&kind_gvr(), synced_by_external_secret());
+    let core = Core::start(&server).await;
+    let edit_yaml = edited().replace(
+        &format!("  namespace: {NAMESPACE}\n"),
+        &format!(
+            "  namespace: {NAMESPACE}\n  labels:\n    kustomize.toolkit.fluxcd.io/name: apps\n"
+        ),
+    );
+    for proposal in [
+        WriteProposal::ApplyYaml { yaml: edit_yaml },
+        WriteProposal::Delete,
+    ] {
+        let review = core
+            .handle
+            .review_write(target(&server), proposal)
+            .await
+            .unwrap();
+        match review.warnings() {
+            [WriteWarning::LikelyReverted(managed)] => {
+                assert_eq!(managed.to_string(), "External Secrets: demo/db-creds");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// covers UP-132: a Secret with only the operator's label (no owner, as with an orphaned or
+// deleted ExternalSecret) is not claimed to be synced, so it does not warn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_with_only_the_operator_label_does_not_warn() {
+    let server = FakeApiServer::start().await.unwrap();
+    let mut secret = live();
+    secret["metadata"]["labels"] = json!({"reconcile.external-secrets.io/managed": "true"});
+    server.set_object(&kind_gvr(), secret);
+    let core = Core::start(&server).await;
+    let review = core
+        .handle
+        .review_write(target(&server), WriteProposal::Delete)
+        .await
+        .unwrap();
+    assert!(review.warnings().is_empty(), "{:?}", review.warnings());
 }
