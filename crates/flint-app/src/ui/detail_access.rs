@@ -62,7 +62,11 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
             .into_iter()
             .map(Gated::Write),
     );
-    // Offered once the node loads, on a cluster serving Karpenter: checked before.
+    // Every node's pane asks the access of Protect and Unprotect, as this list only says which
+    // checks to run, not which actions are offered: whether a node offers either is decided
+    // apart, in `resource_actions::offered`, which passes `offered_for` a protection only on a
+    // cluster serving Karpenter for a loaded node Karpenter manages, and none (neither offered)
+    // otherwise. `a_nodes_protection_is_checked_here_and_offered_only_by_karpenter` pins this.
     if kind.as_str() == "nodes" {
         gated.extend([
             Gated::Write(ResourceAction::Protect),
@@ -469,6 +473,41 @@ mod tests {
             access.forbidden(delete).as_deref(),
             Some("your access does not allow delete on deployments in demo")
         );
+    }
+
+    // covers UP-140: every node's pane checks the access of Protect and Unprotect (a patch of the
+    // node), but that does not offer them: a node off Karpenter, for which `offered` passes no
+    // protection, offers neither, and no other kind checks them.
+    #[test]
+    fn a_nodes_protection_is_checked_here_and_offered_only_by_karpenter() {
+        use crate::ui::resource_actions::offered_for;
+        let nodes = KindId::new("", "nodes");
+        let protect = [
+            Gated::Write(ResourceAction::Protect),
+            Gated::Write(ResourceAction::Unprotect),
+        ];
+        let gated = gated_for(&nodes, Subject::of(&nodes), false);
+        assert!(protect.iter().all(|what| gated.contains(what)), "{gated:?}");
+        for cordoned in [None, Some(false), Some(true)] {
+            let offered = offered_for(&nodes, false, true, cordoned, None);
+            assert!(
+                !offered.contains(&ResourceAction::Protect)
+                    && !offered.contains(&ResourceAction::Unprotect),
+                "{offered:?}"
+            );
+        }
+        let deployments = KindId::new("apps", "deployments");
+        let gated = gated_for(&deployments, Subject::of(&deployments), true);
+        assert!(
+            !protect.iter().any(|what| gated.contains(what)),
+            "{gated:?}"
+        );
+        let access = object("", "nodes", None, "ip-10-0-1-7");
+        for what in protect {
+            let asked = wanted(&access, what);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].verb.as_str(), "patch");
+        }
     }
 
     // covers UP-121: a custom resource's Scale patches the object itself, so that is what it asks,

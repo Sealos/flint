@@ -24,6 +24,10 @@ pub const GROUP: &str = "karpenter.sh";
 /// The kind Karpenter v1 serves for each node it launches, and owns each node by.
 pub const NODE_CLAIMS: &str = "nodeclaims";
 
+/// The taint Karpenter v1's disruption and termination controllers put on a node they have
+/// chosen to disrupt, before replacing it (`karpenter.sh/disrupted:NoSchedule`).
+pub const DISRUPTED_TAINT: &str = "karpenter.sh/disrupted";
+
 /// A change to a node's protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProtectChange {
@@ -99,6 +103,20 @@ pub fn is_managed(object: &Value) -> bool {
             })
         });
     labelled || owned
+}
+
+/// Whether Karpenter has already chosen the node `object` for disruption: it carries Karpenter's
+/// `disrupted` NoSchedule taint. The annotation may not stop a replacement queued by then.
+pub fn is_disrupting(object: &Value) -> bool {
+    object
+        .pointer("/spec/taints")
+        .and_then(Value::as_array)
+        .is_some_and(|taints| {
+            taints.iter().any(|taint| {
+                taint.get("key").and_then(Value::as_str) == Some(DISRUPTED_TAINT)
+                    && taint.get("effect").and_then(Value::as_str) == Some("NoSchedule")
+            })
+        })
 }
 
 fn raw(object: &Value) -> Option<&Value> {
@@ -268,6 +286,32 @@ mod tests {
             binding(&pooled(json!({}))),
             binding(&node(json!({}), json!([]), json!({})))
         );
+    }
+
+    // covers UP-140: a node Karpenter has chosen to disrupt carries its `disrupted` NoSchedule
+    // taint; another taint, or the key with another effect, is not that.
+    #[test]
+    fn a_node_being_disrupted_carries_karpenters_taint() {
+        let tainted = |taints: Value| {
+            let mut node = pooled(json!({}));
+            node["spec"] = json!({"taints": taints});
+            node
+        };
+        assert!(is_disrupting(&tainted(
+            json!([{"key": DISRUPTED_TAINT, "effect": "NoSchedule"}])
+        )));
+        assert!(is_disrupting(&tainted(json!([
+            {"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"},
+            {"key": DISRUPTED_TAINT, "effect": "NoSchedule"},
+        ]))));
+        for other in [
+            json!([]),
+            json!([{"key": DISRUPTED_TAINT, "effect": "NoExecute"}]),
+            json!([{"key": "karpenter.sh/unregistered", "effect": "NoExecute"}]),
+        ] {
+            assert!(!is_disrupting(&tainted(other.clone())), "{other}");
+        }
+        assert!(!is_disrupting(&pooled(json!({}))));
     }
 
     // covers UP-140: a change is kept only with the annotation as sent.

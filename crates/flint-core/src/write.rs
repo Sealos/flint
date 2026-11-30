@@ -189,9 +189,12 @@ pub enum ResourceChange {
         from: HoldState,
     },
     /// From the protection the review read: another raw annotation by then is a conflict.
+    /// `disrupting`: Karpenter had already chosen the node for disruption when the review read
+    /// it ([`crate::karpenter_protect::is_disrupting`]), so protecting it may not stop that.
     Disruption {
         change: ProtectChange,
         from: Protection,
+        disrupting: bool,
     },
 }
 

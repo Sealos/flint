@@ -135,7 +135,11 @@ async fn protect_then_unprotect_send_only_the_annotation() {
         let review = review(&core, &server, change).await;
         assert_eq!(
             change_of(&review),
-            ResourceChange::Disruption { change, from }
+            ResourceChange::Disruption {
+                change,
+                from,
+                disrupting: false
+            }
         );
         let body = json!({"metadata": {
             "uid": "uid-node", "resourceVersion": read,
@@ -170,6 +174,38 @@ async fn protect_then_unprotect_send_only_the_annotation() {
             json!({NODE_POOL_LABEL: "general"})
         );
     }
+}
+
+// covers UP-140: a node Karpenter has already chosen to disrupt (its `karpenter.sh/disrupted`
+// NoSchedule taint) can still be protected: the review says it is being replaced, read from the
+// same node it reviews, and the one PATCH is the annotation alone, as for any node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_karpenter_is_replacing_is_reviewed_as_such_and_still_protected() {
+    let server = server_with(json!({})).await;
+    let mut tainted = live(&server);
+    tainted["spec"]["taints"] = json!([
+        {"key": flint_core::karpenter_protect::DISRUPTED_TAINT, "effect": "NoSchedule"}
+    ]);
+    server.set_object(&nodes(), tainted);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server, ProtectChange::Protect).await;
+    assert_eq!(
+        change_of(&review),
+        ResourceChange::Disruption {
+            change: ProtectChange::Protect,
+            from: Protection::Unprotected,
+            disrupting: true,
+        }
+    );
+    let before = server.writes().len();
+    core.handle.run_write(review.into_intent()).await.unwrap();
+    let sent = patches(&server, before);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].2["metadata"]["annotations"],
+        json!({DO_NOT_DISRUPT: "true"})
+    );
+    assert_eq!(annotations(&server), json!({DO_NOT_DISRUPT: "true"}));
 }
 
 // covers UP-140: a node Karpenter does not manage is refused at review, and a node Karpenter
@@ -223,8 +259,13 @@ async fn a_change_after_the_recheck_is_a_conflict_not_overwritten() {
         let (fault, hold) = Fault::hold();
         server.inject(fault.on(&nodes()).verb(Verb::Other).times(1));
         let handle = core.handle.clone();
-        let run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
-        hold.reached().await;
+        let mut run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+        // A write that ends before its PATCH (its recheck failing, say) fails the test with its
+        // result instead of waiting on a hold it never reaches.
+        tokio::select! {
+            () = hold.reached() => {}
+            ended = &mut run => panic!("{change:?}: the write ended before its PATCH: {ended:?}"),
+        }
         changed_to(&server, elsewhere.clone());
         hold.release();
         let result = run.await.unwrap();
@@ -249,7 +290,8 @@ async fn another_raw_value_since_the_review_is_a_conflict() {
             change_of(&review),
             ResourceChange::Disruption {
                 change,
-                from: Protection::Other
+                from: Protection::Other,
+                disrupting: false
             }
         );
         let mut changed = live(&server);

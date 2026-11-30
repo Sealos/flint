@@ -1073,6 +1073,10 @@ Deferred until cluster sets are scheduled (#199).
   change between that read and the write, is a conflict that opens a new review, and nothing is overwritten or
   retried. A cluster that does not keep the annotation as sent shows a warning, not "Protected". A protected cluster, a
   kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Already being replaced.** A node Karpenter has already chosen to disrupt carries its `karpenter.sh/disrupted`
+  NoSchedule taint. Protect is still offered, but its confirmation says first that Karpenter is already replacing the
+  node and that protecting it now may not stop that, and once written it shows a warning that the replacement may
+  still go ahead, not "Protected". This is read from the node the review reads; the NodeClaim is not read.
 - **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
   and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
   only for the value `"true"`: a node with another value offers Protect, which replaces it.

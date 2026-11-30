@@ -183,7 +183,13 @@ pub(crate) fn review(
             if let Some(why) = karpenter_protect::invalid(change, from) {
                 return Err(WriteError::Rejected(why));
             }
-            Ok(ResourceChange::Disruption { change, from })
+            // Karpenter already replacing the node is said, not refused: the annotation is still
+            // set, and the review and the outcome say it may not stop that.
+            Ok(ResourceChange::Disruption {
+                change,
+                from,
+                disrupting: karpenter_protect::is_disrupting(live),
+            })
         }
         _ => refuse("changed this way"),
     }
@@ -1949,6 +1955,7 @@ mod tests {
             Ok(ResourceChange::Disruption {
                 change: ProtectChange::Protect,
                 from: Protection::Unprotected,
+                disrupting: false,
             })
         );
         assert_eq!(
@@ -1960,6 +1967,20 @@ mod tests {
             Ok(ResourceChange::Disruption {
                 change: ProtectChange::Unprotect,
                 from: Protection::Protected,
+                disrupting: false,
+            })
+        );
+        // A node Karpenter has chosen to disrupt is still offered, and the review says so.
+        let mut disrupted = karpenters(json!({}));
+        disrupted["spec"] = json!({"taints": [
+            {"key": crate::karpenter_protect::DISRUPTED_TAINT, "effect": "NoSchedule"}
+        ]});
+        assert_eq!(
+            review(&nodes, &disrupted, protect.clone()),
+            Ok(ResourceChange::Disruption {
+                change: ProtectChange::Protect,
+                from: Protection::Unprotected,
+                disrupting: true,
             })
         );
         let rejected = |kind: &KindInfo, live: &Value, proposal: &WriteProposal| match review(

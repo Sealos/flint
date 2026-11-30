@@ -146,7 +146,11 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             }
             lines
         }
-        ResourceChange::Disruption { change, from } => protect_lines(*change, *from),
+        ResourceChange::Disruption {
+            change,
+            from,
+            disrupting,
+        } => protect_lines(*change, *from, *disrupting),
         _ => Vec::new(),
     }
 }
@@ -203,16 +207,26 @@ fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold
     }
 }
 
+/// Said of a node Karpenter had already chosen to disrupt when it was read: it carried Karpenter's
+/// `disrupted` taint.
+const DISRUPTING_ALREADY: &str = "Karpenter is already replacing this node: protecting it now may \
+                                  not stop that.";
+
 /// What protecting a Karpenter node from disruption, or removing that, does, and the annotation
-/// it writes.
-fn protect_lines(change: ProtectChange, from: Protection) -> Vec<String> {
+/// it writes. A node Karpenter has already chosen to disrupt (`disrupting`) says first that the
+/// annotation may not stop that.
+fn protect_lines(change: ProtectChange, from: Protection, disrupting: bool) -> Vec<String> {
     match change {
         ProtectChange::Protect => {
-            let mut lines = vec![
+            let mut lines = Vec::new();
+            if disrupting {
+                lines.push(DISRUPTING_ALREADY.to_owned());
+            }
+            lines.extend([
                 "Karpenter stops consolidating this node and replacing it for drift.".to_owned(),
                 "Expiry, interruption and deletion still remove it.".to_owned(),
                 format!("Sets {DO_NOT_DISRUPT}: \"true\"."),
-            ];
+            ]);
             if from == Protection::Other {
                 lines.push(format!(
                     "Replaces its {DO_NOT_DISRUPT} value, which Karpenter does not read as \
@@ -516,10 +530,31 @@ pub(in crate::ui) fn done_text(
     let name = format!("{name} on {}", single_line(target.cluster.as_str()));
     let done = match action {
         WriteAction::ApplyYaml(_) => format!("Applied changes to {name}."),
-        WriteAction::Resource(action) => change_done(action.change(), &name),
+        WriteAction::Resource(action) => return change_outcome(action.change(), &name, stored),
         _ => format!("Changed {name}."),
     };
     stored_text(&name, stored, done)
+}
+
+/// What a resource change to `name` that went through says, and whether as a warning: as
+/// [`stored_text`], except that protection set on a node Karpenter was already replacing at
+/// review is not called protected.
+fn change_outcome(change: &ResourceChange, name: &str, stored: &Stored) -> (String, bool) {
+    let (text, warning) = stored_text(name, stored, change_done(change, name));
+    match change {
+        ResourceChange::Disruption {
+            change: ProtectChange::Protect,
+            disrupting: true,
+            ..
+        } if !warning => (
+            format!(
+                "Set {DO_NOT_DISRUPT} on {name}, but Karpenter was already replacing it: that \
+                 may still go ahead."
+            ),
+            true,
+        ),
+        _ => (text, warning),
+    }
 }
 
 /// `done`, what a write to `name` did, unless the cluster stored it otherwise than sent: then
@@ -1147,7 +1182,11 @@ mod tests {
         use flint_core::write::Stored;
 
         use super::{change_done, stored_text};
-        let change = |change, from| ResourceChange::Disruption { change, from };
+        let change = |change, from| ResourceChange::Disruption {
+            change,
+            from,
+            disrupting: false,
+        };
         let protect = change(ProtectChange::Protect, Protection::Unprotected);
         let unprotect = change(ProtectChange::Unprotect, Protection::Protected);
         for (change, ok, title) in [
@@ -1192,6 +1231,61 @@ mod tests {
         let (text, warning) = stored_text(name, &altered, change_done(&protect, name));
         assert!(warning);
         assert!(!text.contains("Protected"), "{text}");
+    }
+
+    // covers UP-140: protecting a node Karpenter had already chosen to disrupt is allowed, but
+    // its review says first that the annotation may not stop the replacement, and the outcome
+    // warns instead of calling it protected. Allowing disruption of such a node says nothing more.
+    #[test]
+    fn protecting_a_node_already_being_replaced_warns_at_review_and_after() {
+        use flint_core::karpenter_protect::{ProtectChange, Protection};
+        use flint_core::write::Stored;
+
+        use super::{DISRUPTING_ALREADY, change_outcome};
+        let disrupting = |change, from| ResourceChange::Disruption {
+            change,
+            from,
+            disrupting: true,
+        };
+        let protect = disrupting(ProtectChange::Protect, Protection::Unprotected);
+        let lines = change_lines(&protect);
+        assert_eq!(lines[0], DISRUPTING_ALREADY);
+        assert!(lines[0].contains("already replacing"), "{}", lines[0]);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let name = "ip-10-0-1-7 on prod";
+        for stored in [Stored::Generation(3), Stored::Unknown] {
+            let (text, warning) = change_outcome(&protect, name, &stored);
+            assert!(warning, "{text}");
+            assert!(!text.contains("Protected"), "{text}");
+            assert!(text.contains("already replacing"), "{text}");
+        }
+        let altered = Stored::Altered("the cluster did not keep it".to_owned());
+        let (text, warning) = change_outcome(&protect, name, &altered);
+        assert!(warning);
+        assert!(text.contains("did not keep it"), "{text}");
+
+        let calm = ResourceChange::Disruption {
+            change: ProtectChange::Protect,
+            from: Protection::Unprotected,
+            disrupting: false,
+        };
+        assert!(!change_lines(&calm).contains(&DISRUPTING_ALREADY.to_owned()));
+        assert_eq!(
+            change_outcome(&calm, name, &Stored::Unknown),
+            (
+                "Protected ip-10-0-1-7 on prod from Karpenter disruption.".to_owned(),
+                false
+            )
+        );
+        let unprotect = disrupting(ProtectChange::Unprotect, Protection::Protected);
+        assert!(!change_lines(&unprotect).contains(&DISRUPTING_ALREADY.to_owned()));
+        assert_eq!(
+            change_outcome(&unprotect, name, &Stored::Unknown),
+            (
+                "Allowed Karpenter disruption of ip-10-0-1-7 on prod.".to_owned(),
+                false
+            )
+        );
     }
 
     // covers UP-134, UP-53: a write the cluster stored otherwise than sent (a webhook dropping
