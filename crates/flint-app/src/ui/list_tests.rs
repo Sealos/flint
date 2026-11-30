@@ -1847,15 +1847,18 @@ async fn measure_frame_cost_with_10k_rows(cx: &mut TestAppContext) {
         window.try_find("row-uid-pod-00000").is_some()
     })
     .await;
-    let frames = 300;
-    let started = std::time::Instant::now();
+    let frames = 300usize;
+    let mut times = Vec::with_capacity(frames);
     for _ in 0..frames {
+        let started = std::time::Instant::now();
         cx.update_window(window, |_, window, _| window.refresh())
             .unwrap();
         cx.run_until_parked();
+        times.push(started.elapsed());
     }
-    let per_frame = started.elapsed() / frames;
-    eprintln!("10k rows: {per_frame:?} per frame (headless, {frames} frames)");
+    times.sort();
+    let (p50, p95) = (times[frames / 2], times[frames * 95 / 100]);
+    eprintln!("10k rows: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
 }
 
 // A closed list is freed, with its filter: when another kind replaces it (focus moves to the
