@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
@@ -49,7 +50,12 @@ async fn driven_hearing(
             if cancel_after == Some(cluster.as_str()) {
                 cancel.cancel();
             }
-            async move { outcome.map(|wait| wait.map(std::future::ready)) }
+            async move {
+                outcome.map(|wait| match wait {
+                    Some(status) => Turn::Waits(std::future::ready(status)),
+                    None => Turn::Ended(FleetStatus::Done),
+                })
+            }
         },
     )
     .await;
@@ -358,4 +364,116 @@ fn a_wait_needs_the_object_and_generation_its_write_made() {
             "case {case}"
         );
     }
+}
+
+// covers #882: a preview's answers keep the plan's order, however its members finish.
+#[tokio::test(start_paused = true)]
+async fn previewed_answers_keep_the_plan_order() {
+    let items: Vec<u64> = (0..6).collect();
+    let answers = in_order(items, 6, |item| async move {
+        // The first answers last.
+        tokio::time::sleep(Duration::from_millis(60 - item * 10)).await;
+        item
+    })
+    .await;
+    assert_eq!(answers, [0, 1, 2, 3, 4, 5]);
+}
+
+/// Counts reviews going now, and the most that ever went at once.
+#[derive(Default)]
+struct Going {
+    now: AtomicUsize,
+    most: AtomicUsize,
+    started: AtomicUsize,
+    stopped: AtomicUsize,
+}
+
+/// Counts a review as going until dropped, finished or not.
+struct Review<'a>(&'a Going);
+
+impl<'a> Review<'a> {
+    fn start(going: &'a Going) -> Self {
+        let now = going.now.fetch_add(1, Ordering::SeqCst) + 1;
+        going.most.fetch_max(now, Ordering::SeqCst);
+        going.started.fetch_add(1, Ordering::SeqCst);
+        Review(going)
+    }
+}
+
+impl Drop for Review<'_> {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::SeqCst);
+        self.0.stopped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// covers #882: no more members are reviewed at once than the bound.
+#[tokio::test(start_paused = true)]
+async fn a_preview_reviews_at_most_its_bound_at_once() {
+    let going = Going::default();
+    let items: Vec<u64> = (0..10).collect();
+    let answers = in_order(items, PREVIEW_CONCURRENCY, |item| {
+        let going = &going;
+        async move {
+            let _review = Review::start(going);
+            tokio::time::sleep(Duration::from_millis(10 + item % 3)).await;
+            item
+        }
+    })
+    .await;
+    assert_eq!(answers, (0..10).collect::<Vec<_>>());
+    assert_eq!(going.most.load(Ordering::SeqCst), PREVIEW_CONCURRENCY);
+    assert_eq!(going.started.load(Ordering::SeqCst), 10);
+}
+
+// covers #882: a slow member holds back only its own entry: every other member is reviewed while
+// it is still going, the ones past the bound too.
+#[tokio::test]
+async fn a_slow_member_does_not_hold_back_the_others() {
+    let others_done = tokio::sync::Notify::new();
+    let done = AtomicUsize::new(0);
+    let items: Vec<usize> = (0..8).collect();
+    let answers = tokio::time::timeout(
+        Duration::from_secs(10),
+        in_order(items, PREVIEW_CONCURRENCY, |item| {
+            let (others_done, done) = (&others_done, &done);
+            async move {
+                if item == 0 {
+                    // Ends only once all seven others have.
+                    others_done.notified().await;
+                } else if done.fetch_add(1, Ordering::SeqCst) + 1 == 7 {
+                    others_done.notify_one();
+                }
+                item
+            }
+        }),
+    )
+    .await
+    .expect("the others finish while the first is still going");
+    assert_eq!(answers, (0..8).collect::<Vec<_>>());
+}
+
+// covers #882: dropping a preview stops every review still going, and starts no other.
+#[tokio::test]
+async fn a_dropped_preview_stops_its_reviews() {
+    let going = Going::default();
+    let reached = tokio::sync::Semaphore::new(0);
+    let items: Vec<u64> = (0..10).collect();
+    {
+        let preview = in_order(items, PREVIEW_CONCURRENCY, |_| {
+            let (going, reached) = (&going, &reached);
+            async move {
+                let _review = Review::start(going);
+                reached.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+        });
+        tokio::select! {
+            _ = preview => unreachable!("no review ends"),
+            permits = reached.acquire_many(PREVIEW_CONCURRENCY as u32) => drop(permits),
+        }
+    }
+    assert_eq!(going.started.load(Ordering::SeqCst), PREVIEW_CONCURRENCY);
+    assert_eq!(going.stopped.load(Ordering::SeqCst), PREVIEW_CONCURRENCY);
+    assert_eq!(going.now.load(Ordering::SeqCst), 0);
 }

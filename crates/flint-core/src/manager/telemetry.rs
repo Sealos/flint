@@ -157,32 +157,29 @@ impl ClusterManager {
             .retain(|cluster| running.contains(&cluster) || keep.holds_board_entry(cluster));
     }
 
-    /// The seconds a pod on `id` may stay Pending, at the server the context points to now.
-    pub(super) fn pending_after(&self, id: &str) -> u32 {
+    /// How long a pod on `id` may stay Pending and an autoscaler at its limit, at the server the
+    /// context points to now.
+    pub(super) fn problem_waits(&self, id: &str) -> crate::problems::ProblemWaits {
         let server = self
             .cluster(id)
             .and_then(|slot| slot.info.server.as_deref());
-        self.settings
-            .thresholds_for(id, server)
-            .get(crate::thresholds::ThresholdMetric::PendingPodSeconds)
+        crate::problems::ProblemWaits::of(&self.settings.thresholds_for(id, server))
     }
 
-    /// Gives every running feed its Pending threshold, so a change applies without a restart.
-    pub(super) fn apply_pending_thresholds(&self) {
+    /// Gives every running feed its problem waits, so a change applies without a restart.
+    pub(super) fn apply_problem_waits(&self) {
         for slot in &self.clusters {
             if let Some(running) = &slot.telemetry {
-                running
-                    .feed
-                    .set_pending_after(self.pending_after(&slot.info.name));
+                running.feed.set_waits(self.problem_waits(&slot.info.name));
             }
         }
-        self.apply_kept_pending_thresholds();
+        self.apply_kept_problem_waits();
     }
 
     fn start_telemetry(&mut self, index: usize, id: &str) {
         let target = cluster::Target::of(&self.kubeconfig.merged, id);
         let timing = self.telemetry_timing;
-        let pending_after = self.pending_after(id);
+        let waits = self.problem_waits(id);
         let requests = self
             .telemetry
             .request_gate(reads_token_file(&self.kubeconfig.merged, id));
@@ -206,7 +203,7 @@ impl ClusterManager {
             Arc::clone(&trends),
             timing,
             requests,
-            pending_after,
+            waits,
         );
         self.telemetry
             .publish(id, generation, pin, &mut feed, trends);

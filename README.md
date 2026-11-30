@@ -198,8 +198,8 @@ Flint is in early development.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.
-- **Toggle Problems Only** in pod, workload and node lists shows only rows with problems, by the same rules as the
-  overview and the alerts.
+- **Toggle Problems Only** in pod, workload, node, HPA and KEDA ScaledObject lists shows only rows with problems, by
+  the same rules as the overview and the alerts.
 - CPU and memory usage from metrics-server: columns in pod, node and workload lists, drawn as bars against the
   row's request and limit (or the node's allocatable), and rings in the detail pane. A cluster overview and the set
   dashboard show CPU and memory sparklines over the metrics history, 1 to 24 hours (6 by default, a setting with a
@@ -522,6 +522,7 @@ watch_mode = "all"                # or "on_view"
 # restarts_last_hour = 5
 # warning_events_last_hour = 10
 # pending_pod_seconds = 300      # a pod Pending longer counts as a problem
+# at_limit_seconds = 900         # an autoscaler at its maximum longer counts as a problem
 # history_hours = 6              # hours of CPU and memory history kept in memory
 
 # Named cluster sets of 2 to 5 clusters, written by Save Cluster Set…. Each member is pinned to its server.

@@ -335,7 +335,7 @@ Two modes, set globally with an optional per-cluster override ([ADR-0008](./adr/
   watched. Moving between lists is instant.
 - **On view:** Flint watches a kind only while a list or detail view for it is open. Uses less memory on very large
   clusters, but a list may need a moment to load when you open it. Problem detection still runs (#715): the
-  telemetry feed, with its seven kinds and per-kind caps, runs while the cluster is connected as the selected cluster
+  telemetry feed, with its nine kinds (KEDA's ScaledObjects only where served) and per-kind caps, runs while the cluster is connected as the selected cluster
   or an open set member, overview open or not. It follows that connection and never makes one: a member whose
   sign-in runs a program has a feed in the background only with keep-watching consent.
 
@@ -546,11 +546,20 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
   refusal's sentence ("Can't restart the shell: alpha is not connected.", "Can't reconnect the logs: …";
   `detail::refused`). On a tab whose session runs, Cmd-R falls through to Refresh. The ended and failed banners of
-  log and shell tabs carry Reconnect and Restart shell buttons.
-- **Many tabs.** The strip scrolls the active tab into view whenever a tab opens, is shown or closes, and on the
-  frame after the tab bar changes width (the window or a pane was resized) or a kubeconfig reload changes chips. Show Dock Tabs (`dock::ShowTabList`,
-  Shift-Cmd-J, or the button at the strip's end) lists every tab with its cluster and status and shows the one
-  picked (`dock::ActivateTab`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  log and shell tabs carry Reconnect and Restart shell buttons, and a Copy error button (`dock::CopyTabError`) that
+  copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
+  want of permission offers no Restart shell, which would fail the same way.
+- **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
+  fitted from the first one shown, the wheel moves it a tab at a time, and chevrons at its ends with a `+N` count
+  button say how many are out of view. The room it leaves is the bar less the measured width of the buttons that end it.
+  The offset changes with the strip's width, so no tab is drawn cut for a frame.
+- **Keeping the active tab in view.** The strip brings it into view whenever a tab opens, is shown or closes, when the
+  tab bar changes width, and when the tabs' widths change (a kubeconfig reload changes chips). The request stays until
+  the tab is wholly in view of a layout whose tab widths no longer change.
+- **Listing and badges.** The count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the
+  strip's end) lists every tab with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar
+  cluster with shells, log streams (a Previous Logs tab still reading too) or port forwards open on it carries a
+  `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's

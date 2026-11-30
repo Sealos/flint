@@ -17,7 +17,6 @@ use flint_core::{
     ClusterDiscovery, ClusterId, KindId, NavEntry, NavSection, SectionKind, SyncState,
 };
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
@@ -210,6 +209,25 @@ impl NavPanel {
         }
     }
 
+    /// Forgets the open sections of clusters that are no longer listed, so contexts that come
+    /// and go (cloud CLIs adding temporary ones, a KUBECONFIG switch) leave nothing behind.
+    /// An open set with no active cluster keeps them under its first member, listed or not: that
+    /// member may have left the kubeconfig while the set runs.
+    pub fn retain_clusters(&mut self, listed: impl Fn(&str) -> bool) {
+        let shown = match (&self.set, &self.cluster) {
+            (Some(set), None) => set.first_member().cloned(),
+            _ => None,
+        };
+        self.collapsed
+            .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+    }
+
+    /// The clusters whose open sections are remembered, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn remembered_clusters(&self) -> usize {
+        self.collapsed.len()
+    }
+
     /// Shows what the open set's `members` serve (`None`: no set is open), with `selected`
     /// marked: switching the active cluster inside a set keeps the set's kind open.
     pub fn set_cluster_set(
@@ -245,6 +263,12 @@ impl NavPanel {
             self.problems = badges;
             cx.notify();
         }
+    }
+
+    /// The problem count shown beside `kind`, if any.
+    #[cfg(test)]
+    pub(in crate::ui) fn problem_badge(&self, kind: &KindId) -> Option<&ProblemBadge> {
+        self.problems.get(kind)
     }
 
     /// The open set's kinds, if a set is open.
@@ -601,13 +625,7 @@ impl Render for NavPanel {
                             "Discovering resources…"
                         })
                         .when(retry, |el| {
-                            el.child(
-                                Button::new("nav-retry")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Retry")
-                                    .on_click(registry::on_click(RetryConnection)),
-                            )
+                            el.child(super::theme::retry_button("nav-retry", RetryConnection))
                         }))
                     .into_any_element(),
                 );

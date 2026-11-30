@@ -41,7 +41,7 @@ use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
-    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyText, DefaultWatchAllKinds,
+    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideFromAi, HideOthers, JumpToEnd,
@@ -73,8 +73,9 @@ use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
-    CordonNode, DeleteObject, DrainNode, NamespacePickerNext, NamespacePickerPrevious,
-    OpenNamespaceFilter, RestartObject, ScaleObject, ShowDrainReport, UncordonNode,
+    CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
+    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, RestartObject, ResumeAutoscaler,
+    ScaleObject, ShowDrainReport, UncordonNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
@@ -208,6 +209,15 @@ impl Workspace {
         })
         .bind::<DrainNode>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Drain, window, cx)
+        })
+        .bind::<PauseAutoscaler>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Pause, window, cx)
+        })
+        .bind::<HoldReplicas>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::HoldReplicas, window, cx)
+        })
+        .bind::<ResumeAutoscaler>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Resume, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -524,6 +534,15 @@ impl Workspace {
             .when::<RestartObject>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::RolloutRestart, cx).is_ok()
             })
+            .when::<PauseAutoscaler>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Pause, cx).is_ok()
+            })
+            .when::<HoldReplicas>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::HoldReplicas, cx).is_ok()
+            })
+            .when::<ResumeAutoscaler>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Resume, cx).is_ok()
+            })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
             })
@@ -589,6 +608,7 @@ impl Workspace {
                 dock.is_visible() && dock.tab_count() > 1
             })
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
+            .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ReconnectLogs>(|ws, cx| restartable_here(ws, true, cx))
             // Not on a protected cluster: the tab says why, with Unlock… beside it.
             .when::<RestartShell>(|ws, cx| {

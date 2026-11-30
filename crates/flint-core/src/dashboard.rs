@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
-use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, Scaler, WorkloadKind};
 use crate::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
 
 /// How far back a Warning event counts.
@@ -50,18 +50,38 @@ pub enum ProblemCategory {
     FailedJobs,
     /// Deployments, StatefulSets and DaemonSets short of their desired replicas.
     ShortWorkloads,
+    /// HorizontalPodAutoscalers that cannot scale or have stayed at their maximum.
+    Hpas,
+    /// KEDA ScaledObjects that cannot scale or have stayed at their maximum.
+    Keda,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
         Self::PendingClaims,
         Self::FailedJobs,
         Self::ShortWorkloads,
+        Self::Hpas,
+        Self::Keda,
     ];
+
+    /// The category of an autoscaler's problems. Each autoscaler has its own.
+    pub const fn of_scaler(scaler: Scaler) -> Self {
+        match scaler {
+            Scaler::Hpa => Self::Hpas,
+            Scaler::Keda => Self::Keda,
+        }
+    }
+
+    /// Whether a dashboard shows this count only when it is not zero. An autoscaler's count is
+    /// one: most clusters never have a problem with one, and some run none.
+    pub const fn hidden_when_zero(self) -> bool {
+        matches!(self, Self::Hpas | Self::Keda)
+    }
 
     /// The category a classified problem counts under.
     pub const fn of_kind(kind: ProblemKind) -> Self {
@@ -73,6 +93,7 @@ impl ProblemCategory {
             ProblemKind::NodeNotReady => Self::NotReadyNodes,
             ProblemKind::JobFailed => Self::FailedJobs,
             ProblemKind::WorkloadShort => Self::ShortWorkloads,
+            ProblemKind::Scaling(scaler, _) => Self::of_scaler(scaler),
         }
     }
 
@@ -84,7 +105,9 @@ impl ProblemCategory {
             | Self::NotReadyNodes
             | Self::PendingClaims
             | Self::FailedJobs
-            | Self::ShortWorkloads => None,
+            | Self::ShortWorkloads
+            | Self::Hpas
+            | Self::Keda => None,
         }
     }
 
@@ -337,6 +360,12 @@ impl<'a> CountedObject<'a> {
                 name,
                 uid,
             } => (Some(*kind), namespace.as_str(), name, uid),
+            ProblemSubject::Scaler {
+                namespace,
+                name,
+                uid,
+                ..
+            } => (None, namespace.as_str(), name, uid),
         };
         Self {
             category,

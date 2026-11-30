@@ -89,10 +89,17 @@ pub struct Options {
     /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
+    /// A mutating admission webhook that takes this annotation out of every `PATCH` it would
+    /// store, dry runs included. None by default.
+    pub dropped_annotation: Option<&'static str>,
     /// A mutating admission webhook that puts back what is stored at this JSON pointer
-    /// (`/spec`, `/spec/replicas`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
-    /// that is not a dry run. None by default.
+    /// (`/spec`, `/spec/replicas`, `/metadata/annotations`) on every `PUT` that is not a dry
+    /// run, of any kind. None by default.
     pub revert_webhook: Option<&'static str>,
+    /// A mutating admission webhook that sets this annotation on every `PUT`, dry runs
+    /// included, to a value no two requests share (the number of writes received). None by
+    /// default.
+    pub stamp_webhook: Option<&'static str>,
     /// Stores a written `spec` as the API server encodes it: empty lists and maps left out, and
     /// a `cpu` quantity in millicores (`1.5` is `1500m`). Dry runs too. Off by default.
     pub normalizes: bool,
@@ -114,7 +121,9 @@ impl Default for Options {
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
             restart_webhook: false,
+            dropped_annotation: None,
             revert_webhook: None,
+            stamp_webhook: None,
             normalizes: false,
         }
     }
@@ -128,6 +137,10 @@ pub struct RequestRecord {
     /// The raw query string.
     pub query: String,
     pub verb: Verb,
+    /// The `Accept` header, empty when there was none. The server answers metadata-only
+    /// requests (`as=PartialObjectMetadataList`) with whole objects, as one that ignores the
+    /// header would, so a test can tell what the client asked for from what it parsed.
+    pub accept: String,
     /// `None` when the connection was dropped instead of answered.
     pub status: Option<u16>,
     /// The connection it came on: connections are numbered from 1, in the order the server
@@ -175,6 +188,8 @@ pub struct WriteRecord {
     pub status: Option<u16>,
     /// The connection it came on ([`RequestRecord::connection`]).
     pub connection: u64,
+    /// When it was recorded, to order writes that reached different servers.
+    pub arrived: std::time::Instant,
 }
 
 impl WriteRecord {
@@ -915,6 +930,7 @@ async fn handle(
         path: req.uri().path().to_owned(),
         query: req.uri().query().unwrap_or("").to_owned(),
         verb,
+        accept: accept.clone(),
         status: None,
         connection,
     };
@@ -942,6 +958,7 @@ async fn handle(
             return Err(io::Error::other("fault: connection dropped"));
         }
         Some(Effect::EndlessError) => forwards::endless_error(),
+        Some(Effect::Body(text)) => full(200, "application/json", text),
         Some(Effect::RefuseUpgrade) => execs::refused_upgrade(),
         Some(Effect::Forbidden) => error(&ApiError::new(
             403,
@@ -1018,6 +1035,7 @@ fn record_write(inner: &Inner, request: &RequestRecord, write: &writes::WriteReq
         body: write.body.clone(),
         status: None,
         connection: request.connection,
+        arrived: std::time::Instant::now(),
     });
     records.len() - 1
 }
@@ -1115,8 +1133,18 @@ fn put_object(
     {
         normalize(spec);
     }
+    if let Some(key) = inner.options.stamp_webhook
+        && let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut)
+    {
+        let stamp = lock(&inner.writes).len().to_string();
+        let annotations = metadata
+            .entry("annotations")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(annotations) = annotations.as_object_mut() {
+            annotations.insert(key.to_owned(), Value::String(stamp));
+        }
+    }
     if let Some(pointer) = inner.options.revert_webhook
-        && rollouts::is_workload(gvr)
         && !query.dry_run
         && let (Some(stored), Some(sent)) = (current.pointer(pointer), object.pointer_mut(pointer))
     {

@@ -99,6 +99,12 @@ pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static
             };
             (open, shown, namespace, name)
         }
+        ProblemSubject::Scaler {
+            scaler,
+            namespace,
+            name,
+            ..
+        } => (scaler.resource(), scaler.kind(), namespace, name),
     }
 }
 

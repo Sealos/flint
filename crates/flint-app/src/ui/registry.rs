@@ -308,7 +308,14 @@ actions!(
         /// Ask what a drain of the selected node may evict, then review and confirm it.
         DrainNode,
         /// Open the report of the latest drain that ended.
-        ShowDrainReport
+        ShowDrainReport,
+        /// Stop the selected autoscaler scaling, after a review and a confirmation.
+        PauseAutoscaler,
+        /// Ask for a replica count to hold the selected autoscaler's workload at, then review
+        /// and confirm it.
+        HoldReplicas,
+        /// Let the selected autoscaler scale again, after a review and a confirmation.
+        ResumeAutoscaler
     ]
 );
 actions!(
@@ -344,7 +351,9 @@ actions!(
         /// Open the active log tab's stream again once it ended or failed, in a new tab beside it.
         ReconnectLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
-        RestartShell
+        RestartShell,
+        /// Copy the full error text of the active shell or log tab that failed.
+        CopyTabError
     ]
 );
 actions!(
@@ -3600,6 +3609,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open what the latest drain did, also when it stopped early.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::unit::<PauseAutoscaler>(
+            "Pause Selected Autoscaler",
+            "Stop the selected KEDA ScaledObject scaling, at its current replicas, after a \
+             confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<HoldReplicas>(
+            "Hold Selected Autoscaler's Replicas",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
+             review and confirm it.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ResumeAutoscaler>(
+            "Resume Selected Autoscaler",
+            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
             "Compare Across Clusters",
             "Compare the selected object across the connected clusters. Read-only.",
@@ -3686,6 +3712,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Terminal, S::Dock)
         .keys(RESTART_SHELL, Some(DOCK)),
+        Spec::unit::<CopyTabError>(
+            "Copy Tab Error",
+            "Copy the full error text of the active shell or log tab that failed, as the tab has \
+             it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
             .of(C::View, S::Dock)
             .hidden(),

@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the seven kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the nine kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,8 +10,11 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the seven kinds, reads node metrics and asks once for the
-//! server version, nothing else.
+//! none to give. It lists and watches the nine kinds, reads node metrics, asks once for the
+//! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
+//! KEDA, an add-on: before listing them it asks discovery whether the cluster serves them, and
+//! where it does not they are known to be none, never listed, and asked about again only every
+//! ten minutes.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -38,6 +41,7 @@ mod metrics;
 mod objects;
 mod pods;
 mod problems;
+mod served;
 mod side;
 mod usage;
 
@@ -48,6 +52,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -59,7 +64,7 @@ use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCounts, ProblemSnapshot, ProblemSummariser};
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
-use crate::problems::{Problem, ProblemId, ProblemKind};
+use crate::problems::{Problem, ProblemId, ProblemKind, ProblemWaits};
 use crate::rollout::Rollout;
 
 pub(crate) use board::TelemetryBoard;
@@ -115,11 +120,14 @@ pub enum WatchedKind {
     StatefulSets,
     DaemonSets,
     ReplicaSets,
+    HorizontalPodAutoscalers,
+    /// KEDA's, on a cluster that serves them.
+    ScaledObjects,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -127,7 +135,26 @@ impl WatchedKind {
         Self::StatefulSets,
         Self::DaemonSets,
         Self::ReplicaSets,
+        Self::HorizontalPodAutoscalers,
+        Self::ScaledObjects,
     ];
+
+    /// Whether a cluster may lack it: it comes from an add-on whose CRD is not installed
+    /// everywhere. Not served, it holds no objects, so nothing is unchecked for want of it.
+    pub const fn optional(self) -> bool {
+        matches!(self, Self::ScaledObjects)
+    }
+}
+
+impl KindCheck {
+    /// Whether the objects of `kind` are known: current, or an optional kind not served.
+    pub fn known(&self, kind: WatchedKind) -> bool {
+        match self {
+            Self::Current => true,
+            Self::Failed(failure) => kind.optional() && failure.cause == FailureCause::NotServed,
+            Self::Starting | Self::TooLarge => false,
+        }
+    }
 }
 
 /// Why a kind could not be read.
@@ -338,9 +365,30 @@ struct Shared {
     dirty: Notify,
     /// Seconds a pod may stay Pending before it is a problem. Read on every pass.
     pending_after: AtomicU32,
+    /// Seconds an autoscaler may stay at its limit before it is a problem. Read on every pass.
+    at_limit_after: AtomicU32,
 }
 
 impl Shared {
+    fn new(waits: ProblemWaits) -> Self {
+        Self {
+            stores: Mutex::default(),
+            metrics: Mutex::default(),
+            version: Mutex::default(),
+            dirty: Notify::new(),
+            pending_after: AtomicU32::new(waits.pending_after),
+            at_limit_after: AtomicU32::new(waits.at_limit_after),
+        }
+    }
+
+    /// The waits in force now.
+    fn waits(&self) -> ProblemWaits {
+        ProblemWaits {
+            pending_after: self.pending_after.load(Ordering::Relaxed),
+            at_limit_after: self.at_limit_after.load(Ordering::Relaxed),
+        }
+    }
+
     fn stores(&self) -> MutexGuard<'_, Stores> {
         self.stores.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -391,15 +439,9 @@ impl Telemetry {
         trends: Arc<Mutex<TrendStore>>,
         timing: TelemetryTiming,
         requests: RequestGate,
-        pending_after: u32,
+        waits: ProblemWaits,
     ) -> Self {
-        let shared = Arc::new(Shared {
-            stores: Mutex::default(),
-            metrics: Mutex::default(),
-            version: Mutex::default(),
-            dirty: Notify::new(),
-            pending_after: AtomicU32::new(pending_after),
-        });
+        let shared = Arc::new(Shared::new(waits));
         let first = Arc::new(TelemetrySnapshot::starting(
             Arc::clone(&cluster),
             Timestamp::now(),
@@ -434,7 +476,9 @@ impl Telemetry {
         tasks.spawn(kind.clone().run::<Deployment>());
         tasks.spawn(kind.clone().run::<StatefulSet>());
         tasks.spawn(kind.clone().run::<DaemonSet>());
-        tasks.spawn(kind.run::<ReplicaSet>());
+        tasks.spawn(kind.clone().run::<ReplicaSet>());
+        tasks.spawn(kind.clone().run::<HorizontalPodAutoscaler>());
+        tasks.spawn(kind.run::<crate::problems::ScaledObject>());
         tasks.spawn(read_version(
             client.clone(),
             requests.clone(),
@@ -459,10 +503,17 @@ impl Telemetry {
         }
     }
 
-    /// Judges Pending pods against `seconds` from the next pass, which runs now if it changed.
-    pub(crate) fn set_pending_after(&self, seconds: u32) {
-        if self.shared.pending_after.swap(seconds, Ordering::Relaxed) != seconds {
-            self.shared.dirty.notify_one();
+    /// Judges problems against `waits` from the next pass, which runs now if they changed.
+    pub(crate) fn set_waits(&self, waits: ProblemWaits) {
+        let shared = &self.shared;
+        let pending = shared
+            .pending_after
+            .swap(waits.pending_after, Ordering::Relaxed);
+        let at_limit = shared
+            .at_limit_after
+            .swap(waits.at_limit_after, Ordering::Relaxed);
+        if pending != waits.pending_after || at_limit != waits.at_limit_after {
+            shared.dirty.notify_one();
         }
     }
 
@@ -561,6 +612,6 @@ pub async fn start_for_tests(
         trends,
         timing,
         RequestGate::default(),
-        crate::thresholds::ThresholdMetric::PendingPodSeconds.default_value(),
+        ProblemWaits::default(),
     ))
 }

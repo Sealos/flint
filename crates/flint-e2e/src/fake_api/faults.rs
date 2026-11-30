@@ -27,6 +27,9 @@ pub enum Effect {
     Delay(Duration),
     /// The response is sent normally once the test releases it ([`Fault::hold`]).
     Hold(HoldPoint),
+    /// A 200 with this body as it is, JSON or not, as a server or proxy that answers with
+    /// something the client cannot parse.
+    Body(String),
     /// The connection is closed without a response.
     DropConnection,
     /// A 503 whose body never ends, as a misbehaving proxy may send.
@@ -182,6 +185,11 @@ impl Fault {
             Fault::new(Effect::Hold(point)),
             RequestHold { reached, released },
         )
+    }
+
+    /// Answers with a 200 and this body ([`Effect::Body`]).
+    pub fn body(text: &str) -> Self {
+        Fault::new(Effect::Body(text.to_owned()))
     }
 
     pub fn drop_connection() -> Self {

@@ -2,7 +2,8 @@
 //!
 //! A [`FleetPlan`] names the action, the object (by kind, namespace and name) and an explicit
 //! list of admitted members. [`CoreHandle::preview_fleet`] reviews and server-dry-runs it on each
-//! member and returns a [`FleetPreview`], from which a caller can drop clusters.
+//! member, several members at once, and returns a [`FleetPreview`] in the plan's order, from which
+//! a caller can drop clusters.
 //! [`CoreHandle::run_fleet`] then runs it one cluster at a time and stops at the first failure.
 //!
 //! This module holds no client and decides nothing about access. Each request goes through
@@ -392,6 +393,9 @@ pub enum FleetStatus {
     /// Written, and its rollout finished.
     RolledOut,
     Failed(WriteError),
+    /// Written, but the cluster stored something other than what was reviewed (a mutating
+    /// admission webhook, say), in these words. Stops the run, whatever the kind.
+    Altered(String),
     /// Written, but its rollout failed or did not finish in time. Stops the run.
     RolloutFailed(RolloutFailure),
     /// Written, but the run was cancelled before its rollout finished.
@@ -402,7 +406,10 @@ pub enum FleetStatus {
 impl FleetStatus {
     /// Whether this cluster stops the run.
     fn stops_run(&self) -> bool {
-        matches!(self, Self::Failed(_) | Self::RolloutFailed(_))
+        matches!(
+            self,
+            Self::Failed(_) | Self::Altered(_) | Self::RolloutFailed(_)
+        )
     }
 }
 
@@ -420,8 +427,11 @@ pub struct FleetReport {
 }
 
 impl CoreHandle {
-    /// Reviews and server-dry-runs `plan` on each member, one at a time. A refusal is recorded
-    /// on that member and does not stop the others: nothing here changes a cluster.
+    /// Reviews and server-dry-runs `plan` on each member, up to [`PREVIEW_CONCURRENCY`] members
+    /// at a time, and keeps the entries in the plan's order. A refusal is recorded on that member
+    /// and does not stop the others: nothing here changes a cluster. Each member's review goes
+    /// through its own gate, on a handle bound to that member. Dropping the returned future stops
+    /// every review still going.
     pub fn preview_fleet(
         &self,
         plan: FleetPlan,
@@ -435,21 +445,22 @@ impl CoreHandle {
                 shown,
                 rollout_timeout,
             } = plan;
-            // One at a time: each member's write checks read the kubeconfig, and checks that
-            // overlap are refused.
-            let mut entries = Vec::with_capacity(members.len());
-            for member in members {
-                let uid = shown
+            let (core, action_ref, object_ref, shown_ref) = (&core, &action, &object, &shown);
+            // Each member's review asks its own gate on a handle bound to it: none shares a
+            // client or a check with another.
+            let entries = in_order(members, PREVIEW_CONCURRENCY, |member| async move {
+                let uid = shown_ref
                     .as_ref()
                     .filter(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
-                let review = review_member(&core, &member, &action, &object, uid).await;
-                entries.push(FleetPreviewEntry {
+                let review = review_member(core, &member, action_ref, object_ref, uid).await;
+                FleetPreviewEntry {
                     member,
                     review,
                     dropped: false,
-                });
-            }
+                }
+            })
+            .await;
             FleetPreview {
                 action,
                 object,
@@ -461,7 +472,8 @@ impl CoreHandle {
 
     /// Runs `preview` one cluster at a time, stopping at the first failure. After a write to a
     /// kind with rollouts, the next cluster starts only once that rollout has finished; a failed
-    /// or timed-out rollout is a failure. `on_result` hears each cluster as it ends, and before
+    /// or timed-out rollout is a failure, and so is a write the cluster stored other than
+    /// reviewed, whatever the kind. `on_result` hears each cluster as it ends, and before
     /// that as [`FleetStatus::WaitingForRollout`] while its rollout is awaited. While a cluster
     /// refused in the preview is not dropped, nothing runs: that cluster fails with its refusal
     /// and every other is not started. Writes are never retried.
@@ -504,8 +516,12 @@ impl CoreHandle {
                     at: k8s_openapi::jiff::Timestamp::now(),
                 };
                 let outcome = bound.run_write(intent.clone()).await?;
+                // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
+                if let Stored::Altered(why) = &outcome.stored {
+                    return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
+                }
                 if !waits {
-                    return Ok(None);
+                    return Ok(Turn::Ended(FleetStatus::Done));
                 }
                 let wait = Rollout {
                     core: bound,
@@ -518,10 +534,35 @@ impl CoreHandle {
                     cancel,
                     timeout,
                 };
-                Ok(Some(wait.awaited()))
+                Ok(Turn::Waits(wait.awaited()))
             }
         })
     }
+}
+
+/// How many members a preview reviews at once. A preview changes nothing, so its members need
+/// not wait for each other; a run still goes one member at a time.
+pub const PREVIEW_CONCURRENCY: usize = 4;
+
+/// Runs `review` on each of `items`, at most `limit` at a time, and returns the answers in the
+/// order of `items`, however they finish. A slow item holds back only its own answer: the next
+/// item starts as soon as any other finishes. Dropping the future drops every review still going.
+async fn in_order<I, T, F>(items: Vec<I>, limit: usize, mut review: impl FnMut(I) -> F) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    use futures::StreamExt as _;
+    let mut answers: Vec<Option<T>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    let started = items.into_iter().enumerate().map(|(index, item)| {
+        let answer = review(item);
+        async move { (index, answer.await) }
+    });
+    let mut finished = futures::stream::iter(started).buffer_unordered(limit.max(1));
+    while let Some((index, answer)) = finished.next().await {
+        answers[index] = Some(answer);
+    }
+    // Every item answered, each once.
+    answers.into_iter().flatten().collect()
 }
 
 /// How long a run waits for one member's rollout unless its plan says otherwise: a Deployment's
@@ -594,15 +635,15 @@ impl Rollout {
                 read = tokio::time::timeout_at(deadline, read) => read,
                 () = self.cancelled() => return FleetStatus::RolloutNotAwaited,
             };
+            // A cancel while that read was answered wins over what it found, an error too.
+            if self.cancel.is_cancelled() {
+                return FleetStatus::RolloutNotAwaited;
+            }
             let object = match read {
                 Err(_) => return failed(RolloutFailure::TimedOut(self.timeout)),
                 Ok(Err(error)) => return failed(RolloutFailure::Unread(error)),
                 Ok(Ok(object)) => object,
             };
-            // A cancel while that read was answered wins over what it found.
-            if self.cancel.is_cancelled() {
-                return FleetStatus::RolloutNotAwaited;
-            }
             // The object written, not one made since under its name.
             if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
                 return failed(RolloutFailure::Unread(WriteError::Replaced));
@@ -695,6 +736,14 @@ struct Step<W> {
     work: W,
 }
 
+/// How a step's work in [`drive`] went on from its write.
+enum Turn<A> {
+    /// The cluster ended with this status.
+    Ended(FleetStatus),
+    /// A wait (its rollout) that ends the cluster.
+    Waits(A),
+}
+
 /// The run loop: knows nothing about what a step does. A step's work that leaves a wait
 /// (its rollout) is heard as waiting, then ends when the wait does. After a failure or a cancel,
 /// no later step's work starts.
@@ -705,7 +754,7 @@ async fn drive<W, F, A>(
     mut run: impl FnMut(W) -> F,
 ) -> FleetReport
 where
-    F: Future<Output = Result<Option<A>, WriteError>>,
+    F: Future<Output = Result<Turn<A>, WriteError>>,
     A: Future<Output = FleetStatus>,
 {
     let mut results = Vec::with_capacity(steps.len());
@@ -721,8 +770,8 @@ where
             FleetStatus::Skipped(FleetSkip::Cancelled)
         } else {
             let status = match run(step.work).await {
-                Ok(None) => FleetStatus::Done,
-                Ok(Some(wait)) => {
+                Ok(Turn::Ended(status)) => status,
+                Ok(Turn::Waits(wait)) => {
                     on_result(&FleetResult {
                         cluster: step.cluster.clone(),
                         status: FleetStatus::WaitingForRollout,

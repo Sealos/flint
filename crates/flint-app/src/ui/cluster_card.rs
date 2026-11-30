@@ -69,6 +69,13 @@ pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> 
         "deployments" => ("apps", "deployments", "Deployments"),
         "statefulsets" => ("apps", "statefulsets", "Stateful Sets"),
         "daemonsets" => ("apps", "daemonsets", "Daemon Sets"),
+        "horizontalpodautoscalers" => (
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "Horizontal Pod Autoscalers",
+        ),
+        // A custom resource, named as the navigation names it.
+        "scaledobjects" => ("keda.sh", "scaledobjects", "ScaledObjects"),
         _ => return None,
     };
     Some((KindId::new(group, plural), label))
@@ -160,7 +167,12 @@ impl ClusterCard {
 
     /// The card in one line, for accessibility and tests.
     pub fn description(&self) -> String {
-        let counts: Vec<String> = self.tiles.iter().map(ProblemTile::description).collect();
+        let counts: Vec<String> = self
+            .tiles
+            .iter()
+            .filter(|tile| !tile.hidden())
+            .map(ProblemTile::description)
+            .collect();
         match self.note() {
             Some(note) => format!("{}: {note} {}", self.shown, counts.join(", ")),
             None => format!("{}: {}", self.shown, counts.join(", ")),
@@ -507,58 +519,63 @@ pub(in crate::ui) fn render_card(
             .test_support()
             .into_any_element(),
     };
-    let rows = card.tiles.iter().flat_map(|tile| {
-        let name = category_name(tile.category);
-        let links_kinds =
-            tile.category == ProblemCategory::ShortWorkloads && card.short_kinds.len() > 1;
-        let target = (opens
-            && tile.opens_list()
-            && !links_kinds
-            && (tile.category != ProblemCategory::ShortWorkloads || !card.short_kinds.is_empty()))
-        .then(|| CardTarget::Problem {
-            category: name,
-            kind: (tile.category == ProblemCategory::ShortWorkloads)
-                .then(|| card.short_kinds.first().map(|kind| (*kind).to_owned()))
-                .flatten(),
-        });
-        let mut rows = vec![
-            count_link(
-                format!("set-card-{cluster}-{name}"),
-                tile.label.to_owned(),
-                tile.value(),
-                level_color(tile.level, theme),
-                target.and_then(|target| actions(cluster, target)),
-                focus,
-                theme,
-            )
-            .into_any_element(),
-        ];
-        if links_kinds && opens {
-            rows.extend(card.short_kinds.iter().filter_map(|kind| {
-                let label = kind_entry(kind).map_or(*kind, |(_, label)| label);
-                let action = actions(
-                    cluster,
-                    CardTarget::Problem {
-                        category: name,
-                        kind: Some((*kind).to_owned()),
-                    },
-                )?;
-                Some(
-                    count_link(
-                        format!("set-card-{cluster}-{name}-{kind}"),
-                        short_kind_label(label),
-                        String::new(),
-                        theme.foreground,
-                        Some(action),
-                        focus,
-                        theme,
-                    )
-                    .into_any_element(),
+    let rows = card
+        .tiles
+        .iter()
+        .filter(|tile| !tile.hidden())
+        .flat_map(|tile| {
+            let name = category_name(tile.category);
+            let links_kinds =
+                tile.category == ProblemCategory::ShortWorkloads && card.short_kinds.len() > 1;
+            let target = (opens
+                && tile.opens_list()
+                && !links_kinds
+                && (tile.category != ProblemCategory::ShortWorkloads
+                    || !card.short_kinds.is_empty()))
+            .then(|| CardTarget::Problem {
+                category: name,
+                kind: (tile.category == ProblemCategory::ShortWorkloads)
+                    .then(|| card.short_kinds.first().map(|kind| (*kind).to_owned()))
+                    .flatten(),
+            });
+            let mut rows = vec![
+                count_link(
+                    format!("set-card-{cluster}-{name}"),
+                    tile.label.to_owned(),
+                    tile.value(),
+                    level_color(tile.level, theme),
+                    target.and_then(|target| actions(cluster, target)),
+                    focus,
+                    theme,
                 )
-            }));
-        }
-        rows
-    });
+                .into_any_element(),
+            ];
+            if links_kinds && opens {
+                rows.extend(card.short_kinds.iter().filter_map(|kind| {
+                    let label = kind_entry(kind).map_or(*kind, |(_, label)| label);
+                    let action = actions(
+                        cluster,
+                        CardTarget::Problem {
+                            category: name,
+                            kind: Some((*kind).to_owned()),
+                        },
+                    )?;
+                    Some(
+                        count_link(
+                            format!("set-card-{cluster}-{name}-{kind}"),
+                            short_kind_label(label),
+                            String::new(),
+                            theme.foreground,
+                            Some(action),
+                            focus,
+                            theme,
+                        )
+                        .into_any_element(),
+                    )
+                }));
+            }
+            rows
+        });
     v_flex()
         .id(SharedString::from(format!("set-card-{cluster}")))
         .aria_label(card.description())

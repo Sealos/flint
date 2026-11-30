@@ -67,12 +67,24 @@ fn job(name: &str) -> Problem {
     observation(ProblemKind::JobFailed, subject, None)
 }
 
+/// A KEDA ScaledObject `name` with `issue`.
+fn scaled_object(name: &str, issue: ScalingIssue) -> Problem {
+    let subject = ProblemSubject::Scaler {
+        scaler: Scaler::Keda,
+        namespace: "ns".into(),
+        name: name.into(),
+        uid: Some(format!("uid-{name}")),
+    };
+    observation(ProblemKind::Scaling(Scaler::Keda, issue), subject, None)
+}
+
 /// A compact form of an event for the expectation tables.
 fn render(event: &AlertEvent) -> String {
     let name = |alert: &Alert| match &alert.key.subject {
         AlertSubject::Workload { owner, .. } => owner.name.clone(),
         AlertSubject::Pod { name, .. }
         | AlertSubject::Job { name, .. }
+        | AlertSubject::Scaler { name, .. }
         | AlertSubject::Node { name } => name.clone(),
     };
     match event {
@@ -168,6 +180,30 @@ fn scenarios() {
                     &["raise web x2"],
                 ),
                 Step(2, Up(vec![crash("web", "c"), crash("web", "d")]), &[]),
+            ],
+        ),
+        (
+            "a ScaledObject switching between its issues stays one alert",
+            config(),
+            vec![
+                Step(0, Up(vec![]), &[]),
+                Step(
+                    1,
+                    Up(vec![scaled_object("so", ScalingIssue::AtMaximum)]),
+                    &["raise so x1"],
+                ),
+                Step(
+                    2,
+                    Up(vec![scaled_object("so", ScalingIssue::CannotScale)]),
+                    &[],
+                ),
+                Step(
+                    3,
+                    Up(vec![scaled_object("so", ScalingIssue::AtMaximum)]),
+                    &[],
+                ),
+                Step(4, Up(vec![]), &[]),
+                Step(14, Up(vec![]), &["resolve so"]),
             ],
         ),
         (
@@ -777,6 +813,10 @@ fn resolved_text_states_what_was_observed() {
             "Node no longer reported as not ready",
         ),
         (ProblemKind::JobFailed, "Job failure no longer reported"),
+        (
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+            "ScaledObject no longer reported as unable to scale or at its maximum",
+        ),
     ];
     for (kind, expected) in cases {
         assert_eq!(resolved_text(kind), expected);

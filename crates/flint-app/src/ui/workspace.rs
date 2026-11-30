@@ -2,6 +2,7 @@
 //! with a header (breadcrumb, namespace filter, watch mode), the resource list, and the detail
 //! pane, above the bottom dock (log tabs, which outlive cluster switches).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -41,7 +42,7 @@ use super::detail::{
     DetailEvent, DetailTab, DetailView, ObjectRef, Opening, TakeFocus, protected_reason, refused,
 };
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
-use super::dock_model::{LiveSessions, TabCluster, confirmed_servers};
+use super::dock_model::{LiveBadge, LiveSessions, TabCluster, confirmed_servers};
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
@@ -571,6 +572,16 @@ impl Workspace {
                 }));
         }
         this
+    }
+
+    /// The badge of a sidebar cluster for the shells, log streams and port forwards open on
+    /// it: its text and tooltip ([`dock_model::live_badge`]).
+    fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
+        let dock = self.dock.read(cx);
+        super::dock_model::live_badge(
+            dock.open_sessions_on(cluster, cx),
+            dock.live_forwards_on(cluster, cx),
+        )
     }
 
     /// The sessions closing this window would end: the dock's shells and following log tabs.
@@ -1328,7 +1339,15 @@ impl Workspace {
                 None => Task::ready(()),
             };
         }
+        let listed: HashSet<ClusterId> = self
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .map(|c| c.info.name.clone())
+            .collect();
         self.nav.update(cx, |nav, cx| {
+            nav.retain_clusters(|cluster| listed.contains(cluster));
             nav.set_connection_failed(failed, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(
@@ -1955,11 +1974,10 @@ impl Workspace {
                 model.writes_paused(cluster),
             );
             let ring = cursor.as_deref() == Some(cluster.info.name.as_str());
-            let keep = model
-                .keep_watching(&cluster.info.name)
-                .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                    (view.status, view.sign_in)
-                });
+            let keep = model.keep_watching(&cluster.info.name).map_or(
+                (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
+                |view| (view.status, view.sign_in, view.may_need_browser),
+            );
             list = list.child(self.render_cluster_row(
                 cluster,
                 (
@@ -1968,6 +1986,7 @@ impl Workspace {
                     set_member,
                     presence,
                     cluster_details(model, cluster, states),
+                    self.live_badge(&cluster.info.name, cx),
                 ),
                 exposure,
                 protection,
@@ -2066,14 +2085,28 @@ impl Workspace {
     fn render_cluster_row(
         &self,
         cluster: &ClusterSummary,
-        (is_active, ring, set_member, presence, tooltip): (bool, bool, bool, Presence<'_>, String),
+        (is_active, ring, set_member, presence, tooltip, live): (
+            bool,
+            bool,
+            bool,
+            Presence<'_>,
+            String,
+            Option<LiveBadge>,
+        ),
         (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
-        (settings_ok, names, tag, (keep, keep_sign_in), can_disconnect, subtitle_chars): (
+        (
+            settings_ok,
+            names,
+            tag,
+            (keep, keep_sign_in, keep_browser),
+            can_disconnect,
+            subtitle_chars,
+        ): (
             bool,
             &ClusterNames,
             Option<ClusterTag>,
-            (KeepWatching, BackgroundSignIn),
+            KeepRowState,
             bool,
             usize,
         ),
@@ -2203,7 +2236,23 @@ impl Workspace {
                                     Tag::warning().outline().xsmall().child(badge)
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(keep_watching::toggle_tip(keep)).build(window, cx)
+                                    Tooltip::new(keep_watching::toggle_tip(keep, keep_browser))
+                                        .build(window, cx)
+                                })
+                                .test_support(),
+                        )
+                    })
+                    // The sessions open on this cluster: what disconnecting it would end.
+                    .when_some(live, |col, LiveBadge { label, tip }| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("cluster-live-{name}")))
+                                .aria_label(format!("{label}: {tip}"))
+                                .pt_0p5()
+                                .flex()
+                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .test_support(),
                         )
@@ -2559,17 +2608,16 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let model = self.model.read(cx);
-        let (status, sign_in) = model
-            .keep_watching(cluster)
-            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                (view.status, view.sign_in)
-            });
+        let (status, sign_in, may_need_browser) = model.keep_watching(cluster).map_or(
+            (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
+            |view| (view.status, view.sign_in, view.may_need_browser),
+        );
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()
             .ghost()
             .label(keep_watching::toggle_label(status, sign_in))
-            .tooltip(keep_watching::toggle_tip(status))
+            .tooltip(keep_watching::toggle_tip(status, may_need_browser))
             .disabled(!settings_ok)
             .on_click(registry::on_click(ToggleKeepWatching {
                 cluster: cluster.to_owned(),
@@ -3295,13 +3343,9 @@ impl Workspace {
                         theme,
                     ))
                     .child(
-                        div().pt_2().child(
-                            Button::new("connection-retry")
-                                .small()
-                                .outline()
-                                .label("Retry")
-                                .on_click(registry::on_click(RetryConnection)),
-                        ),
+                        div()
+                            .pt_2()
+                            .child(theme::retry_button("connection-retry", RetryConnection)),
                     ),
             ),
             _ => centered(connection_progress::connecting(
@@ -4603,6 +4647,10 @@ mod state;
 
 #[path = "workspace_unapplied.rs"]
 mod unapplied;
+
+/// A sidebar row's keep-watching state: its status, its background sign-in, and whether its
+/// sign-in may need a browser ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
+type KeepRowState = (KeepWatching, BackgroundSignIn, bool);
 
 #[cfg(test)]
 #[path = "workspace_unapplied_tests.rs"]

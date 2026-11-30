@@ -25,8 +25,10 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -44,9 +46,13 @@ use tower::BoxError;
 use tower::filter::{AsyncFilterLayer, AsyncPredicate};
 
 use crate::cluster::{CONNECT_TIMEOUT, PluginProblem};
-use crate::connection::policy::{CredentialGrant, CredentialLease};
+use crate::connection::policy::{CredentialGrant, CredentialLease, DeadlineEnd};
 use crate::connection::proxy::PluginVariable;
 use crate::redact;
+
+mod run_queue;
+
+pub(crate) use run_queue::{RunQueue, Turn, UNATTENDED_DEADLINE};
 
 /// A token this close to its expiry is refreshed first, as kube does.
 const REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
@@ -58,6 +64,9 @@ const STDERR_CAP: usize = 64 * 1024;
 pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often a running plugin is checked for having exited, while its output is still open.
 const EXIT_POLL: Duration = Duration::from_millis(25);
+/// How long an unattended run's turn is kept after its plugin was killed, for the plugin and
+/// what it started to be gone, so the next run of the program does not meet them.
+const REAP_BOUND: Duration = Duration::from_secs(2);
 /// How often a plugin that must prompt checks whether Flint came to the foreground.
 const FOREGROUND_POLL: Duration = Duration::from_millis(100);
 /// How long a prompting plugin waits for another one to give the terminal back.
@@ -69,6 +78,8 @@ const PROMPT_BACK_OFF: Duration = Duration::from_secs(5 * 60);
 /// How [`AuthError::AuthExec`] texts of Flint's own start, so [`problem`] can read them: kube's
 /// texts there may quote the plugin's output, Flint's name only the plugin's program.
 const TIMED_OUT: &str = "flint:timed-out:";
+const OUT_OF_TIME: &str = "flint:out-of-time:";
+const WAITED_OUT: &str = "flint:waited-out:";
 const TOO_LARGE: &str = "flint:too-large:";
 const RESTING: &str = "flint:resting:";
 const STOPPED: &str = "flint:stopped:";
@@ -124,10 +135,16 @@ pub(crate) async fn resolve_with_grant(
     let proxy = crate::connection::proxy::plugin_setting_variables(own_proxy);
     let lease = grant.lease();
     let terminal = Terminal::acquire(exec.interactive_mode == Some(ExecInteractiveMode::Always));
+    let deadline = unattended_deadline(&lease);
+    let started = AtomicBool::new(false);
+    // On the heap: the deadline below holds it, and connecting futures are already deep.
+    let running = Box::pin(run(&exec, &proxy, &lease, deadline, terminal, || {
+        started.store(true, Ordering::Relaxed);
+    }));
     let credential = tokio::select! {
         biased;
         () = lease.revoked() => return Err(not_allowed()),
-        credential = run(&exec, &proxy, &lease, terminal, || {}) => credential?,
+        credential = within_deadline(&lease, &exec, deadline, &started, running) => credential?,
     };
     if !lease.holds() {
         return Err(not_allowed());
@@ -182,12 +199,84 @@ pub(crate) async fn resolve_with_grant(
     })
 }
 
+/// When a run under `lease` must have ended, from now: [`UNATTENDED_DEADLINE`] if it is
+/// unattended, its time in the queue included. A run someone asked for has its caller's deadline.
+fn unattended_deadline(lease: &CredentialLease) -> Option<tokio::time::Instant> {
+    lease
+        .unattended()
+        .then(|| tokio::time::Instant::now() + UNATTENDED_DEADLINE)
+}
+
+/// `running`, ended at `deadline` if it has one. `started` tells whether its plugin started.
+async fn within_deadline(
+    lease: &CredentialLease,
+    exec: &ExecConfig,
+    deadline: Option<tokio::time::Instant>,
+    started: &AtomicBool,
+    running: impl Future<Output = Result<Credential, AuthError>>,
+) -> Result<Credential, AuthError> {
+    let Some(deadline) = deadline else {
+        return running.await;
+    };
+    // A new run: what an earlier one ran into says nothing of this one.
+    lease.note_deadline_end(None);
+    match tokio::time::timeout_at(deadline, running).await {
+        Ok(credential) => credential,
+        Err(_) => Err(past_deadline(lease, exec, started.load(Ordering::Relaxed))),
+    }
+}
+
+/// The error for an unattended run ended at its deadline, noted on `lease` first: one whose
+/// plugin `started` may need a browser; one still waiting for its turn never ran.
+fn past_deadline(lease: &CredentialLease, exec: &ExecConfig, started: bool) -> AuthError {
+    let (end, prefix) = if started {
+        (DeadlineEnd::Running, OUT_OF_TIME)
+    } else {
+        (DeadlineEnd::Waiting, WAITED_OUT)
+    };
+    lease.note_deadline_end(Some(end));
+    let name = redact::command_name(exec.command.as_deref().unwrap_or_default());
+    AuthError::AuthExec(format!("{prefix}{}", name.unwrap_or_default()))
+}
+
+/// Whether `error` ended an unattended run that never started, still waiting for its turn.
+fn waited_out(error: &AuthError) -> bool {
+    matches!(error, AuthError::AuthExec(text) if text.starts_with(WAITED_OUT))
+}
+
+/// What `exec`'s runs queue by: the file its command runs, symlinks resolved, so every name of
+/// one program shares its turns. The command as it is if it is not found (its start then fails
+/// as it would have).
+fn queue_key(exec: &ExecConfig, program: &str) -> PathBuf {
+    let path =
+        crate::keep_watching::resolved_program(exec).unwrap_or_else(|| PathBuf::from(program));
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// Waits for `exec`'s turn in `queue`. The key is read again when the turn comes, and a run
+/// whose program changed meanwhile (a symlink pointed elsewhere) queues again for the new one.
+async fn take_turn(queue: &RunQueue, exec: &ExecConfig, program: &str) -> Turn {
+    let mut key = queue_key(exec, program);
+    loop {
+        let turn = queue.turn(key.clone()).await;
+        let now = queue_key(exec, program);
+        if now == key {
+            return turn;
+        }
+        drop(turn);
+        key = now;
+    }
+}
+
 /// Runs `exec` once and reads its `ExecCredential`, unless `lease` has ended by the moment it
-/// would start. Dropping the future kills the plugin's process group.
+/// would start. An unattended run waits for its turn in the app's queue first ([`RunQueue`]),
+/// and holds it until its plugin is gone. Dropping the future kills the plugin's process group,
+/// or leaves the queue.
 async fn run(
     exec: &ExecConfig,
     proxy: &[PluginVariable],
     lease: &CredentialLease,
+    deadline: Option<tokio::time::Instant>,
     terminal: impl Future<Output = Acquired>,
     on_start: impl FnOnce(),
 ) -> Result<Credential, AuthError> {
@@ -306,10 +395,21 @@ async fn run(
             .env("BROWSER", "false");
     }
     cmd.kill_on_drop(true);
+    // Before the checks below, so they and the start see the files and the access as they are
+    // when its turn comes. Handed to `running`, which keeps it until the plugin is gone.
+    let turn = match lease.run_queue() {
+        Some(queue) => Some(take_turn(queue, exec, program).await),
+        None => None,
+    };
     // Its own error and not `not_allowed`, which a waiting request answers by trying again while
     // the role allows it.
     if let Some(refusal) = lease.launch_refusal().await {
         return Err(AuthError::AuthExec(refusal));
+    }
+    // Asked here, not only by the timer around this run: a turn that came as the deadline
+    // passed (a runtime that stalled, a timer polled after this) starts nothing.
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(past_deadline(lease, exec, false));
     }
     // Declared before `running`, so it is counted until its group has been killed.
     let _counted = lease.track_run();
@@ -323,10 +423,12 @@ async fn run(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let pid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
     let mut running = Running {
-        child,
+        child: Some(child),
         pid,
         group: pid,
+        killed: false,
         terminal,
+        turn,
     };
     // Only once it started: a plugin that cannot be started never had the terminal.
     running.hand_over_terminal();
@@ -356,11 +458,7 @@ async fn run(
         // The plugin is not reaped yet, so the group id is still its own.
         running.kill_group();
     }
-    let status = running
-        .child
-        .wait()
-        .await
-        .map_err(AuthError::AuthExecStart)?;
+    let status = running.wait().await.map_err(AuthError::AuthExecStart)?;
     // Reaped: the group id may name another group from now on. (The terminal is taken back only
     // from a foreground group with the plugin's id: one in Flint's session, so not reused yet.)
     running.group = None;
@@ -567,16 +665,29 @@ fn set_foreground(fd: RawFd, group: libc::pid_t) {
 /// process group, takes the terminal back, then kills the plugin itself (`kill_on_drop`), which
 /// tokio reaps.
 struct Running {
-    child: tokio::process::Child,
+    /// Taken only when dropped.
+    child: Option<tokio::process::Child>,
     /// The plugin's pid, which is its group's id.
     pid: Option<libc::pid_t>,
     /// The plugin's group, while the plugin is not reaped.
     group: Option<libc::pid_t>,
+    /// Its group was killed.
+    killed: bool,
     /// The terminal the plugin was given, to take back.
     terminal: Option<Terminal>,
+    /// An unattended run's turn in the queue, kept until the plugin is gone.
+    turn: Option<Turn>,
 }
 
 impl Running {
+    /// Waits for the plugin to exit, and reaps it.
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match &mut self.child {
+            Some(child) => child.wait().await,
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+
     /// Gives the plugin's group the terminal, and continues it in case it read the terminal
     /// before and was stopped for it.
     fn hand_over_terminal(&mut self) {
@@ -603,11 +714,12 @@ impl Running {
         }
     }
 
-    fn kill_group(&self) {
+    fn kill_group(&mut self) {
         if let Some(pgid) = self.group {
             // SAFETY: killpg takes plain integers. `group` is cleared when the plugin is reaped,
             // so until then the id is its group's.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            self.killed = true;
         }
     }
 
@@ -642,6 +754,30 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.kill_group();
         self.give_back_terminal();
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        // A plugin that ended by itself is gone. One killed (cancelled, timed out) keeps its
+        // turn until it and its group are, within [`REAP_BOUND`], so the next run of the
+        // program does not meet them on its cache lock.
+        let (Some(child), Some(pgid), true) = (self.child.take(), self.pid, self.killed) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(REAP_BOUND, gone(child, pgid)).await;
+                drop(turn);
+            });
+        }
+    }
+}
+
+/// Resolves once killed plugin `child` is reaped and no process of its group `pgid` is left.
+async fn gone(mut child: tokio::process::Child, pgid: libc::pid_t) {
+    let _ = child.wait().await;
+    // SAFETY: signal 0 only checks that some process of the group exists.
+    while unsafe { libc::killpg(pgid, 0) } == 0 {
+        tokio::time::sleep(EXIT_POLL).await;
     }
 }
 
@@ -699,6 +835,12 @@ pub(crate) fn problem(text: &str) -> Option<(Option<String>, PluginProblem)> {
     if let Some(name) = text.strip_prefix(TIMED_OUT) {
         return Some((named(name), PluginProblem::TimedOut));
     }
+    if let Some(name) = text.strip_prefix(OUT_OF_TIME) {
+        return Some((named(name), PluginProblem::TimedOutUnattended));
+    }
+    if let Some(name) = text.strip_prefix(WAITED_OUT) {
+        return Some((named(name), PluginProblem::WaitedBehindOthers));
+    }
     if let Some((until, name)) = text
         .strip_prefix(RESTING)
         .and_then(|rest| rest.split_once('|'))
@@ -747,7 +889,8 @@ pub(crate) type TokenLayer = AsyncFilterLayer<RefreshingToken>;
 
 /// A plugin token that expires, shared by every request of one client. The first request that
 /// finds it within [`REFRESH_MARGIN`] of its expiry starts a refresh: the plugin runs again in a
-/// task of its own, bounded by [`CONNECT_TIMEOUT`], and stores what it got. Requests wait for that
+/// task of its own, bounded by [`CONNECT_TIMEOUT`] ([`UNATTENDED_DEADLINE`] for a run nobody
+/// watches, its time in the queue included), and stores what it got. Requests wait for that
 /// one refresh; one that gives up (its own deadline) stops waiting, and the refresh goes on for
 /// the next. So one client runs at most one plugin at a time, and a slow login is not restarted
 /// by every short request.
@@ -944,14 +1087,21 @@ impl RefreshingToken {
         let name =
             redact::command_name(exec.command.as_deref().unwrap_or_default()).unwrap_or_default();
         let stopped = AuthError::AuthExec(format!("{STOPPED}{name}"));
+        // From the moment it asked, its time in the queue included.
+        let deadline = unattended_deadline(&lease);
+        let bound = deadline.unwrap_or_else(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
         let task = tokio::spawn(async move {
             let mut started = false;
+            if deadline.is_some() {
+                // A new run: what an earlier one ran into says nothing of this one.
+                lease.note_deadline_end(None);
+            }
             let result = tokio::select! {
                 biased;
                 () = lease.revoked() => None,
-                result = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    run(&exec, &proxy, &lease, terminal, || started = true),
+                result = tokio::time::timeout_at(
+                    bound,
+                    run(&exec, &proxy, &lease, deadline, terminal, || started = true),
                 ) => Some(result),
             };
             let mut state = state.lock().await;
@@ -981,9 +1131,18 @@ impl RefreshingToken {
                     lease.note_failed();
                     Err(Arc::new(AuthError::UnrefreshableTokenResponse))
                 }
+                // It never ran: nothing failed, and the next request tries again.
+                Ok(Err(e)) if waited_out(&e) => Err(Arc::new(e)),
                 Ok(Err(e)) => {
                     lease.note_failed();
                     Err(Arc::new(e))
+                }
+                Err(_) if deadline.is_some() => {
+                    let error = past_deadline(&lease, &exec, started);
+                    if started {
+                        lease.note_failed();
+                    }
+                    Err(Arc::new(error))
                 }
                 Err(_) => {
                     lease.note_failed();

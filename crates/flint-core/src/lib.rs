@@ -11,6 +11,7 @@ pub mod alerts;
 pub mod api_error;
 mod api_path;
 mod auth_plugin;
+pub mod autoscaler_hold;
 pub mod bootstrap;
 pub mod cache;
 pub mod cluster;
@@ -26,6 +27,7 @@ pub mod display;
 pub mod env_path;
 pub mod events;
 pub mod exec;
+pub mod external_secrets;
 pub mod fleet;
 pub mod gitops;
 pub mod handle;
@@ -59,6 +61,8 @@ pub mod view;
 mod watch;
 pub mod write;
 mod write_actions;
+pub mod yaml_check;
+pub mod yaml_schema;
 
 pub use alerts::{
     Alert, AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSubject, AlertSummary,
@@ -86,7 +90,7 @@ pub use logs::{
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
     Classifier, Problem, ProblemId, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity,
-    ProblemSubject, ReplicaSetIndex,
+    ProblemSubject, ProblemWaits, ReplicaSetIndex, Scaler, ScalingIssue,
 };
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
 pub use read::{KindId, KindInfo, ObjectDetail};
