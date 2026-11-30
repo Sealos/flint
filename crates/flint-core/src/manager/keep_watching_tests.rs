@@ -1748,27 +1748,65 @@ async fn until_waiting(manager: &ClusterManager, id: &str, waiting: bool) {
     .unwrap();
 }
 
+/// A change made to the files while the selected cluster's sign-in waits for the slot.
+#[derive(Clone, Copy, Debug)]
+enum WaitEdit {
+    None,
+    /// Another kubeconfig file added to the list, defining something else.
+    UnrelatedFile,
+    /// A malformed kubeconfig file added after the cluster's own.
+    MalformedLaterFile,
+    /// The cluster's own plugin definition changed.
+    OwnDefinition,
+}
+
 // ADR-0022 follow-up 2: the selected cluster's sign-in reads the files again once the sign-in
-// slot came. A definition changed during the wait starts nothing; an unchanged one starts.
+// slot came. Only its own definition counts: another file added, even an unreadable one after
+// its own, lets it start; its own definition changed during the wait starts nothing.
 #[tokio::test]
 async fn a_definition_changed_during_the_slot_wait_starts_nothing() {
-    for edit in [false, true] {
+    for edit in [
+        WaitEdit::None,
+        WaitEdit::UnrelatedFile,
+        WaitEdit::MalformedLaterFile,
+        WaitEdit::OwnDefinition,
+    ] {
         let plugin = FakePlugin::hanging();
         let config = tempfile::tempdir().unwrap();
         let (mut manager, path) = manager_with(&plugin, config.path().to_owned());
         let ahead = hold_the_slot(&manager, "other").await;
         manager.activate("dev".to_owned());
         until_waiting(&manager, "dev", true).await;
-        if edit {
-            let original = std::fs::read_to_string(&path).unwrap();
-            let edited = original.replace("      env:\n", "      args: [changed]\n      env:\n");
-            assert_ne!(original, edited);
-            std::fs::write(&path, edited).unwrap();
+        let extra = plugin.dir.path().join("extra");
+        let list = format!("kubeconfig_paths = [{:?}]\n", extra.display().to_string());
+        match edit {
+            WaitEdit::None => {}
+            WaitEdit::UnrelatedFile => {
+                std::fs::write(
+                    &extra,
+                    "apiVersion: v1\nkind: Config\nclusters:\n- name: x\n  cluster:\n    \
+                     server: http://127.0.0.1:2\nusers:\n- name: y\n  user: {}\ncontexts:\n\
+                     - name: unrelated\n  context:\n    cluster: x\n    user: y\n",
+                )
+                .unwrap();
+                std::fs::write(config.path().join("settings.toml"), &list).unwrap();
+            }
+            WaitEdit::MalformedLaterFile => {
+                std::fs::write(&extra, "apiVersion: v1\nkind: [unclosed\n").unwrap();
+                std::fs::write(config.path().join("settings.toml"), &list).unwrap();
+            }
+            WaitEdit::OwnDefinition => {
+                let original = std::fs::read_to_string(&path).unwrap();
+                let edited =
+                    original.replace("      env:\n", "      args: [changed]\n      env:\n");
+                assert_ne!(original, edited);
+                std::fs::write(&path, edited).unwrap();
+            }
         }
 
         drop(ahead);
 
-        if edit {
+        if matches!(edit, WaitEdit::OwnDefinition) {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(
                 plugin.starts().is_empty(),

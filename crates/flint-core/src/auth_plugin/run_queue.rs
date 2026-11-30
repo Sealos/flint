@@ -135,6 +135,26 @@ struct Untaken {
     holds: Vec<SignInHold>,
 }
 
+/// A prompting run's place in the line for the sign-in slot ([`RunQueue::reserve`]).
+pub(crate) struct Reservation {
+    receiver: oneshot::Receiver<SignInHold>,
+    place: Place,
+}
+
+impl Reservation {
+    /// Waits for the slot. Cancel-safe, as [`RunQueue::sign_in`].
+    pub(crate) async fn hold(self) -> SignInHold {
+        let Reservation { receiver, place } = self;
+        let hold = receiver.await;
+        drop(place);
+        match hold {
+            Ok(hold) => hold,
+            // As for `turn`: this does not happen, and if it did, nothing starts.
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
 /// A place in the queue: dropped before its turn came, it leaves the queue.
 struct Place {
     queue: RunQueue,
@@ -272,6 +292,14 @@ impl RunQueue {
     /// unattended run starts. Cancel-safe: dropping the future leaves the queue, and a slot given
     /// meanwhile goes to the next. The slot is held until the result is dropped.
     pub(crate) async fn sign_in(&self, cluster: ClusterId) -> SignInHold {
+        self.reserve(cluster).hold().await
+    }
+
+    /// A place in the line for the sign-in slot, for a prompting run of `cluster`, taken now:
+    /// from now on no unattended run starts ahead of it, while its caller still prepares. Its
+    /// [`Reservation::hold`] waits for the slot; dropping it leaves the line, and a slot given
+    /// meanwhile goes to the next.
+    pub(crate) fn reserve(&self, cluster: ClusterId) -> Reservation {
         let (sender, receiver) = oneshot::channel();
         let (place, untaken) = {
             let mut lanes = self.lanes();
@@ -289,13 +317,7 @@ impl RunQueue {
             (place, self.dispatch(&mut lanes))
         };
         drop(untaken);
-        let hold = receiver.await;
-        drop(place);
-        match hold {
-            Ok(hold) => hold,
-            // As for `turn`: this does not happen, and if it did, nothing starts.
-            Err(_) => std::future::pending().await,
-        }
+        Reservation { receiver, place }
     }
 
     /// Who waits for whom to sign in, now and as it changes.
@@ -585,6 +607,32 @@ mod tests {
         drop(hold);
         let _refresh = refresh.now_or_never().expect("its own sign-in ended");
         assert!(waits.borrow().is_empty());
+    }
+
+    // A prompting run's place taken before its connection prepares holds back every unattended
+    // run from then on, and waiting with it takes the slot; dropped unused, it holds nothing.
+    #[tokio::test]
+    async fn a_reserved_place_goes_ahead_while_its_caller_prepares() {
+        let queue = RunQueue::default();
+        let place = queue.reserve("a".into());
+        let unattended = queue.turn(program("aws"));
+        tokio::pin!(unattended);
+        assert!(
+            unattended.as_mut().now_or_never().is_none(),
+            "nothing overtakes the reserved place"
+        );
+        let hold = place.hold().now_or_never().expect("its slot");
+        assert!(unattended.as_mut().now_or_never().is_none());
+        drop(hold);
+        let turn = unattended.now_or_never().expect("after the sign-in");
+        drop(turn);
+
+        let unused = queue.reserve("b".into());
+        drop(unused);
+        let _turn = queue
+            .turn(program("aws"))
+            .now_or_never()
+            .expect("an unused place holds nothing");
     }
 
     /// Waits of each cluster behind the sign-in of another.

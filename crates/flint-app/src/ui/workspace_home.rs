@@ -420,10 +420,16 @@ impl Workspace {
                     route,
                     active == Some(cluster.as_str()) || in_set(&cluster),
                 );
+                // A connected cluster's refresh waiting is no click to withdraw.
+                let connected = self
+                    .cluster_summary(&cluster, cx)
+                    .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
+                let waiting_for = model.sign_in_waits_for(&cluster);
                 WatchedCard {
                     card: self.home_card(&cluster, status, cx),
                     shown: names.exact(&cluster),
-                    waiting_for: model.sign_in_waits_for(&cluster),
+                    cancel: waiting_for.is_some() && !connected,
+                    waiting_for,
                     cluster,
                     status,
                     sign_in,

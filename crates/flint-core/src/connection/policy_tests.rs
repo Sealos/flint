@@ -843,3 +843,27 @@ fn prompting_runs_take_the_sign_in_slot_and_unattended_ones_do_not() {
     assert!(lease.sign_in_slot().is_none(), "nobody watches it");
     assert!(lease.run_queue().is_some());
 }
+
+// A Cancel and a start are decided by one compare-exchange: a lease that already passed its
+// checks starts nothing once the access is withdrawn, and a withdrawal after a start loses.
+#[test]
+fn a_withdrawal_and_a_start_never_both_win() {
+    let withdrawn = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground);
+    let lease = withdrawn.grant(CredentialSource::Plugin).lease();
+    assert!(lease.holds(), "its checks passed");
+    assert!(withdrawn.withdraw());
+    assert_eq!(
+        lease.start_if_held(|| ()),
+        None,
+        "withdrawn first: nothing starts"
+    );
+    assert!(withdrawn.withdraw(), "still withdrawn");
+    assert!(!withdrawn.launched());
+
+    let started = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground);
+    let lease = started.grant(CredentialSource::Plugin).lease();
+    assert_eq!(lease.start_if_held(|| 1), Some(1));
+    assert!(!started.withdraw(), "started first: the Cancel loses");
+    assert!(started.launched());
+    assert_eq!(lease.start_if_held(|| 2), Some(2), "later runs of it go on");
+}

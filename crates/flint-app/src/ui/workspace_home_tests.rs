@@ -200,6 +200,19 @@ async fn a_sign_in_waiting_for_another_names_it(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(label.as_deref(), waiting);
+    // Never selected, so its own connection is idle: the sidebar still says what it waits for.
+    let sidebar = cx
+        .update_window(t.window, |_, window, _| {
+            window
+                .try_find("cluster-kind-beta")
+                .and_then(|node| node.description().map(str::to_owned))
+        })
+        .unwrap()
+        .unwrap_or_default();
+    assert!(
+        sidebar.contains("Waiting for the sign-in of kind-alpha"),
+        "{sidebar}"
+    );
     assert!(shown(cx, "home-cancel-sign-in-kind-beta"));
     assert!(!shown(cx, "home-sign-in-kind-beta"));
 

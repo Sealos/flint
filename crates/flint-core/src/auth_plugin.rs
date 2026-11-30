@@ -53,7 +53,8 @@ use crate::redact;
 mod run_queue;
 
 pub(crate) use run_queue::{
-    RunQueue, SignInHold, SlotWaits, Turn, UNATTENDED_DEADLINE, timeout_excluding_waits,
+    Reservation, RunQueue, SignInHold, SlotWaits, Turn, UNATTENDED_DEADLINE,
+    timeout_excluding_waits,
 };
 
 /// A token this close to its expiry is refreshed first, as kube does.
@@ -66,9 +67,10 @@ const STDERR_CAP: usize = 64 * 1024;
 pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often a running plugin is checked for having exited, while its output is still open.
 const EXIT_POLL: Duration = Duration::from_millis(25);
-/// How long an unattended run's turn is kept after its plugin was killed, for the plugin and
-/// what it started to be gone, so the next run of the program does not meet them.
-const REAP_BOUND: Duration = Duration::from_secs(2);
+/// How long a run's turn or sign-in slot is kept after its plugin ended or was killed, for the
+/// plugin and what it left in its group to be gone, so the next run does not meet them. A group
+/// still there then is killed, and the turn or slot goes on.
+const REAP_BOUND: Duration = Duration::from_secs(10);
 /// How often a plugin that must prompt checks whether Flint came to the foreground.
 const FOREGROUND_POLL: Duration = Duration::from_millis(100);
 /// How long a prompting plugin waits for another one to give the terminal back.
@@ -286,7 +288,11 @@ async fn wait_for_sign_in(
         return Err(AuthError::AuthExec(refusal));
     }
     let _waiting = lease.slot_waits().waiting();
-    let wait = slot.queue.sign_in(slot.cluster.clone());
+    // In the line since its connection began preparing, if it took a place then.
+    let wait = lease
+        .take_reservation()
+        .unwrap_or_else(|| slot.queue.reserve(slot.cluster.clone()))
+        .hold();
     let Some(by) = slot.by else {
         return Ok(wait.await);
     };
@@ -802,13 +808,21 @@ impl Drop for Running {
         // [`REAP_BOUND`]: one killed (cancelled, timed out) until they are reaped and ended, one
         // that ended by itself until a helper it left in its group (a login's callback server)
         // has ended too. So the next run does not meet them on a cache lock or a callback port.
+        // A group still there at the bound is killed before the next run goes.
         let Some(pgid) = self.pid else {
             return;
         };
         let child = self.child.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(REAP_BOUND, gone(child, pgid)).await;
+                if tokio::time::timeout(REAP_BOUND, gone(child, pgid))
+                    .await
+                    .is_err()
+                {
+                    // SAFETY: killpg takes plain integers. A process of the group is still
+                    // there, so the id is still that group's.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
                 drop(held);
             });
         }

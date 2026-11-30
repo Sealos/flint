@@ -147,32 +147,49 @@ impl ClusterManager {
 
     /// Withdraws `id`'s Sign in click, from its home card or the set view, while its run still
     /// waits for the sign-in slot: its connection ends before its program starts, nothing is
-    /// counted as failed, and the cluster asks for a sign-in again. Once its program started, or
-    /// for anything else, it does nothing.
+    /// counted as failed, and the cluster asks for a sign-in again. The withdrawal and the
+    /// program's start are decided by one compare-exchange ([`CredentialAccess::withdraw`]):
+    /// once its program started, the Cancel says so and changes nothing.
     pub(super) fn cancel_sign_in(&mut self, id: &str) {
+        let started = || Event::Error(format!("\"{id}\"'s sign-in already started."));
         // The selected cluster's own sign-in waiting: its Cancel, as in the main area.
         if self.active.as_deref() == Some(id) {
-            let waiting = self.cluster(id).filter(|slot| {
-                matches!(slot.state, ConnectionState::Connecting) && !slot.access.launched()
-            });
-            if let Some(generation) = waiting.map(|slot| slot.generation) {
-                self.cancel_connection(id, generation);
+            let Some(slot) = self
+                .cluster(id)
+                .filter(|slot| matches!(slot.state, ConnectionState::Connecting))
+            else {
+                return;
+            };
+            if !slot.access.withdraw() {
+                self.emit(started());
+                return;
             }
+            let generation = slot.generation;
+            self.cancel_connection(id, generation);
             return;
         }
-        if self.cancel_kept_sign_in(id) {
-            self.publish_keep_watching();
-            return;
+        match self.cancel_kept_sign_in(id) {
+            Some(true) => {
+                self.publish_keep_watching();
+                return;
+            }
+            Some(false) => {
+                self.emit(started());
+                return;
+            }
+            None => {}
         }
         let Some(slot) = self.cluster(id) else {
             return;
         };
         let queued = self.members.contains_key(id)
-            && self.active.as_deref() != Some(id)
             && slot.access.signed_in_once_access()
-            && matches!(slot.state, ConnectionState::Connecting)
-            && !slot.access.launched();
+            && matches!(slot.state, ConnectionState::Connecting);
         if !queued {
+            return;
+        }
+        if !slot.access.withdraw() {
+            self.emit(started());
             return;
         }
         slot.access.revoke();

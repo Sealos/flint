@@ -2841,7 +2841,8 @@ impl ClusterManager {
                 || (runs_a_command
                     && slot.access.unattended()
                     && matches!(slot.state, ConnectionState::Connecting)
-                    && !slot.access.launched())
+                    // Decided with its start: either it started and goes on, or it never will.
+                    && slot.access.withdraw())
         }) {
             self.reconnect_selected(&id);
         }
@@ -9242,9 +9243,10 @@ users:
         // The selected cluster's launch check reads the files it was loaded from.
         manager.kubeconfig_paths = vec![path.clone()];
         let loaded = kubeconfig::load(&[path]);
+        // Its definition as loaded, which the launch check compares the files with.
         let slot = Cluster::new(
             loaded.contexts[0].clone(),
-            None,
+            cluster::context_fingerprint(&loaded.merged, "dev"),
             &hubs,
             &manager.engine_config,
         );

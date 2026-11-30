@@ -112,21 +112,26 @@ The 20 s comes from follow-up 3.
   - A prompting run does not wait in the unattended queue: it goes ahead of every queued unattended run. If
     unattended runs are already running, it waits for them, which the 20 s deadline bounds.
   - A Sign in click joins the slot's queue at once. Its connection takes no background connection permit and no
-    set attempt slot first, so queued unattended runs cannot go ahead of it there.
+    set attempt slot first, and a prompting run takes its place in the line before its connection reads its files,
+    so queued unattended runs cannot go ahead of it there.
   - Selecting a set member whose background sign-in under consent has not started its program yet restarts it as
     the selected cluster's prompting run. A run already going keeps going.
   - Once the slot comes, the run's definition, files and program are checked again right before it starts, for a
-    selection's run as for a click's. A definition that changed during the wait starts nothing.
+    selection's run as for a click's. A definition that changed during the wait starts nothing. For a selection,
+    only the files that define the context count: another file added to the list, or an unreadable one after every
+    file that loaded, does not stop it.
   - A Sign in click's wait for the slot counts against the click's 60 s window. If the slot does not come free in
     time, the click is used up, its run starts nothing, and the card asks for a sign-in again. A click already
     used up is refused before it waits.
   - While a click waits for the slot, its card or set chip says what it waits for and offers Cancel instead of
     Sign in. Cancel withdraws the click: nothing starts, nothing counts as failed, and the cluster asks for a
-    sign-in again.
+    sign-in again. The withdrawal and the program's start are one atomic decision; a Cancel that comes too late
+    says the sign-in already started.
   - Once started, a prompting run has the foreground deadline (`CONNECT_TIMEOUT`, 60 s), never the unattended 20 s.
     Its wait for the slot does not count against that deadline.
   - A run keeps the slot (or its unattended turn) until its plugin and the plugin's process group are gone, at most
-    2 s after the plugin exits, so a helper left holding a login's callback port does not meet the next run.
+    10 s after the plugin exits. A group still there then is killed before the next run goes, so a helper left
+    holding a login's callback port never meets it.
 
 So Flint never runs a prompting run together with any other run that could open a browser.
 

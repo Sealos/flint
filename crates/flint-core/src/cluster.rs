@@ -1219,6 +1219,11 @@ async fn bounded<T>(
     let target = Target::of(kubeconfig, context);
     let ended = match access {
         Some(access) => {
+            // A plugin that may prompt takes its place in the line for the sign-in slot before
+            // the connection reads its files, so no unattended run starts ahead of it meanwhile.
+            let _place = runs_exec_plugin(kubeconfig, context)
+                .then(|| access.reserve_sign_in())
+                .flatten();
             crate::auth_plugin::timeout_excluding_waits(access.slot_waits(), timeout, attempt).await
         }
         None => tokio::time::timeout(timeout, attempt).await.ok(),
@@ -1226,6 +1231,24 @@ async fn bounded<T>(
     ended
         .unwrap_or_else(|| Err(ClusterError::timeout(timeout, None)))
         .map_err(|e| e.for_target(&target))
+}
+
+/// Whether `context`'s user signs in through an exec plugin.
+fn runs_exec_plugin(kubeconfig: &Kubeconfig, context: &str) -> bool {
+    let user = kubeconfig
+        .contexts
+        .iter()
+        .find(|c| c.name == context)
+        .and_then(|c| c.context.as_ref())
+        .and_then(|c| c.user.as_deref());
+    user.is_some_and(|user| {
+        kubeconfig
+            .auth_infos
+            .iter()
+            .find(|a| a.name == user)
+            .and_then(|a| a.auth_info.as_ref())
+            .is_some_and(|a| a.exec.is_some())
+    })
 }
 
 /// A hash of everything that decides how a context connects: the context, its cluster entry, and

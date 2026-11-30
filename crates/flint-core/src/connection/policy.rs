@@ -194,12 +194,41 @@ pub(crate) struct CredentialAccess {
     sign_in_slot: Option<SignInSlot>,
     /// How long its runs waited for that slot.
     slot_waits: SlotWaits,
-    /// Set once one of its programs started.
-    launched: Arc<AtomicBool>,
+    /// Whether one of its programs started, or its runs were withdrawn before any did
+    /// ([`LAUNCH_IDLE`], [`LAUNCHED`], [`WITHDRAWN`]): set by one compare-exchange, so a start and a
+    /// withdrawal never both win.
+    launch: Arc<AtomicU8>,
     /// Set once the one start of an access signed in once was asked for, or the click was used
     /// up without it ([`Self::signed_in_once`]).
     once_used: Arc<AtomicBool>,
+    /// A place in the line for the sign-in slot taken before its connection prepares
+    /// ([`Self::reserve_sign_in`]), for its run to wait with.
+    reserved: Arc<std::sync::Mutex<Option<crate::auth_plugin::Reservation>>>,
 }
+
+/// A connection attempt's place in the line for the sign-in slot
+/// ([`CredentialAccess::reserve_sign_in`]): dropped with the attempt, it leaves the line unless
+/// its run took it.
+pub(crate) struct SignInReservation(Arc<std::sync::Mutex<Option<crate::auth_plugin::Reservation>>>);
+
+impl Drop for SignInReservation {
+    fn drop(&mut self) {
+        let left = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Outside the lock: leaving the line hands a slot given meanwhile to the next.
+        drop(left);
+    }
+}
+
+/// No program of the access has started, and it was not withdrawn.
+const LAUNCH_IDLE: u8 = 0;
+/// A program of the access started.
+const LAUNCHED: u8 = 1;
+/// The access was withdrawn before any program started: none ever does.
+const WITHDRAWN: u8 = 2;
 
 /// Retires a used-up access signed in once, and tells `on_spent` the first time.
 fn retire_spent(roles: &watch::Sender<RoleState>, on_spent: &OnCredentialFailure) {
@@ -270,8 +299,9 @@ impl CredentialAccess {
             deadline_end: Arc::default(),
             sign_in_slot: None,
             slot_waits: SlotWaits::default(),
-            launched: Arc::default(),
+            launch: Arc::new(AtomicU8::new(LAUNCH_IDLE)),
             once_used: Arc::default(),
+            reserved: Arc::default(),
         }
     }
 
@@ -298,7 +328,39 @@ impl CredentialAccess {
 
     /// Whether a program of this access has been started.
     pub(crate) fn launched(&self) -> bool {
-        self.launched.load(Ordering::SeqCst)
+        self.launch.load(Ordering::SeqCst) == LAUNCHED
+    }
+
+    /// Withdraws this access's runs if none of its programs has started: from then on none
+    /// starts. `false` if one already started, which the withdrawal can no longer stop.
+    pub(crate) fn withdraw(&self) -> bool {
+        match self.launch.compare_exchange(
+            LAUNCH_IDLE,
+            WITHDRAWN,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(now) => now == WITHDRAWN,
+        }
+    }
+
+    /// Takes this access's place in the line for the sign-in slot now, before its connection
+    /// prepares (reads files, resolves its route), so no unattended run starts ahead of it
+    /// meanwhile. Its run waits with that place ([`CredentialLease::take_reservation`]). The
+    /// place is left once the result is dropped, if no run took it. `None` for an access whose
+    /// runs take no slot, or one that has a place already.
+    pub(crate) fn reserve_sign_in(&self) -> Option<SignInReservation> {
+        let slot = self.sign_in_slot.as_ref().filter(|_| !self.unattended())?;
+        let mut reserved = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reserved.is_some() {
+            return None;
+        }
+        *reserved = Some(slot.queue.reserve(slot.cluster.clone()));
+        Some(SignInReservation(Arc::clone(&self.reserved)))
     }
 
     /// Access for a connection kept in the background with the person's consent. The first
@@ -616,11 +678,17 @@ impl CredentialLease {
     /// Runs `start` if this still holds. No lock is kept while it runs, since `start` can stall
     /// (a spawn from a network mount) and a role change must never wait on it. A change that lands
     /// after this check finds `start` already begun, and [`Self::revoked`] then ends what it began.
+    /// An access withdrawn ([`CredentialAccess::withdraw`]) starts nothing, and once one start
+    /// won, a withdrawal loses: one compare-exchange decides.
     pub(crate) fn start_if_held<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
-        self.holds().then(|| {
-            self.grant.access.launched.store(true, Ordering::SeqCst);
-            start()
-        })
+        if !self.holds() {
+            return None;
+        }
+        let launch = &self.grant.access.launch;
+        match launch.compare_exchange(LAUNCH_IDLE, LAUNCHED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) | Err(LAUNCHED) => Some(start()),
+            Err(_) => None,
+        }
     }
 
     /// Whether this is the access of a click whose one start was already asked for or used up
@@ -693,6 +761,17 @@ impl CredentialLease {
             .sign_in_slot
             .as_ref()
             .filter(|_| !access.unattended())
+    }
+
+    /// The place in the line for the sign-in slot its access took before preparing, if one is
+    /// still there ([`CredentialAccess::reserve_sign_in`]).
+    pub(crate) fn take_reservation(&self) -> Option<crate::auth_plugin::Reservation> {
+        self.grant
+            .access
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// How long this lease's access has waited for the sign-in slot.

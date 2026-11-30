@@ -816,10 +816,12 @@ fn cluster_details_without_source(
             format!("Connected, Kubernetes {}. Sign-in {wait}", v.git_version)
         }
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
-        (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
-        (_, ConnectionState::Connecting) if let Some(wait) = model.sign_in_waits_for(name) => {
+        // Connecting, or a Sign in click from its home card on a cluster never selected (its
+        // own slot idle or failed): what the sign-in waits for comes first.
+        (_, _) if let Some(wait) = model.sign_in_waits_for(name) => {
             super::connection_progress::sign_in_wait_text(&wait)
         }
+        (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
         (_, other) => state_label(other).to_owned(),
     };
     let exposure = match model.ai_exposure(cluster) {

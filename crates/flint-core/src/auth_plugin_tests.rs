@@ -1736,6 +1736,36 @@ async fn the_slot_is_kept_while_a_helper_of_the_plugin_runs() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+// ADR-0022 follow-up 2: a helper that outlives the bound is killed, and the slot goes on: the
+// next sign-in never meets it on the callback port, and never waits forever.
+#[tokio::test]
+async fn a_helper_past_the_bound_is_killed_and_the_slot_goes_on() {
+    let plugin = FakePlugin::new(
+        "printf '{\"status\":{\"token\":\"t\"}}'\n\
+         sleep 600 >/dev/null 2>&1 </dev/null &\n\
+         echo $! > \"$PLUGIN_DIR/child\"\n",
+    );
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = selected(&runs_in, "sel");
+    resolve_kept(&plugin, &access).await.expect("signed in");
+    let helper: libc::pid_t = std::fs::read_to_string(plugin.dir.path().join("child"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let started = std::time::Instant::now();
+
+    let _next = tokio::time::timeout(
+        REAP_BOUND + Duration::from_secs(5),
+        runs_in.queue().sign_in("next".to_owned()),
+    )
+    .await
+    .expect("the slot comes free at the bound");
+
+    assert!(started.elapsed() >= REAP_BOUND - Duration::from_millis(500));
+    wait_dead(helper).await;
+}
+
 // ADR-0022 follow-up 2: a Sign in click's run, once started, is not an unattended run: it never
 // gets the unattended 20 s, whatever its wait.
 #[test]

@@ -264,6 +264,8 @@ pub(super) struct WatchedCard<'a> {
     pub sign_in: Option<Result<CardSignIn, &'static str>>,
     /// The cluster whose sign-in its sign-in waits for, if it waits.
     pub waiting_for: Option<String>,
+    /// Whether its waiting Sign in click can be withdrawn here: a Cancel in place of Sign in.
+    pub cancel: bool,
 }
 
 /// What the home screen draws.
@@ -355,6 +357,7 @@ fn render_watched(
         card,
         sign_in,
         waiting_for,
+        cancel,
     } = watched;
     let status_text = SharedString::from(match waiting_for {
         Some(wait) => wait.clone(),
@@ -430,9 +433,7 @@ fn render_watched(
                         .gap_1()
                         // A click waiting for the sign-in slot can be withdrawn, and is never
                         // clicked again meanwhile.
-                        .when(waiting_for.is_some(), |el| {
-                            el.child(cancel_sign_in_button(cluster))
-                        })
+                        .when(*cancel, |el| el.child(cancel_sign_in_button(cluster)))
                         .when_some(
                             sign_in.as_ref().filter(|_| waiting_for.is_none()),
                             |el, sign_in| match sign_in {
