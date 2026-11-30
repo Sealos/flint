@@ -352,7 +352,9 @@ actions!(
         /// Open the active log tab's stream again once it ended or failed, in a new tab beside it.
         ReconnectLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
-        RestartShell
+        RestartShell,
+        /// Copy the full error text of the active shell or log tab that failed.
+        CopyTabError
     ]
 );
 actions!(
@@ -3627,13 +3629,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<HoldReplicas>(
             "Hold Selected Autoscaler's Replicas",
-            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
-             review and confirm it.",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload or \
+             HorizontalPodAutoscaler at, then review and confirm it.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<ResumeAutoscaler>(
             "Resume Selected Autoscaler",
-            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
+            "Let the selected KEDA ScaledObject or held HorizontalPodAutoscaler scale again, \
+             after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
@@ -3722,6 +3725,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Terminal, S::Dock)
         .keys(RESTART_SHELL, Some(DOCK)),
+        Spec::unit::<CopyTabError>(
+            "Copy Tab Error",
+            "Copy the full error text of the active shell or log tab that failed, as the tab has \
+             it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
             .of(C::View, S::Dock)
             .hidden(),
