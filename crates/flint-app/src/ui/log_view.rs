@@ -36,7 +36,7 @@ use flint_core::{
     ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogRange,
     LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -237,6 +237,21 @@ impl LogView {
             self.reconnect_blocked = why;
             cx.notify();
         }
+    }
+
+    /// What an ended or failed tab offers beside its error: copy it, and open the stream again.
+    fn error_controls(&self) -> Option<Div> {
+        let copy = self.error_text().is_some();
+        let reconnect = self.can_restart();
+        (copy || reconnect).then(|| {
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .when(copy, |el| {
+                    el.child(super::theme::copy_error_button("log-copy-error"))
+                })
+                .when(reconnect, |el| el.child(self.reconnect_button()))
+        })
     }
 
     /// Reconnect Logs, in an ended or failed tab's banner. Disabled, saying why, while the
@@ -1045,6 +1060,27 @@ impl LogView {
                 window.push_notification(Notification::error(failure), cx);
             });
         }
+    }
+
+    /// The error a failed session ended with, as the server said it: the banner and the empty
+    /// state word it in plain, and this is all of it.
+    pub(super) fn error_text(&self) -> Option<String> {
+        match &self.snapshot.state {
+            LogState::Ended { error, .. } => error
+                .as_deref()
+                .map(flint_core::redact::hide_server_credentials),
+            _ => None,
+        }
+    }
+
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.error_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_note(Tone::Muted, "Copied the error.".to_owned(), cx);
+        cx.notify();
     }
 
     /// Shows `text` in the strip under the toolbar, in place of what was there. A muted note
@@ -1904,7 +1940,12 @@ impl LogView {
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(div().text_color(color).child(headline))
+                        .child(
+                            div()
+                                .text_color(color)
+                                .child(headline.clone())
+                                .test_text(headline),
+                        )
                         .when_some(detail, |el, detail| {
                             el.child(
                                 div()
@@ -1915,9 +1956,7 @@ impl LogView {
                             )
                         }),
                 )
-                .when(self.can_restart(), |el| {
-                    el.child(div().flex_none().child(self.reconnect_button()))
-                })
+                .children(self.error_controls())
                 .test_support()
                 .into_any_element(),
         )
@@ -2025,7 +2064,7 @@ impl LogView {
                     .text_sm()
                     .text_color(color)
                     .when(spinner, |el| el.child(Spinner::new().small()))
-                    .child(text),
+                    .child(div().child(text.clone()).test_text(text)),
             )
             .when_some(detail, |el, detail| {
                 el.child(
@@ -2039,7 +2078,7 @@ impl LogView {
                         .test_support(),
                 )
             })
-            .when(self.can_restart(), |el| el.child(self.reconnect_button()))
+            .children(self.error_controls())
             .test_support()
             .into_any_element()
     }

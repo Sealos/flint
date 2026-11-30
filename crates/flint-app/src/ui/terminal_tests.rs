@@ -527,7 +527,25 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
     );
     // Wrapped over more than two lines, not clamped.
     assert!(f32::from(banner.size.height) > 60., "{banner:?}");
-    // A failed shell can be restarted from its banner, as an ended one can.
+    // A permission refusal fails the same way again: Copy error, and no Restart shell.
+    let (restart, copy) = cx
+        .update_window(shell.window, |_, window, _| {
+            (
+                window.try_find("terminal-restart").is_some(),
+                window.try_find("terminal-copy-error").is_some(),
+            )
+        })
+        .unwrap();
+    assert!(!restart, "no Restart shell after a permission refusal");
+    assert!(copy, "Copy error on the failed banner");
+    // Another failure can be restarted from its banner, as an ended shell can.
+    shell
+        .fake
+        .set_state(ExecState::Failed(flint_core::ExecFailure::new(
+            flint_core::ExecFailureKind::Connection,
+            "the exec connection broke: reset",
+        )));
+    shell.settle(cx);
     let restart = cx
         .update_window(shell.window, |_, window, _| {
             window.try_find("terminal-restart").is_some()
