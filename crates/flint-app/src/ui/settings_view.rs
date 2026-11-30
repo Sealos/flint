@@ -406,6 +406,7 @@ pub fn banner_shown(page: &SettingsPage, file: &Settings) -> bool {
 
 #[cfg(any(test, feature = "automation"))]
 /// The name of a keymap, as `settings.toml` writes it.
+#[cfg(any(test, feature = "automation"))]
 pub fn keymap_name(keymap: Keymap) -> &'static str {
     match keymap {
         Keymap::Default => "default",
@@ -413,6 +414,7 @@ pub fn keymap_name(keymap: Keymap) -> &'static str {
     }
 }
 
+#[cfg(any(test, feature = "automation"))]
 pub fn appearance_name(appearance: Appearance) -> &'static str {
     match appearance {
         Appearance::System => "system",
@@ -699,7 +701,7 @@ fn section_body(
         Section::Keyboard => one(group(
             "Keymap",
             "Flint's own keys, or Flint's keys plus a terminal-style set: j and k move, / filters, \
-             l opens logs, s a shell, d the overview, y the YAML and Ctrl-D asks before deleting. \
+             l opens logs, s a shell, d the overview, y the YAML, 0 shows every namespace and Ctrl-D asks before deleting. \
              The extra keys work outside text fields and shell tabs. Docs: docs/KEYMAP.md.",
             draft.is_edited(&Field::Keymap),
             theme,

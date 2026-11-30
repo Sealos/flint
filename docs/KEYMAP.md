@@ -23,8 +23,8 @@ click the list, and the letters work again.
 | `j`, `k` | Move down, up: rows in a list, kinds in the navigation, clusters in the sidebar, links on the overview, lines in a log tab | Select Next / Previous Row, Kind, Cluster, Link, Line |
 | `g`, `Shift-G` | First, last row (oldest, newest line in a log tab) | Select First / Last Row, Jump to Oldest / Newest Line |
 | `/` | Filter the list; search a log tab | Focus Filter, Search Logs |
-| `:` (`Shift-;`) | Open the resource switcher | Toggle Resource Switcher |
-| `?` (`Shift-/`) | Open the command palette | Toggle Command Palette |
+| `:` | Open the resource switcher | Toggle Resource Switcher |
+| `?` | Open the command palette | Toggle Command Palette |
 | `0` | Show every namespace | Show All Namespaces |
 | `d` | Show the selected object's overview | Show Overview |
 | `y` | Show its YAML | Show YAML |

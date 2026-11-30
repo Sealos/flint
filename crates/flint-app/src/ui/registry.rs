@@ -1358,6 +1358,47 @@ impl ActionSpec {
         self.own_hint(std::iter::once(fires), cx)
     }
 
+    /// The keys bound to the action under `context` that are not its own (a keymap's aliases),
+    /// as the OS writes them, for those that fire from `focus` with the precedence of
+    /// [`ActionSpec::shortcut_in`]: a deeper binding of another action that would run takes the key.
+    pub(super) fn aliases_in(
+        &self,
+        context: &str,
+        contexts: &[KeyContext],
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<String> {
+        let action = (self.probe)();
+        let predicate =
+            KeyBindingContextPredicate::parse(context).expect("static key context parses");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let is_own = |b: &KeyBinding| {
+            b.action().partial_eq(&*action) && b.predicate().as_deref() == Some(&predicate)
+        };
+        let os = cx.platform_info().os;
+        keymap
+            .bindings_for_action(&*action)
+            .filter(|b| is_own(b))
+            .filter(|binding| {
+                let (candidates, _) = keymap.bindings_for_input(binding.keystrokes(), contexts);
+                candidates
+                    .iter()
+                    .find(|c| is_own(c) || would_run(c.action(), focus, window, cx))
+                    .is_some_and(is_own)
+            })
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| keystroke_hint(k.modifiers(), k.key(), os))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
     /// Whether one of the action's own keys fires it from `focus` ([`ActionSpec::shortcut_in`]).
     pub fn bound_in(
         &self,

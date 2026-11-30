@@ -95,6 +95,22 @@ async fn the_keys_move_over_the_rows_and_open_logs_and_a_shell(cx: &mut TestAppC
     t.press(cx, "s");
     assert_eq!(dock_tabs(cx, &t).0, ["web · app", "Shell: web · app"]);
     assert!(!t.has_dialog(cx), "opening logs and a shell asks nothing");
+
+    // `:` and `?` are bound as the keys GPUI reports, and open the switcher and the palette.
+    focus_list(cx, &t);
+    t.press(cx, ":");
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.palette_view().is_some())
+    );
+    t.press(cx, "escape");
+    focus_list(cx, &t);
+    t.press(cx, "?");
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.palette_view().is_some())
+    );
+    t.press(cx, "escape");
 }
 
 // covers UP-155: a text field and a shell tab keep their letters.
@@ -117,7 +133,7 @@ async fn text_fields_and_shells_keep_their_letters(cx: &mut TestAppContext) {
     let (_, _fake) = open_fake_shell(cx, &t);
     assert_eq!(app_state(cx, &t).focus, Focus::Shell);
     let tabs = dock_tabs(cx, &t).0;
-    for key in ["j", "l", "s", "d", "ctrl-d", "shift-;"] {
+    for key in ["j", "l", "s", "d", "ctrl-d", ":", "?"] {
         t.press(cx, key);
     }
     assert_eq!(app_state(cx, &t).focus, Focus::Shell);
@@ -202,5 +218,38 @@ async fn the_palette_lists_the_keys_while_the_keymap_is_on(cx: &mut TestAppConte
         } else {
             assert_eq!(logs, Some(own));
         }
+        t.press(cx, "escape");
+        if !on {
+            continue;
+        }
+        // From a log tab, `/` is Search Logs's key, not Focus Filter's.
+        focus_list(cx, &t);
+        t.press(cx, "l");
+        t.press_key_of(cx, "palette::ToggleCommandPalette");
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).palette_view().is_some()
+        })
+        .await;
+        let palette = app_state(cx, &t).palette.expect("the palette is open");
+        let slash = registry::key_hint_for("/", os);
+        let hint = |label: &str| {
+            palette
+                .rows
+                .iter()
+                .find(|r| r.label == label)
+                .and_then(|r| r.shortcut.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            hint("Search Logs").contains(&slash),
+            "{}",
+            hint("Search Logs")
+        );
+        assert!(
+            !hint("Focus Filter").contains(&slash),
+            "{}",
+            hint("Focus Filter")
+        );
     }
 }

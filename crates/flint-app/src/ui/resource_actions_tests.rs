@@ -703,6 +703,8 @@ struct Control {
     patches: AtomicUsize,
     /// DELETE requests received that were not dry runs.
     deletes: AtomicUsize,
+    /// GET requests for `web`: the detail pane's fetches and every review's read.
+    web_reads: AtomicUsize,
     /// The status of the next PATCH and DELETE requests; 200 once empty.
     statuses: Mutex<VecDeque<u16>>,
     /// PATCH requests wait while this is set, so a write stays running.
@@ -774,6 +776,11 @@ impl LocalApi {
     /// DELETE requests that were not dry runs.
     fn deletes(&self) -> usize {
         self.control.deletes.load(Ordering::SeqCst)
+    }
+
+    /// GET requests for `web` so far.
+    fn web_reads(&self) -> usize {
+        self.control.web_reads.load(Ordering::SeqCst)
     }
 
     pub(super) fn hold(&self, held: bool) {
@@ -925,7 +932,10 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             json!({"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "apps/v1",
                    "resources": [resource("deployments", "Deployment", true)]}),
         ),
-        ("GET", WEB) => (200, deployment()),
+        ("GET", WEB) => {
+            control.web_reads.fetch_add(1, Ordering::SeqCst);
+            (200, deployment())
+        }
         ("GET", NODE) => (
             200,
             json!({"apiVersion": "v1", "kind": "Node",
@@ -1219,6 +1229,89 @@ async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
         control.deletes.load(Ordering::SeqCst) == 1
     })
     .await;
+}
+
+/// Gives the real API call a moment to arrive, as a key that wrongly started a review would.
+fn settle(cx: &mut TestAppContext, t: &TestWorkspace) {
+    std::thread::sleep(Duration::from_millis(300));
+    draw(cx, t);
+}
+
+const TERMINAL_KEYS: [&str; 12] = [
+    "j", "k", "g", "e", "l", "s", "d", "y", "p", "m", "ctrl-d", "/",
+];
+
+// covers UP-155: typing in the YAML editor, with the keymap on, types: no alias runs, nothing
+// opens, no review starts.
+#[gpui_kit::test]
+async fn the_terminal_keys_do_not_fire_in_the_yaml_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.toml"), "keymap = \"terminal\"\n").unwrap();
+    let api = LocalApi::start(&[]);
+    let t = connected(cx, dir.path(), &api).await;
+    open_deployments(cx, &t).await;
+    select_loaded(cx, &t, "web").await;
+    t.dispatch(cx, "detail::EditYaml", Value::Null).unwrap();
+    draw(cx, &t);
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| window.focused_input(cx))
+            .unwrap()
+            .and_then(|input| input.as_editor().cloned())
+    };
+    let editor = focused(cx).expect("the YAML editor has focus");
+    settle(cx, &t);
+    let reads = api.web_reads();
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert!(!t.has_dialog(cx), "no confirmation");
+    assert_eq!(api.web_reads(), reads, "Ctrl-D started no review");
+    assert_eq!(api.deletes(), 0);
+    assert!(
+        focused(cx).is_some_and(|e| e == editor),
+        "the editor keeps focus and stays open"
+    );
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().is_empty()),
+        "no logs or shell opened"
+    );
+}
+
+// covers UP-155: with a confirmation open, or Settings, the keys do nothing: Ctrl-D does not
+// start a second review.
+#[gpui_kit::test]
+async fn the_terminal_keys_do_not_fire_behind_a_dialog_or_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, dir.path(), "keymap = \"terminal\"\n").await;
+    t.press(cx, "ctrl-d");
+    wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    settle(cx, &t);
+    let reads = api.web_reads();
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert_eq!(api.web_reads(), reads, "no second review");
+    assert_eq!(api.deletes(), 0);
+    wait_for_one_ok(cx, &t).await;
+    t.press(cx, "escape");
+    wait_for_no_dialog(cx, &t).await;
+
+    // Settings.
+    t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+    draw(cx, &t);
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert_eq!(api.web_reads(), reads, "Settings took the keys");
+    assert!(!t.has_confirmation(cx));
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().is_empty())
+    );
 }
 
 /// `web` as the detail pane fetches it once its review came back, with `replicas` and `uid`.
