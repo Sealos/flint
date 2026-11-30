@@ -120,16 +120,19 @@ pub const SCALER_CANNOT_SCALE_GRACE: SignedDuration = SignedDuration::from_secs(
 pub enum Scaler {
     /// A HorizontalPodAutoscaler.
     Hpa,
+    /// A KEDA ScaledObject, with the HorizontalPodAutoscaler it owns.
+    Keda,
 }
 
 impl Scaler {
     /// Every autoscaler.
-    pub const ALL: [Self; 1] = [Self::Hpa];
+    pub const ALL: [Self; 2] = [Self::Hpa, Self::Keda];
 
     /// Its place in [`Self::ALL`], for an array with one entry per autoscaler.
     pub const fn index(self) -> usize {
         match self {
             Self::Hpa => 0,
+            Self::Keda => 1,
         }
     }
 
@@ -137,6 +140,7 @@ impl Scaler {
     pub const fn group(self) -> &'static str {
         match self {
             Self::Hpa => "autoscaling",
+            Self::Keda => keda::GROUP,
         }
     }
 
@@ -144,6 +148,7 @@ impl Scaler {
     pub const fn kind(self) -> &'static str {
         match self {
             Self::Hpa => "HorizontalPodAutoscaler",
+            Self::Keda => keda::KIND,
         }
     }
 
@@ -151,6 +156,7 @@ impl Scaler {
     pub const fn resource(self) -> &'static str {
         match self {
             Self::Hpa => "horizontalpodautoscalers",
+            Self::Keda => keda::RESOURCE,
         }
     }
 }
@@ -187,7 +193,7 @@ pub enum ProblemKind {
 
 impl ProblemKind {
     /// Every kind of problem.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::CrashLoop,
         Self::OomKilled,
         Self::ImagePull,
@@ -197,6 +203,8 @@ impl ProblemKind {
         Self::WorkloadShort,
         Self::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
         Self::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+        Self::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+        Self::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
     ];
 
     /// The API groups this kind is read from. A pod's owner is read through its ReplicaSet.
@@ -207,6 +215,8 @@ impl ProblemKind {
             Self::JobFailed => &["batch"],
             Self::WorkloadShort => &["apps"],
             Self::Scaling(Scaler::Hpa, _) => &["autoscaling"],
+            // A ScaledObject's HPA reports its maximum and its metrics.
+            Self::Scaling(Scaler::Keda, _) => &[keda::GROUP, "autoscaling"],
         }
     }
 
@@ -292,6 +302,16 @@ pub enum ProblemReason {
     InvalidMetricSourceType,
     /// An autoscaler wants more replicas than its maximum.
     TooManyReplicas,
+    /// A ScaledObject is not valid, or its target does not exist.
+    ScaledObjectCheckFailed,
+    /// A ScaledObject could not read its target's replicas.
+    ErrorGettingCurrentReplicas,
+    /// A ScaledObject's triggers fail.
+    TriggerError,
+    /// A ScaledObject could not change its target's replicas.
+    ErrorScalingTarget,
+    /// A ScaledObject's triggers fail and it holds its fallback replicas.
+    FallbackExists,
 }
 
 impl ProblemReason {
@@ -326,6 +346,11 @@ impl ProblemReason {
             Self::FailedGetExternalMetric => "FailedGetExternalMetric",
             Self::InvalidMetricSourceType => "InvalidMetricSourceType",
             Self::TooManyReplicas => TOO_MANY_REPLICAS,
+            Self::ScaledObjectCheckFailed => "ScaledObjectCheckFailed",
+            Self::ErrorGettingCurrentReplicas => "ErrorGettingCurrentReplicas",
+            Self::TriggerError => "TriggerError",
+            Self::ErrorScalingTarget => "ErrorScalingTarget",
+            Self::FallbackExists => "FallbackExists",
         }
     }
 
@@ -354,6 +379,17 @@ impl ProblemReason {
             "FailedGetExternalMetric" => Some(Self::FailedGetExternalMetric),
             "InvalidMetricSourceType" => Some(Self::InvalidMetricSourceType),
             TOO_MANY_REPLICAS => Some(Self::TooManyReplicas),
+            _ => None,
+        }
+    }
+
+    fn of_keda(reason: Option<&str>) -> Option<Self> {
+        match reason? {
+            "ScaledObjectCheckFailed" => Some(Self::ScaledObjectCheckFailed),
+            "ErrorGettingCurrentReplicas" => Some(Self::ErrorGettingCurrentReplicas),
+            "TriggerError" => Some(Self::TriggerError),
+            "ErrorScalingTarget" => Some(Self::ErrorScalingTarget),
+            "FallbackExists" => Some(Self::FallbackExists),
             _ => None,
         }
     }
@@ -705,13 +741,29 @@ impl Problem {
             }
             (ProblemKind::WorkloadShort, _) => "Workload has fewer ready replicas than desired",
             (ProblemKind::PodPending, _) => "Pod has been Pending longer than its threshold",
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FailedUpdateScale)) => {
-                "Autoscaler cannot change its target's replicas"
-            }
             (
                 ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::FailedGetScale | R::InvalidSelector | R::AmbiguousSelector),
+                Some(R::FailedUpdateScale | R::ErrorScalingTarget),
+            ) => "Autoscaler cannot change its target's replicas",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(
+                    R::FailedGetScale
+                    | R::InvalidSelector
+                    | R::AmbiguousSelector
+                    | R::ErrorGettingCurrentReplicas,
+                ),
             ) => "Autoscaler cannot read its target",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::ScaledObjectCheckFailed),
+            ) => "ScaledObject is not valid or its target does not exist",
+            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::TriggerError)) => {
+                "Autoscaler cannot read its triggers"
+            }
+            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FallbackExists)) => {
+                "Autoscaler holds its fallback replicas because its triggers fail"
+            }
             (
                 ProblemKind::Scaling(_, ScalingIssue::CannotScale),
                 Some(
@@ -723,6 +775,11 @@ impl Problem {
                     | R::InvalidMetricSourceType,
                 ),
             ) => "Autoscaler cannot read its metrics",
+            // Not ready, or its HPA failing, for a reason Flint does not know: KEDA's conditions
+            // carry the detail.
+            (ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale), None) => {
+                "ScaledObject cannot scale: see its conditions"
+            }
             (ProblemKind::Scaling(_, ScalingIssue::CannotScale), _) => "Autoscaler cannot scale",
             (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
                 "Autoscaler has wanted more than its maximum for longer than its threshold"
@@ -1387,18 +1444,25 @@ struct ScalerSeen {
 
 impl ScalerSeen {
     /// When the failure seen now started, given when its oldest failing condition says.
+    ///
+    /// A failure is over once it has stayed away for a whole [`SCALER_CANNOT_SCALE_GRACE`]: a
+    /// new one after that starts its own grace, and one after a shorter recovery goes on from the
+    /// first. That holds whether or not a pass ran while the recovery was a grace old.
     fn failing(&mut self, now: Option<Timestamp>, classifier: &Classifier) -> Option<Timestamp> {
+        let over = |back: Timestamp| !classifier.within(back, SCALER_CANNOT_SCALE_GRACE);
         let Some(since) = now else {
             // Nothing to recover from.
             self.failing_since?;
             let back = *self.recovered_at.get_or_insert(classifier.now);
-            if !classifier.within(back, SCALER_CANNOT_SCALE_GRACE) {
+            if over(back) {
                 self.failing_since = None;
                 self.recovered_at = None;
             }
             return None;
         };
-        self.recovered_at = None;
+        if self.recovered_at.take().is_some_and(over) {
+            self.failing_since = None;
+        }
         let since = self.failing_since.map_or(since, |first| first.min(since));
         self.failing_since = Some(since);
         Some(since)
@@ -1585,6 +1649,9 @@ fn ran_for(terminated: &ContainerStateTerminated) -> Option<SignedDuration> {
 fn time(time: &Option<Time>) -> Option<Timestamp> {
     time.as_ref().map(|t| t.0)
 }
+
+mod keda;
+pub use keda::{ScaledObject, ScaledObjectCondition, ScaledObjectStatus};
 
 #[cfg(test)]
 #[path = "problems_tests.rs"]

@@ -48,10 +48,11 @@ pub enum ProblemListKind {
     StatefulSets,
     DaemonSets,
     Hpas,
+    ScaledObjects,
 }
 
 impl ProblemListKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -59,12 +60,14 @@ impl ProblemListKind {
         Self::StatefulSets,
         Self::DaemonSets,
         Self::Hpas,
+        Self::ScaledObjects,
     ];
 
     /// The list of an autoscaler's objects.
     const fn of_scaler(scaler: Scaler) -> Self {
         match scaler {
             Scaler::Hpa => Self::Hpas,
+            Scaler::Keda => Self::ScaledObjects,
         }
     }
 
@@ -78,6 +81,7 @@ impl ProblemListKind {
             "statefulsets.apps" => Some(Self::StatefulSets),
             "daemonsets.apps" => Some(Self::DaemonSets),
             "horizontalpodautoscalers.autoscaling" => Some(Self::Hpas),
+            "scaledobjects.keda.sh" => Some(Self::ScaledObjects),
             _ => None,
         }
     }
@@ -91,6 +95,7 @@ impl ProblemListKind {
             Self::StatefulSets => KindId::new("apps", "statefulsets"),
             Self::DaemonSets => KindId::new("apps", "daemonsets"),
             Self::Hpas => KindId::new(Scaler::Hpa.group(), Scaler::Hpa.resource()),
+            Self::ScaledObjects => KindId::new(Scaler::Keda.group(), Scaler::Keda.resource()),
         }
     }
 
@@ -103,7 +108,19 @@ impl ProblemListKind {
             Self::StatefulSets => WatchedKind::StatefulSets,
             Self::DaemonSets => WatchedKind::DaemonSets,
             Self::Hpas => WatchedKind::HorizontalPodAutoscalers,
+            Self::ScaledObjects => WatchedKind::ScaledObjects,
         }
+    }
+
+    /// Whether `snapshot` read every kind this list's problems come from: a ScaledObject's
+    /// problems are its own and its HPA's. An add-on's kind the cluster does not serve has none.
+    fn read_in(self, snapshot: &TelemetrySnapshot) -> bool {
+        let check = snapshot.kind(self.watched());
+        if *check != KindCheck::Current {
+            return check.known(self.watched());
+        }
+        self != Self::ScaledObjects
+            || *snapshot.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current
     }
 }
 
@@ -237,7 +254,7 @@ impl ClusterProblems {
             found[kind as usize].insert(namespace, name, uid);
         }
         let by_kind = ProblemListKind::ALL.map(|kind| {
-            if *snapshot.kind(kind.watched()) == KindCheck::Current {
+            if kind.read_in(snapshot) {
                 let mut findings = std::mem::take(&mut found[kind as usize]);
                 findings.judged = Arc::clone(&snapshot.checked);
                 KindProblems::Checked(Arc::new(findings))

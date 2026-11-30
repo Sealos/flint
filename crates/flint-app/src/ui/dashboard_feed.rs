@@ -737,6 +737,7 @@ pub(in crate::ui) fn lists_of(
 const fn scaler_list_label(scaler: Scaler) -> &'static str {
     match scaler {
         Scaler::Hpa => "HPAs that cannot scale or sit at their maximum",
+        Scaler::Keda => "ScaledObjects that cannot scale or sit at their maximum",
     }
 }
 

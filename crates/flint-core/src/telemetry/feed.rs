@@ -17,6 +17,7 @@ use kube::api::{Api, ListParams, WatchEvent, WatchParams};
 use tokio::sync::Semaphore;
 
 use super::objects::{MAX_OBJECTS_PER_KIND, Tracked};
+use super::served::Served;
 use super::{CheckFailure, FailureCause, KindCheck, RequestGate, Shared, TelemetryTiming};
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::cluster::{ClusterError, SafeErrorText, Target, find_auth_error};
@@ -29,6 +30,9 @@ const STABLE_WATCH: Duration = Duration::from_secs(5);
 
 /// Added to the server-side watch timeout before a silent stream counts as dropped.
 const WATCH_GRACE: Duration = Duration::from_secs(30);
+
+/// How long an add-on's kind the cluster does not serve waits before discovery is asked again.
+const NOT_SERVED_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// A delay that doubles up to a maximum, with up to 25% jitter.
 #[derive(Debug)]
@@ -100,6 +104,16 @@ impl KindFeed {
         let mut recover_by: Option<Instant> = None;
         let recovery = self.timing.relist_recovery;
         loop {
+            if let Some(add_on) = K::ADD_ON {
+                let served = add_on
+                    .served(&self.client, &self.requests, self.timing.list_timeout)
+                    .await;
+                if served == Served::No {
+                    self.invalidate::<K>(KindCheck::Failed(not_served()));
+                    tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                    continue;
+                }
+            }
             let mut version = match self.list_within(&api, recover_by).await {
                 Ok((items, version)) => {
                     recover_by = None;
@@ -118,8 +132,14 @@ impl KindFeed {
                     continue;
                 }
                 Err(ListEnd::Failed(failure)) => {
+                    // A kind the cluster does not serve stays so for long: an add-on not installed.
+                    let wait = match failure.cause {
+                        FailureCause::NotServed if K::ADD_ON.is_some() => NOT_SERVED_RECHECK,
+                        FailureCause::NotServed => max,
+                        _ => backoff.next(),
+                    };
                     self.invalidate::<K>(KindCheck::Failed(failure));
-                    tokio::time::sleep(backoff.next()).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             };
@@ -291,6 +311,14 @@ fn advance(version: &mut String, next: Option<&str>) {
 
 fn is_expired(err: &kube::Error) -> bool {
     ApiError::from_kube(err).is_some_and(|api| api.kind() == ApiErrorKind::Gone)
+}
+
+/// An add-on's kind that discovery says the cluster does not serve.
+fn not_served() -> CheckFailure {
+    CheckFailure {
+        cause: FailureCause::NotServed,
+        detail: SafeErrorText::reduced("the cluster does not serve it"),
+    }
 }
 
 pub(super) fn timed_out() -> CheckFailure {
