@@ -94,8 +94,12 @@ jobs:
           curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
           echo "${HELM_SHA256}  helm-${HELM_VERSION}-linux-amd64.tar.gz" | sha256sum --check
           tar -xzf "helm-${HELM_VERSION}-linux-amd64.tar.gz" linux-amd64/helm
-          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
-          helm version
+          # Flint only runs a helm that other accounts cannot replace, so it goes in a folder of
+          # the runner's own, ahead of any helm the image carries.
+          install -D -m 0755 linux-amd64/helm "$HOME/helm-bin/helm"
+          echo "$HOME/helm-bin" >> "$GITHUB_PATH"
+          "$HOME/helm-bin/helm" version
+          ls -ld "$HOME" "$HOME/helm-bin" "$HOME/helm-bin/helm"
       - name: flint-core tests
         run: cargo test -p flint-core --locked --no-fail-fast -- --include-ignored
       - name: flint-mcp e2e
