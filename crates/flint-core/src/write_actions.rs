@@ -370,7 +370,9 @@ pub(crate) async fn dry_run(
             let paths = reviewed.scale.as_ref();
             send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
         }
-        ResourceChange::RolloutRestart => send_restart(gate, &object, &checked.live, mode).await?,
+        ResourceChange::RolloutRestart => {
+            send_restart(gate, &object, &checked.live, mode).await?;
+        }
         ResourceChange::Delete => send_delete(gate, &object, mode).await?,
         _ => {
             return Err(WriteError::Rejected(
@@ -392,8 +394,10 @@ pub(crate) async fn run(
     progress: Option<async_channel::Sender<DrainProgress>>,
 ) -> Result<WriteOutcome, WriteError> {
     let object = action_object(kind, target)?;
-    let done = |drain| WriteOutcome {
+    let done = |drain, generation| WriteOutcome {
         resource_version: None,
+        uid: Some(object.uid.clone()),
+        generation,
         drain,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
@@ -401,13 +405,18 @@ pub(crate) async fn run(
         dry_run: false,
         held: checked.held.as_ref(),
     };
+    let mut generation = None;
     match change {
         ResourceChange::Delete => send_delete(gate, &object, mode).await?,
         ResourceChange::Scale { from, to } => {
             let paths = reviewed.scale.as_ref();
-            send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
+            let answer = send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
+            generation = generation_after(&answer, &checked, from != to);
         }
-        ResourceChange::RolloutRestart => send_restart(gate, &object, &checked.live, mode).await?,
+        ResourceChange::RolloutRestart => {
+            let answer = send_restart(gate, &object, &checked.live, mode).await?;
+            generation = generation_after(&answer, &checked, true);
+        }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
         ResourceChange::Drain {
@@ -438,10 +447,30 @@ pub(crate) async fn run(
             {
                 return Err(error);
             }
-            return Ok(done(Some(report)));
+            return Ok(done(Some(report), None));
         }
     }
-    Ok(done(None))
+    Ok(done(None, generation))
+}
+
+/// The object's generation after a write that `answer` answered. A `Scale` answer carries none;
+/// then, if the write held the version `read` found, nothing came between that read and the
+/// write, so it is the read's generation, one up if the write changed the spec: the API server
+/// moves a workload's generation on by one with each change to its spec. `None` where neither
+/// says.
+fn generation_after(answer: &Value, read: &Rechecked, changed: bool) -> Option<i64> {
+    if let Some(written) = answer
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+    {
+        return Some(written);
+    }
+    read.held.as_ref()?;
+    let before = read
+        .live
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)?;
+    Some(if changed { before + 1 } else { before })
 }
 
 impl From<ActionError> for WriteError {
@@ -520,7 +549,7 @@ async fn send_patch(
     subresource: Option<&str>,
     body: impl FnOnce() -> PatchBody + Send,
     dry_run: bool,
-) -> Result<(), ActionError> {
+) -> Result<Value, ActionError> {
     let url = object.patch_url(subresource, dry_run)?;
     let client = gate.client().await?;
     let (content_type, body, tested) = match body() {
@@ -542,8 +571,10 @@ async fn send_patch(
         return Err(ActionError::Failed(timed_out()));
     };
     let (status, bytes) = answer.map_err(ActionError::of)?;
-    if status.is_success() && is_patched_object(&bytes, object, subresource) {
-        return Ok(());
+    if status.is_success()
+        && let Some(patched) = patched_object(&bytes, object, subresource)
+    {
+        return Ok(patched);
     }
     if !status.is_client_error() && !status.is_server_error() {
         // The body is not shown: it is not the API server's.
@@ -561,17 +592,16 @@ async fn send_patch(
     Err(ActionError::of(error))
 }
 
-/// Whether a PATCH's answer is the object it was sent for, or that object's `subresource`.
-fn is_patched_object(bytes: &[u8], object: &ActionObject, subresource: Option<&str>) -> bool {
-    let Ok(answer) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
+/// A PATCH's answer, if it is the object it was sent for, or that object's `subresource`.
+fn patched_object(bytes: &[u8], object: &ActionObject, subresource: Option<&str>) -> Option<Value> {
+    let answer = serde_json::from_slice::<Value>(bytes).ok()?;
     let kind = match subresource {
         Some("scale") => "Scale",
         _ => object.resource.kind.as_str(),
     };
-    answer.get("kind").and_then(Value::as_str) == Some(kind)
-        && answer.pointer("/metadata/uid").and_then(Value::as_str) == Some(object.uid.as_str())
+    let is_it = answer.get("kind").and_then(Value::as_str) == Some(kind)
+        && answer.pointer("/metadata/uid").and_then(Value::as_str) == Some(object.uid.as_str());
+    is_it.then_some(answer)
 }
 
 /// An error answer as a `Status`, which a proxy's page is not.
@@ -705,7 +735,7 @@ async fn send_scale(
     from: u32,
     to: u32,
     mode: PatchMode<'_>,
-) -> Result<(), ActionError> {
+) -> Result<Value, ActionError> {
     let unsupported =
         || ActionError::Unsupported(format!("{} cannot be scaled", object.resource.plural));
     if kind.scale_paths().is_none() || kind.resource != object.resource {
@@ -755,7 +785,7 @@ async fn send_restart(
     object: &ActionObject,
     live: &Value,
     mode: PatchMode<'_>,
-) -> Result<(), ActionError> {
+) -> Result<Value, ActionError> {
     let resource = &object.resource;
     if !is_restartable(resource) {
         return Err(ActionError::Unsupported(format!(
@@ -816,7 +846,7 @@ pub(crate) async fn set_cordoned(
             "spec": { "unschedulable": cordoned },
         }))
     };
-    send_patch(gate, node, None, body, false).await
+    send_patch(gate, node, None, body, false).await.map(drop)
 }
 
 /// What a drain may evict beyond what `kubectl drain` does by default, and how long it waits.
@@ -1392,6 +1422,30 @@ mod tests {
 
     use super::*;
 
+    // covers #879: a write's generation comes from its answer; a `Scale` answer has none, so a
+    // held scale's is the generation it held, one up if the count changed, and an unheld
+    // one's is not known.
+    #[test]
+    fn a_writes_generation_is_its_answers_or_follows_from_the_version_it_held() {
+        let read = |held: bool| Rechecked {
+            live: json!({"metadata": {"generation": 4, "resourceVersion": "7"}}),
+            held: held.then(|| Held {
+                resource_version: "7".to_owned(),
+            }),
+        };
+        let object = json!({"kind": "Deployment", "metadata": {"generation": 9}});
+        let scale = json!({"kind": "Scale", "metadata": {"resourceVersion": "8"}});
+        assert_eq!(generation_after(&object, &read(false), true), Some(9));
+        assert_eq!(generation_after(&scale, &read(true), true), Some(5));
+        assert_eq!(generation_after(&scale, &read(true), false), Some(4));
+        assert_eq!(generation_after(&scale, &read(false), true), None);
+        let unread = Rechecked {
+            live: json!({"metadata": {}}),
+            ..read(true)
+        };
+        assert_eq!(generation_after(&scale, &unread, true), None);
+    }
+
     async fn scale(
         gate: &mut impl ActionGate,
         object: &ActionObject,
@@ -1410,6 +1464,7 @@ mod tests {
             PatchMode::default(),
         )
         .await
+        .map(drop)
     }
 
     /// A restart of a workload whose pod template has no annotations yet.
@@ -1418,7 +1473,9 @@ mod tests {
         object: &ActionObject,
     ) -> Result<(), ActionError> {
         let live = json!({"spec": {"template": {"metadata": {"labels": {"app": "web"}}}}});
-        send_restart(gate, object, &live, PatchMode::default()).await
+        send_restart(gate, object, &live, PatchMode::default())
+            .await
+            .map(drop)
     }
 
     /// [`super::review`] with the paths discovery read for a scale.

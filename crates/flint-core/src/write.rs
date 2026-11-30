@@ -286,8 +286,25 @@ impl std::fmt::Debug for ReviewedEdit {
 pub struct WriteOutcome {
     /// The object's `resourceVersion` after the write, if it returned one.
     pub resource_version: Option<String>,
+    /// The uid of the object written, where the write knows it.
+    pub uid: Option<String>,
+    /// The object's `metadata.generation` after the write, where the write established it:
+    /// what a wait for its rollout is tied to.
+    pub generation: Option<i64>,
     /// What a drain did, also when it stopped early.
     pub drain: Option<DrainReport>,
+}
+
+impl WriteOutcome {
+    /// What a write answered with `written`, the object as stored.
+    fn of(written: &DynamicObject) -> Self {
+        Self {
+            resource_version: written.metadata.resource_version.clone(),
+            uid: written.metadata.uid.clone(),
+            generation: written.metadata.generation,
+            drain: None,
+        }
+    }
 }
 
 /// Why a review or a write did not go through.
@@ -874,10 +891,7 @@ async fn execute(
             let patch = secret_edit::patch(&edit.body, &live, &intent.target)?;
             let client = gate.client().await?;
             let written = patch_object(&client, kind, &intent.target, &patch, false).await?;
-            Ok(WriteOutcome {
-                resource_version: written.metadata.resource_version,
-                drain: None,
-            })
+            Ok(WriteOutcome::of(&written))
         }
         WriteAction::ApplyYaml(edit) => {
             let client = gate.client().await?;
@@ -886,10 +900,7 @@ async fn execute(
             } else {
                 replace(&client, kind, &intent.target, &edit.body, false).await?
             };
-            Ok(WriteOutcome {
-                resource_version: written.metadata.resource_version,
-                drain: None,
-            })
+            Ok(WriteOutcome::of(&written))
         }
         WriteAction::Resource(action) => {
             write_actions::run(

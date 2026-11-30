@@ -1420,6 +1420,54 @@ async fn a_change_superseded_while_waiting_stops_the_run() {
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
+// covers #879: a change that lands after the fleet's write and before the wait's first read is
+// not taken for the fleet's own change rolling out: the member fails and the run stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_before_the_first_wait_read_stops_the_run() {
+    for action in ACTIONS {
+        let fleet = Fleet::start_rolling().await;
+        let preview = fleet.preview(action.clone()).await;
+        let a = fleet.server("a");
+        let write = hold_patch(a, &action);
+        let (run, _heard) = fleet.start_run(preview, FleetCancel::new());
+        tokio::time::timeout(WAIT, write.reached()).await.unwrap();
+        // The write's own recheck has read the object: the next read of it is the wait's.
+        let (fault, first_read) = Fault::hold();
+        a.inject(
+            fault
+                .on(&deployments())
+                .verb(Verb::Get)
+                .named(NAME)
+                .times(1),
+        );
+        write.release();
+        tokio::time::timeout(WAIT, first_read.reached())
+            .await
+            .unwrap();
+        assert_eq!(stored_writes(a), 1, "{action:?}");
+        // A controller changes the spec again, and that change rolls out at once.
+        let changed = change_image(a);
+        let mut changed_again = changed.clone();
+        let generation = changed["metadata"]["generation"].as_i64().unwrap();
+        changed_again["metadata"]["generation"] = json!(generation + 1);
+        a.set_object(&deployments(), changed_again);
+        a.finish_rollout(&deployments(), Some("demo"), NAME);
+        first_read.release();
+
+        let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
+        assert_eq!(
+            ends(&report),
+            [
+                FleetStatus::RolloutFailed(RolloutFailure::Superseded),
+                AFTER_FAILURE,
+                AFTER_FAILURE,
+            ],
+            "{action:?}"
+        );
+        assert_eq!(real_writes(fleet.server("b")), 0, "{action:?}");
+    }
+}
+
 // covers #871: a cancel while a rollout is awaited stops the run before the next member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_while_waiting_stops_before_the_next_cluster() {

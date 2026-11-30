@@ -328,3 +328,19 @@ fn refused_clusters_are_dropped_and_never_run() {
     assert!(!preview.entries()[0].will_run());
     assert_eq!(preview.unresolved(), ["a"]);
 }
+
+// covers #879: a wait is tied to the object and generation its write made; a write that does
+// not say either fails the wait instead of taking the first read for its own.
+#[test]
+fn a_wait_needs_the_object_and_generation_its_write_made() {
+    assert_eq!(written(Some("uid-1"), Some(3)), Ok(("uid-1", 3)));
+    for (uid, generation) in [(None, Some(3)), (Some("uid-1"), None), (None, None)] {
+        assert!(
+            matches!(
+                written(uid, generation),
+                Err(RolloutFailure::Unread(WriteError::Failed(_)))
+            ),
+            "{uid:?} {generation:?}"
+        );
+    }
+}

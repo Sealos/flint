@@ -21,9 +21,11 @@
 //! ([`FleetPreview::is_ready`]).
 //!
 //! After a member's write to a kind with rollouts (Deployments, StatefulSets, DaemonSets), the
-//! run waits for that rollout ([`crate::rollout::rollout_wait`]) before the next member. A
-//! rollout that fails or does not finish within the plan's timeout fails the member and stops
-//! the run. The wait only reads, each time through the gate the write went through: the same
+//! run waits for that rollout ([`crate::rollout::rollout_wait`]) before the next member. The wait
+//! is tied to the generation the write answered with, so a spec changed again at any point after
+//! the write, before the first read too, is superseded; a write whose generation is not known
+//! does not pass. A rollout that fails or does not finish within the plan's timeout fails the
+//! member and stops the run. The wait only reads, each time through the gate the write went through: the same
 //! member, pin and credential identity, and refused after a disconnect. A delete waits for
 //! nothing.
 //!
@@ -502,12 +504,14 @@ impl CoreHandle {
                 let intent = reviewed.intent;
                 // Stamped before the write: a disconnect asked for from here on ends the wait.
                 let disconnects = bound.disconnects_of(&intent.target.cluster);
-                bound.run_write(intent.clone()).await?;
+                let written = bound.run_write(intent.clone()).await?;
                 if !waits {
                     return Ok(None);
                 }
                 let wait = Rollout {
                     core: bound,
+                    uid: written.uid.or_else(|| intent.target.uid.clone()),
+                    generation: written.generation,
                     intent,
                     kind,
                     disconnects,
@@ -536,6 +540,10 @@ struct Rollout {
     core: CoreHandle,
     /// The write, whose gate every read goes through.
     intent: WriteIntent,
+    /// The object the write changed, and the generation it changed it to, as the write
+    /// answered: a read of any other is not this change rolling out.
+    uid: Option<String>,
+    generation: Option<i64>,
     kind: KindId,
     /// [`CoreHandle::disconnects_of`] the member before the write.
     disconnects: u64,
@@ -559,9 +567,10 @@ impl Rollout {
         let failed = FleetStatus::RolloutFailed;
         let deadline = Instant::now() + self.timeout;
         let poll = ROLLOUT_POLL.min(self.timeout / 4).max(CANCEL_TICK);
-        let mut uid = self.intent.target.uid.clone();
-        // The generation first read after the write: this change's.
-        let mut generation = None;
+        let (uid, generation) = match written(self.uid.as_deref(), self.generation) {
+            Ok(written) => written,
+            Err(failure) => return failed(failure),
+        };
         loop {
             if self.cancel.is_cancelled() {
                 return FleetStatus::RolloutNotAwaited;
@@ -581,19 +590,15 @@ impl Rollout {
                 Ok(Ok(object)) => object,
             };
             // The object written, not one made since under its name.
-            let live = object.pointer("/metadata/uid").and_then(Value::as_str);
-            match (uid.as_deref(), live) {
-                (Some(written), Some(live)) if written == live => {}
-                (None, Some(live)) => uid = Some(live.to_owned()),
-                _ => return failed(RolloutFailure::Unread(WriteError::Replaced)),
+            if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
+                return failed(RolloutFailure::Unread(WriteError::Replaced));
             }
+            // This change's spec, not one written since, from the first read on.
             let live = object
                 .pointer("/metadata/generation")
                 .and_then(Value::as_i64);
-            match generation {
-                None => generation = Some(live),
-                Some(written) if written != live => return failed(RolloutFailure::Superseded),
-                Some(_) => {}
+            if live != Some(generation) {
+                return failed(RolloutFailure::Superseded);
             }
             match rollout_wait(&self.kind, &object) {
                 None => return FleetStatus::Done,
@@ -614,6 +619,19 @@ impl Rollout {
         while !self.cancel.is_cancelled() {
             tokio::time::sleep(CANCEL_TICK).await;
         }
+    }
+}
+
+/// The object a member's write changed and the generation it changed it to, which its wait is
+/// tied to. Not knowing either fails the wait: a change made between the write and the first
+/// read would pass for this one.
+fn written(uid: Option<&str>, generation: Option<i64>) -> Result<(&str, i64), RolloutFailure> {
+    match (uid, generation) {
+        (Some(uid), Some(generation)) => Ok((uid, generation)),
+        _ => Err(RolloutFailure::Unread(WriteError::Failed(
+            "the cluster's answer did not say which version of the object the change made"
+                .to_owned(),
+        ))),
     }
 }
 
