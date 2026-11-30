@@ -290,3 +290,46 @@ pub fn pod_on_node(name: &str, node: &str, owner: &str) -> FakePod {
         }]},
     }))
 }
+
+/// The dock height `state.toml` holds in the app's config directory, if it has one.
+pub fn saved_dock_height(app: &App) -> Result<Option<u32>> {
+    let state = flint_core::settings::load_state(&app.config_dir())
+        .context("reading the app's state.toml")?;
+    Ok(state.panes.dock)
+}
+
+/// Changes the dock's height and returns the new height, while `state.toml` does not hold it yet.
+///
+/// The app saves a changed height after a short pause (400 ms) and again when it quits. Sending
+/// the quit right after this returns therefore shows the save on quit, as long as the file does
+/// not hold the height first: if the pause was over already (a very slow machine), this fails
+/// instead of passing for the wrong reason.
+pub fn change_dock_height_unsaved(app: &App) -> Result<u32> {
+    let height = |state: &Value| -> Result<u32> {
+        let h = state["dock"]["height"]
+            .as_f64()
+            .context("the dock's height")?;
+        Ok(h.round() as u32)
+    };
+    let before = height(&app.state()?)?;
+    let mut now = before;
+    // The dock clamps what it is given, so one of the two directions always moves it.
+    for target in [before + 37, before.saturating_sub(37).max(1)] {
+        app.dispatch("workspace::SetDockHeight", json!({"height": target}))?;
+        now = height(&app.state()?)?;
+        if now != before {
+            break;
+        }
+    }
+    if now == before {
+        bail!("the dock stayed {before} high, so there is nothing to save");
+    }
+    let saved = saved_dock_height(app)?;
+    if saved == Some(now) {
+        bail!(
+            "state.toml already held the dock height {now} before the app quit, so the test \
+             cannot tell the save on quit from the save after a change"
+        );
+    }
+    Ok(now)
+}

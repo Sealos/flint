@@ -9,8 +9,8 @@
 //! With a port forward running, Quit asks first (#701): Cancel keeps the app and the forward,
 //! confirming quits.
 //!
-//! Not here (#263): **saving on quit**: a relaunch reads back a value that is also saved shortly
-//! after each change, so it does not show that quitting saved it.
+//! Saving on quit: a height changed just before Quit is in `state.toml` once the app has exited,
+//! although the save that follows a change has not run yet (#263).
 
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,30 @@ fn up_42_quit_ends_the_app_with_stdin_open() -> Result<()> {
     assert!(!socket.exists(), "the quit hooks ran");
 
     // The teardown checks, on the exit already observed.
+    app.quit()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens a window: needs a macOS GUI session"]
+fn up_42_quit_saves_state_before_the_app_exits() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, TwoClusters::A)?;
+    let height = change_dock_height_unsaved(&app)?;
+
+    assert_eq!(quit_and_wait(&app)?, 0, "Quit exits cleanly");
+    assert_eq!(
+        saved_dock_height(&app)?,
+        Some(height),
+        "quitting saved the dock height"
+    );
+
+    // The teardown checks, and a relaunch that reads the saved height back.
+    let scratch = app.quit()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()).reuse(scratch))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/dock/height", Equals(u64::from(height).into()))?;
     app.quit()?;
     Ok(())
 }
