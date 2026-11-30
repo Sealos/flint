@@ -208,6 +208,22 @@ fn wait_of(plural: &str, object: Value) -> Option<RolloutWait> {
     rollout_wait(&KindId::new("apps", plural), &object)
 }
 
+// A Deployment paused between a restart and its first read keeps its old pods, which must not
+// pass for restarted ones.
+#[test]
+fn a_restart_of_a_deployment_paused_since_fails_its_wait() {
+    let paused = deployment(
+        json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3}),
+        json!({"paused": true}),
+    );
+    let paused = serde_json::to_value(paused).unwrap();
+    assert_eq!(
+        restart_wait("deployments", &paused),
+        Some(RolloutWait::Failed(PAUSED_RESTART.to_owned()))
+    );
+    assert_eq!(wait_of("deployments", paused), Some(RolloutWait::Finished));
+}
+
 /// [`rollout_wait_after`] a rollout restart.
 fn restart_wait(plural: &str, object: &Value) -> Option<RolloutWait> {
     let written = Written {

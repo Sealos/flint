@@ -252,6 +252,7 @@ fn judge(kind: &KindId, object: &Value, written: Option<Written>) -> Option<Roll
         "deployments" => deployment_wait(
             &serde_json::from_value(object.clone()).ok()?,
             written.map(|w| w.at),
+            restart,
         ),
         "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
         "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
@@ -263,12 +264,19 @@ const NOT_SEEN: &str = "the controller has not seen the change yet";
 /// Why a restart of a workload updated `OnDelete` does not roll out. A fleet preview refuses it
 /// first; this is for a strategy changed after that.
 pub(crate) const ON_DELETE_RESTART: &str = "OnDelete pods change only when deleted";
+/// Why a restart of a Deployment paused since its review does not roll out.
+pub(crate) const PAUSED_RESTART: &str =
+    "the Deployment was paused after the restart: its pods change only once it is resumed";
 
 /// Judged only once the controller has seen the latest spec: a failure or a success it reports
 /// before that is about an earlier change. With `since`, a deadline condition dated before it
 /// is too. A paused Deployment neither rolls out nor checks its deadline, so only its replica
-/// counts are waited for.
-fn deployment_wait(deployment: &Deployment, since: Option<Timestamp>) -> Option<RolloutWait> {
+/// counts are waited for, except after a `restart`: its old pods would pass for restarted ones.
+fn deployment_wait(
+    deployment: &Deployment,
+    since: Option<Timestamp>,
+    restart: bool,
+) -> Option<RolloutWait> {
     let Some(status) = deployment.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     };
@@ -288,7 +296,9 @@ fn deployment_wait(deployment: &Deployment, since: Option<Timestamp>) -> Option<
         let message = reading.progressing.and_then(|c| c.message.clone());
         RolloutWait::Failed(message.unwrap_or_else(|| "progress deadline exceeded".to_owned()))
     } else if deployment.spec.paused == Some(true) {
-        if available >= desired && total <= desired {
+        if restart {
+            RolloutWait::Failed(PAUSED_RESTART.to_owned())
+        } else if available >= desired && total <= desired {
             RolloutWait::Finished
         } else {
             RolloutWait::Waiting(format!(

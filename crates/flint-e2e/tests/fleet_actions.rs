@@ -842,6 +842,21 @@ async fn an_apply_is_dry_run_per_cluster_then_creates_or_replaces_on_each() {
                 result = heard.recv() => panic!("the run advanced before a rolled out: {result:?}"),
                 result = tokio::time::timeout(WAIT, polled(2)) => result.expect("a's rollout is polled"),
             }
+            // Healthy, but for the generation before the write: not this change rolling out.
+            let mut previous = live(server);
+            let generation = previous["metadata"]["generation"].as_i64().unwrap();
+            previous["status"] = json!({
+                "observedGeneration": generation - 1,
+                "replicas": 4, "updatedReplicas": 4, "availableReplicas": 4,
+                "conditions": [{"type": "Progressing", "status": "True",
+                    "reason": "NewReplicaSetAvailable"}],
+            });
+            server.set_object(&deployments(), previous);
+            let after = reads();
+            tokio::select! {
+                result = heard.recv() => panic!("the run advanced on an earlier generation: {result:?}"),
+                result = tokio::time::timeout(WAIT, polled(after + 2)) => result.expect("a's rollout is polled"),
+            }
             // Observed, with most of its replicas still unavailable: not rolled out either.
             let mut observed = live(server);
             observed["status"] = json!({
