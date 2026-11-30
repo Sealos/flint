@@ -340,6 +340,7 @@ pub struct App {
     screenshots: PathBuf,
     binary: PathBuf,
     next_id: std::sync::atomic::AtomicU64,
+    spawned_at: Instant,
     /// The test said it is failing ([`App::mark_failing`]): the teardown prints its report
     /// instead of panicking over the test's own error.
     failing: std::sync::atomic::AtomicBool,
@@ -429,6 +430,7 @@ impl App {
         if shots_env.is_some() {
             command.env(SCREENSHOTS_ENV, &screenshots);
         }
+        let spawned_at = Instant::now();
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
@@ -442,6 +444,7 @@ impl App {
             screenshots,
             binary,
             next_id: Default::default(),
+            spawned_at,
             failing: Default::default(),
             kubeconfig: options.kubeconfig.clone(),
             teardown: Mutex::new(teardown),
@@ -487,6 +490,11 @@ impl App {
     /// The `flint` binary running, for `flint mcp` ([`crate::mcp::Mcp::flint`]).
     pub fn binary(&self) -> &Path {
         &self.binary
+    }
+
+    /// When the app's process was spawned: the start of a start-up measurement.
+    pub fn spawned_at(&self) -> Instant {
+        self.spawned_at
     }
 
     /// The process id of the running app.
