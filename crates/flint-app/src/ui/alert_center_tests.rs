@@ -16,6 +16,7 @@ use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
 use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, WatchStep, write_kubeconfigs};
+use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
@@ -854,4 +855,178 @@ fn delivery_records_the_refusal_and_the_list_is_bounded() {
         );
     }
     assert_eq!(tracker.recent().count(), MAX_RECENT);
+}
+
+#[test]
+fn a_disconnected_cluster_tells_how_to_connect_it_and_what_was_not_done() {
+    use flint_core::handle::ActivationRefused;
+    let open = super::refusal_text(ActivationRefused::Disconnected, "prod", false);
+    assert!(open.contains("was not opened"), "{open}");
+    assert!(open.contains("Select it in the sidebar"), "{open}");
+    let prompt = super::refusal_text(ActivationRefused::Disconnected, "prod", true);
+    assert!(prompt.contains("prompt was not copied"), "{prompt}");
+    assert!(prompt.contains("Select it in the sidebar"), "{prompt}");
+    assert!(!prompt.contains("not opened"), "{prompt}");
+}
+
+// An alert opened, then another navigation: the alert's activation answered late shows nothing,
+// and the selection goes back to what the person chose meanwhile.
+#[gpui_kit::test]
+async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.activate(cx, "kind-beta").await;
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    let tag = center.update(cx, |center, cx| {
+        let summary = center
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap()
+            .clone();
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: Arc::from("kind-alpha"),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: Some(ProblemSeverity::Critical),
+        });
+        let input = TrackerInput {
+            cluster: Arc::from("kind-alpha"),
+            origin: AlertOrigin::of(&summary),
+            label: "kind-alpha".to_owned(),
+            reading: Reading::Muted,
+        };
+        center.tracker.record(event, &input).tag
+    });
+    center.update(cx, |center, cx| center.open(&tag, cx));
+    // The person navigates before the answer: a pick of kind-beta.
+    t.model.update(cx, |model, _| {
+        model.navigation_epoch += 1;
+        let beta = model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        model.picked = Some(super::PickedCluster {
+            name: "kind-beta".into(),
+            pin: beta.read_pin(),
+            generation: beta.generation,
+            at: model.navigation_epoch,
+        });
+    });
+    cx.run_until_parked();
+    let wanted = center.read_with(cx, |center, _| center.wanted_overview().cloned());
+    assert_eq!(wanted, None, "no overview for a stale click");
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .active_cluster()
+            .is_some_and(|c| c.info.name == "kind-beta")
+    })
+    .await;
+}
+
+#[test]
+fn a_refusal_for_investigate_says_the_prompt_was_not_copied() {
+    use flint_core::handle::ActivationRefused;
+    for refused in [
+        ActivationRefused::Removed,
+        ActivationRefused::Changed,
+        ActivationRefused::Paused,
+    ] {
+        let prompt = super::refusal_text(refused, "prod", true);
+        assert!(prompt.contains("prompt was not copied"), "{prompt}");
+        assert!(!prompt.contains("opened"), "{prompt}");
+    }
+    let open = super::refusal_text(ActivationRefused::Paused, "prod", false);
+    assert!(open.contains("was not opened"), "{open}");
+}
+
+// An alert for a cluster outside the open set, clicked, then Show Cluster Set List before the
+// reply: the click is cancelled, and the cluster it moves to must not close the set.
+#[gpui_kit::test]
+async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppContext) {
+    use super::super::support_tests::kubeconfig_yaml;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.refused.as_str()),
+            ("kind-gamma", servers.refused.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    let null = serde_json::Value::Null;
+    // `kind-alpha` is selected, and the set opens over it.
+    t.activate(cx, "kind-alpha").await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", null.clone())
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            serde_json::json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", null.clone())
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", null.clone())
+        .unwrap();
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    cx.update(|cx| cx.set_global(super::Alerts(center.clone())));
+    let tag = center.update(cx, |center, cx| {
+        let summary = center
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-gamma")
+            .unwrap()
+            .clone();
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: Arc::from("kind-gamma"),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: Some(ProblemSeverity::Critical),
+        });
+        let input = TrackerInput {
+            cluster: Arc::from("kind-gamma"),
+            origin: AlertOrigin::of(&summary),
+            label: "kind-gamma".to_owned(),
+            reading: Reading::Muted,
+        };
+        center.tracker.record(event, &input).tag
+    });
+    // The person navigates (Show Cluster Set List) before the core answers: the model moves to
+    // the alert's cluster with the click already cancelled.
+    center.update(cx, |center, cx| {
+        center.open(&tag, cx);
+        center
+            .model
+            .update(cx, |model, _| model.navigation_epoch += 1);
+    });
+    let watched = center.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched.read(cx).activating.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(
+        t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()),
+        "the set stayed open"
+    );
 }

@@ -299,9 +299,34 @@ pub fn shown_title(title: &str) -> String {
     display::middle_truncate(title, TITLE_CHARS)
 }
 
+/// A title with its copy number: `web · app #2` for the second session of the same pod and
+/// container (a restarted shell, a reconnected log), so tabs side by side can be told apart. The
+/// first copy has no number.
+pub fn copy_title(title: &str, copy: u32) -> String {
+    if copy > 1 {
+        format!("{title} #{copy}")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// [`copy_title`] as drawn. A long name is cut in its pod part only: the container, "previous"
+/// and the copy number stay, since they are what tell tabs of one pod apart.
+pub fn shown_copy_title(title: &str, copy: u32) -> String {
+    let shown = match title.find(" · ") {
+        Some(at) if title.chars().count() > TITLE_CHARS => {
+            let (pod, rest) = title.split_at(at);
+            let budget = TITLE_CHARS.saturating_sub(rest.chars().count()).max(8);
+            format!("{}{rest}", display::middle_truncate(pod, budget))
+        }
+        _ => shown_title(title),
+    };
+    copy_title(&shown, copy)
+}
+
 /// What the tab list says of a tab: its title, its cluster and its status.
-pub fn list_label(title: &str, cluster: &str, status: &str) -> String {
-    format!("{} — {cluster} · {status}", shown_title(title))
+pub fn list_label(title: &str, copy: u32, cluster: &str, status: &str) -> String {
+    format!("{} — {cluster} · {status}", shown_copy_title(title, copy))
 }
 
 /// What a tab's accessible label and full name say: its title and its cluster.
@@ -409,6 +434,53 @@ mod tests {
 
     // covers UP-42: tabs name their cluster in its short form, and long titles keep both ends.
     #[test]
+    fn a_copy_gets_a_number_the_first_does_not() {
+        assert_eq!(copy_title("Shell: web · app", 1), "Shell: web · app");
+        assert_eq!(copy_title("Shell: web · app", 2), "Shell: web · app #2");
+        assert_eq!(
+            copy_title("web · app (previous)", 3),
+            "web · app (previous) #3"
+        );
+        let long = format!("Shell: {} · app", "w".repeat(80));
+        let shown = shown_copy_title(&long, 2);
+        assert!(shown.ends_with(" · app #2"), "{shown}");
+        assert!(shown.chars().count() <= TITLE_CHARS + 3, "{shown}");
+    }
+
+    // A long pod name is cut, never its container or "previous": two containers of one pod,
+    // each with a copy, all show different text.
+    #[test]
+    fn a_long_pod_name_keeps_container_previous_and_number() {
+        let pod = "checkout-api-7d9f8b6c5d-x2x4k";
+        let shown: Vec<String> = [
+            ("app", false, 1),
+            ("app", true, 2),
+            ("sidecar", false, 1),
+            ("sidecar", true, 2),
+        ]
+        .iter()
+        .map(|(container, previous, copy)| {
+            let mut title = format!("{pod} · {container}");
+            if *previous {
+                title.push_str(" (previous)");
+            }
+            shown_copy_title(&title, *copy)
+        })
+        .collect();
+        assert!(shown[1].ends_with(" · app (previous) #2"), "{shown:?}");
+        assert!(shown[3].ends_with(" · sidecar (previous) #2"), "{shown:?}");
+        let mut unique = shown.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "{shown:?}");
+        let label = list_label(&format!("{pod} · app (previous)"), 2, "dev", "Ended");
+        assert!(
+            label.starts_with("ch") && label.contains(" · app (previous) #2 — dev"),
+            "{label}"
+        );
+    }
+
+    #[test]
     fn titles_and_labels_stay_short() {
         let long = "Shell: checkout-api-7d9f8b6c5d-x2x9z · istio-proxy";
         let shown = shown_title(long);
@@ -417,7 +489,7 @@ mod tests {
         assert!(shown.ends_with("istio-proxy"), "{shown}");
         assert_eq!(shown_title("web-1 · app"), "web-1 · app");
         assert_eq!(
-            list_label("Shell: web-1 · app", "kind-dev", TabStatus::Live.word()),
+            list_label("Shell: web-1 · app", 1, "kind-dev", TabStatus::Live.word()),
             "Shell: web-1 · app — kind-dev · live"
         );
         assert_eq!(

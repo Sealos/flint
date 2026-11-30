@@ -953,6 +953,43 @@ pub struct SetLogContext {
     pub lines: u32,
 }
 
+/// Choose how far back the active log tab reads, and reopen its stream: the newest `tail` lines,
+/// or the last `last_seconds` seconds, or everything since `since` (an RFC 3339 time). Give at
+/// most one; none reads as many lines as the buffer holds. The lines already shown are replaced.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetLogRange {
+    #[serde(default)]
+    pub tail: Option<u32>,
+    #[serde(default)]
+    pub last_seconds: Option<u32>,
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
+/// Choose one of the ranges the range menu offers for the active log tab, by its word
+/// ([`super::log_model::RANGE_CHOICES`]): what the palette's Set Log Range… asks for.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseLogRange {
+    pub range: String,
+}
+
+/// Open one container's logs of a pod the active workload log tab reads, in a tab of its own.
+/// With `uid`, only while the tab still reads that pod: one recreated under the same name is
+/// refused.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPodLogs {
+    pub pod: String,
+    pub container: String,
+    #[serde(default)]
+    pub uid: Option<String>,
+}
+
 /// Run the palette entry shown in row `row` (a click on it). `rows` is the version of the
 /// rows the click was drawn on: when they have changed since (a live refresh reordered them),
 /// the click is dropped rather than pick another entry. Without it, the rows shown now.
@@ -2351,6 +2388,41 @@ const LOG_CONTEXT: &[Arg] = &[arg(
     "lines before and after, 0 to 100",
     ArgKind::Number,
 )];
+const LOG_RANGE: &[Arg] = &[
+    Arg {
+        name: "tail",
+        description: "the newest this many lines",
+        required: false,
+        kind: ArgKind::Number,
+    },
+    Arg {
+        name: "last_seconds",
+        description: "the last this many seconds",
+        required: false,
+        kind: ArgKind::Number,
+    },
+    Arg {
+        name: "since",
+        description: "everything since this time, as 2024-05-01T12:00:00Z",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
+const LOG_RANGE_CHOICE: &[Arg] = &[arg(
+    "range",
+    "how far back to read",
+    ArgKind::Choice(&super::log_model::RANGE_CHOICES),
+)];
+const POD_LOGS: &[Arg] = &[
+    arg("pod", "pod name", ArgKind::Text),
+    arg("container", "container name", ArgKind::Text),
+    Arg {
+        name: "uid",
+        description: "the pod's uid, to refuse a pod recreated under its name",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const PALETTE_ROW: &[Arg] = &[
     arg("row", "row, from the top, 0 and up", ArgKind::Number),
     Arg {
@@ -3682,6 +3754,26 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             LOG_CONTEXT,
         )
         .of(C::Logs, S::Logs),
+        Spec::with_args::<ChooseLogRange>(
+            "Set Log Range…",
+            "How far back the log tab reads: all lines, the newest lines, or the last few minutes or hours. The stream reopens and the lines shown are replaced.",
+            LOG_RANGE_CHOICE,
+        )
+        .of(C::Logs, S::Logs),
+        // The exact form, for automation: any line count, number of seconds or time.
+        Spec::with_args::<SetLogRange>(
+            "Set Exact Log Range…",
+            "How far back the log tab reads: the newest lines, the last few seconds, or since a time. The stream reopens and the lines shown are replaced.",
+            LOG_RANGE,
+        )
+        .of(C::Logs, S::Logs)
+        .hidden(),
+        Spec::with_args::<OpenPodLogs>(
+            "Open Pod Logs…",
+            "Open one container's logs of a pod the workload log tab reads, in a tab of its own.",
+            POD_LOGS,
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<FocusSearch>("Search Logs", "Move focus to the log search field.")
             .of(C::Logs, S::Logs)
             .keys(&["secondary-f"], Some(LOG_VIEW)),
