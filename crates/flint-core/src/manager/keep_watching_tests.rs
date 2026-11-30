@@ -1690,3 +1690,58 @@ async fn a_consented_member_signs_in_attended_on_a_click() {
         "consent unchanged"
     );
 }
+
+/// Notes on `access` that its latest unattended run ended at its deadline as `end` says.
+fn ended_at_deadline(
+    access: &CredentialAccess,
+    end: Option<crate::connection::policy::DeadlineEnd>,
+) {
+    access
+        .grant(crate::credential::CredentialSource::Plugin)
+        .lease()
+        .note_deadline_end(end);
+}
+
+// ADR-0022: only the access that failed says whether the sign-in ran out of time. A member
+// slot's older access that ran out of time does not label a kept feed's own failure, which
+// shows the ordinary sign-in failure; the feed's own timeout does say it.
+#[tokio::test]
+async fn only_the_failed_access_says_its_sign_in_ran_out_of_time() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    sync(&mut manager);
+    let old = CredentialAccess::consented(
+        Arc::new(|| {}),
+        None,
+        crate::connection::policy::PluginRuns::default(),
+    );
+    ended_at_deadline(&old, Some(crate::connection::policy::DeadlineEnd::Running));
+    old.revoke();
+    manager.cluster_mut("dev").unwrap().access = old;
+
+    let attempt = land_kept(&mut manager, "dev").await;
+    manager.kept_failed("dev", attempt);
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["dev"];
+    assert_eq!(view.status, KeepWatching::SignInNeeded);
+    assert!(
+        !view.may_need_browser,
+        "an immediate failure says nothing of a browser"
+    );
+
+    manager.keep_watching_acted_on("dev");
+    sync(&mut manager);
+    let attempt = land_kept(&mut manager, "dev").await;
+    let access = manager.keep.feeds["dev"].access.clone();
+    ended_at_deadline(
+        &access,
+        Some(crate::connection::policy::DeadlineEnd::Running),
+    );
+    manager.kept_failed("dev", attempt);
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["dev"];
+    assert_eq!(view.status, KeepWatching::SignInNeeded);
+    assert!(view.may_need_browser);
+}

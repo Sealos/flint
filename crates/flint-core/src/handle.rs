@@ -1417,6 +1417,13 @@ impl CoreHandle {
         async move { task.await.unwrap_or_default() }
     }
 
+    /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for
+    /// one, for tests that act while a run waits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plugin_queue_for_tests(&self) -> (usize, usize) {
+        self.kept.runs().queue().counts()
+    }
+
     /// Puts `snapshot` in its kind's store as a watch would, for front-end tests of what reads
     /// the stores without subscribing ([`CoreHandle::stored_snapshots`]). While the returned
     /// value is kept, the kind counts as subscribed, so reading it does not wait for a watch
