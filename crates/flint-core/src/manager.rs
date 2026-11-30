@@ -1739,6 +1739,10 @@ impl ClusterManager {
                 result,
             } => {
                 self.end_invalid_retry();
+                // A background attempt for a forward nobody needs any more: nothing is kept.
+                if self.drop_unneeded_background_result(&cluster, attempt) {
+                    return;
+                }
                 let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
                 let paused = self.paused(&cluster);
                 let active = self.active.as_deref() == Some(cluster.as_str());
@@ -2717,6 +2721,11 @@ impl ClusterManager {
         }
         if now.paused {
             return Err(ActivationRefused::Paused);
+        }
+        // A request made before a disconnect must not undo it: only choosing the cluster again
+        // lifts a disconnect, and this is not that.
+        if self.disconnects.holds(&id) {
+            return Err(ActivationRefused::Disconnected);
         }
         self.activate(id);
         Ok(())
@@ -7678,6 +7687,29 @@ users:
             Ok(())
         );
         assert_eq!(manager.active.as_deref(), Some("dev"));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_activation_after_a_disconnect_does_not_lift_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _, _) = pausable(dir.path(), NO_CONTEXTS).await;
+        manager.active = None;
+        let now = manager.summaries().remove(0);
+        let (pin, generation) = (now.read_pin(), now.generation);
+        manager.disconnect_cluster("dev".into()).await;
+
+        assert_eq!(
+            manager.activate_pinned("dev".into(), &pin, generation),
+            Err(ActivationRefused::Disconnected)
+        );
+        assert_eq!(manager.active, None, "nothing was activated");
+        assert!(manager.disconnects.holds("dev"), "the disconnect stands");
+        let slot = manager.cluster("dev").unwrap();
+        assert!(slot.connect_task.is_none(), "nothing reconnected");
+
+        // Choosing it again does lift it.
+        manager.activate("dev".into());
+        assert!(!manager.disconnects.holds("dev"));
     }
 
     // A first connection that failed, then a hold and the same file back: the retry reports to

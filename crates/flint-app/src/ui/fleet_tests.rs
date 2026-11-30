@@ -364,6 +364,36 @@ fn apply_and_delete_are_worded_as_such() {
     );
 }
 
+// covers #891: the run dialog only promises a rollout wait where the run waits for one.
+#[test]
+fn the_run_dialog_names_a_rollout_wait_only_where_there_is_one() {
+    let waits = "each waiting for its rollout";
+    let apply = FleetAction::ApplyYaml {
+        manifest: flint_core::fleet::FleetManifest::new("kind: Deployment"),
+    };
+    assert!(
+        run_dialog(&FleetAction::Scale { to: 2 }, &object(), 2)
+            .text
+            .contains(waits)
+    );
+    assert!(run_dialog(&apply, &object(), 2).text.contains(waits));
+    assert!(
+        !run_dialog(&FleetAction::Delete, &object(), 2)
+            .text
+            .contains(waits)
+    );
+    let config_map = FleetObject {
+        kind: KindId::new("", "configmaps"),
+        ..object()
+    };
+    assert!(!run_dialog(&apply, &config_map, 2).text.contains(waits));
+    assert!(
+        run_dialog(&apply, &config_map, 2)
+            .text
+            .contains("the first failure stops the rest")
+    );
+}
+
 #[test]
 fn an_apply_says_how_much_it_changes() {
     assert_eq!(diff_lines("a: 1\n", "a: 1\n"), ["No change."]);

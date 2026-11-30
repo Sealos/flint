@@ -53,8 +53,9 @@ use super::list::combined::{
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, EditHelmPath, EditLogBufferLines, EditLogBufferMib,
-    EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, RemoveKubeconfigPath,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
+    RemoveKubeconfigPath,
 };
 pub use super::settings_network::{ApplyProxy, EditNoProxy, EditProxyUrl};
 pub use super::settings_thresholds::{
@@ -651,6 +652,16 @@ pub struct OpenObject {
     pub cluster: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
+}
+
+/// Open a problem drawn on Home or the set dashboard, selecting its cluster if needed.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(transparent)]
+pub struct OpenCrossClusterProblem {
+    pub object: OpenObject,
+    #[serde(skip)]
+    pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
 /// Open or close a navigation section, by its title.
@@ -2532,6 +2543,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             KUBECONFIG_PATH,
         )
         .of(C::Flint, S::Settings),
+        Spec::with_args::<CopyKubeconfigPath>(
+            "Copy Kubeconfig Path…",
+            "Copy a kubeconfig file's path to the clipboard.",
+            KUBECONFIG_PATH,
+        )
+        .of(C::Flint, S::Settings),
         Spec::with_args::<RemoveKubeconfigPath>(
             "Remove Kubeconfig Path…",
             "Drop a kubeconfig file from the list in the Settings draft.",
@@ -3030,6 +3047,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<OpenObject>(
             "Open Object…",
             "Open a kind's list with one of its objects selected and its details shown.",
+            OBJECT,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenCrossClusterProblem>(
+            "Open Dashboard Problem…",
+            "Open the object of a problem on Home or the set dashboard.",
             OBJECT,
         )
         .of(C::View, S::Workspace)

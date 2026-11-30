@@ -865,6 +865,16 @@ Deferred until cluster sets are scheduled (#199).
   an invalid field, text typed while saving), e2e
   (`flint-e2e/tests/app/settings.rs`).
 
+### UP-128 See problems across clusters
+
+- **When** I open Home or a cluster set's dashboard, a ranked problem list appears below the cards.
+- Home uses the existing feeds of kept-watching clusters. The set dashboard uses the data its cards already have.
+- I can see up to 20 rows, most severe then newest, and the total. Each row names the cluster and object, with
+  Flint's summary, a known reason when available, age and the count for a group. Clusters without data are named.
+- I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
+  owner. A problem disappears when it clears.
+- Tests: ui and e2e (`app/cluster_sets.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

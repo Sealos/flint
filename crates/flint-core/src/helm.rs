@@ -831,15 +831,15 @@ async fn run_with(
     query: &HelmQuery,
     admin: Option<u32>,
 ) -> Result<HelmOutput, HelmError> {
-    let off_thread = async |out: Vec<u8>, hidden: HiddenValues| {
+    let off_thread = async |out: Vec<u8>, hidden: HiddenValues, chart: Option<ChartMetadata>| {
         let query = query.clone();
-        tokio::task::spawn_blocking(move || parse(&query, &out, &hidden))
+        tokio::task::spawn_blocking(move || parse(&query, &out, &hidden, chart))
             .await
             .map_err(|_| HelmError::BadOutput)?
     };
     let (HelmQuery::Details(release) | HelmQuery::Manifest(release)) = query else {
         let out = run_helm(binary, target, query.args(), admin).await?;
-        return off_thread(out, HiddenValues::default()).await;
+        return off_thread(out, HiddenValues::default(), None).await;
     };
     let status_args = HelmQuery::Details(release.clone()).args();
     let status = run_helm(binary, target, status_args, admin).await?;
@@ -854,13 +854,50 @@ async fn run_with(
     let hidden = tokio::task::spawn_blocking(move || HiddenValues::from_output(&values))
         .await
         .map_err(|_| HelmError::BadOutput)??;
+    let mut chart = None;
     let out = match query {
         HelmQuery::Manifest(_) => {
             run_helm(binary, target, at_revision(query, revision), admin).await?
         }
-        _ => status,
+        _ => {
+            // `helm status` leaves the chart out of its output, so the chart is read apart. It
+            // is only extra: whatever goes wrong with it, the release is still shown.
+            let args = vec![
+                "get".to_owned(),
+                "metadata".to_owned(),
+                release.name().to_owned(),
+                format!("--namespace={}", release.namespace()),
+                format!("--revision={revision}"),
+                "--output=json".to_owned(),
+            ];
+            if let Ok(metadata) = run_helm(binary, target, args, admin).await {
+                chart = tokio::task::spawn_blocking(move || chart_of_metadata(&metadata))
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            status
+        }
     };
-    off_thread(out, hidden).await
+    off_thread(out, hidden, chart).await
+}
+
+/// The chart `helm get metadata -o json` names, if it can be read.
+fn chart_of_metadata(metadata: &[u8]) -> Option<ChartMetadata> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Metadata {
+        chart: String,
+        version: String,
+        #[serde(rename = "appVersion")]
+        app_version: String,
+    }
+    let metadata: Metadata = serde_json::from_slice(metadata).ok()?;
+    Some(ChartMetadata {
+        name: metadata.chart,
+        version: metadata.version,
+        app_version: metadata.app_version,
+    })
 }
 
 /// One `helm` command, to its output. The binary is checked again here, last before it starts
@@ -1030,7 +1067,12 @@ fn failure_reason(description: &str, hidden: &HiddenValues) -> String {
 /// `query`'s output as data, masked. `hidden` is what a manifest or details must not show. A list
 /// or history spans revisions with no one set of values to scrub against, so neither keeps the
 /// free-form app version, and history shows no failure reason.
-fn parse(query: &HelmQuery, out: &[u8], hidden: &HiddenValues) -> Result<HelmOutput, HelmError> {
+fn parse(
+    query: &HelmQuery,
+    out: &[u8],
+    hidden: &HiddenValues,
+    chart: Option<ChartMetadata>,
+) -> Result<HelmOutput, HelmError> {
     fn json<'a, T: Deserialize<'a>>(out: &'a [u8]) -> Result<T, HelmError> {
         serde_json::from_slice(out).map_err(|_| HelmError::BadOutput)
     }
@@ -1049,6 +1091,11 @@ fn parse(query: &HelmQuery, out: &[u8], hidden: &HiddenValues) -> Result<HelmOut
         }
         HelmQuery::Details(release) => {
             let status: StatusOutput = json(out)?;
+            // The status's own chart wins; the `helm status` of today has none.
+            let chart = match status.chart.metadata {
+                own if !own.name.is_empty() => own,
+                _ => chart.unwrap_or_default(),
+            };
             Ok(HelmOutput::Details(Arc::new(HelmDetails {
                 name: status.name,
                 namespace: if status.namespace.is_empty() {
@@ -1065,9 +1112,9 @@ fn parse(query: &HelmQuery, out: &[u8], hidden: &HiddenValues) -> Result<HelmOut
                 status: status.info.status,
                 first_deployed: status.info.first_deployed,
                 last_deployed: status.info.last_deployed,
-                chart: hidden.scrub_text(&status.chart.metadata.name),
-                chart_version: hidden.scrub_text(&status.chart.metadata.version),
-                app_version: hidden.scrub_text(&status.chart.metadata.app_version),
+                chart: hidden.scrub_text(&chart.name),
+                chart_version: hidden.scrub_text(&chart.version),
+                app_version: hidden.scrub_text(&chart.app_version),
             })))
         }
         HelmQuery::History(_) => {

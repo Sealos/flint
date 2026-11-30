@@ -45,8 +45,12 @@ use super::view_state::SettingsState;
 /// The key context of the Settings view, outside any text field.
 pub const SETTINGS_KEYS: &str = "SettingsView && !Input";
 
-/// The key context of a text field in the Settings view.
-pub const SETTINGS_INPUT_KEYS: &str = "SettingsView > Input";
+/// The key context of the open threshold field in the Settings view. Only that field has one, so
+/// the other fields keep the text field's own Escape, which leaves them for the view.
+pub const SETTINGS_INPUT_KEYS: &str = "ThresholdEntry > Input";
+
+/// The element key context [`SETTINGS_INPUT_KEYS`] matches.
+pub const THRESHOLD_ENTRY: &str = "ThresholdEntry";
 
 actions!(
     flint,
@@ -763,7 +767,7 @@ fn footer(page: &SettingsPage, invalid: bool, theme: &Theme) -> impl IntoElement
     // A threshold still being typed is entered by Save and dropped by Revert.
     let typing = page.thresholds.entry.is_some();
     // Revert also drops what is typed in the proxy fields.
-    let proxy_typed = page.network.is_typed();
+    let proxy_typed = page.network.is_unapplied();
     let saving = page.saving.is_some();
     let (note, color): (SharedString, Hsla) = match &page.save_note {
         _ if saving => ("Saving…".into(), theme.muted_foreground),

@@ -31,7 +31,8 @@ use crate::protection::WriteRefusal;
 use crate::read::{KindId, KindInfo};
 use crate::redact;
 use crate::write::{
-    RequestGate, ResourceChange, WriteError, WriteOutcome, WriteProposal, WriteTarget, read_live,
+    RequestGate, ResourceChange, Stored, WriteError, WriteOutcome, WriteProposal, WriteTarget,
+    read_live,
 };
 
 /// How long one request of an action may take.
@@ -384,7 +385,9 @@ pub(crate) async fn dry_run(
             let paths = reviewed.scale.as_ref();
             send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
         }
-        ResourceChange::RolloutRestart => send_restart(gate, &object, &checked.live, mode).await?,
+        ResourceChange::RolloutRestart => {
+            send_restart(gate, &object, &checked.live, mode).await?;
+        }
         ResourceChange::Delete => send_delete(gate, &object, mode).await?,
         _ => {
             return Err(WriteError::Rejected(
@@ -406,8 +409,10 @@ pub(crate) async fn run(
     progress: Option<async_channel::Sender<DrainProgress>>,
 ) -> Result<WriteOutcome, WriteError> {
     let object = action_object(kind, target)?;
-    let done = |drain| WriteOutcome {
+    let done = |drain, stored| WriteOutcome {
         resource_version: None,
+        uid: Some(object.uid.clone()),
+        stored,
         drain,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
@@ -415,13 +420,18 @@ pub(crate) async fn run(
         dry_run: false,
         held: checked.held.as_ref(),
     };
+    let mut stored = Stored::Unknown;
     match change {
         ResourceChange::Delete => send_delete(gate, &object, mode).await?,
         ResourceChange::Scale { from, to } => {
             let paths = reviewed.scale.as_ref();
-            send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
+            let answer = send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
+            stored = scale_stored(kind, paths, &answer, &checked.live, *from, *to);
         }
-        ResourceChange::RolloutRestart => send_restart(gate, &object, &checked.live, mode).await?,
+        ResourceChange::RolloutRestart => {
+            let (answer, sent) = send_restart(gate, &object, &checked.live, mode).await?;
+            stored = restart_stored(&answer, &sent);
+        }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
         ResourceChange::Drain {
@@ -452,10 +462,107 @@ pub(crate) async fn run(
             {
                 return Err(error);
             }
-            return Ok(done(Some(report)));
+            return Ok(done(Some(report), Stored::Unknown));
         }
     }
-    Ok(done(None))
+    Ok(done(None, stored))
+}
+
+/// What a restart stamped `sent` stored, `answer` being the PATCH's answer. Its generation is
+/// this restart's only if the stored pod template carries the stamp sent: a template the cluster
+/// stripped it from (a mutating admission webhook, say) still has the old generation, and its
+/// old pods would pass for a finished restart.
+fn restart_stored(answer: &Value, sent: &str) -> Stored {
+    if restarted_at(answer).as_deref() != Some(sent) {
+        return Stored::Altered(format!(
+            "the cluster did not keep the {RESTARTED_AT} annotation the restart sets"
+        ));
+    }
+    generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
+}
+
+fn generation_of(object: &Value) -> Option<i64> {
+    object
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+}
+
+/// What a scale to `to` stored, `answer` being the PATCH's answer and `before` the object read
+/// before it. A custom resource's answer is the object itself. A built-in kind's is its `Scale`,
+/// which has no generation: the object read next tells it ([`ScaleWritten::stored`]). A count
+/// other than the one sent in the answer is the cluster's change to this write.
+fn scale_stored(
+    kind: &KindInfo,
+    paths: Option<&ScalePaths>,
+    answer: &Value,
+    before: &Value,
+    from: u32,
+    to: u32,
+) -> Stored {
+    let built_in = action_kinds::scales_built_in(&kind.id());
+    let pointer = match (built_in, paths) {
+        (true, _) => "/spec/replicas",
+        (false, Some(paths)) => paths.spec_pointer(),
+        (false, None) => return Stored::Unknown,
+    };
+    if !has_count(answer, pointer, to, built_in) {
+        return Stored::Altered(format!(
+            "the cluster did not keep the {to} replicas asked for"
+        ));
+    }
+    if !built_in {
+        return generation_of(answer).map_or(Stored::Unknown, Stored::Generation);
+    }
+    Stored::Unread(ScaleWritten {
+        to,
+        uid: answer.pointer("/metadata/uid").cloned(),
+        version: answer.pointer("/metadata/resourceVersion").cloned(),
+        one_change_on: generation_of(before).map(|generation| generation + i64::from(from != to)),
+    })
+}
+
+/// Whether `object` has `to` at `pointer`. A `Scale` leaves `replicas` out at zero.
+fn has_count(object: &Value, pointer: &str, to: u32, built_in: bool) -> bool {
+    let count = object.pointer(pointer).and_then(Value::as_u64);
+    count.unwrap_or(0) == u64::from(to) && (count.is_some() || built_in)
+}
+
+/// A built-in kind's scale, stored, whose generation a read of the object after it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaleWritten {
+    to: u32,
+    /// The `Scale` answer's uid and `resourceVersion`.
+    uid: Option<Value>,
+    version: Option<Value>,
+    /// The generation read before the write, one on if the count changed: the spec this write
+    /// made, if nothing else changed it in between.
+    one_change_on: Option<i64>,
+}
+
+impl ScaleWritten {
+    /// What `object`, read after the write, says it stored. Its generation is taken only if it
+    /// still has the count sent, and it is the version the write answered with, or one change on
+    /// from the version read before the write: a status update moves the version, not the
+    /// generation. A count other than the one sent, which the answer did show, is a later
+    /// change (an autoscaler, say), which supersedes this one.
+    pub fn stored(&self, object: &Value) -> Stored {
+        if object.pointer("/metadata/uid") != self.uid.as_ref() {
+            return Stored::Unknown;
+        }
+        if !has_count(object, "/spec/replicas", self.to, true) {
+            return Stored::Superseded;
+        }
+        let Some(generation) = generation_of(object) else {
+            return Stored::Unknown;
+        };
+        let version = object.pointer("/metadata/resourceVersion");
+        let as_answered = version.is_some() && version == self.version.as_ref();
+        if as_answered || self.one_change_on == Some(generation) {
+            Stored::Generation(generation)
+        } else {
+            Stored::Unknown
+        }
+    }
 }
 
 impl From<ActionError> for WriteError {
@@ -534,7 +641,7 @@ async fn send_patch(
     subresource: Option<&str>,
     body: impl FnOnce() -> PatchBody + Send,
     dry_run: bool,
-) -> Result<(), ActionError> {
+) -> Result<Value, ActionError> {
     let url = object.patch_url(subresource, dry_run)?;
     let client = gate.client().await?;
     let (content_type, body, tested) = match body() {
@@ -556,8 +663,10 @@ async fn send_patch(
         return Err(ActionError::Failed(timed_out()));
     };
     let (status, bytes) = answer.map_err(ActionError::of)?;
-    if status.is_success() && is_patched_object(&bytes, object, subresource) {
-        return Ok(());
+    if status.is_success()
+        && let Some(patched) = patched_object(&bytes, object, subresource)
+    {
+        return Ok(patched);
     }
     if !status.is_client_error() && !status.is_server_error() {
         // The body is not shown: it is not the API server's.
@@ -575,17 +684,16 @@ async fn send_patch(
     Err(ActionError::of(error))
 }
 
-/// Whether a PATCH's answer is the object it was sent for, or that object's `subresource`.
-fn is_patched_object(bytes: &[u8], object: &ActionObject, subresource: Option<&str>) -> bool {
-    let Ok(answer) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
+/// A PATCH's answer, if it is the object it was sent for, or that object's `subresource`.
+fn patched_object(bytes: &[u8], object: &ActionObject, subresource: Option<&str>) -> Option<Value> {
+    let answer = serde_json::from_slice::<Value>(bytes).ok()?;
     let kind = match subresource {
         Some("scale") => "Scale",
         _ => object.resource.kind.as_str(),
     };
-    answer.get("kind").and_then(Value::as_str) == Some(kind)
-        && answer.pointer("/metadata/uid").and_then(Value::as_str) == Some(object.uid.as_str())
+    let is_it = answer.get("kind").and_then(Value::as_str) == Some(kind)
+        && answer.pointer("/metadata/uid").and_then(Value::as_str) == Some(object.uid.as_str());
+    is_it.then_some(answer)
 }
 
 /// An error answer as a `Status`, which a proxy's page is not.
@@ -719,7 +827,7 @@ async fn send_scale(
     from: u32,
     to: u32,
     mode: PatchMode<'_>,
-) -> Result<(), ActionError> {
+) -> Result<Value, ActionError> {
     let unsupported =
         || ActionError::Unsupported(format!("{} cannot be scaled", object.resource.plural));
     if kind.scale_paths().is_none() || kind.resource != object.resource {
@@ -769,7 +877,7 @@ async fn send_restart(
     object: &ActionObject,
     live: &Value,
     mode: PatchMode<'_>,
-) -> Result<(), ActionError> {
+) -> Result<(Value, String), ActionError> {
     let resource = &object.resource;
     if !is_restartable(resource) {
         return Err(ActionError::Unsupported(format!(
@@ -784,11 +892,13 @@ async fn send_restart(
         ));
     };
     // Stamped once the gate has answered, not before a slow check.
+    let mut sent = String::new();
     let body = || {
-        let now = jiff::Timestamp::now().to_string();
-        PatchBody::Json(restart_patch(&object.uid, mode.held, &metadata, &now))
+        sent = jiff::Timestamp::now().to_string();
+        PatchBody::Json(restart_patch(&object.uid, mode.held, &metadata, &sent))
     };
-    send_patch(gate, object, None, body, mode.dry_run).await
+    let answer = send_patch(gate, object, None, body, mode.dry_run).await?;
+    Ok((answer, sent))
 }
 
 /// The JSON Patch of a restart of a pod template whose metadata is `metadata`. It tests the
@@ -830,7 +940,7 @@ pub(crate) async fn set_cordoned(
             "spec": { "unschedulable": cordoned },
         }))
     };
-    send_patch(gate, node, None, body, false).await
+    send_patch(gate, node, None, body, false).await.map(drop)
 }
 
 /// What a drain may evict beyond what `kubectl drain` does by default, and how long it waits.
@@ -1424,6 +1534,7 @@ mod tests {
             PatchMode::default(),
         )
         .await
+        .map(drop)
     }
 
     /// A restart of a workload whose pod template has no annotations yet.
@@ -1432,7 +1543,9 @@ mod tests {
         object: &ActionObject,
     ) -> Result<(), ActionError> {
         let live = json!({"spec": {"template": {"metadata": {"labels": {"app": "web"}}}}});
-        send_restart(gate, object, &live, PatchMode::default()).await
+        send_restart(gate, object, &live, PatchMode::default())
+            .await
+            .map(drop)
     }
 
     /// [`super::review`] with the paths discovery read for a scale.
@@ -2236,6 +2349,30 @@ mod tests {
         assert_eq!(operations[3]["path"], annotations);
         assert_eq!(operations[3]["value"]["keep"], "me");
         assert!(operations[3]["value"][RESTARTED_AT].is_string());
+    }
+
+    // covers #879: a restart's generation is its own only if the stored template carries the
+    // stamp it sent; a stamp stripped or replaced by the cluster leaves the old pods' generation.
+    #[test]
+    fn a_restart_stores_its_generation_only_with_its_stamp() {
+        let answer = |stamp: Option<&str>| {
+            let annotations = stamp.map_or_else(|| json!({}), |s| json!({RESTARTED_AT: s}));
+            json!({"metadata": {"generation": 4},
+                   "spec": {"template": {"metadata": {"annotations": annotations}}}})
+        };
+        assert_eq!(
+            restart_stored(&answer(Some("t2")), "t2"),
+            Stored::Generation(4)
+        );
+        for stamp in [None, Some("t1")] {
+            assert!(
+                matches!(restart_stored(&answer(stamp), "t2"), Stored::Altered(_)),
+                "{stamp:?}"
+            );
+        }
+        let no_generation = json!({"spec": {"template": {"metadata": {
+            "annotations": {RESTARTED_AT: "t2"}}}}});
+        assert_eq!(restart_stored(&no_generation, "t2"), Stored::Unknown);
     }
 
     /// The `restartedAt` a restart's JSON Patch writes.

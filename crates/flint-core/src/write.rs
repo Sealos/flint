@@ -38,7 +38,9 @@ use crate::recheck::ContextPin;
 use crate::redact;
 use crate::secret_edit;
 use crate::write_actions;
-pub use crate::write_actions::{BlockedReason, DrainProgress, DrainReport, ManagedPod, PodName};
+pub use crate::write_actions::{
+    BlockedReason, DrainProgress, DrainReport, ManagedPod, PodName, ScaleWritten,
+};
 
 /// How long one request of a write may take.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -249,6 +251,10 @@ pub struct ReviewedEdit {
     /// Whether it creates the object, which did not exist when reviewed: run, it is refused if
     /// the object exists by then.
     creates: bool,
+    /// The `spec` the server dry run of this edit stored, admission and defaults applied (`Null`
+    /// if it showed none), to which the write's must be equal: other than it, the cluster did not
+    /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
+    reviewed_spec: Option<Value>,
     before: String,
     after: String,
 }
@@ -286,8 +292,47 @@ impl std::fmt::Debug for ReviewedEdit {
 pub struct WriteOutcome {
     /// The object's `resourceVersion` after the write, if it returned one.
     pub resource_version: Option<String>,
+    /// The uid of the object written, where the write knows it.
+    pub uid: Option<String>,
+    /// The object's `metadata.generation` as the write stored it, as the cluster showed it:
+    /// what a wait for its rollout is tied to.
+    pub stored: Stored,
     /// What a drain did, also when it stopped early.
     pub drain: Option<DrainReport>,
+}
+
+impl WriteOutcome {
+    /// What a write answered with `written`, the object as stored.
+    fn of(written: &DynamicObject) -> Self {
+        Self {
+            resource_version: written.metadata.resource_version.clone(),
+            uid: written.metadata.uid.clone(),
+            stored: written
+                .metadata
+                .generation
+                .map_or(Stored::Unknown, Stored::Generation),
+            drain: None,
+        }
+    }
+}
+
+/// The generation a write stored, as the cluster showed it. Never inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stored {
+    /// The object as this write stored it has this `metadata.generation`.
+    Generation(i64),
+    /// The cluster stored something other than what was sent (a mutating admission webhook,
+    /// say), in these words.
+    Altered(String),
+    /// The cluster stored this write, and the object was changed again (an autoscaler, say)
+    /// before the write could read the generation it made.
+    Superseded,
+    /// The cluster stored the write without showing its generation (a built-in kind's
+    /// `Scale`): a read of the object after it tells ([`ScaleWritten::stored`]).
+    Unread(ScaleWritten),
+    /// The cluster did not show the object as this write stored it.
+    Unknown,
 }
 
 /// Why a review or a write did not go through.
@@ -614,7 +659,7 @@ pub(crate) async fn read_live(
         .map_err(write_actions::ActionError::from)?;
     let object = tokio::time::timeout(WRITE_TIMEOUT, api.get(&target.name))
         .await
-        .map_err(|_| timed_out())?
+        .map_err(|_| read_timed_out())?
         .map_err(write_error)?;
     let mut value = serde_json::to_value(&object)
         .map_err(|e| WriteError::Failed(format!("cannot read the object: {e}")))?;
@@ -623,6 +668,14 @@ pub(crate) async fn read_live(
         value["kind"] = kind.kind().into();
     }
     Ok(value)
+}
+
+/// A read that went unanswered: it changed nothing, so it says nothing about a change applying.
+fn read_timed_out() -> WriteError {
+    WriteError::Failed(format!(
+        "the API server did not answer within {} s",
+        WRITE_TIMEOUT.as_secs()
+    ))
 }
 
 fn timed_out() -> WriteError {
@@ -712,6 +765,7 @@ async fn prepare_create(
         credential: gate.reviewed_credential()?,
         before: String::new(),
         after: render(&shown_value(&result, false))?,
+        reviewed_spec: reviewed_spec(&body, &result),
         body,
         secret: false,
         creates: true,
@@ -849,10 +903,23 @@ async fn prepare(
         credential: gate.reviewed_credential()?,
         before: render(&shown_value(live, status))?,
         after: shown_after(live, &result, status)?,
+        reviewed_spec: if secret {
+            None
+        } else {
+            reviewed_spec(&body, &result)
+        },
         body,
         secret,
         creates: false,
     }))
+}
+
+/// The `spec` the dry run `result` of `body` stored, for [`ReviewedEdit::reviewed_spec`].
+fn reviewed_spec(body: &Value, result: &Value) -> Option<Value> {
+    match (body.get("spec"), result.get("spec")) {
+        (None, None) => None,
+        (_, spec) => Some(spec.cloned().unwrap_or(Value::Null)),
+    }
 }
 
 async fn execute(
@@ -874,10 +941,7 @@ async fn execute(
             let patch = secret_edit::patch(&edit.body, &live, &intent.target)?;
             let client = gate.client().await?;
             let written = patch_object(&client, kind, &intent.target, &patch, false).await?;
-            Ok(WriteOutcome {
-                resource_version: written.metadata.resource_version,
-                drain: None,
-            })
+            Ok(WriteOutcome::of(&written))
         }
         WriteAction::ApplyYaml(edit) => {
             let client = gate.client().await?;
@@ -886,10 +950,19 @@ async fn execute(
             } else {
                 replace(&client, kind, &intent.target, &edit.body, false).await?
             };
-            Ok(WriteOutcome {
-                resource_version: written.metadata.resource_version,
-                drain: None,
-            })
+            let mut outcome = WriteOutcome::of(&written);
+            // Both are the server's, normalised and through admission: any difference is the
+            // cluster's change to this write since the review.
+            match &edit.reviewed_spec {
+                Some(Value::Null) => outcome.stored = Stored::Unknown,
+                Some(reviewed) if written.data.get("spec") != Some(reviewed) => {
+                    outcome.stored = Stored::Altered(
+                        "the cluster did not keep the change as reviewed".to_owned(),
+                    );
+                }
+                _ => {}
+            }
+            Ok(outcome)
         }
         WriteAction::Resource(action) => {
             write_actions::run(

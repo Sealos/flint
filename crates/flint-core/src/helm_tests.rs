@@ -208,7 +208,7 @@ async fn a_binary_that_became_unsafe_is_refused_before_the_run() {
 
 /// Output parsed with no values to hide.
 fn parse(query: &HelmQuery, out: &[u8]) -> Result<HelmOutput, HelmError> {
-    super::parse(query, out, &HiddenValues::default())
+    super::parse(query, out, &HiddenValues::default(), None)
 }
 
 /// A fake `helm` that records its arguments, environment and kubeconfig under `dir`, then runs
@@ -1693,4 +1693,45 @@ fn a_run_directory_inherits_no_access() {
     );
     let written = std::fs::read(private.join("kubeconfig")).unwrap_or_default();
     assert!(written.is_empty(), "nothing is written to a shared file");
+}
+
+// Helm 3 (from 3.10) and 4 leave the chart out of `helm status -o json`; `helm get metadata -o
+// json` has it. Both outputs are as Helm v4.3.1 prints them.
+const STATUS_WITHOUT_CHART: &str = r#"{"name":"web","info":{"first_deployed":"2026-11-30T10:00:00Z","last_deployed":"2026-11-30T10:01:00Z","deleted":"","description":"Upgrade complete","status":"deployed"},"config":{"greeting":"changed"},"manifest":"","version":2,"namespace":"apps"}"#;
+const METADATA: &str = r#"{"name":"web","chart":"web","version":"0.1.0","appVersion":"1.0","namespace":"apps","revision":2,"status":"deployed","deployedAt":"2026-11-30T10:01:00Z"}"#;
+
+fn details_with(status: &str, chart: Option<super::ChartMetadata>) -> Arc<super::HelmDetails> {
+    let output = super::parse(
+        &HelmQuery::Details(release()),
+        status.as_bytes(),
+        &HiddenValues::default(),
+        chart,
+    )
+    .unwrap();
+    let HelmOutput::Details(details) = output else {
+        panic!("details");
+    };
+    details
+}
+
+#[test]
+fn details_take_the_chart_from_helm_get_metadata() {
+    let chart = super::chart_of_metadata(METADATA.as_bytes());
+    assert!(chart.is_some());
+    let details = details_with(STATUS_WITHOUT_CHART, chart);
+    assert_eq!(details.chart, "web");
+    assert_eq!(details.chart_version, "0.1.0");
+    assert_eq!(details.app_version, "1.0");
+    assert_eq!(details.revision, 2);
+    assert_eq!(details.status, "deployed");
+
+    // Metadata Flint cannot read leaves the chart out, and a chart the status has stays.
+    assert!(super::chart_of_metadata(b"").is_none());
+    assert_eq!(details_with(STATUS_WITHOUT_CHART, None).chart, "");
+    let own = r#"{"name":"web","version":1,"chart":{"metadata":{"name":"own","version":"9"}}}"#;
+    let kept = details_with(own, super::chart_of_metadata(METADATA.as_bytes()));
+    assert_eq!(
+        (kept.chart.as_str(), kept.chart_version.as_str()),
+        ("own", "9")
+    );
 }
