@@ -835,24 +835,23 @@ fn is_config_map(object: &serde_json::Map<String, Value>) -> bool {
 
 /// Replaces credential-shaped values ([`flint_core::redact::redact_credentials`]), at any
 /// depth, in every string under a `note` key or a key ending in `message` or `messages` (also
-/// the strings of a list there), in every annotation value, in container `env` values, and in
-/// container `args` and `command` lists, where the element after a flag such as `--password` is hidden whole.
+/// the strings of a list there), in every annotation value, in `env` list values, and in
+/// `args` and `command` lists, where the element after a flag such as `--password` is hidden whole.
 /// ConfigMaps are left as they are. Returns how many values were replaced.
 pub fn redact_object_text(value: &mut Value) -> usize {
     match value {
         Value::Object(map) if is_config_map(map) => 0,
         Value::Object(map) => map
             .iter_mut()
-            .map(|(key, value)| redact_field(key, value, false))
+            .map(|(key, value)| redact_field(key, value))
             .sum(),
         Value::Array(items) => items.iter_mut().map(redact_object_text).sum(),
         _ => 0,
     }
 }
 
-/// Redacts one field of an object by its key. `in_container` is set for the fields of a
-/// container, the only place an `env` list is a list of environment variables.
-fn redact_field(key: &str, value: &mut Value, in_container: bool) -> usize {
+/// Redacts one field of an object by its key.
+fn redact_field(key: &str, value: &mut Value) -> usize {
     match value {
         Value::String(text) if is_message_field(key) => redact_text(text),
         Value::Array(items) if is_message_field(key) => items
@@ -863,21 +862,7 @@ fn redact_field(key: &str, value: &mut Value, in_container: bool) -> usize {
             })
             .sum(),
         Value::Array(args) if key == "args" || key == "command" => redact_args(args),
-        Value::Array(env) if in_container && key == "env" => redact_env(env),
-        Value::Array(containers)
-            if matches!(key, "containers" | "initContainers" | "ephemeralContainers") =>
-        {
-            containers
-                .iter_mut()
-                .map(|container| match container {
-                    Value::Object(fields) => fields
-                        .iter_mut()
-                        .map(|(key, value)| redact_field(key, value, true))
-                        .sum(),
-                    other => redact_object_text(other),
-                })
-                .sum()
-        }
+        Value::Array(env) if key == "env" => redact_env(env),
         // Tools keep whole objects and free text in annotations.
         Value::Object(annotations) if key == "annotations" => annotations
             .iter_mut()
@@ -891,8 +876,10 @@ fn redact_field(key: &str, value: &mut Value, in_container: bool) -> usize {
     }
 }
 
-/// Redacts a container's `env` list: the `value` of each variable as free text, hidden whole
-/// when its `name` is a credential's, and every other field by its key.
+/// Redacts an `env` list, wherever it is (containers, a singular `container` template, a
+/// custom resource): the `value` of each entry as free text, hidden whole when its `name` is
+/// a credential's, and every other field by its key. Entries that are not objects are walked
+/// like any other value.
 fn redact_env(env: &mut [Value]) -> usize {
     let mut count = 0;
     for variable in env {
@@ -918,7 +905,7 @@ fn redact_env(env: &mut [Value]) -> usize {
                         None => count += redact_text(text),
                     }
                 }
-                other => count += redact_field(field, other, false),
+                other => count += redact_field(field, other),
             }
         }
     }
@@ -2319,20 +2306,42 @@ mod tests {
 
     // covers UP-15
     #[test]
-    fn env_lists_are_container_env_only() {
-        // A custom resource's `env` list is walked by key like any other object, so a message
-        // in it is redacted, and a field named `value` is not an environment value.
+    fn env_lists_are_redacted_wherever_they_are() {
+        // A custom resource's `env` list is redacted like a container's: a credential-named
+        // value is hidden whole, other fields are still walked by key, and paths and plain
+        // values are kept.
         let mut custom = json!({
             "kind": "Widget",
-            "status": {"env": [{"name": "DB_PASSWORD", "value": "hunter2", "errorMessage": "password=placeholder"}]}
+            "status": {"env": [
+                {"name": "DB_PASSWORD", "value": "hunter2", "errorMessage": "password=placeholder"},
+                {"name": "LOG_LEVEL", "value": "debug"},
+                {"name": "PWD", "value": "/app"},
+                {"name": "GOOGLE_APPLICATION_CREDENTIALS", "value": "/var/run/secrets/key.json"}
+            ]}
         });
-        assert_eq!(sanitize(&mut custom), 1);
-        let entry = &custom["status"]["env"][0];
-        assert_eq!(entry["errorMessage"], "password=[REDACTED:password]");
-        assert_eq!(entry["value"], "hunter2");
+        assert_eq!(sanitize(&mut custom), 2);
+        let env = &custom["status"]["env"];
+        assert_eq!(env[0]["value"], "[REDACTED:password]");
+        assert_eq!(env[0]["errorMessage"], "password=[REDACTED:password]");
+        assert_eq!(env[1]["value"], "debug");
+        assert_eq!(env[2]["value"], "/app");
+        assert_eq!(env[3]["value"], "/var/run/secrets/key.json");
 
-        // Containers, init containers and pod templates are container env lists; inside an
-        // entry every field but `value` is walked with its key.
+        // A singular `container` template (Argo, Tekton) is redacted too.
+        let mut workflow = json!({
+            "kind": "Workflow",
+            "spec": {"templates": [{"container": {"env": [
+                {"name": "DB_PASSWORD", "value": "hunter2"},
+                {"name": "LOG_LEVEL", "value": "debug"}
+            ]}}]}
+        });
+        assert_eq!(sanitize(&mut workflow), 1);
+        let env = &workflow["spec"]["templates"][0]["container"]["env"];
+        assert_eq!(env[0]["value"], "[REDACTED:password]");
+        assert_eq!(env[1]["value"], "debug");
+
+        // Containers and init containers in a pod template: inside an entry every field but
+        // `value` is walked with its key.
         let variable = json!({
             "name": "DB_PASSWORD", "value": "hunter2", "valueFrom": {"note": "token=abc"}
         });
