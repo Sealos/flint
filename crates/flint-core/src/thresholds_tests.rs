@@ -1,5 +1,5 @@
 use super::ThresholdMetric::{
-    CpuPercent, HistoryHours, MemoryPercent, PendingPodSeconds, RestartsLastHour,
+    AtLimitSeconds, CpuPercent, HistoryHours, MemoryPercent, PendingPodSeconds, RestartsLastHour,
     WarningEventsLastHour,
 };
 use super::*;
@@ -39,6 +39,7 @@ fn defaults_are_in_range_with_unique_keys() {
         (RestartsLastHour, "restarts_last_hour", 5),
         (WarningEventsLastHour, "warning_events_last_hour", 10),
         (PendingPodSeconds, "pending_pod_seconds", 300),
+        (AtLimitSeconds, "at_limit_seconds", 900),
         (HistoryHours, "history_hours", 6),
     ];
     assert_eq!(ThresholdMetric::ALL.len(), expected.len());
