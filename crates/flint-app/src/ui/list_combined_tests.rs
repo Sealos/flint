@@ -1019,3 +1019,33 @@ async fn switching_kind_starts_from_the_widths_saved_for_the_new_kind(cx: &mut T
     });
     assert_eq!(name, 33, "the first frame of the new kind");
 }
+
+// A member that left namespaces out past its cap says how many in its note and its banner, even
+// when every namespace it tried was refused (#143).
+#[test]
+fn a_limited_member_counts_the_namespaces_it_left_out() {
+    use super::super::super::list_model::combined::limited_note;
+    let limit = |listed: &[&str]| flint_core::NamespaceLimit {
+        listed: listed.iter().map(|n| (*n).to_owned()).collect(),
+        denied: vec!["other".into()],
+        reason: "pods is forbidden".into(),
+        revisions: vec![1; listed.len()],
+        unlisted: 4,
+    };
+    assert_eq!(
+        limited_note(&limit(&["demo"])),
+        "only demo; 4 more namespaces not listed"
+    );
+    assert_eq!(
+        limited_note(&limit(&[])),
+        "no namespaces listed; 4 more namespaces not listed"
+    );
+    assert_eq!(
+        super::limit_detail("Pods", &limit(&[])),
+        "Could not list Pods in any namespace: pods is forbidden. 4 more namespaces were not \
+         listed: pick the ones you need in the namespace filter."
+    );
+    assert!(super::limit_detail("Pods", &limit(&["demo"])).ends_with(
+        "4 more namespaces were not listed: pick the ones you need in the namespace filter."
+    ));
+}

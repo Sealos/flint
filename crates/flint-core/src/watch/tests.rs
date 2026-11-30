@@ -1355,7 +1355,8 @@ async fn a_namespace_limited_user_gets_the_namespaces_they_may_list_merged() {
     task.abort();
 }
 
-// A namespace-limited list nobody reads any more lets go of its merged rows too (#143).
+// A namespace-limited list nobody reads any more lets go of its merged rows too, and so do its
+// lanes: an object deleted meanwhile is released (#143).
 #[tokio::test(start_paused = true)]
 async fn a_merged_list_nobody_reads_releases_its_published_rows() {
     let fake = Fake::new();
@@ -1369,7 +1370,9 @@ async fn a_merged_list_nobody_reads_releases_its_published_rows() {
     let (_scope_tx, scope) =
         tokio::sync::watch::channel::<Arc<[String]>>(Arc::from(vec!["a".to_owned()]));
     let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
-    until(&mut rx, |s| names(s) == ["x"]).await;
+    let snap = until(&mut rx, |s| names(s) == ["x"]).await;
+    let row = Arc::downgrade(&snap.rows[0]);
+    drop(snap);
     drop(rx);
     hub.wake.notify_one();
     // The merger may be waiting out its publish interval first.
@@ -1377,10 +1380,62 @@ async fn a_merged_list_nobody_reads_releases_its_published_rows() {
     assert!(hub.latest().rows.is_empty(), "the merged rows go");
     assert_eq!(hub.state(), SyncState::Synced);
 
-    let mut rx = hub.subscribe();
+    fake.sender("pods/a")
+        .unwrap()
+        .send(event(
+            "DELETED",
+            pod_table(&[("u1", "a", "x", "Running")], false, "11"),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        row.upgrade().is_none(),
+        "the lane let go of the deleted object"
+    );
+    fake.sender("pods/a")
+        .unwrap()
+        .send(event(
+            "ADDED",
+            pod_table(&[("u2", "a", "y", "Running")], false, "12"),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // A new subscriber waits for the rows instead of reading an empty list.
+    let mut rx = hub.subscribe_current();
+    assert!(!rx.has_changed().unwrap(), "nothing to read yet");
     hub.wake.notify_one();
-    let snap = until(&mut rx, |s| !s.rows.is_empty()).await;
-    assert_eq!(names(&snap), ["x"]);
+    rx.changed().await.unwrap();
+    let snap = rx.borrow_and_update().clone();
+    assert_eq!(names(&snap), ["y"]);
+    assert_eq!(snap.state, SyncState::Synced);
+    task.abort();
+}
+
+// A new subscriber of a watch that let its rows go never reads a made-up empty list: its first
+// read is the rows the watch publishes when woken (#143).
+#[tokio::test(start_paused = true)]
+async fn a_subscriber_after_the_rows_went_reads_the_current_rows_first() {
+    let fake = Fake::new();
+    fake.list(
+        "pods",
+        pod_table(&[("u1", "demo", "a", "Running")], true, "10"),
+    );
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, None);
+    until(&mut rx, |s| names(s) == ["a"]).await;
+    drop(rx);
+    hub.wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(hub.latest().rows.is_empty() && hub.is_unread());
+
+    let mut rx = hub.subscribe_current();
+    assert!(!rx.has_changed().unwrap(), "nothing to read yet");
+    hub.wake.notify_one();
+    rx.changed().await.unwrap();
+    let first = rx.borrow_and_update().clone();
+    assert_eq!(names(&first), ["a"]);
+    assert_eq!(first.state, SyncState::Synced);
+    assert!(!hub.is_unread());
     task.abort();
 }
 
@@ -1885,6 +1940,50 @@ async fn an_outage_keeps_a_closed_views_rows_until_the_kind_lists_again() {
     let back = until(&mut rx, |s| s.state == SyncState::Synced).await;
     assert_eq!(&*back.rows[0].name, "api");
     assert!(hubs.resume("c", &pods_id).is_none(), "the outage is over");
+}
+
+// covers UP-27: a watch whose rows went while nobody read them, and which then loses its
+// connection, puts them back, so stopping it during the outage keeps them for the next view;
+// once the connection is back, they go again (#143).
+#[tokio::test(start_paused = true)]
+async fn a_watch_nobody_reads_keeps_its_rows_for_an_outage() {
+    let fake = Fake::new();
+    fake.list("pods", pod("u1", "web", "Running", "5", true));
+    let hubs = HubRegistry::default();
+    let mut w = watches(&fake, &hubs);
+    let pods_id = KindId::pods();
+    let (hub, mut rx) = hubs.subscribe("c", &pods_id);
+    w.reconcile(
+        true,
+        WatchMode::OnView,
+        &subs(std::slice::from_ref(&pods_id)),
+    );
+    until(&mut rx, |s| {
+        s.state == SyncState::Synced && s.rows.len() == 1
+    })
+    .await;
+    drop(rx);
+    hubs.wake_if_unread("c", &pods_id);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(hub.latest().rows.is_empty(), "nobody reads them");
+
+    lose_connection(&fake, "pods");
+    for _ in 0..100 {
+        if matches!(hub.state(), SyncState::Reconnecting { error: Some(_) }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(is_reconnecting(&hub.latest()));
+    assert_eq!(hub.latest().rows.len(), 1, "put back for the outage");
+
+    // The watch stops during the outage; the kind opens again.
+    w.reconcile(true, WatchMode::OnView, &subs(&[]));
+    drop(hub);
+    let (_hub, rx) = hubs.subscribe("c", &pods_id);
+    let first = rx.borrow().clone();
+    assert!(is_reconnecting(&first), "{:?}", first.state);
+    assert_eq!(first.rows.len(), 1, "the outage kept them");
 }
 
 // covers UP-27: rows from one connection never show on the next, and a synced kind ends it.

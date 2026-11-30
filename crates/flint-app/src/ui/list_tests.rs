@@ -1344,6 +1344,22 @@ fn the_limited_banner_does_not_call_a_failed_namespace_forbidden() {
     assert!(!text.contains("quoted-user"), "{text}");
 }
 
+// A list that tried namespaces, was refused in each and left more out past its cap still
+// says how many it left out; one that left none out has its state say why (#143).
+#[test]
+fn a_list_refused_in_every_namespace_tried_counts_those_left_out() {
+    let mut limit = namespace_limit(&[], &["gone"]);
+    assert_eq!(super::limited_banner("Pods", &limit), None);
+    limit.unlisted = 1;
+    assert_eq!(
+        super::limited_banner("Pods", &limit).as_deref(),
+        Some(
+            "Could not list Pods in: gone. 1 more namespace was not listed: pick it in the \
+             namespace filter."
+        )
+    );
+}
+
 // A list that left namespaces out past its cap says how many, and how to list them (#143).
 #[test]
 fn the_limited_banner_counts_namespaces_left_out() {

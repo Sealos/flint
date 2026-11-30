@@ -45,7 +45,10 @@ use super::super::registry::{
 use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
-use super::{CONTEXT, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip, tabular_figures};
+use super::{
+    CONTEXT, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip, tabular_figures,
+    unlisted_text,
+};
 
 /// Selects a row by its cluster and uid, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, Action)]
@@ -1545,7 +1548,14 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
 /// What a limited member's rows cover, in full.
 pub(super) fn limit_detail(label: &str, limit: &flint_core::NamespaceLimit) -> String {
     if limit.listed.is_empty() {
-        format!("Could not list {label} in any namespace: {}", limit.reason)
+        let failed = format!("Could not list {label} in any namespace: {}", limit.reason);
+        match unlisted_text(limit) {
+            Some(unlisted) => {
+                let stop = if failed.ends_with('.') { "" } else { "." };
+                format!("{failed}{stop} {unlisted}")
+            }
+            None => failed,
+        }
     } else {
         limited_text(label, limit)
     }

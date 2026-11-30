@@ -208,6 +208,9 @@ pub(crate) struct Engine {
     /// For a lane of a namespace-limited list: the merged list's hub, whose listeners decide
     /// whether the lane builds snapshots and skips the list queue.
     parent: Option<Arc<Hub>>,
+    /// Lists namespace by namespace ([`Engine::run_namespaced`]): the rows are the lanes', so
+    /// the merger decides what stays published while nobody reads them.
+    merging: bool,
 }
 
 impl Engine {
@@ -236,6 +239,7 @@ impl Engine {
             denied_wait: Backoff::between(config.denied_wait_min, config.denied_retry),
             watch_denials: 0,
             parent: None,
+            merging: false,
             config,
             limiter,
             state: SyncState::Loading,
@@ -315,6 +319,24 @@ impl Engine {
             self.state = state;
             self.dirty = true;
             self.synced_held = false;
+            self.restore_or_forget_unread();
+        }
+    }
+
+    /// While nobody reads the rows: a watch that lost its connection puts back the rows it let
+    /// go, so a watch stopped during the outage leaves them for whoever opens the kind next
+    /// (`HubRegistry::keep_for_outage`). No delete arrives meanwhile, so they pin nothing the
+    /// store has let go. Back in any other state, they go again.
+    fn restore_or_forget_unread(&self) {
+        if self.merging || self.audience() > 0 {
+            return;
+        }
+        if lost_connection(&self.state) {
+            if self.hub.is_unread() {
+                self.hub.publish(self.epoch, self.build_snapshot());
+            }
+        } else {
+            self.forget_unread();
         }
     }
 
@@ -414,10 +436,10 @@ impl Engine {
     }
 
     /// Lets go of the rows last published once nobody reads them (#143): this watch keeps its
-    /// own store and publishes again when a subscriber arrives. A lane leaves its rows to the
-    /// merger, which reads them whenever the merged list has a subscriber again.
+    /// own store and publishes again when a subscriber arrives. A lane's readers are those of
+    /// the merged list. Rows kept for an outage stay ([`Engine::restore_or_forget_unread`]).
     fn forget_unread(&self) {
-        if self.parent.is_none() && self.audience() == 0 {
+        if !self.merging && self.audience() == 0 && !lost_connection(&self.state) {
             self.hub.forget_rows(self.epoch);
         }
     }
@@ -446,6 +468,10 @@ impl Engine {
                 _ = sleep_until_opt(deadline) => self.publish(),
                 _ = hub.wake.notified() => {
                     self.dirty = true;
+                    if self.audience() > 0 && self.hub.is_unread() {
+                        // A subscriber waits for rows let go: no publish interval to wait out.
+                        self.last_publish = None;
+                    }
                     self.answer_peeks();
                     self.forget_unread();
                 }
@@ -574,7 +600,10 @@ impl Engine {
                 {
                     // Not in all namespaces: list namespace by namespace until the
                     // all-namespaces list works again.
-                    if !self.run_namespaced(reason, RefusalCause::Denied).await {
+                    self.merging = true;
+                    let all_again = self.run_namespaced(reason, RefusalCause::Denied).await;
+                    self.merging = false;
+                    if !all_again {
                         return;
                     }
                     self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
@@ -943,10 +972,11 @@ impl Engine {
                     .await;
             }
             if !listening {
-                // Nobody reads the merged rows any more: the lanes keep theirs (#143).
-                self.hub.forget_rows(self.epoch);
+                self.unread_namespaced(&lanes, &reason, cause, unlisted, held.as_ref(), &state);
             }
-            if listening {
+            // A subscriber waits for the rows of lanes that let them go: they publish when woken.
+            let lanes_unread = lanes.values().any(|lane| lane.hub.is_unread());
+            if listening && !lanes_unread {
                 // At most one snapshot per interval, however many lanes change.
                 if let Some(at) = published {
                     let due = at + self.config.publish_interval;
@@ -989,6 +1019,41 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The merged rows while nobody reads them: let go (#143), as the lanes let go of theirs,
+    /// unless the list lost its connection; then they are merged from what the lanes put back,
+    /// like a single watch's ([`Engine::restore_or_forget_unread`]).
+    fn unread_namespaced(
+        &self,
+        lanes: &BTreeMap<String, Lane>,
+        reason: &str,
+        cause: RefusalCause,
+        unlisted: usize,
+        held: Option<&HeldLanes>,
+        state: &SyncState,
+    ) {
+        if !lost_connection(state) {
+            self.hub.forget_rows(self.epoch);
+            return;
+        }
+        let merged = with_unlisted(
+            merge_lanes(lanes, reason, cause, self.kind.namespaced, true, None),
+            unlisted,
+        );
+        let merged = match held {
+            Some(waiting) => waiting.over(merged, true),
+            None => merged,
+        };
+        self.hub.publish(
+            self.epoch,
+            KindSnapshot {
+                cluster: self.cluster.clone(),
+                kind: self.id.clone(),
+                state: state.clone(),
+                ..merged
+            },
+        );
     }
 
     /// Answers one-off reads of the merged rows ([`Hub::peek`]). The lanes publish only while
@@ -1150,12 +1215,12 @@ impl HeldLanes {
     }
 }
 
-/// The lanes' latest snapshots as one list, in namespace order (lanes are keyed by namespace and
-/// each lane's rows are sorted by name, so concatenating keeps the snapshot order).
-///
-/// Lanes whose list was refused are left out and named in the limit. The state is the least
-/// ready of the other lanes; with no lane left, the list failed, and says how to pick
-/// namespaces.
+/// Whether `state` is a lost connection, whose rows stay on show, marked stale, until it is
+/// back (`HubRegistry::keep_for_outage`).
+fn lost_connection(state: &SyncState) -> bool {
+    matches!(state, SyncState::Reconnecting { error: Some(_) })
+}
+
 /// How long a namespace-limited list waits for its lanes' rows to answer a one-off read.
 const LANE_PEEK_WAIT: Duration = Duration::from_millis(250);
 
@@ -1186,6 +1251,13 @@ fn with_unlisted(mut merged: KindSnapshot, unlisted: usize) -> KindSnapshot {
     merged
 }
 
+/// The lanes' latest snapshots as one list, in namespace order (lanes are keyed by namespace and
+/// each lane's rows are sorted by name, so concatenating keeps the snapshot order).
+///
+/// Lanes whose list was refused are left out and named in the limit. The state is the least
+/// ready of the other lanes; with no lane left, the list failed, and says how to pick
+/// namespaces.
+///
 /// `answers`: the lanes' rows as they answered a one-off read, used instead of their published
 /// snapshots (a lane missing from them counts by its state alone).
 fn merge_lanes(
