@@ -352,6 +352,11 @@ impl ClustersModel {
         self.keep_watching.get(cluster)
     }
 
+    /// Every cluster's keep-watching toggle, as the core last reported them.
+    pub fn keep_watching_views(&self) -> Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>> {
+        self.keep_watching.clone()
+    }
+
     /// Sets the keep-watching toggles as the core would report them.
     #[cfg(test)]
     pub fn set_keep_watching_for_test(

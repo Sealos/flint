@@ -361,6 +361,7 @@ enum Internal {
     /// Write settings, then say how ([`crate::CoreHandle::write_settings`]).
     WriteSettings {
         writes: Vec<settings::SettingsWrite>,
+        revoked: HashMap<ClusterId, u64>,
         reply: tokio::sync::oneshot::Sender<Result<Arc<Settings>, String>>,
     },
     Connected {
@@ -903,14 +904,27 @@ impl ClusterManager {
             } => {
                 let _ = reply.send(self.offer_keep_watching(&cluster, shown));
             }
+            Request::OfferSettingsSignIn {
+                cluster,
+                shown,
+                reply,
+            } => {
+                let _ = reply.send(self.offer_settings_sign_in(&cluster, shown));
+            }
             // Requests are handled without waiting: the reload runs as an internal message.
             Request::ReloadKubeconfig { reply } => {
                 let _ = self.internal_tx.send(Internal::ReloadKubeconfig { reply });
             }
-            Request::WriteSettings { writes, reply } => {
-                let _ = self
-                    .internal_tx
-                    .send(Internal::WriteSettings { writes, reply });
+            Request::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
+                let _ = self.internal_tx.send(Internal::WriteSettings {
+                    writes,
+                    revoked,
+                    reply,
+                });
             }
             Request::ApplyProxy {
                 setting,
@@ -1674,13 +1688,30 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Internal::ProxyReportDue { change } => self.proxy_report_due(change),
-            Internal::WriteSettings { writes, reply } => {
+            Internal::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
                 let unprotect = writes.iter().any(|write| {
                     matches!(
                         write,
                         settings::SettingsWrite::ProtectLocalClusters { on: false, .. }
                     )
                 });
+                // Keep watching turned on is checked as the overview's toggle checks it, and the
+                // consent a row's switch gave is checked again against what runs now.
+                let consents = match self.check_keep_watching_writes(&writes, &revoked).await {
+                    Ok(consents) => consents,
+                    Err(why) => {
+                        // What it turned off stays off, its grant already ended by the handle.
+                        self.refused_keep_watching(&writes);
+                        let _ = reply.send(Err(why));
+                        return;
+                    }
+                };
+                self.writing_keep_watching(&writes);
+                let kept = writes.clone();
                 // One save for all of them: never some written without the others, and the
                 // settings applied once, so no in-between state takes effect.
                 let result = self
@@ -1688,6 +1719,7 @@ impl ClusterManager {
                         settings::SettingsWrite::write_all(dir, &writes)
                     })
                     .await;
+                self.wrote_keep_watching(&kept, consents, result.is_ok());
                 // Turning protection off refused, perhaps over a file changed since it was
                 // confirmed: read it now, so the confirmation asked again is over the file as is.
                 if unprotect && result.is_err() {
