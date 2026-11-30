@@ -2,7 +2,9 @@
 //!
 //! Nightly only (`macos-load` in `memory.yml`): the PR and master suite skips it by name. It
 //! records its numbers and fails only on a gross regression: a round-trip over the live-list
-//! latency bound in docs/TESTING.md. Memory is recorded, not gated. Set `FLINT_E2E_LOAD_REPORT`
+//! latency bound in docs/TESTING.md, or a p95 input latency over it. Memory is recorded, not
+//! gated. Input latency is the time `press_key` takes, which dispatches the key and draws the
+//! window before it answers: the time from an input to the next rendered frame. Set `FLINT_E2E_LOAD_REPORT`
 //! to a path to keep the numbers as JSON, written for a failed burst too.
 
 use std::io::{Read as _, Write as _};
@@ -22,6 +24,11 @@ use crate::support::*;
 const PODS: usize = 10_000;
 const BURST: usize = 200;
 const NAMESPACE: &str = "demo";
+/// Keys sent after the burst, so the input latency has samples whatever the burst's length.
+const QUIET_KEYS: usize = 100;
+/// The keys the input latency is measured with: the list cursor and scrolling. Whether the list
+/// handles one does not matter; the window draws a frame after each either way.
+const KEYS: [&str; 4] = ["down", "down", "pagedown", "up"];
 /// How often the app's memory is read during the burst.
 const RSS_SAMPLE_EVERY: Duration = Duration::from_millis(50);
 
@@ -97,6 +104,13 @@ fn rss_kib(pid: u32) -> Result<u64> {
 fn percentile_us(sorted: &[Duration], percent: usize) -> Option<u64> {
     let last = sorted.len().checked_sub(1)?;
     Some(sorted[last * percent / 100].as_micros() as u64)
+}
+
+/// Presses a key and returns how long the app took to answer, that is, to draw the frame after it.
+fn key_latency(app: &App, index: usize) -> Result<Duration> {
+    let sent = Instant::now();
+    app.press_key(KEYS[index % KEYS.len()])?;
+    Ok(sent.elapsed())
 }
 
 /// The app's state, or an error once `limit` has passed. On its own connection because
@@ -217,6 +231,7 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     let rss_samples = AtomicU64::new(0);
     let burst_started = Instant::now();
     let mut round_trips = Vec::new();
+    let mut input_latencies = Vec::new();
     let outcome = std::thread::scope(|scope| -> Result<Value> {
         scope.spawn(|| {
             for index in 0..BURST {
@@ -233,10 +248,28 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
                 std::thread::sleep(RSS_SAMPLE_EVERY);
             }
         });
+        let keys = scope.spawn(|| {
+            let mut latencies = Vec::new();
+            while !sampling_done.load(Ordering::Acquire) {
+                match key_latency(&app, latencies.len()) {
+                    Ok(latency) => latencies.push(latency),
+                    Err(_) => break,
+                }
+            }
+            latencies
+        });
         let outcome = await_convergence(&app, after, &burst_done, burst_started, &mut round_trips);
         sampling_done.store(true, Ordering::Release);
+        input_latencies = keys.join().unwrap_or_default();
         outcome
     });
+    let during_burst = input_latencies.len();
+    // Keys on the converged list, so the latency has samples however short the burst was.
+    let quiet = (0..QUIET_KEYS).try_for_each(|index| {
+        input_latencies.push(key_latency(&app, index)?);
+        anyhow::Ok(())
+    });
+    input_latencies.sort();
     let converged_in = burst_started.elapsed();
     let rss_after = rss_kib(pid).ok();
     let rss_peak = rss_after.map_or(rss_peak.load(Ordering::Relaxed), |rss| {
@@ -248,6 +281,15 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     let bound = latency_bound();
     let verdict = outcome
         .and_then(|state| check_converged(&state))
+        .and(quiet)
+        .and_then(|()| {
+            let input_p95 = percentile_us(&input_latencies, 95).context("an input latency")?;
+            ensure!(
+                input_p95 <= bound.as_micros() as u64,
+                "the p95 input latency was {input_p95} us, over the {bound:?} bound"
+            );
+            Ok(())
+        })
         .and_then(|()| {
             let slowest = slowest.context("a round-trip")?;
             ensure!(
@@ -272,6 +314,12 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
         "round_trip_p99_us": percentile_us(&round_trips, 99),
         "round_trip_max_us": slowest.map(|d| d.as_micros() as u64),
         "round_trip_bound_ms": bound.as_millis() as u64,
+        "input_keys": input_latencies.len(),
+        "input_keys_during_burst": during_burst,
+        "input_latency_p50_us": percentile_us(&input_latencies, 50),
+        "input_latency_p95_us": percentile_us(&input_latencies, 95),
+        "input_latency_max_us": input_latencies.last().map(|d| d.as_micros() as u64),
+        "input_latency_bound_ms": bound.as_millis() as u64,
         "rss_before_burst_kib": rss_before,
         "rss_peak_during_burst_kib": rss_peak,
         "rss_samples_during_burst": rss_samples.load(Ordering::Relaxed),
