@@ -45,6 +45,18 @@ pub struct WatchedCluster {
     pub server: String,
 }
 
+/// Turning keep watching on from the Settings view ([`crate::settings::SettingsWrite::KeepWatching`]):
+/// the entry to save, and the definition it was asked on. The core refuses it if the context no
+/// longer has exactly that definition and server, as it refuses the overview's toggle. It never
+/// lets an exec plugin run: that takes the background sign-in toggle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepWatchingOn {
+    /// The exact API server, as [`WatchedCluster::server`].
+    pub server: String,
+    /// The [`KeepWatchView::definition`] it was turned on over.
+    pub definition: u64,
+}
+
 /// The entries of `watched_clusters` this version can read. One it can't is left out, and never
 /// makes the settings file unreadable, which would also hide every cluster from the MCP server.
 pub(crate) fn readable_watched<'de, D: serde::Deserializer<'de>>(

@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use flint_core::keep_watching::KeepWatchingOn;
 use flint_core::settings::{ClusterPin, Settings};
 use flint_core::thresholds::ThresholdMetric;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -16,6 +17,7 @@ use gpui_kit::*;
 
 use super::super::registry::{ActionError, Bind, Guards};
 use super::super::settings_draft::{Change, Field};
+use super::super::settings_keep_watching::{self as keep_watching, EditClusterKeepWatching};
 use super::super::settings_thresholds::{
     self, AddClusterOverride, CancelThresholdEntry, EditClusterAlerts, EditClusterWatchMode,
     EditThreshold, KnownCluster, OverrideRow, OverridesLayout, ResetClusterOverrides,
@@ -90,6 +92,15 @@ impl Workspace {
                 cluster(ws, &action.cluster, false, cx)
                     .map_err(ActionError::rejected::<EditClusterWatchMode>)
             })
+            .add::<EditClusterKeepWatching>(editable, |ws, action, cx| {
+                // Turning it off always can, also for a context gone from the kubeconfig.
+                if !action.enabled {
+                    return Ok(());
+                }
+                cluster(ws, &action.cluster, true, cx)
+                    .and_then(|()| ws.keep_watching_on(&action.cluster, cx).map(drop))
+                    .map_err(ActionError::rejected::<EditClusterKeepWatching>)
+            })
             .add::<ResetClusterOverrides>(editable, |ws, action, cx| {
                 let has_row = ws
                     .override_rows(cx)
@@ -133,6 +144,9 @@ impl Workspace {
         })
         .bind::<EditClusterWatchMode>(|ws, action, _, cx| {
             ws.edit_cluster_watch(&action.cluster, action.mode.mode(), cx)
+        })
+        .bind::<EditClusterKeepWatching>(|ws, action, _, cx| {
+            ws.edit_cluster_keep_watching(&action.cluster, action.enabled, cx)
         })
         .bind::<ResetClusterOverrides>(|ws, action, window, cx| {
             ws.reset_cluster_overrides(&action.cluster, window, cx)
@@ -400,6 +414,139 @@ impl Workspace {
         self.edit_settings(change, cx);
     }
 
+    /// What turning keep watching on for `context` saves: its server and the definition the
+    /// core last reported, which the core checks again on Save.
+    fn keep_watching_on(&self, context: &str, cx: &App) -> Result<KeepWatchingOn, String> {
+        let model = self.model.read(cx);
+        let server = model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == context)
+            .and_then(|c| c.info.grant_server());
+        let definition = model
+            .keep_watching(context)
+            .and_then(|view| view.definition);
+        match (server, definition) {
+            (Some(server), Some(definition)) => Ok(KeepWatchingOn { server, definition }),
+            _ => Err(format!("\"{context}\" can't be kept watched yet")),
+        }
+    }
+
+    /// Turns keeping `context` watched on or off in the draft. Turning it off drops the consent
+    /// its background sign-in switch gave here.
+    fn edit_cluster_keep_watching(&mut self, context: &str, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings_page.saving.is_some() {
+            return;
+        }
+        let on = if enabled {
+            if self.row_of(context, cx).is_none() {
+                return;
+            }
+            match self.keep_watching_on(context, cx) {
+                Ok(on) => Some(on),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        let held = &mut self.settings_page.thresholds.keep_watching;
+        held.notes.remove(context);
+        if !enabled {
+            held.consents.remove(context);
+        }
+        self.keep_row(context);
+        let change = Change::KeepWatching {
+            context: context.to_owned(),
+            on,
+        };
+        self.edit_settings(change, cx);
+    }
+
+    /// For the background sign-in switch of a Cluster overrides row alone: records consent for
+    /// `context` at the definition `shown` the switch showed, or drops it (`None`). It is given
+    /// to the core only once a Save that turns the cluster on is written.
+    pub(super) fn consent_to_settings_sign_in(
+        &mut self,
+        context: &str,
+        shown: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_page.open || self.settings_page.saving.is_some() {
+            return;
+        }
+        let held = &mut self.settings_page.thresholds.keep_watching;
+        match (shown, super::super::keep_watching::SIGN_IN_BLOCKED) {
+            (None, _) => {
+                held.consents.remove(context);
+            }
+            (Some(_), Some(why)) => {
+                held.notes.insert(context.to_owned(), why.to_owned());
+            }
+            (Some(shown), None) => {
+                held.notes.remove(context);
+                held.consents.insert(context.to_owned(), shown);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Before a Save: a cluster the draft turns on whose sign-in runs a command, without its
+    /// background sign-in switch on for the definition it shows, leaves the draft and stays
+    /// off, and its row says why. Whether any did.
+    pub(super) fn decline_unconsented_keep_watching(&mut self, cx: &mut Context<Self>) -> bool {
+        let views = self.model.read(cx).keep_watching_views();
+        let declined = keep_watching::declined(
+            &self.settings_page.draft,
+            &views,
+            &self.settings_page.thresholds.keep_watching,
+        );
+        if declined.is_empty() {
+            return false;
+        }
+        self.settings_page
+            .draft
+            .forget(|field| matches!(field, Field::KeepWatching(c) if declined.contains(c)));
+        for context in declined {
+            self.keep_row(&context);
+            let held = &mut self.settings_page.thresholds.keep_watching;
+            held.consents.remove(&context);
+            held.notes
+                .insert(context, keep_watching::DECLINED.to_owned());
+        }
+        true
+    }
+
+    /// Once a Save is written: each cluster it turned on with its background sign-in switch on
+    /// gets that consent, as the overview's switch gives it, for the definition the switch
+    /// showed. Consent left for a cluster the draft no longer turns on is dropped.
+    pub(super) fn grant_saved_consents(&mut self, written: &[Change], cx: &mut Context<Self>) {
+        let mut grants = Vec::new();
+        let held = &mut self.settings_page.thresholds.keep_watching;
+        for change in written {
+            if let Change::KeepWatching {
+                context,
+                on: Some(_),
+            } = change
+                && let Some(shown) = held.consents.remove(context)
+            {
+                grants.push((context.clone(), shown));
+            }
+        }
+        let still: Vec<String> = keep_watching::turned_on(&self.settings_page.draft)
+            .map(str::to_owned)
+            .collect();
+        self.settings_page
+            .thresholds
+            .keep_watching
+            .consents
+            .retain(|context, _| still.contains(context));
+        for (context, shown) in grants {
+            self.model.update(cx, |m, cx| {
+                m.turn_background_sign_in(context, Some(shown), cx);
+            });
+        }
+    }
+
     fn edit_cluster_alerts(
         &mut self,
         context: &str,
@@ -576,6 +723,12 @@ impl Workspace {
                     self.edit_cluster_watch(&row.context, next.mode(), cx);
                 }
             }
+            ThresholdStop::Keep(index) => {
+                if let Some(row) = row(index) {
+                    let on = row.keep_watching(&shown);
+                    self.edit_cluster_keep_watching(&row.context, !on, cx);
+                }
+            }
             ThresholdStop::Reset(index) => {
                 if let Some(row) = row(index) {
                     self.reset_cluster_overrides(&row.context, window, cx);
@@ -702,11 +855,15 @@ impl Workspace {
         page.added.clear();
         page.picking = false;
         page.entry = None;
+        page.keep_watching.clear();
     }
 
     /// Once a Save is written, rows given by Add override or kept while edited stay only if
     /// they differ from the global settings.
     pub(super) fn saved_thresholds_page(&mut self) {
-        self.settings_page.thresholds.added.clear();
+        let page = &mut self.settings_page.thresholds;
+        // A row that says why its Keep watching stayed off keeps saying it.
+        let notes = &page.keep_watching.notes;
+        page.added.retain(|context| notes.contains_key(context));
     }
 }

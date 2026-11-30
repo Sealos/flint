@@ -202,6 +202,9 @@ mod tests {
             "sign_in_home_card",
             "sign_in_watched",
             "CardSignIn",
+            // Settings' Cluster overrides: its background sign-in switch alone.
+            "consent_to_settings_sign_in",
+            "on_consent",
         ] {
             for source in elsewhere {
                 let code = source.split("#[cfg(test)]").next().unwrap_or(source);
@@ -215,5 +218,21 @@ mod tests {
             .matches(".turn_background_sign_in(")
             .count();
         assert_eq!(callers, 1, "only the toggle's handler");
+        // Settings: the row's switch records consent, and a written Save hands it on.
+        let code = |source: &'static str| source.split("#[cfg(test)]").next().unwrap_or(source);
+        let column = code(include_str!("settings_keep_watching.rs"));
+        assert_eq!(column.matches("on_consent(&").count(), 1, "only the switch");
+        let page = code(include_str!("workspace_settings.rs"));
+        assert_eq!(page.matches(".consent_to_settings_sign_in(").count(), 1);
+        let thresholds = code(include_str!("workspace_thresholds.rs"));
+        assert_eq!(
+            thresholds.matches(".consent_to_settings_sign_in(").count(),
+            0
+        );
+        assert_eq!(
+            thresholds.matches(".turn_background_sign_in(").count(),
+            1,
+            "only once a Save is written"
+        );
     }
 }

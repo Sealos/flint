@@ -944,6 +944,19 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems_tests.rs`, `telemetry/problems.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
+### UP-136 Keep clusters watched from Settings
+- **When** I open Settings > Cluster overrides.
+- **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
+  cluster kept watched has a row. There is no global default: a cluster without a row is off. Changing it waits in
+  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is.
+- A Save that would keep more than 32 clusters watched is refused whole, with the same message as the toggle. A
+  cluster whose definition changed since it was turned on is refused too.
+- Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
+  naming the command. Only a click on it gives consent, which is never saved. Saving without it leaves the cluster
+  off and the row says why; with it, the cluster is saved on and the consent applies to the definition the switch
+  showed.
+- Tests: unit (`settings.rs`, `manager/keep_watching_settings_tests.rs`), ui (`ui/settings_keep_watching_tests.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

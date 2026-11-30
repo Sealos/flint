@@ -24,11 +24,12 @@ use crate::connection::policy::{CredentialAccess, PluginRuns, Role};
 use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
-    BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, OfferTicket,
-    PluginApproval, PluginConsent, PluginOffer, SignIn, ViewKey, WatchedCluster, sign_in_of,
-    too_many_watched,
+    BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn, MAX_WATCHED_CLUSTERS,
+    OfferTicket, PluginApproval, PluginConsent, PluginOffer, SignIn, ViewKey, WatchedCluster,
+    sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
+use crate::settings::SettingsWrite;
 use crate::telemetry::{DiscoveryPace, KeptDiscovery, Telemetry};
 
 /// How long a connection that failed for a reason worth retrying waits before the next.
@@ -1057,22 +1058,14 @@ impl ClusterManager {
     /// for a credential that runs nothing, on the definition `shown`.
     pub(super) async fn set_keep_watching(&mut self, id: ClusterId, shown: Option<u64>) {
         let Some(shown) = shown else {
-            self.keep.consents.remove(&id);
-            self.keep.offers.remove(&id);
-            self.keep.feeds.remove(&id);
             // Before the settings write below: nothing reads through the kept connection after.
-            self.drop_stale_warm_lists(&id);
-            self.keep_watching_acted_on(&id);
-            self.keep.voided.remove(&id);
-            self.keep.turned_off.insert(id.clone());
+            self.stop_keep_watching_now(&id);
             let name = id.clone();
             self.write_settings("keep watching", move |dir| {
                 crate::settings::set_watched_cluster(dir, &name, None)
             })
             .await;
-            if self.settings.watched_cluster(&id).is_none() {
-                self.keep.turned_off.remove(&id);
-            }
+            self.stopped_keep_watching_written(&id);
             return;
         };
         let entry = match self.watch_entry(&id, shown) {
@@ -1085,6 +1078,114 @@ impl ClusterManager {
         self.save_watched(id, entry, None).await;
     }
 
+    /// Stops `id`'s watch at once, whether or not its entry can then be removed: no feed, offer
+    /// or consent is left, and it stays off until [`Self::stopped_keep_watching_written`].
+    fn stop_keep_watching_now(&mut self, id: &ClusterId) {
+        self.keep.consents.remove(id);
+        self.keep.offers.remove(id);
+        self.keep.feeds.remove(id);
+        self.drop_stale_warm_lists(id);
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+        self.keep.turned_off.insert(id.clone());
+    }
+
+    /// After the write that removes `id`'s entry: once it is gone, nothing holds it off.
+    fn stopped_keep_watching_written(&mut self, id: &str) {
+        if self.settings.watched_cluster(id).is_none() {
+            self.keep.turned_off.remove(id);
+        }
+    }
+
+    /// Before the write that adds `id`'s entry: a stop or a turn-off before it no longer counts.
+    fn starting_keep_watching(&mut self, id: &str) {
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+        self.keep.turned_off.remove(id);
+    }
+
+    /// Checks the keep-watching writes of a Settings save ([`SettingsWrite::KeepWatching`]) as
+    /// the overview's toggle is checked: each turned on must still be the definition and server
+    /// it was asked on and be one Flint can watch, and the clusters watched once the save is in
+    /// may not pass [`MAX_WATCHED_CLUSTERS`]. `Err` refuses the whole save. Running an exec
+    /// plugin is never part of it: that takes the background sign-in toggle.
+    pub(super) fn check_keep_watching_writes(
+        &self,
+        writes: &[SettingsWrite],
+    ) -> Result<(), String> {
+        let mut kept: HashSet<&str> = self
+            .settings
+            .watched_clusters
+            .iter()
+            .map(|entry| entry.context.as_str())
+            .collect();
+        let mut turns_on = false;
+        for write in writes {
+            let SettingsWrite::KeepWatching { context, on } = write else {
+                continue;
+            };
+            match on {
+                None => {
+                    kept.remove(context.as_str());
+                }
+                Some(on) => {
+                    turns_on = true;
+                    self.settings_entry(context, on)?;
+                    kept.insert(context.as_str());
+                }
+            }
+        }
+        if turns_on && kept.len() > MAX_WATCHED_CLUSTERS {
+            return Err(too_many_watched());
+        }
+        Ok(())
+    }
+
+    /// Before a checked Settings save is written: clusters it turns off stop at once, as the
+    /// toggle stops them, and those it turns on may start once their entry is in.
+    pub(super) fn writing_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on } = write {
+                match on {
+                    None => self.stop_keep_watching_now(context),
+                    Some(_) => self.starting_keep_watching(context),
+                }
+            }
+        }
+    }
+
+    /// After a Settings save, written or not: a cluster it turned off stays off until its entry
+    /// is gone.
+    pub(super) fn wrote_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on: None } = write {
+                self.stopped_keep_watching_written(context);
+            }
+        }
+    }
+
+    /// The entry for turning `id` on from Settings, if it still has exactly the definition and
+    /// server `on` was asked on and nothing but the cap refuses it, which the caller counts.
+    fn settings_entry(&self, id: &str, on: &KeepWatchingOn) -> Result<WatchedCluster, String> {
+        let Some(slot) = self.cluster(id) else {
+            return Err(format!("cluster \"{id}\" no longer exists"));
+        };
+        if slot.fingerprint != Some(on.definition)
+            || slot.info.grant_server().as_deref() != Some(on.server.as_str())
+        {
+            return Err(format!(
+                "\"{id}\" changed since Keep watching was turned on. Turn it on again."
+            ));
+        }
+        if let Some(why) = self.watch_refusal(id) {
+            return Err(why);
+        }
+        Ok(WatchedCluster {
+            context: id.to_owned(),
+            server: on.server.clone(),
+        })
+    }
+
     /// Writes `id`'s entry, and holds `consent` only if the entry is there afterwards.
     async fn save_watched(
         &mut self,
@@ -1092,9 +1193,7 @@ impl ClusterManager {
         entry: WatchedCluster,
         consent: Option<PluginConsent>,
     ) {
-        self.keep_watching_acted_on(&id);
-        self.keep.voided.remove(&id);
-        self.keep.turned_off.remove(&id);
+        self.starting_keep_watching(&id);
         let server = entry.server.clone();
         let name = id.clone();
         let revocations = self.keep.grants.revocations(&id);
@@ -1248,6 +1347,21 @@ impl ClusterManager {
 
     /// Why `id` cannot be turned on now, if so.
     fn keep_refusal(&self, id: &str) -> Option<String> {
+        if let Some(why) = self.watch_refusal(id) {
+            return Some(why);
+        }
+        self.cluster(id)?;
+        let others = self
+            .settings
+            .watched_clusters
+            .iter()
+            .filter(|entry| entry.context != id)
+            .count();
+        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
+    }
+
+    /// Why `id` cannot be turned on now, if so, leaving out the cap.
+    fn watch_refusal(&self, id: &str) -> Option<String> {
         let slot = self.cluster(id)?;
         if slot.info.server.is_none() {
             return Some(format!("\"{id}\" names no server."));
@@ -1269,24 +1383,13 @@ impl ClusterManager {
             ));
         }
         match &*self.sign_in(id) {
-            SignIn::Provider => {
-                return Some(format!(
-                    "\"{id}\" signs in through an auth provider, which Flint runs only for the \
-                     selected cluster."
-                ));
-            }
-            SignIn::Unknown => {
-                return Some(format!("\"{id}\" has a user Flint can't read."));
-            }
-            SignIn::Static | SignIn::Plugin(_) => {}
+            SignIn::Provider => Some(format!(
+                "\"{id}\" signs in through an auth provider, which Flint runs only for the \
+                 selected cluster."
+            )),
+            SignIn::Unknown => Some(format!("\"{id}\" has a user Flint can't read.")),
+            SignIn::Static | SignIn::Plugin(_) => None,
         }
-        let others = self
-            .settings
-            .watched_clusters
-            .iter()
-            .filter(|entry| entry.context != id)
-            .count();
-        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
     }
 
     /// Every cluster's toggle as it stands.
@@ -1351,3 +1454,8 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "watched_sign_in_tests.rs"]
 mod watched_sign_in_tests;
+
+// Keep watching saved from the Settings view.
+#[cfg(test)]
+#[path = "keep_watching_settings_tests.rs"]
+mod settings_tests;

@@ -1673,6 +1673,13 @@ impl ClusterManager {
                         settings::SettingsWrite::ProtectLocalClusters { on: false, .. }
                     )
                 });
+                // Keep watching turned on is checked as the overview's toggle checks it.
+                if let Err(why) = self.check_keep_watching_writes(&writes) {
+                    let _ = reply.send(Err(why));
+                    return;
+                }
+                self.writing_keep_watching(&writes);
+                let kept = writes.clone();
                 // One save for all of them: never some written without the others, and the
                 // settings applied once, so no in-between state takes effect.
                 let result = self
@@ -1680,6 +1687,7 @@ impl ClusterManager {
                         settings::SettingsWrite::write_all(dir, &writes)
                     })
                     .await;
+                self.wrote_keep_watching(&kept);
                 // Turning protection off refused, perhaps over a file changed since it was
                 // confirmed: read it now, so the confirmation asked again is over the file as is.
                 if unprotect && result.is_err() {
