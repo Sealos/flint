@@ -1000,3 +1000,38 @@ async fn the_keda_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
         Some("KEDA problems: cannot be checked")
     );
 }
+
+// covers UP-137: NodePools and NodeClaims share one Karpenter tile, drawn only when not zero,
+// and when it cannot be checked.
+#[gpui_kit::test]
+async fn the_karpenter_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
+    let (category, text) = (ProblemCategory::Karpenter, "Karpenter problems");
+    let model = empty_model();
+    let zero = tile(&model, category).clone();
+    assert!(zero.hidden());
+    let (window, view) = open(cx, model);
+    assert_eq!(label(cx, window, tile_id(&zero)), None);
+
+    let mut counted = empty_model();
+    let at = ProblemCategory::ALL
+        .iter()
+        .position(|shown| *shown == category)
+        .unwrap();
+    counted.tiles[at].count = Some(2);
+    counted.tiles[at].level = ThresholdLevel::Warning;
+    let shown = counted.tiles[at].clone();
+    view.update(cx, |view, cx| view.set_model(counted, cx));
+    assert_eq!(
+        label(cx, window, tile_id(&shown)).as_deref(),
+        Some(format!("{text}: 2").as_str())
+    );
+
+    let unknown = unavailable_model();
+    let unchecked = tile(&unknown, category).clone();
+    assert!(!unchecked.hidden());
+    view.update(cx, |view, cx| view.set_model(unknown, cx));
+    assert_eq!(
+        label(cx, window, tile_content_id(&unchecked)).as_deref(),
+        Some(format!("{text}: cannot be checked").as_str())
+    );
+}

@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the nine kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the eleven kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,11 +10,11 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the nine kinds, reads node metrics, asks once for the
+//! none to give. It lists and watches the eleven kinds, reads node metrics, asks once for the
 //! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
-//! KEDA, an add-on: before listing them it asks discovery whether the cluster serves them, and
-//! where it does not they are known to be none, never listed, and asked about again only every
-//! ten minutes.
+//! KEDA and NodePools and NodeClaims from Karpenter, add-ons: before listing one of them it asks
+//! discovery whether the cluster serves it, and where it does not it is known to have none,
+//! never listed, and asked about again only every ten minutes.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -123,11 +123,15 @@ pub enum WatchedKind {
     HorizontalPodAutoscalers,
     /// KEDA's, on a cluster that serves them.
     ScaledObjects,
+    /// Karpenter's, on a cluster that serves them.
+    NodePools,
+    /// Karpenter's, on a cluster that serves them.
+    NodeClaims,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -137,12 +141,17 @@ impl WatchedKind {
         Self::ReplicaSets,
         Self::HorizontalPodAutoscalers,
         Self::ScaledObjects,
+        Self::NodePools,
+        Self::NodeClaims,
     ];
 
     /// Whether a cluster may lack it: it comes from an add-on whose CRD is not installed
     /// everywhere. Not served, it holds no objects, so nothing is unchecked for want of it.
     pub const fn optional(self) -> bool {
-        matches!(self, Self::ScaledObjects)
+        matches!(
+            self,
+            Self::ScaledObjects | Self::NodePools | Self::NodeClaims
+        )
     }
 }
 
@@ -478,7 +487,9 @@ impl Telemetry {
         tasks.spawn(kind.clone().run::<DaemonSet>());
         tasks.spawn(kind.clone().run::<ReplicaSet>());
         tasks.spawn(kind.clone().run::<HorizontalPodAutoscaler>());
-        tasks.spawn(kind.run::<crate::problems::ScaledObject>());
+        tasks.spawn(kind.clone().run::<crate::problems::ScaledObject>());
+        tasks.spawn(kind.clone().run::<crate::problems::NodePool>());
+        tasks.spawn(kind.run::<crate::problems::NodeClaim>());
         tasks.spawn(read_version(
             client.clone(),
             requests.clone(),

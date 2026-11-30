@@ -1219,9 +1219,65 @@ pub struct StreamRow {
     /// The stream's state in words: `Streaming`, `Failed · You don't have permission …`.
     pub state: String,
     pub tone: Tone,
+    /// What the server said when the stream failed, with credentials hidden: the row's state
+    /// says what it means, this says what it was. `Some` only for a failed stream, which Retry
+    /// can read again.
+    pub error: Option<String>,
+    /// The pod was deleted: there is nothing to read again.
+    pub pod_deleted: bool,
+    /// It is to be read again but waits for a free stream (at the cap).
+    pub queued: bool,
 }
 
+/// What the streams list says under a failed row about reading it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryEntry {
+    /// Retry, with this label.
+    Offer(String),
+    /// Why there is no Retry now.
+    Note(String),
+}
+
+/// The note the streams list adds once the tab's session can no longer take a retry (its
+/// cluster was disconnected).
+pub const RETRY_ENDED_NOTE: &str =
+    "This tab's stream has ended: reopen the logs to read a failed stream again.";
+
 impl StreamRow {
+    /// The most of the error the list shows; the stream's tab banner has all of it.
+    const ERROR_SHOWN: usize = 200;
+
+    /// The error as the list shows it: one line, cut short.
+    pub fn error_shown(&self) -> Option<String> {
+        let error = self.error.as_deref()?;
+        let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(match line.char_indices().nth(Self::ERROR_SHOWN) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line,
+        })
+    }
+
+    /// What the list's Retry entry for this row says.
+    pub fn retry_label(&self) -> String {
+        format!("Retry {}", self.label)
+    }
+
+    /// What the list offers under this row to read it again, if anything: Retry for a failed
+    /// stream while the tab's session can take it (`session_open`), a note while a retry waits
+    /// for a free stream, nothing for a stream that did not fail or whose pod was deleted.
+    pub fn retry_entry(&self, session_open: bool) -> Option<RetryEntry> {
+        if self.error.is_none() || self.pod_deleted {
+            return None;
+        }
+        if self.queued {
+            return Some(RetryEntry::Note(format!(
+                "Retry of {} queued: it reads once a stream is free.",
+                self.label
+            )));
+        }
+        session_open.then(|| RetryEntry::Offer(self.retry_label()))
+    }
+
     /// The entry the list shows: the stream, then its state.
     pub fn entry(&self) -> String {
         format!("{} · {}", self.label, self.state)
@@ -1261,7 +1317,24 @@ pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
         .into_iter()
         .map(|s| {
             let text = stream_state_text(&s.state);
+            let error = match &s.state {
+                LogState::Ended {
+                    error: Some(error), ..
+                } if s.state.previous_not_available().is_none() => {
+                    Some(flint_core::redact::hide_server_credentials(error))
+                }
+                _ => None,
+            };
             StreamRow {
+                error,
+                pod_deleted: matches!(
+                    s.state,
+                    LogState::Ended {
+                        pod_deleted: true,
+                        ..
+                    }
+                ),
+                queued: s.queued,
                 pod: s.source.pod().to_owned(),
                 uid: s.uid.clone(),
                 container: s.source.container().to_owned(),
@@ -1653,6 +1726,7 @@ mod tests {
             source: Arc::new(LineSource::new("web-1", "app")),
             uid: "uid-web-1".into(),
             state,
+            queued: false,
         };
         let mut status = PodSetStatus {
             pods: 3,
@@ -1684,6 +1758,7 @@ mod tests {
             source: Arc::new(LineSource::new(pod, "app")),
             uid: format!("uid-{pod}"),
             state,
+            queued: false,
         };
         let ended = |error: Option<&str>| LogState::Ended {
             hop: Default::default(),
@@ -1722,6 +1797,40 @@ mod tests {
             ]
         );
         assert!(stream_notes(&PodSetStatus::default()).is_empty());
+    }
+
+    // covers #268: Retry is offered for a failed stream only while the session can take it; a
+    // retry that waits for a free stream says so instead, and a deleted pod has none.
+    #[test]
+    fn retry_is_offered_only_where_it_can_read() {
+        let row = |state, queued| {
+            let status = PodSetStatus {
+                streams: vec![StreamStatus {
+                    source: Arc::new(LineSource::new("web-1", "app")),
+                    uid: "uid-web-1".into(),
+                    state,
+                    queued,
+                }],
+                ..Default::default()
+            };
+            stream_rows(&status).remove(0)
+        };
+        let failed = |pod_deleted| LogState::Ended {
+            hop: Default::default(),
+            error: Some("Forbidden".into()),
+            pod_deleted,
+        };
+        let offer = Some(RetryEntry::Offer("Retry web-1/app".into()));
+        assert_eq!(row(failed(false), false).retry_entry(true), offer);
+        assert_eq!(row(failed(false), false).retry_entry(false), None);
+        assert_eq!(
+            row(failed(false), true).retry_entry(true),
+            Some(RetryEntry::Note(
+                "Retry of web-1/app queued: it reads once a stream is free.".into()
+            ))
+        );
+        assert_eq!(row(failed(true), false).retry_entry(true), None);
+        assert_eq!(row(LogState::Streaming, false).retry_entry(true), None);
     }
 
     // covers #265: a range reads in a few words; a workload tab's newest lines are per
@@ -2074,6 +2183,7 @@ mod tests {
                     source: Arc::new(LineSource::new(pod, container)),
                     uid: format!("uid-{pod}"),
                     state: LogState::Streaming,
+                    queued: false,
                 })
                 .collect(),
             ..Default::default()
