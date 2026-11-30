@@ -2,8 +2,9 @@
 //!
 //! **Thresholds** edits the global values of every [`ThresholdMetric`]: a number field per
 //! metric, empty for the built-in default. **Cluster overrides** is a table of the clusters whose
-//! thresholds, desktop alerts or watch mode differ from the global ones, one row per context,
-//! with a Reset per row and Add override to give another cluster a row.
+//! thresholds, desktop alerts or watch mode differ from the global ones, or that are kept
+//! watched, one row per context, with a Reset per row and Add override to give another cluster
+//! a row. Its Keep watching column is [`super::settings_keep_watching`].
 //!
 //! Every edit goes into the Settings draft as the core's own write
 //! ([`flint_core::settings::SettingsWrite`]). A number typed out of its metric's range, or not a
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use super::registry;
 use super::settings_draft::Field;
+use super::settings_keep_watching::{self as keep_watching, KeepWatchingColumn, KeepWatchingDraft};
 use super::settings_view::{SettingsPage, Stop, group, ring};
 
 actions!(
@@ -322,6 +324,9 @@ impl ThresholdTarget {
 pub struct KnownCluster {
     pub context: String,
     pub server: Option<String>,
+    /// What keep watching binds it to: its server and the proxy it is reached through
+    /// ([`flint_core::kubeconfig::ContextInfo::grant_server`]).
+    pub watch_server: Option<String>,
 }
 
 /// One row of Cluster overrides.
@@ -333,6 +338,8 @@ pub struct OverrideRow {
     pub server: Option<String>,
     /// Whether the kubeconfig defines the context now.
     pub known: bool,
+    /// What keep watching binds it to now ([`KnownCluster::watch_server`]).
+    pub watch_server: Option<String>,
 }
 
 impl OverrideRow {
@@ -361,6 +368,23 @@ impl OverrideRow {
         WatchChoice::of(shown.cluster_watch_mode.get(&self.context).copied())
     }
 
+    /// Whether `shown` keeps it watched in the background, at the server it points to now: an
+    /// entry saved for another server keeps nothing watched, so it shows Off. A context gone from
+    /// the kubeconfig shows any entry it has, so it can be turned off. There is no global default.
+    pub fn keep_watching(&self, shown: &Settings) -> bool {
+        self.watch_entries(shown)
+            .any(|server| !self.known || self.watch_server.as_deref() == Some(server))
+    }
+
+    /// The servers `shown` keeps it watched at.
+    fn watch_entries<'a>(&'a self, shown: &'a Settings) -> impl Iterator<Item = &'a str> + 'a {
+        shown
+            .watched_clusters
+            .iter()
+            .filter(|entry| entry.context == self.context)
+            .map(|entry| entry.server.as_str())
+    }
+
     /// Whether anything of it differs from the global settings.
     fn differs(&self, shown: &Settings) -> bool {
         let thresholds = ThresholdMetric::ALL.into_iter().any(|metric| {
@@ -370,6 +394,8 @@ impl OverrideRow {
         thresholds
             || self.alerts(shown) != AlertsChoice::Default
             || self.watch(shown) != WatchChoice::Default
+            // Saved for another server too: the row shows it Off, and can turn it on again.
+            || self.watch_entries(shown).next().is_some()
     }
 }
 
@@ -387,6 +413,7 @@ pub fn override_rows(
         .map(|entry| entry.cluster.context.as_str())
         .chain(shown.cluster_alerts.iter().map(|e| e.context.as_str()))
         .chain(shown.cluster_watch_mode.keys().map(String::as_str))
+        .chain(shown.watched_clusters.iter().map(|e| e.context.as_str()))
         .chain(added.iter().map(String::as_str))
         .collect();
     contexts.sort_unstable();
@@ -421,6 +448,7 @@ fn row_for(shown: &Settings, clusters: &[KnownCluster], context: &str) -> Overri
         context: context.to_owned(),
         server,
         known: known.is_some(),
+        watch_server: known.and_then(|known| known.watch_server.clone()),
     }
 }
 
@@ -441,6 +469,7 @@ pub enum ThresholdStop {
     Cell(usize, ThresholdMetric),
     Alerts(usize),
     Watch(usize),
+    Keep(usize),
     Reset(usize),
     Add,
     Pick(usize),
@@ -450,9 +479,11 @@ impl ThresholdStop {
     /// The row it belongs to, for a control of a Cluster overrides row.
     pub fn row(self) -> Option<usize> {
         match self {
-            Self::Cell(row, _) | Self::Alerts(row) | Self::Watch(row) | Self::Reset(row) => {
-                Some(row)
-            }
+            Self::Cell(row, _)
+            | Self::Alerts(row)
+            | Self::Watch(row)
+            | Self::Keep(row)
+            | Self::Reset(row) => Some(row),
             Self::Global(_) | Self::Add | Self::Pick(_) => None,
         }
     }
@@ -463,6 +494,7 @@ impl ThresholdStop {
             Self::Cell(_, metric) => Self::Cell(row, metric),
             Self::Alerts(_) => Self::Alerts(row),
             Self::Watch(_) => Self::Watch(row),
+            Self::Keep(_) => Self::Keep(row),
             Self::Reset(_) => Self::Reset(row),
             other => other,
         }
@@ -475,6 +507,7 @@ impl ThresholdStop {
             Self::Cell(row, metric) => format!("settings-override-{row}-{}", metric.key()).into(),
             Self::Alerts(row) => format!("settings-override-{row}-alerts").into(),
             Self::Watch(row) => format!("settings-override-{row}-watch").into(),
+            Self::Keep(row) => format!("settings-override-{row}-keep-watching").into(),
             Self::Reset(row) => format!("settings-override-{row}-reset").into(),
             Self::Add => "settings-override-add".into(),
             Self::Pick(index) => format!("settings-override-pick-{index}").into(),
@@ -502,6 +535,7 @@ pub fn override_stops(layout: OverridesLayout) -> Vec<ThresholdStop> {
         stops.extend([
             ThresholdStop::Alerts(row),
             ThresholdStop::Watch(row),
+            ThresholdStop::Keep(row),
             ThresholdStop::Reset(row),
         ]);
     }
@@ -545,6 +579,8 @@ pub struct ThresholdsPage {
     /// The Add override candidates, scrolled on their own so the one under the keyboard cursor
     /// is in view however many there are.
     pub pick_scroll: ScrollHandle,
+    /// The Keep watching column's consent and notes, beside the draft.
+    pub keep_watching: KeepWatchingDraft,
 }
 
 /// The Thresholds section, as the children of the scrolling content: its heading, then a
@@ -613,6 +649,7 @@ pub fn scroll_index(stop: ThresholdStop, rows: usize) -> usize {
         ThresholdStop::Cell(row, _)
         | ThresholdStop::Alerts(row)
         | ThresholdStop::Watch(row)
+        | ThresholdStop::Keep(row)
         | ThresholdStop::Reset(row) => 1 + row,
         ThresholdStop::Add => 1 + rows,
         ThresholdStop::Pick(_) => 2 + rows,
@@ -630,14 +667,16 @@ pub fn render_overrides(
     shown: &Settings,
     rows: &[OverrideRow],
     candidates: &[String],
+    column: &KeepWatchingColumn,
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let edited = rows.iter().any(|row| row_edited(page, row));
     let mut heading = group(
         "Cluster overrides",
         "Clusters whose warning thresholds, desktop alerts or watch mode differ from the global \
-         settings. An empty threshold shows the global value and follows it. Thresholds and \
-         alerts are bound to the server the context points to now.",
+         settings, or that are kept watched. An empty threshold shows the global value and \
+         follows it. Thresholds and alerts are bound to the server the context points to now. \
+         Reset leaves Keep watching as it is.",
         edited,
         theme,
     )
@@ -658,7 +697,7 @@ pub fn render_overrides(
         items.push(
             div()
                 .max_w(px(TABLE_WIDTH))
-                .child(override_row(page, shown, index, row, theme))
+                .child(override_row(page, shown, index, row, column, theme))
                 .into_any_element(),
         );
     }
@@ -730,6 +769,7 @@ fn override_row(
     shown: &Settings,
     index: usize,
     row: &OverrideRow,
+    column: &KeepWatchingColumn,
     theme: &Theme,
 ) -> impl IntoElement {
     let bound = row.server.is_some();
@@ -818,6 +858,19 @@ fn override_row(
                     })),
             ),
             theme,
+        ))
+        .child(labelled(
+            "Keep watching",
+            keep_watching::cell(
+                page,
+                index,
+                row,
+                row.keep_watching(shown),
+                column,
+                CHOICE_WIDTH,
+                theme,
+            ),
+            theme,
         ));
     let name = if row.known {
         row.context.clone()
@@ -867,6 +920,8 @@ fn override_row(
         )
         .child(controls)
         .children(errors)
+        .children(keep_watching::consent_row(page, index, row, column, theme))
+        .children(keep_watching::note(page, index, row, theme))
 }
 
 /// `control` under its small label.
@@ -890,7 +945,9 @@ const TABLE_WIDTH: f32 = 640.;
 /// Whether anything of `row` waits in the draft.
 fn row_edited(page: &SettingsPage, row: &OverrideRow) -> bool {
     let draft = &page.draft;
-    if draft.is_edited(&Field::ClusterWatchMode(row.context.clone())) {
+    if draft.is_edited(&Field::ClusterWatchMode(row.context.clone()))
+        || draft.is_edited(&Field::KeepWatching(row.context.clone()))
+    {
         return true;
     }
     let Some(pin) = row.pin() else {
@@ -906,7 +963,7 @@ fn row_edited(page: &SettingsPage, row: &OverrideRow) -> bool {
 pub fn holds(field: &Field, overrides: bool) -> bool {
     match field {
         Field::Threshold { cluster, .. } => cluster.is_some() == overrides,
-        Field::ClusterAlerts(_) | Field::ClusterWatchMode(_) => overrides,
+        Field::ClusterAlerts(_) | Field::ClusterWatchMode(_) | Field::KeepWatching(_) => overrides,
         _ => false,
     }
 }
@@ -989,6 +1046,10 @@ pub fn view_state(
     page: &SettingsPage,
     shown: &Settings,
     clusters: &[KnownCluster],
+    views: &std::collections::BTreeMap<
+        flint_core::ClusterId,
+        flint_core::keep_watching::KeepWatchView,
+    >,
 ) -> super::view_state::ThresholdsState {
     use super::view_state::{OverrideRowState, RejectedState, ThresholdsState};
     let rows = override_rows(shown, clusters, &page.thresholds.added);
@@ -1013,6 +1074,19 @@ pub fn view_state(
                     .collect(),
                 alerts: row.alerts(shown).name(),
                 watch_mode: row.watch(shown).name(),
+                keep_watching: row.keep_watching(shown),
+                keep_watching_note: page
+                    .thresholds
+                    .keep_watching
+                    .notes
+                    .get(&row.context)
+                    .cloned(),
+                sign_in_consent: keep_watching::turned_on(&page.draft)
+                    .any(|context| context == row.context)
+                    .then(|| views.get(&row.context))
+                    .flatten()
+                    .filter(|view| keep_watching::needs_consent(view))
+                    .map(|view| page.thresholds.keep_watching.consented(&row.context, view)),
             })
             .collect(),
         rejected: page
@@ -1070,6 +1144,7 @@ mod unit_tests {
         KnownCluster {
             context: context.to_owned(),
             server: server.map(str::to_owned),
+            watch_server: server.map(str::to_owned),
         }
     }
 
@@ -1212,16 +1287,16 @@ mod unit_tests {
             rows: 2,
             candidates: Some(3),
         });
-        assert_eq!(stops.len(), 2 * 10 + 1 + 3);
+        assert_eq!(stops.len(), 2 * 11 + 1 + 3);
         assert_eq!(
             stops[0],
             ThresholdStop::Cell(0, ThresholdMetric::CpuPercent)
         );
         assert_eq!(
-            stops[10],
+            stops[11],
             ThresholdStop::Cell(1, ThresholdMetric::CpuPercent)
         );
-        assert_eq!(stops[20], ThresholdStop::Add);
+        assert_eq!(stops[22], ThresholdStop::Add);
         assert_eq!(global_stops().len(), ThresholdMetric::ALL.len());
         let ids: std::collections::BTreeSet<_> = stops.iter().map(|s| s.id()).collect();
         assert_eq!(ids.len(), stops.len(), "ids are unique");

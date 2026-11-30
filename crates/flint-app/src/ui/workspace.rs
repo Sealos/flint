@@ -3391,7 +3391,12 @@ impl Workspace {
         let overview_notice = dashboard
             .filter(|_| matches!(cluster.state, ConnectionState::Connecting))
             .and_then(|_| {
-                connection_progress::connecting_notice(&cluster, model.active_progress(), theme)
+                connection_progress::connecting_notice(
+                    &cluster,
+                    model.active_progress(),
+                    model.sign_in_waits_for(&cluster.info.name).as_deref(),
+                    theme,
+                )
             });
         let content: AnyElement = match (&self.list, &cluster.state) {
             _ if dashboard.is_some() => div()
@@ -3498,6 +3503,7 @@ impl Workspace {
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
+                model.sign_in_waits_for(&cluster.info.name).as_deref(),
                 theme,
             )),
         };

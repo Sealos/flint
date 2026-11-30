@@ -661,6 +661,12 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
             .map(|request| request.path)
             .collect();
     assert!(tokenless.is_empty(), "sent without a token: {tokenless:?}");
+    // Kept discovery starts at the core group, which no add-on feed asks for: on a token that
+    // is due it sends nothing at all, not even at startup before the quiet period above.
+    assert!(
+        f.b.requests().iter().all(|request| request.path != "/api"),
+        "kept discovery sent a request on a due token"
+    );
     assert!(vouches_for_none(&f));
     assert_eq!(
         f.status().await,
