@@ -140,7 +140,7 @@ impl UsageSource {
         Self::after(subject, telemetry, None)
     }
 
-    /// [`Self::of`], reusing the totals of `previous` when it holds the same readings and pods:
+    /// `Self::of`, reusing the totals of `previous` when it holds the same readings and pods:
     /// an update to something else adds nothing up again.
     pub(in crate::ui) fn after(
         subject: UsageSubject,
