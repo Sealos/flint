@@ -3275,7 +3275,7 @@ async fn show_pods_is_bound_to_the_rows_connection(cx: &mut TestAppContext) {
     // Re-pointed while the menu is open: the entry says so, and the action is refused unread.
     right_click(cx, &t, "web").await;
     pods.answer(cx, &t, listed());
-    assert_eq!(menu_entry(cx, &t, "Show Pods").1, true);
+    assert!(menu_entry(cx, &t, "Show Pods").1);
     repoint_alpha(cx, &t, MOVED);
     let (_, enabled, why) = menu_entry(cx, &t, "Show Pods");
     assert!(!enabled);
@@ -3425,7 +3425,7 @@ async fn cronjob_logs_are_bound_to_the_rows_connection(cx: &mut TestAppContext) 
     let pin = row_pin(cx, &t, "kind-alpha");
     right_click(cx, &t, "nightly").await;
     cx.run_until_parked();
-    assert_eq!(menu_entry(cx, &t, "Logs").1, true);
+    assert!(menu_entry(cx, &t, "Logs").1);
     repoint_alpha(cx, &t, MOVED);
     let (_, enabled, why) = menu_entry(cx, &t, "Logs");
     assert!(!enabled);
@@ -3451,7 +3451,7 @@ async fn cronjob_logs_are_bound_to_the_rows_connection(cx: &mut TestAppContext) 
     right_click(cx, &t, "nightly").await;
     assert_eq!(asked.borrow().len(), lookups + 1, "asked again");
     cx.run_until_parked();
-    assert_eq!(menu_entry(cx, &t, "Logs").1, true);
+    assert!(menu_entry(cx, &t, "Logs").1);
     press(cx, &t, "escape");
 
     // A lookup that never answers fails at its deadline; the next menu asks again.
