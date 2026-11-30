@@ -1,0 +1,251 @@
+//! User paths for the shared Home and set dashboard problem list.
+
+use std::sync::Arc;
+
+use flint_core::problem_list::MAX_PROBLEM_ROWS;
+use flint_core::problems::{
+    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemReason, ProblemSubject, WorkloadKind,
+};
+use flint_core::telemetry::{Availability, ClusterTelemetry};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, TestAppContext, Window, WindowOptions,
+};
+use jiff::Timestamp;
+
+use super::super::super::focus::link_focus;
+use super::super::cluster_card::{self, ClusterCard, ClusterRead};
+use super::{CrossClusterProblems, OpenCrossClusterProblem, OpenObject, registry, row_id};
+
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::from_second(seconds).unwrap()
+}
+
+fn crash(cluster: &str, pod: &str, since: i64, owner: Option<&str>) -> Problem {
+    Problem {
+        id: ProblemId {
+            cluster: cluster.into(),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Container {
+                namespace: "demo".into(),
+                pod: pod.into(),
+                pod_uid: None,
+                container: "app".into(),
+            },
+        },
+        owner: owner.map(|name| ProblemOwner::workload(WorkloadKind::Deployment, name)),
+        owner_known: true,
+        reason: Some(ProblemReason::CrashLoopBackOff),
+        since: Some(at(since)),
+    }
+}
+
+fn card(cluster: &str, problems: Vec<Problem>, settling: Vec<ProblemId>) -> ClusterCard {
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = cluster.into();
+    snapshot.problems = problems.into();
+    snapshot.settling = settling;
+    snapshot.unchecked.clear();
+    cluster_card::card(
+        ClusterRead {
+            cluster: cluster.into(),
+            shown: cluster.into(),
+            tag: None,
+            blocked: None,
+            telemetry: Some(telemetry),
+            server: format!("https://{cluster}"),
+            thresholds: Default::default(),
+        },
+        at(180),
+    )
+}
+
+struct TestDashboard {
+    problems: CrossClusterProblems,
+    focus: FocusHandle,
+    opened: Vec<OpenObject>,
+}
+
+impl Render for TestDashboard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        link_focus(v_flex().id("test-dashboard"), &self.focus)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, action: &OpenCrossClusterProblem, _, _| {
+                this.opened.push(action.object.clone());
+            }))
+            .child(self.problems.render(&self.focus, cx.theme()))
+    }
+}
+
+fn open(
+    cx: &mut TestAppContext,
+    problems: CrossClusterProblems,
+) -> (AnyWindowHandle, Entity<TestDashboard>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        registry::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                TestDashboard {
+                    problems,
+                    focus,
+                    opened: Vec::new(),
+                }
+            })
+        })
+        .unwrap()
+    })
+}
+
+fn example() -> CrossClusterProblems {
+    let west = card("west", vec![crash("west", "solo", 60, None)], vec![]);
+    let east = card(
+        "east",
+        vec![
+            crash("east", "web-1", 100, Some("web")),
+            crash("east", "web-2", 120, Some("web")),
+        ],
+        vec![],
+    );
+    CrossClusterProblems::build([("west", Some(&west)), ("east", Some(&east))], at(180))
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn renders_the_cluster_object_summary_reason_age_and_group_count(cx: &mut TestAppContext) {
+    let problems = example();
+    let state = problems.view_state();
+    let (window, _) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.try_find(row_id(0)).expect("first problem is drawn");
+        let label = row.label().expect("the row has an accessible label");
+        for text in [
+            "east",
+            "Deployment demo/web",
+            state.rows[0].summary,
+            "CrashLoopBackOff",
+            "1m",
+            "2 problems",
+        ] {
+            assert!(label.contains(text), "{label}");
+        }
+        assert!(window.try_find(row_id(1)).is_some());
+    })
+    .unwrap();
+}
+
+// covers UP-128
+#[test]
+fn caps_rows_shows_the_total_and_excludes_settling_problems() {
+    let mut held = crash("east", "settling", 100, None);
+    held.id.kind = ProblemKind::WorkloadShort;
+    held.id.subject = ProblemSubject::Workload {
+        kind: WorkloadKind::StatefulSet,
+        namespace: "demo".into(),
+        name: "settling".into(),
+        uid: None,
+    };
+    assert!(held.hold_down().is_some());
+    let settling = vec![held.id.clone()];
+    let mut east_problems = vec![held];
+    east_problems
+        .extend((0..MAX_PROBLEM_ROWS as i64).map(|n| crash("east", &format!("pod-{n}"), n, None)));
+    let east = card("east", east_problems, settling);
+    let mut warning = crash("west", "new-warning", 170, None);
+    warning.id.kind = ProblemKind::OomKilled;
+    warning.reason = Some(ProblemReason::OomKilled);
+    let west = card("west", vec![warning], vec![]);
+    let state =
+        CrossClusterProblems::build([("east", Some(&east)), ("west", Some(&west))], at(180))
+            .view_state();
+    assert_eq!(state.total, MAX_PROBLEM_ROWS + 1);
+    assert_eq!(state.rows.len(), MAX_PROBLEM_ROWS);
+    assert_eq!(state.status, "Showing 20 of 21 problem rows.");
+    for (rank, row) in state.rows.iter().enumerate() {
+        assert_eq!(
+            row.object,
+            format!("Pod demo/pod-{} (app)", MAX_PROBLEM_ROWS - 1 - rank)
+        );
+    }
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn names_uncovered_clusters_and_qualifies_an_empty_list(cx: &mut TestAppContext) {
+    let east = card("east", vec![], vec![]);
+    let none = CrossClusterProblems::build([("west", None)], at(180));
+    assert_eq!(none.status(), "Problem data is unavailable.");
+    let problems = CrossClusterProblems::build([("east", Some(&east)), ("west", None)], at(180));
+    let (window, _) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let coverage = window.try_find("cross-cluster-problem-coverage").unwrap();
+        assert_eq!(coverage.label(), Some("Not covered: west"));
+        let status = window.try_find("cross-cluster-problem-status").unwrap();
+        assert_eq!(status.label(), Some("No problems found in available data."));
+    })
+    .unwrap();
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn clicks_open_the_object_and_the_group_owner_on_their_pinned_servers(cx: &mut TestAppContext) {
+    let (window, view) = open(cx, example());
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row_id(1), cx);
+        window.click(row_id(0), cx);
+    })
+    .unwrap();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.opened,
+            [
+                OpenObject {
+                    kind: "pods".into(),
+                    namespace: Some("demo".into()),
+                    name: "solo".into(),
+                    cluster: Some("west".into()),
+                    server: Some("https://west".into())
+                },
+                OpenObject {
+                    kind: "Deployment.apps".into(),
+                    namespace: Some("demo".into()),
+                    name: "web".into(),
+                    cluster: Some("east".into()),
+                    server: Some("https://east".into())
+                },
+            ]
+        );
+    });
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn down_and_up_move_between_problem_rows_and_enter_opens(cx: &mut TestAppContext) {
+    let (window, view) = open(cx, example());
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in ["down", "down", "enter", "up", "enter"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.opened
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>(),
+            ["solo", "web"]
+        );
+    });
+}

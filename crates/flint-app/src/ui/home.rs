@@ -22,6 +22,7 @@ use super::cluster_tag::tag_dot;
 use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, ClusterCard, ClusterRead, render_card,
 };
+use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::focus::link_focus;
 use super::keep_watching;
 use super::registry::{self, SelectCluster, ToggleKeepWatching};
@@ -186,8 +187,7 @@ impl HomeCard {
     }
 }
 
-/// The cards of `reads`, in their order. Runs off the UI thread; the objects behind the counts
-/// are dropped here.
+/// The cards of `reads`, in their order. Runs off the UI thread.
 pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
     reads
         .into_iter()
@@ -242,6 +242,7 @@ pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
     pub unwatched: Vec<HomeRow>,
+    pub problems: CrossClusterProblems,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -514,6 +515,7 @@ pub(super) fn render(
                 ),
         );
     }
+    content = content.child(view.problems.render(scope, theme));
     if !view.unwatched.is_empty() {
         content = content.child(
             v_flex()

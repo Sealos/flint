@@ -10,6 +10,8 @@
 
 use std::rc::Rc;
 
+use flint_core::SlotBinding;
+use flint_core::handle::ReadPin;
 use flint_core::keep_watching::KeepWatching;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,12 +20,17 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::super::dashboard::FeedId;
-use super::super::dashboard::cluster_card::{CardActions, CardTarget, ClusterRead};
+use super::super::dashboard::cluster_card::{
+    CardActions, CardTarget, ClusterRead, unreadable_state,
+};
+use super::super::dashboard::cross_cluster::CrossClusterProblems;
 use super::super::dashboard::set::AGE_OUT_INTERVAL;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
-use super::super::registry::{self, OpenHome, SelectCluster};
+use super::super::registry::{
+    self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
+};
 use super::Workspace;
 
 /// What the main area shows, as far as the home screen gives way to a change of it: another
@@ -45,6 +52,7 @@ pub(in crate::ui) struct HomePage {
     opened_over: Option<MainKey>,
     /// The cards last read, in sidebar order.
     cards: Vec<HomeCard>,
+    problems: CrossClusterProblems,
     /// The watched clusters and states those cards were read for.
     built_for: Vec<(String, KeepWatching)>,
     /// No feed changed since the cards were read.
@@ -56,6 +64,8 @@ pub(in crate::ui) struct HomePage {
     pub(in crate::ui) sign_in_error: Option<String>,
     _read: Option<Task<()>>,
     _watch: Vec<Task<()>>,
+    pub(super) opening_problem: Option<(OpenObject, SlotBinding)>,
+    _activate_problem: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -93,6 +103,7 @@ impl Workspace {
 
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.opening_problem = None;
         self.home.open = true;
         self.home.opened_over = Some(self.main_key());
         // Out of a list or detail now hidden, onto the home screen, so keys reach the workspace
@@ -172,7 +183,8 @@ impl Workspace {
                         telemetry: blocked
                             .is_none()
                             .then(|| model.core().telemetry(cluster))
-                            .flatten(),
+                            .flatten()
+                            .filter(|telemetry| telemetry.generation == summary.generation),
                         blocked,
                         thresholds: model.settings.thresholds_for(cluster, server.as_deref()),
                         server: server.unwrap_or_default(),
@@ -200,9 +212,17 @@ impl Workspace {
         self.home.dirty = false;
         self.home.current = true;
         self.home.built_for = watched;
-        let job = cx.background_spawn(async move { home::build(reads, Timestamp::now()) });
+        let job = cx.background_spawn(async move {
+            let now = Timestamp::now();
+            let cards = home::build(reads, now);
+            let problems = CrossClusterProblems::build(
+                cards.iter().map(|card| (card.cluster(), Some(&card.card))),
+                now,
+            );
+            (cards, problems)
+        });
         self.home._read = Some(cx.spawn(async move |this, cx| {
-            let cards = job.await;
+            let (cards, problems) = job.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.home.reading = false;
                 // Read from a feed that has since been replaced or stopped: read again.
@@ -211,6 +231,7 @@ impl Workspace {
                     .any(|card| !ws.feed_still_runs(card.cluster(), card.card.feed.as_ref(), cx));
                 if !stale {
                     ws.home.cards = cards;
+                    ws.home.problems = problems;
                 }
                 if std::mem::take(&mut ws.home.dirty) || stale {
                     ws.refresh_home(cx);
@@ -228,7 +249,12 @@ impl Workspace {
                 .read(cx)
                 .core()
                 .telemetry(cluster)
-                .is_some_and(|telemetry| FeedId::of(&telemetry) == *feed)
+                .is_some_and(|telemetry| {
+                    self.cluster_summary(cluster, cx)
+                        .is_some_and(|summary| summary.generation == telemetry.generation)
+                        && unreadable_state(&telemetry.snapshot.availability).is_none()
+                        && FeedId::of(&telemetry) == *feed
+                })
         })
     }
 
@@ -248,29 +274,47 @@ impl Workspace {
         let settings_ok = model.settings_error.is_none();
         let active = model.active_cluster().map(|c| c.info.name.as_str());
         let in_set = |cluster: &str| self.sets.has_member(Some(cluster));
+        let watched: Vec<_> = plan
+            .watched
+            .into_iter()
+            .map(|(cluster, status)| {
+                let server = self
+                    .cluster_summary(&cluster, cx)
+                    .and_then(|summary| summary.info.server.as_deref());
+                let sign_in = home::card_sign_in(
+                    &cluster,
+                    model.keep_watching(&cluster),
+                    server,
+                    active == Some(cluster.as_str()) || in_set(&cluster),
+                );
+                WatchedCard {
+                    card: self.home_card(&cluster, status, cx),
+                    shown: names.exact(&cluster),
+                    cluster,
+                    status,
+                    sign_in,
+                }
+            })
+            .collect();
+        let problems = if watched.len() == self.home.cards.len()
+            && watched.iter().all(|watched| watched.card.is_some())
+        {
+            self.home.problems.clone()
+        } else {
+            // A card disappeared or a newly watched cluster has not been read yet.
+            CrossClusterProblems::build(
+                watched.iter().map(|watched| {
+                    (
+                        watched.cluster.as_str(),
+                        watched.card.map(|home| &home.card),
+                    )
+                }),
+                Timestamp::now(),
+            )
+        };
         HomeView {
-            watched: plan
-                .watched
-                .into_iter()
-                .map(|(cluster, status)| {
-                    let server = self
-                        .cluster_summary(&cluster, cx)
-                        .and_then(|summary| summary.info.server.as_deref());
-                    let sign_in = home::card_sign_in(
-                        &cluster,
-                        model.keep_watching(&cluster),
-                        server,
-                        active == Some(cluster.as_str()) || in_set(&cluster),
-                    );
-                    WatchedCard {
-                        card: self.home_card(&cluster, status, cx),
-                        shown: names.exact(&cluster),
-                        cluster,
-                        status,
-                        sign_in,
-                    }
-                })
-                .collect(),
+            watched,
+            problems,
             error: self.home.sign_in_error.clone(),
             unwatched: plan
                 .unwatched
@@ -285,6 +329,133 @@ impl Workspace {
                 })
                 .collect(),
         }
+    }
+
+    /// A row can only open while the dashboard still shows data from its cluster and server.
+    pub(super) fn check_cross_cluster_problem(
+        &self,
+        action: &OpenCrossClusterProblem,
+        cx: &App,
+    ) -> Result<(ReadPin, SlotBinding), ActionError> {
+        let refused = || {
+            ActionError::rejected::<OpenCrossClusterProblem>(
+                "this problem is no longer on the dashboard",
+            )
+        };
+        let cluster = action.object.cluster.as_deref().ok_or_else(refused)?;
+        let summary = self.cluster_summary(cluster, cx).ok_or_else(refused)?;
+        if summary.paused
+            || summary.info.server.is_none()
+            || summary.info.server != action.object.server
+        {
+            return Err(refused());
+        }
+        let shown = if self.home_shown(cx) {
+            self.home_view(cx).problems.contains(action)
+        } else if let Some(view) = self.set_dashboard() {
+            self.card_is_current(&view, cluster, cx)
+                && view.read(cx).model.problems.contains(action)
+        } else {
+            false
+        };
+        if !shown {
+            return Err(refused());
+        }
+        Ok((summary.read_pin(), summary.slot_binding()))
+    }
+
+    pub(super) fn open_cross_cluster_problem(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((pin, slot)) = self.check_cross_cluster_problem(action, cx) else {
+            return;
+        };
+        let again = action.clone();
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            ws.open_cross_cluster_problem(&again, window, cx);
+        }) {
+            return;
+        }
+        let again = action.clone();
+        if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+            ws.open_cross_cluster_problem(&again, window, cx);
+        }) {
+            return;
+        }
+        let object = action.object.clone();
+        let cluster = object.cluster.clone().expect("checked above");
+        self.home.opening_problem = Some((object, slot));
+        if self.finish_cross_cluster_problem(false, window, cx) {
+            return;
+        }
+        let answer = self.model.update(cx, |model, _| {
+            model.activate_pinned(&cluster, pin, slot.generation)
+        });
+        self.home._activate_problem = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = answer.await {
+                let _ = this.update_in(cx, |ws, _, cx| {
+                    if ws.home.opening_problem.take().is_some() {
+                        tracing::warn!(?error, "problem's cluster could not be selected");
+                        ws.refuse(
+                            "The problem's cluster could not be selected.".to_owned(),
+                            cx,
+                        );
+                    }
+                });
+            }
+        }));
+    }
+
+    /// Wait for the pinned activation and discovery, then use the single-cluster row handler.
+    pub(super) fn finish_cross_cluster_problem(
+        &mut self,
+        moved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((object, slot)) = self.home.opening_problem.as_ref() else {
+            return false;
+        };
+        let cluster = object
+            .cluster
+            .as_deref()
+            .expect("a problem row names its cluster");
+        let current = self.cluster_summary(cluster, cx).is_some_and(|summary| {
+            !summary.paused
+                && summary.slot_binding() == *slot
+                && summary.info.server == object.server
+        });
+        let active = self.cluster.as_deref() == Some(cluster);
+        if !current || (moved && !active) {
+            self.home.opening_problem = None;
+            return false;
+        }
+        if !active
+            || self
+                .model
+                .read(cx)
+                .discovered(cluster)
+                .is_none_or(|found| found.discovery.is_none())
+        {
+            return false;
+        }
+        let (object, _) = self.home.opening_problem.take().expect("checked above");
+        if let Err(error) = self.check_open_object(&object, cx) {
+            self.refuse(error.for_person(), cx);
+            return true;
+        }
+        self.sidebar_cursor = object.cluster.clone();
+        self.leave_home();
+        self.list_in_front = false;
+        if self.sets.is_open() {
+            self.close_list(cx);
+        }
+        self.open_object(&object, window, cx);
+        cx.notify();
+        true
     }
 
     /// For a click on a card's Sign in alone ([`home::CardSignIn`]): runs the cluster's sign-in
@@ -370,6 +541,7 @@ impl Workspace {
         use super::super::view_state::{HomeCardState, HomeRowState, Main};
         let view = self.home_view(cx);
         Main::Home {
+            problems: view.problems.view_state(),
             watched: view
                 .watched
                 .iter()

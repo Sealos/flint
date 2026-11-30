@@ -45,18 +45,18 @@ use super::super::registry::{
     DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown, ExtendSelectionUp, FocusFilter,
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
     Guards, Hide, HideFromAi, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, NextMatch, NextTab,
-    OnView, OpenContainerLogs, OpenContainerShell, OpenHome, OpenLogs, OpenObject,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
-    PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection,
-    ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
-    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster,
-    SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine,
-    SelectRow, SelectText, SetDockHeight, SetLogContext, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs,
+    OpenObject, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName,
+    PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell,
+    RetryConnection, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
+    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
+    SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
+    ToggleSources, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
     WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
@@ -122,6 +122,7 @@ impl Workspace {
         })
         .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
         .bind::<OpenObject>(Self::open_object)
+        .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
         .bind::<BackToList>(Self::back_to_list)
@@ -350,6 +351,10 @@ impl Workspace {
             .add::<OpenObject>(
                 |ws, _| ws.cluster.is_some(),
                 |ws, a, cx| ws.check_open_object(a, cx),
+            )
+            .add::<OpenCrossClusterProblem>(
+                |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),
+                |ws, action, cx| ws.check_cross_cluster_problem(action, cx).map(drop),
             )
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
@@ -1211,6 +1216,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home.opening_problem = None;
         match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
             Ok(()) => {
                 // Only a move that closes the pane: a set's member keeps it open.

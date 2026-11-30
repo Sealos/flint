@@ -85,13 +85,14 @@ async fn launch_shows_home_with_every_cluster_listed(cx: &mut TestAppContext) {
     );
     render(cx, &t);
     let s = state(cx, &t);
-    assert_eq!(
-        s.main,
-        Main::Home {
-            watched: vec![],
-            unwatched: vec![row("kind-alpha", true), row("kind-beta", true)],
-        }
-    );
+    let Main::Home {
+        watched, unwatched, ..
+    } = s.main
+    else {
+        panic!("not the home screen");
+    };
+    assert!(watched.is_empty());
+    assert_eq!(unwatched, [row("kind-alpha", true), row("kind-beta", true)]);
     assert_eq!(s.active_cluster, None);
     assert!(shown(cx, &t, "home"));
     assert!(shown(cx, &t, "home-no-watched"));
@@ -123,10 +124,16 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
         ],
     );
     render(cx, &t);
-    let Main::Home { watched, unwatched } = state(cx, &t).main else {
+    let Main::Home {
+        watched,
+        unwatched,
+        problems,
+    } = state(cx, &t).main
+    else {
         panic!("not the home screen");
     };
     assert_eq!(unwatched, [row("kind-alpha", true)]);
+    assert_eq!(problems.not_covered, ["kind-beta"]);
     assert_eq!(watched.len(), 1);
     let HomeCardState {
         cluster, status, ..

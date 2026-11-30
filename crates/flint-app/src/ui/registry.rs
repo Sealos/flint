@@ -653,6 +653,16 @@ pub struct OpenObject {
     pub server: Option<String>,
 }
 
+/// Open a problem drawn on Home or the set dashboard, selecting its cluster if needed.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(transparent)]
+pub struct OpenCrossClusterProblem {
+    pub object: OpenObject,
+    #[serde(skip)]
+    pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
+}
+
 /// Open or close a navigation section, by its title.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -3030,6 +3040,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<OpenObject>(
             "Open Object…",
             "Open a kind's list with one of its objects selected and its details shown.",
+            OBJECT,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenCrossClusterProblem>(
+            "Open Dashboard Problem…",
+            "Open the object of a problem on Home or the set dashboard.",
             OBJECT,
         )
         .of(C::View, S::Workspace)

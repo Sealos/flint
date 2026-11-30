@@ -119,6 +119,7 @@ pub struct SetDashboardModel {
     pub totals: Vec<TotalTile>,
     /// Names the members a total lacks.
     pub partial: Option<String>,
+    pub problems: super::cross_cluster::CrossClusterProblems,
 }
 
 impl SetDashboardModel {
@@ -162,6 +163,10 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
         )
     });
     SetDashboardModel {
+        problems: super::cross_cluster::CrossClusterProblems::build(
+            cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
+            Timestamp::now(),
+        ),
         cards,
         totals,
         partial,
@@ -423,6 +428,7 @@ impl Render for SetDashboardView {
                     )
                     .test_support(),
             )
+            .child(self.model.problems.render(focus, theme))
             .test_support()
     }
 }

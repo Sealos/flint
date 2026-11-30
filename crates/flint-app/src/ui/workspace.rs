@@ -1249,7 +1249,8 @@ impl Workspace {
             None => self.server_moves.clear(),
         }
         let generation = model.active_cluster().map(|c| c.generation);
-        let cluster_changed = active != self.cluster || generation != self.generation;
+        let moved = active != self.cluster;
+        let cluster_changed = moved || generation != self.generation;
         if cluster_changed {
             self.generation = generation;
             // Switching clusters closes the old cluster's views; dropping the list drops its
@@ -1302,6 +1303,9 @@ impl Workspace {
         self.refresh_set_kinds(cx);
         // An open switcher follows the active cluster and its discovery.
         self.refresh_switcher(cx);
+        if self.finish_cross_cluster_problem(moved, window, cx) {
+            return;
+        }
         let (Some(cluster), Some(discovery)) = (active, discovered.discovery) else {
             if discovered.error.is_some() {
                 self.open_overview_without_discovery(window, cx);

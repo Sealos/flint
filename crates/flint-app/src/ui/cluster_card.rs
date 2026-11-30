@@ -3,17 +3,20 @@
 //! watched cluster.
 //!
 //! A card is built from a cluster's telemetry feed alone ([`ClusterRead`] to [`ClusterCard`]) and
-//! assumes no cluster set. It keeps counts and sparklines, never the objects behind them. Clicks
+//! assumes no cluster set. It keeps the problems behind its counts for the shared problem list. Clicks
 //! are not dispatched here: the caller passes [`CardActions`] that name the action for each [`CardTarget`]
 //! clicked.
 
 // module-tests: set_dashboard_tests.rs
 
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
 use flint_core::metrics_trend::{TrendResource, TrendScope};
+use flint_core::problems::{Problem, ProblemKind};
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, ClusterTelemetry, MetricsCheck};
 use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
@@ -141,6 +144,9 @@ pub struct ClusterCard {
     pub short_kinds: Vec<&'static str>,
     /// The feed these values came from: a click is refused once another is running.
     pub feed: Option<FeedId>,
+    /// Current problems after settling, from the same snapshot as the counts.
+    pub problems: Option<Arc<[Problem]>>,
+    pub server: String,
 }
 
 impl ClusterCard {
@@ -175,6 +181,7 @@ impl ClusterCard {
         self.metrics_notice = None;
         self.short_kinds.clear();
         self.feed = None;
+        self.problems = None;
     }
 }
 
@@ -253,7 +260,7 @@ fn short_kinds(lists: &ProblemLists) -> Vec<&'static str> {
         })
 }
 
-/// One cluster's card. The objects behind its counts are dropped here.
+/// One cluster's card and its current problems.
 pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
     let telemetry = member
         .telemetry
@@ -340,6 +347,25 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
             Vec::new()
         },
         feed: usable.map(FeedId::of),
+        problems: usable
+            .map(|telemetry| &telemetry.snapshot)
+            .filter(|snapshot| {
+                !snapshot.problems.is_empty() || snapshot.unchecked.len() < ProblemKind::ALL.len()
+            })
+            .map(|snapshot| {
+                if snapshot.settling.is_empty() {
+                    Arc::clone(&snapshot.problems)
+                } else {
+                    let settling: HashSet<_> = snapshot.settling.iter().collect();
+                    snapshot
+                        .problems
+                        .iter()
+                        .filter(|problem| !settling.contains(&problem.id))
+                        .cloned()
+                        .collect()
+                }
+            }),
+        server: member.server,
         cluster: member.cluster,
         shown: member.shown,
         tag: member.tag,
