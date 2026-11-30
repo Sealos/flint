@@ -69,7 +69,8 @@ pub(super) async fn run(
 #[derive(Default)]
 pub(super) struct PassMemory {
     summariser: ProblemSummariser,
-    scalers: ScalerHistory,
+    /// One per autoscaler, by [`Scaler::index`].
+    scalers: [ScalerHistory; Scaler::ALL.len()],
 }
 
 /// One pass over the objects held.
@@ -106,14 +107,25 @@ fn evaluate(
     extend(&mut problems, stores.daemon_sets.current(), |d| {
         classifier.daemon_set(d)
     });
-    if let Some(hpas) = stores.hpas.current() {
-        let found = classifier.hpas(hpas, &problems, &mut memory.scalers);
-        problems.extend(found);
-    }
+    let hpas = stores.hpas.current();
+    let [hpa_history, keda_history] = &mut memory.scalers;
+    let found = hpas.map_or_else(Vec::new, |hpas| {
+        classifier.hpas(hpas, &problems, hpa_history)
+    });
+    let scaled_objects = stores.scaled_objects.current();
+    let found = classifier.keda(
+        scaled_objects,
+        hpas.unwrap_or_default(),
+        found,
+        keda_history,
+    );
+    problems.extend(found);
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
-    let unchecked_categories = unchecked_categories(&current);
+    // An optional kind the cluster does not serve.
+    let absent = |kind: WatchedKind| kinds[kind as usize].1.known(kind) && !current(kind);
+    let unchecked_categories = unchecked_categories(&current, &absent);
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
         .filter(|kind| unchecked_categories.contains(&ProblemCategory::of_kind(*kind)))
@@ -141,6 +153,7 @@ fn evaluate(
     checked.record(WatchedKind::StatefulSets, stores.stateful_sets.current());
     checked.record(WatchedKind::DaemonSets, stores.daemon_sets.current());
     checked.record(WatchedKind::HorizontalPodAutoscalers, stores.hpas.current());
+    checked.record(WatchedKind::ScaledObjects, stores.scaled_objects.current());
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -175,7 +188,10 @@ fn extend<K>(
 /// The categories this pass cannot count. Warning events and pending claims are not watched. A
 /// category with several kinds behind it is known only when all of them are. ReplicaSets decide
 /// who owns a pod, not whether it fails, so they do not affect any count.
-fn unchecked_categories(current: &dyn Fn(WatchedKind) -> bool) -> Vec<ProblemCategory> {
+fn unchecked_categories(
+    current: &dyn Fn(WatchedKind) -> bool,
+    absent: &dyn Fn(WatchedKind) -> bool,
+) -> Vec<ProblemCategory> {
     let mut unchecked = vec![
         ProblemCategory::WarningEvents,
         ProblemCategory::PendingClaims,
@@ -195,20 +211,34 @@ fn unchecked_categories(current: &dyn Fn(WatchedKind) -> bool) -> Vec<ProblemCat
     unchecked.extend(
         Scaler::ALL
             .into_iter()
-            .filter(|scaler| !current(scaler_kind(*scaler)))
+            .filter(|scaler| !scaler_known(*scaler, current, absent))
             .map(ProblemCategory::of_scaler),
     );
     unchecked
 }
 
-/// The kind an autoscaler's problems are read from.
-const fn scaler_kind(scaler: Scaler) -> WatchedKind {
+/// Whether an autoscaler's problems are known. A ScaledObject's are its own and its HPA's, and
+/// a cluster that does not serve ScaledObjects has none.
+fn scaler_known(
+    scaler: Scaler,
+    current: &dyn Fn(WatchedKind) -> bool,
+    absent: &dyn Fn(WatchedKind) -> bool,
+) -> bool {
+    let hpas = current(WatchedKind::HorizontalPodAutoscalers);
     match scaler {
-        Scaler::Hpa => WatchedKind::HorizontalPodAutoscalers,
+        Scaler::Hpa => hpas,
+        Scaler::Keda => {
+            absent(WatchedKind::ScaledObjects) || (current(WatchedKind::ScaledObjects) && hpas)
+        }
     }
 }
 
 fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
+    // An optional kind the cluster does not serve has nothing to check.
+    let kinds: Vec<_> = kinds
+        .iter()
+        .filter(|(kind, check)| *check == KindCheck::Current || !check.known(*kind))
+        .collect();
     let is = |check: fn(&KindCheck) -> bool| kinds.iter().any(|(_, k)| check(k));
     if kinds.iter().all(|(_, k)| *k == KindCheck::Current) {
         Availability::Checked
@@ -217,12 +247,14 @@ fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
     } else if is(|k| *k == KindCheck::Starting) {
         Availability::Starting
     } else {
-        Availability::CannotBeChecked(first_failure(kinds))
+        Availability::CannotBeChecked(first_failure(kinds.into_iter()))
     }
 }
 
-fn first_failure(kinds: &[(WatchedKind, KindCheck)]) -> Option<CheckFailure> {
-    kinds.iter().find_map(|(_, check)| match check {
+fn first_failure<'a>(
+    mut kinds: impl Iterator<Item = &'a (WatchedKind, KindCheck)>,
+) -> Option<CheckFailure> {
+    kinds.find_map(|(_, check)| match check {
         KindCheck::Failed(failure) => Some(failure.clone()),
         _ => None,
     })
@@ -260,6 +292,7 @@ mod tests {
         stores.daemon_sets.check = KindCheck::Current;
         stores.replica_sets.check = KindCheck::Current;
         stores.hpas.check = KindCheck::Current;
+        stores.scaled_objects.check = KindCheck::Current;
         stores
     }
 
@@ -501,7 +534,110 @@ mod tests {
             [
                 ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
                 ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
             ]
+        );
+    }
+
+    #[test]
+    fn a_forbidden_scaled_object_read_is_not_checked_and_never_healthy() {
+        let mut stores = all_current();
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Partial);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(0));
+        assert_eq!(
+            snapshot.unchecked,
+            [
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+            ]
+        );
+    }
+
+    // Without KEDA there is nothing to check: the cluster is fully checked, and the count is a
+    // zero that dashboards hide, even where HPAs cannot be read.
+    #[test]
+    fn a_cluster_without_keda_has_a_known_zero_keda_count() {
+        let mut stores = all_current();
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::NotServed));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Checked);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+        assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), None);
+
+        // A kind every cluster serves is never excused.
+        let mut stores = all_current();
+        stores.jobs.invalidate(failure(FailureCause::NotServed));
+        assert_eq!(pass(&stores).availability, Availability::Partial);
+    }
+
+    #[test]
+    fn hpa_and_keda_problems_are_counted_apart() {
+        let condition = |type_: &str, status: &str, reason: &str| {
+            serde_json::json!({"type": type_, "status": status, "reason": reason,
+                               "lastTransitionTime": (now() - jiff::SignedDuration::from_secs(3600)).to_string()})
+        };
+        let hpa = |name: &str, owner: Option<&str>| {
+            let owners: Vec<serde_json::Value> = owner
+                .into_iter()
+                .map(|owner| {
+                    serde_json::json!({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                                       "name": owner, "uid": format!("so-{owner}"),
+                                       "controller": true})
+                })
+                .collect();
+            let hpa: HorizontalPodAutoscaler = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "namespace": "ns", "uid": format!("uid-{name}"),
+                             "ownerReferences": owners},
+                "spec": {"minReplicas": 1, "maxReplicas": 4,
+                         "scaleTargetRef": {"kind": "Deployment", "name": name}},
+                "status": {"desiredReplicas": 4,
+                           "conditions": [condition("ScalingLimited", "True", "TooManyReplicas")]},
+            }))
+            .unwrap();
+            (hpa, ())
+        };
+        let scaled = |name: &str, conditions: serde_json::Value| {
+            let scaled: crate::problems::ScaledObject = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "namespace": "ns", "uid": format!("so-{name}")},
+                "status": {"conditions": conditions},
+            }))
+            .unwrap();
+            (scaled, ())
+        };
+        let mut stores = all_current();
+        stores
+            .hpas
+            .replace(vec![hpa("plain", None), hpa("keda-hpa-full", Some("full"))]);
+        stores.scaled_objects.replace(vec![
+            scaled(
+                "full",
+                serde_json::json!([condition("Ready", "True", "ScaledObjectReady")]),
+            ),
+            scaled(
+                "paused",
+                serde_json::json!([condition("Paused", "True", "ScaledObjectPaused")]),
+            ),
+        ]);
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(1));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(1));
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::ScaledObjects, "so-paused")
         );
     }
 
@@ -573,7 +709,8 @@ mod tests {
         stores.stateful_sets.invalidate(login.clone());
         stores.daemon_sets.invalidate(login.clone());
         stores.replica_sets.invalidate(login.clone());
-        stores.hpas.invalidate(login);
+        stores.hpas.invalidate(login.clone());
+        stores.scaled_objects.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);

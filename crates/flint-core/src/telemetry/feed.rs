@@ -118,8 +118,14 @@ impl KindFeed {
                     continue;
                 }
                 Err(ListEnd::Failed(failure)) => {
+                    // A kind the cluster does not serve stays so for long: an add-on not installed.
+                    let wait = if failure.cause == FailureCause::NotServed {
+                        max
+                    } else {
+                        backoff.next()
+                    };
                     self.invalidate::<K>(KindCheck::Failed(failure));
-                    tokio::time::sleep(backoff.next()).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             };

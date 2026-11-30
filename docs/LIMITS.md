@@ -7,7 +7,7 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 - **Up to 32 clusters, with no total memory limit.** Flint refuses a 33rd cluster. Each watched kind is capped at
   50,000 objects per cluster, and a kind over its cap is reported as too large rather than counted in part. There is
   no cap on memory across clusters. At 32 clusters the worst case is about 17.6 million cached entries (32 clusters
-  by 12 sources by 50,000 entries: the eight watched kinds, warning events, pending claims and the two usage reads).
+  by 13 sources by 50,000 entries: the nine watched kinds, warning events, pending claims and the two usage reads).
 - **CPU and memory history is kept in memory only, per cluster.** It starts empty after Flint restarts, and a cluster
   that is neither selected, in the open set nor kept watching drops it. Each cluster has its own history, capped at
   500 nodes, so there is no cap across clusters. The worst case for one cluster with every series full is about
@@ -26,7 +26,7 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 
 - **Alerts can fire for Pending pods.** A pod that stays Pending for over five minutes counts as a problem, like in the
   dashboard.
-- **On view still watches the eight problem kinds.** The selected cluster and open set members run the problem feed
+- **On view still watches the nine problem kinds.** The selected cluster and open set members run the problem feed
   in either watch mode, under the same per-kind cap of 50,000 objects. A member whose sign-in runs a program runs it
   in the background only with keep-watching consent.
 - **A confirmation that is open when its row is hidden can still proceed.** Hiding the row (a filter, a search) does

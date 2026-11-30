@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the eight kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the nine kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,8 +10,10 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the eight kinds, reads node metrics and asks once for the
-//! server version, nothing else.
+//! none to give. It lists and watches the nine kinds, reads node metrics and asks once for the
+//! server version, nothing else. A cluster that does not serve KEDA's ScaledObjects answers
+//! their list with not found: it is listed again only after the longest backoff, and never
+//! watched.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -117,11 +119,13 @@ pub enum WatchedKind {
     DaemonSets,
     ReplicaSets,
     HorizontalPodAutoscalers,
+    /// KEDA's, on a cluster that serves them.
+    ScaledObjects,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -130,7 +134,25 @@ impl WatchedKind {
         Self::DaemonSets,
         Self::ReplicaSets,
         Self::HorizontalPodAutoscalers,
+        Self::ScaledObjects,
     ];
+
+    /// Whether a cluster may lack it: it comes from an add-on whose CRD is not installed
+    /// everywhere. Not served, it holds no objects, so nothing is unchecked for want of it.
+    pub const fn optional(self) -> bool {
+        matches!(self, Self::ScaledObjects)
+    }
+}
+
+impl KindCheck {
+    /// Whether the objects of `kind` are known: current, or an optional kind not served.
+    pub fn known(&self, kind: WatchedKind) -> bool {
+        match self {
+            Self::Current => true,
+            Self::Failed(failure) => kind.optional() && failure.cause == FailureCause::NotServed,
+            Self::Starting | Self::TooLarge => false,
+        }
+    }
 }
 
 /// Why a kind could not be read.
@@ -453,7 +475,8 @@ impl Telemetry {
         tasks.spawn(kind.clone().run::<StatefulSet>());
         tasks.spawn(kind.clone().run::<DaemonSet>());
         tasks.spawn(kind.clone().run::<ReplicaSet>());
-        tasks.spawn(kind.run::<HorizontalPodAutoscaler>());
+        tasks.spawn(kind.clone().run::<HorizontalPodAutoscaler>());
+        tasks.spawn(kind.run::<crate::problems::ScaledObject>());
         tasks.spawn(read_version(
             client.clone(),
             requests.clone(),
