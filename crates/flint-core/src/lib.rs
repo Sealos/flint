@@ -27,6 +27,7 @@ pub mod display;
 pub mod env_path;
 pub mod events;
 pub mod exec;
+pub mod external_secrets;
 pub mod fleet;
 pub mod gitops;
 pub mod handle;
