@@ -459,6 +459,7 @@ fn run_scenarios(cases: Vec<(&str, AlertConfig, Vec<Step>)>) {
                 Partial(problems, unchecked) => ClusterSnapshot::Available {
                     problems,
                     unchecked,
+                    unverified: &[],
                 },
                 Down => ClusterSnapshot::Unavailable,
             };
@@ -794,6 +795,7 @@ fn a_pass_that_verified_nothing_is_not_a_recovery() {
             ClusterSnapshot::Available {
                 problems: &[],
                 unchecked: &ALL_KINDS,
+                unverified: &[],
             },
         )
         .unwrap();
@@ -1481,6 +1483,7 @@ fn an_outage_of_one_kind_does_not_resend_its_overflow() {
     let outage = ClusterSnapshot::Available {
         problems: &[],
         unchecked: &[ProblemKind::JobFailed],
+        unverified: &[],
     };
     assert!(
         engine
@@ -1524,6 +1527,7 @@ fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
                 ClusterSnapshot::Available {
                     problems,
                     unchecked: &[],
+                    unverified: &[],
                 },
             )
             .unwrap()
@@ -1573,4 +1577,64 @@ fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
         observe(&mut engine, 14, &[namespaced]).as_slice(),
         [AlertEvent::Raised(alert)] if alert.affected == 3
     ));
+}
+
+// covers UP-141
+#[test]
+fn up_141_an_unverified_target_holds_only_its_own_alert() {
+    use crate::external_secrets::Subject;
+    use crate::problems::ExternalSecretsIssue;
+
+    let cluster = cluster();
+    let mut engine = AlertEngine::new(config());
+    let subject = |name: &str| Subject {
+        kind: EsKind::ExternalSecret,
+        namespace: Some("demo".into()),
+        name: name.into(),
+        uid: None,
+    };
+    let missing = |name: &str| {
+        observation(
+            ProblemKind::ExternalSecrets(
+                EsKind::ExternalSecret,
+                ExternalSecretsIssue::TargetMissing,
+            ),
+            ProblemSubject::ExternalSecrets(subject(name)),
+            None,
+        )
+    };
+    let observe =
+        |engine: &mut AlertEngine, minute, problems: &[Problem], unverified: &[AlertKey]| {
+            engine
+                .observe(
+                    &cluster,
+                    at(minute),
+                    ClusterSnapshot::Available {
+                        problems,
+                        unchecked: &[],
+                        unverified,
+                    },
+                )
+                .unwrap()
+        };
+    assert!(observe(&mut engine, 0, &[], &[]).is_empty());
+    let (a, b, c) = (missing("a"), missing("b"), missing("c"));
+    assert_eq!(
+        observe(&mut engine, 1, &[a.clone(), b.clone()], &[]).len(),
+        2
+    );
+
+    // B's target cannot be read: A keeps its alert, and C, confirmed missing, raises.
+    let unverified = [AlertKey::external_secret_target(&subject("b"))];
+    let raised = observe(&mut engine, 2, &[a.clone(), c.clone()], &unverified);
+    assert!(matches!(raised.as_slice(), [AlertEvent::Raised(_)]));
+    // However long B stays unverified, its alert neither resolves nor repeats.
+    assert!(observe(&mut engine, 30, &[a.clone(), c.clone()], &unverified).is_empty());
+    assert_eq!(engine.open(&cluster).len(), 3);
+
+    // A recovers while B is still unverified: only A resolves.
+    assert!(observe(&mut engine, 31, std::slice::from_ref(&c), &unverified).is_empty());
+    let resolved = observe(&mut engine, 50, &[c], &unverified);
+    assert!(matches!(resolved.as_slice(), [AlertEvent::Resolved(_)]));
+    assert_eq!(engine.open(&cluster).len(), 2);
 }

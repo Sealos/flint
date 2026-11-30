@@ -586,6 +586,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
         problems: Arc::from([]),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),

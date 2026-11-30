@@ -14,11 +14,12 @@ use super::{
     Availability, CheckFailure, KindCheck, MetricsCheck, Shared, TelemetrySnapshot,
     TelemetryTiming, VersionCheck, WatchedKind,
 };
+use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::external_secrets::{EsKind, health::needs_target_check};
 use crate::problems::{
-    Classifier, ExternalSecretsIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex,
-    ReplicaSetRead, Scaler, ScalerHistory,
+    Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
+    ScalerHistory,
 };
 use crate::rollout::rollouts_of;
 
@@ -132,7 +133,8 @@ fn evaluate(
         problems.extend(classifier.node_claims(claims, claim_history));
     }
 
-    let (external_secrets, targets_unchecked) = stores.external_secrets_inventory(now);
+    let (external_secrets, unverified_targets) = stores.external_secrets_inventory(now);
+    let targets_unchecked = !unverified_targets.is_empty();
     let (found, grouped_external_secrets) = classifier.external_secrets(&external_secrets);
     problems.extend(found);
 
@@ -155,10 +157,9 @@ fn evaluate(
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
         .filter(|kind| match *kind {
-            ProblemKind::ExternalSecrets(EsKind::ExternalSecret, issue) => {
-                !all_eso_known
-                    || (issue == ExternalSecretsIssue::TargetMissing && targets_unchecked)
-            }
+            // A target that could not be verified marks its own ExternalSecret unverified
+            // (below), not every missing target of the cluster.
+            ProblemKind::ExternalSecrets(EsKind::ExternalSecret, _) => !all_eso_known,
             // A store or parent can report its own fault even if some children cannot be read.
             ProblemKind::ExternalSecrets(es, _) => !eso_known(es),
             _ => unchecked_categories.contains(&ProblemCategory::of_kind(*kind)),
@@ -227,6 +228,10 @@ fn evaluate(
         kinds,
         problems: problems.into(),
         unchecked,
+        unverified: unverified_targets
+            .iter()
+            .map(AlertKey::external_secret_target)
+            .collect(),
         settling,
         checked: Arc::new(checked),
         grouped_external_secrets: grouped_external_secrets.into(),
@@ -332,6 +337,7 @@ fn first_failure<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::problems::ExternalSecretsIssue;
     use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -917,7 +923,11 @@ mod tests {
         stores.hpas.invalidate(login.clone());
         stores.scaled_objects.invalidate(login.clone());
         stores.node_pools.invalidate(login.clone());
-        stores.node_claims.invalidate(login);
+        stores.node_claims.invalidate(login.clone());
+        stores.external_secrets.invalidate(login.clone());
+        stores.cluster_external_secrets.invalidate(login.clone());
+        stores.secret_stores.invalidate(login.clone());
+        stores.cluster_secret_stores.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);

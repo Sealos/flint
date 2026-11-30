@@ -545,15 +545,20 @@ impl AlertTracker {
                     }
                     let readable =
                         matches!(snapshot.alert_snapshot(), ClusterSnapshot::Available { .. });
-                    if readable && unchecked.is_empty() {
+                    if readable && unchecked.is_empty() && snapshot.unverified.is_empty() {
                         self.checked.insert(Arc::clone(&input.cluster));
                     } else {
                         self.checked.remove(&input.cluster);
                     }
                     let pass = match snapshot.alert_snapshot() {
-                        ClusterSnapshot::Available { problems, .. } => ClusterSnapshot::Available {
+                        ClusterSnapshot::Available {
+                            problems,
+                            unverified,
+                            ..
+                        } => ClusterSnapshot::Available {
                             problems,
                             unchecked: &unchecked,
+                            unverified,
                         },
                         ClusterSnapshot::Unavailable => ClusterSnapshot::Unavailable,
                     };

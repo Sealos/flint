@@ -395,7 +395,7 @@ impl DashboardModel {
                 &snapshot.problems,
                 &snapshot.settling,
                 readable,
-                !snapshot.unchecked.is_empty(),
+                !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,
             ),
             warnings: warnings(input, &scope),

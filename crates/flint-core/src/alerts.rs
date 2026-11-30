@@ -294,6 +294,23 @@ fn alert_kind(kind: ProblemKind) -> ProblemKind {
     }
 }
 
+impl AlertKey {
+    /// The alert of an ExternalSecret's missing target Secret.
+    pub fn external_secret_target(subject: &crate::external_secrets::Subject) -> Self {
+        Self {
+            kind: ProblemKind::ExternalSecrets(
+                EsKind::ExternalSecret,
+                ExternalSecretsIssue::TargetMissing,
+            ),
+            subject: AlertSubject::ExternalSecrets {
+                kind: subject.kind,
+                namespace: subject.namespace.clone(),
+                name: subject.name.clone(),
+            },
+        }
+    }
+}
+
 fn groups_external_secrets(kind: ProblemKind) -> bool {
     matches!(
         kind,
@@ -312,6 +329,9 @@ pub enum ClusterSnapshot<'a> {
     Available {
         problems: &'a [Problem],
         unchecked: &'a [ProblemKind],
+        /// Alerts of a checked kind that this pass could not judge: any standing for them is
+        /// kept as unknown, and nothing raises for them.
+        unverified: &'a [AlertKey],
     },
     /// The cluster could not be read.
     Unavailable,
@@ -323,6 +343,7 @@ impl<'a> ClusterSnapshot<'a> {
         Self::Available {
             problems,
             unchecked: &[],
+            unverified: &[],
         }
     }
 }
@@ -812,6 +833,7 @@ impl AlertEngine {
             ClusterSnapshot::Available {
                 problems,
                 unchecked,
+                unverified,
             } => {
                 if !self.clusters.contains_key(cluster) {
                     if self.clusters.len() >= MAX_CLUSTERS {
@@ -820,7 +842,7 @@ impl AlertEngine {
                     self.clusters
                         .insert(Arc::clone(cluster), ClusterState::new(now));
                 }
-                Ok(self.observe_available(cluster, now, problems, unchecked))
+                Ok(self.observe_available(cluster, now, problems, unchecked, unverified))
             }
         }
     }
@@ -896,6 +918,7 @@ impl AlertEngine {
         now: Timestamp,
         problems: &[Problem],
         unchecked: &[ProblemKind],
+        unverified: &[AlertKey],
     ) -> Vec<AlertEvent> {
         let config = self.config;
         let Some(state) = self.clusters.get_mut(cluster) else {
@@ -925,7 +948,14 @@ impl AlertEngine {
 
         let waiting = update_hold_downs(state, cluster, problems, unchecked, now, &config);
         let (mut seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
-        let resolved = update_tracked(state, &mut seen, unchecked, now, config.cooldown);
+        let resolved = update_tracked(
+            state,
+            &mut seen,
+            unchecked,
+            unverified,
+            now,
+            config.cooldown,
+        );
         for (key, entry) in resolved {
             if !entry.raised {
                 continue;
@@ -1107,12 +1137,13 @@ fn update_tracked(
     state: &mut ClusterState,
     seen: &mut HashMap<AlertKey, Seen>,
     unchecked: &[ProblemKind],
+    unverified: &[AlertKey],
     now: Timestamp,
     cooldown: SignedDuration,
 ) -> Vec<(AlertKey, Tracked)> {
     let mut resolved = Vec::new();
     state.tracked.retain(|key, entry| {
-        if unchecked.contains(&key.kind) {
+        if unchecked.contains(&key.kind) || unverified.contains(key) {
             entry.status = Status::Unknown;
             return true;
         }

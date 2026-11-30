@@ -549,6 +549,8 @@ mod tests {
     use super::*;
     use crate::connection::policy::{CredentialAccess, PluginRuns};
     use crate::credential::CredentialSource;
+    use crate::external_secrets::EsKind;
+    use crate::problems::ExternalSecretsIssue;
 
     const AGGREGATED: &str = "as=APIGroupDiscoveryList";
 
@@ -958,6 +960,31 @@ mod tests {
                 ProblemKind::Scaling(
                     Scaler::NodeClaim,
                     crate::problems::ScalingIssue::CannotScale
+                ),
+                ProblemKind::ExternalSecrets(
+                    EsKind::ExternalSecret,
+                    ExternalSecretsIssue::SyncFailed
+                ),
+                ProblemKind::ExternalSecrets(
+                    EsKind::ExternalSecret,
+                    ExternalSecretsIssue::TargetMissing
+                ),
+                ProblemKind::ExternalSecrets(EsKind::ExternalSecret, ExternalSecretsIssue::Stale),
+                ProblemKind::ExternalSecrets(
+                    EsKind::ClusterExternalSecret,
+                    ExternalSecretsIssue::SyncFailed
+                ),
+                ProblemKind::ExternalSecrets(
+                    EsKind::ClusterExternalSecret,
+                    ExternalSecretsIssue::NamespacesFailing
+                ),
+                ProblemKind::ExternalSecrets(
+                    EsKind::SecretStore,
+                    ExternalSecretsIssue::StoreNotReady
+                ),
+                ProblemKind::ExternalSecrets(
+                    EsKind::ClusterSecretStore,
+                    ExternalSecretsIssue::StoreNotReady
                 ),
             ],
             "only the kinds read from the groups the round did not reach are unchecked"

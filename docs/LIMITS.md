@@ -31,10 +31,13 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   in the background only with keep-watching consent.
 - **External Secrets target checks take turns.** The feed checks only distinct targets whose existence can affect the
   health result, using one metadata-only request per namespace and Secret name. On each cluster, it tries at most
-  24 targets per batch, up to four requests at a time, waits five seconds after each batch and waits at least five
-  minutes before rechecking a target. The first pass over 2,000 distinct eligible targets takes about seven minutes
-  plus request time. While a check is pending or unavailable, Flint treats the target as unchecked. The operator's
-  own missing-Secret condition can independently report a failure.
+  24 targets per batch, up to four requests at a time and waits five seconds after each batch: at most 4.8 requests a
+  second while it works. A target is read again after at least fifteen minutes, or sooner when its resource synced
+  after the last answer said the Secret was absent. A pass over 2,000 distinct eligible targets takes about seven
+  minutes plus request time, so it ends before the first targets are due again. While a check is pending or
+  unavailable, only that ExternalSecret is unchecked: its own alert is kept as it was and the count on the dashboard
+  says it cannot be fully checked, and the other missing targets are judged as usual. The operator's own
+  missing-Secret condition can independently report a failure.
 - **A confirmation that is open when its row is hidden can still proceed.** Hiding the row (a filter, a search) does
   not close the dialog. The write gate still applies when it proceeds.
 

@@ -96,6 +96,7 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Current)),
         problems: problems.into(),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),

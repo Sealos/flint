@@ -845,7 +845,9 @@ async fn up_141_an_unreadable_target_is_unchecked_and_a_checked_absent_target_is
         .await
         .unwrap();
     let snapshot = until(&mut first, "the read with an unchecked target", checked).await;
-    assert!(snapshot.unchecked.contains(&missing));
+    // The kind is judged as usual; only this ExternalSecret's own alert is held.
+    assert!(!snapshot.unchecked.contains(&missing));
+    assert_eq!(snapshot.unverified.len(), 1);
     assert_eq!(snapshot.counts.get(ProblemCategory::ExternalSecrets), None);
     assert!(!snapshot.problems.iter().any(|p| p.kind() == missing));
     first.stop().await;

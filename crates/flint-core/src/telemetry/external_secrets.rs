@@ -1,7 +1,7 @@
 //! The watched External Secrets objects and their metadata-only target checks.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,7 +157,13 @@ fn kind_read<K: Tracked, T: Clone>(
 }
 
 impl Stores {
-    pub(super) fn external_secrets_inventory(&self, now: Timestamp) -> (Inventory, bool) {
+    /// The inventory to judge, and the ExternalSecrets whose target could not be verified this
+    /// pass: unread, unreadable, or last found absent before the resource's latest sync (the
+    /// Secret may have been made since). Those are neither missing nor present.
+    pub(super) fn external_secrets_inventory(
+        &self,
+        now: Timestamp,
+    ) -> (Inventory, Vec<eso::Subject>) {
         let mut inventory = Inventory {
             external_secrets: kind_read(&self.external_secrets, |item| item.model.as_ref()),
             cluster_external_secrets: kind_read(&self.cluster_external_secrets, |item| {
@@ -169,22 +175,40 @@ impl Stores {
             }),
             ..Inventory::default()
         };
-        let mut unchecked = false;
+        let mut unverified = Vec::new();
         for es in inventory.external_secrets.items() {
             if !needs_target_check(es, now) {
                 continue;
             }
             match self.secret_targets.get(&es.namespace, &es.target) {
-                Some(presence) => {
-                    unchecked |= matches!(presence, TargetPresence::Unknown(_));
+                Some((read_at, presence)) if fresh_for(es, read_at, presence) => {
+                    if matches!(presence, TargetPresence::Unknown(_)) {
+                        unverified.push(subject_of(es));
+                    }
                     inventory
                         .secrets
                         .insert(&es.namespace, &es.target, presence.clone());
                 }
-                None => unchecked = true,
+                _ => unverified.push(subject_of(es)),
             }
         }
-        (inventory, unchecked)
+        (inventory, unverified)
+    }
+}
+
+/// Whether a cached answer may be judged against `es`: an absence read before its latest sync
+/// says nothing about the Secret that sync may have made.
+fn fresh_for(es: &ExternalSecret, read_at: Timestamp, presence: &TargetPresence) -> bool {
+    !matches!(presence, TargetPresence::Absent)
+        || es.refresh_time.is_none_or(|synced| read_at >= synced)
+}
+
+pub(super) fn subject_of(es: &ExternalSecret) -> eso::Subject {
+    eso::Subject {
+        kind: EsKind::ExternalSecret,
+        namespace: Some(es.namespace.clone()),
+        name: es.name.clone(),
+        uid: es.uid.clone(),
     }
 }
 
@@ -192,25 +216,36 @@ type TargetName = (String, String);
 
 #[derive(Debug, Default)]
 pub(super) struct TargetChecks {
-    results: BTreeMap<TargetName, (Instant, TargetPresence)>,
+    /// When each answer came (monotonic, for pacing; wall clock, to compare with a sync).
+    results: BTreeMap<TargetName, (Instant, Timestamp, TargetPresence)>,
     cursor: Option<TargetName>,
 }
 
 const TARGET_BATCH: usize = 24;
 const TARGET_CONCURRENCY: usize = 4;
 const BATCH_GAP: Duration = Duration::from_secs(5);
-const TARGET_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// 24 targets per 5 seconds is at most 4.8 requests a second, so 2,000 targets take about seven
+/// minutes a pass. A target is read again after fifteen minutes, so a pass never finds every
+/// target due again before it ends; a smaller cluster reads each target once per interval.
+const TARGET_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 impl TargetChecks {
-    fn get(&self, namespace: &str, name: &str) -> Option<&TargetPresence> {
+    fn get(&self, namespace: &str, name: &str) -> Option<(Timestamp, &TargetPresence)> {
         self.results
             .get(&(namespace.to_owned(), name.to_owned()))
-            .map(|(_, presence)| presence)
+            .map(|(_, read_at, presence)| (*read_at, presence))
     }
 
-    fn next(&mut self, candidates: BTreeSet<TargetName>, now: Instant) -> Vec<TargetName> {
-        self.results.retain(|key, (at, _)| {
-            candidates.contains(key) || now.duration_since(*at) < TARGET_MIN_INTERVAL
+    /// The next targets to read: those never read, those last read over [`TARGET_MIN_INTERVAL`]
+    /// ago, and those found absent before the resource's latest sync (`candidates` maps each
+    /// target to that sync).
+    fn next(
+        &mut self,
+        candidates: BTreeMap<TargetName, Option<Timestamp>>,
+        now: Instant,
+    ) -> Vec<TargetName> {
+        self.results.retain(|key, (at, _, _)| {
+            candidates.contains_key(key) || now.duration_since(*at) < TARGET_MIN_INTERVAL
         });
         let split = self
             .cursor
@@ -220,11 +255,14 @@ impl TargetChecks {
         candidates.rotate_left(split);
         let batch: Vec<_> = candidates
             .into_iter()
-            .filter(|key| {
-                self.results
-                    .get(key)
-                    .is_none_or(|(at, _)| now.duration_since(*at) >= TARGET_MIN_INTERVAL)
+            .filter(|(key, synced)| {
+                self.results.get(key).is_none_or(|(at, read_at, presence)| {
+                    now.duration_since(*at) >= TARGET_MIN_INTERVAL
+                        || (matches!(presence, TargetPresence::Absent)
+                            && synced.is_some_and(|synced| *read_at < synced))
+                })
             })
+            .map(|(key, _)| key)
             .take(TARGET_BATCH)
             .collect();
         if let Some(last) = batch.last() {
@@ -236,7 +274,7 @@ impl TargetChecks {
 
 /// Checks only eligible targets, once per distinct namespace/name. A cluster starts at most
 /// 24 checks per batch, with four in flight and five seconds between batches. A cached target
-/// waits at least five minutes between checks. Round-robin ordering gives a large inventory
+/// waits at least fifteen minutes between checks. Round-robin ordering gives a large inventory
 /// time to finish without making every watch event fan out into Secret requests.
 pub(super) async fn check_targets(
     client: Client,
@@ -255,7 +293,7 @@ pub(super) async fn check_targets(
                 .flatten()
                 .filter_map(|item| item.model.as_ref())
                 .filter(|es| needs_target_check(es, now))
-                .map(|es| (es.namespace.clone(), es.target.clone()))
+                .map(|es| ((es.namespace.clone(), es.target.clone()), es.refresh_time))
                 .collect();
             stores.secret_targets.next(candidates, Instant::now())
         };
@@ -287,7 +325,7 @@ pub(super) async fn check_targets(
                 stores
                     .secret_targets
                     .results
-                    .insert(key, (Instant::now(), result));
+                    .insert(key, (Instant::now(), Timestamp::now(), result));
                 shared.dirty.notify_one();
             }
         }
@@ -302,18 +340,20 @@ mod tests {
     // covers UP-141
     #[test]
     fn up_141_target_batches_rotate_and_never_repeat_early() {
-        let all: BTreeSet<_> = (0..2000)
-            .map(|i| ("demo".to_owned(), format!("target-{i:04}")))
+        let all: BTreeMap<_, Option<Timestamp>> = (0..2000)
+            .map(|i| (("demo".to_owned(), format!("target-{i:04}")), None))
             .collect();
         let now = Instant::now();
         let mut checks = TargetChecks::default();
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         while seen.len() < all.len() {
             let batch = checks.next(all.clone(), now);
             assert_eq!(batch.len(), TARGET_BATCH.min(all.len() - seen.len()));
             for target in batch {
                 assert!(seen.insert(target.clone()));
-                checks.results.insert(target, (now, TargetPresence::Absent));
+                checks
+                    .results
+                    .insert(target, (now, Timestamp::now(), TargetPresence::Absent));
             }
         }
         assert!(
@@ -326,6 +366,50 @@ mod tests {
             TARGET_BATCH
         );
     }
+
+    // covers UP-141
+    #[test]
+    fn up_141_the_pass_over_a_large_inventory_ends_before_its_targets_are_due_again() {
+        let requests_per_second = TARGET_BATCH as f64 / BATCH_GAP.as_secs_f64();
+        let pass = Duration::from_secs_f64(2000.0 / requests_per_second);
+        assert!(pass < TARGET_MIN_INTERVAL, "{pass:?}");
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_an_absence_read_before_the_latest_sync_is_read_again_and_not_judged() {
+        let read_at = Timestamp::from_second(1_000).unwrap();
+        let synced = Timestamp::from_second(1_100).unwrap();
+        let key = ("demo".to_owned(), "target".to_owned());
+        let now = Instant::now();
+        let mut checks = TargetChecks::default();
+        checks
+            .results
+            .insert(key.clone(), (now, read_at, TargetPresence::Absent));
+        let due = |checks: &mut TargetChecks, synced| {
+            checks.next(BTreeMap::from([(key.clone(), synced)]), now)
+        };
+        assert!(due(&mut checks, Some(read_at)).is_empty());
+        assert_eq!(
+            due(&mut checks, Some(synced)).as_slice(),
+            std::slice::from_ref(&key)
+        );
+
+        let es = ExternalSecret::from_object(&serde_json::json!({
+            "metadata": {"namespace": "demo", "name": "app"},
+            "spec": {"target": {"name": "target"}},
+            "status": {
+                "refreshTime": "1970-01-01T00:18:20Z",
+                "conditions": [{"type": "Ready", "status": "True", "reason": "SecretSynced"}],
+            },
+        }))
+        .unwrap();
+        assert_eq!(es.refresh_time, Some(synced));
+        assert!(!fresh_for(&es, read_at, &TargetPresence::Absent));
+        assert!(fresh_for(&es, synced, &TargetPresence::Absent));
+        assert!(fresh_for(&es, read_at, &TargetPresence::Present));
+    }
+
     // covers UP-141
     #[tokio::test]
     #[expect(
@@ -413,8 +497,15 @@ mod tests {
         .unwrap();
         task.abort();
 
-        let (inventory, unchecked) = shared.stores().external_secrets_inventory(Timestamp::now());
-        assert!(unchecked);
+        let (inventory, unverified) = shared.stores().external_secrets_inventory(Timestamp::now());
+        // Only the forbidden one is unverified; the confirmed absence still counts.
+        assert_eq!(
+            unverified
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["forbidden"]
+        );
         assert_eq!(inventory.secrets.exists("demo", "missing"), Some(false));
         assert_eq!(inventory.secrets.exists("demo", "forbidden"), None);
         assert_eq!(

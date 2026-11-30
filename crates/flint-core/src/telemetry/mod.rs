@@ -60,7 +60,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 pub use self::checked::CheckedObjects;
-use crate::alerts::ClusterSnapshot;
+use crate::alerts::{AlertKey, ClusterSnapshot};
 use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCounts, ProblemSnapshot, ProblemSummariser};
 use crate::metrics::MetricsError;
@@ -275,6 +275,9 @@ pub struct TelemetrySnapshot {
     pub problems: Arc<[Problem]>,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
+    /// Alerts this pass could not judge although their kind was checked: an ExternalSecret whose
+    /// target Secret could not be verified. The kind's other objects are judged as usual.
+    pub unverified: Vec<AlertKey>,
     /// Problems in [`Self::problems`] not counted yet, because their hold-down has not passed.
     pub settling: Vec<ProblemId>,
     /// The objects this pass judged, so a list can tell a healthy row from one not seen yet.
@@ -304,6 +307,7 @@ impl TelemetrySnapshot {
             kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
             problems: Arc::from([]),
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
+            unverified: Vec::new(),
             settling: Vec::new(),
             checked: Arc::default(),
             grouped_external_secrets: Arc::default(),
@@ -328,6 +332,7 @@ impl TelemetrySnapshot {
             Availability::Checked | Availability::Partial => ClusterSnapshot::Available {
                 problems: &self.problems,
                 unchecked: &self.unchecked,
+                unverified: &self.unverified,
             },
             Availability::Starting | Availability::CannotBeChecked(_) => {
                 ClusterSnapshot::Unavailable
@@ -341,6 +346,7 @@ impl TelemetrySnapshot {
             && self.kinds == other.kinds
             && self.problems == other.problems
             && self.unchecked == other.unchecked
+            && self.unverified == other.unverified
             && self.settling == other.settling
             && self.checked == other.checked
             && self.grouped_external_secrets == other.grouped_external_secrets

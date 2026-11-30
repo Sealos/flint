@@ -108,41 +108,51 @@ impl AddOnKind {
     }
 }
 
-/// The External Secrets group's preferred version, if it is served, and the kinds served at
-/// that version. An incomplete answer does not vouch for any kind.
+/// The version each External Secrets kind is read at: the first version, preferred first, that
+/// serves it. A mixed install can serve one kind at one version only (`ExternalSecret` at `v1`
+/// with `ClusterExternalSecret` still at `v1beta1`), so the preferred version alone would call
+/// it absent. An incomplete answer does not vouch for any kind.
 #[derive(Clone, Debug)]
 pub(super) struct ExternalSecretsDiscovery {
-    version: String,
-    served: [bool; EsKind::ALL.len()],
+    versions: [Option<String>; EsKind::ALL.len()],
 }
 
 impl ExternalSecretsDiscovery {
     pub(super) fn version_for(&self, kind: EsKind) -> Option<&str> {
-        self.served[kind as usize].then_some(&self.version)
+        self.versions[kind as usize].as_deref()
     }
 
-    /// The preferred version that aggregated discovery lists first, as in full discovery.
+    /// Reads the group's versions as aggregated discovery lists them, preferred first. `None`
+    /// when any is stale or unusable: what it lacks may only be missing from the answer.
     pub(super) fn from_aggregated(group: &APIGroupDiscovery) -> Option<Self> {
-        let version = group.versions.first()?;
-        if version.freshness.as_deref().is_some_and(|f| f != "Current") {
+        let mut versions: [Option<String>; EsKind::ALL.len()] = Default::default();
+        if group.versions.is_empty() {
             return None;
         }
-        let name = version.version.as_ref()?;
-        crate::api_path::validate_group_version(EXTERNAL_SECRETS_GROUP, name).ok()?;
-        Some(Self {
-            version: name.clone(),
-            served: EsKind::ALL.map(|kind| {
-                version
-                    .resources
-                    .iter()
-                    .any(|r| r.resource.as_deref() == Some(kind.plural()))
-            }),
-        })
+        for version in &group.versions {
+            if version.freshness.as_deref().is_some_and(|f| f != "Current") {
+                return None;
+            }
+            let name = version.version.as_ref()?;
+            crate::api_path::validate_group_version(EXTERNAL_SECRETS_GROUP, name).ok()?;
+            for kind in EsKind::ALL {
+                if versions[kind as usize].is_none()
+                    && version
+                        .resources
+                        .iter()
+                        .any(|r| r.resource.as_deref() == Some(kind.plural()))
+                {
+                    versions[kind as usize] = Some(name.clone());
+                }
+            }
+        }
+        Some(Self { versions })
     }
 }
 
-/// The group's preferred version from legacy discovery, or absence confirmed by the group list.
-pub(super) fn external_secrets_preferred(groups: APIGroupList) -> Result<Option<String>, ()> {
+/// The group's versions from legacy discovery, preferred first, or absence confirmed by the
+/// group list.
+fn external_secrets_versions(groups: APIGroupList) -> Result<Option<Vec<String>>, ()> {
     let Some(group) = groups
         .groups
         .into_iter()
@@ -150,17 +160,27 @@ pub(super) fn external_secrets_preferred(groups: APIGroupList) -> Result<Option<
     else {
         return Ok(None);
     };
-    let preferred = group
-        .preferred_version
-        .or_else(|| group.versions.into_iter().next())
-        .ok_or(())?;
-    crate::api_path::validate_api_version(
-        EXTERNAL_SECRETS_GROUP,
-        &preferred.version,
-        &preferred.group_version,
-    )
-    .map_err(|_| ())?;
-    Ok(Some(preferred.version))
+    let mut versions = Vec::new();
+    for version in group.preferred_version.into_iter().chain(group.versions) {
+        crate::api_path::validate_api_version(
+            EXTERNAL_SECRETS_GROUP,
+            &version.version,
+            &version.group_version,
+        )
+        .map_err(|_| ())?;
+        if !versions.contains(&version.version) {
+            versions.push(version.version);
+        }
+    }
+    if versions.is_empty() {
+        return Err(());
+    }
+    Ok(Some(versions))
+}
+
+/// The group's preferred version from legacy discovery, or absence confirmed by the group list.
+pub(super) fn external_secrets_preferred(groups: APIGroupList) -> Result<Option<String>, ()> {
+    Ok(external_secrets_versions(groups)?.map(|mut versions| versions.swap_remove(0)))
 }
 
 type EsoDiscovery = Result<Option<ExternalSecretsDiscovery>, ()>;
@@ -211,21 +231,32 @@ async fn read_external_secrets_version(
     timeout: Duration,
     groups: APIGroupList,
 ) -> EsoDiscovery {
-    let Some(version) = external_secrets_preferred(groups)? else {
+    let Some(versions) = external_secrets_versions(groups)? else {
         return Ok(None);
     };
-    let group_version = format!("{EXTERNAL_SECRETS_GROUP}/{version}");
-    let list = tokio::time::timeout(
-        timeout,
-        requests.run(client.list_api_group_resources(&group_version)),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?;
-    Ok(Some(ExternalSecretsDiscovery {
-        version,
-        served: EsKind::ALL.map(|kind| list.resources.iter().any(|r| r.name == kind.plural())),
-    }))
+    let mut found: [Option<String>; EsKind::ALL.len()] = Default::default();
+    // Later versions are asked about only for the kinds the earlier ones did not serve.
+    for version in versions {
+        if found.iter().all(Option::is_some) {
+            break;
+        }
+        let group_version = format!("{EXTERNAL_SECRETS_GROUP}/{version}");
+        let list = tokio::time::timeout(
+            timeout,
+            requests.run(client.list_api_group_resources(&group_version)),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        for kind in EsKind::ALL {
+            if found[kind as usize].is_none()
+                && list.resources.iter().any(|r| r.name == kind.plural())
+            {
+                found[kind as usize] = Some(version.clone());
+            }
+        }
+    }
+    Ok(Some(ExternalSecretsDiscovery { versions: found }))
 }
 
 /// Shares a discovery round across the four tasks starting, retrying or rechecking together.
@@ -325,5 +356,101 @@ mod tests {
         assert_eq!(KEDA.in_group(Err(status(404))), Served::No);
         assert_eq!(KEDA.in_group(Err(status(403))), Served::Unknown);
         assert_eq!(KEDA.in_group(Err(status(500))), Served::Unknown);
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_a_kind_served_only_at_an_older_version_is_read_there() {
+        let mixed = json!({"metadata": {"name": EXTERNAL_SECRETS_GROUP}, "versions": [
+            {"version": "v1", "freshness": "Current",
+             "resources": [{"resource": "externalsecrets"}, {"resource": "secretstores"}]},
+            {"version": "v1beta1", "freshness": "Current",
+             "resources": [{"resource": "externalsecrets"},
+                           {"resource": "clusterexternalsecrets"}]},
+        ]});
+        let found = ExternalSecretsDiscovery::from_aggregated(
+            &serde_json::from_value(mixed.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found.version_for(EsKind::ExternalSecret), Some("v1"));
+        assert_eq!(found.version_for(EsKind::SecretStore), Some("v1"));
+        assert_eq!(
+            found.version_for(EsKind::ClusterExternalSecret),
+            Some("v1beta1")
+        );
+        assert_eq!(found.version_for(EsKind::ClusterSecretStore), None);
+        // A stale older version could hold what the answer lacks: no kind is vouched for.
+        let mut stale = mixed;
+        stale["versions"][1]["freshness"] = json!("Stale");
+        assert!(
+            ExternalSecretsDiscovery::from_aggregated(&serde_json::from_value(stale).unwrap())
+                .is_none()
+        );
+    }
+
+    // covers UP-141
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test client uses an in-memory API"
+    )]
+    async fn up_141_legacy_discovery_checks_the_other_versions_for_missing_kinds() {
+        use kube::client::Body;
+        use std::sync::Mutex;
+
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&asked);
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let path = request.uri().path().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            let resources: &[&str] = match path.as_str() {
+                "/apis/external-secrets.io/v1" => &["externalsecrets", "secretstores"],
+                "/apis/external-secrets.io/v1beta1" => &["clusterexternalsecrets"],
+                _ => &[],
+            };
+            let resources: Vec<Value> = resources
+                .iter()
+                .map(|name| {
+                    json!({"name": name, "kind": "X", "namespaced": true,
+                           "singularName": "", "verbs": ["list"]})
+                })
+                .collect();
+            let body =
+                json!({"kind": "APIResourceList", "groupVersion": "x", "resources": resources});
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = kube::Client::new(service, "default");
+        let groups: APIGroupList = serde_json::from_value(json!({"groups": [{
+            "name": EXTERNAL_SECRETS_GROUP,
+            "versions": [
+                {"groupVersion": "external-secrets.io/v1", "version": "v1"},
+                {"groupVersion": "external-secrets.io/v1beta1", "version": "v1beta1"},
+            ],
+            "preferredVersion": {"groupVersion": "external-secrets.io/v1", "version": "v1"},
+        }]}))
+        .unwrap();
+        let found = read_external_secrets_version(
+            &client,
+            &RequestGate::default(),
+            Duration::from_secs(1),
+            groups,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.version_for(EsKind::SecretStore), Some("v1"));
+        assert_eq!(
+            found.version_for(EsKind::ClusterExternalSecret),
+            Some("v1beta1")
+        );
+        assert_eq!(found.version_for(EsKind::ClusterSecretStore), None);
+        assert_eq!(asked.lock().unwrap().len(), 2);
     }
 }

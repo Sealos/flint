@@ -54,6 +54,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         kinds: WatchedKind::ALL.map(|kind| (kind, check.clone())),
         problems: Arc::from([]),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
