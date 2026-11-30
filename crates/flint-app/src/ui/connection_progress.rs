@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use flint_core::{ClusterSummary, ConnectionProgress, display};
+use flint_core::{ClusterSummary, ConnectionProgress, SignInWait, display};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
@@ -35,6 +35,46 @@ fn connecting_text(server: Option<&str>, elapsed: Duration) -> Option<String> {
     })
 }
 
+/// What `cluster`'s sign-in says while it waits, lowercase: for another cluster's sign-in (whose
+/// name comes from a kubeconfig, so it is kept on one line), for its own earlier one, or for
+/// background sign-ins already going.
+pub(super) fn sign_in_wait_phrase(cluster: &str, wait: &SignInWait) -> String {
+    match wait {
+        SignInWait::Behind(holder) if holder == cluster => {
+            "waiting for its earlier sign-in to finish".to_owned()
+        }
+        SignInWait::Behind(holder) => {
+            format!(
+                "waiting for the sign-in of {}",
+                display::single_line(holder)
+            )
+        }
+        SignInWait::Background => "waiting for background sign-ins to finish".to_owned(),
+    }
+}
+
+/// A [`sign_in_wait_phrase`] as a line of its own.
+pub(super) fn sign_in_wait_text(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The line for an attempt under way: at once while its sign-in waits (`waiting`, a
+/// [`sign_in_wait_phrase`]), else once it has run for [`DETAIL_AFTER`].
+fn attempt_text(
+    server: Option<&str>,
+    progress: Option<&ConnectionProgress>,
+    waiting: Option<&str>,
+) -> Option<String> {
+    match waiting {
+        Some(phrase) => Some(sign_in_wait_text(phrase)),
+        None => connecting_text(server, progress?.since.elapsed()),
+    }
+}
+
 /// The line for a failure with an automatic retry waiting. Rounded up, so it never reads 0s
 /// before the retry has started.
 fn retry_text(progress: &ConnectionProgress, now: Instant) -> Option<String> {
@@ -55,14 +95,15 @@ fn cancel_button() -> impl IntoElement {
         .on_click(registry::on_click(CancelConnection))
 }
 
-/// The main area while the selected cluster connects.
+/// The main area while the selected cluster connects. Its Cancel also ends a wait for the
+/// sign-in slot (`waiting_for`, a [`sign_in_wait_phrase`]).
 pub(super) fn connecting(
     cluster: &ClusterSummary,
     progress: Option<&ConnectionProgress>,
+    waiting_for: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let detail =
-        progress.and_then(|p| connecting_text(cluster.info.server.as_deref(), p.since.elapsed()));
+    let detail = attempt_text(cluster.info.server.as_deref(), progress, waiting_for);
     let Some(detail) = detail else {
         return div()
             .text_sm()
@@ -89,9 +130,10 @@ pub(super) fn connecting(
 pub(super) fn connecting_notice(
     cluster: &ClusterSummary,
     progress: Option<&ConnectionProgress>,
+    waiting_for: Option<&str>,
     theme: &Theme,
 ) -> Option<AnyElement> {
-    let text = connecting_text(cluster.info.server.as_deref(), progress?.since.elapsed())?;
+    let text = attempt_text(cluster.info.server.as_deref(), progress, waiting_for)?;
     Some(
         h_flex()
             .px_3()
@@ -135,9 +177,9 @@ pub(super) fn retry_notice(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use flint_core::ConnectionProgress;
+    use flint_core::{ConnectionProgress, SignInWait};
 
-    use super::{connecting_text, elapsed_text, retry_text};
+    use super::{attempt_text, connecting_text, elapsed_text, retry_text, sign_in_wait_phrase};
 
     fn progress(now: Instant, next_retry: Option<Duration>) -> ConnectionProgress {
         ConnectionProgress {
@@ -155,6 +197,31 @@ mod tests {
         assert_eq!(connecting_text(server, Duration::from_millis(4_999)), None);
         let text = connecting_text(server, Duration::from_secs(5)).unwrap();
         assert_eq!(text, "Connecting to https://example.test:6443 · 5s");
+    }
+
+    // A sign-in waiting for another cluster's says whose at once, on one line; one waiting for
+    // background sign-ins or its own earlier one says that.
+    #[test]
+    fn a_wait_for_another_sign_in_names_it_at_once() {
+        let now = Instant::now();
+        let started = progress(now, None);
+        let server = Some("https://example.test:6443");
+        let phrase = |wait| sign_in_wait_phrase("sel", &wait);
+        assert_eq!(attempt_text(server, Some(&started), None), None);
+        let other = phrase(SignInWait::Behind("eks\nprod".into()));
+        assert_eq!(
+            attempt_text(server, Some(&started), Some(&other)).as_deref(),
+            Some("Waiting for the sign-in of eks\\u{a}prod")
+        );
+        let background = phrase(SignInWait::Background);
+        assert_eq!(
+            attempt_text(server, None, Some(&background)).as_deref(),
+            Some("Waiting for background sign-ins to finish")
+        );
+        assert_eq!(
+            phrase(SignInWait::Behind("sel".into())),
+            "waiting for its earlier sign-in to finish"
+        );
     }
 
     #[test]
