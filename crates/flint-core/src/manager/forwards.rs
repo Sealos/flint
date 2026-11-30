@@ -174,9 +174,10 @@ pub(super) struct Forwards {
     active: Option<ClusterId>,
     live: HashMap<u64, LiveForward>,
     signals: ForwardSignals,
-    /// The background attempts started for held forwards, by cluster
-    /// ([`ClusterManager::reconnect_kept_slots`]).
-    reconnecting: HashMap<ClusterId, u64>,
+    /// The slots connected for held forwards in the background, by cluster, with their attempt
+    /// ([`ClusterManager::reconnect_kept_slots`]): in flight or connected, until no forward on
+    /// the cluster needs them ([`ClusterManager::release_background_slots`]).
+    background: HashMap<ClusterId, u64>,
 }
 
 impl ClusterManager {
@@ -374,6 +375,7 @@ impl ClusterManager {
         if let Some(end) = end {
             live.ended.send_replace(Some(end));
         }
+        self.release_background_slots();
     }
 
     /// A kubeconfig file was rewritten. Edits can cancel out between two reads, so what the
@@ -438,6 +440,17 @@ impl ClusterManager {
             };
             return Some(Err(gate_failure(&removed.into())));
         };
+        // Its listener holds the set's admission for good: once the cluster left the set, only
+        // its selection connects it again, never a background slot.
+        if live.set_bound && self.reconnects_in_background(cluster) {
+            return Some(Err(ForwardFailure::new(
+                ForwardFailureKind::Refused,
+                format!(
+                    "{cluster} left the running set the forward was started from; {}",
+                    self.restart_hint(cluster)
+                ),
+            )));
+        }
         if self.held(cluster) {
             return None;
         }
@@ -448,7 +461,8 @@ impl ClusterManager {
                 ForwardFailureKind::Refused,
                 format!(
                     "{cluster} signs in through a command, which runs only once it is selected; \
-                     select it and start the forward again"
+                     {}",
+                    self.restart_hint(cluster)
                 ),
             )));
         }
@@ -464,8 +478,8 @@ impl ClusterManager {
             return Some(Err(ForwardFailure::new(
                 ForwardFailureKind::Refused,
                 format!(
-                    "{cluster} reconnected for watching only; select it and start the forward \
-                     again"
+                    "{cluster} reconnected for watching only; {}",
+                    self.restart_hint(cluster)
                 ),
             )));
         };
@@ -492,7 +506,8 @@ impl ClusterManager {
             } else {
                 format!(
                     "{cluster} left the running set the forward was started from and came back on \
-                     another route; select it and start the forward again"
+                     another route; {}",
+                    self.restart_hint(cluster)
                 )
             };
             return Some(Err(ForwardFailure::new(ForwardFailureKind::Refused, why)));
@@ -501,6 +516,15 @@ impl ClusterManager {
             return Some(Err(gate_failure(&refusal)));
         }
         Some(Ok((pin, credential.id())))
+    }
+
+    /// What to do to forward again on `cluster`: select it first unless it is.
+    fn restart_hint(&self, cluster: &str) -> &'static str {
+        if self.active.as_deref() == Some(cluster) {
+            "start the forward again"
+        } else {
+            "select it and start the forward again"
+        }
     }
 
     /// Whether `cluster`'s slot connects again for a forward held by a proxy change in the
@@ -517,7 +541,7 @@ impl ClusterManager {
             .forwards
             .live
             .values()
-            .filter(|live| live.rebinding.is_some() && !live.ended.is_closed())
+            .filter(|live| live.rebinding.is_some() && !live.ended.is_closed() && !live.set_bound)
             .map(|live| live.cluster.clone())
             .filter(|cluster| {
                 self.reconnects_in_background(cluster)
@@ -543,58 +567,73 @@ impl ClusterManager {
             if let Some(slot) = self.cluster(&cluster)
                 && matches!(slot.state, ConnectionState::Connecting)
             {
-                self.forwards.reconnecting.insert(cluster, slot.attempt);
+                self.forwards.background.insert(cluster, slot.attempt);
             }
         }
     }
 
-    /// Ends each attempt [`Self::reconnect_kept_slots`] started that no forward waits for any
-    /// more, unless its cluster was selected or joined the set meanwhile, and forgets those that
-    /// are over.
-    fn cancel_unneeded_reconnects(&mut self) {
-        let attempts: Vec<(ClusterId, u64)> = self.forwards.reconnecting.drain().collect();
-        for (cluster, attempt) in attempts {
-            let in_flight = self.cluster(&cluster).is_some_and(|slot| {
-                slot.attempt == attempt && matches!(slot.state, ConnectionState::Connecting)
-            });
-            if !in_flight {
-                continue;
+    /// Drops each slot [`Self::reconnect_kept_slots`] connected, in flight or connected, that no
+    /// forward on its cluster needs any more, its cluster still neither selected nor in the set:
+    /// it is put back as its kept feed left it, reading only. One the cluster's selection or
+    /// membership took over, or that connected again since, is no longer this module's.
+    pub(super) fn release_background_slots(&mut self) {
+        let slots: Vec<(ClusterId, u64)> = self
+            .forwards
+            .background
+            .iter()
+            .map(|(cluster, attempt)| (cluster.clone(), *attempt))
+            .collect();
+        for (cluster, attempt) in slots {
+            let ours = self
+                .cluster(&cluster)
+                .is_some_and(|slot| slot.attempt == attempt);
+            if !ours || !self.reconnects_in_background(&cluster) {
+                self.forwards.background.remove(&cluster);
+            } else if !self.forward_needs(&cluster) {
+                self.forwards.background.remove(&cluster);
+                self.drop_background_attempt(&cluster);
             }
-            if self.forward_waits_for(&cluster) || !self.reconnects_in_background(&cluster) {
-                self.forwards.reconnecting.insert(cluster, attempt);
-                continue;
-            }
-            self.drop_background_attempt(&cluster);
         }
     }
 
-    /// Whether a held forward still waits for `cluster`'s slot.
-    fn forward_waits_for(&self, cluster: &str) -> bool {
-        self.forwards.live.values().any(|live| {
-            live.rebinding.is_some() && live.cluster == cluster && !live.ended.is_closed()
-        })
+    /// Whether a forward that has not ended is on `cluster`: waiting for its slot, or bound to it.
+    fn forward_needs(&self, cluster: &str) -> bool {
+        self.forwards
+            .live
+            .values()
+            .any(|live| live.cluster == cluster && !live.ended.is_closed())
+    }
+
+    /// Whether `cluster`'s slot is one [`Self::reconnect_kept_slots`] connected for held forwards,
+    /// still in use for them.
+    pub(super) fn background_slot(&self, cluster: &str) -> bool {
+        self.forwards
+            .background
+            .get(cluster)
+            .is_some_and(|attempt| {
+                self.cluster(cluster)
+                    .is_some_and(|slot| slot.attempt == *attempt)
+            })
+            && self.reconnects_in_background(cluster)
     }
 
     /// Takes the result of `cluster`'s connection attempt `attempt`, before it is put in use:
-    /// `true` when it is one [`Self::reconnect_kept_slots`] started that no forward waits for any
-    /// more, its cluster still neither selected nor in the set. That slot is put back as it was,
-    /// its kept feed reading only: no client, no write credential, no discovery.
+    /// `true` when it is one [`Self::reconnect_kept_slots`] started that no forward needs any
+    /// more, its cluster still neither selected nor in the set. That slot is put back as its kept
+    /// feed left it: no client, no write credential, no discovery.
     pub(super) fn drop_unneeded_background_result(&mut self, cluster: &str, attempt: u64) -> bool {
-        let current = self
-            .cluster(cluster)
-            .is_some_and(|slot| slot.attempt == attempt);
-        if !current || self.forwards.reconnecting.get(cluster) != Some(&attempt) {
+        if self.forwards.background.get(cluster) != Some(&attempt)
+            || !self.background_slot(cluster)
+            || self.forward_needs(cluster)
+        {
             return false;
         }
-        self.forwards.reconnecting.remove(cluster);
-        if self.forward_waits_for(cluster) || !self.reconnects_in_background(cluster) {
-            return false;
-        }
+        self.forwards.background.remove(cluster);
         self.drop_background_attempt(cluster);
         true
     }
 
-    /// Ends `cluster`'s background attempt for held forwards, in flight or just finished, and
+    /// Ends `cluster`'s background connection for held forwards, in flight or connected, and
     /// puts its slot back with no connection.
     fn drop_background_attempt(&mut self, cluster: &str) {
         let Some(slot) = self.cluster_mut(cluster) else {
@@ -656,7 +695,7 @@ impl ClusterManager {
             self.forwards.active.clone_from(&self.active);
         }
         if self.forwards.live.is_empty() {
-            self.cancel_unneeded_reconnects();
+            self.release_background_slots();
             return;
         }
         self.reconnect_kept_slots();
@@ -709,6 +748,6 @@ impl ClusterManager {
         for (id, end) in over {
             self.finish_forward(id, end);
         }
-        self.cancel_unneeded_reconnects();
+        self.release_background_slots();
     }
 }

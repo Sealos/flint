@@ -476,7 +476,7 @@ async fn child_a_forward_whose_cluster_is_not_back_ends_saying_why() {
             failure.message
         );
     }
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 2, "{report:?}");
     assert!(
         report.forwards.iter().all(|f| f
@@ -564,7 +564,7 @@ async fn child_a_forward_reconnects_on_its_port_once_its_cluster_is_back() {
     assert!(binding.connection.is(&connection), "to the new connection");
     assert!(grant.ended.borrow().is_none());
     assert!(manager.check_forward(grant.id).is_ok());
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.reconnected, ["own"]);
     assert_eq!(
         report.forwards,
@@ -616,7 +616,7 @@ async fn child_a_forward_whose_definition_changed_ends_saying_why() {
         "{}",
         failure.message
     );
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 1, "{report:?}");
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&failure.message));
 }
@@ -650,7 +650,7 @@ async fn child_a_forward_still_waiting_when_the_report_is_due_ends() {
         panic!("the forward did not end: {state:?}");
     };
     assert!(failure.message.contains("in time"), "{}", failure.message);
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 1, "{report:?}");
     assert!(report.forwards[0].ended.is_some(), "{report:?}");
 }
@@ -960,7 +960,7 @@ async fn child_a_kept_forward_reconnects_on_its_port_when_its_cluster_is_not_sel
     assert!(binding.connection.is(&connection), "to the new connection");
     assert!(manager.check_forward(grant.id).is_ok());
     assert_eq!(manager.active.as_deref(), Some("dev"), "still not selected");
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(
         report.forwards,
         [ForwardReconnect {
@@ -1007,7 +1007,10 @@ async fn child_a_kept_forward_whose_definition_changed_ends_saying_why() {
 
     let message = failure_of(&grant);
     assert!(message.contains("connection changed"), "{message}");
-    let report = applied.settled.await.unwrap();
+    assert_no_connection(&manager, "own");
+    // No kept feed runs in this test, so the report waits for its timer.
+    manager.proxy_report_due(manager.proxy_change.seq);
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
 }
 
@@ -1116,8 +1119,173 @@ async fn child_a_set_forward_whose_cluster_left_the_set_ends_on_a_new_route() {
 
     let message = failure_of(&grant);
     assert!(message.contains("left the running set"), "{message}");
+    assert!(!message.contains("select it"), "it is selected: {message}");
     let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+/// Asserts `id`'s slot keeps no connection: no client, no write credential, no discovery.
+fn assert_no_connection(manager: &ClusterManager, id: &str) {
+    let slot = manager.cluster(id).unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Disconnected),
+        "{:?}",
+        slot.state
+    );
+    assert!(slot.client.is_none(), "no client kept");
+    assert!(slot.write_credential.is_none(), "no write credential kept");
+    assert!(!slot.discovering, "no discovery");
+}
+
+// covers UP-125: a forward started from the running set whose cluster left the set and is not
+// selected ends at once on a proxy change, and nothing connects its slot in the background.
+#[test]
+fn a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once() {
+    in_child("child_a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once");
+}
+
+#[tokio::test]
+async fn child_a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = manager_in(dir.path()).await;
+    manager.active = Some("own".to_owned());
+    manager.sync_forwards();
+    connect(&mut manager, "own");
+    let route = manager.cluster("own").unwrap().info.grant_server().unwrap();
+    manager.unlocks.unlock("own", &route);
+    let server = manager.cluster("own").unwrap().info.server.clone().unwrap();
+    let (member, _) = Member::join(ServerIdentity::new(server), None, None);
+    manager.members.insert("own".to_owned(), member);
+    let grant = manager.set_forward_for_tests("own", 8080);
+    manager.members.remove("own");
+    keep_and_leave(&mut manager, "own", &grant).await;
+
+    let applied = bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+
+    let message = failure_of(&grant);
+    assert!(message.contains("left the running set"), "{message}");
+    assert!(message.contains("select it"), "not selected: {message}");
+    assert_no_connection(&manager, "own");
+    settle(&mut manager, "dev");
+    manager.proxy_report_due(manager.proxy_change.seq);
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+// covers UP-125: keep watching turned off after the background slot connected for a held forward
+// ends the forward and drops that connection.
+#[test]
+fn keep_watching_off_drops_the_background_connection() {
+    in_child("child_keep_watching_off_drops_the_background_connection");
+}
+
+#[tokio::test]
+async fn child_keep_watching_off_drops_the_background_connection() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    let attempt = manager.cluster("own").unwrap().attempt;
+
+    // The connection lands while the forward still waits, before the queued command.
+    let result = Ok((bounded(built_connection(&manager, "own")).await, version()));
+    bounded(manager.handle_internal(Internal::Connected {
+        cluster: "own".into(),
+        attempt,
+        result,
+    }))
+    .await;
+    assert!(
+        manager.cluster("own").unwrap().write_credential.is_some(),
+        "the forward still waited"
+    );
+    manager.cluster_mut("own").unwrap().discovering = false;
+
+    bounded(manager.set_keep_watching("own".to_owned(), None)).await;
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+
+    assert!(
+        failure_of(&grant).contains("no longer"),
+        "{:?}",
+        grant.ended
+    );
+    assert_no_connection(&manager, "own");
+}
+
+// covers UP-125: a rebind refused after the background slot connected drops that connection.
+#[test]
+fn a_refused_rebind_drops_the_background_connection() {
+    in_child("child_a_refused_rebind_drops_the_background_connection");
+}
+
+#[tokio::test]
+async fn child_a_refused_rebind_drops_the_background_connection() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    // Locked meanwhile: the gate refuses the forward on the new connection.
+    manager.unlocks.lock("own");
+    connect(&mut manager, "own");
+    manager.sync_forwards();
+
+    let message = failure_of(&grant);
+    assert!(!message.is_empty());
+    assert_no_connection(&manager, "own");
+}
+
+// covers UP-125: the report says a kept cluster came back once its kept feed did, while its slot
+// still connects for a forward in the background.
+#[test]
+fn the_report_takes_a_kept_cluster_back_on_its_feed() {
+    in_child("child_the_report_takes_a_kept_cluster_back_on_its_feed");
+}
+
+#[tokio::test]
+async fn child_the_report_takes_a_kept_cluster_back_on_its_feed() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, _grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    assert!(matches!(
+        manager.cluster("own").unwrap().state,
+        ConnectionState::Connecting
+    ));
+    bounded(crate::manager::keep_watching::tests::land_kept(
+        &mut manager,
+        "own",
+    ))
+    .await;
+    manager.sync_proxy_report();
+
+    let pending = manager
+        .proxy_change
+        .pending
+        .as_ref()
+        .expect("still pending");
+    assert!(
+        pending.report.reconnected.iter().any(|id| id == "own"),
+        "{:?}",
+        pending.report
+    );
+    stop_attempt(&mut manager, "own");
 }
 
 /// [`KUBECONFIG`] with `id` signing in through `plugin`.
@@ -1178,7 +1346,7 @@ async fn child_a_kept_forward_with_consent_runs_no_plugin() {
     assert_never_ran(&plugin).await;
     // No kept feed runs in this test, so the report waits for its timer.
     manager.proxy_report_due(manager.proxy_change.seq);
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
 }
 
@@ -1213,7 +1381,7 @@ async fn child_a_kept_forward_without_consent_runs_no_plugin() {
     let message = failure_of(&grant);
     assert!(message.contains("confirmed again"), "{message}");
     assert_never_ran(&plugin).await;
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
 }
 
@@ -1249,6 +1417,6 @@ async fn child_a_kept_forward_whose_route_moved_ends_saying_why() {
     let message = failure_of(&grant);
     assert!(message.contains("confirmed again"), "{message}");
     assert_never_ran(&plugin).await;
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
 }

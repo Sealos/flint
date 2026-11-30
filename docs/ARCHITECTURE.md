@@ -1260,7 +1260,8 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   A forward on a running set's member ends if its route moved, and one started from the set does after it left the set
   too. One on a cluster kept watching but not selected that is not in the running set connects that cluster's slot again
   in the background, as its kept feed reads only, with no sign-in program: one whose cluster signs in through a command
-  ends, saying to select it and start the forward again. An attempt already running when the setting changes goes on
+  ends, saying to select it and start the forward again. That slot drops its connection once no forward on it
+  needs it, and the report counts the cluster back once its kept feed is. An attempt already running when the setting changes goes on
   under the
   setting of its load (`connection::proxy::pinned_to`), plugin environment included, and its result is dropped with
   its slot; background sign-in consent holds only on the route keep watching was turned on for. The caller gets the
