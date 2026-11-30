@@ -837,14 +837,16 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             workload_pod("web-b", true, &["app"]),
         ]),
     );
+    // Two ready pods: Shell is a pod picker, which names none.
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Shell in web-b", "", "Scale…", "Rollout Restart…"]
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
+    press(cx, &t, "escape");
 
-    // Chosen, Shell lists the pods once more, as they are now: web-b went meanwhile.
-    click_entry(cx, &t, 1);
+    // Asked for, Shell lists the pods once more, as they are now: web-b went meanwhile.
+    dispatch(cx, &t, "detail::OpenShell", Value::Null).unwrap();
     assert_eq!(pods.waiting(), [Freshness::Current]);
     assert_eq!(
         dock_tabs(cx, &t).0,
@@ -2533,6 +2535,127 @@ async fn a_refused_entry_says_why_in_words(cx: &mut TestAppContext) {
         why,
         "Can't open a shell: kind-alpha is not connected: connection refused."
     );
+}
+
+// covers #251: a workload with several ready pods offers its Shell as a pod picker, by name,
+// the first being what the key opens; a pod with several containers has a row per container,
+// and the choice opens in that pod, not the first one.
+#[gpui_kit::test]
+async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    select_row(cx, &t, "web");
+    let_pods_list(cx, &t);
+    let listed = || {
+        Ok(vec![
+            workload_pod("web-c", true, &["app", "sidecar"]),
+            workload_pod("web-b", true, &["app"]),
+            workload_pod("web-a", false, &["app"]),
+            workload_pod("web-d", true, &["app"]),
+        ])
+    };
+    pods.answer(cx, &t, listed());
+    right_click(cx, &t, "web").await;
+    assert_eq!(
+        menu(cx, &t),
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"],
+        "several pods: no pod is named in the entry"
+    );
+    click_entry(cx, &t, 1);
+    assert_eq!(
+        submenu(cx, &t),
+        [
+            "web-b (default)",
+            "web-c \u{b7} app",
+            "web-c \u{b7} sidecar",
+            "web-d"
+        ],
+        "the ready pods by name, a row per container of a pod with several"
+    );
+    // The container of a pod with several opens in that pod, once the pods were listed again.
+    click_submenu(cx, &t, 3);
+    assert_eq!(pods.waiting(), [Freshness::Current]);
+    pods.answer(cx, &t, listed());
+    assert_eq!(dock_tabs(cx, &t).0, ["Shell: web-c \u{b7} sidecar"]);
+
+    // A pod that is not ready is refused, saying so.
+    let refused = dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-a"}),
+    );
+    let said = match refused {
+        Err(e) => e.to_string(),
+        Ok(_) => {
+            pods.answer(cx, &t, listed());
+            refusal(cx, &t).unwrap_or_default()
+        }
+    };
+    assert!(said.contains("pod web-a is not ready"), "{said}");
+    assert_eq!(dock_tabs(cx, &t).0.len(), 1);
+
+    // A pod that is gone by the time the pods are listed again is refused, saying so.
+    dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-d"}),
+    )
+    .unwrap();
+    pods.answer(cx, &t, Ok(vec![workload_pod("web-c", true, &["app"])]));
+    assert_eq!(dock_tabs(cx, &t).0.len(), 1);
+    assert_eq!(
+        refusal(cx, &t).as_deref(),
+        Some("Can't open a shell: pod web-d is gone.")
+    );
+}
+
+// covers #251: Shift-F10 and the Menu key open the menu of the selected row, and focus and
+// Escape behave as with a right-click.
+#[gpui_kit::test]
+async fn keys_open_the_menu_of_the_selected_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    focused_pods(cx, &t).await;
+    assert!(!menu_open(cx, &t));
+    for key in ["shift-f10", "menu"] {
+        press(cx, &t, key);
+        assert!(menu_open(cx, &t), "{key} opens the menu");
+        assert_ne!(app_state(cx, &t).focus, Focus::List, "the menu has focus");
+        assert_eq!(
+            menu(cx, &t).first().map(String::as_str),
+            Some("Logs"),
+            "on the selected row"
+        );
+        press(cx, &t, "escape");
+        assert!(!menu_open(cx, &t));
+        assert_eq!(app_state(cx, &t).focus, Focus::List);
+    }
+}
+
+// covers #251: Show Row Menu from the palette acts on the selected row with focus in the detail
+// pane, rather than being offered and doing nothing.
+#[gpui_kit::test]
+async fn show_row_menu_works_with_focus_in_the_detail_pane(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    focused_pods(cx, &t).await;
+    let focus = t.workspace.read_with(cx, |ws, cx| {
+        ws.detail.as_ref().unwrap().read(cx).focus_handle().clone()
+    });
+    cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_ne!(app_state(cx, &t).focus, Focus::List);
+    assert!(!menu_open(cx, &t));
+    dispatch(cx, &t, "resource_list::ShowRowMenu", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(menu_open(cx, &t), "the menu opens on the selected row");
+    assert_eq!(menu(cx, &t).first().map(String::as_str), Some("Logs"));
 }
 
 // covers #268: the streams list of a workload tab opens one pod's logs in a tab of its own, on

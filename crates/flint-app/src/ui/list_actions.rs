@@ -7,8 +7,8 @@ use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, CloseDetail, FocusFilter, FocusRows, OnView, OpenSelectedRow, SelectFirst,
-    SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, SortBy, SortByAscending,
-    SortByDescending, ToggleProblemsOnly, ToggleWide,
+    SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, ShowRowMenu, SortBy,
+    SortByAscending, SortByDescending, ToggleProblemsOnly, ToggleWide,
 };
 use super::{ResourceList, find_row, list_model};
 
@@ -30,6 +30,7 @@ impl ResourceList {
             .bind::<FocusRows>(Self::focus_rows)
             .bind::<SelectFromFilter>(Self::select_from_filter)
             .bind::<OpenSelectedRow>(Self::open_selected_row)
+            .bind::<ShowRowMenu>(Self::show_selected_row_menu)
     }
 
     pub(super) fn register_actions<E: InteractiveElement>(element: E, cx: &Context<Self>) -> E {
@@ -239,6 +240,28 @@ impl ResourceList {
             self.select_first_if_none(window, cx);
         }
         cx.notify();
+    }
+
+    /// Shift-F10 or the Menu key, or Show Row Menu from the palette: the selected row's menu, as a
+    /// right-click opens it, wherever focus is. The keys only reach here from the rows (their
+    /// binding needs the list alone in focus), so a control that has focus keeps them; a dialog
+    /// keeps everything.
+    fn show_selected_row_menu(
+        &mut self,
+        _: &ShowRowMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let (Some(selected), Some(position)) = (&self.selected, self.selected_row_menu_position())
+        else {
+            return;
+        };
+        let uid = selected.uid.to_string();
+        self.show_row_menu(uid, position, window, cx);
     }
 
     /// Enter on the rows: asks for the selected row as a click does, so a narrow window brings
