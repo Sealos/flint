@@ -3,10 +3,12 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use flint_core::WriteRefusal;
 use flint_core::cluster;
 use flint_core::port_forward::{
     ForwardRequest, ForwardState, ForwardTarget, PortForward, wait_for,
 };
+use flint_core::write::WriteError;
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options, arrivals_at, write_kubeconfigs};
 use flint_e2e::mcp::Mcp;
 use flint_e2e::scratch::Scratch;
@@ -1057,4 +1059,290 @@ fn mcp_proxy_change_child() {
             .all(|head| head.starts_with(&format!("CONNECT {} HTTP/1.1", api.addr()))),
         "{heads:?}"
     );
+}
+
+/// A `CONNECT` proxy that tunnels to the address each request names, so it can run apart from
+/// the server it leads to, and the head of each request it saw.
+async fn forwarding_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&heads);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if client.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                log.lock().unwrap().push(head.clone());
+                let Some(target) = head
+                    .strip_prefix("CONNECT ")
+                    .and_then(|rest| rest.split(' ').next())
+                else {
+                    return;
+                };
+                let Ok(mut server) = TcpStream::connect(target).await else {
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), heads)
+}
+
+/// Set for the child processes of the environment proxy tests.
+const ENVIRONMENT_CHILD: &str = "FLINT_TEST_ENVIRONMENT_PROXY_CHILD";
+
+/// Runs the test `child` in a child process with `HTTPS_PROXY` set to a [`forwarding_proxy`]
+/// running here, and `NO_PROXY` set to `no_proxy` if given. Returns the heads the proxy saw.
+fn run_environment_child(child: &str, no_proxy: Option<&str>) -> Vec<String> {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (proxy, heads) = runtime.block_on(forwarding_proxy());
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([child, "--exact", "--nocapture"])
+        .env(ENVIRONMENT_CHILD, "1")
+        .env("HTTPS_PROXY", &proxy)
+        .env_remove("https_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("KUBECONFIG", "/dev/null");
+    if let Some(no_proxy) = no_proxy {
+        command.env("NO_PROXY", no_proxy);
+    }
+    assert!(command.status().unwrap().success());
+    heads.lock().unwrap().clone()
+}
+
+/// Whether a `flint mcp` on `kubeconfig` that exposes context `fake` at `route` finds it
+/// reachable.
+fn mcp_reaches(kubeconfig: &std::path::Path, scratch: &Scratch, route: &str) -> bool {
+    std::fs::write(
+        scratch.config_dir().join("settings.toml"),
+        format!("[[ai_exposed_clusters]]\ncontext = \"fake\"\nserver = \"{route}\"\n"),
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(kubeconfig, &scratch.config_dir()).unwrap();
+    let listed = mcp
+        .call_json("list_clusters", serde_json::json!({}))
+        .unwrap();
+    listed["clusters"][0]["reachable"] == serde_json::json!(true)
+}
+
+/// Connects to `api` the way the core does, and reads its version.
+fn read_version(api: &FakeApiServer) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let kubeconfig = api.kubeconfig(None);
+        let context = kubeconfig.contexts[0].name.clone();
+        let client = cluster::connect(&kubeconfig, &context).await.unwrap();
+        cluster::server_version(&client).await.unwrap();
+    });
+    assert!(arrivals(api) > 0, "the request reached the server");
+}
+
+// covers UP-125: `HTTPS_PROXY` alone carries the core's reads and `flint mcp`'s.
+#[test]
+fn the_environment_proxy_carries_core_and_mcp_reads() {
+    let heads = run_environment_child("environment_proxy_child", None);
+    assert!(
+        heads.len() >= 2,
+        "the core and flint mcp tunnelled: {heads:?}"
+    );
+    assert!(
+        heads.iter().all(|h| h.starts_with("CONNECT 127.0.0.1:")),
+        "{heads:?}"
+    );
+}
+
+#[test]
+fn environment_proxy_child() {
+    if std::env::var_os(ENVIRONMENT_CHILD).is_none() {
+        return;
+    }
+    let proxy = std::env::var("HTTPS_PROXY").unwrap();
+    let api = FakeApiServer::start_blocking(Options::default()).unwrap();
+    read_version(&api);
+
+    let scratch = Scratch::new().unwrap();
+    let kubeconfig = scratch.path().join("kubeconfig");
+    write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
+    // The exposure holds only for the route through the proxy.
+    assert!(!mcp_reaches(&kubeconfig, &scratch, &api.url()));
+    let route = format!("{} via {proxy}", api.url());
+    assert!(mcp_reaches(&kubeconfig, &scratch, &route));
+}
+
+// covers UP-125: a server `NO_PROXY` names is reached directly, by the core and `flint mcp`.
+#[test]
+fn no_proxy_sends_the_core_and_mcp_directly() {
+    let heads = run_environment_child("no_proxy_child", Some("127.0.0.1"));
+    assert!(heads.is_empty(), "the proxy was used: {heads:?}");
+}
+
+#[test]
+fn no_proxy_child() {
+    if std::env::var_os(ENVIRONMENT_CHILD).is_none() {
+        return;
+    }
+    let api = FakeApiServer::start_blocking(Options::default()).unwrap();
+    read_version(&api);
+
+    let scratch = Scratch::new().unwrap();
+    let kubeconfig = scratch.path().join("kubeconfig");
+    write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
+    assert!(mcp_reaches(&kubeconfig, &scratch, &api.url()));
+}
+
+// covers UP-54: a local tool's context on a loopback server behind `HTTPS_PROXY` is not local,
+// so its writes are refused before anything reaches the server.
+#[test]
+fn a_loopback_server_behind_the_environment_proxy_refuses_writes() {
+    let heads = run_environment_child("environment_loopback_child", None);
+    assert!(!heads.is_empty(), "the core connected through the proxy");
+}
+
+#[test]
+fn environment_loopback_child() {
+    if std::env::var_os(ENVIRONMENT_CHILD).is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let api = editable_server().await;
+        let core =
+            core_support::Core::start_with(&api, Some("demo"), flint_core::Settings::default())
+                .await;
+        assert_refused_as_protected(&core, &api).await;
+    });
+}
+
+/// A fake API server holding the Deployment the write tests edit.
+async fn editable_server() -> FakeApiServer {
+    let api = FakeApiServer::start().await.unwrap();
+    api.set_object(
+        &core_support::deployments(),
+        core_support::editable("5000", serde_json::json!({})),
+    );
+    api
+}
+
+/// Asserts that a write review on the core's context is refused as protected, with no write
+/// request sent, and that an unlock for the direct route does not change that.
+async fn assert_refused_as_protected(core: &core_support::Core, api: &FakeApiServer) {
+    let protected = WriteError::Refused(WriteRefusal::Protected {
+        cluster: CONTEXT.to_owned(),
+    });
+    let review = || {
+        core.handle.review_write(
+            core_support::write_target(api),
+            core_support::three_replicas(),
+        )
+    };
+    assert_eq!(review().await.unwrap_err(), protected);
+    core.handle.unlock(CONTEXT, &api.url());
+    assert_eq!(review().await.unwrap_err(), protected);
+    assert_eq!(writes(api), 0, "a write request reached the server");
+}
+
+/// The requests other than reads the server received, dry runs included.
+fn writes(api: &FakeApiServer) -> usize {
+    api.requests()
+        .iter()
+        .filter(|r| r.method != http::Method::GET)
+        .count()
+}
+
+/// Writes `api`'s kubeconfig to `path`, through `proxy` if given.
+fn write_route(api: &FakeApiServer, path: &std::path::Path, proxy: Option<&str>) {
+    let mut kubeconfig = api.kubeconfig(Some("demo"));
+    kubeconfig.clusters[0].cluster.as_mut().unwrap().proxy_url = proxy.map(str::to_owned);
+    flint_e2e::fake_api::kubeconfig::write(path, &kubeconfig).unwrap();
+}
+
+// covers UP-54: a local tool's context on a loopback server behind its `proxy-url` is not
+// local: it connects through the proxy, and its writes are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loopback_server_behind_a_proxy_url_refuses_writes() {
+    let api = editable_server().await;
+    let (proxy, seen) = fake_proxy(api.addr()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kubeconfig");
+    write_route(&api, &path, Some(&format!("http://{proxy}")));
+    let core = core_support::Core::start_on(dir, vec![path], flint_core::Settings::default()).await;
+    assert!(
+        !seen.lock().unwrap().heads.is_empty(),
+        "connected through the proxy"
+    );
+    assert_refused_as_protected(&core, &api).await;
+}
+
+// covers UP-54, UP-125: a write reviewed on one route is not run once the context's proxy
+// changed, even with the new route unlocked: another proxy is another definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_reviewed_before_a_proxy_change_is_refused() {
+    let api = editable_server().await;
+    let (proxy, _) = fake_proxy(api.addr()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kubeconfig");
+    write_route(&api, &path, None);
+    let core =
+        core_support::Core::start_on(dir, vec![path.clone()], flint_core::Settings::default())
+            .await;
+    // Direct, the local tool's context takes changes.
+    let review = core
+        .handle
+        .review_write(
+            core_support::write_target(&api),
+            core_support::three_replicas(),
+        )
+        .await
+        .unwrap();
+    write_route(&api, &path, Some(&format!("http://{proxy}")));
+    core.handle.reload_kubeconfig().await.unwrap();
+    core.handle
+        .unlock(CONTEXT, &format!("{} via http://{proxy}", api.url()));
+    // Once reconnected through the proxy, a new review on the unlocked route is taken.
+    let deadline = tokio::time::Instant::now() + core_support::WAIT;
+    loop {
+        let fresh = core
+            .handle
+            .review_write(
+                core_support::write_target(&api),
+                core_support::three_replicas(),
+            )
+            .await;
+        match fresh {
+            Ok(_) => break,
+            Err(
+                WriteError::Refused(WriteRefusal::NotConnected { .. }) | WriteError::NotServed(_),
+            ) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(e) => panic!("the proxied route takes no review: {e:?}"),
+        }
+    }
+    let reviewed = writes(&api);
+    let result = core.handle.run_write(review.into_intent()).await;
+
+    assert!(matches!(result, Err(WriteError::Refused(_))), "{result:?}");
+    assert_eq!(writes(&api), reviewed, "the write reached the server");
 }
