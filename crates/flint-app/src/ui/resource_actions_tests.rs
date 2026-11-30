@@ -553,6 +553,100 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
     }
 }
 
+// covers UP-135: an HPA's Hold Replicas and Resume wait for it to load; once it has, Resume is
+// offered only over a saved hold Flint reads, and neither is offered over one it can't read or
+// on an HPA a KEDA ScaledObject runs. An HPA has no Pause.
+#[gpui_kit::test]
+async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let mut sections = standard_sections();
+    sections.push(section(
+        "autoscaling",
+        SectionKind::ApiGroup,
+        vec![entry(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            "HorizontalPodAutoscalers",
+            true,
+        )],
+    ));
+    t.connect_alpha(cx, sections.clone()).await;
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    let hpas = objects(
+        KindId::new("autoscaling", "horizontalpodautoscalers"),
+        &[("demo", "web", 0)],
+        SyncState::Synced,
+        1,
+    );
+    t.open_kind(cx, "horizontalpodautoscalers.autoscaling", hpas)
+        .await;
+    right_click(cx, &t, "web").await;
+    t.press(cx, "escape");
+    const ACTIONS: [&str; 3] = [
+        "workspace::PauseAutoscaler",
+        "workspace::HoldReplicas",
+        "workspace::ResumeAutoscaler",
+    ];
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false; 3], "nothing before the HPA loads");
+    let hpa = |min: u32, max: u32, metadata: Value| {
+        let mut object = json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web"},
+            "spec": {"minReplicas": min, "maxReplicas": max},
+        });
+        for (key, value) in metadata.as_object().unwrap() {
+            object["metadata"][key] = value.clone();
+        }
+        fetched(object)
+    };
+    let held = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+    for (min, max, metadata, expected) in [
+        (2, 10, json!({}), [false, true, false]),
+        (
+            3,
+            3,
+            json!({"annotations": {"flint.dev/held-replicas": held}}),
+            [false, true, true],
+        ),
+        (
+            3,
+            3,
+            json!({"annotations": {"flint.dev/held-replicas": "{\"minReplicas\":2}"}}),
+            [false; 3],
+        ),
+        (
+            1,
+            5,
+            json!({"ownerReferences": [{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                                        "name": "web", "uid": "uid-scaler"}]}),
+            [false; 3],
+        ),
+    ] {
+        show_fetched(cx, &t, hpa(min, max, metadata.clone()));
+        assert_eq!(offered(cx), expected, "{metadata}");
+    }
+}
+
 // covers UP-53: a drain's two options start unchecked and each says what is lost.
 #[gpui_kit::test]
 async fn the_drain_dialog_says_what_each_option_loses(cx: &mut TestAppContext) {

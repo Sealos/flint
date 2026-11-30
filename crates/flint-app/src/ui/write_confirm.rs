@@ -6,7 +6,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use flint_core::CoreHandle;
-use flint_core::autoscaler_hold::{HoldChange, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
+use flint_core::autoscaler_hold::{
+    HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
+};
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
@@ -18,7 +20,7 @@ use gpui_kit::*;
 
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
-use super::resource_actions::hold_state_text;
+use super::resource_actions::{hold_state_text, range_text};
 use super::write_binding::ConnectionGuard;
 
 /// How a confirmation words its action, and whether only its button may confirm it.
@@ -131,14 +133,71 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
         }
         ResourceChange::Autoscaler { change, from } => {
             let mut lines = vec![format!("Now: {}.", hold_state_text(*from))];
-            lines.extend(hold_lines(*change));
+            match from {
+                HoldState::Range { now, saved } => {
+                    lines.extend(hpa_hold_lines(*change, *now, *saved))
+                }
+                _ => lines.extend(hold_lines(*change)),
+            }
             lines
         }
         _ => Vec::new(),
     }
 }
 
-/// What an autoscaler's pause, hold or resume does, and the annotations it writes.
+/// What an HPA's hold or resume does from `now` and `saved`: the range it sets and the
+/// annotation it writes. A resume says both the saved range and the current one, and which it
+/// keeps.
+fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold>) -> Vec<String> {
+    // The HPA moves its target to the count, unless the target is scaled to 0: Kubernetes keeps
+    // an HPA off while its target has no replicas, so the hold does not start it.
+    let target = |replicas: u32| {
+        format!(
+            "Its target moves to {replicas} replicas when the autoscaler next acts. A target \
+             scaled to 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up."
+        )
+    };
+    match (change, saved) {
+        (HoldChange::Hold { replicas }, None) => vec![
+            format!("Sets minReplicas and maxReplicas to {replicas}, so it stops scaling."),
+            target(replicas),
+            format!(
+                "Saves its range now, {}, in {HPA_HELD} for Resume.",
+                range_text(now)
+            ),
+        ],
+        (HoldChange::Hold { replicas }, Some(saved)) => vec![
+            format!("Sets minReplicas and maxReplicas to {replicas}, so it stays stopped."),
+            target(replicas),
+            format!(
+                "Keeps the range saved by the first hold, {}, in {HPA_HELD} for Resume.",
+                range_text(saved.range)
+            ),
+        ],
+        (HoldChange::Resume, Some(saved)) => {
+            let mut lines = vec![
+                format!("Saved before the hold: {}.", range_text(saved.range)),
+                format!("Current: {}.", range_text(now)),
+            ];
+            lines.push(if saved.restores(now) {
+                format!(
+                    "Restores minReplicas {} and maxReplicas {}, and removes {HPA_HELD}.",
+                    saved.range.min, saved.range.max
+                )
+            } else {
+                format!(
+                    "Its range changed during the hold: keeps the current one and only removes \
+                     {HPA_HELD}."
+                )
+            });
+            lines
+        }
+        // Refused at review: nothing to say.
+        _ => Vec::new(),
+    }
+}
+
+/// What a KEDA scaler's pause, hold or resume does, and the annotations it writes.
 fn hold_lines(change: HoldChange) -> Vec<String> {
     match change {
         HoldChange::Pause => vec![
@@ -905,6 +964,72 @@ mod tests {
         assert_eq!(
             change_lines(&ResourceChange::Scale { from: 3, to: 0 }),
             ["Replicas: 3 to 0.", "Every pod of this workload stops."]
+        );
+    }
+
+    // covers UP-135: an HPA's hold says the range it sets and the one it saves, or keeps from the
+    // first hold; its resume says both the saved range and the current one, and restores the
+    // saved one only while the hold's range is set.
+    #[test]
+    fn an_hpa_hold_and_resume_say_the_saved_and_current_ranges() {
+        use flint_core::autoscaler_hold::{HoldChange, HoldState, ReplicaRange, SavedHold};
+        let range = |min, max| ReplicaRange { min, max };
+        let saved = Some(SavedHold {
+            range: range(2, 10),
+            held: 3,
+        });
+        let lines = |change, now, saved| {
+            change_lines(&ResourceChange::Autoscaler {
+                change,
+                from: HoldState::Range { now, saved },
+            })
+        };
+        let hold = HoldChange::Hold { replicas: 3 };
+        let text = dialog_text_saying(
+            &target(),
+            change_wording(&ResourceChange::Autoscaler {
+                change: hold,
+                from: HoldState::Range {
+                    now: range(2, 10),
+                    saved: None,
+                },
+            }),
+            &[],
+            &[],
+            "prod",
+        );
+        assert_eq!(text.title, "Hold web at 3 replicas on prod?");
+        assert_eq!(
+            lines(hold, range(2, 10), None),
+            [
+                "Now: scaling from 2 to 10 replicas.",
+                "Sets minReplicas and maxReplicas to 3, so it stops scaling.",
+                "Its target moves to 3 replicas when the autoscaler next acts. A target scaled to \
+                 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up.",
+                "Saves its range now, 2 to 10 replicas, in flint.dev/held-replicas for Resume.",
+            ]
+        );
+        let again = lines(HoldChange::Hold { replicas: 5 }, range(3, 3), saved).join("\n");
+        assert!(
+            again.contains("Keeps the range saved by the first hold, 2 to 10 replicas"),
+            "{again}"
+        );
+        assert_eq!(
+            lines(HoldChange::Resume, range(3, 3), saved)[1..],
+            [
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 3 to 3 replicas.",
+                "Restores minReplicas 2 and maxReplicas 10, and removes flint.dev/held-replicas.",
+            ]
+        );
+        assert_eq!(
+            lines(HoldChange::Resume, range(1, 4), saved)[1..],
+            [
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 1 to 4 replicas.",
+                "Its range changed during the hold: keeps the current one and only removes \
+                 flint.dev/held-replicas.",
+            ]
         );
     }
 

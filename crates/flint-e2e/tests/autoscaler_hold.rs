@@ -559,3 +559,52 @@ async fn a_false_pause_is_refused_a_pause_and_resumed() {
     core.handle.run_write(review.into_intent()).await.unwrap();
     assert_eq!(annotations(&server), json!({}));
 }
+
+// covers UP-134: every change is bound to the scale target its review read: a scaler pointed at
+// another workload since is a conflict, and nothing is written, so a hold at 0 never stops a
+// workload it was not reviewed for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retargeted_scaler_is_a_conflict() {
+    for (from, change) in [
+        (json!({}), HoldChange::Hold { replicas: 0 }),
+        (json!({}), HoldChange::Pause),
+        (json!({KEDA_PAUSED: "true"}), HoldChange::Resume),
+    ] {
+        let (server, _fixtures) = server_with(from.clone()).await;
+        let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+        let review = core
+            .handle
+            .review_write(target(&server), pause(change))
+            .await
+            .unwrap();
+        let mut moved = live(&server);
+        moved["spec"]["scaleTargetRef"] = json!({"name": "payments"});
+        server.set_object(&scaled_objects(), moved);
+        let before = server.writes().len();
+        let result = core.handle.run_write(review.into_intent()).await;
+        assert_eq!(result.unwrap_err(), WriteError::Conflict, "{change:?}");
+        assert!(patches(&server, before).is_empty(), "{change:?}");
+        assert_eq!(annotations(&server), from, "{change:?}");
+    }
+}
+
+// covers UP-134: a hold is bound to the exact pause annotations reviewed, not only to what they
+// read as: a `paused: "false"` changed to `"0"` reads alike, and is still a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_raw_pause_since_the_review_is_a_conflict() {
+    let (server, _fixtures) = server_with(json!({KEDA_PAUSED: "false"})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Hold { replicas: 2 }))
+        .await
+        .unwrap();
+    let mut changed = live(&server);
+    changed["metadata"]["annotations"] = json!({KEDA_PAUSED: "0"});
+    server.set_object(&scaled_objects(), changed);
+    let before = server.writes().len();
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert!(patches(&server, before).is_empty());
+    assert_eq!(annotations(&server), json!({KEDA_PAUSED: "0"}));
+}

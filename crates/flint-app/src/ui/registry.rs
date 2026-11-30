@@ -3722,13 +3722,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<HoldReplicas>(
             "Hold Selected Autoscaler's Replicas",
-            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
-             review and confirm it.",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload or \
+             HorizontalPodAutoscaler at, then review and confirm it.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<ResumeAutoscaler>(
             "Resume Selected Autoscaler",
-            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
+            "Let the selected KEDA ScaledObject or held HorizontalPodAutoscaler scale again, \
+             after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
