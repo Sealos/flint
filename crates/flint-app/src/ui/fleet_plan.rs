@@ -502,6 +502,8 @@ pub(in crate::ui) fn record(lines: &mut [ResultLine], result: &FleetResult) {
         FleetStatus::RolloutNotAwaited => Outcome::NotAwaited,
         FleetStatus::Failed(error) => Outcome::Failed(error_text(error)),
         FleetStatus::RolloutFailed(failure) => Outcome::Failed(rollout_failure_text(failure)),
+        // The cluster's key names: on one line, escaped like the controller's words.
+        FleetStatus::Altered(why) => Outcome::Failed(single_line(why)),
         FleetStatus::Skipped(FleetSkip::AfterFailure) => {
             Outcome::NotTried("not tried: an earlier cluster failed")
         }

@@ -1031,7 +1031,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
     );
 }
 
-// covers UP-129: an HPA that cannot scale on a cluster kept watching raises an alert naming it,
+// covers UP-133: an HPA that cannot scale on a cluster kept watching raises an alert naming it,
 // after the cluster's first check took its baseline.
 #[gpui_kit::test]
 async fn an_hpa_that_cannot_scale_raises_an_alert(cx: &mut TestAppContext) {

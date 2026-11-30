@@ -10,10 +10,11 @@
 //! allow, and a later return to an allowed role does not bring it back, however quickly it came.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tokio::sync::watch;
 
+use crate::auth_plugin::RunQueue;
 use crate::cluster::SendCheck;
 use crate::credential::CredentialSource;
 
@@ -118,26 +119,38 @@ impl CredentialPolicy for SignedInOnce {
 /// Told once when a kept connection's credential fails or is refused.
 pub(crate) type OnCredentialFailure = Arc<dyn Fn() + Send + Sync>;
 
-/// How many plugins of kept connections are running, so a quit can wait for them to be killed.
+/// The plugins of kept connections: how many are running, so a quit can wait for them to be
+/// killed, and the queue their unattended runs wait in ([`RunQueue`]). One app has one.
 #[derive(Clone)]
-pub(crate) struct PluginRuns(Arc<watch::Sender<usize>>);
+pub(crate) struct PluginRuns {
+    count: Arc<watch::Sender<usize>>,
+    queue: RunQueue,
+}
 
 impl Default for PluginRuns {
     fn default() -> Self {
-        PluginRuns(Arc::new(watch::channel(0).0))
+        PluginRuns {
+            count: Arc::new(watch::channel(0).0),
+            queue: RunQueue::default(),
+        }
     }
 }
 
 impl PluginRuns {
     pub(crate) fn track(&self) -> PluginRun {
-        self.0.send_modify(|count| *count += 1);
-        PluginRun(Arc::clone(&self.0))
+        self.count.send_modify(|count| *count += 1);
+        PluginRun(Arc::clone(&self.count))
     }
 
     /// Resolves once none is running.
     pub(crate) async fn ended(&self) {
-        let mut count = self.0.subscribe();
+        let mut count = self.count.subscribe();
         let _ = count.wait_for(|running| *running == 0).await;
+    }
+
+    /// The queue unattended runs wait in.
+    pub(crate) fn queue(&self) -> &RunQueue {
+        &self.queue
     }
 }
 
@@ -175,6 +188,36 @@ pub(crate) struct CredentialAccess {
     /// Told when a connection signed in once is used up: its refused second start, a refused
     /// token or a failed run ([`Self::signed_in_once`]).
     on_spent: Option<OnCredentialFailure>,
+    /// How its latest unattended run was ended at its deadline, if it was ([`DeadlineEnd`]).
+    deadline_end: Arc<AtomicU8>,
+}
+
+/// How an unattended run was ended at its deadline
+/// ([`crate::auth_plugin::UNATTENDED_DEADLINE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeadlineEnd {
+    /// Its program was running: it may wait for a browser sign-in nobody sees.
+    Running,
+    /// It was still waiting for its turn behind other runs: its program never started.
+    Waiting,
+}
+
+impl DeadlineEnd {
+    fn code(end: Option<Self>) -> u8 {
+        match end {
+            None => 0,
+            Some(DeadlineEnd::Running) => 1,
+            Some(DeadlineEnd::Waiting) => 2,
+        }
+    }
+
+    fn of(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(DeadlineEnd::Running),
+            2 => Some(DeadlineEnd::Waiting),
+            _ => None,
+        }
+    }
 }
 
 impl CredentialAccess {
@@ -189,6 +232,7 @@ impl CredentialAccess {
             plugin_runs: None,
             once: false,
             on_spent: None,
+            deadline_end: Arc::default(),
         }
     }
 
@@ -289,6 +333,24 @@ impl CredentialAccess {
     /// Whether this is a kept connection's access: nobody answers its program's prompts.
     pub(crate) fn unattended(&self) -> bool {
         self.on_failure.is_some()
+    }
+
+    /// How its latest unattended run was ended at its deadline
+    /// ([`crate::auth_plugin::UNATTENDED_DEADLINE`]), if it was. A later run clears it.
+    pub(crate) fn deadline_end(&self) -> Option<DeadlineEnd> {
+        DeadlineEnd::of(self.deadline_end.load(Ordering::Relaxed))
+    }
+
+    /// Whether its latest unattended run was ended at its deadline while its program ran: its
+    /// sign-in may need a browser.
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        self.deadline_end() == Some(DeadlineEnd::Running)
+    }
+
+    /// Whether its latest unattended run was ended at its deadline before its program started,
+    /// still waiting behind other runs: nothing ran, so it is tried again.
+    pub(crate) fn waited_out(&self) -> bool {
+        self.deadline_end() == Some(DeadlineEnd::Waiting)
     }
 
     /// Ends a kept connection's access, or one signed in once, after a failure, telling its
@@ -518,6 +580,27 @@ impl CredentialLease {
     /// [`CredentialGrant::note_failed`].
     pub(crate) fn note_failed(&self) {
         self.grant.note_failed();
+    }
+
+    /// How an unattended run ended at its deadline ([`CredentialAccess::deadline_end`]), or
+    /// `None` as a new one begins. Set before a failure is told, so whoever hears of it can say
+    /// why.
+    pub(crate) fn note_deadline_end(&self, end: Option<DeadlineEnd>) {
+        self.grant
+            .access
+            .deadline_end
+            .store(DeadlineEnd::code(end), Ordering::Relaxed);
+    }
+
+    /// The queue this lease's program waits in before it starts: a kept connection's, whose run
+    /// nobody watches. `None` for a run someone asked for.
+    pub(crate) fn run_queue(&self) -> Option<&RunQueue> {
+        let access = &self.grant.access;
+        access
+            .plugin_runs
+            .as_ref()
+            .filter(|_| access.unattended())
+            .map(PluginRuns::queue)
     }
 
     /// Whether the credential behind this can be stopped by a role at all.

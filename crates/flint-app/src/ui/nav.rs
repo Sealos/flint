@@ -210,6 +210,25 @@ impl NavPanel {
         }
     }
 
+    /// Forgets the open sections of clusters that are no longer listed, so contexts that come
+    /// and go (cloud CLIs adding temporary ones, a KUBECONFIG switch) leave nothing behind.
+    /// An open set with no active cluster keeps them under its first member, listed or not: that
+    /// member may have left the kubeconfig while the set runs.
+    pub fn retain_clusters(&mut self, listed: impl Fn(&str) -> bool) {
+        let shown = match (&self.set, &self.cluster) {
+            (Some(set), None) => set.first_member().cloned(),
+            _ => None,
+        };
+        self.collapsed
+            .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+    }
+
+    /// The clusters whose open sections are remembered, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn remembered_clusters(&self) -> usize {
+        self.collapsed.len()
+    }
+
     /// Shows what the open set's `members` serve (`None`: no set is open), with `selected`
     /// marked: switching the active cluster inside a set keeps the set's kind open.
     pub fn set_cluster_set(

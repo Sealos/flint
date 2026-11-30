@@ -728,7 +728,7 @@ fn hpa_object(name: &str, condition: (&str, &str, &str)) -> serde_json::Value {
     })
 }
 
-// covers UP-129: on the fake API an HPA at its maximum gets the navigation badge, the Problems
+// covers UP-133: on the fake API an HPA at its maximum gets the navigation badge, the Problems
 // toggle keeps only it, and the overview counts it; a healthy one is none of these.
 #[gpui_kit::test]
 async fn an_hpa_at_its_maximum_is_badged_filtered_and_counted(cx: &mut TestAppContext) {

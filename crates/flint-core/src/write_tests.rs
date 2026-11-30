@@ -114,6 +114,7 @@ fn reviewed() -> ReviewedEdit {
         secret: true,
         creates: false,
         reviewed_spec: None,
+        reviewed_metadata: None,
         before: String::new(),
         after: String::new(),
     }
@@ -473,4 +474,42 @@ fn an_apply_keeps_the_spec_its_dry_run_stored() {
         reviewed_spec(&json!({"spec": {}}), &json!({})),
         Some(Value::Null)
     );
+}
+
+// covers #904: an apply's write is checked only on the labels and annotations it sets or
+// removes: a webhook's stamp on a key it never names does not count as an alteration, a key it
+// sets that the write lost does, and so does one it removes that the write put back.
+#[test]
+fn an_apply_checks_only_the_metadata_keys_it_sets_or_removes() {
+    let object = |labels: Value, annotations: Value| json!({"metadata": {"name": "web", "labels": labels, "annotations": annotations}});
+    let body = object(json!({"app": "web"}), json!({"note": "next"}));
+    // Live has a label the apply leaves out, and a stamp the cluster puts back on each write.
+    let live = object(
+        json!({"app": "web", "old": "x"}),
+        json!({"note": "kept", "stamp": "1"}),
+    );
+    let dry_run = object(json!({"app": "web"}), json!({"note": "next", "stamp": "2"}));
+    let reviewed = reviewed_metadata(&body, Some(&live), &dry_run);
+
+    // A new stamp, and a key never named, are not the apply's.
+    let healthy = object(
+        json!({"app": "web", "team": "a"}),
+        json!({"note": "next", "stamp": "3", "other": "y"}),
+    );
+    assert!(altered_metadata(&reviewed, &healthy).is_empty());
+
+    let stripped = object(json!({"app": "web", "old": "x"}), json!({"stamp": "3"}));
+    assert_eq!(
+        altered_metadata(&reviewed, &stripped),
+        ["label old", "annotation note"]
+    );
+    assert_eq!(
+        altered_text(&altered_metadata(&reviewed, &stripped)),
+        "the cluster stored the change but altered label old, annotation note (an admission \
+         webhook?)"
+    );
+    // A create has no live object: only what it sets.
+    let created = reviewed_metadata(&body, None, &dry_run);
+    assert_eq!(altered_metadata(&created, &stripped), ["annotation note"]);
+    assert!(altered_metadata(&created, &json!({})).len() == 2);
 }

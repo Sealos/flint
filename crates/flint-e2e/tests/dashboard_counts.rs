@@ -267,7 +267,7 @@ fn named(snapshot: &TelemetrySnapshot, kind: ProblemKind) -> Vec<String> {
     names
 }
 
-// covers UP-129: HPAs that cannot scale or sit at their maximum are counted and named, and an HPA
+// covers UP-133: HPAs that cannot scale or sit at their maximum are counted and named, and an HPA
 // turned off or pinned at one size is not.
 // covers UP-65: each count matches what the cluster holds and names exactly those objects, and
 // goes back down once they are fixed or removed.

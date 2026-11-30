@@ -596,7 +596,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs with a problem when there are any (UP-129). Clicking a count opens the
+  and workloads short of replicas, and of HPAs with a problem when there are any (UP-133). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -876,7 +876,42 @@ Deferred until cluster sets are scheduled (#199).
   owner. A problem disappears when it clears.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
-### UP-129 See HPAs that cannot scale or sit at their maximum
+### UP-129 See my External Secrets at a glance
+
+- **When** I open a cluster that serves the External Secrets operator's resource types, Config & Storage has an
+  External Secrets entry. Clusters without the types do not show it, and the generic API group lists stay.
+- **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
+  `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
+  gets one combined screen with a cluster column.
+- A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
+  or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
+  refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- No Secret value is read or shown.
+- Tests: unit (rules), ui, e2e.
+
+### UP-130 Be told when a secret store breaks
+
+- **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
+  and notifications.
+- Everything behind one broken store is one problem and one alert for the store, with the affected count. The
+  screen still lists each affected resource. Alerts never contain Secret values.
+- Tests: unit, ui, e2e.
+
+### UP-131 Refresh an External Secret
+
+- **When** I choose Refresh on one `ExternalSecret`, or on a store to refresh all failing and stale ones behind it in
+  one cluster.
+- **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
+  cluster set.
+- Tests: unit, ui, e2e (fake API).
+
+### UP-132 See what syncs a Secret
+
+- **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
+- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
+- Tests: unit, ui.
+
+### UP-133 See HPAs that cannot scale or sit at their maximum
 - **When** a HorizontalPodAutoscaler on a watched cluster cannot read its metrics or change its target's scale
   (`AbleToScale` or `ScalingActive` false) for over two minutes, or has wanted more than its maximum replicas for
   longer than the at-limit wait (15 minutes, Settings > Thresholds "Autoscalers at limit", with per-cluster overrides).

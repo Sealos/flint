@@ -1,5 +1,8 @@
 # Each cluster opens on a dashboard, with hours of in-memory trends
 
+**Amended by [ADR-0023](./0023-external-secrets-view.md).** The problem list adds failing External Secrets resources,
+grouped by broken store.
+
 After connecting, Flint used to show "Pick a kind". Users want to know straight away whether anything is wrong and
 how full the cluster is. Each cluster therefore opens on a **dashboard**, also reachable from an **Overview** entry at
 the top of the resource tree, and a cluster set ([ADR-0014](./0014-cluster-sets-and-combined-views.md)) gets one

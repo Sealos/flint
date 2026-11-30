@@ -270,7 +270,7 @@ async fn an_expired_login_is_reported_and_recovers() {
     feed.stop().await;
 }
 
-// covers UP-129: HPAs it may not read are "cannot be checked", never a healthy zero.
+// covers UP-133: HPAs it may not read are "cannot be checked", never a healthy zero.
 #[tokio::test]
 async fn hpas_it_may_not_read_are_unknown_never_zero() {
     let server = FakeApiServer::start().await.unwrap();

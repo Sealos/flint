@@ -928,7 +928,7 @@ fn a_finished_rollout_leaves_the_feed_after_an_hour() {
     assert_eq!(total, 2);
 }
 
-// covers UP-129: the HPA count is drawn only when it is not zero, and when it cannot be checked.
+// covers UP-133: the HPA count is drawn only when it is not zero, and when it cannot be checked.
 #[gpui_kit::test]
 async fn the_hpa_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     let model = empty_model();
