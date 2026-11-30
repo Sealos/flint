@@ -11,7 +11,7 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::cluster::ClusterId;
 use crate::problems::{
-    Problem, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity, ProblemSubject,
+    Problem, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity, ProblemSubject, Scaler,
     WorkloadKind,
 };
 
@@ -189,6 +189,7 @@ enum ObjectIdentity<'a> {
     Node(Option<&'a str>),
     Job(Option<&'a str>),
     Workload(WorkloadKind, Option<&'a str>),
+    Scaler(Scaler, Option<&'a str>),
 }
 
 impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
@@ -234,6 +235,16 @@ impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
                 name.as_str(),
                 namespace.as_str(),
                 ObjectIdentity::Workload(*kind, uid.as_deref()),
+            ),
+            ProblemSubject::Scaler {
+                scaler,
+                namespace,
+                name,
+                uid,
+            } => (
+                name.as_str(),
+                namespace.as_str(),
+                ObjectIdentity::Scaler(*scaler, uid.as_deref()),
             ),
         };
         Self {

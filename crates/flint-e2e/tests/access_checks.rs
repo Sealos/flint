@@ -320,12 +320,12 @@ fn launches(log: &std::path::Path) -> usize {
 }
 
 /// Waits until the active context's problem feed, which runs in On view too (#715), has started:
-/// it watches its seven kinds in requests that arrived after the first `since`, and then nothing
+/// it watches its eight kinds in requests that arrived after the first `since`, and then nothing
 /// is in flight, nothing arrives and the plugin in `log` is not launched for a while. The feed's
 /// requests use the context's credential, and with an expired token each refresh launches its
 /// plugin, so they must be done before launches are counted for anything else.
 async fn feed_settled(api: &FakeApiServer, since: usize, log: &std::path::Path) {
-    const KINDS: [&str; 7] = [
+    const KINDS: [&str; 8] = [
         "/api/v1/pods",
         "/api/v1/nodes",
         "/apis/batch/v1/jobs",
@@ -333,6 +333,7 @@ async fn feed_settled(api: &FakeApiServer, since: usize, log: &std::path::Path) 
         "/apis/apps/v1/statefulsets",
         "/apis/apps/v1/daemonsets",
         "/apis/apps/v1/replicasets",
+        "/apis/autoscaling/v2/horizontalpodautoscalers",
     ];
     let watching = || {
         let arrived = api.arrivals();

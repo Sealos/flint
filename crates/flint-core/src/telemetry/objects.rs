@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::autoscaling::v2::{
+    HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, HorizontalPodAutoscalerStatus,
+};
 use k8s_openapi::api::batch::v1::{Job, JobStatus};
 use k8s_openapi::api::core::v1::{
     Container, ContainerState, ContainerStatus, Node, NodeStatus, Pod, PodSpec, PodStatus,
@@ -153,6 +156,7 @@ pub(super) struct Stores {
     pub(super) stateful_sets: KindStore<StatefulSet>,
     pub(super) daemon_sets: KindStore<DaemonSet>,
     pub(super) replica_sets: KindStore<ReplicaSet>,
+    pub(super) hpas: KindStore<HorizontalPodAutoscaler>,
 }
 
 impl Stores {
@@ -167,6 +171,7 @@ impl Stores {
                 WatchedKind::StatefulSets => &self.stateful_sets.check,
                 WatchedKind::DaemonSets => &self.daemon_sets.check,
                 WatchedKind::ReplicaSets => &self.replica_sets.check,
+                WatchedKind::HorizontalPodAutoscalers => &self.hpas.check,
             };
             (kind, check.clone())
         })
@@ -473,6 +478,38 @@ impl Tracked for ReplicaSet {
     }
 }
 
+impl Tracked for HorizontalPodAutoscaler {
+    type Extra = ();
+    type Totals = ();
+    type TallySlot = ();
+
+    fn store(stores: &mut Stores) -> &mut KindStore<Self> {
+        &mut stores.hpas
+    }
+
+    /// Keeps the replica bounds, the target and the conditions without their messages, which
+    /// carry server-supplied text. The metrics and behaviour are not read.
+    fn trim(&mut self) {
+        trim_meta(&mut self.metadata);
+        self.spec = HorizontalPodAutoscalerSpec {
+            min_replicas: self.spec.min_replicas,
+            max_replicas: self.spec.max_replicas,
+            scale_target_ref: std::mem::take(&mut self.spec.scale_target_ref),
+            ..HorizontalPodAutoscalerSpec::default()
+        };
+        self.status = self.status.take().map(|status| {
+            let mut conditions = status.conditions;
+            for condition in conditions.iter_mut().flatten() {
+                condition.message = None;
+            }
+            HorizontalPodAutoscalerStatus {
+                conditions,
+                ..HorizontalPodAutoscalerStatus::default()
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -519,6 +556,31 @@ mod tests {
         let spec = trimmed.spec.as_ref().unwrap();
         assert_eq!(spec.restart_policy.as_deref(), Some("Always"));
         assert_eq!(spec.containers[0].restart_policy.as_deref(), Some("Always"));
+    }
+
+    #[test]
+    fn a_trimmed_hpa_keeps_its_bounds_and_conditions_and_no_server_text() {
+        let mut hpa: HorizontalPodAutoscaler = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "demo", "uid": "u",
+                         "annotations": {"note": "secret-looking"}},
+            "spec": {"minReplicas": 2, "maxReplicas": 5,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                     "metrics": [{"type": "External", "external": {
+                         "metric": {"name": "queue"}, "target": {"type": "Value", "value": "1"}}}]},
+            "status": {"currentReplicas": 5, "desiredReplicas": 5, "conditions": [{
+                "type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas",
+                "message": "server text"}]}
+        }))
+        .unwrap();
+        hpa.trim();
+        let text = serde_json::to_string(&hpa).unwrap();
+        for gone in ["secret-looking", "server text", "queue"] {
+            assert!(!text.contains(gone), "{gone} was kept: {text}");
+        }
+        assert_eq!((hpa.spec.min_replicas, hpa.spec.max_replicas), (Some(2), 5));
+        assert_eq!(hpa.spec.scale_target_ref.name, "web");
+        let conditions = hpa.status.unwrap().conditions.unwrap();
+        assert_eq!(conditions[0].reason.as_deref(), Some("TooManyReplicas"));
     }
 
     #[test]

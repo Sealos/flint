@@ -202,6 +202,8 @@ pub fn release_label(r: &HelmRelease) -> String {
 enum Load<T> {
     Loading,
     Ready(T),
+    /// helm is not installed: a message with the install hint, not a failure.
+    HelmMissing(HelmError),
     Failed(HelmError),
 }
 
@@ -264,6 +266,41 @@ impl HelmView {
         }
     }
 
+    /// How the tab is doing, as the window's state reports it.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn status_state(&self) -> (super::view_state::TabStatusState, String) {
+        use super::view_state::TabStatusState as S;
+        match &self.releases {
+            Load::Loading => (S::Connecting, "Loading…".to_owned()),
+            Load::Ready(_) => (S::Watching, "Live".to_owned()),
+            Load::HelmMissing(error) => (
+                S::Ended {
+                    reason: Some(error.to_string()),
+                    pod_deleted: false,
+                },
+                error.to_string(),
+            ),
+            Load::Failed(error) => (
+                S::Failed {
+                    reason: error.to_string(),
+                },
+                error.to_string(),
+            ),
+        }
+    }
+
+    /// What the list shows, one line each, as the window's state reports it: the reason helm
+    /// could not read, or the releases.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn row_labels(&self) -> Vec<String> {
+        match &self.releases {
+            Load::Loading => vec!["Loading…".to_owned()],
+            Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
+            Load::Ready(releases) if releases.is_empty() => vec![EMPTY.to_owned()],
+            Load::Ready(releases) => releases.iter().map(release_label).collect(),
+        }
+    }
+
     fn selected_release(&self) -> Option<&HelmRelease> {
         match &self.releases {
             Load::Ready(releases) => releases.get(self.selected?),
@@ -320,6 +357,7 @@ impl HelmView {
                 self.load_pane(cx);
             }
             Ok(_) => self.releases = Load::Failed(HelmError::BadOutput),
+            Err(error @ HelmError::NotInstalled) => self.releases = Load::HelmMissing(error),
             Err(error) => self.releases = Load::Failed(error),
         }
         cx.notify();
@@ -557,7 +595,7 @@ impl HelmView {
             Load::Loading => self
                 .message("helm-pane-loading", "Loading…".to_owned(), cx)
                 .into_any_element(),
-            Load::Failed(error) => self
+            Load::HelmMissing(error) | Load::Failed(error) => self
                 .message("helm-pane-error", error.to_string(), cx)
                 .into_any_element(),
             Load::Ready(lines) => {
@@ -587,6 +625,8 @@ impl DockItem for HelmView {
         match self.releases {
             Load::Loading => TabStatus::Starting,
             Load::Ready(_) => TabStatus::Live,
+            // Nothing will come and nothing failed: a neutral tab, not a red one.
+            Load::HelmMissing(_) => TabStatus::Ended,
             Load::Failed(_) => TabStatus::Failed,
         }
     }
@@ -606,7 +646,7 @@ impl Render for HelmView {
         let count = self.release_count();
         let summary = match (&self.releases, self.truncated) {
             (Load::Loading, _) => "Loading…".to_owned(),
-            (Load::Failed(_), _) => "Helm releases".to_owned(),
+            (Load::HelmMissing(_) | Load::Failed(_), _) => "Helm releases".to_owned(),
             (Load::Ready(_), true) => format!("First {MAX_ROWS} releases"),
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
             (Load::Ready(_), false) => format!("{count} releases"),
@@ -614,6 +654,9 @@ impl Render for HelmView {
         let body = match &self.releases {
             Load::Loading => self
                 .message("helm-loading", "Loading…".to_owned(), cx)
+                .into_any_element(),
+            Load::HelmMissing(error) => self
+                .message("helm-missing", error.to_string(), cx)
                 .into_any_element(),
             Load::Failed(error) => self
                 .message("helm-error", error.to_string(), cx)
@@ -753,7 +796,9 @@ impl Render for HelmView {
 
 #[cfg(test)]
 mod tests {
-    use flint_core::helm::{HelmDetails, HelmOutput, HelmRelease, HelmRevision};
+    use flint_core::helm::{HelmDetails, HelmError, HelmOutput, HelmRelease, HelmRevision};
+
+    use crate::ui::dock::DockItem as _;
 
     use super::{
         Lines, NO_VALUES, Pane, details_text, history_text, keep_selection, pane_lines,
@@ -778,6 +823,7 @@ mod tests {
     ) {
         use crate::ui::registry::ActionError;
         use crate::ui::support_tests::open_workspace;
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -799,11 +845,68 @@ mod tests {
             .unwrap();
             t.wait_for_element(cx, "helm-releases-view").await;
         }
-        t.wait_for_element(cx, "helm-error").await;
+        // Without `helm` on this machine's `PATH` the list says so; with one, it fails: either way
+        // the tab answers with a message.
+        cx.wait_for(t.window, crate::ui::support_tests::WAIT, |window, _| {
+            window.try_find("helm-error").is_some() || window.try_find("helm-missing").is_some()
+        })
+        .await;
+    }
+
+    // UP-72: no helm installed is a message with the install hint on a neutral tab; any other
+    // failure keeps the red failed state.
+    #[gpui_kit::test]
+    async fn a_missing_helm_is_a_message_and_a_failure_is_not(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui::dock::TabStatus;
+        use crate::ui::support_tests::{WAIT, open_workspace};
+        use crate::ui::view_state::TabStatusState;
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": "kind-beta"}),
+        )
+        .unwrap();
+        t.wait_for_element(cx, "helm-releases-view").await;
+        cx.wait_for(t.window, WAIT, |window, _| {
+            window.try_find("helm-error").is_some() || window.try_find("helm-missing").is_some()
+        })
+        .await;
+        let view = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .unwrap();
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotInstalled), cx)
+        });
+        t.wait_for_element(cx, "helm-missing").await;
         assert!(
-            t.label(cx, "helm-error")
-                .is_some_and(|text| !text.is_empty())
+            t.label(cx, "helm-missing")
+                .is_some_and(|text| text.contains("https://helm.sh/docs/intro/install/"))
         );
+        assert!(t.label(cx, "helm-error").is_none());
+        let (state, status) =
+            view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
+        assert!(matches!(state.0, TabStatusState::Ended { .. }), "{state:?}");
+        assert_eq!(status, TabStatus::Ended);
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotStarted), cx)
+        });
+        t.wait_for_element(cx, "helm-error").await;
+        assert!(t.label(cx, "helm-missing").is_none());
+        let (state, status) =
+            view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
+        assert!(
+            matches!(state.0, TabStatusState::Failed { .. }),
+            "{state:?}"
+        );
+        assert_eq!(status, TabStatus::Failed);
     }
 
     // A tab that could not run at first stays on the definition it opened on: a refresh after
