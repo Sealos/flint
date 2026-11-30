@@ -1226,10 +1226,15 @@ pub mod combined {
 
     /// A limited member's short note: the namespaces its rows come from.
     pub fn limited_note(limit: &NamespaceLimit) -> String {
-        if limit.listed.is_empty() {
+        let note = if limit.listed.is_empty() {
             "no namespaces listed".to_owned()
         } else {
             format!("only {}", limit.listed.join(", "))
+        };
+        match limit.unlisted {
+            0 => note,
+            1 => format!("{note}; 1 more namespace not listed"),
+            n => format!("{note}; {n} more namespaces not listed"),
         }
     }
 

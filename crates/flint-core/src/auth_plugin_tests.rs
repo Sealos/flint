@@ -1319,6 +1319,7 @@ async fn a_lease_ended_before_the_spawn_starts_no_plugin() {
         &exec,
         &[],
         &lease,
+        None,
         std::future::ready(Acquired::None),
         || started = true,
     )
@@ -1450,4 +1451,344 @@ fn plugin_problems_name_the_plugin_in_the_summary() {
             .as_str()
             .contains("`kubelogin` timed out, so it is not run again until ")
     );
+}
+
+/// A kept connection's access, under consent, whose runs wait in `runs_in`'s queue.
+fn kept(runs_in: &crate::connection::policy::PluginRuns) -> CredentialAccess {
+    CredentialAccess::consented(Arc::new(|| {}), None, runs_in.clone())
+}
+
+/// Resolves `plugin`'s credential under `access`, as a kept connection's sign-in does.
+async fn resolve_kept(
+    plugin: &FakePlugin,
+    access: &CredentialAccess,
+) -> Result<Resolved, AuthError> {
+    let mut config = config(&plugin.kubeconfig("https://127.0.0.1:1")).await;
+    let grant = access.grant(CredentialSource::Plugin);
+    resolve_with_grant(&mut config, "ctx", &grant, None).await
+}
+
+// ADR-0022: an unattended run waits while another run of the same program goes, and its time in
+// the queue counts against its deadline: a turn that never comes ends it at the deadline, and
+// its program never starts. Nothing ran, so the reason says it waited behind other sign-ins, not
+// that it may need a browser.
+#[tokio::test(start_paused = true)]
+async fn a_queued_unattended_run_ends_at_its_deadline_without_starting() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::fs::canonicalize(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let access = kept(&runs_in);
+
+    let started = tokio::time::Instant::now();
+    let Err(error) = resolve_kept(&plugin, &access).await else {
+        panic!("its turn never comes");
+    };
+
+    assert_eq!(started.elapsed(), UNATTENDED_DEADLINE);
+    assert!(matches!(&error, AuthError::AuthExec(text) if text == "flint:waited-out:plugin"));
+    assert_eq!(runs(&plugin), 0, "it never started");
+    assert!(!access.ran_out_of_time());
+    assert!(access.waited_out());
+    assert_eq!(runs_in.queue().counts(), (1, 0), "it left the queue");
+    let summary = ClusterError::kube(kube::Error::Auth(error)).summary();
+    assert_eq!(
+        summary.as_str(),
+        "authentication failed: the exec auth plugin `plugin` waited too long behind other \
+         sign-ins in the background and did not start; it is tried again"
+    );
+}
+
+// ADR-0022: ending the access of a run waiting in the queue removes it from the queue, and its
+// program never starts.
+#[tokio::test]
+async fn ending_the_access_removes_a_queued_run() {
+    let plugin = Arc::new(printing(r#"{"token":"t"}"#));
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::fs::canonicalize(plugin.path()).unwrap();
+    let ahead = runs_in.queue().turn(program).await;
+    let access = kept(&runs_in);
+    let waiting = tokio::spawn({
+        let (access, plugin) = (access.clone(), Arc::clone(&plugin));
+        async move { resolve_kept(&plugin, &access).await.map(drop) }
+    });
+    for _ in 0..500 {
+        if runs_in.queue().counts() == (1, 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runs_in.queue().counts(), (1, 1), "it waits for its turn");
+
+    access.revoke();
+
+    let Err(error) = waiting.await.unwrap() else {
+        panic!("an ended access signs nothing in");
+    };
+    assert!(is_not_allowed(&error), "{error}");
+    assert_eq!(runs_in.queue().counts(), (1, 0), "it left the queue");
+    drop(ahead);
+    assert_eq!(
+        runs_in.queue().counts(),
+        (0, 0),
+        "and was not started after"
+    );
+    assert_eq!(runs(&plugin), 0);
+    assert!(!access.ran_out_of_time());
+}
+
+// ADR-0022: a run someone asked for (a selection's sign-in) does not wait in the unattended
+// queue.
+#[tokio::test]
+async fn a_foreground_run_does_not_wait_in_the_queue() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::fs::canonicalize(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let mut config = config(&plugin.kubeconfig("https://127.0.0.1:1")).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        resolve_with_grant(&mut config, "ctx", &always_allowed(), None),
+    )
+    .await
+    .expect("no wait")
+    .unwrap();
+    assert_eq!(runs(&plugin), 1);
+}
+
+// ADR-0022: an unattended refresh has the unattended deadline, its time queued included. One
+// that only waited ran nothing: the access goes on, and the next request tries again.
+#[tokio::test(start_paused = true)]
+async fn a_queued_unattended_refresh_ends_at_its_deadline() {
+    let plugin = printing(r#"{"token":"t-new","expirationTimestamp":"2999-01-01T00:00:00Z"}"#);
+    let mut exec = config(&plugin.kubeconfig("https://127.0.0.1:1"))
+        .await
+        .auth_info
+        .exec
+        .unwrap();
+    exec.interactive_mode = Some(ExecInteractiveMode::Never);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::fs::canonicalize(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let access = CredentialAccess::consented(
+        Arc::new({
+            let failed = Arc::clone(&failed);
+            move || failed.store(true, std::sync::atomic::Ordering::SeqCst)
+        }),
+        None,
+        runs_in.clone(),
+    );
+    let token = RefreshingToken(Arc::new(TokenShared {
+        state: Arc::new(tokio::sync::Mutex::new(TokenState {
+            context: "queued-refresh".to_owned(),
+            exec: exec.clone(),
+            proxy: Vec::new(),
+            token: SecretString::from("t-old"),
+            expires: "2000-01-01T00:00:00Z".parse().unwrap(),
+            refreshing: None,
+            resting: None,
+        })),
+        grant: access.grant(CredentialSource::Plugin),
+        task: std::sync::Mutex::default(),
+    }));
+    let started = tokio::time::Instant::now();
+    let Err(error) = token
+        .start_refresh(
+            exec,
+            Vec::new(),
+            "queued-refresh".to_owned(),
+            std::future::ready(Acquired::None),
+        )
+        .await
+    else {
+        panic!("its turn never comes");
+    };
+    assert_eq!(started.elapsed(), UNATTENDED_DEADLINE);
+    assert!(matches!(&*error, AuthError::AuthExec(text) if text == "flint:waited-out:plugin"));
+    assert_eq!(runs(&plugin), 0);
+    assert!(access.waited_out());
+    assert!(
+        !failed.load(std::sync::atomic::Ordering::SeqCst),
+        "the access goes on"
+    );
+    assert!(
+        access.grant(CredentialSource::Plugin).allowed(),
+        "a later request may run it"
+    );
+}
+
+/// `plugin`'s kubeconfig with `command` in place of the plugin's own path.
+fn kubeconfig_running(plugin: &FakePlugin, command: &std::path::Path) -> Kubeconfig {
+    let yaml = plugin.user_yaml().replace(
+        &plugin.path().display().to_string(),
+        &command.display().to_string(),
+    );
+    Kubeconfig::from_yaml(&format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: \
+         https://127.0.0.1:1\nusers:\n- name: u\n  user:\n{yaml}contexts:\n- name: ctx\n  \
+         context:\n    cluster: c\n    user: u\n"
+    ))
+    .unwrap()
+}
+
+/// Waits until `queue` holds `wanted` (running, waiting).
+async fn until_queue(queue: &RunQueue, wanted: (usize, usize)) {
+    for _ in 0..500 {
+        if queue.counts() == wanted {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(queue.counts(), wanted);
+}
+
+// ADR-0022: a symlink to a program and the program are one program: their runs share one lane.
+// The lane is read again when the turn comes: a link pointed elsewhere meanwhile waits for its
+// new program's lane.
+#[tokio::test]
+async fn a_symlink_and_its_program_take_turns_read_when_the_turn_comes() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let other = printing(r#"{"token":"t"}"#);
+    let link = plugin.dir.path().join("link");
+    std::os::unix::fs::symlink(plugin.path(), &link).unwrap();
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let queue = runs_in.queue().clone();
+    let target = queue
+        .turn(std::fs::canonicalize(plugin.path()).unwrap())
+        .await;
+    let elsewhere = queue
+        .turn(std::fs::canonicalize(other.path()).unwrap())
+        .await;
+    let access = kept(&runs_in);
+    let waiting = tokio::spawn({
+        let (access, kubeconfig) = (access.clone(), kubeconfig_running(&plugin, &link));
+        async move {
+            let mut config = config(&kubeconfig).await;
+            let grant = access.grant(CredentialSource::Plugin);
+            resolve_with_grant(&mut config, "ctx", &grant, None)
+                .await
+                .map(drop)
+        }
+    });
+    until_queue(&queue, (2, 1)).await;
+    assert_eq!(runs(&plugin), 0, "the link waits for its program's run");
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(other.path(), &link).unwrap();
+    drop(target);
+    until_queue(&queue, (1, 1)).await;
+    assert_eq!(
+        runs(&plugin),
+        0,
+        "it now runs the other program, which is running"
+    );
+
+    drop(elsewhere);
+    waiting.await.unwrap().unwrap();
+    // Each run is noted in its `PLUGIN_DIR`: the first plugin's directory.
+    assert_eq!(runs(&plugin), 1);
+}
+
+#[tokio::test]
+async fn a_symlink_queues_as_its_program() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let link = plugin.dir.path().join("link");
+    std::os::unix::fs::symlink(plugin.path(), &link).unwrap();
+    let mut keys = Vec::new();
+    for command in [link, plugin.path()] {
+        let exec = config(&kubeconfig_running(&plugin, &command))
+            .await
+            .auth_info
+            .exec
+            .unwrap();
+        keys.push(queue_key(&exec, &command.display().to_string()));
+    }
+    assert_eq!(keys[0], keys[1]);
+    assert_eq!(keys[0], std::fs::canonicalize(plugin.path()).unwrap());
+}
+
+// ADR-0022: the deadline is asked right before the start, not only by the timer around the run:
+// a run whose turn came as its deadline passed starts nothing, and says it never ran.
+#[tokio::test]
+async fn a_run_past_its_deadline_at_its_turn_starts_nothing() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = kept(&runs_in);
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    let exec = config(&plugin.kubeconfig("https://127.0.0.1:1"))
+        .await
+        .auth_info
+        .exec
+        .unwrap();
+    let mut started = false;
+    let passed = tokio::time::Instant::now();
+    let Err(error) = run(
+        &exec,
+        &[],
+        &lease,
+        Some(passed),
+        std::future::ready(Acquired::None),
+        || started = true,
+    )
+    .await
+    else {
+        panic!("nothing runs past its deadline");
+    };
+    assert!(!started);
+    assert!(matches!(&error, AuthError::AuthExec(text) if text == "flint:waited-out:plugin"));
+    assert!(access.waited_out());
+    assert_eq!(runs_in.queue().counts(), (0, 0), "its turn was given back");
+    assert_eq!(runs(&plugin), 0);
+}
+
+// ADR-0022: a run ended while its plugin runs keeps its program's turn until the plugin is
+// reaped and what it started is gone, so the next run of the program never meets them.
+#[tokio::test]
+async fn the_next_run_waits_until_an_ended_plugin_is_gone() {
+    let plugin = Arc::new(FakePlugin::hanging());
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = kept(&runs_in);
+    let running = tokio::spawn({
+        let (access, plugin) = (access.clone(), Arc::clone(&plugin));
+        async move { resolve_kept(&plugin, &access).await.map(drop) }
+    });
+    let (pid, child) = plugin.wait_started().await;
+
+    access.revoke();
+    let next = runs_in
+        .queue()
+        .turn(std::fs::canonicalize(plugin.path()).unwrap());
+    let _next = tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("the turn comes once the plugin is gone");
+
+    assert!(!exists(pid), "the plugin was reaped first");
+    assert!(!live(child), "and what it started was killed");
+    assert!(running.await.unwrap().is_err());
+}
+
+// ADR-0022: whether a run ran out of time is about the latest run alone: a plugin that fails at
+// once after an earlier run timed out is an ordinary failure.
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_a_timeout_is_an_ordinary_failure() {
+    let hanging = FakePlugin::hanging();
+    let failing = FakePlugin::new("echo nope >&2\nexit 1\n");
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = kept(&runs_in);
+
+    let Err(error) = resolve_kept(&hanging, &access).await else {
+        panic!("it hangs");
+    };
+    assert!(matches!(&error, AuthError::AuthExec(text) if text == "flint:out-of-time:plugin"));
+    assert!(access.ran_out_of_time());
+
+    // Real time again: the failing plugin exits long before its deadline.
+    tokio::time::resume();
+    let Err(error) = resolve_kept(&failing, &access).await else {
+        panic!("it fails");
+    };
+    assert!(matches!(error, AuthError::AuthExecRun { .. }), "{error}");
+    assert!(!access.ran_out_of_time());
+    assert!(!access.waited_out());
 }

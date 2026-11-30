@@ -967,16 +967,18 @@ impl CoreHandle {
 
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
-    /// [`Subscription::changed`] resolves at once; later ones at most about every 100 ms, however
-    /// fast the cluster changes. Dropping the subscription closes it. Never blocks.
+    /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
+    /// once the watch has published its current rows; later ones at most about every 100 ms,
+    /// however fast the cluster changes. Dropping the subscription closes it. Never blocks.
     pub fn subscribe(&self, cluster: &str, kind: &KindId) -> Subscription {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
-        let (mut rx, request) = match self.bound.as_deref() {
+        let (rx, request) = match self.bound.as_deref() {
             // Bound to a member: its own channel, which the core connects only while the member
             // holds, so it can't read what a watch of a replacement server publishes.
             Some(member) => {
                 let empty = KindSnapshot::empty(cluster.to_owned(), kind.clone(), SyncState::Idle);
-                let (feed, rx) = watch::channel(Arc::new(empty));
+                let (feed, mut rx) = watch::channel(Arc::new(empty));
+                rx.mark_changed();
                 let request = Request::SubscribeMember {
                     id,
                     cluster: cluster.to_owned(),
@@ -987,7 +989,9 @@ impl CoreHandle {
                 (rx, request)
             }
             None => {
-                let (hub, rx) = self.hubs.subscribe(cluster, kind);
+                // Marked unseen unless the hub let its rows go while nobody read them: then the
+                // first `changed` waits for the rows the watch publishes when woken.
+                let (hub, rx) = self.hubs.subscribe_current(cluster, kind);
                 // A running watch publishes what it held back while nobody listened.
                 hub.wake.notify_one();
                 let request = Request::Subscribe {
@@ -998,7 +1002,6 @@ impl CoreHandle {
                 (rx, request)
             }
         };
-        rx.mark_changed();
         let _ = self.requests.push(request);
         Subscription {
             id,
@@ -1412,6 +1415,13 @@ impl CoreHandle {
             hubs.stored(&cluster, STORED_WAIT).await
         });
         async move { task.await.unwrap_or_default() }
+    }
+
+    /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for
+    /// one, for tests that act while a run waits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plugin_queue_for_tests(&self) -> (usize, usize) {
+        self.kept.runs().queue().counts()
     }
 
     /// Puts `snapshot` in its kind's store as a watch would, for front-end tests of what reads

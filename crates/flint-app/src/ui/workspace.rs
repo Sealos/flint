@@ -2,6 +2,7 @@
 //! with a header (breadcrumb, namespace filter, watch mode), the resource list, and the detail
 //! pane, above the bottom dock (log tabs, which outlive cluster switches).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1336,7 +1337,15 @@ impl Workspace {
                 None => Task::ready(()),
             };
         }
+        let listed: HashSet<ClusterId> = self
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .map(|c| c.info.name.clone())
+            .collect();
         self.nav.update(cx, |nav, cx| {
+            nav.retain_clusters(|cluster| listed.contains(cluster));
             nav.set_connection_failed(failed, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(
@@ -1963,11 +1972,10 @@ impl Workspace {
                 model.writes_paused(cluster),
             );
             let ring = cursor.as_deref() == Some(cluster.info.name.as_str());
-            let keep = model
-                .keep_watching(&cluster.info.name)
-                .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                    (view.status, view.sign_in)
-                });
+            let keep = model.keep_watching(&cluster.info.name).map_or(
+                (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
+                |view| (view.status, view.sign_in, view.may_need_browser),
+            );
             list = list.child(self.render_cluster_row(
                 cluster,
                 (
@@ -2077,11 +2085,18 @@ impl Workspace {
         (is_active, ring, set_member, presence, tooltip): (bool, bool, bool, Presence<'_>, String),
         (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
-        (settings_ok, names, tag, (keep, keep_sign_in), can_disconnect, subtitle_chars): (
+        (
+            settings_ok,
+            names,
+            tag,
+            (keep, keep_sign_in, keep_browser),
+            can_disconnect,
+            subtitle_chars,
+        ): (
             bool,
             &ClusterNames,
             Option<ClusterTag>,
-            (KeepWatching, BackgroundSignIn),
+            KeepRowState,
             bool,
             usize,
         ),
@@ -2211,7 +2226,8 @@ impl Workspace {
                                     Tag::warning().outline().xsmall().child(badge)
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(keep_watching::toggle_tip(keep)).build(window, cx)
+                                    Tooltip::new(keep_watching::toggle_tip(keep, keep_browser))
+                                        .build(window, cx)
                                 })
                                 .test_support(),
                         )
@@ -2567,17 +2583,16 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let model = self.model.read(cx);
-        let (status, sign_in) = model
-            .keep_watching(cluster)
-            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                (view.status, view.sign_in)
-            });
+        let (status, sign_in, may_need_browser) = model.keep_watching(cluster).map_or(
+            (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
+            |view| (view.status, view.sign_in, view.may_need_browser),
+        );
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()
             .ghost()
             .label(keep_watching::toggle_label(status, sign_in))
-            .tooltip(keep_watching::toggle_tip(status))
+            .tooltip(keep_watching::toggle_tip(status, may_need_browser))
             .disabled(!settings_ok)
             .on_click(registry::on_click(ToggleKeepWatching {
                 cluster: cluster.to_owned(),
@@ -4648,6 +4663,10 @@ mod state;
 
 #[path = "workspace_unapplied.rs"]
 mod unapplied;
+
+/// A sidebar row's keep-watching state: its status, its background sign-in, and whether its
+/// sign-in may need a browser ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
+type KeepRowState = (KeepWatching, BackgroundSignIn, bool);
 
 #[cfg(test)]
 #[path = "workspace_unapplied_tests.rs"]

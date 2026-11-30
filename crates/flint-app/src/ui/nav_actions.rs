@@ -229,6 +229,62 @@ mod tests {
         );
     }
 
+    // An open set with no active cluster keeps its open sections under its first member. That
+    // member leaving the kubeconfig does not reset them on every update (#143).
+    #[gpui_kit::test]
+    fn a_set_keeps_its_open_sections_when_its_first_member_leaves(cx: &mut TestAppContext) {
+        use crate::ui::set_kinds::MemberKinds;
+        use crate::ui::support_tests::{discovery, entry, section};
+
+        let found = discovery(vec![
+            section(
+                "Workloads",
+                SectionKind::BuiltIn,
+                vec![entry("", "pods", "Pod", "Pods", true)],
+            ),
+            section(
+                "Network",
+                SectionKind::BuiltIn,
+                vec![entry("", "services", "Service", "Services", true)],
+            ),
+        ]);
+        let found = Arc::new(ClusterDiscovery::new(found.kinds));
+        let member = |name: &str| MemberKinds {
+            cluster: name.into(),
+            shown: name.into(),
+            discovery: Some(found.clone()),
+            complete: true,
+            signed_out: false,
+        };
+        let nav = cx.new(NavPanel::new);
+        nav.update(cx, |nav, cx| {
+            nav.set_cluster_set(Some(vec![member("gone"), member("kept")]), None, cx)
+        });
+        let toggle = ToggleNavSection {
+            section: "Network".into(),
+        };
+        let window = cx.add_empty_window();
+        window
+            .update(|window, cx| nav.update(cx, |nav, cx| nav.toggle_section(&toggle, window, cx)));
+        let collapsed =
+            |cx: &mut TestAppContext| nav.read_with(cx, |nav, _| nav.is_collapsed("Network"));
+        assert_eq!(collapsed(cx), Some(false));
+
+        nav.update(cx, |nav, _| {
+            nav.retain_clusters(|cluster| cluster == "kept")
+        });
+        assert_eq!(collapsed(cx), Some(false), "still open");
+        nav.update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
+        nav.update(cx, |nav, _| {
+            nav.retain_clusters(|cluster| cluster == "kept")
+        });
+        assert_eq!(
+            nav.read_with(cx, |nav, _| nav.remembered_clusters()),
+            0,
+            "gone with the set"
+        );
+    }
+
     fn entries(group: &str, plurals: &[&str]) -> Vec<flint_core::NavEntry> {
         plurals
             .iter()
