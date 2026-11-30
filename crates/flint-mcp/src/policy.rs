@@ -835,8 +835,8 @@ fn is_config_map(object: &serde_json::Map<String, Value>) -> bool {
 
 /// Replaces credential-shaped values ([`flint_core::redact::redact_credentials`]), at any
 /// depth, in every string under a `note` key or a key ending in `message` or `messages` (also
-/// the strings of a list there), in every annotation value, and in container `args` and
-/// `command` lists, where the element after a flag such as `--password` is hidden whole.
+/// the strings of a list there), in every annotation value, in container `env` values, and in
+/// container `args` and `command` lists, where the element after a flag such as `--password` is hidden whole.
 /// ConfigMaps are left as they are. Returns how many values were replaced.
 pub fn redact_object_text(value: &mut Value) -> usize {
     match value {
@@ -853,6 +853,7 @@ pub fn redact_object_text(value: &mut Value) -> usize {
                     })
                     .sum(),
                 Value::Array(args) if key == "args" || key == "command" => redact_args(args),
+                Value::Array(env) if key == "env" => redact_env(env),
                 // Tools keep whole objects and free text in annotations.
                 Value::Object(annotations) if key == "annotations" => annotations
                     .iter_mut()
@@ -868,6 +869,23 @@ pub fn redact_object_text(value: &mut Value) -> usize {
         Value::Array(items) => items.iter_mut().map(redact_object_text).sum(),
         _ => 0,
     }
+}
+
+/// Redacts a container's `env` list: the `value` of each variable as free text, and every other
+/// field as part of an object.
+fn redact_env(env: &mut [Value]) -> usize {
+    env.iter_mut()
+        .map(|variable| match variable {
+            Value::Object(fields) => fields
+                .iter_mut()
+                .map(|(name, value)| match value {
+                    Value::String(text) if name == "value" => redact_text(text),
+                    other => redact_object_text(other),
+                })
+                .sum(),
+            other => redact_object_text(other),
+        })
+        .sum()
 }
 
 /// Redacts the object `kubectl apply` kept in an annotation as the live object is redacted,
