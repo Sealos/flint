@@ -42,6 +42,7 @@ impl SetDashboardModel {
                     counts: card
                         .tiles
                         .iter()
+                        .filter(|tile| !tile.hidden())
                         .map(|tile| SetCountState {
                             category: category_name(tile.category),
                             label: tile.label,
@@ -54,6 +55,7 @@ impl SetDashboardModel {
             totals: self
                 .totals
                 .iter()
+                .filter(|total| !total.hidden())
                 .map(|total| SetTotalState {
                     category: category_name(total.category),
                     label: category_label(total.category),

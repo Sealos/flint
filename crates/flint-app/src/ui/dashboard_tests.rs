@@ -927,3 +927,76 @@ fn a_finished_rollout_leaves_the_feed_after_an_hour() {
     assert_eq!(objects, ["Deployment shop/new", "Deployment shop/stuck"]);
     assert_eq!(total, 2);
 }
+
+// covers UP-133: the HPA count is drawn only when it is not zero, and when it cannot be checked.
+#[gpui_kit::test]
+async fn the_hpa_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
+    let model = empty_model();
+    let zero = tile(&model, ProblemCategory::Hpas).clone();
+    assert!(zero.hidden());
+    assert!(!tile(&model, ProblemCategory::FailingPods).hidden());
+    let (window, view) = open(cx, model);
+    assert_eq!(label(cx, window, tile_id(&zero)), None);
+
+    let mut counted = empty_model();
+    let at = ProblemCategory::ALL
+        .iter()
+        .position(|category| *category == ProblemCategory::Hpas)
+        .unwrap();
+    counted.tiles[at].count = Some(2);
+    counted.tiles[at].level = ThresholdLevel::Warning;
+    let shown = counted.tiles[at].clone();
+    view.update(cx, |view, cx| view.set_model(counted, cx));
+    assert_eq!(
+        label(cx, window, tile_id(&shown)).as_deref(),
+        Some("HPA problems: 2")
+    );
+
+    let unknown = unavailable_model();
+    let hpas = tile(&unknown, ProblemCategory::Hpas).clone();
+    assert!(
+        !hpas.hidden(),
+        "a count that cannot be checked is never hidden"
+    );
+    view.update(cx, |view, cx| view.set_model(unknown, cx));
+    assert_eq!(
+        label(cx, window, tile_content_id(&hpas)).as_deref(),
+        Some("HPA problems: cannot be checked")
+    );
+}
+
+// covers UP-136: the KEDA count is its own tile, drawn only when it is not zero, and when it
+// cannot be checked.
+#[gpui_kit::test]
+async fn the_keda_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
+    let model = empty_model();
+    let zero = tile(&model, ProblemCategory::Keda).clone();
+    assert!(zero.hidden());
+    let (window, view) = open(cx, model);
+    assert_eq!(label(cx, window, tile_id(&zero)), None);
+
+    let mut counted = empty_model();
+    let at = ProblemCategory::ALL
+        .iter()
+        .position(|category| *category == ProblemCategory::Keda)
+        .unwrap();
+    counted.tiles[at].count = Some(1);
+    counted.tiles[at].level = ThresholdLevel::Warning;
+    let shown = counted.tiles[at].clone();
+    view.update(cx, |view, cx| view.set_model(counted, cx));
+    assert_eq!(
+        label(cx, window, tile_id(&shown)).as_deref(),
+        Some("KEDA problems: 1")
+    );
+    let hpas = tile(&empty_model(), ProblemCategory::Hpas).clone();
+    assert_eq!(label(cx, window, tile_id(&hpas)), None, "counted apart");
+
+    let unknown = unavailable_model();
+    let keda = tile(&unknown, ProblemCategory::Keda).clone();
+    assert!(!keda.hidden());
+    view.update(cx, |view, cx| view.set_model(unknown, cx));
+    assert_eq!(
+        label(cx, window, tile_content_id(&keda)).as_deref(),
+        Some("KEDA problems: cannot be checked")
+    );
+}

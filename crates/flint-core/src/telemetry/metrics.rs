@@ -169,8 +169,6 @@ async fn poll<F, Fut>(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::Notify;
-
     use super::*;
     use crate::metrics::Usage;
     use crate::metrics_trend::{TrendResource, TrendScope};
@@ -218,7 +216,7 @@ mod tests {
             Arc::clone(&trends),
             TelemetryTiming::default(),
             RequestGate::default(),
-            60,
+            crate::problems::ProblemWaits::default(),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -287,7 +285,7 @@ mod tests {
             Arc::clone(&trends),
             TelemetryTiming::default(),
             RequestGate::default(),
-            60,
+            crate::problems::ProblemWaits::default(),
         );
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -317,15 +315,7 @@ mod tests {
     }
 
     fn shared() -> Arc<Shared> {
-        Arc::new(Shared {
-            stores: Mutex::default(),
-            metrics: Mutex::default(),
-            version: Mutex::default(),
-            dirty: Notify::new(),
-            pending_after: crate::thresholds::ThresholdMetric::PendingPodSeconds
-                .default_value()
-                .into(),
-        })
+        Arc::new(Shared::new(crate::problems::ProblemWaits::default()))
     }
 
     #[test]

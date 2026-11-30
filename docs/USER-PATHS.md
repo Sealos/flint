@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's seven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's nine kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -603,8 +603,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas. Clicking a count opens the list filtered to exactly those objects. Counts update
-  live.
+  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
+  list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -617,7 +617,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 
 ### UP-67 Set warning thresholds
 - **When** I open Settings > Thresholds and type a global value (CPU %, memory %, restarts or Warning events in the
-  last hour, seconds a pod may stay Pending), or open Settings > Cluster overrides, add an override for this cluster
+  last hour, seconds a pod may stay Pending, seconds an autoscaler may stay at its limit), or open Settings > Cluster
+  overrides, add an override for this cluster
   and set CPU warnings at 80% for it alone, then press Save.
 - **Then** this cluster's tiles warn from 80%, other clusters keep the global value, and `settings.toml` holds the
   typed values (`[thresholds]` and a `[[thresholds.clusters]]` entry pinned to the cluster's server). An empty field
@@ -797,7 +798,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads or nodes (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs or KEDA ScaledObjects (or in a
+  combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -923,6 +925,75 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** editing or deleting that Secret warns first, as for Argo CD and Flux. The operator's owner reference decides, not its labels; a Secret with only the label shows nothing.
 - Tests: unit, ui, e2e (fake API).
 
+### UP-133 See HPAs that cannot scale or sit at their maximum
+- **When** a HorizontalPodAutoscaler on a watched cluster cannot read its metrics or change its target's scale
+  (`AbleToScale` or `ScalingActive` false) for over two minutes, or has wanted more than its maximum replicas for
+  longer than the at-limit wait (15 minutes, Settings > Thresholds "Autoscalers at limit", with per-cluster overrides).
+- **Then** the cluster dashboard and the set cards show an **HPA problems** count, hidden while it is zero; clicking it
+  opens Horizontal Pod Autoscalers filtered to those objects. The navigation entry shows the same count, the
+  Problems toggle keeps only those rows, the problem lists on Home and the set dashboard name them, and a desktop
+  alert follows the usual grouping, baseline, cooldown and "could not be checked" rules.
+- An HPA turned off by scaling its target to zero is no problem, and one whose minimum equals its maximum is never
+  at its maximum (it can still be unable to scale). An HPA that keeps failing to change its target's scale counts
+  from when Flint first saw the failure, and a failure counts as over only after two minutes without it. The at-limit
+  wait counts from when the HPA started wanting more than its maximum, not from an earlier stay at its minimum.
+- An HPA that cannot read its metrics while its target workload already has a problem (its pods unready or failing,
+  say) is not counted on its own: the workload's problem is. It is counted once the workload recovers, if the
+  metrics are still missing.
+- When Flint may not read HPAs, the count says it cannot be checked and is never zero. A user whose access does not
+  include HPAs therefore keeps a "cannot be checked" HPA count on that cluster for as long as the access stays so.
+- Tests: unit (`problems_tests.rs`, `telemetry/problems.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`,
+  `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
+
+### UP-134 Pause, hold or resume a KEDA scaler
+- **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
+- **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
+  any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
+  stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
+  workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
+  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
+  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
+  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
+  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
+  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
+  Resume on one that is not paused or held.
+- **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
+  it is a false. So any `paused` value but a false reads as paused, and a false, or a `paused-replicas` that is not a
+  count, reads as a pause whose effect is not known. On such a scaler Pause is disabled; Hold replaces it and Resume
+  removes it.
+- The actions are for one object on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
+
+### UP-136 See KEDA ScaledObjects that cannot scale or sit at their maximum
+- **When** a KEDA ScaledObject on a watched cluster is not ready (`Ready` false: an invalid spec or missing target,
+  failing triggers, or a target it cannot read or scale) or holds its fallback replicas (`Fallback` true) for over two
+  minutes, or the HPA it owns cannot scale or sits at its maximum by the rules of UP-133.
+- **Then** the cluster dashboard and the set cards show a **KEDA problems** count, apart from the HPA count and hidden
+  while it is zero; clicking it opens ScaledObjects filtered to those objects. The ScaledObjects navigation entry
+  shows the same count, the Problems toggle keeps only those rows, the problem lists name them, and a desktop alert
+  follows the usual rules.
+- A ScaledObject and its HPA give **one** problem, count and alert, under KEDA and named after the ScaledObject: the
+  HPA is matched by its owner reference, never by name, and the ScaledObject's own failure comes before its HPA's.
+  An HPA whose ScaledObject is not in the current list (deleted, or ScaledObjects cannot be read) keeps its problem
+  under HPA. A switch between cannot scale and at its maximum stays one alert.
+  A paused ScaledObject is never a problem, its HPA's included: paused by KEDA's `Paused` condition, a `paused`
+  annotation of any value but a false, or a `paused-replicas` count, read as for UP-134. One whose minimum equals its
+  maximum is never at its maximum. KEDA's conditions carry no time, so the two minutes count from when Flint first saw
+  the failure; a failure counts as over only after two minutes without it, and a new one after that starts its own
+  two minutes. One not ready for a reason Flint does not know says to see its conditions.
+- Flint asks discovery whether a cluster serves ScaledObjects before reading them, and asks again every ten minutes
+  where it does not: without KEDA there is nothing to check, the count is a hidden zero, and ScaledObjects are never
+  listed, even for an identity that may not list them. When Flint may not read ScaledObjects or HPAs on a cluster
+  that serves KEDA, the KEDA count, the ScaledObjects badge and their Problems toggle say it cannot be checked and are
+  never zero. ScaledJobs are not covered.
+- Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
+  (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
+  `telemetry.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG
@@ -945,10 +1016,11 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-100 Restart or scale a workload on several clusters
 - **When** I select a Deployment, StatefulSet or DaemonSet in a cluster set's combined list and choose Rollout Restart
   Across Set… or Scale Across Set….
-- **Then** Flint dry-runs every member and shows one confirmation that lists each member's change or the reason it is
-  left out. Protected, paused and disconnected members are left out with that reason, and nothing here unlocks a
-  cluster. The run goes one member at a time, waits for each member's rollout to finish before the next, and stops at the
-  first failure or rollout that fails or times out, reporting which members were done and which were not.
+- **Then** Flint dry-runs every member, up to four at once, and shows one confirmation, in the set's order, that lists
+  each member's change or the reason it is left out. Protected, paused and disconnected members are left out with that
+  reason, and nothing here unlocks a cluster. The run goes one member at a time, waits for each member's rollout to
+  finish before the next, and stops at the first failure or rollout that fails or times out, reporting which members
+  were done and which were not.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`).
 
 ### UP-101 Apply one manifest to several clusters

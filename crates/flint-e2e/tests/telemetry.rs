@@ -1,6 +1,7 @@
 //! The telemetry feed against the fake API server: problems with no view open, live changes,
 //! relists, real failures reported as "cannot be checked", metrics into trends, and a clean stop.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +12,8 @@ use flint_core::telemetry::{
     Availability, FailureCause, KindCheck, MetricsCheck, SideReads, Telemetry, TelemetrySnapshot,
     TelemetryTiming, UsageRead, VersionCheck, WatchedKind, start_for_tests,
 };
-use flint_core::{ProblemKind, ProblemSubject};
+use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
+use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb, WatchStep};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -81,7 +83,7 @@ fn checked(snapshot: &TelemetrySnapshot) -> bool {
     snapshot.availability == Availability::Checked
 }
 
-fn watched_gvrs() -> [Gvr; 7] {
+fn watched_gvrs() -> [Gvr; 8] {
     [
         Gvr::core("pods"),
         Gvr::core("nodes"),
@@ -90,6 +92,7 @@ fn watched_gvrs() -> [Gvr; 7] {
         Gvr::new("apps", "v1", "statefulsets"),
         Gvr::new("apps", "v1", "daemonsets"),
         Gvr::new("apps", "v1", "replicasets"),
+        Gvr::new("autoscaling", "v2", "horizontalpodautoscalers"),
     ]
 }
 
@@ -151,6 +154,7 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         .map(|gvr| gvr.collection_path(None))
         .chain(["/version".to_owned()])
         .collect();
+    let keda = scaled_objects().collection_path(None);
     let requests = server.requests();
     for request in &requests {
         assert_eq!(request.method, "GET", "{}", request.path);
@@ -163,6 +167,8 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
             );
         } else if polled.contains(&request.path) {
             assert_eq!(request.verb, Verb::List, "{request}");
+        } else if request.path == "/apis" {
+            // Discovery, asked whether the cluster serves ScaledObjects.
         } else {
             assert!(
                 watched.contains(&request.path),
@@ -172,6 +178,11 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         }
     }
     assert!(requests.iter().any(|r| r.path == events));
+    // The recorded cluster does not serve ScaledObjects, which discovery says: never read.
+    assert!(
+        !requests.iter().any(|r| r.path.starts_with(&keda)),
+        "ScaledObjects were read on a cluster without KEDA"
+    );
 }
 
 /// Whether the polled reads have each succeeded once.
@@ -269,6 +280,110 @@ async fn an_expired_login_is_reported_and_recovers() {
     feed.stop().await;
 }
 
+// covers UP-133: HPAs it may not read are "cannot be checked", never a healthy zero.
+#[tokio::test]
+async fn hpas_it_may_not_read_are_unknown_never_zero() {
+    let server = FakeApiServer::start().await.unwrap();
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    server.inject(Fault::forbidden().on(&hpas).verb(Verb::List));
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+
+    // Every other kind read, so only the autoscaler kinds can be unchecked.
+    let partial = until(&mut feed, "the partial read", |s| {
+        s.availability == Availability::Partial
+            && matches!(
+                s.kind(WatchedKind::HorizontalPodAutoscalers),
+                KindCheck::Failed(_)
+            )
+            && s.kinds.iter().all(|(kind, check)| {
+                *kind == WatchedKind::HorizontalPodAutoscalers || check.known(*kind)
+            })
+    })
+    .await;
+    let KindCheck::Failed(failure) = partial.kind(WatchedKind::HorizontalPodAutoscalers) else {
+        unreachable!();
+    };
+    assert_eq!(failure.cause, FailureCause::Forbidden);
+    assert_eq!(partial.counts.get(ProblemCategory::Hpas), None);
+    assert!(
+        partial
+            .unchecked
+            .iter()
+            .all(|kind| matches!(kind, ProblemKind::Scaling(..)))
+    );
+    assert_eq!(partial.unchecked.len(), 2);
+    feed.stop().await;
+}
+
+// covers UP-136: ScaledObjects it may not read are "cannot be checked", never a healthy zero, on
+// a cluster that serves KEDA.
+#[tokio::test]
+async fn scaled_objects_it_may_not_read_are_unknown_never_zero() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    server.inject(Fault::forbidden().on(&scaled_objects()).verb(Verb::List));
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+
+    let partial = until(&mut feed, "the partial read", |s| {
+        s.availability == Availability::Partial
+            && matches!(s.kind(WatchedKind::ScaledObjects), KindCheck::Failed(_))
+            && s.kinds.iter().all(|(kind, check)| {
+                *kind == WatchedKind::ScaledObjects || *check == KindCheck::Current
+            })
+    })
+    .await;
+    let KindCheck::Failed(failure) = partial.kind(WatchedKind::ScaledObjects) else {
+        unreachable!();
+    };
+    assert_eq!(failure.cause, FailureCause::Forbidden);
+    assert_eq!(partial.counts.get(ProblemCategory::Keda), None);
+    assert_eq!(partial.counts.get(ProblemCategory::Hpas), Some(0));
+    assert_eq!(
+        partial.unchecked,
+        [
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+        ]
+    );
+    feed.stop().await;
+}
+
+// covers UP-136: on a cluster whose discovery lists no ScaledObjects, they are a known zero and
+// are never listed, so an identity that may not list them (refused before the server looks for
+// the kind) still gets that zero.
+#[tokio::test]
+async fn scaled_objects_missing_from_discovery_are_a_known_zero_and_never_listed() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        hidden: vec![scaled_objects()],
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+    let snapshot = until(&mut feed, "the first read", checked).await;
+    assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+    assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    let KindCheck::Failed(failure) = snapshot.kind(WatchedKind::ScaledObjects) else {
+        panic!("{:?}", snapshot.kind(WatchedKind::ScaledObjects));
+    };
+    assert_eq!(failure.cause, FailureCause::NotServed);
+    feed.stop().await;
+    let keda = scaled_objects().collection_path(None);
+    assert!(!server.requests().iter().any(|r| r.path.starts_with(&keda)));
+}
+
 #[tokio::test]
 async fn a_kind_it_may_not_read_is_unknown_while_others_are_counted() {
     let server = FakeApiServer::start().await.unwrap();
@@ -282,7 +397,7 @@ async fn a_kind_it_may_not_read_is_unknown_while_others_are_counted() {
             && matches!(s.kind(WatchedKind::Nodes), KindCheck::Failed(_))
             && s.kinds
                 .iter()
-                .filter(|(_, check)| *check == KindCheck::Current)
+                .filter(|(kind, check)| check.known(*kind))
                 .count()
                 == WatchedKind::ALL.len() - 1
     })

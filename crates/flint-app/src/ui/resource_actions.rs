@@ -1,5 +1,5 @@
-//! The resource actions of a selected row (UP-53, UP-54): delete, scale, rollout restart, cordon,
-//! uncordon and drain.
+//! The resource actions of a selected row (UP-53, UP-54, UP-134): delete, scale, rollout
+//! restart, cordon, uncordon, drain, and an autoscaler's pause, hold and resume.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
 //! has the core review it ([`CoreHandle::review_write`](flint_core::CoreHandle::review_write)),
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use flint_core::KindId;
 use flint_core::action_kinds;
+use flint_core::autoscaler_hold::{self, HoldAction, HoldChange, HoldState};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
 use flint_core::redact::first_line;
 use flint_core::write::{
@@ -35,8 +36,9 @@ use super::detail::access::Gated;
 use super::detail::{DetailView, Opening, Subject, protected_reason, refused};
 use super::notice::{notice, notice_with};
 use super::registry::{
-    self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, OnView, RestartObject,
-    ScaleObject, ShowDrainReport, ToggleDrainOption, UncordonNode,
+    self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
+    PauseAutoscaler, RestartObject, ResumeAutoscaler, ScaleObject, ShowDrainReport,
+    ToggleDrainOption, UncordonNode,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -73,9 +75,22 @@ pub(in crate::ui) enum ResourceAction {
     Cordon,
     Uncordon,
     Drain,
+    /// An autoscaler's ([`autoscaler_hold`]).
+    Pause,
+    HoldReplicas,
+    Resume,
 }
 
 impl ResourceAction {
+    /// The entry of an autoscaler's `action`.
+    fn of_hold(action: HoldAction) -> Self {
+        match action {
+            HoldAction::Pause => ResourceAction::Pause,
+            HoldAction::Hold => ResourceAction::HoldReplicas,
+            HoldAction::Resume => ResourceAction::Resume,
+        }
+    }
+
     /// The menu's entry. Each opens a dialog first.
     pub(in crate::ui) fn label(self) -> &'static str {
         match self {
@@ -85,6 +100,9 @@ impl ResourceAction {
             ResourceAction::Cordon => "Cordon…",
             ResourceAction::Uncordon => "Uncordon…",
             ResourceAction::Drain => "Drain…",
+            ResourceAction::Pause => "Pause…",
+            ResourceAction::HoldReplicas => "Hold Replicas…",
+            ResourceAction::Resume => "Resume…",
         }
     }
 
@@ -97,6 +115,9 @@ impl ResourceAction {
             ResourceAction::Cordon => Box::new(CordonNode),
             ResourceAction::Uncordon => Box::new(UncordonNode),
             ResourceAction::Drain => Box::new(DrainNode),
+            ResourceAction::Pause => Box::new(PauseAutoscaler),
+            ResourceAction::HoldReplicas => Box::new(HoldReplicas),
+            ResourceAction::Resume => Box::new(ResumeAutoscaler),
         }
     }
 
@@ -110,6 +131,9 @@ impl ResourceAction {
             (any.is::<CordonNode>(), ResourceAction::Cordon),
             (any.is::<UncordonNode>(), ResourceAction::Uncordon),
             (any.is::<DrainNode>(), ResourceAction::Drain),
+            (any.is::<PauseAutoscaler>(), ResourceAction::Pause),
+            (any.is::<HoldReplicas>(), ResourceAction::HoldReplicas),
+            (any.is::<ResumeAutoscaler>(), ResourceAction::Resume),
         ]
         .into_iter()
         .find_map(|(is, resource)| is.then_some(resource))
@@ -124,6 +148,9 @@ impl ResourceAction {
             ResourceAction::Cordon => "cordoned",
             ResourceAction::Uncordon => "uncordoned",
             ResourceAction::Drain => "drained",
+            ResourceAction::Pause => "paused",
+            ResourceAction::HoldReplicas => "held",
+            ResourceAction::Resume => "resumed",
         }
     }
 
@@ -136,6 +163,9 @@ impl ResourceAction {
             ResourceAction::Cordon => "Can't cordon the node",
             ResourceAction::Uncordon => "Can't uncordon the node",
             ResourceAction::Drain => "Can't drain the node",
+            ResourceAction::Pause => "Can't pause it",
+            ResourceAction::HoldReplicas => "Can't hold it",
+            ResourceAction::Resume => "Can't resume it",
         }
     }
 }
@@ -263,7 +293,11 @@ pub(in crate::ui) fn record_progress(key: &WriteKey, progress: DrainProgress, cx
 /// can be deleted has one (`deletable`, from discovery's verbs), and so does one with Scale
 /// (`scalable`: [`Workspace::kind_scale_paths`]).
 pub(in crate::ui) fn kind_has_actions(kind: &KindId, scalable: bool, deletable: bool) -> bool {
-    deletable || scalable || action_kinds::restarts(kind) || kind.as_str() == "nodes"
+    deletable
+        || scalable
+        || action_kinds::restarts(kind)
+        || kind.as_str() == "nodes"
+        || !autoscaler_hold::offered(kind).is_empty()
 }
 
 /// The actions a row of `kind` offers, in menu order, the destructive one last. A node offers
@@ -281,6 +315,8 @@ pub(in crate::ui) fn offered_for(
     if action_kinds::restarts(kind) {
         actions.push(ResourceAction::RolloutRestart);
     }
+    let holds = autoscaler_hold::offered(kind);
+    actions.extend(holds.iter().copied().map(ResourceAction::of_hold));
     if kind.as_str() == "nodes" {
         actions.push(if cordoned == Some(true) {
             ResourceAction::Uncordon
@@ -374,9 +410,31 @@ pub(in crate::ui) fn check(
         // Offered while the node is not known: it says what it waits for.
         detail.node_cordoned()?;
     }
+    if let Some(why) = pause_refusal(action, detail) {
+        return Err(why.into());
+    }
     match detail.forbidden(Gated::Write(action)) {
         Some(why) => Err(why.into()),
         None => Ok(()),
+    }
+}
+
+/// Why an autoscaler's Pause, Hold or Resume is not offered: its state is not known yet, or
+/// ([`autoscaler_hold::refused`]) the action would change nothing or pause over an annotation
+/// whose effect is not known. Hold asks for its count first, and its review says whether that
+/// is the count held already.
+fn pause_refusal(action: ResourceAction, detail: &DetailView) -> Option<String> {
+    let hold = match action {
+        ResourceAction::Pause => HoldAction::Pause,
+        ResourceAction::HoldReplicas => HoldAction::Hold,
+        ResourceAction::Resume => HoldAction::Resume,
+        _ => return None,
+    };
+    match detail.hold_state() {
+        Err(why) => Some(why),
+        Ok(Some(state)) => autoscaler_hold::refused(hold, state)
+            .map(|why| format!("{} {why}", detail.object().name)),
+        Ok(None) => None,
     }
 }
 
@@ -457,6 +515,9 @@ pub(in crate::ui) fn request(
     let proposal = match action {
         ResourceAction::Scale => return open_scale(ws, core, target, guard, window, cx),
         ResourceAction::Drain => return open_drain(core, target, guard, window, cx),
+        ResourceAction::HoldReplicas => return open_hold(ws, core, target, guard, window, cx),
+        ResourceAction::Pause => WriteProposal::Autoscaler(HoldChange::Pause),
+        ResourceAction::Resume => WriteProposal::Autoscaler(HoldChange::Resume),
         ResourceAction::Delete => WriteProposal::Delete,
         ResourceAction::RolloutRestart => WriteProposal::RolloutRestart,
         ResourceAction::Cordon => WriteProposal::Cordon,
@@ -737,6 +798,8 @@ impl ReviewedObject {
         {
             return changed();
         }
+        // An autoscaler's pause is not checked here: the write rechecks its live state and binds
+        // its patch to the version it read, so a pause changed since is a conflict there.
         match &self.count {
             Some((from, Some(paths))) if paths.replicas(object) == Some(*from) => None,
             Some(_) => changed(),
@@ -1076,6 +1139,83 @@ fn open_scale(
             action: ResourceAction::Scale,
             target: target.clone(),
             proposal: WriteProposal::Scale { to },
+            guard,
+        };
+        let _ = this.update(cx, |ws, cx| start_review(ws, request, None, window, cx));
+        true
+    };
+    confirm::open_pinned_guarded(window, cx, text, pinned, Some(content), guard, on_ok);
+    ValidatedField::focus(&focused, window, cx);
+}
+
+/// How an autoscaler's state reads in a dialog: "Now: held at 3 replicas."
+pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
+    match state {
+        HoldState::Scaling => "scaling by its triggers".to_owned(),
+        HoldState::Paused => "paused at its current replicas".to_owned(),
+        HoldState::Held(n) => format!("held at {n} replicas"),
+        HoldState::Unreadable => {
+            "marked by a pause annotation that does not say for certain whether KEDA pauses it"
+                .to_owned()
+        }
+    }
+}
+
+fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
+    let now = state.map_or("not known yet".to_owned(), hold_state_text);
+    DialogText {
+        title: format!("Hold {}", pre_review_title_name(target)),
+        text: format!(
+            "Now: {now}. KEDA scales its workload to this many replicas and stops scaling it \
+             until Resume. The next step shows the change to confirm.\n\n{}",
+            object_lines(target)
+        ),
+        ok: "Continue".into(),
+        cancel: "Cancel".into(),
+        id: "hold-description",
+        default_cancel: false,
+    }
+}
+
+/// Asks for the count to hold an autoscaler's workload at, starting from the one it holds now.
+fn open_hold(
+    ws: &mut Workspace,
+    core: flint_core::CoreHandle,
+    target: WriteTarget,
+    guard: ConnectionGuard,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let state = ws
+        .detail_view()
+        .and_then(|detail| detail.read(cx).hold_state().ok().flatten());
+    let held = match state {
+        Some(HoldState::Held(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Replicas")
+            .default_value(held)
+    });
+    let field = ValidatedField::new(input, "hold-input", "hold-error", cx);
+    let text = hold_dialog(&target, state);
+    let this = cx.weak_entity();
+    let focused = field.clone();
+    let content = field.clone().into();
+    let pinned = write_confirm::target_lines(&target).len();
+    let held = guard.clone();
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        let guard = held.clone();
+        let Some(replicas) = ValidatedField::checked(&field, cx, |typed, _| parse_replicas(typed))
+        else {
+            return false;
+        };
+        let request = Request {
+            core: core.clone(),
+            action: ResourceAction::HoldReplicas,
+            target: target.clone(),
+            proposal: WriteProposal::Autoscaler(HoldChange::Hold { replicas }),
             guard,
         };
         let _ = this.update(cx, |ws, cx| start_review(ws, request, None, window, cx));
@@ -1477,6 +1617,35 @@ mod tests {
             offered_for(&KindId::new("example.com", "widgets"), true, true, None),
             [A::Scale, A::Delete]
         );
+    }
+
+    // covers UP-134: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
+    // actions even where it cannot be deleted; a ScaledJob and an HPA offer none of them.
+    #[test]
+    fn a_scaled_object_offers_pause_hold_and_resume() {
+        let scaled = KindId::new("keda.sh", "scaledobjects");
+        assert_eq!(
+            offered_for(&scaled, false, true, None),
+            [A::Pause, A::HoldReplicas, A::Resume, A::Delete]
+        );
+        assert!(super::kind_has_actions(&scaled, false, false));
+        assert_eq!(
+            [A::Pause, A::HoldReplicas, A::Resume].map(A::label),
+            ["Pause…", "Hold Replicas…", "Resume…"]
+        );
+        for other in [
+            KindId::new("keda.sh", "scaledjobs"),
+            KindId::new("autoscaling", "horizontalpodautoscalers"),
+        ] {
+            assert_eq!(
+                offered_for(&other, false, true, None),
+                [A::Delete],
+                "{other}"
+            );
+        }
+        for action in [A::Pause, A::HoldReplicas, A::Resume] {
+            assert_eq!(A::of(&*action.boxed()), Some(action));
+        }
     }
 
     // covers UP-53: the replica count is a non-negative whole number the API can hold.

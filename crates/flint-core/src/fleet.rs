@@ -2,7 +2,8 @@
 //!
 //! A [`FleetPlan`] names the action, the object (by kind, namespace and name) and an explicit
 //! list of admitted members. [`CoreHandle::preview_fleet`] reviews and server-dry-runs it on each
-//! member and returns a [`FleetPreview`], from which a caller can drop clusters.
+//! member, several members at once, and returns a [`FleetPreview`] in the plan's order, from which
+//! a caller can drop clusters.
 //! [`CoreHandle::run_fleet`] then runs it one cluster at a time and stops at the first failure.
 //!
 //! This module holds no client and decides nothing about access. Each request goes through
@@ -426,8 +427,11 @@ pub struct FleetReport {
 }
 
 impl CoreHandle {
-    /// Reviews and server-dry-runs `plan` on each member, one at a time. A refusal is recorded
-    /// on that member and does not stop the others: nothing here changes a cluster.
+    /// Reviews and server-dry-runs `plan` on each member, up to [`PREVIEW_CONCURRENCY`] members
+    /// at a time, and keeps the entries in the plan's order. A refusal is recorded on that member
+    /// and does not stop the others: nothing here changes a cluster. Each member's review goes
+    /// through its own gate, on a handle bound to that member. Dropping the returned future stops
+    /// every review still going.
     pub fn preview_fleet(
         &self,
         plan: FleetPlan,
@@ -441,21 +445,22 @@ impl CoreHandle {
                 shown,
                 rollout_timeout,
             } = plan;
-            // One at a time: each member's write checks read the kubeconfig, and checks that
-            // overlap are refused.
-            let mut entries = Vec::with_capacity(members.len());
-            for member in members {
-                let uid = shown
+            let (core, action_ref, object_ref, shown_ref) = (&core, &action, &object, &shown);
+            // Each member's review asks its own gate on a handle bound to it: none shares a
+            // client or a check with another.
+            let entries = in_order(members, PREVIEW_CONCURRENCY, |member| async move {
+                let uid = shown_ref
                     .as_ref()
                     .filter(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
-                let review = review_member(&core, &member, &action, &object, uid).await;
-                entries.push(FleetPreviewEntry {
+                let review = review_member(core, &member, action_ref, object_ref, uid).await;
+                FleetPreviewEntry {
                     member,
                     review,
                     dropped: false,
-                });
-            }
+                }
+            })
+            .await;
             FleetPreview {
                 action,
                 object,
@@ -533,6 +538,31 @@ impl CoreHandle {
             }
         })
     }
+}
+
+/// How many members a preview reviews at once. A preview changes nothing, so its members need
+/// not wait for each other; a run still goes one member at a time.
+pub const PREVIEW_CONCURRENCY: usize = 4;
+
+/// Runs `review` on each of `items`, at most `limit` at a time, and returns the answers in the
+/// order of `items`, however they finish. A slow item holds back only its own answer: the next
+/// item starts as soon as any other finishes. Dropping the future drops every review still going.
+async fn in_order<I, T, F>(items: Vec<I>, limit: usize, mut review: impl FnMut(I) -> F) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    use futures::StreamExt as _;
+    let mut answers: Vec<Option<T>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    let started = items.into_iter().enumerate().map(|(index, item)| {
+        let answer = review(item);
+        async move { (index, answer.await) }
+    });
+    let mut finished = futures::stream::iter(started).buffer_unordered(limit.max(1));
+    while let Some((index, answer)) = finished.next().await {
+        answers[index] = Some(answer);
+    }
+    // Every item answered, each once.
+    answers.into_iter().flatten().collect()
 }
 
 /// How long a run waits for one member's rollout unless its plan says otherwise: a Deployment's

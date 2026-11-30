@@ -67,7 +67,8 @@ use std::sync::Arc;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::problems::{
-    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity, ProblemSubject,
+    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity, ProblemSubject, Scaler,
+    ScalingIssue,
 };
 
 /// How long a group must stay absent before it resolves and can raise again.
@@ -99,15 +100,7 @@ pub const CRITICAL_RESERVED_PER_CLUSTER: usize = 64;
 pub const MAX_NAME_BYTES: usize = 253;
 
 /// Every kind of problem, for tracking which have had their first check.
-const ALL_KINDS: [ProblemKind; 7] = [
-    ProblemKind::CrashLoop,
-    ProblemKind::OomKilled,
-    ProblemKind::NodeNotReady,
-    ProblemKind::JobFailed,
-    ProblemKind::ImagePull,
-    ProblemKind::WorkloadShort,
-    ProblemKind::PodPending,
-];
+const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 
 /// Tuning for an [`AlertEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +143,12 @@ pub enum AlertSubject {
     Job { namespace: String, name: String },
     /// A node.
     Node { name: String },
+    /// An autoscaler. `namespace` is empty for a cluster-scoped one.
+    Scaler {
+        scaler: Scaler,
+        namespace: String,
+        name: String,
+    },
 }
 
 impl AlertSubject {
@@ -161,9 +160,11 @@ impl AlertSubject {
                         .iter()
                         .all(|part| part.len() <= MAX_NAME_BYTES)
             }
-            Self::Pod { namespace, name } | Self::Job { namespace, name } => {
-                namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES
-            }
+            Self::Pod { namespace, name }
+            | Self::Job { namespace, name }
+            | Self::Scaler {
+                namespace, name, ..
+            } => namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES,
             Self::Node { name } => name.len() <= MAX_NAME_BYTES,
         }
     }
@@ -180,6 +181,19 @@ pub struct AlertKey {
 fn key_of(problem: &Problem) -> AlertKey {
     let subject = match (&problem.id.subject, &problem.owner) {
         (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
+        (
+            ProblemSubject::Scaler {
+                scaler,
+                namespace,
+                name,
+                ..
+            },
+            _,
+        ) => AlertSubject::Scaler {
+            scaler: *scaler,
+            namespace: namespace.clone(),
+            name: name.clone(),
+        },
         (
             ProblemSubject::Container { namespace, .. }
             | ProblemSubject::Pod { namespace, .. }
@@ -224,8 +238,20 @@ fn key_of(problem: &Problem) -> AlertKey {
         },
     };
     AlertKey {
-        kind: problem.kind(),
+        kind: alert_kind(problem.kind()),
         subject,
+    }
+}
+
+/// The kind an alert is keyed by. A ScaledObject's two issues are one alert: its own failure and
+/// its HPA's limit can take turns while the object stays in trouble, and a switch is not news.
+/// Both kinds are always checked together, so the one standing for them is unchecked with them.
+fn alert_kind(kind: ProblemKind) -> ProblemKind {
+    match kind {
+        ProblemKind::Scaling(Scaler::Keda, _) => {
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale)
+        }
+        other => other,
     }
 }
 
@@ -350,6 +376,16 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::ImagePull => "Image pull failure no longer reported",
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
+        // Keyed by one kind for both of its issues: see `alert_kind`.
+        ProblemKind::Scaling(Scaler::Keda, _) => {
+            "ScaledObject no longer reported as unable to scale or at its maximum"
+        }
+        ProblemKind::Scaling(_, ScalingIssue::CannotScale) => {
+            "Autoscaler no longer reported as unable to scale"
+        }
+        ProblemKind::Scaling(_, ScalingIssue::AtMaximum) => {
+            "Autoscaler no longer reported at its maximum"
+        }
     }
 }
 

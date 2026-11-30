@@ -11,8 +11,13 @@ that compares its members.
 **Per cluster** (one fixed layout, tiles with nothing to show collapse):
 
 1. **Problems now**, each a count that opens the matching filtered list: failing or crash-looping pods, not-ready
-   nodes, Warning events in the last hour, pending PersistentVolumeClaims, failed Jobs, and Deployments,
-   StatefulSets or DaemonSets short of their desired replicas.
+   nodes, Warning events in the last hour, pending PersistentVolumeClaims, failed Jobs, Deployments,
+   StatefulSets or DaemonSets short of their desired replicas, and HorizontalPodAutoscalers that cannot scale or
+   have wanted more than their maximum for 15 minutes (`at_limit_seconds` in `[thresholds]`, with per-cluster
+   overrides), and KEDA ScaledObjects not ready or on their fallback for two minutes, together with the HPA each
+   owns (one problem per ScaledObject, matched by owner reference; a paused one has none). Each autoscaler has its own count, shown only when it is not zero or cannot be checked, since most
+   clusters never have one stuck. An autoscaler turned off on purpose, or one whose minimum equals its maximum, is
+   never at its maximum.
 2. **Capacity and usage** from metrics-server: CPU and memory used against allocatable, and requests and limits
    against capacity, per node and in total, each with a **sparkline of the metrics history** (6 hours by default). Without metrics-server the
    tiles show a hint ([ADR-0005](./0005-metrics-server-only.md)).
