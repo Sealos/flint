@@ -322,17 +322,20 @@ fn every_problem_list_kind_has_an_entry() {
         "daemonsets",
         "horizontalpodautoscalers",
         "scaledobjects",
-        "nodepools",
-        "nodeclaims",
+        "nodepools.karpenter.sh",
+        "nodeclaims.karpenter.sh",
     ] {
         assert!(kind_entry(kind).is_some(), "{kind}");
     }
-    // Every autoscaler's list, as its problems name it.
+    // Every autoscaler's list, as its count opens it.
     for scaler in flint_core::Scaler::ALL {
-        let (id, _) = kind_entry(scaler.resource()).expect("an entry");
+        let kind = super::super::feed::scaler_list_kind(scaler);
+        let (id, _) = kind_entry(kind).expect("an entry");
         assert_eq!(id, KindId::new(scaler.group(), scaler.resource()));
     }
     assert!(kind_entry("configmaps").is_none());
+    // Another add-on serves a `nodepools` too: Karpenter's is named only with its group.
+    assert!(kind_entry("nodepools").is_none());
 }
 
 #[test]
@@ -542,18 +545,19 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
     assert!(label.contains("kind-beta"), "{label}");
 }
 
-// covers UP-137: a member's NodePool count opens NodePools filtered to what it counted.
+// covers UP-137: a member's Karpenter count opens NodePools, by group, filtered to what it
+// counted.
 #[gpui_kit::test]
-async fn a_node_pool_count_opens_the_filtered_node_pools(cx: &mut TestAppContext) {
+async fn a_karpenter_count_opens_the_filtered_node_pools(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (t, view) = open_set(cx, dir.path()).await;
     view.update(cx, |view, _| {
         let mut counted = CountedObjects::default();
         counted.insert(None, "gpu", Some("uid-gpu"));
         let lists = ProblemLists::from([(
-            ProblemCategory::NodePools,
+            ProblemCategory::Karpenter,
             vec![ProblemList {
-                kind: "nodepools",
+                kind: "nodepools.karpenter.sh",
                 filter: ObjectFilter {
                     label: "NodePools that cannot launch nodes or sit at a limit".to_owned(),
                     objects: Arc::new(counted),
@@ -566,11 +570,11 @@ async fn a_node_pool_count_opens_the_filtered_node_pools(cx: &mut TestAppContext
     t.dispatch(
         cx,
         OPEN_PROBLEM,
-        json!({ "category": "node_pools", "cluster": "kind-beta" }),
+        json!({ "category": "karpenter", "cluster": "kind-beta" }),
     )
     .unwrap();
     cx.run_until_parked();
-    assert!(!dashboard_open(cx, &t), "the NodePool link opened nothing");
+    assert!(!dashboard_open(cx, &t), "the Karpenter link opened nothing");
     let label = shown_label(cx, &t).expect("a filtered list");
     assert!(label.contains("NodePools"), "{label}");
     assert!(label.contains("kind-beta"), "{label}");

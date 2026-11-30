@@ -316,7 +316,6 @@ fn levels_use_the_warning_event_threshold() {
             Some(0),
             Some(0),
             Some(0),
-            Some(0),
         ])
         .level(ProblemCategory::WarningEvents, &thresholds)
     };
@@ -333,7 +332,6 @@ fn any_count_without_a_threshold_is_a_warning() {
         Some(0),
         Some(0),
         None,
-        Some(0),
         Some(0),
         Some(0),
         Some(0),
@@ -356,12 +354,11 @@ fn any_count_without_a_threshold_is_a_warning() {
 fn overall_level_never_reports_missing_data_as_healthy() {
     let thresholds = Thresholds::default();
     let level = |values| counts_of(values).overall_level(&thresholds);
-    assert_eq!(level([Some(0); 10]), ThresholdLevel::Healthy);
+    assert_eq!(level([Some(0); 9]), ThresholdLevel::Healthy);
     assert_eq!(
         level([
             Some(0),
             None,
-            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -376,7 +373,6 @@ fn overall_level_never_reports_missing_data_as_healthy() {
         level([
             Some(1),
             None,
-            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -402,14 +398,12 @@ fn totals_add_known_counts_and_name_the_gaps() {
             Some(0),
             Some(0),
             Some(0),
-            Some(0),
         ]),
         counts_of([
             Some(3),
             None,
             None,
             Some(1),
-            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -428,7 +422,7 @@ fn totals_add_known_counts_and_name_the_gaps() {
 
 #[test]
 fn totals_saturate() {
-    let cluster = counts_of([Some(u32::MAX); 10]);
+    let cluster = counts_of([Some(u32::MAX); 9]);
     let totals: ProblemTotals = [&cluster, &cluster].into_iter().collect();
     assert_eq!(totals.known(ProblemCategory::FailingPods), u32::MAX);
     assert_eq!(cluster.known_total(), u32::MAX);

@@ -120,10 +120,14 @@ fn evaluate(
         keda_history,
     );
     problems.extend(found);
-    if let Some(pools) = stores.node_pools.current() {
-        problems.extend(classifier.node_pools(pools, pool_history));
+    let claims = stores.node_claims.current();
+    match stores.node_pools.current() {
+        Some(pools) => problems.extend(classifier.node_pools(pools, claims, pool_history)),
+        // Karpenter does not say when a NodePool reached its limit, so only passes that saw it
+        // throughout can tell how long it has been there.
+        None => pool_history.restart_maximum_clocks(),
     }
-    if let Some(claims) = stores.node_claims.current() {
+    if let Some(claims) = claims {
         problems.extend(classifier.node_claims(claims, claim_history));
     }
 
@@ -219,12 +223,13 @@ fn unchecked_categories(
         ),
     ];
     unchecked.extend(read.into_iter().filter(|(_, ok)| !ok).map(|(c, _)| c));
-    unchecked.extend(
-        Scaler::ALL
-            .into_iter()
-            .filter(|scaler| !scaler_known(*scaler, current, absent))
-            .map(ProblemCategory::of_scaler),
-    );
+    // Karpenter's NodePools and NodeClaims share a count, which is unknown if either is.
+    for scaler in Scaler::ALL {
+        let category = ProblemCategory::of_scaler(scaler);
+        if !scaler_known(scaler, current, absent) && !unchecked.contains(&category) {
+            unchecked.push(category);
+        }
+    }
     unchecked
 }
 
@@ -606,18 +611,19 @@ mod tests {
             .invalidate(failure(FailureCause::Forbidden));
         let snapshot = pass(&stores);
         assert_eq!(snapshot.availability, Availability::Partial);
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), None);
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(0));
+        // One count for both kinds: unknown while either is.
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), None);
         assert_eq!(
             snapshot.unchecked,
-            [ProblemKind::Scaling(
-                Scaler::NodeClaim,
-                ScalingIssue::CannotScale
-            )]
+            [
+                ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
+            ]
         );
     }
 
-    // Without Karpenter there is nothing to check: both counts are zeros that dashboards hide.
+    // Without Karpenter there is nothing to check: its count is a zero that dashboards hide.
     #[test]
     fn a_cluster_without_karpenter_has_known_zero_karpenter_counts() {
         let mut stores = all_current();
@@ -629,13 +635,12 @@ mod tests {
             .invalidate(failure(FailureCause::NotServed));
         let snapshot = pass(&stores);
         assert_eq!(snapshot.availability, Availability::Checked);
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(0));
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), Some(0));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
         assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
     }
 
     #[test]
-    fn node_pool_and_node_claim_problems_are_counted_apart() {
+    fn node_pool_and_node_claim_problems_share_the_karpenter_count() {
         let ago =
             |minutes: i64| (now() - jiff::SignedDuration::from_secs(minutes * 60)).to_string();
         let condition = |type_: &str, status: &str, reason: &str| {
@@ -672,8 +677,7 @@ mod tests {
             ),
         ]);
         let snapshot = pass(&stores);
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(1));
-        assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), Some(1));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(2));
         assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(0));
         assert!(
             snapshot
@@ -685,6 +689,47 @@ mod tests {
                 .checked
                 .contains(WatchedKind::NodePools, "np-general")
         );
+    }
+
+    // Karpenter does not say when a NodePool reached its limit: a pass that could not read the
+    // NodePools breaks the watch on it, so the at-limit wait starts again.
+    #[test]
+    fn a_node_pool_outage_restarts_its_at_limit_wait() {
+        let full: crate::problems::NodePool = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "general", "uid": "np-general"},
+            "spec": {"limits": {"cpu": "10"}},
+            "status": {"resources": {"cpu": "10"}},
+        }))
+        .unwrap();
+        let mut stores = all_current();
+        stores.node_pools.replace(vec![(full.clone(), ())]);
+        let mut memory = PassMemory::default();
+        let waits = ProblemWaits {
+            at_limit_after: 60,
+            ..ProblemWaits::default()
+        };
+        let mut pass_at = |stores: &Stores, seconds: i64| {
+            let now = now() + jiff::SignedDuration::from_secs(seconds);
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now,
+                waits,
+            );
+            snapshot.counts.get(ProblemCategory::Karpenter)
+        };
+        assert_eq!(pass_at(&stores, 0), Some(0));
+        assert_eq!(pass_at(&stores, 90), Some(1), "watched past the wait");
+
+        stores.node_pools.invalidate(failure(FailureCause::Failed));
+        assert_eq!(pass_at(&stores, 100), None);
+        stores.node_pools.check = KindCheck::Current;
+        stores.node_pools.replace(vec![(full, ())]);
+        assert_eq!(pass_at(&stores, 110), Some(0), "the wait starts over");
+        assert_eq!(pass_at(&stores, 180), Some(1));
     }
 
     #[test]

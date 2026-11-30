@@ -393,8 +393,8 @@ async fn scaled_objects_missing_from_discovery_are_a_known_zero_and_never_listed
     assert!(!server.requests().iter().any(|r| r.path.starts_with(&keda)));
 }
 
-// covers UP-137: NodeClaims it may not read are "cannot be checked", never a healthy zero, on a
-// cluster that serves Karpenter, while NodePools are still counted.
+// covers UP-137: NodeClaims it may not read make the Karpenter count "cannot be checked", never
+// a healthy zero, on a cluster that serves Karpenter, though NodePools are still read.
 #[tokio::test]
 async fn node_claims_it_may_not_read_are_unknown_never_zero() {
     let fixtures = tempfile::tempdir().unwrap();
@@ -422,14 +422,15 @@ async fn node_claims_it_may_not_read_are_unknown_never_zero() {
         unreachable!();
     };
     assert_eq!(failure.cause, FailureCause::Forbidden);
-    assert_eq!(partial.counts.get(ProblemCategory::NodeClaims), None);
-    assert_eq!(partial.counts.get(ProblemCategory::NodePools), Some(0));
+    // One count for NodePools and NodeClaims: unknown while either is.
+    assert_eq!(partial.counts.get(ProblemCategory::Karpenter), None);
     assert_eq!(
         partial.unchecked,
-        [ProblemKind::Scaling(
-            Scaler::NodeClaim,
-            ScalingIssue::CannotScale
-        )]
+        [
+            ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+            ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
+            ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
+        ]
     );
     feed.stop().await;
 }
@@ -450,8 +451,7 @@ async fn karpenter_missing_from_discovery_is_a_known_zero_and_never_listed() {
     let store = trends();
     let mut feed = start(&server, &store).await;
     let snapshot = until(&mut feed, "the first read", checked).await;
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(0));
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), Some(0));
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
     assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
     for kind in [WatchedKind::NodePools, WatchedKind::NodeClaims] {
         let KindCheck::Failed(failure) = snapshot.kind(kind) else {

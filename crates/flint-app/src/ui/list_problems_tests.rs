@@ -1092,10 +1092,34 @@ async fn a_stuck_node_claim_is_badged_filtered_and_counted(cx: &mut TestAppConte
                 .find(|tile| tile.category == category)
                 .and_then(|tile| tile.count)
         };
-        count(ProblemCategory::NodeClaims) == Some(1)
-            && count(ProblemCategory::NodePools) == Some(0)
+        count(ProblemCategory::Karpenter) == Some(1)
     })
     .await;
+    // No NodePool has a problem, so the Karpenter count opens the NodeClaims, by group.
+    let dashboard = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .expect("the overview is open");
+    let opens = dashboard.read_with(cx, |dashboard, _| {
+        dashboard
+            .problem_list(ProblemCategory::Karpenter)
+            .map(|list| (list.kind, list.filter.objects.len()))
+    });
+    assert_eq!(opens, Some(("nodeclaims.karpenter.sh", 1)));
+    t.dispatch(
+        cx,
+        "dashboard::OpenProblemList",
+        serde_json::json!({ "category": "karpenter" }),
+    )
+    .unwrap();
+    let list = t.list(cx).expect("the NodeClaims list is open");
+    let (opened, filter) =
+        list.read_with(cx, |list, _| (list.kind().clone(), list.only().cloned()));
+    assert_eq!(opened, kind);
+    assert_eq!(
+        filter.expect("narrowed").label,
+        "NodeClaims whose node is stuck joining"
+    );
     assert!(server.writes().is_empty());
 }
 

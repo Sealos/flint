@@ -1479,6 +1479,16 @@ impl ScalerHistory {
         self.seen.retain(|_, seen| seen.at == Some(now));
     }
 
+    /// Forgets when each autoscaler reached its maximum, for a pass that could not read them:
+    /// what happened meanwhile is not known, so a maximum seen again starts its wait anew. A
+    /// failure keeps its start, which the objects' conditions say again.
+    pub fn restart_maximum_clocks(&mut self) {
+        for seen in self.seen.values_mut() {
+            seen.at_maximum_since = None;
+            seen.below_maximum_at = None;
+        }
+    }
+
     /// How many autoscalers it remembers.
     pub fn len(&self) -> usize {
         self.seen.len()
@@ -1503,6 +1513,8 @@ struct ScalerSeen {
     at_maximum_since: Option<Timestamp>,
     /// The last pass that saw it not at its maximum.
     below_maximum_at: Option<Timestamp>,
+    /// A Karpenter NodePool: the last pass that saw one of its NodeClaims joining.
+    launching_at: Option<Timestamp>,
 }
 
 impl ScalerSeen {

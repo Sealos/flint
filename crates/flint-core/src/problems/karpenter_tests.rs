@@ -203,15 +203,23 @@ fn a_flapping_node_pool_keeps_its_first_start() {
     };
     let fine = pool(healthy_conditions());
     let mut history = ScalerHistory::default();
-    assert_eq!(at(0).node_pool_seen(&broken(0), &mut history), None);
-    assert_eq!(at(1).node_pool_seen(&fine, &mut history), None);
-    let problem = at(2).node_pool_seen(&broken(-2), &mut history).unwrap();
+    assert_eq!(
+        at(0).node_pool_seen(&broken(0), Some(true), &mut history),
+        None
+    );
+    assert_eq!(at(1).node_pool_seen(&fine, Some(true), &mut history), None);
+    let problem = at(2)
+        .node_pool_seen(&broken(-2), Some(true), &mut history)
+        .unwrap();
     assert_eq!(problem.since, Some(at(0).now));
 
     // Ready for a whole grace: the next failure starts over.
-    at(3).node_pool_seen(&fine, &mut history);
-    at(6).node_pool_seen(&fine, &mut history);
-    assert_eq!(at(7).node_pool_seen(&broken(-7), &mut history), None);
+    at(3).node_pool_seen(&fine, Some(true), &mut history);
+    at(6).node_pool_seen(&fine, Some(true), &mut history);
+    assert_eq!(
+        at(7).node_pool_seen(&broken(-7), Some(true), &mut history),
+        None
+    );
 }
 
 #[test]
@@ -222,9 +230,11 @@ fn a_node_pool_at_a_limit_is_a_problem_after_the_at_limit_wait() {
     );
     let mut history = ScalerHistory::default();
     // Karpenter keeps no time for it: the first pass that sees it starts the wait.
-    assert_eq!(at(0).node_pool_seen(&full, &mut history), None);
-    assert_eq!(at(14).node_pool_seen(&full, &mut history), None);
-    let problem = at(16).node_pool_seen(&full, &mut history).unwrap();
+    assert_eq!(at(0).node_pool_seen(&full, Some(true), &mut history), None);
+    assert_eq!(at(14).node_pool_seen(&full, Some(true), &mut history), None);
+    let problem = at(16)
+        .node_pool_seen(&full, Some(true), &mut history)
+        .unwrap();
     assert_eq!(problem.kind(), POOL_AT_LIMIT);
     assert_eq!(problem.reason, Some(ProblemReason::AtResourceLimit));
     assert_eq!(problem.since, Some(at(0).now));
@@ -235,18 +245,18 @@ fn a_node_pool_at_a_limit_is_a_problem_after_the_at_limit_wait() {
 
     // Below again: the wait starts over.
     let room = limited(json!({"cpu": "100"}), json!({"cpu": "96"}));
-    assert_eq!(at(17).node_pool_seen(&room, &mut history), None);
-    assert_eq!(at(18).node_pool_seen(&full, &mut history), None);
+    assert_eq!(at(17).node_pool_seen(&room, Some(true), &mut history), None);
+    assert_eq!(at(18).node_pool_seen(&full, Some(true), &mut history), None);
 
     // The wait is the shared at-limit setting.
     let mut history = ScalerHistory::default();
     at(0)
         .with_at_limit_after(60)
-        .node_pool_seen(&full, &mut history);
+        .node_pool_seen(&full, Some(true), &mut history);
     assert!(
         at(2)
             .with_at_limit_after(60)
-            .node_pool_seen(&full, &mut history)
+            .node_pool_seen(&full, Some(true), &mut history)
             .is_some()
     );
 }
@@ -292,9 +302,96 @@ fn cannot_scale_comes_before_a_limit() {
         .unwrap(),
     ]);
     let mut history = ScalerHistory::default();
-    at(-20).node_pool_seen(&both, &mut history);
-    let problem = at(0).node_pool_seen(&both, &mut history).unwrap();
+    at(-20).node_pool_seen(&both, Some(true), &mut history);
+    let problem = at(0)
+        .node_pool_seen(&both, Some(true), &mut history)
+        .unwrap();
     assert_eq!(problem.kind(), POOL_CANNOT);
+}
+
+// A fresh failure still in its grace does not hide a limit reached long before.
+#[test]
+fn a_limit_is_judged_apart_from_a_failure_in_its_grace() {
+    let full = limited(json!({"cpu": "10"}), json!({"cpu": "10"}));
+    let mut failing = full.clone();
+    failing.status.as_mut().unwrap().conditions = Some(vec![
+        serde_json::from_value(condition("Ready", "False", "NodeClassReady", 0)).unwrap(),
+        serde_json::from_value(condition("NodeClassReady", "False", "NodeClassNotReady", 0))
+            .unwrap(),
+    ]);
+    let mut history = ScalerHistory::default();
+    at(-20).node_pool_seen(&full, Some(true), &mut history);
+    let problem = at(0)
+        .node_pool_seen(&failing, Some(true), &mut history)
+        .unwrap();
+    assert_eq!(problem.kind(), POOL_AT_LIMIT);
+    assert_eq!(problem.since, Some(at(-20).now));
+    // Both past their waits: the one that has lasted longer decides.
+    let problem = at(10)
+        .node_pool_seen(&failing, Some(true), &mut history)
+        .unwrap();
+    assert_eq!(problem.kind(), POOL_AT_LIMIT);
+}
+
+// `NodeRegistrationHealthy` stays False on a NodePool that launches nothing, so it counts only
+// while a NodeClaim of the pool is on its way in, or was lately.
+#[test]
+fn registration_failures_count_only_while_the_pool_launches() {
+    let unhealthy = [pool(vec![condition(
+        "NodeRegistrationHealthy",
+        "False",
+        "RegistrationFailed",
+        60,
+    )])];
+    let joining = [registered(
+        "a",
+        condition("Initialized", "Unknown", "StartupTaintsExist", 1),
+    )];
+    let joined = [registered(
+        "b",
+        condition("Initialized", "True", "Initialized", 10),
+    )];
+    let mut history = ScalerHistory::default();
+    // Idle, or with only nodes that have joined: nothing launches.
+    assert!(
+        at(0)
+            .node_pools(&unhealthy, Some(&[][..]), &mut history)
+            .is_empty()
+    );
+    assert!(
+        at(0)
+            .node_pools(&unhealthy, Some(&joined[..]), &mut history)
+            .is_empty()
+    );
+
+    let problems = at(1).node_pools(&unhealthy, Some(&joining[..]), &mut history);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(
+        problems[0].reason,
+        Some(ProblemReason::NodeRegistrationUnhealthy)
+    );
+    // Still counted while the NodeClaims cannot be read, and for a while after the last launch.
+    assert_eq!(at(2).node_pools(&unhealthy, None, &mut history).len(), 1);
+    assert_eq!(
+        at(20)
+            .node_pools(&unhealthy, Some(&[][..]), &mut history)
+            .len(),
+        1
+    );
+    assert!(
+        at(32)
+            .node_pools(&unhealthy, Some(&[][..]), &mut history)
+            .is_empty()
+    );
+    // A NodeClaim of another pool says nothing about this one.
+    let mut other = joining[0].clone();
+    other.metadata.owner_references.as_mut().unwrap()[0].name = "gpu".to_owned();
+    let mut history = ScalerHistory::default();
+    assert!(
+        at(0)
+            .node_pools(&unhealthy, Some(&[other][..]), &mut history)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -389,10 +486,30 @@ fn a_node_claim_matched_to_several_nodes_is_a_problem() {
     assert_eq!(problem.summary(), "NodeClaim's node failed to register");
 }
 
+// Waiting does not fix a NodeClaim matched to several nodes, so it waits only the short grace.
+#[test]
+fn a_node_claim_matched_to_several_nodes_waits_only_the_short_grace() {
+    let doubled = claim(
+        "a",
+        30,
+        vec![
+            condition("Launched", "True", "Launched", 29),
+            condition("Registered", "False", "MultipleNodesFound", 3),
+        ],
+    );
+    assert!(at(0).node_claim(&doubled).is_some());
+    assert_eq!(at(-2).node_claim(&doubled), None);
+}
+
 // Drift is replaced at the pace disruption budgets allow, which may be never on purpose.
 #[test]
 fn a_drifted_node_claim_is_not_a_problem() {
-    let mut drifted = registered("a", condition("Initialized", "True", "Initialized", 600));
+    // Its node would otherwise be stuck initializing.
+    let mut drifted = registered(
+        "a",
+        condition("Initialized", "Unknown", "StartupTaintsExist", 18),
+    );
+    assert!(at(0).node_claim(&drifted).is_some());
     let conditions = drifted
         .status
         .as_mut()
@@ -420,10 +537,10 @@ fn deleted_node_pools_and_claims_are_forgotten() {
     )];
     let mut pools = ScalerHistory::default();
     let mut claims = ScalerHistory::default();
-    assert_eq!(at(0).node_pools(&broken, &mut pools).len(), 1);
+    assert_eq!(at(0).node_pools(&broken, None, &mut pools).len(), 1);
     assert_eq!(at(0).node_claims(&stuck, &mut claims).len(), 1);
     assert_eq!((pools.len(), claims.len()), (1, 1));
-    at(1).node_pools(&[], &mut pools);
+    at(1).node_pools(&[], None, &mut pools);
     at(1).node_claims(&[], &mut claims);
     assert!(pools.is_empty() && claims.is_empty());
 }

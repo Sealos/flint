@@ -1001,25 +1001,33 @@ Deferred until cluster sets are scheduled (#199).
   launch or register) for over two minutes; or has reached one of its non-zero `spec.limits` with what it has
   provisioned (`status.resources`) for longer than the shared at-limit wait (15 minutes by default, UP-133); or a
   NodeClaim's node registered but has not finished initializing ten minutes later, or Karpenter matched several nodes
-  to it.
-- **Then** the cluster dashboard and the set cards show a **NodePool problems** and a **NodeClaim problems** count,
-  apart from each other and from the HPA and KEDA counts, each hidden while it is zero; clicking one opens NodePools or
-  NodeClaims filtered to those objects. Their navigation entries show the same counts, the Problems toggle keeps only
-  those rows, the problem lists name them (a NodeClaim grouped under its NodePool), and a desktop alert follows the
-  usual rules, one per object.
+  to it for over two minutes.
+- **Then** the cluster dashboard and the set cards show one **Karpenter problems** count for NodePools and NodeClaims
+  together, apart from the HPA and KEDA counts, hidden while it is zero; clicking it opens NodePools filtered to those
+  with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
+  NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
+  and the problem lists name them (a NodeClaim grouped under its NodePool). A desktop alert follows the usual rules:
+  one per NodePool, which stays one alert while it switches between unable to launch and at its limit, and one per
+  NodePool for all of its stuck NodeClaims, however many there are.
 - Left out on purpose, so that a NodeClaim being replaced as designed is never a problem: one not yet launched or
   registered (Karpenter deletes it after five or fifteen minutes and launches another, and the NodePool's
   `NodeRegistrationHealthy` reports the pattern once), one waiting on a node that is not ready (that node's own
-  problem says so) or being rebooted, and one drifted, disrupting or deleting (its pace is set by disruption budgets,
-  `do-not-disrupt` and PodDisruptionBudgets). A deleting NodePool, a limit of zero, a static NodePool
-  (`spec.replicas`) and an `Unknown` condition are never problems either. The two minutes count from the oldest failing
-  condition's transition, and a failure counts as over only after two minutes without it. Karpenter records no time
-  for reaching a limit, so its wait counts from the first time Flint saw it there.
+  problem says so) or being rebooted, and one drifted (`Drifted` true) or deleting (its pace is set by disruption
+  budgets, `do-not-disrupt` and PodDisruptionBudgets). A deleting NodePool, a limit of zero, a static NodePool
+  (`spec.replicas`) and an `Unknown` condition are never problems either. `NodeRegistrationHealthy` stays false on a
+  NodePool that has launched nothing since, so it counts only while one of the pool's NodeClaims was seen on its way
+  in during the last 30 minutes. The two minutes count from the oldest failing condition's transition, and a failure
+  counts as over only after two minutes without it. Unable to launch and at a limit are judged apart, and the one that
+  has lasted longer is the NodePool's problem.
+- A limit counts as reached when what is provisioned is equal to it or more: a NodePool whose room left is smaller
+  than the next node it would launch is not seen as at its limit. Karpenter records no time for reaching a limit, so
+  its wait counts from the first time Flint saw it there, and starts over after NodePools could not be read.
 - Flint asks discovery whether a cluster serves `karpenter.sh/v1` NodePools and NodeClaims before reading them, and
-  asks again every ten minutes where it does not: without Karpenter there is nothing to check, both counts are hidden
-  zeros, and they are never listed. When Flint may not read one of them on a cluster that serves Karpenter, that
-  count, its badge and its Problems toggle say it cannot be checked and are never zero. Behaviour on a real Karpenter
-  cluster is not yet verified there; older `v1beta1` installs count as not serving Karpenter.
+  asks again every ten minutes where it does not: without Karpenter there is nothing to check, the count is a hidden
+  zero, and they are never listed. When Flint may not read either of them on a cluster that serves Karpenter, the
+  count says it cannot be checked and is never zero, and so do that kind's badge and Problems toggle. Behaviour on a
+  real Karpenter cluster is not yet verified there. Older installs that serve only `karpenter.sh/v1beta1` count as not
+  serving Karpenter: their count is a hidden zero, not a check.
 - Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
   `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).

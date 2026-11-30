@@ -387,14 +387,13 @@ fn node_claim(name: &str, initialized: Value) -> Value {
 }
 
 // covers UP-137: a NodePool not ready and a NodeClaim whose node never initializes are counted
-// apart, each under its own kind; a NodeClaim waiting on a node that is not ready is left to the
-// node, and a cluster without Karpenter has hidden zeros.
+// together, one problem each under its own kind; a NodeClaim waiting on a node that is not ready
+// is left to the node, and a cluster without Karpenter has a hidden zero.
 #[tokio::test]
-async fn up_137_karpenter_problems_are_counted_per_kind() {
+async fn up_137_karpenter_problems_are_counted_together() {
     let plain = FakeApiServer::start().await.unwrap();
     let (snapshot, _, _) = dashboard(&plain).await;
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(0));
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), Some(0));
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
     assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
 
     let fixtures = tempfile::tempdir().unwrap();
@@ -426,8 +425,7 @@ async fn up_137_karpenter_problems_are_counted_per_kind() {
 
     let (snapshot, watched, _) = dashboard(&server).await;
     assert_eq!(watched, base, "{snapshot:#?}");
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodePools), Some(1));
-    assert_eq!(snapshot.counts.get(ProblemCategory::NodeClaims), Some(1));
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(2));
     let pool_cannot = ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale);
     assert_eq!(named(&snapshot, pool_cannot), ["scaler/gpu"]);
     let claim_stuck = ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale);

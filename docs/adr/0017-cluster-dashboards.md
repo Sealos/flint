@@ -17,7 +17,7 @@ that compares its members.
    overrides), and KEDA ScaledObjects not ready or on their fallback for two minutes, together with the HPA each
    owns (one problem per ScaledObject, matched by owner reference; a paused one has none), and Karpenter NodePools not
    ready or unable to register nodes for two minutes or at a resource limit for the same 15 minutes, and NodeClaims whose
-   node has not initialized ten minutes after joining. Each autoscaler kind has its own count, shown only when it is not zero or cannot be checked, since most
+   node has not initialized ten minutes after joining. Each autoscaler (HPA, KEDA, Karpenter) has its own count, shown only when it is not zero or cannot be checked, since most
    clusters never have one stuck. An autoscaler turned off on purpose, or one whose minimum equals its maximum, is
    never at its maximum.
 2. **Capacity and usage** from metrics-server: CPU and memory used against allocatable, and requests and limits
