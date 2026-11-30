@@ -30,10 +30,13 @@ impl Dock {
                         let (status, text) = view.status_state();
                         (status, text, None, Some(view.view_state()))
                     }
-                    DockTab::Activity(_)
-                    | DockTab::Compare(_)
-                    | DockTab::Forwards(_)
-                    | DockTab::Helm(_) => (TabStatusState::Watching, "Live".to_owned(), None, None),
+                    DockTab::Helm(view) => {
+                        let (status, text) = view.read(cx).status_state();
+                        (status, text, None, None)
+                    }
+                    DockTab::Activity(_) | DockTab::Compare(_) | DockTab::Forwards(_) => {
+                        (TabStatusState::Watching, "Live".to_owned(), None, None)
+                    }
                 };
                 let activity = match &tab.tab {
                     DockTab::Activity(view) => Some(ActivityTabState {
@@ -41,6 +44,10 @@ impl Dock {
                     }),
                     // The same list of rows: a forward's target, ports and state.
                     DockTab::Forwards(view) => Some(ActivityTabState {
+                        rows: view.read(cx).row_labels(),
+                    }),
+                    // What the list shows: the releases, or why helm could not read them.
+                    DockTab::Helm(view) => Some(ActivityTabState {
                         rows: view.read(cx).row_labels(),
                     }),
                     _ => None,
