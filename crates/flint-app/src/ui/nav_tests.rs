@@ -1,13 +1,18 @@
 //! View tests for the navigation in the main window: what discovery puts in it, opening kinds
 //! from it, the failure states that offer a retry, and what a cluster switch does to it.
 
-use flint_core::{ConnectionState, Event, KindId, SyncState};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use flint_core::settings::EMPTY_GROUPS_KEY;
+use flint_core::{ConnectionState, Event, KindId, RefusalCause, SyncState};
 use gpui_kit::accesskit::{Node, Role};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Element as _, Entity, IntoElement as _, TestAppContext};
 use serde_json::{Value, json};
 
-use super::NavPanel;
+use super::{NavEvent, NavPanel, NavRow};
 use crate::ui::registry::ActionError;
 use crate::ui::support_tests::{TestWorkspace, objects, open_workspace, pods, standard_sections};
 
@@ -42,6 +47,175 @@ fn collapsed(cx: &mut TestAppContext, t: &TestWorkspace, section: &str) -> Optio
 fn open_kind(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<KindId> {
     let list = t.list(cx)?;
     Some(list.read_with(cx, |l, _| l.kind().clone()))
+}
+
+#[gpui_kit::test]
+async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    nav.update(cx, |nav, cx| {
+        assert!(nav.folding());
+        nav.set_states(
+            vec![
+                (pods.clone(), SyncState::Synced),
+                (
+                    deployments.clone(),
+                    SyncState::Failed {
+                        error: "forbidden".into(),
+                        cause: Some(RefusalCause::Denied),
+                    },
+                ),
+            ],
+            vec![(pods, 1), (deployments, 0)],
+            cx,
+        );
+    });
+    assert!(t.find(cx, "nav-more-Workloads").is_some());
+    assert!(t.find(cx, "nav-deployments.apps").is_none());
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&nav, move |_, event: &NavEvent, _| {
+            seen.borrow_mut().push(event.clone());
+        })
+    });
+    t.click(cx, "nav-more-Workloads");
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
+    assert_eq!(
+        *events.borrow(),
+        [NavEvent::MoreToggled {
+            cluster: "kind-alpha".into(),
+            expanded: ["Workloads".to_owned()].into(),
+        }]
+    );
+    let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
+    let workloads = &state.sections[0];
+    assert_eq!(
+        (workloads.count, workloads.more, workloads.more_expanded),
+        (1, 1, true)
+    );
+    assert_eq!(workloads.entries[1].marker, Some("failed"));
+    t.click(cx, ("nav-section", 0usize));
+    let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
+    assert!(state.sections[0].collapsed);
+    assert_eq!(state.sections[0].count, 1);
+    assert!(t.find(cx, "nav-more-Workloads").is_none());
+    t.click(cx, ("nav-section", 0usize));
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
+}
+
+// covers UP-157: On view mode shows the full tree, and nothing is folded while folding is off.
+#[gpui_kit::test]
+async fn without_folding_the_navigation_shows_every_kind(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    let deployments = KindId::new("apps", "deployments");
+    nav.update(cx, |nav, cx| {
+        nav.set_folding(false, cx);
+        nav.set_states(
+            vec![(deployments.clone(), SyncState::Synced)],
+            vec![(deployments, 0)],
+            cx,
+        );
+    });
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
+    assert!(t.find(cx, "nav-more-Workloads").is_none());
+    assert!(t.find(cx, "nav-empty-groups").is_none());
+}
+
+#[gpui_kit::test]
+async fn empty_groups_expand_to_collapsed_headers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    let widgets = KindId::new("example.com", "widgets");
+    nav.update(cx, |nav, cx| {
+        nav.set_states(
+            vec![(widgets.clone(), SyncState::Synced)],
+            vec![(widgets, 0)],
+            cx,
+        );
+    });
+    assert!(t.find(cx, "nav-empty-groups").is_some());
+    assert!(t.find(cx, ("nav-section", 4usize)).is_none());
+    let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
+    assert_eq!(state.empty_groups, 1);
+    assert!(!state.empty_groups_expanded);
+    t.dispatch(
+        cx,
+        "workspace::ToggleNavSection",
+        json!({"section": "", "more": true}),
+    )
+    .unwrap();
+    assert!(t.find(cx, ("nav-section", 4usize)).is_some());
+    let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
+    assert!(state.empty_groups_expanded);
+    assert!(state.sections.last().unwrap().collapsed);
+    t.click(cx, ("nav-section", 4usize));
+    assert!(t.find(cx, "nav-widgets.example.com").is_some());
+    assert!(t.find(cx, "nav-more-example.com").is_none());
+    t.dispatch(
+        cx,
+        "workspace::ToggleNavSection",
+        json!({"section": EMPTY_GROUPS_KEY, "more": true}),
+    )
+    .unwrap();
+    assert!(t.find(cx, "nav-widgets.example.com").is_none());
+}
+
+#[gpui_kit::test]
+async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    let deployments = KindId::new("apps", "deployments");
+    nav.update(cx, |nav, cx| {
+        nav.set_states(
+            vec![(deployments.clone(), SyncState::Synced)],
+            vec![(deployments.clone(), 0)],
+            cx,
+        );
+    });
+    let focus = nav.read_with(cx, |n, _| n.focus_handle().clone());
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    t.press(cx, "down"); // Pods
+    t.press(cx, "down"); // Workloads' more row
+    assert_eq!(
+        nav.read_with(cx, |n, _| n.cursor()),
+        Some(NavRow::More("Workloads".into()))
+    );
+    t.press(cx, "enter");
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
+    t.press(cx, "enter");
+    assert!(t.find(cx, "nav-deployments.apps").is_none());
+
+    // Only the count changes. The row goes away and the cursor returns to a visible one.
+    nav.update(cx, |nav, cx| {
+        assert!(nav.set_states(
+            vec![(deployments.clone(), SyncState::Synced)],
+            vec![(deployments, 1)],
+            cx,
+        ));
+    });
+    assert_eq!(
+        nav.read_with(cx, |n, _| n.cursor()),
+        Some(NavRow::Section("Workloads".into()))
+    );
+    assert!(t.find(cx, "nav-more-Workloads").is_none());
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
 }
 
 // covers UP-03, UP-20, UP-22: the cluster shows "connecting", then "connected" with the server

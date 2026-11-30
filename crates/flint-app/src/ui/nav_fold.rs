@@ -1,0 +1,191 @@
+//! A view of discovery that keeps unknown and open kinds visible (ADR-0019).
+
+use flint_core::{KindId, KindUse, NavEntry, NavSection, SectionKind, UseTracker};
+
+pub(super) struct Folded<'a> {
+    pub sections: Vec<FoldedSection<'a>>,
+    pub empty_groups: Vec<&'a NavSection>,
+}
+
+pub(super) struct FoldedSection<'a> {
+    pub section: &'a NavSection,
+    pub shown: Vec<&'a NavEntry>,
+    pub hidden: Vec<&'a NavEntry>,
+    pub in_use: usize,
+}
+
+impl<'a> FoldedSection<'a> {
+    pub fn shown_count(&self) -> usize {
+        debug_assert!(self.in_use <= self.shown.len());
+        self.shown.len()
+    }
+
+    pub fn plain(section: &'a NavSection, kinds: &UseTracker) -> Self {
+        Self::new(section, kinds, None, false)
+    }
+
+    fn new(
+        section: &'a NavSection,
+        kinds: &UseTracker,
+        open: Option<&KindId>,
+        folding: bool,
+    ) -> Self {
+        let mut result = Self {
+            section,
+            shown: Vec::new(),
+            hidden: Vec::new(),
+            in_use: 0,
+        };
+        for entry in &section.entries {
+            let usage = kinds.get(&entry.id);
+            if usage == KindUse::InUse {
+                result.in_use += 1;
+            }
+            if folding && usage == KindUse::NotInUse && open != Some(&entry.id) {
+                result.hidden.push(entry);
+            } else {
+                result.shown.push(entry);
+            }
+        }
+        result
+    }
+}
+
+pub(super) fn fold<'a>(
+    sections: &'a [NavSection],
+    kinds: &UseTracker,
+    open: Option<&KindId>,
+    folding: bool,
+) -> Folded<'a> {
+    let mut result = Folded {
+        sections: Vec::new(),
+        empty_groups: Vec::new(),
+    };
+    for section in sections {
+        let folded = FoldedSection::new(section, kinds, open, folding);
+        if folding && section.kind == SectionKind::ApiGroup && folded.shown.is_empty() {
+            result.empty_groups.push(section);
+        } else {
+            result.sections.push(folded);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flint_core::SyncState;
+
+    fn section(title: &str, kind: SectionKind, plurals: &[&str]) -> NavSection {
+        NavSection {
+            title: title.into(),
+            kind,
+            entries: plurals
+                .iter()
+                .map(|plural| NavEntry {
+                    id: KindId::new(
+                        if kind == SectionKind::ApiGroup {
+                            title
+                        } else {
+                            ""
+                        },
+                        plural,
+                    ),
+                    label: (*plural).into(),
+                    kind: (*plural).into(),
+                    api_version: "v1".into(),
+                    namespaced: true,
+                    listable: true,
+                    watchable: true,
+                })
+                .collect(),
+        }
+    }
+
+    fn tracker(sections: &[NavSection], used: &[&NavEntry], unused: &[&NavEntry]) -> UseTracker {
+        let mut tracker = UseTracker::default();
+        let states: Vec<_> = used
+            .iter()
+            .chain(unused)
+            .map(|entry| (entry.id.clone(), SyncState::Synced))
+            .collect();
+        let counts: Vec<_> = used
+            .iter()
+            .map(|entry| (entry.id.clone(), 1))
+            .chain(unused.iter().map(|entry| (entry.id.clone(), 0)))
+            .collect();
+        tracker.update(sections.iter().flat_map(|s| &s.entries), &states, &counts);
+        tracker
+    }
+
+    #[test]
+    fn counts_used_kinds_and_shows_unknown_and_open_kinds_in_order() {
+        let sections = [section(
+            "Workloads",
+            SectionKind::BuiltIn,
+            &["pods", "jobs", "deployments", "daemonsets"],
+        )];
+        let entries = &sections[0].entries;
+        let kinds = tracker(&sections, &[&entries[2]], &[&entries[0], &entries[3]]);
+        let result = fold(&sections, &kinds, Some(&entries[3].id), true);
+        let workloads = &result.sections[0];
+        assert_eq!(workloads.shown, [&entries[1], &entries[2], &entries[3]]);
+        assert_eq!(workloads.hidden, [&entries[0]]);
+        assert_eq!(workloads.in_use, 1);
+        assert!(result.empty_groups.is_empty());
+    }
+
+    #[test]
+    fn keeps_built_in_and_other_headers_and_collects_empty_api_groups() {
+        let sections = [
+            section("Workloads", SectionKind::BuiltIn, &["pods"]),
+            section("empty.com", SectionKind::ApiGroup, &["widgets"]),
+            section("new.com", SectionKind::ApiGroup, &["gadgets"]),
+            section("Other", SectionKind::Other, &["bindings"]),
+        ];
+        let kinds = tracker(
+            &sections,
+            &[],
+            &[
+                &sections[0].entries[0],
+                &sections[1].entries[0],
+                &sections[3].entries[0],
+            ],
+        );
+        let result = fold(&sections, &kinds, None, true);
+        assert_eq!(result.empty_groups, [&sections[1]]);
+        assert_eq!(result.sections.len(), 3);
+        for (folded, section) in
+            result
+                .sections
+                .iter()
+                .zip([&sections[0], &sections[2], &sections[3]])
+        {
+            assert_eq!(folded.section, section);
+            assert_eq!(folded.in_use, 0);
+            assert_eq!(
+                folded.shown.len(),
+                usize::from(section.kind == SectionKind::ApiGroup)
+            );
+            assert_eq!(
+                folded.hidden.len(),
+                usize::from(section.kind != SectionKind::ApiGroup)
+            );
+        }
+        let result = fold(&sections, &kinds, Some(&sections[1].entries[0].id), true);
+        assert!(result.empty_groups.is_empty());
+        assert_eq!(result.sections[1].shown, [&sections[1].entries[0]]);
+    }
+
+    #[test]
+    fn without_folding_all_sections_and_entries_stay_visible() {
+        let sections = [section("empty.com", SectionKind::ApiGroup, &["widgets"])];
+        let entry = &sections[0].entries[0];
+        let kinds = tracker(&sections, &[], &[entry]);
+        let result = fold(&sections, &kinds, None, false);
+        assert_eq!(result.sections[0].shown, [entry]);
+        assert!(result.sections[0].hidden.is_empty());
+        assert!(result.empty_groups.is_empty());
+    }
+}

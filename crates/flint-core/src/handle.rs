@@ -1446,6 +1446,12 @@ impl CoreHandle {
         self.hubs.states(cluster)
     }
 
+    /// The live object counts of `cluster`'s watch stores, sorted by kind. Takes a short lock
+    /// and never subscribes, starts a watch, or waits on core work, so the UI thread may call it.
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, usize)> {
+        self.hubs.object_counts(cluster)
+    }
+
     /// The rows the watches of `cluster` hold in memory now, one snapshot per kind that has
     /// listed, for a search over every object (the resource switcher). Never reaches the API
     /// server and never starts a watch, in either watch mode: kinds not watched now are left

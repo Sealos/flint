@@ -1,7 +1,9 @@
 //! Keeps the navigation and the set's list header in step with what the members serve.
 
 use flint_core::handle::{AdmittedMember, MemberStatus};
-use flint_core::{ConnectionState, CoreHandle, KindId, Subscription as KindSubscription};
+use flint_core::{
+    ConnectionState, CoreHandle, KindId, Subscription as KindSubscription, WatchMode,
+};
 use gpui_kit::*;
 
 use super::super::super::set_kinds::MemberKinds;
@@ -14,8 +16,13 @@ impl Workspace {
     /// lacking. Reads only what the core has already published.
     pub(in super::super) fn refresh_set_kinds(&mut self, cx: &mut Context<Self>) {
         let Some(run) = &self.sets.running else {
-            self.nav
-                .update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
+            let folding = self.cluster.as_deref().is_some_and(|cluster| {
+                self.model.read(cx).settings.watch_mode_for(cluster) == WatchMode::All
+            });
+            self.nav.update(cx, |nav, cx| {
+                nav.set_cluster_set(None, None, cx);
+                nav.set_folding(folding, cx);
+            });
             return;
         };
         let members = self.member_kinds(&run.members, cx);

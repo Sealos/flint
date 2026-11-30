@@ -694,9 +694,9 @@ fn section_body(
         .into_any_element()),
         Section::Watching => one(group(
             "Default watch mode",
-            "Which kinds are watched on the active cluster. All kinds keeps the overview, \
-             problems and alerts live; Open views only watches a kind while a view shows it. A \
-             cluster's own choice, made from its header or in Cluster overrides, overrides this.",
+            "All kinds keeps the overview, problems and alerts live, and folds unused kinds in \
+             the navigation. Open views only shows the full navigation and watches a kind while \
+             a view shows it. A cluster's choice in its header or in Cluster overrides takes precedence.",
             draft.is_edited(&Field::WatchMode),
             theme,
         )

@@ -1,0 +1,178 @@
+//! Which discovered kinds have held objects since the cluster was opened (ADR-0019).
+
+use std::collections::HashMap;
+
+use crate::{KindId, NavEntry, SyncState};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KindUse {
+    #[default]
+    Unknown,
+    InUse,
+    NotInUse,
+}
+
+#[derive(Default)]
+pub struct UseTracker {
+    kinds: HashMap<KindId, KindUse>,
+}
+
+impl UseTracker {
+    pub fn get(&self, id: &KindId) -> KindUse {
+        self.kinds.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn reset(&mut self) {
+        self.kinds.clear();
+    }
+
+    /// Returns whether any entry's use changed.
+    pub fn update<'a>(
+        &mut self,
+        entries: impl Iterator<Item = &'a NavEntry>,
+        states: &[(KindId, SyncState)],
+        counts: &[(KindId, usize)],
+    ) -> bool {
+        let states: HashMap<_, _> = states.iter().map(|(id, state)| (id, state)).collect();
+        let counts: HashMap<_, _> = counts.iter().map(|(id, n)| (id, *n)).collect();
+        let mut changed = false;
+        for entry in entries {
+            let previous = self.get(&entry.id);
+            let next = if !entry.watched_in_all_mode() {
+                KindUse::NotInUse
+            } else if previous == KindUse::InUse || counts.get(&entry.id).is_some_and(|n| *n > 0) {
+                KindUse::InUse
+            } else if states.get(&entry.id).is_some_and(|state| {
+                matches!(state, SyncState::Synced | SyncState::Unavailable) || state.is_no_access()
+            }) {
+                KindUse::NotInUse
+            } else {
+                previous
+            };
+            if next != previous {
+                self.kinds.insert(entry.id.clone(), next);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RefusalCause;
+
+    fn entry(id: KindId) -> NavEntry {
+        NavEntry {
+            label: id.plural().into(),
+            kind: id.plural().into(),
+            api_version: "v1".into(),
+            id,
+            namespaced: true,
+            listable: true,
+            watchable: true,
+        }
+    }
+
+    fn update(tracker: &mut UseTracker, entry: &NavEntry, state: SyncState, n: usize) -> bool {
+        tracker.update(
+            std::iter::once(entry),
+            &[(entry.id.clone(), state)],
+            &[(entry.id.clone(), n)],
+        )
+    }
+
+    fn failed(cause: RefusalCause) -> SyncState {
+        SyncState::Failed {
+            error: "refused".into(),
+            cause: Some(cause),
+        }
+    }
+
+    #[test]
+    fn a_kind_is_unknown_until_its_first_list_or_final_denial() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(!tracker.update(std::iter::once(&pods), &[], &[]));
+        for state in [
+            SyncState::Idle,
+            SyncState::Loading,
+            SyncState::Reconnecting { error: None },
+            SyncState::RetryingRefusal {
+                error: "forbidden".into(),
+                cause: Some(RefusalCause::Denied),
+            },
+            failed(RefusalCause::NotFound),
+        ] {
+            assert!(!update(&mut tracker, &pods, state, 0));
+            assert_eq!(tracker.get(&pods.id), KindUse::Unknown);
+        }
+    }
+
+    #[test]
+    fn an_empty_kind_folds_once_and_its_first_object_brings_it_back() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(update(&mut tracker, &pods, SyncState::Synced, 0));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        for state in [
+            SyncState::Synced,
+            SyncState::Reconnecting { error: None },
+            SyncState::Loading,
+            failed(RefusalCause::NotFound),
+        ] {
+            assert!(!update(&mut tracker, &pods, state, 0));
+            assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        }
+        assert!(update(&mut tracker, &pods, SyncState::Loading, 1));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        for state in [
+            SyncState::Synced,
+            failed(RefusalCause::Denied),
+            SyncState::Unavailable,
+        ] {
+            assert!(!update(&mut tracker, &pods, state, 0));
+            assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        }
+    }
+
+    #[test]
+    fn final_denial_and_unavailability_fold_but_a_nonzero_count_wins() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        let namespaces = entry(KindId::namespaces());
+        assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 0));
+        assert!(update(&mut tracker, &namespaces, SyncState::Unavailable, 0));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert_eq!(tracker.get(&namespaces.id), KindUse::NotInUse);
+        assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 1));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+    }
+
+    #[test]
+    fn kinds_all_mode_leaves_out_fold_even_if_an_open_view_has_objects() {
+        let mut tracker = UseTracker::default();
+        let mut metrics = entry(KindId::new("metrics.k8s.io", "pods"));
+        metrics.watchable = false;
+        let mut reviews = entry(KindId::new("authorization.k8s.io", "subjectaccessreviews"));
+        reviews.listable = false;
+        let events = entry(KindId::new("events.k8s.io", "events"));
+        for entry in [metrics, reviews, events] {
+            assert!(update(&mut tracker, &entry, SyncState::Synced, 2));
+            assert_eq!(tracker.get(&entry.id), KindUse::NotInUse);
+        }
+    }
+
+    #[test]
+    fn reset_forgets_both_empty_and_used_kinds() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        let namespaces = entry(KindId::namespaces());
+        assert!(update(&mut tracker, &pods, SyncState::Synced, 1));
+        assert!(update(&mut tracker, &namespaces, SyncState::Synced, 0));
+        tracker.reset();
+        assert_eq!(tracker.get(&pods.id), KindUse::Unknown);
+        assert_eq!(tracker.get(&namespaces.id), KindUse::Unknown);
+    }
+}

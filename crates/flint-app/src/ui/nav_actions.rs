@@ -3,7 +3,7 @@
 //! ([`crate::ui::registry::OpenView`]) belongs to the workspace, which owns the open list: the
 //! keyboard's Enter on a kind asks it to ([`NavEvent::Open`]).
 
-use flint_core::NavSection;
+use flint_core::{NavSection, settings::EMPTY_GROUPS_KEY};
 use gpui_kit::*;
 
 use super::super::registry::{
@@ -50,11 +50,12 @@ impl NavPanel {
         cx.notify();
     }
 
-    /// Enter: opens the kind under the cursor, or opens or closes its section.
+    /// Enter: opens the kind under the cursor, or toggles a section or more row.
     fn open_cursor(&mut self, cx: &mut Context<Self>) {
         match self.cursor() {
             Some(NavRow::Kind(kind)) => cx.emit(NavEvent::Open(kind)),
             Some(NavRow::Section(title)) => self.set_collapsed(&title, None, cx),
+            Some(NavRow::More(key)) => self.toggle_more(&key, cx),
             None => {}
         }
     }
@@ -75,7 +76,8 @@ impl NavPanel {
                 Some(section) => section.title.clone(),
                 None => return,
             },
-            None => return,
+            Some(NavRow::More(key)) if key != EMPTY_GROUPS_KEY => key,
+            _ => return,
         };
         self.cursor = Some(NavRow::Section(title.clone()));
         self.scroll_to_cursor = true;
@@ -118,38 +120,73 @@ impl NavPanel {
             .find(|s| s.title.eq_ignore_ascii_case(title))
     }
 
-    /// [`ToggleNavSection`] takes a section title as shown.
+    fn more_key(&self, title: &str) -> Option<&str> {
+        let (_, discovery) = self.tree()?;
+        let folded = self.folded(&discovery.navigation.sections);
+        if title.is_empty() || title == EMPTY_GROUPS_KEY {
+            return (!folded.empty_groups.is_empty()).then_some(EMPTY_GROUPS_KEY);
+        }
+        folded
+            .sections
+            .into_iter()
+            .find(|s| !s.hidden.is_empty() && s.section.title.eq_ignore_ascii_case(title))
+            .map(|s| s.section.title.as_str())
+    }
+
+    fn toggle_more(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(cluster) = self.cluster.clone() else {
+            return;
+        };
+        let mut expanded = self
+            .expanded_more
+            .get(&cluster)
+            .cloned()
+            .unwrap_or_default();
+        if !expanded.remove(key) {
+            expanded.insert(key.to_owned());
+        }
+        self.set_expanded_more(&cluster, expanded.clone(), cx);
+        cx.emit(NavEvent::MoreToggled { cluster, expanded });
+    }
+
+    /// [`ToggleNavSection`] takes a section title as shown, or the key of a more row.
     pub(in crate::ui) fn check_section(
         &self,
         action: &ToggleNavSection,
     ) -> Result<(), ActionError> {
-        match self.section(&action.section) {
-            Some(_) => Ok(()),
-            None => Err(ActionError::rejected::<ToggleNavSection>(format!(
+        if action.more {
+            if self.more_key(&action.section).is_some() {
+                return Ok(());
+            }
+            return Err(ActionError::rejected::<ToggleNavSection>(format!(
+                "no more row for section {:?}",
+                action.section,
+            )));
+        }
+        if self.section(&action.section).is_some() {
+            Ok(())
+        } else {
+            Err(ActionError::rejected::<ToggleNavSection>(format!(
                 "no section {}",
                 action.section
-            ))),
+            )))
         }
     }
 
-    /// Opens or closes the section titled `action.section`.
+    /// Opens or closes a section or more row.
     fn toggle_section(
         &mut self,
         action: &ToggleNavSection,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some((cluster, _)), Some(section)) = (self.tree(), self.section(&action.section))
-        else {
-            tracing::warn!(
-                section = action.section,
-                "ToggleNavSection: no such section"
-            );
+        if action.more {
+            if let Some(key) = self.more_key(&action.section).map(str::to_owned) {
+                self.toggle_more(&key, cx);
+            }
             return;
-        };
-        let (cluster, section) = (cluster.clone(), section.clone());
-        self.collapsed.entry(cluster).or_default().toggle(&section);
-        cx.notify();
+        }
+        self.set_collapsed(&action.section, None, cx);
     }
 
     /// Whether the section titled `title` is collapsed, for tests.
@@ -211,6 +248,7 @@ mod tests {
         assert_eq!(collapsed(cx), Some(true));
         let toggle = ToggleNavSection {
             section: "network".into(),
+            ..Default::default()
         };
         assert!(
             nav.read_with(cx, |nav, _| nav.check_section(&toggle))
@@ -222,6 +260,7 @@ mod tests {
         assert_eq!(collapsed(cx), Some(false));
         let missing = ToggleNavSection {
             section: "Nope".into(),
+            ..Default::default()
         };
         assert!(
             nav.read_with(cx, |nav, _| nav.check_section(&missing))
@@ -262,6 +301,7 @@ mod tests {
         });
         let toggle = ToggleNavSection {
             section: "Network".into(),
+            ..Default::default()
         };
         let window = cx.add_empty_window();
         window
@@ -388,6 +428,7 @@ mod tests {
                 nav.toggle_section(
                     &ToggleNavSection {
                         section: "Config & Storage".into(),
+                        ..Default::default()
                     },
                     window,
                     cx,

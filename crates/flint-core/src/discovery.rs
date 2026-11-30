@@ -99,6 +99,11 @@ pub struct NavEntry {
 }
 
 impl NavEntry {
+    /// Whether All mode starts a watch for this kind.
+    pub fn watched_in_all_mode(&self) -> bool {
+        self.listable && self.watchable && !crate::watch::left_out_of_all_mode(&self.id)
+    }
+
     fn new(kind: &KindInfo, label: &str) -> Self {
         NavEntry {
             id: kind.id(),

@@ -611,6 +611,7 @@ impl Engine {
                     self.denials = 0;
                     // The merged rows go with the lanes; the full list loads afresh.
                     self.set_state(SyncState::Loading);
+                    self.hub.set_objects(self.epoch, 0);
                     continue 'sync;
                 }
                 Err(e) => {
@@ -751,8 +752,7 @@ impl Engine {
         let mut rv = String::new();
         let result = match self.consume(&mut stream, &mut rv, true).await {
             StreamEnd::InitialEnd => {
-                self.store.finish_resync();
-                self.dirty = true;
+                self.finish_resync();
                 if !self.store.has_layout() {
                     // An empty collection: no event carried the column definitions. One list
                     // of one row brings them, so even an empty list shows the right columns.
@@ -800,12 +800,17 @@ impl Engine {
             match next {
                 Some(t) => token = Some(t),
                 None => {
-                    self.store.finish_resync();
-                    self.dirty = true;
+                    self.finish_resync();
                     return Ok(rv);
                 }
             }
         }
+    }
+
+    fn finish_resync(&mut self) {
+        self.store.finish_resync();
+        self.hub.set_objects(self.epoch, self.store.len());
+        self.dirty = true;
     }
 
     async fn consume(
@@ -847,7 +852,12 @@ impl Engine {
                         *rv = v;
                     }
                     let delete = event.ty == EventType::Deleted;
+                    let before = self.store.len();
                     let applied = self.store.apply(event.object, delete, unix_now());
+                    let objects = self.store.len();
+                    if before != objects {
+                        self.hub.set_objects(self.epoch, objects);
+                    }
                     if applied.changed {
                         self.dirty = true;
                     }
@@ -963,6 +973,9 @@ impl Engine {
                 None => merged,
             };
             let state = merged.state.clone();
+            // Read counts after the lane states, so a lane that has synced has recorded its list.
+            let objects = lanes.values().map(|lane| lane.hub.objects()).sum();
+            self.hub.set_objects(self.epoch, objects);
             if !listening {
                 // Before the state, so whoever reads a lost connection finds its rows.
                 self.unread_namespaced(&lanes, &reason, cause, unlisted, held.as_ref(), &state);

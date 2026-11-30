@@ -2,7 +2,7 @@
 //! subscription that reads it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, oneshot, watch};
@@ -22,6 +22,8 @@ pub(crate) struct Hub {
     /// The watch task's current state, kept even while nobody subscribes and so no snapshot is
     /// published. For status displays ([`HubRegistry::states`]).
     state: Mutex<SyncState>,
+    /// Live objects in the watch task's store, even when no rows are published.
+    objects: AtomicUsize,
     /// How the watch task actually feeds the kind: it falls back to polling when watching is
     /// refused. For [`crate::CoreHandle::watched_kinds`].
     feed: Mutex<Feed>,
@@ -88,6 +90,7 @@ impl Hub {
             wake: Notify::new(),
             owner: Mutex::new(0),
             state: Mutex::new(SyncState::Idle),
+            objects: AtomicUsize::new(0),
             feed: Mutex::new(Feed::Watch),
             on_publish: None,
             peeks: Mutex::new(Vec::new()),
@@ -339,6 +342,22 @@ impl Hub {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Records the live object count if `epoch` still owns the hub.
+    pub fn set_objects(&self, epoch: u64, n: usize) {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner == epoch
+            && self.objects.swap(n, Ordering::Relaxed) != n
+            && let Some(notify) = &self.on_publish
+        {
+            // A merger needs the count even when the state and published rows are unchanged.
+            notify.notify_one();
+        }
+    }
+
+    pub fn objects(&self) -> usize {
+        self.objects.load(Ordering::Relaxed)
+    }
+
     /// Records how the watch task feeds the kind if `epoch` still owns the hub.
     pub fn set_feed(&self, epoch: u64, feed: Feed) {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,6 +375,7 @@ impl Hub {
     pub fn take_over(&self, snapshot: KindSnapshot) -> u64 {
         let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         *owner += 1;
+        self.objects.store(0, Ordering::Relaxed);
         self.send(snapshot);
         *owner
     }
@@ -665,6 +685,20 @@ impl HubRegistry {
         states
     }
 
+    /// The live object count of every kind of `cluster` that has a hub, sorted by kind.
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, usize)> {
+        let hubs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts: Vec<_> = hubs
+            .map
+            .iter()
+            .filter(|((c, _), _)| c == cluster)
+            .map(|((_, kind), hub)| (kind.clone(), hub.objects()))
+            .collect();
+        drop(hubs);
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        counts
+    }
+
     /// What the in-memory stores of `cluster` hold now: one snapshot per kind whose watch has
     /// listed (synced, or reconnecting with its last rows), for a search over every object
     /// (the resource switcher).
@@ -866,6 +900,39 @@ mod tests {
         assert_eq!(registry.states("c1"), [(pods.clone(), SyncState::Idle)]);
         hub.set_state(next, &SyncState::Synced);
         assert_eq!(registry.states("c1"), [(pods, SyncState::Synced)]);
+    }
+
+    #[test]
+    fn object_counts_report_live_store_sizes_without_subscribing() {
+        let registry = HubRegistry::default();
+        let pods = KindId::pods();
+        let namespaces = KindId::namespaces();
+        let hub = registry.get_or_create("c1", &pods);
+        registry.get_or_create("c1", &namespaces);
+        let other = registry.get_or_create("c2", &pods);
+        let loading =
+            |cluster: &str| KindSnapshot::empty(cluster.into(), pods.clone(), SyncState::Loading);
+        let epoch = hub.take_over(loading("c1"));
+        other.set_objects(other.take_over(loading("c2")), 3);
+        hub.set_objects(epoch, 2);
+        hub.set_state(epoch, &SyncState::Synced);
+
+        assert_eq!(
+            registry.object_counts("c1"),
+            [(namespaces.clone(), 0), (pods.clone(), 2)]
+        );
+        assert_eq!(registry.object_counts("c2"), [(pods.clone(), 3)]);
+        assert!(registry.object_counts("missing").is_empty());
+        assert_eq!(hub.listeners(), 0);
+        assert!(hub.latest().rows.is_empty());
+
+        let next = hub.take_over(loading("c1"));
+        hub.set_objects(epoch, 4);
+        assert_eq!(registry.object_counts("c1"), [(namespaces, 0), (pods, 0)]);
+        hub.set_objects(next, 1);
+        assert_eq!(hub.objects(), 1);
+        hub.set_objects(next, 0);
+        assert_eq!(hub.objects(), 0);
     }
 
     // covers UP-31: reading the stores creates no hub, skips kinds that hold no rows, leaves

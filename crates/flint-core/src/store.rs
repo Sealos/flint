@@ -277,7 +277,7 @@ impl Store {
         self.revision = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
-    #[cfg(test)]
+    /// The live rows, excluding an unfinished list.
     pub fn len(&self) -> usize {
         self.rows.len()
     }

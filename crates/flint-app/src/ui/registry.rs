@@ -676,12 +676,14 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
-/// Open or close a navigation section, by its title.
+/// Open or close a navigation section or its more row.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleNavSection {
     pub section: String,
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// Replace the active cluster's namespace filter (empty: all namespaces).
@@ -2357,11 +2359,19 @@ const SHORT_WORKLOAD_KIND: &[Arg] = &[arg(
     "which kind of short workload",
     ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
 )];
-const SECTION: &[Arg] = &[arg(
-    "section",
-    "section title, as shown: Workloads",
-    ArgKind::Text,
-)];
+const SECTION: &[Arg] = &[
+    arg(
+        "section",
+        "section title as shown, or empty or #empty-groups for the empty groups row",
+        ArgKind::Text,
+    ),
+    Arg {
+        name: "more",
+        description: "toggle the more row instead of the section header (default false)",
+        required: false,
+        kind: ArgKind::Bool,
+    },
+];
 const PANE: &[Arg] = &[
     arg(
         "pane",
@@ -3144,7 +3154,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ToggleNavSection>(
             "Toggle Navigation Section…",
-            "Open or close a section of the resource navigation.",
+            "Open or close a section of the resource navigation or toggle its more row.",
             SECTION,
         )
         .of(C::View, S::Navigation)

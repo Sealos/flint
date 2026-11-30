@@ -409,6 +409,10 @@ impl Workspace {
                 this.open_view(&open, window, cx);
             }
             NavEvent::OpenOverview => this.open_overview(window, cx),
+            NavEvent::MoreToggled { cluster, expanded } => {
+                let save = this.ui_state.set_nav_more(cluster, expanded.clone());
+                this.persist(save, cx);
+            }
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -463,8 +467,17 @@ impl Workspace {
                     if this.model.read(cx).can_cancel_connection() {
                         cx.notify();
                     }
-                    let states = this.model.read(cx).core().sync_states(&cluster);
-                    if this.nav.update(cx, |nav, cx| nav.set_states(states, cx)) {
+                    let core = this.model.read(cx).core();
+                    let states = core.sync_states(&cluster);
+                    let counts = if this.nav.read(cx).folding() {
+                        core.object_counts(&cluster)
+                    } else {
+                        Vec::new()
+                    };
+                    if this
+                        .nav
+                        .update(cx, |nav, cx| nav.set_states(states, counts, cx))
+                    {
                         cx.notify();
                     }
                 });
@@ -1357,7 +1370,10 @@ impl Workspace {
                 cx,
             );
             if cluster_changed {
-                nav.set_states(Vec::new(), cx);
+                if let Some(cluster) = &active {
+                    nav.set_expanded_more(cluster, self.ui_state.nav_more(cluster), cx);
+                }
+                nav.set_states(Vec::new(), Vec::new(), cx);
             }
         });
         // The overview first: opening it closes a set, whose held members then need no feed.
@@ -2996,7 +3012,7 @@ impl Workspace {
             .disabled(!settings_ok || !enabled)
             .tab_stop(false)
             .tooltip(format!(
-                "{label}\nAll kinds: every kind is watched. On view: the kinds of open views and the problem kinds are watched"
+                "{label}\nAll kinds watches every kind and folds unused kinds in the navigation. On view shows the full navigation and watches open views and problem kinds."
             ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let settings = model.read(cx).settings.clone();
