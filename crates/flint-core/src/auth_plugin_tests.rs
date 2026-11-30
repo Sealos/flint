@@ -1556,6 +1556,236 @@ async fn a_foreground_run_does_not_wait_in_the_queue() {
     assert_eq!(runs(&plugin), 1);
 }
 
+/// The selected cluster `cluster`'s access, whose runs wait for `runs_in`'s sign-in slot.
+fn selected(runs_in: &crate::connection::policy::PluginRuns, cluster: &str) -> CredentialAccess {
+    CredentialAccess::new(
+        Arc::new(crate::connection::policy::ForegroundOnly),
+        crate::connection::policy::Role::Foreground,
+    )
+    .prompting(runs_in.queue().clone(), cluster.to_owned(), None)
+}
+
+/// Waits until `runs_in` shows exactly `wanted` as the clusters waiting for a sign-in.
+async fn until_waits(runs_in: &crate::connection::policy::PluginRuns, wanted: &[(&str, &str)]) {
+    let wanted: std::collections::BTreeMap<String, crate::handle::SignInWait> = wanted
+        .iter()
+        .map(|(waiting, for_)| {
+            let wait = crate::handle::SignInWait::Behind((*for_).to_owned());
+            ((*waiting).to_owned(), wait)
+        })
+        .collect();
+    let mut waits = runs_in.queue().sign_in_waits();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        waits.wait_for(|now| *now == wanted),
+    )
+    .await
+    .expect("the waits as wanted")
+    .unwrap();
+}
+
+// ADR-0022 follow-up 2: the selected cluster's sign-in waits while another sign-in holds the
+// slot, says whose, and starts once the slot is free.
+#[tokio::test]
+async fn the_selected_clusters_sign_in_waits_for_the_one_going() {
+    let plugin = Arc::new(printing(r#"{"token":"t"}"#));
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let ahead = runs_in.queue().sign_in("other".to_owned()).await;
+    let access = selected(&runs_in, "sel");
+    let waiting = tokio::spawn({
+        let (access, plugin) = (access.clone(), Arc::clone(&plugin));
+        async move { resolve_kept(&plugin, &access).await.map(drop) }
+    });
+    until_waits(&runs_in, &[("sel", "other")]).await;
+    assert_eq!(runs(&plugin), 0, "nothing starts while another signs in");
+
+    drop(ahead);
+
+    waiting
+        .await
+        .unwrap()
+        .expect("it signs in once the slot is free");
+    assert_eq!(runs(&plugin), 1);
+    until_waits(&runs_in, &[]).await;
+    assert_eq!(runs_in.queue().counts(), (0, 0));
+}
+
+// ADR-0022 follow-up 2: Cancel ends a sign-in's wait for the slot, and nothing starts.
+#[tokio::test]
+async fn a_cancel_ends_the_wait_for_the_sign_in_slot() {
+    let plugin = Arc::new(printing(r#"{"token":"t"}"#));
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let ahead = runs_in.queue().sign_in("other".to_owned()).await;
+    let access = selected(&runs_in, "sel");
+    let waiting = tokio::spawn({
+        let (access, plugin) = (access.clone(), Arc::clone(&plugin));
+        async move { resolve_kept(&plugin, &access).await.map(drop) }
+    });
+    until_waits(&runs_in, &[("sel", "other")]).await;
+
+    waiting.abort();
+
+    until_waits(&runs_in, &[]).await;
+    drop(ahead);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(runs(&plugin), 0, "a cancelled sign-in never starts");
+}
+
+// ADR-0022 follow-up 2: a Sign in click's wait for the slot counts against its 60 s window. Past
+// it, nothing starts, and the click is used up: the cluster asks for a sign-in again.
+#[tokio::test(start_paused = true)]
+async fn a_click_whose_window_ends_while_waiting_starts_nothing() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let _ahead = runs_in.queue().sign_in("other".to_owned()).await;
+    let spent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let told = Arc::clone(&spent);
+    let window = Duration::from_secs(60);
+    let access = CredentialAccess::signed_in_once(
+        crate::cluster::SendCheck::new(|| Box::pin(async { Ok(()) })),
+        Arc::new(move || {
+            told.fetch_add(1, Ordering::SeqCst);
+        }),
+        runs_in.clone(),
+        "clicked".to_owned(),
+        std::time::Instant::now() + window,
+    );
+
+    let started = tokio::time::Instant::now();
+    let Err(error) = resolve_kept(&plugin, &access).await else {
+        panic!("the slot never came free");
+    };
+
+    // Within the timer's millisecond of the window's end.
+    assert!(
+        started.elapsed() <= window + Duration::from_millis(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(error, AuthError::AuthExec(_)), "{error}");
+    assert_eq!(runs(&plugin), 0, "it never started");
+    // Told by the run itself, before anything else asks.
+    assert_eq!(spent.load(Ordering::SeqCst), 1, "the cluster asks again");
+    assert!(
+        !access.grant(CredentialSource::Plugin).allowed(),
+        "the click was used up"
+    );
+    assert!(runs_in.queue().sign_in_waits().borrow().is_empty());
+}
+
+// ADR-0022 follow-up 2: a click already used up (a refresh once its token is due) is refused
+// before it waits for the sign-in slot, not after another sign-in.
+#[tokio::test]
+async fn a_spent_click_is_refused_without_waiting_for_the_slot() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let spent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let told = Arc::clone(&spent);
+    let access = CredentialAccess::signed_in_once(
+        crate::cluster::SendCheck::new(|| Box::pin(async { Ok(()) })),
+        Arc::new(move || {
+            told.fetch_add(1, Ordering::SeqCst);
+        }),
+        runs_in.clone(),
+        "clicked".to_owned(),
+        std::time::Instant::now() + Duration::from_secs(60),
+    );
+    resolve_kept(&plugin, &access)
+        .await
+        .expect("its one sign-in");
+    assert_eq!(runs(&plugin), 1);
+    let _ahead = runs_in.queue().sign_in("other".to_owned()).await;
+
+    let refused = tokio::time::timeout(Duration::from_secs(5), resolve_kept(&plugin, &access))
+        .await
+        .expect("refused at once, not after the other sign-in");
+
+    assert!(refused.is_err());
+    assert_eq!(runs(&plugin), 1);
+    assert_eq!(spent.load(Ordering::SeqCst), 1, "the cluster asks again");
+    assert!(runs_in.queue().sign_in_waits().borrow().is_empty());
+}
+
+// ADR-0022 follow-up 2: a plugin that exits while a helper it started in its group still runs
+// (a login's callback server) keeps the sign-in slot until the helper is gone, within a bound.
+#[tokio::test]
+async fn the_slot_is_kept_while_a_helper_of_the_plugin_runs() {
+    let plugin = FakePlugin::new(
+        "printf '{\"status\":{\"token\":\"t\"}}'\n\
+         sleep 0.6 >/dev/null 2>&1 </dev/null &\n\
+         echo $! > \"$PLUGIN_DIR/child\"\n",
+    );
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = selected(&runs_in, "sel");
+    let started = std::time::Instant::now();
+    resolve_kept(&plugin, &access).await.expect("signed in");
+    let helper: libc::pid_t = std::fs::read_to_string(plugin.dir.path().join("child"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let _next = tokio::time::timeout(
+        Duration::from_secs(5),
+        runs_in.queue().sign_in("next".to_owned()),
+    )
+    .await
+    .expect("the slot comes free within the bound");
+
+    assert!(!live(helper), "not before the helper ended");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+// ADR-0022 follow-up 2: a helper that outlives the bound is killed, and the slot goes on: the
+// next sign-in never meets it on the callback port, and never waits forever.
+#[tokio::test]
+async fn a_helper_past_the_bound_is_killed_and_the_slot_goes_on() {
+    let plugin = FakePlugin::new(
+        "printf '{\"status\":{\"token\":\"t\"}}'\n\
+         sleep 600 >/dev/null 2>&1 </dev/null &\n\
+         echo $! > \"$PLUGIN_DIR/child\"\n",
+    );
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = selected(&runs_in, "sel");
+    resolve_kept(&plugin, &access).await.expect("signed in");
+    let helper: libc::pid_t = std::fs::read_to_string(plugin.dir.path().join("child"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let started = std::time::Instant::now();
+
+    let _next = tokio::time::timeout(
+        REAP_BOUND + Duration::from_secs(5),
+        runs_in.queue().sign_in("next".to_owned()),
+    )
+    .await
+    .expect("the slot comes free at the bound");
+
+    assert!(started.elapsed() >= REAP_BOUND - Duration::from_millis(500));
+    wait_dead(helper).await;
+}
+
+// ADR-0022 follow-up 2: a Sign in click's run, once started, is not an unattended run: it never
+// gets the unattended 20 s, whatever its wait.
+#[test]
+fn a_started_click_run_keeps_the_foreground_deadline() {
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let access = CredentialAccess::signed_in_once(
+        crate::cluster::SendCheck::new(|| Box::pin(async { Ok(()) })),
+        Arc::new(|| {}),
+        runs_in.clone(),
+        "clicked".to_owned(),
+        std::time::Instant::now() + Duration::from_secs(60),
+    );
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    assert!(
+        unattended_deadline(&lease).is_none(),
+        "no unattended deadline"
+    );
+    assert!(lease.sign_in_slot().is_some());
+}
+
 // ADR-0022: an unattended refresh has the unattended deadline, its time queued included. One
 // that only waited ran nothing: the access goes on, and the next request tries again.
 #[tokio::test(start_paused = true)]

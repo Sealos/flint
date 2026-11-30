@@ -152,6 +152,14 @@ async fn a_switch_keeps_a_consented_member_connected() {
     assert!(slot.access.unattended(), "replaced under the consent");
     assert!(dev_may_run(&manager));
     let attempt = slot.attempt;
+    // Its program started: selecting it lets that run go on.
+    for _ in 0..250 {
+        if plugin.starts().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(manager.cluster("dev").unwrap().access.launched());
 
     manager.activate("dev".to_owned());
     assert!(dev_may_run(&manager), "selected, it goes on");
@@ -199,6 +207,8 @@ async fn a_selected_member_reconnects_when_its_consent_ends() {
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
     allow(&mut manager).await;
     open_set(&mut manager);
+    // Started in the background before the selection, so the selection keeps it.
+    plugin.wait_started().await;
     manager.activate("dev".to_owned());
     assert!(manager.cluster("dev").unwrap().access.unattended());
 
@@ -1311,11 +1321,6 @@ async fn a_signed_out_member_signs_in_once_from_the_set_view() {
     assert!(plugin.starts().is_empty(), "nothing runs before the click");
 
     click_sign_in(&mut manager).expect("the member can sign in");
-    assert!(
-        manager.signing_in.contains_key("dev"),
-        "held for its attempt"
-    );
-    pump_later(&mut manager);
     wait_for_a_start(&plugin).await;
 
     assert!(
@@ -1361,19 +1366,29 @@ async fn a_sign_in_window_runs_from_the_click() {
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
+    let lease = manager
+        .cluster("dev")
+        .unwrap()
+        .access
+        .grant(CredentialSource::Plugin)
+        .lease();
     assert_eq!(
-        manager.signing_in["dev"].asked, clicked,
+        lease.sign_in_slot().and_then(|slot| slot.by),
+        Some(tokio::time::Instant::from_std(
+            clicked + Duration::from_secs(60)
+        )),
         "not when it arrived"
     );
 }
 
 // A click admitted to its attempt just inside the window, whose program would start after it,
-// runs nothing: the launch check counts the window from the click too.
+// runs nothing: its wait for the sign-in slot ends with the window, and uses the click up.
 #[tokio::test]
 async fn a_window_ending_before_the_launch_runs_nothing() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let ahead = hold_the_slot(&manager, "third").await;
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(&manager);
     let clicked = Instant::now()
@@ -1382,15 +1397,14 @@ async fn a_window_ending_before_the_launch_runs_nothing() {
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
+    let access = manager.cluster("dev").unwrap().access.clone();
+    assert!(access.signed_in_once_access(), "admitted in time");
 
-    let access = manager
-        .take_member_sign_in("dev", Role::Background, 0)
-        .expect("admitted in time");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(ahead);
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let lease = access.grant(CredentialSource::Plugin).lease();
-    let refused = lease.launch_refusal().await.expect("refused at the launch");
-    assert!(refused.contains("too long ago"), "{refused}");
+    assert!(!access.grant(CredentialSource::Plugin).allowed(), "used up");
     assert!(plugin.starts().is_empty());
 }
 
@@ -1424,29 +1438,6 @@ async fn a_stale_sign_in_click_is_refused() {
     ));
 }
 
-// A definition changed between the click and the attempt fails closed: the attempt runs nothing
-// and the member waits for a sign-in again.
-#[tokio::test]
-async fn a_change_before_the_attempt_runs_nothing() {
-    let plugin = token_plugin();
-    let config = tempfile::tempdir().unwrap();
-    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
-    click_sign_in(&mut manager).unwrap();
-    assert!(
-        manager.cluster("dev").unwrap().connect_task.is_none(),
-        "the attempt waits for the stagger"
-    );
-
-    let slot = manager.cluster_mut("dev").unwrap();
-    slot.fingerprint = slot.fingerprint.map(|f| f ^ 1);
-    pump_later(&mut manager);
-
-    assert!(!manager.signing_in.contains_key("dev"));
-    assert!(!dev_may_run(&manager), "the attempt has no grant");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(plugin.starts().is_empty());
-}
-
 // The files are read again right before the plugin starts: an edit on disk the manager has not
 // loaded yet refuses the start.
 #[tokio::test]
@@ -1454,13 +1445,14 @@ async fn an_edit_on_disk_refuses_the_start() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let (mut manager, path) = signed_out_set(&plugin, config.path().to_owned());
+    let ahead = hold_the_slot(&manager, "third").await;
     click_sign_in(&mut manager).unwrap();
     let original = std::fs::read_to_string(&path).unwrap();
     let edited = original.replace("user: u\n", "user: u\n    namespace: elsewhere\n");
     assert_ne!(original, edited);
     std::fs::write(&path, edited).unwrap();
 
-    pump_later(&mut manager);
+    drop(ahead);
 
     assert!(!manager.signing_in.contains_key("dev"));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1597,8 +1589,7 @@ async fn a_sign_in_spent_while_connecting_asks_again_without_a_retry() {
     assert_eq!(manager.cluster("dev").unwrap().attempt, attempt, "no retry");
 }
 
-// A member slot held for a proxy change refuses a click, and a sign-in asked for before the
-// change does not start on it.
+// A member slot held for a proxy change refuses a click, and holds nothing for later.
 #[tokio::test]
 async fn a_slot_held_for_a_proxy_change_refuses_a_sign_in() {
     let plugin = token_plugin();
@@ -1610,24 +1601,13 @@ async fn a_slot_held_for_a_proxy_change_refuses_a_sign_in() {
     let refused = click_sign_in(&mut manager).unwrap_err();
     assert!(refused.contains("proxy"), "{refused}");
     assert!(manager.signing_in.is_empty(), "nothing held");
-
-    let current = crate::connection::proxy::generation();
-    manager.cluster_mut("dev").unwrap().proxy_generation = current;
-    click_sign_in(&mut manager).unwrap();
-    manager.cluster_mut("dev").unwrap().proxy_generation = behind;
     pump_later(&mut manager);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(plugin.starts().is_empty(), "nothing ran on the held slot");
-    // Once the slot is replaced on the new setting, the sign-in asked for on the old route
-    // still holds nothing: the attempt checks the slot again before it takes it.
     assert!(
         manager
             .take_member_sign_in("dev", Role::Background, 0)
             .is_none()
-    );
-    assert!(
-        manager.signing_in.is_empty(),
-        "the sign-in was used up by the refusal"
     );
 }
 
@@ -1744,4 +1724,180 @@ async fn only_the_failed_access_says_its_sign_in_ran_out_of_time() {
     let view = &manager.keep_watching_views()["dev"];
     assert_eq!(view.status, KeepWatching::SignInNeeded);
     assert!(view.may_need_browser);
+}
+
+/// The app's sign-in slot, taken by a sign-in of `holder`.
+async fn hold_the_slot(manager: &ClusterManager, holder: &str) -> crate::auth_plugin::SignInHold {
+    manager
+        .kept_grants()
+        .runs()
+        .queue()
+        .sign_in(holder.to_owned())
+        .await
+}
+
+/// Waits until `id`'s sign-in waits for the app's sign-in slot, or no longer does.
+async fn until_waiting(manager: &ClusterManager, id: &str, waiting: bool) {
+    let mut waits = manager.kept_grants().runs().queue().sign_in_waits();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        waits.wait_for(|waits| waits.contains_key(id) == waiting),
+    )
+    .await
+    .expect("the wait as wanted")
+    .unwrap();
+}
+
+/// A change made to the files while the selected cluster's sign-in waits for the slot.
+#[derive(Clone, Copy, Debug)]
+enum WaitEdit {
+    None,
+    /// Another kubeconfig file added to the list, defining something else.
+    UnrelatedFile,
+    /// A malformed kubeconfig file added after the cluster's own.
+    MalformedLaterFile,
+    /// The cluster's own plugin definition changed.
+    OwnDefinition,
+}
+
+// ADR-0022 follow-up 2: the selected cluster's sign-in reads the files again once the sign-in
+// slot came. Only its own definition counts: another file added, even an unreadable one after
+// its own, lets it start; its own definition changed during the wait starts nothing.
+#[tokio::test]
+async fn a_definition_changed_during_the_slot_wait_starts_nothing() {
+    for edit in [
+        WaitEdit::None,
+        WaitEdit::UnrelatedFile,
+        WaitEdit::MalformedLaterFile,
+        WaitEdit::OwnDefinition,
+    ] {
+        let plugin = FakePlugin::hanging();
+        let config = tempfile::tempdir().unwrap();
+        let (mut manager, path) = manager_with(&plugin, config.path().to_owned());
+        let ahead = hold_the_slot(&manager, "other").await;
+        manager.activate("dev".to_owned());
+        until_waiting(&manager, "dev", true).await;
+        let extra = plugin.dir.path().join("extra");
+        let list = format!("kubeconfig_paths = [{:?}]\n", extra.display().to_string());
+        match edit {
+            WaitEdit::None => {}
+            WaitEdit::UnrelatedFile => {
+                std::fs::write(
+                    &extra,
+                    "apiVersion: v1\nkind: Config\nclusters:\n- name: x\n  cluster:\n    \
+                     server: http://127.0.0.1:2\nusers:\n- name: y\n  user: {}\ncontexts:\n\
+                     - name: unrelated\n  context:\n    cluster: x\n    user: y\n",
+                )
+                .unwrap();
+                std::fs::write(config.path().join("settings.toml"), &list).unwrap();
+            }
+            WaitEdit::MalformedLaterFile => {
+                std::fs::write(&extra, "apiVersion: v1\nkind: [unclosed\n").unwrap();
+                std::fs::write(config.path().join("settings.toml"), &list).unwrap();
+            }
+            WaitEdit::OwnDefinition => {
+                let original = std::fs::read_to_string(&path).unwrap();
+                let edited =
+                    original.replace("      env:\n", "      args: [changed]\n      env:\n");
+                assert_ne!(original, edited);
+                std::fs::write(&path, edited).unwrap();
+            }
+        }
+
+        drop(ahead);
+
+        if matches!(edit, WaitEdit::OwnDefinition) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                plugin.starts().is_empty(),
+                "the changed definition never ran"
+            );
+        } else {
+            plugin.wait_started().await;
+        }
+    }
+}
+
+// ADR-0022 follow-up 2: a set view click starts its attempt at once, ahead of background
+// attempts waiting for a slot, so it reaches the sign-in slot first.
+#[tokio::test]
+async fn a_set_click_starts_ahead_of_queued_background_attempts() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+
+    click_sign_in(&mut manager).unwrap();
+
+    let slot = manager.cluster("dev").unwrap();
+    assert!(
+        slot.access.signed_in_once_access(),
+        "started without a pump"
+    );
+    assert!(matches!(slot.state, ConnectionState::Connecting));
+    assert!(slot.connect_task.is_some());
+}
+
+// ADR-0022 follow-up 2: Cancel withdraws a set view click while it waits for the sign-in slot:
+// nothing starts, nothing is spent, and the member can be signed in again.
+#[tokio::test]
+async fn a_queued_set_click_can_be_withdrawn() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let ahead = hold_the_slot(&manager, "third").await;
+    click_sign_in(&mut manager).unwrap();
+    let once = manager
+        .cluster("dev")
+        .unwrap()
+        .access
+        .grant(CredentialSource::Plugin);
+    until_waiting(&manager, "dev", true).await;
+
+    manager.cancel_sign_in("dev");
+
+    assert!(!once.allowed());
+    assert!(matches!(
+        dev_state(&manager),
+        MemberState::SignInNeeded { .. }
+    ));
+    until_waiting(&manager, "dev", false).await;
+    drop(ahead);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(plugin.starts().is_empty(), "nothing started");
+    click_sign_in(&mut manager).expect("it waits for a sign-in again");
+    wait_for_a_start(&plugin).await;
+}
+
+// ADR-0022 follow-up 2: selecting a member whose background attempt under its consent still
+// waits in the unattended queue makes it the selected cluster's sign-in: it waits for the
+// sign-in slot, ahead of the queue, with the foreground deadline.
+#[tokio::test]
+async fn selecting_a_member_with_a_queued_background_sign_in_prompts() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    let ahead = hold_the_slot(&manager, "elsewhere").await;
+    open_set(&mut manager);
+    let background = manager
+        .cluster("dev")
+        .unwrap()
+        .access
+        .grant(CredentialSource::Plugin);
+    assert!(manager.cluster("dev").unwrap().access.unattended());
+
+    manager.activate("dev".to_owned());
+
+    let slot = manager.cluster("dev").unwrap();
+    assert!(!slot.access.unattended(), "the selected cluster's own");
+    assert!(matches!(slot.state, ConnectionState::Connecting));
+    let lease = slot.access.grant(CredentialSource::Plugin).lease();
+    assert!(
+        lease.sign_in_slot().is_some(),
+        "it waits for the sign-in slot"
+    );
+    assert!(!background.allowed(), "the queued background run ended");
+    until_waiting(&manager, "dev", true).await;
+    drop(ahead);
+    plugin.wait_started().await;
 }
