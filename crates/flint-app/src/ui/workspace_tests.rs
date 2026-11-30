@@ -803,7 +803,7 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         labels(cx),
-        ["web · app on kind-alpha", "web · app on kind-alpha"]
+        ["web · app on kind-alpha", "web · app #2 on kind-alpha"]
     );
     let active = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -1296,6 +1296,31 @@ async fn the_dock_toggles_and_remembers_its_height(cx: &mut TestAppContext) {
     t.focus_workspace(cx);
     press(cx, &t, "secondary-j");
     assert_eq!(dock_tabs(cx, &t), (false, Vec::new()));
+}
+
+// covers UP-42: closing the window right after a change saves it, before the 400 ms pause ends.
+#[gpui_kit::test]
+async fn closing_the_window_saves_a_pending_dock_height(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "workspace::SetDockHeight", json!({"height": 333}))
+        .unwrap();
+    let path = dir.path().join(flint_core::settings::STATE_FILE);
+    assert!(!std::fs::read_to_string(&path).is_ok_and(|s| s.contains("dock = 333")));
+    // The test's own handles would keep the workspace alive past the window.
+    let weak = t.workspace.downgrade();
+    let window = t.window;
+    drop(t);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    weak.assert_released();
+    assert_eq!(
+        crate::ui::ui_state::UiState::load(dir.path().to_owned())
+            .panes()
+            .dock,
+        Some(333)
+    );
 }
 
 // Keys meant for the list and the detail pane (Home, End, the arrows, Esc) do nothing while the

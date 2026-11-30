@@ -816,6 +816,8 @@ pub struct LogTabState {
     pub paused: bool,
     /// The session follows new lines (not a previous instance).
     pub follows: bool,
+    /// How far back the tab reads, as its range button says it.
+    pub range: String,
     /// The view sticks to the newest line (not scrolled up).
     pub following: bool,
     pub timestamps: bool,

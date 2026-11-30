@@ -15,8 +15,8 @@ use flint_core::write::{
 };
 use flint_core::{
     ExecFailureKind, ExecRequest, ExecSession, ExecSnapshot, ExecState, Freshness, KindId,
-    KindSnapshot, LogOptions, LogSession, LogSnapshot, LogState, LogTarget, PodSet, Settings,
-    Subscription, SyncState, TerminalSize, WorkloadKind, WorkloadTarget, cluster, table,
+    KindSnapshot, LogOptions, LogRange, LogSession, LogSnapshot, LogState, LogTarget, PodSet,
+    Settings, Subscription, SyncState, TerminalSize, WorkloadKind, WorkloadTarget, cluster, table,
 };
 use flint_e2e::fake_api::{
     CONTEXT, ContainerLog, ExecEnd, FakeApiServer, FakePod, Fault, Gvr, Options, REMOTE_CONTEXT,
@@ -632,6 +632,64 @@ async fn a_pod_log_streams_resumes_without_repeats_and_ends_with_its_pod() {
     let last = server.log_requests().pop().unwrap();
     assert!(!last.parsed_query().follow && last.parsed_query().since_time.is_some());
     server.finish_delete("demo", "talker");
+}
+
+// covers UP-40: a log tab's range goes to the API server as `tailLines` or `sinceSeconds`, one at
+// a time (with the buffer's size as the tail otherwise), and the lines read are the range's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_range_is_asked_for_with_tail_lines_or_since_seconds() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, Some("demo")).await;
+    server.add_pod(FakePod::new("demo", "talker", &["app"]).label("app", "talker"));
+    let log = ContainerLog::new("demo", "talker");
+    let now = std::time::SystemTime::now();
+    let ago = |seconds| now - Duration::from_secs(seconds);
+    server.append_log_at(&log, ago(2 * 3600), "old\n");
+    server.append_log_at(&log, ago(1800), "middle\n");
+    server.append_log_at(&log, ago(10), "new\n");
+    let target = LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: None,
+    };
+    // (range, tailLines when it is not the buffer's size, sinceSeconds, the lines it reads)
+    let cases = [
+        (LogRange::Buffer, None, None, vec!["old", "middle", "new"]),
+        (LogRange::Tail(2), Some(2), None, vec!["middle", "new"]),
+        (LogRange::Last(300), None, Some(300), vec!["new"]),
+        (
+            LogRange::Last(3600),
+            None,
+            Some(3600),
+            vec!["middle", "new"],
+        ),
+        (
+            LogRange::Last(86_400),
+            None,
+            Some(86_400),
+            vec!["old", "middle", "new"],
+        ),
+    ];
+    let mut buffer_size = None;
+    for (range, tail, since, lines) in cases {
+        let before = server.log_requests().len();
+        let mut session =
+            core.handle
+                .open_logs(CONTEXT, target.clone(), range.apply(LogOptions::default()));
+        until_log(&mut session, "the range's lines", |s| {
+            log_texts(s) == lines && s.state == LogState::Streaming
+        })
+        .await;
+        let requests = server.log_requests();
+        let query = requests[before].parsed_query();
+        let buffer = *buffer_size.get_or_insert(query.tail_lines.expect("the buffer's size"));
+        assert_eq!(
+            (query.tail_lines, query.since_seconds, query.since_time),
+            (Some(tail.unwrap_or(buffer)), since, None),
+            "{range:?}"
+        );
+        assert!(query.follow, "{range:?}");
+    }
 }
 
 // covers UP-40

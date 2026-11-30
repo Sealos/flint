@@ -343,7 +343,20 @@ pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
         ExecFailureKind::Other => "The shell could not start.",
         ExecFailureKind::Server => server_words(&failure.message),
     };
-    (headline, failure.message.trim().to_owned())
+    (headline, failure_detail(failure))
+}
+
+/// What was said, without the core's own lead-in where the headline already says it: "The
+/// connection to the shell broke." over "the exec connection broke: reset" says "broke" once.
+fn failure_detail(failure: &ExecFailure) -> String {
+    let said = failure.message.trim();
+    match failure.kind {
+        ExecFailureKind::Connection => said
+            .strip_prefix("the exec connection broke:")
+            .map_or(said, str::trim)
+            .to_owned(),
+        _ => said.to_owned(),
+    }
 }
 
 /// The plain words for an exec the API server refused or failed, from what it said.
@@ -760,6 +773,23 @@ mod tests {
                 "the exec connection broke: reset"
             ),
             "The connection to the shell broke."
+        );
+        assert_eq!(
+            failure_words(&ExecFailure::new(
+                ExecFailureKind::Connection,
+                "the exec connection broke: reset"
+            ))
+            .1,
+            "reset"
+        );
+        assert_eq!(
+            failure_words(&ExecFailure::new(
+                ExecFailureKind::Upgrade,
+                "failed to switch protocol: 200 OK"
+            ))
+            .1,
+            "failed to switch protocol: 200 OK",
+            "other kinds keep what was said"
         );
         // covers UP-06
         assert_eq!(

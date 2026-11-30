@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::ui::registry;
 #[cfg(feature = "automation")]
 use crate::ui::support_tests::serve_pods;
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
+use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
 use crate::ui::view_state::{AppState, HomeCardState, HomeRowState, Main};
 
 fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
@@ -482,7 +482,10 @@ async fn a_pick_after_a_problem_click_wins(cx: &mut TestAppContext) {
     );
     t.workspace.read_with(cx, |ws, _| {
         assert!(ws.home.opening_problem.is_none());
-        assert_eq!(ws.home.reselect.as_deref(), Some("kind-alpha"));
+        assert_eq!(
+            ws.home.reselect.as_ref().map(|r| r.cluster.as_str()),
+            Some("kind-alpha")
+        );
     });
     settled(cx, &t).await;
     t.workspace.read_with(cx, |ws, _| {
@@ -492,10 +495,10 @@ async fn a_pick_after_a_problem_click_wins(cx: &mut TestAppContext) {
 }
 
 // A click on the active cluster's problem, while an earlier click's activation is still out,
-// opens at once and is not moved away by that activation.
+// waits behind it: that activation would otherwise move the cluster away from the opened object.
 #[cfg(feature = "automation")]
 #[gpui_kit::test]
-async fn a_click_on_the_active_cluster_wins_over_an_activation_still_out(cx: &mut TestAppContext) {
+async fn a_click_on_the_active_cluster_waits_for_an_activation_still_out(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     select(cx, &t, "kind-alpha").await;
@@ -503,11 +506,14 @@ async fn a_click_on_the_active_cluster_wins_over_an_activation_still_out(cx: &mu
     begin(cx, &t, "kind-beta");
     begin(cx, &t, "kind-alpha");
     t.workspace.read_with(cx, |ws, _| {
-        assert!(ws.home.opening_problem.is_none(), "opened at once");
-        assert_eq!(ws.home.reselect.as_deref(), Some("kind-alpha"));
+        assert!(ws.home.opening_problem.is_some(), "not opened at once");
+        assert_eq!(ws.home.activations_out, 2);
     });
     settled(cx, &t).await;
     assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+    t.workspace.read_with(cx, |ws, _| {
+        assert!(ws.home.opening_problem.is_none(), "opened once answered");
+    });
 }
 
 // Opening Home ends a waiting click and the pick to ask again.
@@ -516,8 +522,10 @@ async fn navigating_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     begin(cx, &t, "kind-beta");
-    t.workspace
-        .update(cx, |ws, _| ws.home.activating("kind-alpha"));
+    t.workspace.update(cx, |ws, cx| {
+        let picked = ws.picked("kind-alpha", cx).expect("kind-alpha is listed");
+        ws.home.activating(&picked)
+    });
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     t.workspace.read_with(cx, |ws, _| {
         assert!(ws.home.opening_problem.is_none());
@@ -550,4 +558,301 @@ async fn a_second_problem_click_survives_the_first_activation(cx: &mut TestAppCo
     })
     .unwrap();
     settled(cx, &t).await;
+}
+
+fn pending(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    t.workspace
+        .read_with(cx, |ws, _| ws.home.opening_problem.is_some())
+}
+
+/// A workspace with `kind-alpha` selected and connected, and a click waiting on `kind-beta`.
+async fn waiting_click(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+    let t = open_workspace(cx, dir).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    begin(cx, &t, "kind-beta");
+    assert!(pending(cx, &t), "the click is waiting");
+    t
+}
+
+// Each way of navigating ends a waiting click, whatever else it does.
+#[gpui_kit::test]
+async fn open_view_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(cx, &t, "workspace::OpenView", json!({"kind": "pods"}));
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+#[gpui_kit::test]
+async fn open_object_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(
+        cx,
+        &t,
+        "workspace::OpenObject",
+        json!({"kind": "pods", "namespace": "demo", "name": "web"}),
+    );
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+#[gpui_kit::test]
+async fn the_cluster_overview_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(cx, &t, "workspace::OpenClusterOverview", json!(null));
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+/// `kind-alpha` connected with a place to go back to.
+async fn with_history(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+    let t = open_workspace(cx, dir).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    t.dispatch(cx, "workspace::OpenClusterOverview", json!(null))
+        .unwrap();
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "pods"}))
+        .unwrap();
+    t
+}
+
+#[gpui_kit::test]
+async fn go_back_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = with_history(cx, dir.path()).await;
+    begin(cx, &t, "kind-beta");
+    assert!(pending(cx, &t));
+    t.press_key_of(cx, "workspace::GoBack");
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+#[gpui_kit::test]
+async fn go_forward_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = with_history(cx, dir.path()).await;
+    t.press_key_of(cx, "workspace::GoBack");
+    begin(cx, &t, "kind-beta");
+    assert!(pending(cx, &t));
+    t.press_key_of(cx, "workspace::GoForward");
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+// Keys and picks that do nothing keep the click.
+#[gpui_kit::test]
+async fn a_key_that_does_nothing_keeps_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    // Nothing to go back or forward to; not the narrow layout; no set open; no such cluster.
+    t.press_key_of(cx, "workspace::GoBack");
+    t.press_key_of(cx, "workspace::GoForward");
+    t.press_key_of(cx, "workspace::BackToList");
+    for (name, args) in [
+        ("cluster_sets::OpenClusterSetDashboard", json!(null)),
+        ("workspace::SelectCluster", json!({"cluster": "no-such"})),
+    ] {
+        let _ = cx
+            .update_window(t.window, |_, window, cx| {
+                registry::dispatch(name, args, window, cx)
+            })
+            .unwrap();
+    }
+    assert!(pending(cx, &t), "the click was dropped by a no-op");
+    settled(cx, &t).await;
+}
+
+// Home opened while an activation is out: it ends the click, but the activation arriving does
+// not dismiss Home.
+#[gpui_kit::test]
+async fn home_stays_when_an_activation_still_out_arrives(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-beta"));
+    render(cx, &t);
+    t.workspace.read_with(cx, |ws, _| assert!(ws.home.open));
+}
+
+// A pick made while an activation is out is asked for again pinned to what was picked.
+#[gpui_kit::test]
+async fn a_re_pick_is_pinned_to_the_cluster_as_picked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(
+        cx,
+        &t,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-alpha"}),
+    );
+    t.workspace.read_with(cx, |ws, cx| {
+        let again = ws.home.reselect.as_ref().expect("asked for again");
+        let summary = ws.cluster_summary("kind-alpha", cx).unwrap();
+        assert_eq!(again.pin, summary.read_pin());
+        assert_eq!(again.generation, summary.generation);
+    });
+    settled(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+}
+
+#[gpui_kit::test]
+async fn open_settings_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(cx, &t, "flint::OpenSettings", json!(null));
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+// An alert overview for the cluster a Home click waits on replaces that click.
+#[gpui_kit::test]
+async fn an_alert_overview_ends_a_waiting_click_on_its_cluster(cx: &mut TestAppContext) {
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::AlertCenter;
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    // The click's cluster is active now and has no discovery yet: the click still waits.
+    settled(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-beta"));
+    assert!(pending(cx, &t), "the click waits for discovery");
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    cx.update(|cx| cx.set_global(crate::ui::alert_center::Alerts(center.clone())));
+    let generation = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-beta", cx).unwrap().generation
+    });
+    center.update(cx, |center, _| {
+        center.want_overview("kind-beta", generation)
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.show_alert_overview_for_test(window, cx))
+    })
+    .unwrap();
+    assert!(!pending(cx, &t), "the alert overview replaced the click");
+}
+
+/// Feeds `kind-alpha` a discovery of the standard kinds, plus StatefulSets if asked, that could
+/// not vouch for `incomplete`.
+fn feed_discovery(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    with_statefulsets: bool,
+    incomplete: &[&str],
+) {
+    let mut sections = standard_sections();
+    if with_statefulsets {
+        sections[0].entries.push(crate::ui::support_tests::entry(
+            "apps",
+            "statefulsets",
+            "StatefulSet",
+            "StatefulSets",
+            true,
+        ));
+    }
+    let mut found = crate::ui::support_tests::discovery(sections);
+    found.incomplete_groups = incomplete.iter().map(|g| (*g).to_owned()).collect();
+    t.feed(
+        cx,
+        flint_core::Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: crate::ui::support_tests::CURRENT_GENERATION,
+            discovery: Some(Arc::new(found)),
+            error: None,
+        },
+    );
+}
+
+/// A click on a StatefulSet of the active `kind-alpha`, which the first discovery lacks.
+async fn click_on_a_statefulset(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            let summary = ws.cluster_summary("kind-alpha", cx).unwrap();
+            let (pin, slot, server) = (
+                summary.read_pin(),
+                summary.slot_binding(),
+                summary.info.server.clone(),
+            );
+            let object = registry::OpenObject {
+                kind: "statefulsets".into(),
+                namespace: Some("demo".into()),
+                name: "db".into(),
+                cluster: Some("kind-alpha".to_owned()),
+                server,
+            };
+            ws.begin_problem(object, slot, pin, window, cx);
+        });
+    })
+    .unwrap();
+    settled(cx, t).await;
+}
+
+fn finish(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.finish_cross_cluster_problem(false, window, cx);
+        });
+    })
+    .unwrap();
+}
+
+// One API group that timed out leaves a kind out of discovery: the click waits for the next
+// result instead of being refused by the partial one.
+#[gpui_kit::test]
+async fn a_partial_discovery_does_not_consume_the_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    click_on_a_statefulset(cx, &t).await;
+    assert!(pending(cx, &t), "waits for a full discovery");
+    // The next result has the kind: it opens.
+    feed_discovery(cx, &t, true, &[]);
+    finish(cx, &t);
+    assert!(!pending(cx, &t), "opened by the full discovery");
+}
+
+// A second result that lacks the kind too refuses the click.
+#[gpui_kit::test]
+async fn a_second_partial_discovery_refuses_the_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    click_on_a_statefulset(cx, &t).await;
+    assert!(pending(cx, &t));
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    finish(cx, &t);
+    assert!(!pending(cx, &t), "refused after the retry");
+}
+
+// A fuller discovery that never comes does not leave the click waiting for good: it is refused.
+#[gpui_kit::test]
+async fn a_partial_discovery_with_no_successor_refuses_the_click_in_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    click_on_a_statefulset(cx, &t).await;
+    assert!(pending(cx, &t), "waits for a full discovery");
+    cx.executor().advance_clock(
+        super::home_entry::PARTIAL_DISCOVERY_WAIT + std::time::Duration::from_secs(1),
+    );
+    cx.run_until_parked();
+    assert!(!pending(cx, &t), "refused once the wait ran out");
+    let error = t.workspace.read_with(cx, |ws, _| ws.action_error.clone());
+    assert!(
+        error.is_some_and(|e| e.contains("does not serve statefulsets")),
+        "a plain refusal is shown"
+    );
 }
