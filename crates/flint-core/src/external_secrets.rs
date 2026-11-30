@@ -5,16 +5,19 @@
 //!   cluster that serves none of them has no External Secrets screen.
 //! - [`model`] reads the fields health needs from each object, whatever version it was served at
 //!   (`v1` and `v1beta1` name them alike).
-//! - [`read_inventory`] lists the served kinds and checks which target Secrets exist.
+//! - [`read_inventory`] lists the served kinds and checks which target Secrets exist, each
+//!   request within its own deadline.
 //! - [`Inventory::assess`] judges them against a caller-supplied clock: pure and synchronous, like
 //!   [`problems`](crate::problems).
 //!
 //! # No Secret values
 //!
 //! Nothing here reads a Secret's values. Whether a target Secret exists comes from a metadata
-//! list of its namespace (`as=PartialObjectMetadataList`), parsed into names only: whatever the
-//! server sends besides `metadata.name` is skipped by the parser, never kept. Messages of the
-//! operator's conditions are not kept either; only reasons that are plain identifiers are.
+//! list narrowed to its name (`as=PartialObjectMetadataList`, `fieldSelector=metadata.name=`),
+//! parsed into names only: whatever the server sends besides `metadata.name` is skipped by the
+//! parser, never kept. Answers are fetched as text and parsed by Flint, so one that does not
+//! parse is neither logged nor quoted in an error. Messages of the operator's conditions are
+//! not kept either; only reasons that are plain identifiers are.
 
 mod duration;
 pub mod health;
@@ -28,13 +31,16 @@ use crate::read::{KindId, KindInfo};
 
 pub use health::{
     Assessment, EsProblem, Failure, Finding, KindCount, STALE_MIN_LATE, Stale, Subject,
-    TARGET_MISSING_GRACE, stale,
+    TARGET_MISSING_GRACE, UncheckedTarget, stale,
 };
 pub use model::{
     ClusterExternalSecret, CreationPolicy, ExternalSecret, Readiness, RefreshInterval,
     RefreshPolicy, SecretStore, StoreKey, StoreScope,
 };
-pub use read::{Inventory, KindRead, NamespaceSecrets, ReadGap, SecretPresence, read_inventory};
+pub use read::{
+    Inventory, KindRead, READ_DEADLINE, ReadGap, SecretPresence, TargetPresence, read_inventory,
+    read_inventory_within,
+};
 
 /// The operator's API group.
 pub const GROUP: &str = "external-secrets.io";

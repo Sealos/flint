@@ -7,7 +7,7 @@ use super::*;
 use crate::external_secrets::model::{
     ClusterExternalSecret, ExternalSecret, SecretStore, StoreScope,
 };
-use crate::external_secrets::read::{KindRead, NamespaceSecrets, ReadGap, SecretPresence};
+use crate::external_secrets::read::{KindRead, ReadGap, SecretPresence, TargetPresence};
 
 fn now() -> Timestamp {
     "2026-11-30T12:00:00Z".parse().unwrap()
@@ -70,7 +70,9 @@ fn store(name: &str, namespace: Option<&str>, ready: bool) -> SecretStore {
 /// An inventory of these `ExternalSecret`s, with every target present in `shop`, and stores.
 fn inventory(external: Vec<ExternalSecret>, stores: Vec<SecretStore>) -> Inventory {
     let mut secrets = SecretPresence::default();
-    secrets.known("shop", external.iter().map(|e| e.target.clone()));
+    for target in external.iter().filter(|e| e.checks_target()) {
+        secrets.set("shop", target.target.clone(), true);
+    }
     let (cluster, namespaced): (Vec<_>, Vec<_>) = stores
         .into_iter()
         .partition(|s| s.key.namespace().is_none());
@@ -226,7 +228,7 @@ fn a_missing_target_secret_is_failing() {
         vec![es("db", json!({"target": {"name": "db-creds"}}), json!({}))],
         Vec::new(),
     );
-    inventory.secrets.known("shop", ["something-else"]);
+    inventory.secrets.set("shop", "db-creds", false);
     let assessment = inventory.assess(now());
     assert_eq!(
         assessment.findings[0].failures,
@@ -238,9 +240,9 @@ fn a_missing_target_secret_is_failing() {
 
 #[test]
 fn a_target_is_only_missing_when_one_should_exist_and_was_checked() {
-    let missing = |es: ExternalSecret, secrets: NamespaceSecrets| {
+    let missing = |es: ExternalSecret, presence: TargetPresence| {
         let mut inventory = inventory(vec![es], Vec::new());
-        inventory.secrets.insert("shop", secrets);
+        inventory.secrets.insert("shop", "db", presence);
         inventory
             .assess(now())
             .findings
@@ -248,7 +250,7 @@ fn a_target_is_only_missing_when_one_should_exist_and_was_checked() {
             .flat_map(|f| f.failures.clone())
             .any(|f| matches!(f, Failure::TargetMissing { .. }))
     };
-    let none = || NamespaceSecrets::Known(Default::default());
+    let none = || TargetPresence::Absent;
     // Each policy that makes or merges into a Secret expects one.
     for policy in ["Owner", "Orphan", "Merge", "CreateOrMerge"] {
         let spec = json!({"target": {"creationPolicy": policy}});
@@ -278,30 +280,76 @@ fn a_target_is_only_missing_when_one_should_exist_and_was_checked() {
         es("db", json!({}), json!({"refreshTime": ago(mins(-30))})),
         none()
     ));
-    // Deleted on purpose by `deletionPolicy: Delete`.
-    assert!(!missing(
-        es("db", json!({}), not_ready("SecretDeleted")),
-        none()
-    ));
-    // The namespace's Secrets could not be listed: not missing, and said so.
+    // The target could not be checked: not missing, and said so.
     assert!(!missing(
         es("db", json!({}), json!({})),
-        NamespaceSecrets::Unknown(ReadGap::Forbidden)
+        TargetPresence::Unknown(ReadGap::Forbidden)
     ));
+    // A manifest target of another kind is not a Secret to look for.
+    let config_map = json!({"target": {"manifest": {"apiVersion": "v1", "kind": "ConfigMap"}}});
+    assert!(!missing(es("db", config_map, json!({})), none()));
 }
 
 #[test]
-fn an_unchecked_namespace_is_reported() {
+fn an_unchecked_target_is_reported() {
     let mut inventory = inventory(vec![es("db", json!({}), json!({}))], Vec::new());
     inventory
         .secrets
-        .insert("shop", NamespaceSecrets::Unknown(ReadGap::Forbidden));
+        .insert("shop", "db", TargetPresence::Unknown(ReadGap::TimedOut));
     let assessment = inventory.assess(now());
     assert!(assessment.findings.is_empty());
     assert_eq!(
         assessment.targets_unchecked,
-        [("shop".to_owned(), ReadGap::Forbidden)]
+        [UncheckedTarget {
+            namespace: "shop".into(),
+            secret: "db".into(),
+            gap: ReadGap::TimedOut,
+        }]
     );
+}
+
+fn ready_with(status: &str, reason: &str) -> Value {
+    json!({"conditions": [{"type": "Ready", "status": status, "reason": reason}]})
+}
+
+#[test]
+fn a_target_deleted_on_purpose_is_neither_missing_nor_a_failed_sync() {
+    // The operator marks `deletionPolicy: Delete` done with `Ready=True`; `False` with the
+    // same reason is not a failed sync either.
+    for status in ["True", "False"] {
+        let mut inventory = inventory(
+            vec![es("db", json!({}), ready_with(status, "SecretDeleted"))],
+            Vec::new(),
+        );
+        inventory.secrets.set("shop", "db", false);
+        let assessment = inventory.assess(now());
+        assert!(assessment.findings.is_empty(), "{status}: {assessment:?}");
+    }
+}
+
+#[test]
+fn a_merge_target_the_operator_reports_missing_is_failing() {
+    // `Ready=True` with `SecretMissing`, synced moments ago: the operator keeps advancing the
+    // refresh time, so no grace applies.
+    let merge = json!({"target": {"creationPolicy": "Merge"}});
+    let status = json!({
+        "refreshTime": ago(SignedDuration::from_secs(5)),
+        "conditions": [{"type": "Ready", "status": "True", "reason": "SecretMissing"}],
+    });
+    let mut inventory = inventory(vec![es("db", merge, status)], Vec::new());
+    inventory.secrets.set("shop", "db", false);
+    let failures = &inventory.assess(now()).findings[0].failures;
+    assert_eq!(
+        failures,
+        &[Failure::TargetMissing {
+            secret: "db".into()
+        }]
+    );
+    // Said by the operator even when the check could not be made.
+    inventory
+        .secrets
+        .insert("shop", "db", TargetPresence::Unknown(ReadGap::Forbidden));
+    assert_eq!(inventory.assess(now()).findings.len(), 1);
 }
 
 // covers UP-129
@@ -315,7 +363,7 @@ fn a_periodic_resource_is_stale_after_two_missed_intervals_and_five_minutes() {
     assert_eq!(
         stale(&es, now()),
         Some(Stale {
-            last_refresh: now().checked_sub(mins(150)).unwrap(),
+            last_synced: now().checked_sub(mins(150)).unwrap(),
             interval: mins(60),
             late: mins(90),
         })
@@ -399,12 +447,14 @@ fn failures_behind_a_broken_store_are_one_problem_with_the_affected_count() {
         .map(|f| f.subject.name.as_str())
         .collect();
     assert_eq!(listed, ["a", "b", "d", "vault"]);
-    let vault = StoreKey {
-        scope: StoreScope::Namespaced("shop".into()),
-        name: "vault".into(),
-    };
-    assert_eq!(assessment.findings[0].behind_store.as_ref(), Some(&vault));
-    assert_eq!(assessment.findings[2].behind_store, None);
+    assert_eq!(
+        assessment.findings[0]
+            .behind
+            .as_ref()
+            .map(|s| s.name.as_str()),
+        Some("vault")
+    );
+    assert_eq!(assessment.findings[2].behind, None);
     let problems: Vec<(&str, usize)> = assessment
         .problems
         .iter()
@@ -457,10 +507,10 @@ fn namespaced_and_cluster_stores_of_one_name_are_kept_apart() {
 fn a_namespaced_store_only_covers_its_own_namespace() {
     let mut other = es("a", json!({}), not_ready("SecretSyncedError"));
     other.namespace = "elsewhere".into();
-    other.store = Some(StoreKey {
+    other.stores = vec![StoreKey {
         scope: StoreScope::Namespaced("elsewhere".into()),
         name: "vault".into(),
-    });
+    }];
     let assessment =
         inventory(vec![other], vec![store("vault", Some("shop"), false)]).assess(now());
     assert!(assessment.problems.iter().all(|p| p.affected == 0));
@@ -486,11 +536,11 @@ fn unreadable_kinds_are_neither_healthy_nor_missing() {
     );
     // Its store's state is unknown, so its failure stands alone.
     assert_eq!(assessment.problems.len(), 1);
-    assert_eq!(assessment.findings[0].behind_store, None);
+    assert_eq!(assessment.findings[0].behind, None);
 }
 
 #[test]
-fn one_resource_can_fail_several_ways() {
+fn a_failed_sync_is_one_cause_not_also_missing_or_stale() {
     let mut inventory = inventory(
         vec![es(
             "db",
@@ -500,10 +550,121 @@ fn one_resource_can_fail_several_ways() {
         )],
         Vec::new(),
     );
-    inventory.secrets.known("shop", Vec::<String>::new());
+    inventory.secrets.set("shop", "db", false);
     let failures = &inventory.assess(now()).findings[0].failures;
-    assert_eq!(failures.len(), 3, "{failures:?}");
-    assert!(matches!(failures[0], Failure::SyncFailed { .. }));
-    assert!(matches!(failures[1], Failure::TargetMissing { .. }));
-    assert!(matches!(failures[2], Failure::Stale(_)));
+    assert_eq!(
+        failures,
+        &[Failure::SyncFailed {
+            reason: Some("SecretSyncedError".into())
+        }]
+    );
+}
+
+#[test]
+fn a_missing_merge_target_is_the_one_cause_of_a_failed_sync() {
+    let mut inventory = inventory(
+        vec![es(
+            "db",
+            json!({"target": {"creationPolicy": "Merge"}}),
+            json!({"refreshTime": ago(mins(300)), "conditions": [
+                {"type": "Ready", "status": "False", "reason": "SecretSyncedError"}]}),
+        )],
+        Vec::new(),
+    );
+    inventory.secrets.set("shop", "db", false);
+    let failures = &inventory.assess(now()).findings[0].failures;
+    assert_eq!(
+        failures,
+        &[Failure::TargetMissing {
+            secret: "db".into()
+        }]
+    );
+}
+
+#[test]
+fn sync_windows_are_never_stale() {
+    let windows = json!({"syncWindows": {"kind": "allow",
+        "windows": [{"schedule": "0 2 * * *", "duration": "1h"}]}});
+    assert!(!is_stale(windows, mins(60 * 24)));
+}
+
+#[test]
+fn stores_named_by_data_entries_group_their_failures() {
+    let entry_store = json!({
+        "secretStoreRef": null,
+        "data": [{"secretKey": "a", "sourceRef": {"storeRef":
+            {"name": "global", "kind": "ClusterSecretStore"}}}],
+    });
+    let assessment = inventory(
+        vec![
+            es("a", entry_store.clone(), not_ready("SecretSyncedError")),
+            es("b", entry_store, not_ready("SecretSyncedError")),
+        ],
+        vec![store("global", None, false)],
+    )
+    .assess(now());
+    let problems: Vec<(EsKind, &str, usize)> = assessment
+        .problems
+        .iter()
+        .map(|p| (p.subject.kind, p.subject.name.as_str(), p.affected))
+        .collect();
+    assert_eq!(problems, [(EsKind::ClusterSecretStore, "global", 2)]);
+}
+
+fn failing_parent() -> KindRead<ClusterExternalSecret> {
+    KindRead::Listed(vec![
+        ClusterExternalSecret::from_object(&json!({
+            "metadata": {"name": "shared"},
+            "status": {"failedNamespaces": [{"namespace": "team-b"}]},
+        }))
+        .unwrap(),
+    ])
+}
+
+#[test]
+fn children_of_a_failing_cluster_external_secret_are_grouped_under_it() {
+    let child = |name: &str| {
+        let mut es = es(name, json!({}), not_ready("SecretSyncedError"));
+        es.made_by = Some("shared".into());
+        es
+    };
+    let mut inventory = inventory(vec![child("a"), child("b")], Vec::new());
+    inventory.cluster_external_secrets = failing_parent();
+    let assessment = inventory.assess(now());
+    let problems: Vec<(EsKind, &str, usize)> = assessment
+        .problems
+        .iter()
+        .map(|p| (p.subject.kind, p.subject.name.as_str(), p.affected))
+        .collect();
+    assert_eq!(problems, [(EsKind::ClusterExternalSecret, "shared", 2)]);
+    // Each is still listed, and counted once.
+    assert_eq!(assessment.findings.len(), 3);
+    assert_eq!(
+        assessment.counts[&EsKind::ExternalSecret],
+        KindCount::Counted {
+            total: 2,
+            failing: 2
+        }
+    );
+}
+
+#[test]
+fn a_broken_store_takes_a_child_before_its_parent() {
+    let mut child = es("c", json!({}), not_ready("SecretSyncedError"));
+    child.made_by = Some("shared".into());
+    let mut inventory = inventory(vec![child], vec![store("vault", Some("shop"), false)]);
+    inventory.cluster_external_secrets = failing_parent();
+    let assessment = inventory.assess(now());
+    let problems: Vec<(EsKind, &str, usize)> = assessment
+        .problems
+        .iter()
+        .map(|p| (p.subject.kind, p.subject.name.as_str(), p.affected))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            (EsKind::ClusterExternalSecret, "shared", 0),
+            (EsKind::SecretStore, "vault", 1),
+        ]
+    );
 }

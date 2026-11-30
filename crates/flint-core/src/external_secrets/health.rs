@@ -1,14 +1,18 @@
 //! Judging an [`Inventory`] (ADR-0023): which resources are failing, and the problems to raise,
-//! with failures behind a broken store grouped under that store.
+//! with failures behind a broken store or a failing `ClusterExternalSecret` grouped under it.
 //!
 //! A resource is failing when:
 //!
-//! - its sync failed (an `ExternalSecret` or `ClusterExternalSecret` whose `Ready` is `False`);
+//! - its sync failed (an `ExternalSecret` or `ClusterExternalSecret` whose `Ready` is `False`,
+//!   except when the operator deleted the target on purpose);
 //! - it is a store whose `Ready` is `False`;
 //! - it is a `ClusterExternalSecret` with failing namespaces;
-//! - it is an `ExternalSecret` whose target Secret should exist and does not (see
-//!   [`Finding`]);
+//! - it is an `ExternalSecret` whose target Secret should exist and does not, or the operator
+//!   says so (see [`Failure::TargetMissing`]);
 //! - it is a periodically refreshed `ExternalSecret` that is stale ([`stale`]).
+//!
+//! Each resource shows one cause where one explains the other: a failed sync is not also
+//! stale, and a missing target is not also a failed sync (see [`Failure`]).
 //!
 //! Pure and synchronous: the caller supplies the clock.
 
@@ -19,7 +23,10 @@ use std::collections::BTreeMap;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use super::EsKind;
-use super::model::{ExternalSecret, RefreshInterval, RefreshPolicy, SecretStore, StoreKey};
+use super::model::{
+    CreationPolicy, ExternalSecret, Readiness, RefreshInterval, RefreshPolicy, SecretStore,
+    StoreKey,
+};
 use super::read::{Inventory, KindRead, ReadGap};
 
 /// How late a periodic refresh must be, at least, before the resource is stale. Keeps short
@@ -41,7 +48,13 @@ pub struct Subject {
     pub uid: Option<String>,
 }
 
-/// Why a resource is failing.
+/// Why a resource is failing. One resource shows one cause where one explains the other:
+///
+/// - a missing target of a `Merge` resource (or one the operator reports missing) is the
+///   cause, so a failed sync is not shown with it;
+/// - for any other policy a failed sync is the cause of a missing target, so only the failed
+///   sync is shown;
+/// - a resource that fails any other way is not also stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// Its `Ready` condition is `False`. `reason` only when a plain identifier.
@@ -66,20 +79,22 @@ pub enum Failure {
 /// A periodic refresh that is overdue: see [`stale`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stale {
-    pub last_refresh: Timestamp,
+    /// When it last synced (`status.refreshTime`).
+    pub last_synced: Timestamp,
     pub interval: SignedDuration,
     /// How long past the refresh that was due first.
     pub late: SignedDuration,
 }
 
-/// One failing resource. The screen lists every one, including those behind a broken store.
+/// One failing resource. The screen lists every one, including those grouped under another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub subject: Subject,
     pub failures: Vec<Failure>,
-    /// The broken store it reads from. Its failures are then part of that store's problem, not
-    /// a problem of their own.
-    pub behind_store: Option<StoreKey>,
+    /// What its failures are grouped under: a broken store it reads from, or else the failing
+    /// `ClusterExternalSecret` that made it. Its failures are then part of that problem, not a
+    /// problem of their own.
+    pub behind: Option<Subject>,
 }
 
 /// One problem to show and alert on.
@@ -87,7 +102,8 @@ pub struct Finding {
 pub struct EsProblem {
     pub subject: Subject,
     pub failures: Vec<Failure>,
-    /// For a broken store, how many failing resources are behind it. Zero otherwise.
+    /// How many failing resources are grouped under it ([`Finding::behind`]), each counted
+    /// once. Zero for most.
     pub affected: usize,
 }
 
@@ -95,6 +111,8 @@ pub struct EsProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KindCount {
     NotServed,
+    /// Resources of the kind, and how many of them are failing: each resource counts once,
+    /// however many ways it fails.
     Counted {
         total: usize,
         failing: usize,
@@ -103,39 +121,47 @@ pub enum KindCount {
     Unreadable(ReadGap),
 }
 
+/// A target Secret whose presence could not be checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncheckedTarget {
+    pub namespace: String,
+    pub secret: String,
+    pub gap: ReadGap,
+}
+
 /// The judgement of one cluster's inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
     /// Every failing resource, sorted by kind, namespace and name.
     pub findings: Vec<Finding>,
-    /// One per broken store, with what is behind it, and one per failing resource not behind a
-    /// broken store. Sorted by subject.
+    /// One per failing resource not grouped under another, with how many are grouped under
+    /// it. Sorted by subject.
     pub problems: Vec<EsProblem>,
     pub counts: BTreeMap<EsKind, KindCount>,
-    /// Namespaces whose Secrets could not be listed, so whose targets were not checked.
-    pub targets_unchecked: Vec<(String, ReadGap)>,
+    /// Target Secrets that could not be checked, so are neither present nor missing.
+    pub targets_unchecked: Vec<UncheckedTarget>,
 }
 
 /// Whether a periodically refreshed `ExternalSecret` is stale at `now`: two refresh intervals
-/// have passed since its last refresh (the refreshes due after one and two intervals both
+/// have passed since it last synced (the refreshes due after one and two intervals both
 /// missed), and the first missed refresh is at least [`STALE_MIN_LATE`] late.
 ///
 /// Never stale: `CreatedOnce` and `OnChange` resources, an interval of zero, a missing or
-/// unreadable interval or policy, a resource that never synced, and a last refresh in the
-/// future (the clocks disagree).
+/// unreadable interval or policy, sync windows (refreshes wait for a window), a resource that
+/// never synced, and a last sync in the future (the clocks disagree).
 pub fn stale(es: &ExternalSecret, now: Timestamp) -> Option<Stale> {
-    if es.refresh_policy != RefreshPolicy::Periodic {
+    if es.refresh_policy != RefreshPolicy::Periodic || es.sync_windows {
         return None;
     }
     let RefreshInterval::Every(interval) = es.refresh_interval else {
         return None;
     };
-    let last_refresh = es.refresh_time?;
-    let elapsed = now.duration_since(last_refresh);
+    let last_synced = es.refresh_time?;
+    let elapsed = now.duration_since(last_synced);
     let two_intervals = interval.checked_mul(2)?;
     let late = elapsed.checked_sub(interval)?;
     (elapsed > two_intervals && late >= STALE_MIN_LATE).then_some(Stale {
-        last_refresh,
+        last_synced,
         interval,
         late,
     })
@@ -144,15 +170,6 @@ pub fn stale(es: &ExternalSecret, now: Timestamp) -> Option<Stale> {
 impl Inventory {
     /// Judges every resource at `now`.
     pub fn assess(&self, now: Timestamp) -> Assessment {
-        let stores: BTreeMap<&StoreKey, &SecretStore> = self
-            .secret_stores
-            .items()
-            .iter()
-            .chain(self.cluster_secret_stores.items())
-            .map(|s| (&s.key, s))
-            .collect();
-        let broken = |key: &StoreKey| stores.get(key).is_some_and(|s| s.ready.is_not_ready());
-
         let mut findings = Vec::new();
         let mut failing: BTreeMap<EsKind, usize> = BTreeMap::new();
         let mut found = |finding: Finding| {
@@ -160,88 +177,99 @@ impl Inventory {
             findings.push(finding);
         };
 
+        let mut broken_stores: BTreeMap<&StoreKey, Subject> = BTreeMap::new();
         for store in self
             .secret_stores
             .items()
             .iter()
             .chain(self.cluster_secret_stores.items())
         {
-            if let super::model::Readiness::NotReady { reason } = &store.ready {
+            if let Readiness::NotReady { reason } = &store.ready {
+                let subject = store_subject(store);
+                broken_stores.insert(&store.key, subject.clone());
                 found(Finding {
-                    subject: Subject {
-                        kind: store.key.kind(),
-                        namespace: store.key.namespace().map(str::to_owned),
-                        name: store.key.name.clone(),
-                        uid: store.uid.clone(),
-                    },
+                    subject,
                     failures: vec![Failure::StoreNotReady {
                         reason: reason.clone(),
                     }],
-                    behind_store: None,
+                    behind: None,
                 });
             }
         }
 
+        let mut failing_parents: BTreeMap<&str, Subject> = BTreeMap::new();
         for ces in self.cluster_external_secrets.items() {
             let mut failures = Vec::new();
             if !ces.failed_namespaces.is_empty() {
                 failures.push(Failure::NamespacesFailing {
                     namespaces: ces.failed_namespaces.clone(),
                 });
-            } else if let super::model::Readiness::NotReady { reason } = &ces.ready {
+            } else if let Readiness::NotReady { reason } = &ces.ready {
                 failures.push(Failure::SyncFailed {
                     reason: reason.clone(),
                 });
             }
             if !failures.is_empty() {
+                let subject = Subject {
+                    kind: EsKind::ClusterExternalSecret,
+                    namespace: None,
+                    name: ces.name.clone(),
+                    uid: ces.uid.clone(),
+                };
+                failing_parents.insert(&ces.name, subject.clone());
                 found(Finding {
-                    subject: Subject {
-                        kind: EsKind::ClusterExternalSecret,
-                        namespace: None,
-                        name: ces.name.clone(),
-                        uid: ces.uid.clone(),
-                    },
+                    subject,
                     failures,
-                    behind_store: None,
+                    behind: None,
                 });
             }
         }
 
         for es in self.external_secrets.items() {
             let failures = self.external_secret_failures(es, now);
-            if !failures.is_empty() {
-                found(Finding {
-                    subject: Subject {
-                        kind: EsKind::ExternalSecret,
-                        namespace: Some(es.namespace.clone()),
-                        name: es.name.clone(),
-                        uid: es.uid.clone(),
-                    },
-                    failures,
-                    behind_store: es.store.clone().filter(|key| broken(key)),
-                });
+            if failures.is_empty() {
+                continue;
             }
+            // A broken store is the likelier cause, so it comes first; the first broken store
+            // in key order takes a resource that reads from several.
+            let behind = es
+                .stores
+                .iter()
+                .find_map(|key| broken_stores.get(key))
+                .or_else(|| {
+                    es.made_by
+                        .as_deref()
+                        .and_then(|parent| failing_parents.get(parent))
+                })
+                .cloned();
+            found(Finding {
+                subject: Subject {
+                    kind: EsKind::ExternalSecret,
+                    namespace: Some(es.namespace.clone()),
+                    name: es.name.clone(),
+                    uid: es.uid.clone(),
+                },
+                failures,
+                behind,
+            });
         }
         findings.sort_by(|a, b| a.subject.cmp(&b.subject));
 
-        let mut behind: BTreeMap<&StoreKey, usize> = BTreeMap::new();
+        let mut grouped: BTreeMap<&Subject, usize> = BTreeMap::new();
         for finding in &findings {
-            if let Some(key) = &finding.behind_store {
-                *behind.entry(key).or_default() += 1;
+            if let Some(behind) = &finding.behind {
+                *grouped.entry(behind).or_default() += 1;
             }
         }
-        let mut problems: Vec<EsProblem> = findings
+        let problems: Vec<EsProblem> = findings
             .iter()
-            .filter(|f| f.behind_store.is_none())
+            .filter(|f| f.behind.is_none())
             .map(|f| EsProblem {
                 subject: f.subject.clone(),
                 failures: f.failures.clone(),
-                affected: store_key_of(&f.subject)
-                    .and_then(|key| behind.get(&key).copied())
-                    .unwrap_or(0),
+                affected: grouped.get(&f.subject).copied().unwrap_or(0),
             })
             .collect();
-        problems.sort_by(|a, b| a.subject.cmp(&b.subject));
 
         let counts = EsKind::ALL
             .into_iter()
@@ -271,53 +299,70 @@ impl Inventory {
             targets_unchecked: self
                 .secrets
                 .unknown()
-                .map(|(ns, gap)| (ns.to_owned(), gap.clone()))
+                .map(|(namespace, secret, gap)| UncheckedTarget {
+                    namespace: namespace.to_owned(),
+                    secret: secret.to_owned(),
+                    gap: gap.clone(),
+                })
                 .collect(),
         }
     }
 
+    /// An `ExternalSecret`'s failures, one cause where one explains the other (see
+    /// [`Failure`]).
     fn external_secret_failures(&self, es: &ExternalSecret, now: Timestamp) -> Vec<Failure> {
-        let mut failures = Vec::new();
-        if let super::model::Readiness::NotReady { reason } = &es.ready {
-            failures.push(Failure::SyncFailed {
-                reason: reason.clone(),
-            });
-        }
-        if self.target_missing(es, now) {
-            failures.push(Failure::TargetMissing {
+        let sync_failed = match &es.ready {
+            Readiness::NotReady { reason } if !es.target_deleted_on_purpose() => {
+                Some(Failure::SyncFailed {
+                    reason: reason.clone(),
+                })
+            }
+            _ => None,
+        };
+        let missing = self
+            .target_missing(es, now)
+            .then(|| Failure::TargetMissing {
                 secret: es.target.clone(),
             });
+        let missing_is_the_cause =
+            es.creation == CreationPolicy::Merge || es.operator_reports_target_missing();
+        let cause = match (sync_failed, missing) {
+            (_, Some(missing)) if missing_is_the_cause => Some(missing),
+            (Some(sync_failed), _) => Some(sync_failed),
+            (None, missing) => missing,
+        };
+        match cause {
+            Some(cause) => vec![cause],
+            None => stale(es, now).map(Failure::Stale).into_iter().collect(),
         }
-        if let Some(stale) = stale(es, now) {
-            failures.push(Failure::Stale(stale));
-        }
-        failures
     }
 
-    /// The target should exist (the creation policy makes one and the resource synced at least
-    /// [`TARGET_MISSING_GRACE`] ago), its namespace's Secrets were listed, and it is not there.
-    /// A target the operator deleted on purpose is not missing.
+    /// The target should exist and is not there: the operator says so (`SecretMissing`), or
+    /// the creation policy makes one, the resource synced at least [`TARGET_MISSING_GRACE`]
+    /// ago, and its check found none. A target the operator deleted on purpose is not
+    /// missing, nor one that is not a Secret.
     fn target_missing(&self, es: &ExternalSecret, now: Timestamp) -> bool {
-        es.creation.expects_target()
-            && !es.target_deleted_on_purpose()
+        if !es.checks_target() || es.target_deleted_on_purpose() {
+            return false;
+        }
+        let exists = self.secrets.exists(&es.namespace, &es.target);
+        if es.operator_reports_target_missing() {
+            return exists != Some(true);
+        }
+        exists == Some(false)
             && es
                 .refresh_time
                 .is_some_and(|synced| now.duration_since(synced) >= TARGET_MISSING_GRACE)
-            && self.secrets.exists(&es.namespace, &es.target) == Some(false)
     }
 }
 
-/// The store a subject is, if it is one.
-fn store_key_of(subject: &Subject) -> Option<StoreKey> {
-    let scope = match subject.kind {
-        EsKind::SecretStore => super::model::StoreScope::Namespaced(subject.namespace.clone()?),
-        EsKind::ClusterSecretStore => super::model::StoreScope::Cluster,
-        _ => return None,
-    };
-    Some(StoreKey {
-        scope,
-        name: subject.name.clone(),
-    })
+fn store_subject(store: &SecretStore) -> Subject {
+    Subject {
+        kind: store.key.kind(),
+        namespace: store.key.namespace().map(str::to_owned),
+        name: store.key.name.clone(),
+        uid: store.uid.clone(),
+    }
 }
 
 /// The number listed, `None` when not served, or why it could not be listed.

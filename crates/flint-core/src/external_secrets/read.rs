@@ -2,14 +2,21 @@
 //!
 //! The four kinds are listed first and the Secrets after, so a resource that reports a synced
 //! target was listed before the Secret list that should show it.
+//!
+//! Every request has its own deadline ([`READ_DEADLINE`]): one list that stalls leaves its kind
+//! or target unknown and the rest of the inventory is still read. Answers are fetched as text
+//! and parsed here, so an answer that cannot be parsed is reported in fixed words and is never
+//! logged or kept.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use k8s_openapi::api::core::v1::Secret;
 use kube::Client;
-use kube::api::ListParams;
+use kube::api::{DynamicObject, ListParams};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::model::{ClusterExternalSecret, ExternalSecret, SecretStore};
@@ -18,31 +25,49 @@ use crate::SafeErrorText;
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path;
 use crate::cluster::ClusterError;
-use crate::read::{KindInfo, dynamic_api};
+use crate::read::KindInfo;
 
-/// Namespaces whose Secrets are listed at once.
-const SECRET_LIST_CONCURRENCY: usize = 8;
-/// Names per page of a namespace's Secret list.
-const SECRET_PAGE: u32 = 500;
-/// Pages read per namespace before its Secrets count as unknown.
-const SECRET_MAX_PAGES: usize = 200;
+/// How long one request may take before what it reads counts as unknown.
+pub const READ_DEADLINE: Duration = Duration::from_secs(20);
+/// Target Secrets checked at once.
+const TARGET_CHECK_CONCURRENCY: usize = 8;
+/// Target Secrets checked per inventory; the rest are unknown.
+const MAX_TARGET_CHECKS: usize = 2000;
+/// Objects per page of a kind's list.
+const KIND_PAGE: u32 = 500;
+/// Pages read per kind before it counts as unreadable.
+const KIND_MAX_PAGES: usize = 40;
 
 /// Why a list could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadGap {
     /// RBAC does not allow listing it.
     Forbidden,
+    /// No answer within the read deadline.
+    TimedOut,
     /// Anything else, worded safely.
     Failed(SafeErrorText),
 }
 
 impl ReadGap {
     fn of(err: &kube::Error) -> ReadGap {
-        match ApiError::from_kube(err) {
-            Some(api) if api.kind() == ApiErrorKind::Forbidden => ReadGap::Forbidden,
-            _ => ReadGap::Failed(ClusterError::kube_ref(err).summary()),
+        match err {
+            // Said in fixed words: a parse error can quote the answer.
+            kube::Error::FromUtf8(_) | kube::Error::SerdeError(_) => unreadable_answer(),
+            _ => match ApiError::from_kube(err) {
+                Some(api) if api.kind() == ApiErrorKind::Forbidden => ReadGap::Forbidden,
+                _ => ReadGap::Failed(ClusterError::kube_ref(err).summary()),
+            },
         }
     }
+
+    fn failed(text: &str) -> ReadGap {
+        ReadGap::Failed(SafeErrorText::reduced(text))
+    }
+}
+
+fn unreadable_answer() -> ReadGap {
+    ReadGap::failed("the API server's answer could not be read")
 }
 
 /// One kind's objects, or why there are none to judge. A kind that could not be listed is never
@@ -76,51 +101,56 @@ impl<T> KindRead<T> {
     }
 }
 
-/// What a namespace's Secret list said.
+/// Whether one target Secret exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NamespaceSecrets {
-    /// The names of every Secret in it.
-    Known(BTreeSet<String>),
+pub enum TargetPresence {
+    Present,
+    Absent,
     Unknown(ReadGap),
 }
 
-/// Which Secrets exist, by namespace: names only.
+/// Which target Secrets exist, by namespace and name: names only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecretPresence {
-    namespaces: BTreeMap<String, NamespaceSecrets>,
+    targets: BTreeMap<(String, String), TargetPresence>,
 }
 
 impl SecretPresence {
-    /// Records a namespace's list.
-    pub fn insert(&mut self, namespace: impl Into<String>, secrets: NamespaceSecrets) {
-        self.namespaces.insert(namespace.into(), secrets);
+    /// Records what the check of one Secret found.
+    pub fn insert(
+        &mut self,
+        namespace: impl Into<String>,
+        name: impl Into<String>,
+        presence: TargetPresence,
+    ) {
+        self.targets
+            .insert((namespace.into(), name.into()), presence);
     }
 
-    /// Records that `names` are every Secret in `namespace`.
-    pub fn known<I, S>(&mut self, namespace: impl Into<String>, names: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.insert(
-            namespace,
-            NamespaceSecrets::Known(names.into_iter().map(Into::into).collect()),
-        );
+    /// Records that the Secret exists, or not.
+    pub fn set(&mut self, namespace: impl Into<String>, name: impl Into<String>, exists: bool) {
+        let presence = if exists {
+            TargetPresence::Present
+        } else {
+            TargetPresence::Absent
+        };
+        self.insert(namespace, name, presence);
     }
 
-    /// Whether the Secret exists; `None` when its namespace was not or could not be listed.
+    /// Whether the Secret exists; `None` when it was not or could not be checked.
     pub fn exists(&self, namespace: &str, name: &str) -> Option<bool> {
-        match self.namespaces.get(namespace)? {
-            NamespaceSecrets::Known(names) => Some(names.contains(name)),
-            NamespaceSecrets::Unknown(_) => None,
+        match self.targets.get(&(namespace.to_owned(), name.to_owned()))? {
+            TargetPresence::Present => Some(true),
+            TargetPresence::Absent => Some(false),
+            TargetPresence::Unknown(_) => None,
         }
     }
 
-    /// Namespaces whose Secrets could not be listed, and why.
-    pub fn unknown(&self) -> impl Iterator<Item = (&str, &ReadGap)> {
-        self.namespaces.iter().filter_map(|(ns, s)| match s {
-            NamespaceSecrets::Unknown(gap) => Some((ns.as_str(), gap)),
-            NamespaceSecrets::Known(_) => None,
+    /// Secrets that could not be checked, by namespace and name, and why.
+    pub fn unknown(&self) -> impl Iterator<Item = (&str, &str, &ReadGap)> {
+        self.targets.iter().filter_map(|((ns, name), p)| match p {
+            TargetPresence::Unknown(gap) => Some((ns.as_str(), name.as_str(), gap)),
+            TargetPresence::Present | TargetPresence::Absent => None,
         })
     }
 }
@@ -132,7 +162,7 @@ pub struct Inventory {
     pub cluster_external_secrets: KindRead<ClusterExternalSecret>,
     pub secret_stores: KindRead<SecretStore>,
     pub cluster_secret_stores: KindRead<SecretStore>,
-    /// The namespaces of `ExternalSecret`s that should have a target Secret.
+    /// The target Secrets of the `ExternalSecret`s that should have one.
     pub secrets: SecretPresence,
 }
 
@@ -155,46 +185,65 @@ impl Inventory {
     }
 }
 
-/// Lists the served kinds, then the Secret names of every namespace with an `ExternalSecret`
-/// that should have a target. Never fails as a whole: each list that fails is recorded as
-/// unreadable. No Secret values are requested or parsed (see the module docs of
-/// [`external_secrets`](super)).
+/// [`read_inventory_within`] with [`READ_DEADLINE`] for each request.
 pub async fn read_inventory(client: &Client, kinds: &EsoKinds) -> Inventory {
+    read_inventory_within(client, kinds, READ_DEADLINE).await
+}
+
+/// Lists the served kinds, then checks the target Secret of every `ExternalSecret` that should
+/// have one. Never fails as a whole: each request that fails or takes longer than `deadline`
+/// leaves its kind unreadable or its target unknown. It reads only what it needs: each target
+/// check is a metadata list narrowed to the target's name (see the module docs of
+/// [`external_secrets`](super)).
+pub async fn read_inventory_within(
+    client: &Client,
+    kinds: &EsoKinds,
+    deadline: Duration,
+) -> Inventory {
     let (external_secrets, cluster_external_secrets, secret_stores, cluster_secret_stores) = futures::join!(
         list_kind(
             client,
             kinds.get(EsKind::ExternalSecret),
+            deadline,
             ExternalSecret::from_object
         ),
         list_kind(
             client,
             kinds.get(EsKind::ClusterExternalSecret),
+            deadline,
             ClusterExternalSecret::from_object
         ),
-        list_kind(client, kinds.get(EsKind::SecretStore), |o| {
+        list_kind(client, kinds.get(EsKind::SecretStore), deadline, |o| {
             SecretStore::from_object(o, false)
         }),
-        list_kind(client, kinds.get(EsKind::ClusterSecretStore), |o| {
-            SecretStore::from_object(o, true)
-        }),
+        list_kind(
+            client,
+            kinds.get(EsKind::ClusterSecretStore),
+            deadline,
+            |o| { SecretStore::from_object(o, true) }
+        ),
     );
-    let namespaces: BTreeSet<String> = external_secrets
+    let targets: BTreeSet<(String, String)> = external_secrets
         .items()
         .iter()
-        .filter(|es| es.creation.expects_target())
-        .map(|es| es.namespace.clone())
+        .filter(|es| es.checks_target())
+        .map(|es| (es.namespace.clone(), es.target.clone()))
         .collect();
     let mut secrets = SecretPresence::default();
-    let mut lists = futures::stream::iter(namespaces)
-        .map(|ns| async move {
-            let names = secret_names(client, &ns).await;
-            (ns, names)
+    let mut checks = futures::stream::iter(targets.into_iter().enumerate())
+        .map(|(i, (ns, name))| async move {
+            let presence = if i < MAX_TARGET_CHECKS {
+                target_presence(client, &ns, &name, deadline).await
+            } else {
+                TargetPresence::Unknown(ReadGap::failed("too many target Secrets to check"))
+            };
+            (ns, name, presence)
         })
-        .buffer_unordered(SECRET_LIST_CONCURRENCY);
-    while let Some((ns, names)) = lists.next().await {
-        secrets.insert(ns, names);
+        .buffer_unordered(TARGET_CHECK_CONCURRENCY);
+    while let Some((ns, name, presence)) = checks.next().await {
+        secrets.insert(ns, name, presence);
     }
-    drop(lists);
+    drop(checks);
     Inventory {
         external_secrets,
         cluster_external_secrets,
@@ -204,41 +253,14 @@ pub async fn read_inventory(client: &Client, kinds: &EsoKinds) -> Inventory {
     }
 }
 
-async fn list_kind<T>(
-    client: &Client,
-    kind: Option<&KindInfo>,
-    parse: impl Fn(&Value) -> Option<T>,
-) -> KindRead<T> {
-    let Some(kind) = kind else {
-        return KindRead::NotServed;
-    };
-    let api = match dynamic_api(client, kind, None, None) {
-        Ok(api) => api,
-        Err(err) => {
-            return KindRead::Unreadable(ReadGap::Failed(SafeErrorText::reduced(&err.to_string())));
-        }
-    };
-    match api.list(&ListParams::default()).await {
-        Ok(list) => KindRead::Listed(
-            list.items
-                .iter()
-                .filter_map(|o| serde_json::to_value(o).ok())
-                .filter_map(|o| parse(&o))
-                .collect(),
-        ),
-        Err(err) => KindRead::Unreadable(ReadGap::of(&err)),
-    }
-}
-
-/// A metadata list of Secrets, parsed into names. Every other field the server sends (labels,
-/// annotations, and `data` from a server that ignores the metadata-only request) is skipped by
-/// the parser without being kept.
+/// A list page. The item type decides what is parsed: a target check's items keep their name
+/// and nothing else.
 #[derive(Deserialize)]
-struct NameList {
+struct Page<T> {
     #[serde(default)]
     metadata: ListMeta,
-    #[serde(default)]
-    items: Vec<NamedItem>,
+    #[serde(default = "Vec::new")]
+    items: Vec<T>,
 }
 
 #[derive(Deserialize, Default)]
@@ -257,42 +279,97 @@ struct ItemName {
     name: String,
 }
 
-/// The names of every Secret in `namespace`, read page by page from metadata lists.
-async fn secret_names(client: &Client, namespace: &str) -> NamespaceSecrets {
-    if !api_path::is_dns1123_label(namespace) {
-        return NamespaceSecrets::Unknown(ReadGap::Failed(SafeErrorText::reduced(
-            "not a valid namespace name",
-        )));
+/// Sends `request` and parses its answer, within `deadline`. The answer is fetched as text so
+/// that nothing logs it when it does not parse, and dropped once parsed; the parse error is not
+/// kept either, as it can quote the answer.
+async fn fetch<T: DeserializeOwned>(
+    client: &Client,
+    request: http::Request<Vec<u8>>,
+    deadline: Duration,
+) -> Result<T, ReadGap> {
+    let text = match tokio::time::timeout(deadline, client.request_text(request)).await {
+        Err(_) => return Err(ReadGap::TimedOut),
+        Ok(Err(err)) => return Err(ReadGap::of(&err)),
+        Ok(Ok(text)) => text,
+    };
+    let parsed = serde_json::from_str(&text);
+    drop(text);
+    parsed.map_err(|_| unreadable_answer())
+}
+
+async fn list_kind<T>(
+    client: &Client,
+    kind: Option<&KindInfo>,
+    deadline: Duration,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> KindRead<T> {
+    let Some(kind) = kind else {
+        return KindRead::NotServed;
+    };
+    if let Err(err) = api_path::validate_resource_path(&kind.resource, None, None) {
+        return KindRead::Unreadable(ReadGap::failed(&err.to_string()));
     }
-    let url = <Secret as kube::Resource>::url_path(&(), Some(namespace));
-    let mut names = BTreeSet::new();
+    let url = <DynamicObject as kube::Resource>::url_path(&kind.resource, None);
+    let mut items = Vec::new();
     let mut token: Option<String> = None;
-    for _ in 0..SECRET_MAX_PAGES {
-        let mut params = ListParams::default().limit(SECRET_PAGE);
+    for _ in 0..KIND_MAX_PAGES {
+        let mut params = ListParams::default().limit(KIND_PAGE);
         if let Some(token) = &token {
             params = params.continue_token(token);
         }
-        let request = match kube::core::Request::new(&url).list_metadata(&params) {
+        let request = match kube::core::Request::new(&url).list(&params) {
             Ok(request) => request,
-            Err(err) => {
-                return NamespaceSecrets::Unknown(ReadGap::Failed(SafeErrorText::reduced(
-                    &err.to_string(),
-                )));
-            }
+            Err(err) => return KindRead::Unreadable(ReadGap::failed(&err.to_string())),
         };
-        let page: NameList = match client.request(request).await {
+        let page: Page<Value> = match fetch(client, request, deadline).await {
             Ok(page) => page,
-            Err(err) => return NamespaceSecrets::Unknown(ReadGap::of(&err)),
+            Err(gap) => return KindRead::Unreadable(gap),
         };
-        names.extend(page.items.into_iter().map(|i| i.metadata.name));
+        items.extend(page.items.iter().filter_map(&parse));
         token = page.metadata.continue_.filter(|t| !t.is_empty());
         if token.is_none() {
-            return NamespaceSecrets::Known(names);
+            return KindRead::Listed(items);
         }
     }
-    NamespaceSecrets::Unknown(ReadGap::Failed(SafeErrorText::reduced(
-        "too many Secrets to list",
-    )))
+    KindRead::Unreadable(ReadGap::failed("too many objects to list"))
+}
+
+/// Whether the Secret `name` exists in `namespace`: a metadata list narrowed to that name
+/// (`fieldSelector=metadata.name=...`), parsed into names. Every other field the server sends
+/// (labels, annotations, and `data` from a server that ignores the metadata-only request) is
+/// skipped by the parser without being kept, and only an item of exactly that name counts, in
+/// case the server ignores the field selector too.
+async fn target_presence(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    deadline: Duration,
+) -> TargetPresence {
+    if !api_path::is_dns1123_label(namespace) || !api_path::is_dns1123_subdomain(name) {
+        return TargetPresence::Unknown(ReadGap::failed("not a valid Secret name"));
+    }
+    let url = <Secret as kube::Resource>::url_path(&(), Some(namespace));
+    let params = ListParams::default().fields(&format!("metadata.name={name}"));
+    let request = match kube::core::Request::new(&url).list_metadata(&params) {
+        Ok(request) => request,
+        Err(err) => return TargetPresence::Unknown(ReadGap::failed(&err.to_string())),
+    };
+    match fetch::<Page<NamedItem>>(client, request, deadline).await {
+        Ok(page) if page.items.iter().any(|i| i.metadata.name == name) => TargetPresence::Present,
+        // Without a `limit` the server sends every match at once, so a continue token means
+        // the answer is not the whole list.
+        Ok(page)
+            if page
+                .metadata
+                .continue_
+                .as_deref()
+                .is_some_and(|t| !t.is_empty()) =>
+        {
+            TargetPresence::Unknown(ReadGap::failed("the Secret list was cut short"))
+        }
+        Ok(_) => TargetPresence::Absent,
+        Err(gap) => TargetPresence::Unknown(gap),
+    }
 }
 
 #[cfg(test)]
@@ -301,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_name_list_keeps_names_and_skips_everything_else() {
-        let page: NameList = serde_json::from_value(serde_json::json!({
+        let page: Page<NamedItem> = serde_json::from_value(serde_json::json!({
             "kind": "PartialObjectMetadataList",
             "metadata": {"continue": "next"},
             "items": [{
@@ -317,17 +394,26 @@ mod tests {
     }
 
     #[test]
-    fn presence_says_unknown_for_unlisted_namespaces() {
+    fn presence_says_unknown_for_unchecked_targets() {
         let mut presence = SecretPresence::default();
-        presence.known("shop", ["db"]);
-        presence.insert("ops", NamespaceSecrets::Unknown(ReadGap::Forbidden));
+        presence.set("shop", "db", true);
+        presence.set("shop", "cache", false);
+        presence.insert("ops", "db", TargetPresence::Unknown(ReadGap::Forbidden));
         assert_eq!(presence.exists("shop", "db"), Some(true));
         assert_eq!(presence.exists("shop", "cache"), Some(false));
+        assert_eq!(presence.exists("shop", "other"), None);
         assert_eq!(presence.exists("ops", "db"), None);
-        assert_eq!(presence.exists("other", "db"), None);
         assert_eq!(
             presence.unknown().collect::<Vec<_>>(),
-            [("ops", &ReadGap::Forbidden)]
+            [("ops", "db", &ReadGap::Forbidden)]
         );
+    }
+
+    #[test]
+    fn a_parse_error_is_worded_without_the_answer() {
+        let err = serde_json::from_str::<u32>("\"SENTINEL\"").unwrap_err();
+        let gap = ReadGap::of(&kube::Error::SerdeError(err));
+        assert_eq!(gap, unreadable_answer());
+        assert!(!format!("{gap:?}").contains("SENTINEL"));
     }
 }

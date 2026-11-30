@@ -45,11 +45,11 @@ impl StoreKey {
 /// What an object's `Ready` condition says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readiness {
-    Ready,
+    /// `Ready` is `True`. `reason` only when it is a plain identifier (`SecretSynced`,
+    /// `SecretDeleted`, `SecretMissing`).
+    Ready { reason: Option<String> },
     /// `Ready` is `False`. `reason` only when it is a plain identifier (`SecretSyncedError`).
-    NotReady {
-        reason: Option<String>,
-    },
+    NotReady { reason: Option<String> },
     /// No `Ready` condition yet, or its status is `Unknown`.
     Unknown,
 }
@@ -59,10 +59,11 @@ impl Readiness {
         matches!(self, Readiness::NotReady { .. })
     }
 
-    fn reason(&self) -> Option<&str> {
+    /// The condition's reason, whatever its status.
+    pub fn reason(&self) -> Option<&str> {
         match self {
-            Readiness::NotReady { reason } => reason.as_deref(),
-            _ => None,
+            Readiness::Ready { reason } | Readiness::NotReady { reason } => reason.as_deref(),
+            Readiness::Unknown => None,
         }
     }
 
@@ -74,13 +75,14 @@ impl Readiness {
         else {
             return Readiness::Unknown;
         };
+        let reason = || {
+            text(ready, "reason")
+                .filter(|r| is_identifier(r))
+                .map(str::to_owned)
+        };
         match text(ready, "status") {
-            Some("True") => Readiness::Ready,
-            Some("False") => Readiness::NotReady {
-                reason: text(ready, "reason")
-                    .filter(|r| is_identifier(r))
-                    .map(str::to_owned),
-            },
+            Some("True") => Readiness::Ready { reason: reason() },
+            Some("False") => Readiness::NotReady { reason: reason() },
             _ => Readiness::Unknown,
         }
     }
@@ -143,11 +145,19 @@ pub struct ExternalSecret {
     pub namespace: String,
     pub name: String,
     pub uid: Option<String>,
-    /// The store it reads from. `None` when it names none (every source is a generator).
-    pub store: Option<StoreKey>,
-    /// The Secret it writes: `spec.target.name`, or its own name.
+    /// Every store it reads from, sorted: `spec.secretStoreRef` and the `sourceRef.storeRef` of
+    /// each `data` and `dataFrom` entry. Empty when it names none (`secretStoreRef` is
+    /// optional when every entry names its own source, and a generator is not a store).
+    pub stores: Vec<StoreKey>,
+    /// The object it writes: `spec.target.name`, or its own name.
     pub target: String,
+    /// Whether that object is a Secret. `spec.target.manifest` can name another kind (a
+    /// `ConfigMap`, say), whose presence is not checked.
+    pub target_is_secret: bool,
     pub creation: CreationPolicy,
+    /// `spec.syncWindows` is set: periodic refreshes run only inside (or outside) its windows,
+    /// so a late refresh is not judged stale.
+    pub sync_windows: bool,
     pub refresh_policy: RefreshPolicy,
     pub refresh_interval: RefreshInterval,
     pub ready: Readiness,
@@ -163,7 +173,7 @@ impl ExternalSecret {
         let (namespace, name, uid) = identity(object)?;
         let namespace = namespace?;
         let spec = object.get("spec").unwrap_or(&Value::Null);
-        let store = spec.get("secretStoreRef").and_then(|r| {
+        let store_ref = |r: &Value| {
             let name = text(r, "name").filter(|n| !n.is_empty())?;
             let scope = match text(r, "kind") {
                 Some("ClusterSecretStore") => StoreScope::Cluster,
@@ -174,8 +184,24 @@ impl ExternalSecret {
                 scope,
                 name: name.to_owned(),
             })
-        });
+        };
+        let entries = ["data", "dataFrom"]
+            .into_iter()
+            .filter_map(|field| spec.get(field).and_then(Value::as_array))
+            .flatten();
+        let mut stores: Vec<StoreKey> = spec
+            .get("secretStoreRef")
+            .into_iter()
+            .chain(entries.filter_map(|e| e.pointer("/sourceRef/storeRef")))
+            .filter_map(store_ref)
+            .collect();
+        stores.sort();
+        stores.dedup();
         let target_spec = spec.get("target").unwrap_or(&Value::Null);
+        let target_is_secret = target_spec
+            .pointer("/manifest/kind")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind.is_empty() || kind == "Secret");
         let target = text(target_spec, "name")
             .filter(|n| !n.is_empty())
             .unwrap_or(&name)
@@ -221,9 +247,11 @@ impl ExternalSecret {
             namespace,
             name,
             uid,
-            store,
+            stores,
             target,
+            target_is_secret,
             creation,
+            sync_windows: spec.get("syncWindows").is_some_and(|w| !w.is_null()),
             refresh_policy,
             refresh_interval,
             made_by,
@@ -231,9 +259,27 @@ impl ExternalSecret {
     }
 
     /// Whether the operator deleted the target on purpose (`deletionPolicy: Delete` after the
-    /// provider's secret went away), so its absence is not a missing target.
-    pub(crate) fn target_deleted_on_purpose(&self) -> bool {
-        self.ready.reason() == Some("SecretDeleted")
+    /// provider's secret went away), so its absence is neither a missing target nor a failed
+    /// sync. The operator marks this `Ready=True` with reason `SecretDeleted` (`ResourceDeleted`
+    /// for a manifest target); the reason is trusted whatever the status.
+    pub fn target_deleted_on_purpose(&self) -> bool {
+        matches!(
+            self.ready.reason(),
+            Some("SecretDeleted" | "ResourceDeleted")
+        )
+    }
+
+    /// Whether the operator says the target is missing: `creationPolicy: Merge` with no Secret
+    /// to merge into gives `Ready=True` with reason `SecretMissing`, and keeps advancing
+    /// `status.refreshTime`.
+    pub fn operator_reports_target_missing(&self) -> bool {
+        self.target_is_secret && self.ready.reason() == Some("SecretMissing")
+    }
+
+    /// Whether its target Secret's presence is checked: the target is a Secret and the
+    /// creation policy makes or merges into one.
+    pub fn checks_target(&self) -> bool {
+        self.target_is_secret && self.creation.expects_target()
     }
 }
 
@@ -344,11 +390,86 @@ mod tests {
         assert_eq!(es.ready, Readiness::Unknown);
         assert_eq!(es.refresh_time, None);
         assert_eq!(
-            es.store,
-            Some(StoreKey {
+            es.stores,
+            [StoreKey {
                 scope: StoreScope::Namespaced("shop".into()),
                 name: "vault".into()
-            })
+            }]
+        );
+        assert!(es.target_is_secret);
+        assert!(!es.sync_windows);
+        assert!(es.checks_target());
+    }
+
+    #[test]
+    fn reads_the_stores_of_every_data_entry() {
+        let es = ExternalSecret::from_object(&json!({
+            "metadata": {"name": "db", "namespace": "shop"},
+            "spec": {
+                "data": [
+                    {"secretKey": "a", "sourceRef": {"storeRef": {"name": "vault"}}},
+                    {"secretKey": "b", "sourceRef": {"storeRef":
+                        {"name": "global", "kind": "ClusterSecretStore"}}},
+                    {"secretKey": "c", "remoteRef": {"key": "c"}},
+                ],
+                "dataFrom": [
+                    {"sourceRef": {"storeRef": {"name": "vault"}}},
+                    {"sourceRef": {"generatorRef": {"name": "token", "kind": "Password"}}},
+                ],
+            },
+        }))
+        .unwrap();
+        let stores: Vec<(EsKind, &str)> = es
+            .stores
+            .iter()
+            .map(|k| (k.kind(), k.name.as_str()))
+            .collect();
+        assert_eq!(
+            stores,
+            [
+                (EsKind::SecretStore, "vault"),
+                (EsKind::ClusterSecretStore, "global"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_target_kind_and_sync_windows() {
+        let with = |target: Value| {
+            ExternalSecret::from_object(&json!({
+                "metadata": {"name": "a", "namespace": "n"},
+                "spec": {"target": target,
+                    "syncWindows": {"kind": "deny", "windows": [{"schedule": "0 9 * * *"}]}},
+            }))
+            .unwrap()
+        };
+        let config_map = with(json!({"manifest": {"apiVersion": "v1", "kind": "ConfigMap"}}));
+        assert!(!config_map.target_is_secret);
+        assert!(!config_map.checks_target());
+        assert!(config_map.sync_windows);
+        assert!(with(json!({"manifest": {"apiVersion": "v1", "kind": "Secret"}})).checks_target());
+    }
+
+    #[test]
+    fn reads_the_operator_s_target_reasons() {
+        let with = |status: &str, reason: &str| {
+            ExternalSecret::from_object(&json!({
+                "metadata": {"name": "a", "namespace": "n"},
+                "status": {"conditions": [{"type": "Ready", "status": status, "reason": reason}]},
+            }))
+            .unwrap()
+        };
+        assert!(with("True", "SecretDeleted").target_deleted_on_purpose());
+        assert!(with("False", "SecretDeleted").target_deleted_on_purpose());
+        assert!(with("True", "ResourceDeleted").target_deleted_on_purpose());
+        assert!(!with("True", "SecretSynced").target_deleted_on_purpose());
+        assert!(with("True", "SecretMissing").operator_reports_target_missing());
+        assert!(!with("True", "SecretSynced").operator_reports_target_missing());
+        assert_eq!(
+            with("True", "SecretSynced").ready,
+            Readiness::Ready {
+                reason: Some("SecretSynced".into())
+            }
         );
     }
 
@@ -376,7 +497,7 @@ mod tests {
             es.refresh_interval,
             RefreshInterval::Every(SignedDuration::from_mins(15))
         );
-        assert_eq!(es.store.as_ref().unwrap().scope, StoreScope::Cluster);
+        assert_eq!(es.stores[0].scope, StoreScope::Cluster);
         assert_eq!(es.made_by.as_deref(), Some("shared"));
         assert_eq!(
             es.ready,
@@ -435,7 +556,11 @@ mod tests {
             with(json!({"target": {"creationPolicy": "Later"}})).creation,
             CreationPolicy::Other
         );
-        assert_eq!(with(json!({"secretStoreRef": {"name": ""}})).store, None);
+        assert!(
+            with(json!({"secretStoreRef": {"name": ""}}))
+                .stores
+                .is_empty()
+        );
     }
 
     #[test]
@@ -481,6 +606,6 @@ mod tests {
         .unwrap();
         assert_eq!(ces.failed_namespaces, ["a", "b"]);
         assert_eq!(ces.provisioned, 3);
-        assert_eq!(ces.ready, Readiness::Ready);
+        assert_eq!(ces.ready, Readiness::Ready { reason: None });
     }
 }

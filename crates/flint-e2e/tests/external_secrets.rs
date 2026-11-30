@@ -8,6 +8,7 @@ use std::time::Duration;
 use flint_core::cluster;
 use flint_core::external_secrets::{
     self, Detection, EsKind, Failure, KindCount, KindRead, ReadGap, read_inventory,
+    read_inventory_within,
 };
 use flint_core::read;
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, fixtures};
@@ -228,7 +229,7 @@ async fn up_130_reads_and_judges_the_operator_s_resources() {
         assessment
             .findings
             .iter()
-            .filter(|f| f.behind_store.is_some())
+            .filter(|f| f.behind.is_some())
             .count(),
         2
     );
@@ -266,10 +267,17 @@ async fn up_129_no_secret_value_is_requested_or_parsed() {
         .filter(|r| r.is_about(&secrets))
         .collect();
     assert!(!asked.is_empty(), "the targets were never checked");
+    // One check per target, none for anything else.
+    assert_eq!(asked.len(), 4, "{asked:?}");
     for request in &asked {
-        // Lists of one namespace, never a Secret by name, and only metadata asked for.
+        // Lists of one namespace narrowed to one name, never a Secret by name, and only
+        // metadata asked for.
         assert_eq!(request.verb, Verb::List, "{request}");
         assert_eq!(request.path, "/api/v1/namespaces/shop/secrets", "{request}");
+        assert!(
+            request.query.contains("fieldSelector=metadata.name%3D"),
+            "{request}"
+        );
         assert!(
             request.accept.contains("as=PartialObjectMetadataList"),
             "{request}: {}",
@@ -316,7 +324,7 @@ async fn up_129_a_kind_rbac_hides_is_unreadable_not_healthy() {
         KindCount::Unreadable(ReadGap::Forbidden)
     );
     // Without the stores, nothing is grouped; without the Secrets, nothing is missing.
-    assert!(assessment.findings.iter().all(|f| f.behind_store.is_none()));
+    assert!(assessment.findings.iter().all(|f| f.behind.is_none()));
     assert!(
         assessment
             .findings
@@ -324,8 +332,122 @@ async fn up_129_a_kind_rbac_hides_is_unreadable_not_healthy() {
             .flat_map(|f| &f.failures)
             .all(|f| !matches!(f, Failure::TargetMissing { .. }))
     );
+    let unchecked: Vec<&str> = assessment
+        .targets_unchecked
+        .iter()
+        .map(|u| u.secret.as_str())
+        .collect();
     assert_eq!(
-        assessment.targets_unchecked,
-        [("shop".to_owned(), ReadGap::Forbidden)]
+        unchecked,
+        ["api-creds", "cache-creds", "db-creds", "worker-creds"]
     );
+    assert!(
+        assessment
+            .targets_unchecked
+            .iter()
+            .all(|u| u.gap == ReadGap::Forbidden)
+    );
+}
+
+type Logs = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// A tracing subscriber for this thread that keeps everything logged, at every level.
+fn capture_logs() -> (tracing::subscriber::DefaultGuard, Logs) {
+    #[derive(Clone)]
+    struct Writer(Logs);
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = Writer(logs.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
+// covers UP-129
+// A single-threaded runtime, so every task of the read logs to this thread's subscriber.
+#[tokio::test(flavor = "current_thread")]
+async fn up_129_an_answer_that_does_not_parse_is_neither_logged_nor_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(dir.path()).await;
+    // Cut short in the middle of a value, as a broken proxy might.
+    let broken = format!(
+        "{{\"kind\":\"SecretList\",\"items\":[{{\"metadata\":{{\"name\":\"api-creds\"}},\
+         \"data\":{{\"password\":\"{SENTINEL_B64}\"}},\"stringData\":{{\"password\":\"{SENTINEL}"
+    );
+    server.inject(
+        Fault::body(&broken)
+            .on(&Gvr::core("secrets"))
+            .verb(Verb::List)
+            .in_namespace("shop"),
+    );
+    server.inject(
+        Fault::body(&broken)
+            .on(&gvr("clustersecretstores"))
+            .verb(Verb::List)
+            .cluster_wide(),
+    );
+    let client = connect(&server, dir.path()).await;
+    let kinds = detection(&client).await.kinds().cloned().unwrap();
+    let (guard, logs) = capture_logs();
+    let inventory = read_inventory(&client, &kinds).await;
+    drop(guard);
+
+    let KindRead::Unreadable(ReadGap::Failed(text)) = &inventory.cluster_secret_stores else {
+        panic!("{:?}", inventory.cluster_secret_stores);
+    };
+    assert!(!text.as_str().contains(SENTINEL), "{text}");
+    let assessment = inventory.assess(k8s_openapi::jiff::Timestamp::now());
+    assert_eq!(assessment.targets_unchecked.len(), 4);
+    for kept in [format!("{inventory:?}"), format!("{assessment:?}")] {
+        assert!(!kept.contains(SENTINEL), "{kept}");
+        assert!(!kept.contains(SENTINEL_B64), "{kept}");
+    }
+    let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    // Logging was captured, so a logged answer would be too.
+    assert!(logged.contains("TRACE"), "nothing captured: {logged}");
+    assert!(!logged.contains(SENTINEL), "{logged}");
+    assert!(!logged.contains(SENTINEL_B64), "{logged}");
+}
+
+// covers UP-129
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_129_a_stalled_list_leaves_only_its_kind_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(dir.path()).await;
+    let (stall, hold) = Fault::hold();
+    server.inject(
+        stall
+            .on(&gvr("secretstores"))
+            .verb(Verb::List)
+            .cluster_wide(),
+    );
+    let client = connect(&server, dir.path()).await;
+    let kinds = detection(&client).await.kinds().cloned().unwrap();
+    let inventory = read_inventory_within(&client, &kinds, Duration::from_secs(1)).await;
+    hold.release();
+    assert_eq!(
+        inventory.secret_stores,
+        KindRead::Unreadable(ReadGap::TimedOut)
+    );
+    assert_eq!(inventory.external_secrets.items().len(), 4);
+    assert!(inventory.cluster_external_secrets.is_listed());
+    let synced = inventory.external_secrets.items()[0].refresh_time.unwrap();
+    let assessment = inventory.assess(synced.checked_add(SignedDuration::from_mins(10)).unwrap());
+    assert_eq!(
+        assessment.counts[&EsKind::SecretStore],
+        KindCount::Unreadable(ReadGap::TimedOut)
+    );
+    // The targets were still checked.
+    assert!(assessment.targets_unchecked.is_empty());
 }
