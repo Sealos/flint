@@ -204,11 +204,19 @@ impl DetailView {
                 }
             })
             .bind::<OpenShell>(|view, _, window, cx| {
-                view.request(Pending::Shell { container: None }, window, cx)
+                view.request(
+                    Pending::Shell {
+                        container: None,
+                        pod: None,
+                    },
+                    window,
+                    cx,
+                )
             })
             .bind::<OpenContainerShell>(|view, action, window, cx| {
                 let container = Some(action.container.clone());
-                view.request(Pending::Shell { container }, window, cx)
+                let pod = action.pod.clone();
+                view.request(Pending::Shell { container, pod }, window, cx)
             })
     }
 
@@ -351,13 +359,14 @@ impl DetailView {
             Pending::Logs { previous: true } => self
                 .log_plan::<OpenPreviousLogs>(None, true)?
                 .map(Opened::Logs),
-            Pending::Shell { container: None } => self
-                .shell_plan::<OpenShell>(None, listed)?
-                .map(Opened::Shell),
             Pending::Shell {
-                container: Some(name),
+                container: None,
+                pod: None,
             } => self
-                .shell_plan::<OpenContainerShell>(Some(name), listed)?
+                .shell_plan::<OpenShell>(None, None, listed)?
+                .map(Opened::Shell),
+            Pending::Shell { container, pod } => self
+                .shell_plan::<OpenContainerShell>(container.as_deref(), pod.as_deref(), listed)?
                 .map(Opened::Shell),
         })
     }
@@ -423,6 +432,37 @@ impl DetailView {
                 _ => None,
             },
             Subject::Other => None,
+        }
+    }
+
+    /// [`Self::shell_pod`], or the shown pod when `pod` is its name: another name is refused
+    /// (a pod's shell opens in that pod only).
+    fn shell_pod_named<A: Action>(
+        &self,
+        pod: Option<&str>,
+    ) -> Result<Option<ShellPod>, ActionError> {
+        match pod {
+            Some(name) if name != self.object.name => Err(ActionError::rejected::<A>(format!(
+                "a pod's shell opens in that pod only, not in {name}"
+            ))),
+            _ => Ok(self.shell_pod()),
+        }
+    }
+
+    /// The ready pods of the workload shown, as last listed, by name: what a Shell pod picker
+    /// offers, the first being the one Shell opens in. Empty for a pod, and until the pods are
+    /// listed.
+    pub(in crate::ui) fn shell_pods(&self) -> Vec<ShellPod> {
+        match (&self.subject, &self.pods) {
+            (Subject::Workload(_), Pods::Listed(pods)) if !self.pods_stale => {
+                let mut ready: Vec<&WorkloadPod> = pods
+                    .iter()
+                    .filter(|p| p.ready && p.default_container.is_some())
+                    .collect();
+                ready.sort_by(|a, b| a.name.cmp(&b.name));
+                ready.into_iter().filter_map(shell_pod_from).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -526,6 +566,7 @@ impl DetailView {
     pub(in crate::ui) fn shell_check<A: Action>(
         &self,
         container: Option<&str>,
+        pod: Option<&str>,
     ) -> Result<(), ActionError> {
         if self.gone {
             return Err(ActionError::rejected::<A>(format!(
@@ -566,7 +607,7 @@ impl DetailView {
                     if let Some(why) = self.pod_finished() {
                         return Err(ActionError::rejected::<A>(why));
                     }
-                    self.shell_pod()
+                    self.shell_pod_named::<A>(pod)?
                 }
             },
             // Not known, or not to be trusted (listed before the workload changed, or the list
@@ -574,7 +615,7 @@ impl DetailView {
             Subject::Workload(_) if self.pods_stale => return Ok(()),
             Subject::Workload(_) => match &self.pods {
                 Pods::NotListed | Pods::Failed(_) => return Ok(()),
-                Pods::Listed(pods) => shell_pod_of(pods),
+                Pods::Listed(pods) => shell_pod_in::<A>(pods, pod)?,
             },
         };
         let Some(target) = target else {
@@ -587,10 +628,10 @@ impl DetailView {
     /// one of them now (the default one may not be running while another is).
     pub(in crate::ui) fn shell_picker(&self) -> Option<ShellPod> {
         let pod = self.shell_pod()?;
-        let open = pod
-            .containers
-            .iter()
-            .any(|c| self.shell_check::<OpenContainerShell>(Some(c)).is_ok());
+        let open = pod.containers.iter().any(|c| {
+            self.shell_check::<OpenContainerShell>(Some(c), None)
+                .is_ok()
+        });
         (pod.containers.len() > 1 && open).then_some(pod)
     }
 
@@ -618,6 +659,7 @@ impl DetailView {
     pub(in crate::ui) fn shell_plan<A: Action>(
         &self,
         container: Option<&str>,
+        pod: Option<&str>,
         listed: bool,
     ) -> Result<Plan<ShellRequest>, ActionError> {
         if self.gone {
@@ -643,12 +685,12 @@ impl DetailView {
                     if let Some(why) = self.pod_finished() {
                         return Err(ActionError::rejected::<A>(why));
                     }
-                    self.shell_pod()
+                    self.shell_pod_named::<A>(pod)?
                 }
             },
             Subject::Workload(_) if !listed => return Ok(Plan::Wait),
             Subject::Workload(kind) => match &self.pods {
-                Pods::Listed(pods) => shell_pod_of(pods),
+                Pods::Listed(pods) => shell_pod_in::<A>(pods, pod)?,
                 Pods::Failed(e) => {
                     return Err(ActionError::rejected::<A>(self.list_failed(kind, e)));
                 }
@@ -882,7 +924,27 @@ impl DetailView {
 }
 
 fn shell_pod_of(pods: &[WorkloadPod]) -> Option<ShellPod> {
-    let pod = WorkloadPod::first_ready(pods)?;
+    shell_pod_from(WorkloadPod::first_ready(pods)?)
+}
+
+/// The pod of `pods` named `name`, which must be ready, or the first ready one without a name.
+fn shell_pod_in<A: Action>(
+    pods: &[WorkloadPod],
+    name: Option<&str>,
+) -> Result<Option<ShellPod>, ActionError> {
+    let Some(name) = name else {
+        return Ok(shell_pod_of(pods));
+    };
+    match pods.iter().find(|p| p.name == name) {
+        None => Err(ActionError::rejected::<A>(format!("pod {name} is gone"))),
+        Some(p) if !p.ready => Err(ActionError::rejected::<A>(format!(
+            "pod {name} is not ready"
+        ))),
+        Some(p) => Ok(shell_pod_from(p)),
+    }
+}
+
+fn shell_pod_from(pod: &WorkloadPod) -> Option<ShellPod> {
     Some(ShellPod {
         pod: pod.name.clone(),
         containers: pod.containers.clone(),

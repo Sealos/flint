@@ -64,7 +64,23 @@ pub struct ClustersModel {
     connection_progress: Option<flint_core::ConnectionProgress>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
     startup_cluster: Option<String>,
+    /// How many times the person navigated (`Workspace::navigated`),
+    /// for a click that waits on the core to see whether it is still the latest.
+    pub(in crate::ui) navigation_epoch: u64,
+    /// The cluster the person last picked, as it was when picked: asked for again, pinned, when an
+    /// older request's late answer moved the selection away from it.
+    pub(in crate::ui) picked: Option<PickedCluster>,
     _events: Task<()>,
+}
+
+/// A cluster the person picked, with the slot and identity they picked.
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct PickedCluster {
+    pub name: ClusterId,
+    pub pin: ReadPin,
+    pub generation: u64,
+    /// `ClustersModel::navigation_epoch` when it was picked.
+    pub at: u64,
 }
 
 impl ClustersModel {
@@ -103,6 +119,8 @@ impl ClustersModel {
             activity_keys: Default::default(),
             keep_watching: Arc::default(),
             startup_cluster,
+            navigation_epoch: 0,
+            picked: None,
             _events: task,
         }
     }

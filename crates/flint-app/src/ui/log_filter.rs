@@ -240,6 +240,22 @@ impl LogView {
         cx.notify();
     }
 
+    /// Starts the filter over on a buffer that starts over (a new range): a filter that has
+    /// scanned nothing yet, in place at once, so the first lines that come are scanned before
+    /// they are shown ([`LogView::catch_up_filter`]) rather than shown until a scan lands.
+    pub(super) fn restart_filter_empty(&mut self) {
+        self.filter_generation += 1;
+        self.filter_scan.stop();
+        self.catching_up = false;
+        self._catch_up = Task::ready(());
+        self.filtering = false;
+        self._filter = Task::ready(());
+        let spec = self.filter_spec();
+        self.filter = spec.is_active().then(|| LogFilter::new(spec));
+        *self.shown_matches.borrow_mut() = None;
+        self.rows_generation += 1;
+    }
+
     /// Brings the filter up to the lines shown before the tab is drawn, as the search does: a
     /// hidden tab scans nothing until it is shown. A filter more than [`super::CATCH_UP_ON_UI`]
     /// lines behind (resumed after a long pause) catches up on the core's threads, keeping the

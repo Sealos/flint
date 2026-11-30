@@ -84,11 +84,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.navigated();
         if let Err(e) = self.check_disconnect(&action.cluster, cx) {
             tracing::warn!("{e}");
             return;
         }
+        self.navigated(cx);
         let cluster = action.cluster.clone();
         let live = self.dock.read(cx).live_sessions_on(&cluster, cx);
         if live.shells == 0 {

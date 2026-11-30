@@ -51,12 +51,12 @@ use super::nav::{NavEvent, NavPanel};
 use super::notice::{ServerMove, ServerMoves, notice};
 use super::palette::CommandPalette;
 use super::registry::{
-    self, AddNamespace, BackToList, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly,
-    DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi, LockCluster, OnView,
-    OpenClusterOverview, OpenObject, OpenView, RenameCluster, RetryConnection, SelectCluster,
-    SelectRow, ShowAgentActivity, ShowAllNamespaces, ShowHelmReleases, ToggleKeepWatching,
-    ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
+    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
+    LockCluster, OnView, OpenClusterOverview, OpenObject, OpenView, RenameCluster, RetryConnection,
+    SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces, ShowHelmReleases,
+    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
+    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::resource_actions;
 use super::row_menu;
@@ -224,6 +224,18 @@ enum MainPanes {
 /// Pane widths are written to `state.toml` once a drag has paused this long.
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(400);
 
+/// How long pane changes pause before they are saved: [`PANE_SAVE_DELAY`], or the test harness's.
+fn pane_save_delay() -> Duration {
+    #[cfg(feature = "automation")]
+    if let Some(ms) = std::env::var(super::automation::PANE_SAVE_DELAY_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    PANE_SAVE_DELAY
+}
+
 /// The most characters the namespace filter's button shows: a longer name ends in an ellipsis.
 const NAMESPACE_LABEL_MAX_CHARS: usize = 18;
 
@@ -343,6 +355,10 @@ pub struct Workspace {
     /// that change, and the list reopening after it, must not take it away.
     action_error_held: bool,
     _action_error: Task<()>,
+    /// The searched kubeconfig path last copied from the sidebar (its button says "Copied"), and
+    /// the timer that takes the mark away.
+    pub(super) copied_path: Option<PathBuf>,
+    pub(super) _copied_path: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
@@ -391,10 +407,7 @@ impl Workspace {
                 };
                 this.open_view(&open, window, cx);
             }
-            NavEvent::OpenOverview => {
-                this.leave_home();
-                this.open_overview(window, cx)
-            }
+            NavEvent::OpenOverview => this.open_overview(window, cx),
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -410,6 +423,15 @@ impl Workspace {
                 }
                 // A failed save logs a warning: it must reach the file before the process ends.
                 flush.finish().await;
+            }
+        });
+        // Closing the last window drops the workspace (and with it the 400 ms pane save and the
+        // quit hook above) before the app quits, so the window's release saves what is pending.
+        let on_release = cx.on_release(|this: &mut Self, _| {
+            let changed = this.ui_state.set_panes(this.panes);
+            let pending = this.saving.take().is_some();
+            if let Some(save) = changed.or_else(|| pending.then(|| this.ui_state.snapshot())) {
+                ui_state::save(save);
             }
         });
         let namespace_input =
@@ -515,6 +537,8 @@ impl Workspace {
             action_error: None,
             action_error_held: false,
             _action_error: Task::ready(()),
+            copied_path: None,
+            _copied_path: Task::ready(()),
             _write_review: Task::ready(()),
             startup_view,
             saving: None,
@@ -530,6 +554,7 @@ impl Workspace {
                 appearance,
                 on_namespace_input,
                 on_quit,
+                on_release,
                 on_focus_lost,
                 on_dock,
                 on_nav,
@@ -628,7 +653,7 @@ impl Workspace {
     fn save_panes_later(&mut self, cx: &mut Context<Self>) {
         let panes = self.panes;
         self._save_panes = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PANE_SAVE_DELAY).await;
+            cx.background_executor().timer(pane_save_delay()).await;
             let _ = this.update(cx, |this, cx| {
                 let save = this.ui_state.set_panes(panes);
                 this.persist(save, cx);
@@ -693,13 +718,27 @@ impl Workspace {
                 return;
             }
         };
-        let core = self.session_core(member.as_ref(), cx);
-        let key = TabKey::Logs(request.clone());
-        let cluster = self.tab_cluster(&key, cx);
         let server = match &member {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
+        self.open_logs_bound(request, member, server, focus, window, cx);
+    }
+
+    /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
+    /// admitted definition) if any and pinned to `server`.
+    pub(in crate::ui) fn open_logs_bound(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        server: Option<String>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.session_core(member.as_ref(), cx);
+        let key = TabKey::Logs(request.clone());
+        let cluster = self.tab_cluster(&key, cx);
         let id = self.open_tab(
             key,
             cluster,
@@ -1263,7 +1302,11 @@ impl Workspace {
                 && previous_cluster
                     .as_deref()
                     .is_some_and(|c| self.sets.member_disconnected(c));
-            if !self.sets.has_member(active.as_deref()) && !member_left {
+            // A cluster an alert click moved to after the person navigated is no one's choice:
+            // the open set stays until the selection is restored.
+            let stale_alert =
+                self.sets.is_open() && self.alert_click_cancelled(active.as_deref(), cx);
+            if !self.sets.has_member(active.as_deref()) && !member_left && !stale_alert {
                 self.close_list(cx);
             }
             // Its filter or YAML, if one had focus that has moved on (to a dock tab, say): focus
@@ -1303,6 +1346,10 @@ impl Workspace {
         self.refresh_set_kinds(cx);
         // An open switcher follows the active cluster and its discovery.
         self.refresh_switcher(cx);
+        // Nothing opens for a cluster a cancelled alert click moved to, over an open set.
+        if self.sets.is_open() && self.alert_click_cancelled(self.cluster.as_deref(), cx) {
+            return;
+        }
         if self.finish_cross_cluster_problem(moved, window, cx) {
             return;
         }
@@ -1437,6 +1484,30 @@ impl Workspace {
         self.ui_state.namespace_filter(cluster).to_vec()
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn show_alert_overview_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_alert_overview(false, window, cx);
+    }
+
+    /// Whether `cluster` is where an alert click moved the selection after the person had
+    /// navigated: the click is cancelled, and its answer asks for the earlier selection again.
+    fn alert_click_cancelled(&self, cluster: Option<&str>, cx: &App) -> bool {
+        let (Some(cluster), Some(center)) = (
+            cluster,
+            cx.try_global::<super::alert_center::Alerts>()
+                .map(|alerts| alerts.0.clone()),
+        ) else {
+            return false;
+        };
+        center
+            .read(cx)
+            .cancelled_activation_of(cluster, self.model.read(cx).navigation_epoch)
+    }
+
     /// Shows the overview an opened alert asked for, once this is its cluster. A move to another
     /// cluster first drops the request.
     fn show_alert_overview(&mut self, moved: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1455,7 +1526,9 @@ impl Workspace {
             center.update(cx, |center, _| center.clear_overview());
         }
         if here {
-            // Asked for by opening the alert: in front of Home too.
+            // Asked for by opening the alert: in front of Home too, and a problem click waiting
+            // on this cluster is over.
+            self.navigated(cx);
             self.leave_home();
             self.open_dashboard(window, cx);
         }
@@ -1557,6 +1630,7 @@ impl Workspace {
             );
             return;
         };
+        self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
             list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
@@ -1861,7 +1935,7 @@ impl Workspace {
                     .child("Loading kubeconfig…"),
             );
         } else if model.clusters.is_empty() {
-            list = list.child(empty_state(model, theme));
+            list = list.child(empty_state(model, self.copied_path.as_deref(), theme));
         }
         // The keyboard cursor shows only while the sidebar has focus.
         let cursor = focused.then(|| self.sidebar_cursor(cx)).flatten();
@@ -1907,6 +1981,29 @@ impl Workspace {
                 ),
                 theme,
             ));
+        }
+        // With contexts listed the empty state is not drawn, so a configured file that is not
+        // there is named here.
+        if !model.clusters.is_empty() {
+            for (i, (path, _)) in model
+                .kubeconfig_paths
+                .iter()
+                .filter(|(_, exists)| !exists)
+                .enumerate()
+            {
+                let text = format!("Not found: {}", path.display());
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("kubeconfig-missing-{i}")))
+                        .aria_label(text.clone())
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                        .test_support(),
+                );
+            }
         }
         for (i, (path, error)) in model.kubeconfig_errors.iter().enumerate() {
             // Only a sanitized summary, here and in the tooltip: the full parse error can quote
@@ -2959,12 +3056,12 @@ impl Workspace {
 
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.navigated();
         // A key reaches this without the registry's guard.
         if self.main_panes(cx) != MainPanes::DetailAlone {
             cx.propagate();
             return;
         }
+        self.navigated(cx);
         self.list_in_front = true;
         if let Some(list) = &self.list {
             let focus = list.read(cx).focus_handle().clone();
@@ -3827,7 +3924,11 @@ fn pane_handle(id: &'static str, pane: Pane, edge: HandleEdge) -> impl IntoEleme
 }
 
 /// What to show when no contexts were found: the files searched and the `KUBECONFIG` value.
-fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
+fn empty_state(
+    model: &ClustersModel,
+    copied: Option<&std::path::Path>,
+    theme: &Theme,
+) -> AnyElement {
     let kubeconfig_env = match &model.kubeconfig_env {
         Some(v) if !v.is_empty() => v.to_string_lossy().into_owned(),
         Some(_) => "(set but empty)".to_owned(),
@@ -3865,29 +3966,84 @@ fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
                 .iter()
                 .enumerate()
                 .map(|(i, (path, exists))| {
-                    let line = format!(
-                        "{}{}",
-                        path.display(),
-                        if *exists { "" } else { " (missing)" }
-                    );
-                    let tip = line.clone();
-                    // One line per path, cut at the end with the whole path on hover, instead
-                    // of wrapping mid-name.
-                    div()
-                        .id(("searched-path", i))
-                        .aria_label(line.clone())
-                        .text_xs()
-                        .pl_2()
-                        .truncate()
-                        .child(line)
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .test_support()
+                    searched_path_row(i, path, *exists, copied == Some(path.as_path()), theme)
                 }),
         )
         .when(model.kubeconfig_paths.is_empty(), |el| {
             el.child(div().text_xs().pl_2().child("(no paths: HOME is not set)"))
         })
+        .child(
+            Button::new("kubeconfig-open-settings")
+                .xsmall()
+                .ghost()
+                .label("Open Settings")
+                .tooltip("Add or change the kubeconfig files Flint reads")
+                .on_click(registry::on_click(ShowSettingsSection {
+                    section: super::settings_view::Section::Paths,
+                })),
+        )
         .into_any_element()
+}
+
+/// One searched kubeconfig file: its whole path, broken at `/` and wrapped rather than cut, a
+/// note when the file is not there, and a button that copies the path (saying "Copied" after).
+/// The button is keyed by the path, so a press held across a reload still copies the path it
+/// was pressed on.
+fn searched_path_row(
+    i: usize,
+    path: &std::path::Path,
+    exists: bool,
+    copied: bool,
+    theme: &Theme,
+) -> AnyElement {
+    let text = searched_path_text(path, exists);
+    // A path that is not UTF-8 cannot be put on the clipboard as it is: no other path is copied
+    // in its place.
+    let copyable = path.to_str().map(str::to_owned);
+    let button = Button::new(SharedString::from(format!(
+        "copy-searched-path-{}",
+        path.display()
+    )))
+    .xsmall()
+    .ghost()
+    .label(if copied { "Copied" } else { "Copy Path" });
+    v_flex()
+        .pl_2()
+        .gap_0p5()
+        .child(
+            div()
+                .id(("searched-path", i))
+                .aria_label(text.clone())
+                .text_xs()
+                .min_w_0()
+                .when(!exists, |el| el.text_color(theme.danger))
+                .child(text)
+                .test_support(),
+        )
+        .child(match copyable {
+            Some(path) => button
+                .on_click(registry::on_click(CopyKubeconfigPath { path }))
+                .into_any_element(),
+            None => v_flex()
+                .child(button.disabled(true))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("This path is not valid UTF-8, so it cannot be copied."),
+                )
+                .into_any_element(),
+        })
+        .into_any_element()
+}
+
+/// How the sidebar names a searched file: the path, and "(not found)" when it does not exist.
+fn searched_path_text(path: &std::path::Path, exists: bool) -> String {
+    format!(
+        "{}{}",
+        path.display(),
+        if exists { "" } else { " (not found)" }
+    )
 }
 
 /// What the main area says when no kubeconfig file had a context.

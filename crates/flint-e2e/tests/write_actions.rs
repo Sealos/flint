@@ -7,11 +7,13 @@ use std::time::Duration;
 use flint_core::WriteRefusal;
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
 use flint_core::write::{
-    BlockedReason, DrainProgress, DrainReport, PodName, WriteError, WriteOutcome, WriteProposal,
-    WriteTarget, WriteWarning,
+    BlockedReason, DrainProgress, DrainReport, PodName, Stored, WriteError, WriteOutcome,
+    WriteProposal, WriteTarget, WriteWarning,
 };
 use flint_core::{KindId, Settings, WatchMode, WatchTiming};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, RequestRecord, Verb};
+use flint_e2e::fake_api::{
+    CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, RequestRecord, Rollouts, Verb,
+};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -166,7 +168,7 @@ fn workload(server: &FakeApiServer, replicas: u32) {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": "act", "namespace": "demo", "uid": "uid-act",
-                         "resourceVersion": "5000"},
+                         "resourceVersion": "5000", "generation": 1},
             "spec": {"replicas": replicas, "template": {"metadata": {}}},
         }),
     );
@@ -308,6 +310,43 @@ async fn workload_actions_change_the_reviewed_object() {
         .await
         .unwrap();
     assert!(server.object(&deployments(), Some("demo"), "act").is_none());
+}
+
+// covers #879: a scale's `Scale` answer has the version the object was stored at, and a status
+// update after it moves the version but not the generation: the generation is still this
+// scale's, held to a version or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scale_knows_its_generation_after_a_status_update() {
+    let options = Options {
+        rollouts: Rollouts::Started,
+        ..Options::default()
+    };
+    let server = FakeApiServer::start_with(options).await.unwrap();
+    workload(&server, 2);
+    let core = Core::start(&server, Settings::default()).await;
+
+    let outcome = core
+        .act(workload_target(&server), WriteProposal::Scale { to: 5 })
+        .await
+        .unwrap();
+    let Stored::Unread(scale) = outcome.stored else {
+        panic!("{:?}", outcome.stored);
+    };
+    let stored = live(&server);
+    assert_eq!(stored["metadata"]["generation"], 2);
+    assert_eq!(scale.stored(&stored), Stored::Generation(2), "as answered");
+
+    server.finish_rollout(&deployments(), Some("demo"), "act");
+    let updated = live(&server);
+    assert_ne!(
+        updated["metadata"]["resourceVersion"],
+        stored["metadata"]["resourceVersion"]
+    );
+    assert_eq!(
+        scale.stored(&updated),
+        Stored::Generation(2),
+        "one change on"
+    );
 }
 
 // covers UP-54: an unchanged token file writes, and one rewritten before a review is the one that

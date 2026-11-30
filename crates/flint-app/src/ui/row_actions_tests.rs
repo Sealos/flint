@@ -20,7 +20,7 @@ use gpui_kit::{AppContext as _, DismissEvent, Focusable as _, SharedString, Test
 use serde_json::{Value, json};
 
 use crate::ui::detail::{PENDING_TIMEOUT, TestPodLister};
-use crate::ui::dock::DockTab;
+use crate::ui::dock::{DockTab, TabKey};
 use crate::ui::list::{ListEvent, Remembered, ResourceList, Selected};
 use crate::ui::registry::{self, ActionError};
 use crate::ui::row_menu::{OpenRowMenu, RowMenu};
@@ -723,6 +723,7 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
     }
     let stream = |pod: &str| StreamStatus {
         source: Arc::new(LineSource::new(pod, "app")),
+        uid: format!("uid-{pod}"),
         state: LogState::Streaming,
     };
     let status = PodSetStatus {
@@ -836,14 +837,16 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             workload_pod("web-b", true, &["app"]),
         ]),
     );
+    // Two ready pods: Shell is a pod picker, which names none.
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Shell in web-b", "", "Scale…", "Rollout Restart…"]
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
+    press(cx, &t, "escape");
 
-    // Chosen, Shell lists the pods once more, as they are now: web-b went meanwhile.
-    click_entry(cx, &t, 1);
+    // Asked for, Shell lists the pods once more, as they are now: web-b went meanwhile.
+    dispatch(cx, &t, "detail::OpenShell", Value::Null).unwrap();
     assert_eq!(pods.waiting(), [Freshness::Current]);
     assert_eq!(
         dock_tabs(cx, &t).0,
@@ -2531,5 +2534,381 @@ async fn a_refused_entry_says_why_in_words(cx: &mut TestAppContext) {
     assert_eq!(
         why,
         "Can't open a shell: kind-alpha is not connected: connection refused."
+    );
+}
+
+// covers #251: a workload with several ready pods offers its Shell as a pod picker, by name,
+// the first being what the key opens; a pod with several containers has a row per container,
+// and the choice opens in that pod, not the first one.
+#[gpui_kit::test]
+async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    select_row(cx, &t, "web");
+    let_pods_list(cx, &t);
+    let listed = || {
+        Ok(vec![
+            workload_pod("web-c", true, &["app", "sidecar"]),
+            workload_pod("web-b", true, &["app"]),
+            workload_pod("web-a", false, &["app"]),
+            workload_pod("web-d", true, &["app"]),
+        ])
+    };
+    pods.answer(cx, &t, listed());
+    right_click(cx, &t, "web").await;
+    assert_eq!(
+        menu(cx, &t),
+        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"],
+        "several pods: no pod is named in the entry"
+    );
+    click_entry(cx, &t, 1);
+    assert_eq!(
+        submenu(cx, &t),
+        [
+            "web-b (default)",
+            "web-c \u{b7} app",
+            "web-c \u{b7} sidecar",
+            "web-d"
+        ],
+        "the ready pods by name, a row per container of a pod with several"
+    );
+    // The container of a pod with several opens in that pod, once the pods were listed again.
+    click_submenu(cx, &t, 3);
+    assert_eq!(pods.waiting(), [Freshness::Current]);
+    pods.answer(cx, &t, listed());
+    assert_eq!(dock_tabs(cx, &t).0, ["Shell: web-c \u{b7} sidecar"]);
+
+    // A pod that is not ready is refused, saying so.
+    let refused = dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-a"}),
+    );
+    let said = match refused {
+        Err(e) => e.to_string(),
+        Ok(_) => {
+            pods.answer(cx, &t, listed());
+            refusal(cx, &t).unwrap_or_default()
+        }
+    };
+    assert!(said.contains("pod web-a is not ready"), "{said}");
+    assert_eq!(dock_tabs(cx, &t).0.len(), 1);
+
+    // A pod that is gone by the time the pods are listed again is refused, saying so.
+    dispatch(
+        cx,
+        &t,
+        "detail::OpenContainerShell",
+        json!({"container": "app", "pod": "web-d"}),
+    )
+    .unwrap();
+    pods.answer(cx, &t, Ok(vec![workload_pod("web-c", true, &["app"])]));
+    assert_eq!(dock_tabs(cx, &t).0.len(), 1);
+    assert_eq!(
+        refusal(cx, &t).as_deref(),
+        Some("Can't open a shell: pod web-d is gone.")
+    );
+}
+
+// covers #251: Shift-F10 and the Menu key open the menu of the selected row, and focus and
+// Escape behave as with a right-click.
+#[gpui_kit::test]
+async fn keys_open_the_menu_of_the_selected_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    focused_pods(cx, &t).await;
+    assert!(!menu_open(cx, &t));
+    for key in ["shift-f10", "menu"] {
+        press(cx, &t, key);
+        assert!(menu_open(cx, &t), "{key} opens the menu");
+        assert_ne!(app_state(cx, &t).focus, Focus::List, "the menu has focus");
+        assert_eq!(
+            menu(cx, &t).first().map(String::as_str),
+            Some("Logs"),
+            "on the selected row"
+        );
+        press(cx, &t, "escape");
+        assert!(!menu_open(cx, &t));
+        assert_eq!(app_state(cx, &t).focus, Focus::List);
+    }
+}
+
+// covers #251: Show Row Menu from the palette acts on the selected row with focus in the detail
+// pane, rather than being offered and doing nothing.
+#[gpui_kit::test]
+async fn show_row_menu_works_with_focus_in_the_detail_pane(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    focused_pods(cx, &t).await;
+    let focus = t.workspace.read_with(cx, |ws, cx| {
+        ws.detail.as_ref().unwrap().read(cx).focus_handle().clone()
+    });
+    cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_ne!(app_state(cx, &t).focus, Focus::List);
+    assert!(!menu_open(cx, &t));
+    dispatch(cx, &t, "resource_list::ShowRowMenu", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(menu_open(cx, &t), "the menu opens on the selected row");
+    assert_eq!(menu(cx, &t).first().map(String::as_str), Some("Logs"));
+}
+
+// covers #268: the streams list of a workload tab opens one pod's logs in a tab of its own, on
+// the workload tab's cluster and namespace; it needs a workload tab shown and a pod and container.
+#[gpui_kit::test]
+async fn a_workload_tab_opens_one_pods_logs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pod_logs = json!({"pod": "web-1", "container": "app"});
+    activate(cx, &t, "kind-alpha").await;
+    assert_eq!(
+        dispatch(cx, &t, "logs::OpenPodLogs", pod_logs.clone()),
+        Err(ActionError::NotAvailable("logs::OpenPodLogs".into())),
+        "no workload tab shown"
+    );
+    dispatch(
+        cx,
+        &t,
+        "logs::OpenSelectorLogs",
+        json!({"namespace": "demo", "selector": "app=web"}),
+    )
+    .unwrap();
+    draw(cx, &t);
+    assert!(matches!(
+        dispatch(
+            cx,
+            &t,
+            "logs::OpenPodLogs",
+            json!({"pod": " ", "container": "app"})
+        ),
+        Err(ActionError::Rejected { .. })
+    ));
+    dispatch(cx, &t, "logs::OpenPodLogs", pod_logs.clone()).unwrap();
+    draw(cx, &t);
+    let shown = t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        let tabs = dock.tab_ids().len();
+        match dock
+            .tab(dock.shown_tab().unwrap())
+            .unwrap()
+            .item(cx)
+            .tab_key()
+        {
+            TabKey::Logs(request) => (tabs, Some(request)),
+            _ => (tabs, None),
+        }
+    });
+    let request = shown.1.expect("a log tab");
+    assert_eq!(shown.0, 2, "the workload's tab, and the pod's");
+    assert_eq!(request.cluster, "kind-alpha");
+    assert_eq!(
+        request.subject,
+        flint_core::LogSubject::Pod(flint_core::LogTarget {
+            namespace: "demo".into(),
+            pod: "web-1".into(),
+            container: Some("app".into()),
+        })
+    );
+    assert_eq!(
+        dispatch(cx, &t, "logs::OpenPodLogs", pod_logs),
+        Err(ActionError::NotAvailable("logs::OpenPodLogs".into())),
+        "a pod's own tab has no pods to open"
+    );
+}
+
+/// Opens the logs of the pods matching `app=web` on `kind-alpha`, shown in the dock, reading
+/// `web-1` (uid `uid-web-1`) as its snapshot says. Returns the tab's view.
+async fn open_web_workload(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> gpui_kit::Entity<crate::ui::log_view::LogView> {
+    activate(cx, t, "kind-alpha").await;
+    dispatch(
+        cx,
+        t,
+        "logs::OpenSelectorLogs",
+        json!({"namespace": "demo", "selector": "app=web"}),
+    )
+    .unwrap();
+    draw(cx, t);
+    let view = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).active_log().cloned())
+        .expect("the workload's tab");
+    let pods = PodSetStatus {
+        selector: Some("app=web".into()),
+        pods: 1,
+        streams: vec![StreamStatus {
+            source: Arc::new(LineSource::new("web-1", "app")),
+            uid: "uid-web-1".into(),
+            state: LogState::Streaming,
+        }],
+        ..Default::default()
+    };
+    view.update(cx, |v, cx| {
+        v.stop_streaming();
+        v.set_snapshot(
+            Arc::new(LogSnapshot {
+                lines: LogBuffer::new(10).view(),
+                state: LogState::Streaming,
+                paused: false,
+                held_back: 0,
+                version: 1,
+                pods: Some(Arc::new(pods)),
+                trimmed: false,
+            }),
+            cx,
+        )
+    });
+    draw(cx, t);
+    view
+}
+
+fn dock_tab_count(cx: &mut TestAppContext, t: &TestWorkspace) -> usize {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().len())
+}
+
+fn refusal_shown(cx: &mut TestAppContext, t: &TestWorkspace) -> String {
+    t.workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+// covers #268: a pod opened from a workload tab's streams is read on the connection that tab
+// reads: once its context points at another server, it is refused rather than read there.
+#[gpui_kit::test]
+async fn a_pod_from_a_workload_tab_is_refused_once_its_context_moved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let workload = open_web_workload(cx, &t).await;
+    t.model.update(cx, |model, cx| {
+        if let Some(c) = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+        {
+            c.info.server = Some("https://moved.example:6443".into());
+        }
+        cx.notify();
+    });
+    draw(cx, &t);
+    let _ = dispatch(
+        cx,
+        &t,
+        "logs::OpenPodLogs",
+        json!({"pod": "web-1", "container": "app"}),
+    );
+    draw(cx, &t);
+    assert_eq!(dock_tab_count(cx, &t), 1, "no tab on the other server");
+    let why = refusal_shown(cx, &t);
+    assert!(
+        why.contains("has changed since this log tab opened"),
+        "{why}"
+    );
+    drop(workload);
+}
+
+// covers #268: opening a pod from a workload tab depends on that tab's cluster, not on the one
+// navigated to: another cluster failing does not block it, and the pod's tab is pinned to the
+// workload tab's server.
+#[gpui_kit::test]
+async fn a_pod_from_a_workload_tab_opens_while_another_cluster_fails(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let workload = open_web_workload(cx, &t).await;
+    activate(cx, &t, "kind-beta").await;
+    t.model.update(cx, |model, cx| {
+        if let Some(c) = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+        {
+            c.state = ConnectionState::Failed(SafeErrorText::reduced("connection refused"));
+        }
+        cx.notify();
+    });
+    draw(cx, &t);
+    dispatch(
+        cx,
+        &t,
+        "logs::OpenPodLogs",
+        json!({"pod": "web-1", "container": "app", "uid": "uid-web-1"}),
+    )
+    .unwrap();
+    draw(cx, &t);
+    assert_eq!(
+        dock_tab_count(cx, &t),
+        2,
+        "the workload's tab, and the pod's"
+    );
+    let (pod_server, request) = t.workspace.read_with(cx, |ws, cx| {
+        let view = ws.dock.read(cx).active_log().unwrap().read(cx);
+        (
+            view.pinned_server().map(|s| s.map(str::to_owned)),
+            view.request().clone(),
+        )
+    });
+    assert_eq!(request.cluster, "kind-alpha");
+    let workload_server =
+        workload.read_with(cx, |v, _| v.pinned_server().map(|s| s.map(str::to_owned)));
+    assert!(workload_server.is_some());
+    assert_eq!(pod_server, workload_server, "on the workload tab's server");
+}
+
+// covers #268: a row listed for a pod that was since recreated under the same name (a
+// StatefulSet's) does not open the new pod.
+#[gpui_kit::test]
+async fn a_stale_stream_row_does_not_open_the_replacement_pod(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let _workload = open_web_workload(cx, &t).await;
+    let _ = dispatch(
+        cx,
+        &t,
+        "logs::OpenPodLogs",
+        json!({"pod": "web-1", "container": "app", "uid": "uid-before"}),
+    );
+    draw(cx, &t);
+    assert_eq!(dock_tab_count(cx, &t), 1);
+    let why = refusal_shown(cx, &t);
+    assert!(why.contains("web-1 is no longer the pod listed"), "{why}");
+}
+
+// covers #265: automation gets a range the tab can't read refused, and a workload tab's newest
+// lines are per container.
+#[gpui_kit::test]
+async fn a_log_range_is_checked_before_it_runs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let workload = open_web_workload(cx, &t).await;
+    for (name, args) in [
+        ("logs::SetLogRange", json!({"tail": 0})),
+        ("logs::SetLogRange", json!({"tail": 1, "last_seconds": 1})),
+        ("logs::ChooseLogRange", json!({"range": "yesterday"})),
+    ] {
+        assert!(
+            matches!(
+                dispatch(cx, &t, name, args.clone()),
+                Err(ActionError::Rejected { .. })
+            ),
+            "{name} {args}"
+        );
+    }
+    dispatch(
+        cx,
+        &t,
+        "logs::ChooseLogRange",
+        json!({"range": "newest_100"}),
+    )
+    .unwrap();
+    assert_eq!(
+        workload.read_with(cx, |v, _| v.range_text()),
+        "Newest 100 lines per container"
     );
 }
