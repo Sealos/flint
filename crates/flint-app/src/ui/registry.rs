@@ -360,7 +360,9 @@ actions!(
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Copy the full error text of the active shell or log tab that failed.
-        CopyTabError
+        CopyTabError,
+        /// Show or hide the full error text of the active shell or log tab that failed.
+        ToggleTabErrorDetails
     ]
 );
 actions!(
@@ -3797,6 +3799,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
              it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
+        Spec::unit::<ToggleTabErrorDetails>(
+            "Toggle Tab Error Details",
+            "Show or hide the full error text the active shell or log tab that failed was given \
+             (the headline stays).",
         )
         .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)

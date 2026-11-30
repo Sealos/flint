@@ -765,7 +765,21 @@ fn up_40_log_tabs_say_why_they_stopped() -> Result<()> {
     let refused = tab(&state, locked);
     assert!(lines(refused).is_empty(), "{refused}");
     assert_eq!(log_requests_of(fake, "locked"), 1, "a 403 is not retried");
+    let hidden = app.click("log-ended-detail").unwrap_err();
+    assert!(
+        hidden.message.contains("no element log-ended-detail"),
+        "{hidden}"
+    );
+    let retry = app.click("log-reconnect").unwrap_err();
+    assert!(
+        retry.message.contains("no element log-reconnect"),
+        "{retry}"
+    );
     app.screenshot_themes("up40-forbidden")?;
+    app.click("log-toggle-details")?;
+    app.click("log-ended-detail")?;
+    app.screenshot_themes("up40-forbidden-details")?;
+    app.click("log-toggle-details")?;
 
     // The previous instance's log is gone: the tab says so, and the kubelet's notice is not
     // shown as a line.
@@ -822,7 +836,7 @@ fn up_45_follow_workload_logs() -> Result<()> {
                "logs": {"sources": true,
                         "streams": {"pods": 2, "live": 2, "failed": 0, "waiting": 0}}}),
     )?;
-    assert_eq!(tab(&state, id)["title"], "web (Deployment)");
+    assert_eq!(tab(&state, id)["title"], "Deployment/web");
     until("two open streams", || fake.open_log_streams(), |n| *n == 2)?;
     wait_tab(&app, id, "/logs/lines", Test::at_least(2))?;
     let source = |pod: &str| format!("{pod}/nginx");

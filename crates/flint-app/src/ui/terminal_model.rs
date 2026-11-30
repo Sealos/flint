@@ -36,11 +36,11 @@ impl ShellRequest {
         request
     }
 
-    /// `Shell: web-1 · app`, the tab's title: the pod and container, as a log tab names them.
+    /// The tab's title, such as `web-1 · app`, names the pod and container.
     pub fn title(&self) -> String {
         match &self.container {
-            Some(container) => format!("Shell: {} · {container}", self.pod),
-            None => format!("Shell: {}", self.pod),
+            Some(container) => format!("{} · {container}", self.pod),
+            None => self.pod.clone(),
         }
     }
 
@@ -308,7 +308,7 @@ fn context_changed() -> (Tone, String) {
 }
 
 /// Why a shell could not run, in plain words, and what was said (by the server, the
-/// connection or Flint's client), as the detail: the tab's banner says both, once. Where the
+/// connection or Flint's client), as the detail behind the banner's disclosure. Where the
 /// failure came from is typed ([`ExecFailureKind`]), so a local error (a missing auth plugin,
 /// an unreadable client certificate) is never worded as the pod's; only the server's own
 /// refusals are told apart by their words.
@@ -350,7 +350,7 @@ pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
 /// permission, which only a change on the cluster fixes.
 pub fn restart_is_pointless(failure: &ExecFailure) -> bool {
     failure.kind == ExecFailureKind::Server
-        && failure_words(failure).0 == server_words("is forbidden")
+        && server_words(&failure.message) == server_words("is forbidden")
 }
 
 /// What a failure said, in full, with credentials hidden: exec errors carry the server's own
@@ -515,7 +515,7 @@ mod tests {
             pod: "web-1".into(),
             container: Some("app".into()),
         };
-        assert_eq!(request.title(), "Shell: web-1 · app");
+        assert_eq!(request.title(), "web-1 · app");
         assert_eq!(
             request.tooltip(),
             "Shell in demo/web-1, container app\non kind"
@@ -528,7 +528,7 @@ mod tests {
             container: None,
             ..request
         };
-        assert_eq!(any.title(), "Shell: web-1");
+        assert_eq!(any.title(), "web-1");
         assert_eq!(any.exec_request(TerminalSize::default()).container, None);
     }
 
