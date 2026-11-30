@@ -131,6 +131,9 @@ pub struct NamespaceLimit {
     /// in. A merged list can be published again from rows that did not change; these tell a
     /// namespace listed anew (or changed) from one that was not.
     pub revisions: Vec<u64>,
+    /// Namespaces in scope left out: past the most a list lists one by one. They are listed
+    /// once picked in the namespace filter.
+    pub unlisted: usize,
 }
 
 impl NamespaceLimit {

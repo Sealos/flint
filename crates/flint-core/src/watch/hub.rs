@@ -220,6 +220,33 @@ impl Hub {
         }
     }
 
+    /// Lets go of the rows last published, if `epoch` still owns the hub: their readers have all
+    /// left, and a watch that keeps running (All mode) holds its own store, so the old rows
+    /// would only outlive the objects they show. Whoever subscribes next reads the kind as
+    /// loading until the task publishes again, which it does when woken. The recorded state
+    /// stays the task's, so status displays do not change.
+    pub fn forget_rows(&self, epoch: u64) {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner != epoch {
+            return;
+        }
+        let latest = self.latest();
+        if latest.rows.is_empty() {
+            return;
+        }
+        let mut unread = KindSnapshot::empty(
+            latest.cluster.clone(),
+            latest.kind.clone(),
+            SyncState::Loading,
+        );
+        unread.namespaced = latest.namespaced;
+        unread.feed = latest.feed;
+        unread.version = VERSION.fetch_add(1, Ordering::Relaxed) + 1;
+        drop(latest);
+        self.deliver(Arc::new(unread));
+        drop(owner);
+    }
+
     /// Records the watch task's state if `epoch` still owns the hub. Cheap: no snapshot.
     pub fn set_state(&self, epoch: u64, state: &SyncState) {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -591,6 +618,17 @@ impl HubRegistry {
         stored
     }
 
+    /// Wakes the task of a hub nobody reads any more, so it lets go of the rows it published
+    /// ([`Hub::forget_rows`]).
+    pub fn wake_if_unread(&self, cluster: &str, kind: &KindId) {
+        let hubs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hub) = hubs.map.get(&(cluster.to_owned(), kind.clone()))
+            && hub.listeners() == 0
+        {
+            hub.wake.notify_one();
+        }
+    }
+
     /// Forgets a hub nobody reads. Only call it for kinds no task is running for.
     pub fn release(&self, cluster: &str, kind: &KindId) {
         let mut hubs = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -795,6 +833,22 @@ mod tests {
             "no hub was created, and the released one went"
         );
         assert!(map.values().all(|h| h.listeners() == 0));
+    }
+
+    // The task of a running watch is woken when its last reader leaves, so it can let go of
+    // the rows it published; one still read is left alone (#143).
+    #[test]
+    fn the_task_of_a_hub_nobody_reads_is_woken() {
+        use futures::FutureExt as _;
+        let registry = HubRegistry::default();
+        let pods = KindId::pods();
+        let (hub, rx) = registry.subscribe("c1", &pods);
+        registry.wake_if_unread("c1", &pods);
+        assert!(hub.wake.notified().now_or_never().is_none(), "still read");
+        drop(rx);
+        registry.wake_if_unread("c1", &pods);
+        assert!(hub.wake.notified().now_or_never().is_some());
+        registry.wake_if_unread("c2", &pods);
     }
 
     // A peek is answered once, by the owning task only, and leaves the channel as it was.

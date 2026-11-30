@@ -444,6 +444,7 @@ async fn the_namespace_button_says_when_the_list_is_limited(cx: &mut TestAppCont
         denied: Vec::new(),
         reason: "pods is forbidden".into(),
         revisions: vec![1],
+        unlisted: 0,
     }));
     let list = t.list(cx).unwrap();
     list.update(cx, |list, cx| {
@@ -486,6 +487,7 @@ async fn open_limited_to(
         denied: Vec::new(),
         reason: "pods is forbidden".into(),
         revisions: vec![1; listed.len()],
+        unlisted: 0,
     }));
     let list = t.list(cx).unwrap();
     list.update(cx, |list, cx| {

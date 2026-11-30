@@ -409,6 +409,16 @@ impl Engine {
             self.synced_held = false;
         } else {
             self.report_held_synced();
+            self.forget_unread();
+        }
+    }
+
+    /// Lets go of the rows last published once nobody reads them (#143): this watch keeps its
+    /// own store and publishes again when a subscriber arrives. A lane leaves its rows to the
+    /// merger, which reads them whenever the merged list has a subscriber again.
+    fn forget_unread(&self) {
+        if self.parent.is_none() && self.audience() == 0 {
+            self.hub.forget_rows(self.epoch);
         }
     }
 
@@ -437,6 +447,7 @@ impl Engine {
                 _ = hub.wake.notified() => {
                     self.dirty = true;
                     self.answer_peeks();
+                    self.forget_unread();
                 }
                 out = &mut fut => return out,
             }
@@ -892,7 +903,7 @@ impl Engine {
             Backoff::between(self.config.denied_wait_min * 6, self.config.denied_retry);
         let mut recheck_at = Instant::now() + recheck.next();
         loop {
-            let wanted = scope.borrow_and_update().clone();
+            let (wanted, unlisted) = lane_scope(&scope.borrow_and_update());
             lanes.retain(|ns, _| wanted.contains(ns));
             for ns in wanted.iter() {
                 if !lanes.contains_key(ns) {
@@ -914,6 +925,7 @@ impl Engine {
                 listening,
                 None,
             );
+            let merged = with_unlisted(merged, unlisted);
             // Every lane has listed, so nothing from before the outage may stand beside them.
             held.take_if(|_| merged.state.is_current());
             let merged = match &held {
@@ -927,8 +939,12 @@ impl Engine {
             }
             self.set_feed(merged.feed);
             if self.hub.has_peeks() {
-                self.answer_namespaced_peeks(&lanes, &reason, cause, held.as_ref())
+                self.answer_namespaced_peeks(&lanes, &reason, cause, unlisted, held.as_ref())
                     .await;
+            }
+            if !listening {
+                // Nobody reads the merged rows any more: the lanes keep theirs (#143).
+                self.hub.forget_rows(self.epoch);
             }
             if listening {
                 // At most one snapshot per interval, however many lanes change.
@@ -986,6 +1002,7 @@ impl Engine {
         lanes: &BTreeMap<String, Lane>,
         reason: &str,
         cause: RefusalCause,
+        unlisted: usize,
         held: Option<&HeldLanes>,
     ) {
         let asked: Vec<(String, oneshot::Receiver<Arc<KindSnapshot>>)> = lanes
@@ -1007,6 +1024,7 @@ impl Engine {
             true,
             Some(&answers),
         );
+        let merged = with_unlisted(merged, unlisted);
         let merged = match held {
             Some(waiting) if !merged.state.is_current() => waiting.over(merged, true),
             _ => merged,
@@ -1141,6 +1159,33 @@ impl HeldLanes {
 /// How long a namespace-limited list waits for its lanes' rows to answer a one-off read.
 const LANE_PEEK_WAIT: Duration = Duration::from_millis(250);
 
+/// The most namespaces a namespace-limited list lists one by one. Each is a watch and a store
+/// of its own, so a scope of every namespace of a big cluster would otherwise start hundreds;
+/// past this, the list says how many it left out ([`NamespaceLimit::unlisted`]), and picking
+/// namespaces in the namespace filter lists those instead.
+pub(crate) const MAX_LANES: usize = 100;
+
+/// The namespaces of `scope` that get a lane: the first [`MAX_LANES`] by name. Also how many
+/// were left out.
+fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
+    let mut names: Vec<String> = scope.to_vec();
+    names.sort();
+    names.dedup();
+    let unlisted = names.len().saturating_sub(MAX_LANES);
+    names.truncate(MAX_LANES);
+    (names, unlisted)
+}
+
+/// `merged`, saying how many namespaces of the scope have no lane.
+fn with_unlisted(mut merged: KindSnapshot, unlisted: usize) -> KindSnapshot {
+    if unlisted > 0
+        && let Some(limit) = merged.limited_to.as_mut()
+    {
+        Arc::make_mut(limit).unlisted = unlisted;
+    }
+    merged
+}
+
 /// `answers`: the lanes' rows as they answered a one-off read, used instead of their published
 /// snapshots (a lane missing from them counts by its state alone).
 fn merge_lanes(
@@ -1265,6 +1310,7 @@ fn merge_lanes(
             denied: denied.iter().map(|v| v.ns.clone()).collect(),
             reason: reason.to_owned(),
             revisions: open.iter().map(|v| v.revision).collect(),
+            unlisted: 0,
         })),
         ..Default::default()
     }

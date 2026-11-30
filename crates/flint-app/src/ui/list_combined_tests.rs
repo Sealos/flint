@@ -616,6 +616,7 @@ fn limited(snapshot: Arc<KindSnapshot>, listed: &[&str], revision: u64) -> Arc<K
         denied: vec!["other".into()],
         reason: "pods is forbidden".into(),
         revisions: vec![revision; listed.len()],
+        unlisted: 0,
     }));
     Arc::new(limited)
 }

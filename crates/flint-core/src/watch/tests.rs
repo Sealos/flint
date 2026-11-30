@@ -481,10 +481,57 @@ async fn a_relist_reports_synced_after_its_last_listener_leaves() {
     drop(rx);
     tokio::time::sleep(config().publish_interval).await;
     assert_eq!(hub.state(), SyncState::Synced);
+    let latest = hub.latest();
     assert!(
-        matches!(hub.latest().state, SyncState::Reconnecting { .. }),
-        "no snapshot is built for nobody"
+        latest.state != SyncState::Synced && latest.rows.is_empty(),
+        "no snapshot is built for nobody, and the rows published before go: {latest:?}"
     );
+    task.abort();
+}
+
+// An All-mode watch keeps running after its last subscriber leaves. The rows it last published
+// go once it is told, so an object deleted meanwhile is released, not pinned until the kind is
+// opened again (#143). A subscriber arriving later gets the current rows.
+#[tokio::test(start_paused = true)]
+async fn a_watch_nobody_reads_releases_its_published_rows() {
+    let fake = Fake::new();
+    fake.list(
+        "pods",
+        pod_table(&[("u1", "demo", "a", "Running")], true, "10"),
+    );
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, None);
+    let snap = until(&mut rx, |s| names(s) == ["a"]).await;
+    let row = Arc::downgrade(&snap.rows[0]);
+    drop(snap);
+    drop(rx);
+    // What the manager does when the last subscription closes and the watch keeps running.
+    hub.wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(hub.latest().rows.is_empty(), "the published rows go");
+    assert_eq!(
+        hub.state(),
+        SyncState::Synced,
+        "status displays see no change"
+    );
+
+    fake.sender("pods")
+        .unwrap()
+        .send(event("DELETED", pod("u1", "a", "Running", "11", false)))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(row.upgrade().is_none(), "the deleted object is released");
+
+    fake.sender("pods")
+        .unwrap()
+        .send(event("ADDED", pod("u2", "b", "Running", "12", true)))
+        .unwrap();
+    let mut rx = hub.subscribe();
+    hub.wake.notify_one();
+    let snap = until(&mut rx, |s| {
+        s.state == SyncState::Synced && !s.rows.is_empty()
+    })
+    .await;
+    assert_eq!(names(&snap), ["b"]);
     task.abort();
 }
 
@@ -1305,6 +1352,69 @@ async fn a_namespace_limited_user_gets_the_namespaces_they_may_list_merged() {
     .await;
     assert_eq!(snap.limited_to.as_ref().unwrap().listed, ["c"]);
     assert_eq!(fake.open_streams(), 1, "the lanes of a and b stopped");
+    task.abort();
+}
+
+// A namespace-limited list nobody reads any more lets go of its merged rows too (#143).
+#[tokio::test(start_paused = true)]
+async fn a_merged_list_nobody_reads_releases_its_published_rows() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    fake.list(
+        "pods/a",
+        pod_table(&[("u1", "a", "x", "Running")], true, "10"),
+    );
+    let (_scope_tx, scope) =
+        tokio::sync::watch::channel::<Arc<[String]>>(Arc::from(vec!["a".to_owned()]));
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    until(&mut rx, |s| names(s) == ["x"]).await;
+    drop(rx);
+    hub.wake.notify_one();
+    // The merger may be waiting out its publish interval first.
+    tokio::time::sleep(config().publish_interval * 2).await;
+    assert!(hub.latest().rows.is_empty(), "the merged rows go");
+    assert_eq!(hub.state(), SyncState::Synced);
+
+    let mut rx = hub.subscribe();
+    hub.wake.notify_one();
+    let snap = until(&mut rx, |s| !s.rows.is_empty()).await;
+    assert_eq!(names(&snap), ["x"]);
+    task.abort();
+}
+
+// A scope of more namespaces than a list lists one by one starts no more lanes than the cap,
+// and the list says how many it left out (#143).
+#[tokio::test(start_paused = true)]
+async fn a_namespace_limited_list_caps_its_lanes_and_says_so() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    let scope_names: Vec<String> = (0..engine::MAX_LANES + 5)
+        .map(|n| format!("ns-{n:03}"))
+        .collect();
+    for ns in &scope_names {
+        fake.list(&format!("pods/{ns}"), pod_table(&[], true, "10"));
+    }
+    let (_scope_tx, scope) =
+        tokio::sync::watch::channel::<Arc<[String]>>(Arc::from(scope_names.clone()));
+    let (task, mut rx, _) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    let snap = until(&mut rx, |s| {
+        s.state == SyncState::Synced && s.limited_to.is_some()
+    })
+    .await;
+    let limit = snap.limited_to.as_ref().unwrap();
+    assert_eq!(limit.listed.len(), engine::MAX_LANES);
+    assert_eq!(limit.listed.first(), scope_names.first(), "first by name");
+    assert_eq!(limit.unlisted, 5);
+    let listed = scope_names
+        .iter()
+        .filter(|ns| fake.list_calls(&format!("pods/{ns}")) > 0)
+        .count();
+    assert_eq!(listed, engine::MAX_LANES, "no lane past the cap");
+    assert_eq!(fake.open_streams(), engine::MAX_LANES);
     task.abort();
 }
 

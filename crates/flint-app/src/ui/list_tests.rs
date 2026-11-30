@@ -1300,6 +1300,7 @@ fn namespace_limit(listed: &[&str], denied: &[&str]) -> flint_core::NamespaceLim
         denied: names(denied),
         reason: "server text \"quoted-user\"".into(),
         revisions: vec![1; listed.len()],
+        unlisted: 0,
     }
 }
 
@@ -1341,6 +1342,20 @@ fn the_limited_banner_does_not_call_a_failed_namespace_forbidden() {
     );
     assert!(!text.contains("Not allowed"), "{text}");
     assert!(!text.contains("quoted-user"), "{text}");
+}
+
+// A list that left namespaces out past its cap says how many, and how to list them (#143).
+#[test]
+fn the_limited_banner_counts_namespaces_left_out() {
+    let mut limit = namespace_limit(&["demo"], &[]);
+    limit.unlisted = 3;
+    let text = super::limited_text("Pods", &limit);
+    assert!(
+        text.ends_with(
+            " 3 more namespaces were not listed: pick the ones you need in the namespace filter."
+        ),
+        "{text}"
+    );
 }
 
 // covers UP-20
@@ -1613,6 +1628,7 @@ async fn a_selection_outlives_its_namespace_leaving_a_limited_list(cx: &mut Test
             denied: Vec::new(),
             reason: "pods is forbidden".into(),
             revisions: vec![revision],
+            unlisted: 0,
         }));
         Arc::new(snapshot)
     };
@@ -1661,6 +1677,7 @@ async fn banners_say_what_the_rows_cover(cx: &mut TestAppContext) {
         denied: Vec::new(),
         reason: "pods is forbidden".into(),
         revisions: vec![1, 1],
+        unlisted: 0,
     }));
     list.update(cx, |list, cx| list.set_snapshot(Arc::new(limited), cx));
     cx.wait_for(window, WAIT, |window, _| {

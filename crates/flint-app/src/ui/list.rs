@@ -2112,6 +2112,13 @@ pub fn limited_text(label: &str, limit: &flint_core::NamespaceLimit) -> String {
             limit.denied.join(", ")
         ));
     }
+    match limit.unlisted {
+        0 => {}
+        1 => text.push_str(" 1 more namespace was not listed: pick it in the namespace filter."),
+        n => text.push_str(&format!(
+            " {n} more namespaces were not listed: pick the ones you need in the namespace filter."
+        )),
+    }
     text
 }
 
