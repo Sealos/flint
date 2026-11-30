@@ -1,5 +1,5 @@
 //! Pause, hold and resume an autoscaler (#936): which kinds have them, what their state is, and
-//! what each change writes. One [`Definition`] per kind; a kind added here gets the actions it
+//! what each change writes. One `Definition` per kind; a kind added here gets the actions it
 //! lists, and the write path (`write_actions`) runs them through the write gate like any other
 //! resource action.
 //!
