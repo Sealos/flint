@@ -908,7 +908,7 @@ Deferred until cluster sets are scheduled (#199).
 
 - **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
 - **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
-- Tests: unit, ui.
+- Tests: unit, ui, e2e (fake API).
 
 ## M6: Install
 

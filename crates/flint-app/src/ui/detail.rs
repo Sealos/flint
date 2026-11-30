@@ -897,11 +897,20 @@ impl DetailView {
         let Fetch::Loaded { overview, .. } = &self.fetch else {
             return None;
         };
-        let text = format!("managed by {}", overview.managed_by.as_ref()?);
+        let managed = overview.managed_by.as_ref()?;
+        let synced = managed.manager == flint_core::gitops::Manager::ExternalSecrets;
+        let text = format!(
+            "{} {managed}",
+            if synced { "Synced by" } else { "managed by" }
+        );
         let full: SharedString = text.clone().into();
         Some(
             div()
-                .id("detail-managed-by")
+                .id(if synced {
+                    "detail-synced-by"
+                } else {
+                    "detail-managed-by"
+                })
                 .px_3()
                 .pb_1()
                 .min_w_0()

@@ -307,6 +307,26 @@ fn the_gitops_warning_comes_from_the_live_object() {
     assert!(warnings_for(&json!({"metadata": {"name": "web"}})).is_empty());
 }
 
+// covers UP-132: a Secret an ExternalSecret syncs warns from the live object's owner reference,
+// so an edit that drops the reference cannot remove the warning; one it does not sync does not.
+#[test]
+fn the_external_secret_warning_comes_from_the_live_object() {
+    let live = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {
+        "name": "db", "namespace": "demo",
+        "ownerReferences": [{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                             "name": "db-creds", "uid": "u"}],
+    }, "data": {"password": "aHVudGVyMg=="}});
+    let warnings = warnings_for(&live);
+    assert!(
+        matches!(&warnings[..], [WriteWarning::LikelyReverted(m)]
+            if m.to_string() == "External Secrets: demo/db-creds"),
+        "{warnings:?}"
+    );
+    assert!(!format!("{warnings:?}").contains("aHVudGVyMg"));
+    let plain = json!({"kind": "Secret", "metadata": {"name": "db", "namespace": "demo"}});
+    assert!(warnings_for(&plain).is_empty());
+}
+
 #[path = "write_timeout_tests.rs"]
 mod timeout;
 

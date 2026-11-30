@@ -28,6 +28,9 @@ pub enum Manager {
     ArgoCd,
     FluxKustomization,
     FluxHelmRelease,
+    /// The External Secrets Operator, which syncs a Secret from an `ExternalSecret`. It may
+    /// overwrite or recreate the Secret, so a change is warned about as it is for GitOps.
+    ExternalSecrets,
 }
 
 /// The controller's object that manages this one.
@@ -47,6 +50,7 @@ impl std::fmt::Display for ManagedBy {
             Manager::ArgoCd => "Argo CD",
             Manager::FluxKustomization => "Flux",
             Manager::FluxHelmRelease => "Flux HelmRelease",
+            Manager::ExternalSecrets => "External Secrets",
         })?;
         if self.name.is_empty() {
             return Ok(());
@@ -266,7 +270,10 @@ pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
             namespace: None,
         });
     }
-    let manager = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())?;
+    let Some(manager) = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())
+    else {
+        return synced_by_external_secret(metadata);
+    };
     (crate::redact::redact_credentials(&manager.to_string()).count == 0).then_some(manager)
 }
 
@@ -280,9 +287,56 @@ fn names_secret(id: &str, object: &Identity<'_>) -> bool {
         .is_some_and(is_plain_name)
 }
 
-/// [`managed_by_live`] for an object as JSON.
+/// [`managed_by_live`] for an object as JSON, then the `ExternalSecret` that syncs it.
 pub(crate) fn managed_by_live_object(object: &Value) -> Option<ManagedBy> {
-    managed_by_live_metadata(&Identity::of(object), object.get("metadata")?)
+    let metadata = object.get("metadata")?;
+    managed_by_live_metadata(&Identity::of(object), metadata)
+        .or_else(|| synced_by_external_secret(metadata))
+}
+
+const ES_GROUP: &str = "external-secrets.io";
+const ES_KIND: &str = "ExternalSecret";
+/// The label the External Secrets Operator puts on what it manages, without naming the owner.
+const ES_MANAGED_LABEL: &str = "reconcile.external-secrets.io/managed";
+
+/// The `ExternalSecret` that syncs an object, from its own metadata only: the operator's owner
+/// reference names it, and its managed label alone says that one does. No other field is read,
+/// so no Secret value is. A name that is not a plain name counts as unknown.
+pub fn synced_by_external_secret(metadata: &Value) -> Option<ManagedBy> {
+    let owner = metadata
+        .get("ownerReferences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|owner| {
+            let text = |key| owner.get(key).and_then(Value::as_str);
+            text("kind") == Some(ES_KIND)
+                && text("apiVersion")
+                    .and_then(|version| version.split_once('/'))
+                    .is_some_and(|(group, _)| group == ES_GROUP)
+        });
+    let labelled = metadata
+        .get("labels")
+        .and_then(|labels| labels.get(ES_MANAGED_LABEL))
+        .and_then(Value::as_str)
+        == Some("true");
+    if owner.is_none() && !labelled {
+        return None;
+    }
+    let name = owner
+        .and_then(|owner| owner.get("name")?.as_str())
+        .filter(|name| is_plain_name(name))
+        .filter(|name| crate::redact::redact_credentials(name).count == 0);
+    Some(ManagedBy {
+        manager: Manager::ExternalSecrets,
+        name: name.unwrap_or_default().to_owned(),
+        namespace: name.and(
+            metadata
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+    })
 }
 
 /// The one reader of a live object's `metadata` (its labels and annotations), so every caller
@@ -644,5 +698,59 @@ mod tests {
             }
         }
         assert_eq!(shown(&object(json!({}), json!({}))), None);
+    }
+
+    fn synced(owners: Value, labels: Value) -> Value {
+        json!({"apiVersion": "v1", "kind": "Secret", "metadata": {
+            "name": "db", "namespace": "demo", "labels": labels, "ownerReferences": owners,
+            "annotations": {"reconcile.external-secrets.io/data-hash": "s3cr3t-value"},
+        }})
+    }
+
+    // covers UP-132: the owner reference names the ExternalSecret; the managed label alone says
+    // an operator syncs it; anything else, and any annotation, says nothing.
+    #[test]
+    fn an_external_secret_is_read_from_the_owner_reference_or_the_managed_label() {
+        let owned = synced(
+            json!([{"apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
+                    "name": "db-creds", "uid": "u", "controller": true}]),
+            json!({}),
+        );
+        assert_eq!(
+            shown_secret(&owned).as_deref(),
+            Some("External Secrets: demo/db-creds")
+        );
+        let labelled = synced(json!([]), json!({ES_MANAGED_LABEL: "true"}));
+        assert_eq!(shown_secret(&labelled).as_deref(), Some("External Secrets"));
+        let other_owner = synced(
+            json!([{"apiVersion": "example.com/v1", "kind": "ExternalSecret", "name": "x"},
+                   {"apiVersion": "apps/v1", "kind": "Deployment", "name": "y"}]),
+            json!({ES_MANAGED_LABEL: "false"}),
+        );
+        assert_eq!(shown_secret(&other_owner), None);
+        assert_eq!(shown_secret(&synced(json!([]), json!({}))), None);
+        let unreadable = synced(
+            json!([{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                    "name": "a\n# injected"}]),
+            json!({}),
+        );
+        assert_eq!(
+            shown_secret(&unreadable).as_deref(),
+            Some("External Secrets")
+        );
+    }
+
+    // covers UP-132: the warning's manager comes from the live object, after GitOps markers.
+    #[test]
+    fn the_live_object_names_an_external_secret_after_gitops_markers() {
+        let owners = json!([{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                             "name": "db-creds"}]);
+        let live = managed_by_live_object(&synced(owners.clone(), json!({}))).unwrap();
+        assert_eq!(live.to_string(), "External Secrets: demo/db-creds");
+        let both = synced(owners, json!({FLUX_KUSTOMIZE.0: "apps"}));
+        assert_eq!(
+            managed_by_live_object(&both).unwrap().to_string(),
+            "Flux: apps"
+        );
     }
 }
