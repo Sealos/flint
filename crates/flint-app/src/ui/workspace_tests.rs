@@ -1307,9 +1307,14 @@ async fn closing_the_window_saves_a_pending_dock_height(cx: &mut TestAppContext)
         .unwrap();
     let path = dir.path().join(flint_core::settings::STATE_FILE);
     assert!(!std::fs::read_to_string(&path).is_ok_and(|s| s.contains("dock = 333")));
-    cx.update_window(t.window, |_, window, _| window.remove_window())
+    // The test's own handles would keep the workspace alive past the window.
+    let weak = t.workspace.downgrade();
+    let window = t.window;
+    drop(t);
+    cx.update_window(window, |_, window, _| window.remove_window())
         .unwrap();
     cx.run_until_parked();
+    weak.assert_released();
     assert_eq!(
         crate::ui::ui_state::UiState::load(dir.path().to_owned())
             .panes()
