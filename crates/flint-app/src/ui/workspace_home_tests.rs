@@ -50,6 +50,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         shown_sign_in: None,
         definition: Some(1),
         refusal: None,
+        may_need_browser: false,
     }
 }
 

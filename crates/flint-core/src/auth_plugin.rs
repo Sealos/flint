@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +49,10 @@ use crate::connection::policy::{CredentialGrant, CredentialLease};
 use crate::connection::proxy::PluginVariable;
 use crate::redact;
 
+mod run_queue;
+
+pub(crate) use run_queue::{RunQueue, UNATTENDED_DEADLINE};
+
 /// A token this close to its expiry is refreshed first, as kube does.
 const REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
 /// The most a plugin may print on stdout: an `ExecCredential` is a few KiB.
@@ -69,6 +74,7 @@ const PROMPT_BACK_OFF: Duration = Duration::from_secs(5 * 60);
 /// How [`AuthError::AuthExec`] texts of Flint's own start, so [`problem`] can read them: kube's
 /// texts there may quote the plugin's output, Flint's name only the plugin's program.
 const TIMED_OUT: &str = "flint:timed-out:";
+const OUT_OF_TIME: &str = "flint:out-of-time:";
 const TOO_LARGE: &str = "flint:too-large:";
 const RESTING: &str = "flint:resting:";
 const STOPPED: &str = "flint:stopped:";
@@ -124,10 +130,12 @@ pub(crate) async fn resolve_with_grant(
     let proxy = crate::connection::proxy::plugin_setting_variables(own_proxy);
     let lease = grant.lease();
     let terminal = Terminal::acquire(exec.interactive_mode == Some(ExecInteractiveMode::Always));
+    // On the heap: the deadline below holds it, and connecting futures are already deep.
+    let running = Box::pin(run(&exec, &proxy, &lease, terminal, || {}));
     let credential = tokio::select! {
         biased;
         () = lease.revoked() => return Err(not_allowed()),
-        credential = run(&exec, &proxy, &lease, terminal, || {}) => credential?,
+        credential = within_deadline(&lease, &exec, running) => credential?,
     };
     if !lease.holds() {
         return Err(not_allowed());
@@ -182,8 +190,41 @@ pub(crate) async fn resolve_with_grant(
     })
 }
 
+/// `running`, ended at [`UNATTENDED_DEADLINE`] if `lease` is unattended: its time in the queue
+/// counts. A run someone asked for has its caller's deadline.
+async fn within_deadline(
+    lease: &CredentialLease,
+    exec: &ExecConfig,
+    running: impl Future<Output = Result<Credential, AuthError>>,
+) -> Result<Credential, AuthError> {
+    if !lease.unattended() {
+        return running.await;
+    }
+    match tokio::time::timeout(UNATTENDED_DEADLINE, running).await {
+        Ok(credential) => credential,
+        Err(_) => {
+            lease.note_out_of_time();
+            Err(out_of_time(exec))
+        }
+    }
+}
+
+/// The error for an unattended run ended at [`UNATTENDED_DEADLINE`].
+fn out_of_time(exec: &ExecConfig) -> AuthError {
+    let name = redact::command_name(exec.command.as_deref().unwrap_or_default());
+    AuthError::AuthExec(format!("{OUT_OF_TIME}{}", name.unwrap_or_default()))
+}
+
+/// What `exec`'s runs queue by: the file its command runs, or the command if that is not found
+/// (its start then fails as it would have).
+fn queue_key(exec: &ExecConfig, program: &str) -> PathBuf {
+    crate::keep_watching::resolved_program(exec).unwrap_or_else(|| PathBuf::from(program))
+}
+
 /// Runs `exec` once and reads its `ExecCredential`, unless `lease` has ended by the moment it
-/// would start. Dropping the future kills the plugin's process group.
+/// would start. An unattended run waits for its turn in the app's queue first ([`RunQueue`]),
+/// and holds it until its plugin is gone. Dropping the future kills the plugin's process group,
+/// or leaves the queue.
 async fn run(
     exec: &ExecConfig,
     proxy: &[PluginVariable],
@@ -306,6 +347,13 @@ async fn run(
             .env("BROWSER", "false");
     }
     cmd.kill_on_drop(true);
+    // Before the checks below, so they and the start see the files and the access as they are
+    // when its turn comes. Declared before `running`, so the next run waits until this plugin's
+    // group has been killed and the plugin reaped.
+    let _turn = match lease.run_queue() {
+        Some(queue) => Some(queue.turn(queue_key(exec, program)).await),
+        None => None,
+    };
     // Its own error and not `not_allowed`, which a waiting request answers by trying again while
     // the role allows it.
     if let Some(refusal) = lease.launch_refusal().await {
@@ -699,6 +747,9 @@ pub(crate) fn problem(text: &str) -> Option<(Option<String>, PluginProblem)> {
     if let Some(name) = text.strip_prefix(TIMED_OUT) {
         return Some((named(name), PluginProblem::TimedOut));
     }
+    if let Some(name) = text.strip_prefix(OUT_OF_TIME) {
+        return Some((named(name), PluginProblem::TimedOutUnattended));
+    }
     if let Some((until, name)) = text
         .strip_prefix(RESTING)
         .and_then(|rest| rest.split_once('|'))
@@ -747,7 +798,8 @@ pub(crate) type TokenLayer = AsyncFilterLayer<RefreshingToken>;
 
 /// A plugin token that expires, shared by every request of one client. The first request that
 /// finds it within [`REFRESH_MARGIN`] of its expiry starts a refresh: the plugin runs again in a
-/// task of its own, bounded by [`CONNECT_TIMEOUT`], and stores what it got. Requests wait for that
+/// task of its own, bounded by [`CONNECT_TIMEOUT`] ([`UNATTENDED_DEADLINE`] for a run nobody
+/// watches, its time in the queue included), and stores what it got. Requests wait for that
 /// one refresh; one that gives up (its own deadline) stops waiting, and the refresh goes on for
 /// the next. So one client runs at most one plugin at a time, and a slow login is not restarted
 /// by every short request.
@@ -944,13 +996,18 @@ impl RefreshingToken {
         let name =
             redact::command_name(exec.command.as_deref().unwrap_or_default()).unwrap_or_default();
         let stopped = AuthError::AuthExec(format!("{STOPPED}{name}"));
+        let deadline = if lease.unattended() {
+            UNATTENDED_DEADLINE
+        } else {
+            CONNECT_TIMEOUT
+        };
         let task = tokio::spawn(async move {
             let mut started = false;
             let result = tokio::select! {
                 biased;
                 () = lease.revoked() => None,
                 result = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
+                    deadline,
                     run(&exec, &proxy, &lease, terminal, || started = true),
                 ) => Some(result),
             };
@@ -984,6 +1041,11 @@ impl RefreshingToken {
                 Ok(Err(e)) => {
                     lease.note_failed();
                     Err(Arc::new(e))
+                }
+                Err(_) if lease.unattended() => {
+                    lease.note_out_of_time();
+                    lease.note_failed();
+                    Err(Arc::new(out_of_time(&exec)))
                 }
                 Err(_) => {
                     lease.note_failed();

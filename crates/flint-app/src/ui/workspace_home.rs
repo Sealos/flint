@@ -229,7 +229,10 @@ impl Workspace {
             .iter()
             .filter_map(|(cluster, status)| {
                 let summary = self.cluster_summary(cluster, cx)?;
-                let blocked = home::blocked_reason(*status);
+                let may_need_browser = model
+                    .keep_watching(cluster)
+                    .is_some_and(|view| view.may_need_browser);
+                let blocked = home::blocked_reason(*status, may_need_browser);
                 let server = summary.info.server.clone();
                 Some(HomeRead {
                     read: ClusterRead {

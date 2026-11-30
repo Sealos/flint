@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
 
+use crate::auth_plugin::RunQueue;
 use crate::cluster::SendCheck;
 use crate::credential::CredentialSource;
 
@@ -118,26 +119,38 @@ impl CredentialPolicy for SignedInOnce {
 /// Told once when a kept connection's credential fails or is refused.
 pub(crate) type OnCredentialFailure = Arc<dyn Fn() + Send + Sync>;
 
-/// How many plugins of kept connections are running, so a quit can wait for them to be killed.
+/// The plugins of kept connections: how many are running, so a quit can wait for them to be
+/// killed, and the queue their unattended runs wait in ([`RunQueue`]). One app has one.
 #[derive(Clone)]
-pub(crate) struct PluginRuns(Arc<watch::Sender<usize>>);
+pub(crate) struct PluginRuns {
+    count: Arc<watch::Sender<usize>>,
+    queue: RunQueue,
+}
 
 impl Default for PluginRuns {
     fn default() -> Self {
-        PluginRuns(Arc::new(watch::channel(0).0))
+        PluginRuns {
+            count: Arc::new(watch::channel(0).0),
+            queue: RunQueue::default(),
+        }
     }
 }
 
 impl PluginRuns {
     pub(crate) fn track(&self) -> PluginRun {
-        self.0.send_modify(|count| *count += 1);
-        PluginRun(Arc::clone(&self.0))
+        self.count.send_modify(|count| *count += 1);
+        PluginRun(Arc::clone(&self.count))
     }
 
     /// Resolves once none is running.
     pub(crate) async fn ended(&self) {
-        let mut count = self.0.subscribe();
+        let mut count = self.count.subscribe();
         let _ = count.wait_for(|running| *running == 0).await;
+    }
+
+    /// The queue unattended runs wait in.
+    pub(crate) fn queue(&self) -> &RunQueue {
+        &self.queue
     }
 }
 
@@ -175,6 +188,8 @@ pub(crate) struct CredentialAccess {
     /// Told when a connection signed in once is used up: its refused second start, a refused
     /// token or a failed run ([`Self::signed_in_once`]).
     on_spent: Option<OnCredentialFailure>,
+    /// An unattended run of its program was ended at its deadline.
+    out_of_time: Arc<AtomicBool>,
 }
 
 impl CredentialAccess {
@@ -189,6 +204,7 @@ impl CredentialAccess {
             plugin_runs: None,
             once: false,
             on_spent: None,
+            out_of_time: Arc::default(),
         }
     }
 
@@ -289,6 +305,12 @@ impl CredentialAccess {
     /// Whether this is a kept connection's access: nobody answers its program's prompts.
     pub(crate) fn unattended(&self) -> bool {
         self.on_failure.is_some()
+    }
+
+    /// Whether an unattended run of its program was ended at its deadline
+    /// ([`crate::auth_plugin::UNATTENDED_DEADLINE`]): its sign-in may need a browser.
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        self.out_of_time.load(Ordering::Relaxed)
     }
 
     /// Ends a kept connection's access, or one signed in once, after a failure, telling its
@@ -518,6 +540,23 @@ impl CredentialLease {
     /// [`CredentialGrant::note_failed`].
     pub(crate) fn note_failed(&self) {
         self.grant.note_failed();
+    }
+
+    /// An unattended run was ended at its deadline ([`CredentialAccess::ran_out_of_time`]). Set
+    /// before the failure is told, so whoever hears of it can say why.
+    pub(crate) fn note_out_of_time(&self) {
+        self.grant.access.out_of_time.store(true, Ordering::Relaxed);
+    }
+
+    /// The queue this lease's program waits in before it starts: a kept connection's, whose run
+    /// nobody watches. `None` for a run someone asked for.
+    pub(crate) fn run_queue(&self) -> Option<&RunQueue> {
+        let access = &self.grant.access;
+        access
+            .plugin_runs
+            .as_ref()
+            .filter(|_| access.unattended())
+            .map(PluginRuns::queue)
     }
 
     /// Whether the credential behind this can be stopped by a role at all.

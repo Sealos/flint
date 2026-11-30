@@ -1451,3 +1451,162 @@ fn plugin_problems_name_the_plugin_in_the_summary() {
             .contains("`kubelogin` timed out, so it is not run again until ")
     );
 }
+
+/// A kept connection's access, under consent, whose runs wait in `runs_in`'s queue.
+fn kept(runs_in: &crate::connection::policy::PluginRuns) -> CredentialAccess {
+    CredentialAccess::consented(Arc::new(|| {}), None, runs_in.clone())
+}
+
+/// Resolves `plugin`'s credential under `access`, as a kept connection's sign-in does.
+async fn resolve_kept(
+    plugin: &FakePlugin,
+    access: &CredentialAccess,
+) -> Result<Resolved, AuthError> {
+    let mut config = config(&plugin.kubeconfig("https://127.0.0.1:1")).await;
+    let grant = access.grant(CredentialSource::Plugin);
+    resolve_with_grant(&mut config, "ctx", &grant, None).await
+}
+
+// ADR-0022: an unattended run waits while another run of the same program goes, and its time in
+// the queue counts against its deadline: a turn that never comes ends it at the deadline, with a
+// reason saying the sign-in may need a browser, and its program never starts.
+#[tokio::test(start_paused = true)]
+async fn a_queued_unattended_run_ends_at_its_deadline_without_starting() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::path::absolute(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let access = kept(&runs_in);
+
+    let started = tokio::time::Instant::now();
+    let Err(error) = resolve_kept(&plugin, &access).await else {
+        panic!("its turn never comes");
+    };
+
+    assert_eq!(started.elapsed(), UNATTENDED_DEADLINE);
+    assert!(matches!(&error, AuthError::AuthExec(text) if text == "flint:out-of-time:plugin"));
+    assert_eq!(runs(&plugin), 0, "it never started");
+    assert!(access.ran_out_of_time());
+    assert_eq!(runs_in.queue().counts(), (1, 0), "it left the queue");
+    let summary = ClusterError::kube(kube::Error::Auth(error)).summary();
+    assert_eq!(
+        summary.as_str(),
+        "authentication failed: the exec auth plugin `plugin` did not finish within 20s in the \
+         background; the sign-in may need a browser. Select the cluster to sign in."
+    );
+}
+
+// ADR-0022: ending the access of a run waiting in the queue removes it from the queue, and its
+// program never starts.
+#[tokio::test]
+async fn ending_the_access_removes_a_queued_run() {
+    let plugin = Arc::new(printing(r#"{"token":"t"}"#));
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::path::absolute(plugin.path()).unwrap();
+    let ahead = runs_in.queue().turn(program).await;
+    let access = kept(&runs_in);
+    let waiting = tokio::spawn({
+        let (access, plugin) = (access.clone(), Arc::clone(&plugin));
+        async move { resolve_kept(&plugin, &access).await.map(drop) }
+    });
+    for _ in 0..500 {
+        if runs_in.queue().counts() == (1, 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runs_in.queue().counts(), (1, 1), "it waits for its turn");
+
+    access.revoke();
+
+    let Err(error) = waiting.await.unwrap() else {
+        panic!("an ended access signs nothing in");
+    };
+    assert!(is_not_allowed(&error), "{error}");
+    assert_eq!(runs_in.queue().counts(), (1, 0), "it left the queue");
+    drop(ahead);
+    assert_eq!(
+        runs_in.queue().counts(),
+        (0, 0),
+        "and was not started after"
+    );
+    assert_eq!(runs(&plugin), 0);
+    assert!(!access.ran_out_of_time());
+}
+
+// ADR-0022: a run someone asked for (a selection's sign-in) does not wait in the unattended
+// queue.
+#[tokio::test]
+async fn a_foreground_run_does_not_wait_in_the_queue() {
+    let plugin = printing(r#"{"token":"t"}"#);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::path::absolute(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let mut config = config(&plugin.kubeconfig("https://127.0.0.1:1")).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        resolve_with_grant(&mut config, "ctx", &always_allowed(), None),
+    )
+    .await
+    .expect("no wait")
+    .unwrap();
+    assert_eq!(runs(&plugin), 1);
+}
+
+// ADR-0022: an unattended refresh has the unattended deadline, its time queued included, and
+// ends the access as a failure that may need a browser.
+#[tokio::test(start_paused = true)]
+async fn a_queued_unattended_refresh_ends_at_its_deadline() {
+    let plugin = printing(r#"{"token":"t-new","expirationTimestamp":"2999-01-01T00:00:00Z"}"#);
+    let mut exec = config(&plugin.kubeconfig("https://127.0.0.1:1"))
+        .await
+        .auth_info
+        .exec
+        .unwrap();
+    exec.interactive_mode = Some(ExecInteractiveMode::Never);
+    let runs_in = crate::connection::policy::PluginRuns::default();
+    let program = std::path::absolute(plugin.path()).unwrap();
+    let _ahead = runs_in.queue().turn(program).await;
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let access = CredentialAccess::consented(
+        Arc::new({
+            let failed = Arc::clone(&failed);
+            move || failed.store(true, std::sync::atomic::Ordering::SeqCst)
+        }),
+        None,
+        runs_in.clone(),
+    );
+    let token = RefreshingToken(Arc::new(TokenShared {
+        state: Arc::new(tokio::sync::Mutex::new(TokenState {
+            context: "queued-refresh".to_owned(),
+            exec: exec.clone(),
+            proxy: Vec::new(),
+            token: SecretString::from("t-old"),
+            expires: "2000-01-01T00:00:00Z".parse().unwrap(),
+            refreshing: None,
+            resting: None,
+        })),
+        grant: access.grant(CredentialSource::Plugin),
+        task: std::sync::Mutex::default(),
+    }));
+    let started = tokio::time::Instant::now();
+    let Err(error) = token
+        .start_refresh(
+            exec,
+            Vec::new(),
+            "queued-refresh".to_owned(),
+            std::future::ready(Acquired::None),
+        )
+        .await
+    else {
+        panic!("its turn never comes");
+    };
+    assert_eq!(started.elapsed(), UNATTENDED_DEADLINE);
+    assert!(matches!(&*error, AuthError::AuthExec(text) if text == "flint:out-of-time:plugin"));
+    assert_eq!(runs(&plugin), 0);
+    assert!(access.ran_out_of_time());
+    assert!(
+        failed.load(std::sync::atomic::Ordering::SeqCst),
+        "the access ended"
+    );
+}
