@@ -208,6 +208,9 @@ pub(crate) struct Engine {
     /// For a lane of a namespace-limited list: the merged list's hub, whose listeners decide
     /// whether the lane builds snapshots and skips the list queue.
     parent: Option<Arc<Hub>>,
+    /// Lists namespace by namespace ([`Engine::run_namespaced`]): the rows are the lanes', so
+    /// the merger decides what stays published while nobody reads them.
+    merging: bool,
 }
 
 impl Engine {
@@ -236,6 +239,7 @@ impl Engine {
             denied_wait: Backoff::between(config.denied_wait_min, config.denied_retry),
             watch_denials: 0,
             parent: None,
+            merging: false,
             config,
             limiter,
             state: SyncState::Loading,
@@ -310,12 +314,31 @@ impl Engine {
             self.denied_wait.reset();
         }
         if self.state != state {
-            // Status displays read this even while nobody subscribes (no snapshot is built).
-            self.hub.set_state(self.epoch, &state);
             self.state = state;
             self.dirty = true;
             self.synced_held = false;
+            if self.restores_unread() {
+                // The state and its rows in one step: whoever reads the lost connection, such as
+                // a stop during the outage (`HubRegistry::keep_for_outage`), finds the rows.
+                self.hub.publish(self.epoch, self.build_snapshot());
+            } else {
+                // Status displays read this even while nobody subscribes (no snapshot is built).
+                self.hub.set_state(self.epoch, &self.state);
+                self.forget_unread();
+            }
         }
+    }
+
+    /// Whether this watch, which let its rows go while nobody read them, has lost its
+    /// connection and so puts them back: a watch stopped during the outage leaves them for
+    /// whoever opens the kind next (`HubRegistry::keep_for_outage`). No delete arrives
+    /// meanwhile, so they pin nothing the store has let go. Back in any other state, they go
+    /// again ([`Engine::forget_unread`]).
+    fn restores_unread(&self) -> bool {
+        !self.merging
+            && self.audience() == 0
+            && lost_connection(&self.state)
+            && self.hub.is_unread()
     }
 
     /// Marks the rows as current. When that is news to a listener, the hub learns it from the
@@ -409,6 +432,16 @@ impl Engine {
             self.synced_held = false;
         } else {
             self.report_held_synced();
+            self.forget_unread();
+        }
+    }
+
+    /// Lets go of the rows last published once nobody reads them (#143): this watch keeps its
+    /// own store and publishes again when a subscriber arrives. A lane's readers are those of
+    /// the merged list. Rows kept for an outage stay ([`Engine::restores_unread`]).
+    fn forget_unread(&self) {
+        if !self.merging && self.audience() == 0 && !lost_connection(&self.state) {
+            self.hub.forget_rows(self.epoch);
         }
     }
 
@@ -436,7 +469,12 @@ impl Engine {
                 _ = sleep_until_opt(deadline) => self.publish(),
                 _ = hub.wake.notified() => {
                     self.dirty = true;
+                    if self.audience() > 0 && self.hub.is_unread() {
+                        // A subscriber waits for rows let go: no publish interval to wait out.
+                        self.last_publish = None;
+                    }
                     self.answer_peeks();
+                    self.forget_unread();
                 }
                 out = &mut fut => return out,
             }
@@ -563,7 +601,10 @@ impl Engine {
                 {
                     // Not in all namespaces: list namespace by namespace until the
                     // all-namespaces list works again.
-                    if !self.run_namespaced(reason, RefusalCause::Denied).await {
+                    self.merging = true;
+                    let all_again = self.run_namespaced(reason, RefusalCause::Denied).await;
+                    self.merging = false;
+                    if !all_again {
                         return;
                     }
                     self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
@@ -892,7 +933,7 @@ impl Engine {
             Backoff::between(self.config.denied_wait_min * 6, self.config.denied_retry);
         let mut recheck_at = Instant::now() + recheck.next();
         loop {
-            let wanted = scope.borrow_and_update().clone();
+            let (wanted, unlisted) = lane_scope(&scope.borrow_and_update());
             lanes.retain(|ns, _| wanted.contains(ns));
             for ns in wanted.iter() {
                 if !lanes.contains_key(ns) {
@@ -914,6 +955,7 @@ impl Engine {
                 listening,
                 None,
             );
+            let merged = with_unlisted(merged, unlisted);
             // Every lane has listed, so nothing from before the outage may stand beside them.
             held.take_if(|_| merged.state.is_current());
             let merged = match &held {
@@ -921,16 +963,22 @@ impl Engine {
                 None => merged,
             };
             let state = merged.state.clone();
+            if !listening {
+                // Before the state, so whoever reads a lost connection finds its rows.
+                self.unread_namespaced(&lanes, &reason, cause, unlisted, held.as_ref(), &state);
+            }
             // For a subscriber, synced is reported by the snapshot that carries the merged rows.
             if !listening || state != SyncState::Synced {
                 self.set_state(state.clone());
             }
             self.set_feed(merged.feed);
             if self.hub.has_peeks() {
-                self.answer_namespaced_peeks(&lanes, &reason, cause, held.as_ref())
+                self.answer_namespaced_peeks(&lanes, &reason, cause, unlisted, held.as_ref())
                     .await;
             }
-            if listening {
+            // Built from a lane that let its rows go: a subscriber waits for that lane, which
+            // publishes when woken.
+            if listening && !merged.stand_in {
                 // At most one snapshot per interval, however many lanes change.
                 if let Some(at) = published {
                     let due = at + self.config.publish_interval;
@@ -975,6 +1023,46 @@ impl Engine {
         }
     }
 
+    /// The merged rows while nobody reads them: let go (#143), as the lanes let go of theirs,
+    /// unless the list lost its connection; then they are merged from what the lanes put back,
+    /// like a single watch's ([`Engine::restores_unread`]). Only every lane's rows make the
+    /// list: while one lane still stands in for its rows, the merged rows stay let go.
+    fn unread_namespaced(
+        &self,
+        lanes: &BTreeMap<String, Lane>,
+        reason: &str,
+        cause: RefusalCause,
+        unlisted: usize,
+        held: Option<&HeldLanes>,
+        state: &SyncState,
+    ) {
+        if !lost_connection(state) {
+            self.hub.forget_rows(self.epoch);
+            return;
+        }
+        let merged = with_unlisted(
+            merge_lanes(lanes, reason, cause, self.kind.namespaced, true, None),
+            unlisted,
+        );
+        if merged.stand_in {
+            self.hub.forget_rows(self.epoch);
+            return;
+        }
+        let merged = match held {
+            Some(waiting) => waiting.over(merged, true),
+            None => merged,
+        };
+        self.hub.publish(
+            self.epoch,
+            KindSnapshot {
+                cluster: self.cluster.clone(),
+                kind: self.id.clone(),
+                state: state.clone(),
+                ..merged
+            },
+        );
+    }
+
     /// Answers one-off reads of the merged rows ([`Hub::peek`]). The lanes publish only while
     /// the merged list has subscribers, so each lane is asked for its current rows the same
     /// way, and the answers are merged. Nothing is published and the state is not touched: a
@@ -986,6 +1074,7 @@ impl Engine {
         lanes: &BTreeMap<String, Lane>,
         reason: &str,
         cause: RefusalCause,
+        unlisted: usize,
         held: Option<&HeldLanes>,
     ) {
         let asked: Vec<(String, oneshot::Receiver<Arc<KindSnapshot>>)> = lanes
@@ -1007,6 +1096,7 @@ impl Engine {
             true,
             Some(&answers),
         );
+        let merged = with_unlisted(merged, unlisted);
         let merged = match held {
             Some(waiting) if !merged.state.is_current() => waiting.over(merged, true),
             _ => merged,
@@ -1132,15 +1222,49 @@ impl HeldLanes {
     }
 }
 
+/// Whether `state` is a lost connection, whose rows stay on show, marked stale, until it is
+/// back (`HubRegistry::keep_for_outage`).
+fn lost_connection(state: &SyncState) -> bool {
+    matches!(state, SyncState::Reconnecting { error: Some(_) })
+}
+
+/// How long a namespace-limited list waits for its lanes' rows to answer a one-off read.
+const LANE_PEEK_WAIT: Duration = Duration::from_millis(250);
+
+/// The most namespaces a namespace-limited list lists one by one. Each is a watch and a store
+/// of its own, so a scope of every namespace of a big cluster would otherwise start hundreds;
+/// past this, the list says how many it left out ([`NamespaceLimit::unlisted`]), and picking
+/// namespaces in the namespace filter lists those instead.
+pub(crate) const MAX_LANES: usize = 100;
+
+/// The namespaces of `scope` that get a lane: the first [`MAX_LANES`] by name. Also how many
+/// were left out.
+fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
+    let mut names: Vec<String> = scope.to_vec();
+    names.sort();
+    names.dedup();
+    let unlisted = names.len().saturating_sub(MAX_LANES);
+    names.truncate(MAX_LANES);
+    (names, unlisted)
+}
+
+/// `merged`, saying how many namespaces of the scope have no lane.
+fn with_unlisted(mut merged: KindSnapshot, unlisted: usize) -> KindSnapshot {
+    if unlisted > 0
+        && let Some(limit) = merged.limited_to.as_mut()
+    {
+        Arc::make_mut(limit).unlisted = unlisted;
+    }
+    merged
+}
+
 /// The lanes' latest snapshots as one list, in namespace order (lanes are keyed by namespace and
 /// each lane's rows are sorted by name, so concatenating keeps the snapshot order).
 ///
 /// Lanes whose list was refused are left out and named in the limit. The state is the least
 /// ready of the other lanes; with no lane left, the list failed, and says how to pick
 /// namespaces.
-/// How long a namespace-limited list waits for its lanes' rows to answer a one-off read.
-const LANE_PEEK_WAIT: Duration = Duration::from_millis(250);
-
+///
 /// `answers`: the lanes' rows as they answered a one-off read, used instead of their published
 /// snapshots (a lane missing from them counts by its state alone).
 fn merge_lanes(
@@ -1161,6 +1285,8 @@ fn merge_lanes(
         feed: Feed,
         /// The revision of the lane's rows merged in.
         revision: u64,
+        /// Whether the lane's snapshot only stood in for rows it let go.
+        stand_in: bool,
     }
     let views: Vec<View> = lanes
         .iter()
@@ -1169,6 +1295,11 @@ fn merge_lanes(
             let snap = match answers {
                 Some(answers) => answers.get(ns).cloned(),
                 None => with_rows.then(|| lane.rx.borrow().clone()),
+            };
+            // A lane that let its rows go counts by its state alone, and the list lacks its rows.
+            let (snap, stand_in) = match snap {
+                Some(s) if s.stand_in => (None, true),
+                other => (other, false),
             };
             let (state, feed) = match &snap {
                 Some(s) => (s.state.clone(), s.feed),
@@ -1181,6 +1312,7 @@ fn merge_lanes(
             View {
                 ns,
                 snap,
+                stand_in,
                 state,
                 feed,
                 revision,
@@ -1260,11 +1392,13 @@ fn merge_lanes(
         state,
         format,
         feed,
+        stand_in: open.iter().any(|v| v.stand_in),
         limited_to: Some(Arc::new(NamespaceLimit {
             listed: open.iter().map(|v| v.ns.clone()).collect(),
             denied: denied.iter().map(|v| v.ns.clone()).collect(),
             reason: reason.to_owned(),
             revisions: open.iter().map(|v| v.revision).collect(),
+            unlisted: 0,
         })),
         ..Default::default()
     }
@@ -1432,6 +1566,36 @@ mod tests {
 
     fn names(s: &KindSnapshot) -> Vec<&str> {
         s.rows.iter().map(|r| &*r.name).collect()
+    }
+
+    // A lane that let its rows go while nobody read the list makes the merge a stand-in, decided
+    // from the very snapshot the merge copied: the lane publishing its rows again right after
+    // the copy cannot make the merger send the merge without them. The lane counts by its
+    // recorded state meanwhile, not as loading (#143).
+    #[tokio::test]
+    async fn a_merge_copied_from_a_lane_standing_in_is_a_stand_in() {
+        let cols = columns();
+        let mut lanes = BTreeMap::new();
+        lanes.insert("a".to_owned(), lane(SyncState::Synced, &["x"], &cols, "a"));
+        lanes.insert("b".to_owned(), lane(SyncState::Synced, &["y"], &cols, "b"));
+        let b = lanes["b"].hub.clone();
+        let rows = b.latest();
+        let epoch = b.take_over(KindSnapshot {
+            stand_in: true,
+            ..KindSnapshot::empty("c".into(), KindId::pods(), SyncState::Loading)
+        });
+        b.set_state(epoch, &SyncState::Synced);
+
+        let merged = merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None);
+        // The lane publishes its rows between the copy and the merger's check.
+        assert!(b.publish(epoch, (*rows).clone()));
+        assert!(merged.stand_in, "not published");
+        assert_eq!(names(&merged), ["x"]);
+        assert_eq!(merged.state, SyncState::Synced);
+
+        let merged = merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None);
+        assert!(!merged.stand_in);
+        assert_eq!(names(&merged), ["x", "y"]);
     }
 
     // covers UP-20, UP-21
