@@ -119,6 +119,56 @@ async fn the_sidebar_lists_every_context_once_without_connecting(cx: &mut TestAp
     assert!(t.find(cx, "nav-edge").is_some());
 }
 
+// A searched file's path is copied by its own button, which then says so.
+#[gpui_kit::test]
+async fn a_searched_path_is_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first/missing.yaml");
+    let second = dir.path().join("second/missing.yaml");
+    let want = second.display().to_string();
+    let base = vec![first, second];
+    let t = open_workspace_with(cx, dir.path(), move |_, _| base).await;
+    let button = format!("copy-searched-path-{want}");
+    t.click(cx, button.clone());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(want)
+    );
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(t.label(cx, button), Some("Copied".to_owned()));
+}
+
+// Open Settings from the empty sidebar lands on the kubeconfig paths section.
+#[gpui_kit::test]
+async fn the_empty_sidebar_opens_the_paths_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = vec![dir.path().join("missing.yaml")];
+    let t = open_workspace_with(cx, dir.path(), move |_, _| base).await;
+    t.click(cx, "kubeconfig-open-settings");
+    cx.run_until_parked();
+    assert!(t.find(cx, "settings-kubeconfig-add").is_some());
+}
+
+// With contexts loaded, a configured file that is not there is still named.
+#[gpui_kit::test]
+async fn a_missing_file_is_named_next_to_loaded_contexts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("gone.yaml");
+    let shown = missing.display().to_string();
+    let t = open_workspace_with(cx, dir.path(), move |dir, servers| {
+        let loaded = dir.join("loaded.yaml");
+        std::fs::write(&loaded, kubeconfig_yaml(&[("kind-alpha", &servers.silent)])).unwrap();
+        vec![loaded, missing]
+    })
+    .await;
+    assert_eq!(
+        t.label(cx, "kubeconfig-missing-0"),
+        Some(format!("Not found: {shown}"))
+    );
+}
+
 // covers UP-02: no usable kubeconfig. The sidebar's empty state names the paths searched (and
 // which are missing) and `KUBECONFIG`; a broken file is reported by name, with the path and the
 // error's first line in its tooltip, next to the contexts of the valid ones. Nothing crashes.
@@ -152,7 +202,7 @@ async fn no_usable_kubeconfig_shows_what_was_searched(cx: &mut TestAppContext) {
     );
     assert_eq!(
         t.label(cx, ("searched-path", 0usize)),
-        Some(format!("{} (missing)", missing_path.display()))
+        Some(format!("{} (not found)", missing_path.display()))
     );
     assert!(matches!(
         t.dispatch(

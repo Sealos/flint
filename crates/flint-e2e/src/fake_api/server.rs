@@ -579,6 +579,13 @@ impl FakeApiServer {
             .position(|c| c.get("name").and_then(Value::as_str) == Some(name))
     }
 
+    /// Adds a text column to a resource's Table, as a printer column or an extension would;
+    /// rows made after it can set it (see [`FakeApiServer::new_row`]).
+    pub fn add_column(&self, gvr: &Gvr, name: &str) {
+        self.require(gvr);
+        lock(&self.inner.state).add_column(gvr, name);
+    }
+
     /// A new row with the named cells set (`&[("Ready", "1/1")]`, parsed for the column type)
     /// and every other cell at its default; the Name cell is `name`. Panics on an unknown
     /// column.
