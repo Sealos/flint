@@ -769,9 +769,9 @@ fn tab_stays_in_the_editor_after_a_dialog_closes() -> Result<()> {
     app.dispatch("detail::EditYaml", Value::Null)?;
     app.wait_for("/detail/edit", Equals("editing".into()))?;
     app.wait_for("/focus", Equals("detail_yaml".into()))?;
-    app.screenshot("up56-yaml-editor")?;
     app.press_key("tab")?;
     assert_editor_keeps_keys(&app, &exec)?;
+    app.screenshot("up51-yaml-editor")?;
     Ok(())
 }
 

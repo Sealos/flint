@@ -3479,7 +3479,8 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
 
 /// A quick measure of what one frame of a log tab costs while lines stream in fast: each frame
 /// appends 200 lines to a full 10,000-line buffer and feeds the new snapshot (the tab follows
-/// the tail), then draws. Ignored: run it with an optimized build, `--ignored --nocapture`.
+/// the tail), then forces a refresh; a sample is the
+/// snapshot update plus its draws. Ignored: run it with an optimized build, `--ignored --nocapture`.
 #[gpui_kit::test]
 #[ignore = "measurement: run with --release --ignored --nocapture"]
 async fn measure_frame_cost_with_a_fast_log_stream(cx: &mut TestAppContext) {
@@ -3504,7 +3505,9 @@ async fn measure_frame_cost_with_a_fast_log_stream(cx: &mut TestAppContext) {
     }
     times.sort();
     let (p50, p95) = (times[frames / 2], times[frames * 95 / 100]);
-    eprintln!("fast log stream: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
+    eprintln!(
+        "fast log stream: p50 {p50:?}, p95 {p95:?} per sample, update + draws (headless, {frames} frames)"
+    );
 }
 
 /// The texts a window drew, for the headline checks below.
