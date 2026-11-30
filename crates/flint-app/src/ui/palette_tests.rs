@@ -670,9 +670,9 @@ async fn the_menus_hold_the_standard_items(cx: &mut TestAppContext) {
             "Go Back",
             "Go Forward",
             "Appearance",
-            "Toggle Cluster Sidebar",
-            "Toggle Navigation Pane",
-            "Toggle Dock",
+            "Hide Cluster Sidebar",
+            "Hide Navigation Pane",
+            "Show Dock",
             "Maximize Dock"
         ]
     );

@@ -210,6 +210,9 @@ impl Workspace {
 
     /// Leaves the home screen for the view under it.
     pub(super) fn leave_home(&mut self) {
+        // Every way to the main area (a kind, an object, an overview) leaves home first, and
+        // asks to see it: a maximized dock gives it back.
+        self.dock_maximized = false;
         self.home.open = false;
         self.home.opened_over = None;
     }

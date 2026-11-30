@@ -1713,6 +1713,8 @@ impl Workspace {
 
     /// Opens `entry`'s list at the user's asking, in front of any detail in a narrow window.
     fn open_kind(&mut self, entry: &NavEntry, window: &mut Window, cx: &mut Context<Self>) {
+        // A list asked for must be seen: it gives the main area back from a maximized dock.
+        self.dock_maximized = false;
         self.list_in_front = true;
         self.show_kind(entry, true, true, window, cx);
         cx.notify();
@@ -2008,22 +2010,29 @@ impl Workspace {
         let names = model.names();
         let states = self.nav.read(cx).states();
         if self.panes.clusters_collapsed {
+            let picking = self.sets.picking();
             return sidebar
                 .when(traffic_lights > px(0.), |el| {
                     el.child(pane_title("", traffic_lights, theme))
                 })
-                .child(list.children(model.clusters.iter().map(|cluster| {
-                    let name = &cluster.info.name;
-                    let active = model.active.as_ref() == Some(name);
-                    Self::render_cluster_dot(
-                        name,
-                        names.with_real(name),
-                        Presence::of(&cluster.state, active, states),
-                        active,
-                        cursor.as_ref() == Some(name),
-                        theme,
-                    )
-                })));
+                .child(
+                    list.when_some(model.settings_error.as_ref(), |list, error| {
+                        list.child(settings_error_marker(error, theme))
+                    })
+                    .children(model.clusters.iter().map(|cluster| {
+                        let name = &cluster.info.name;
+                        let active = model.active.as_ref() == Some(name);
+                        self.render_cluster_dot(
+                            name,
+                            names.with_real(name),
+                            Presence::of(&cluster.state, active, states),
+                            (active, cursor.as_ref() == Some(name)),
+                            picking.then(|| self.sets.is_picked(name)),
+                            theme,
+                        )
+                    })),
+                )
+                .children(self.render_show_navigation(true, theme, cx));
         }
 
         let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
@@ -2146,6 +2155,7 @@ impl Workspace {
             .child(pane_title("CLUSTERS", traffic_lights, theme))
             .child(self.render_home_entry(theme, cx))
             .child(list)
+            .children(self.render_show_navigation(false, theme, cx))
             .child(self.render_sets_panel(open_members.as_ref().map(Vec::len), theme, cx))
             .child(self.render_settings_entry(theme))
             .child(pane_handle(
@@ -2155,19 +2165,64 @@ impl Workspace {
             ))
     }
 
-    /// A status marker and its click target in the collapsed sidebar.
+    /// The cue that brings a collapsed navigation pane back, at the sidebar's foot: shown only
+    /// while a cluster or set is open and the pane is hidden. A strip button when the sidebar is
+    /// collapsed too, a text row otherwise.
+    fn render_show_navigation(
+        &self,
+        compact: bool,
+        theme: &Theme,
+        cx: &App,
+    ) -> Option<impl IntoElement> {
+        (self.panes.navigation_collapsed && self.nav_shown(cx)).then(|| {
+            let hint = "Show Navigation Pane";
+            div()
+                .id("show-navigation")
+                .aria_label(hint)
+                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                .tooltip_show_delay(SHOW_DELAY)
+                .flex_none()
+                .flex()
+                .items_center()
+                .when(compact, |el| el.justify_center().w_full())
+                .mx_1p5()
+                .px_1p5()
+                .py_1()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .hover(|el| el.bg(theme.list_hover))
+                .on_click(registry::on_click(registry::ToggleNavigation))
+                .child(if compact { "»" } else { "» Show navigation" })
+                .test_support()
+        })
+    }
+
+    /// A status marker and its click target in the collapsed sidebar. Its tooltip is the row's:
+    /// the name, server and state. While clusters are being chosen for a set, a click chooses
+    /// (`picked` is whether this one is), as on the full row.
     fn render_cluster_dot(
+        &self,
         name: &str,
         label: String,
         presence: Presence<'_>,
-        active: bool,
-        ring: bool,
+        (active, ring): (bool, bool),
+        picked: Option<bool>,
         theme: &Theme,
     ) -> impl IntoElement {
+        let tip = (name.to_owned(), self.model.clone(), self.nav.clone());
+        let choose = registry::on_click(registry::TogglePickedCluster {
+            cluster: name.to_owned(),
+        });
+        let select = registry::on_click(SelectCluster {
+            cluster: name.to_owned(),
+        });
+        let picking = picked.is_some();
         div()
             .id(SharedString::from(format!("collapsed-cluster-dot-{name}")))
-            .aria_label(label.clone())
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .aria_label(label)
+            .tooltip(move |_, cx| cluster_tooltip(tip.0.clone(), &tip.1, &tip.2, cx))
             .tooltip_show_delay(SHOW_DELAY)
             .w_full()
             .h_6()
@@ -2178,12 +2233,21 @@ impl Workspace {
             .cursor_pointer()
             .rounded(theme.radius)
             .border_1()
-            .border_color(super::theme::cursor_ring(theme, ring))
-            .when(active, |el| el.bg(theme.list_active))
+            .border_color(super::theme::cursor_ring(
+                theme,
+                ring || picked == Some(true),
+            ))
+            .when(active || picked == Some(true), |el| {
+                el.bg(theme.list_active)
+            })
             .when(!active, |el| el.hover(|el| el.bg(theme.list_hover)))
-            .on_click(registry::on_click(SelectCluster {
-                cluster: name.to_owned(),
-            }))
+            .on_click(move |event: &ClickEvent, window, cx| {
+                if sets::click_chooses(picking, event.modifiers(), cx) {
+                    choose(event, window, cx);
+                } else {
+                    select(event, window, cx);
+                }
+            })
             .child(presence.marker(theme))
             .test_support()
     }
@@ -4059,6 +4123,33 @@ fn expose_dialog(context: &str, server: &str, previous: Option<&str>) -> DialogT
 
 /// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
 /// card and its tooltip: parse errors can quote the file, which may hold credentials.
+/// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
+/// message and summary in its tooltip and for assistive technology.
+fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
+    let message = "settings.toml is invalid. Until it is fixed, nothing is exposed to AI or trusted, and clusters on this machine are protected too.";
+    let summary = safe_error_summary(error);
+    let tip = format!("{message}\n{summary}");
+    div()
+        .id("settings-error")
+        .aria_label(message)
+        .aria_description(summary)
+        .w_full()
+        .h_6()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.danger)
+        .bg(theme.danger.opacity(0.1))
+        .text_color(theme.danger)
+        .child("!")
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .test_support()
+        .into_any_element()
+}
+
 fn sidebar_error(
     id: &'static str,
     message: &'static str,
@@ -4522,10 +4613,17 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
+        let panes = super::app_menus::PaneMenu {
+            clusters_collapsed: self.panes.clusters_collapsed,
+            navigation_collapsed: self.panes.navigation_collapsed,
+            dock_visible: self.dock.read(cx).is_visible(),
+            dock_maximized: self.dock_maximized,
+        };
         cx.defer(move |cx| {
             super::app_menus::update(cx, |inputs| {
                 inputs.cluster = cluster;
                 inputs.clusters = clusters;
+                inputs.panes = panes;
             })
         });
     }
@@ -4649,14 +4747,15 @@ impl Render for Workspace {
                                 .when(main_under_traffic_lights, |el| el.pt(px(HEADER_HEIGHT)))
                                 .child(self.render_main(window_width, theme, cx)),
                         )
-                        .children(resource_actions::drain_strips(
-                            || self.cluster_names(cx),
-                            theme,
-                            cx,
-                        ))
-                        .when_some(self.action_error.clone(), |el, why| {
-                            el.child(refusal_strip(why, theme))
-                        })
+                    })
+                    // Over the dock too, so a refusal or a drain is seen with the dock maximized.
+                    .children(resource_actions::drain_strips(
+                        || self.cluster_names(cx),
+                        theme,
+                        cx,
+                    ))
+                    .when_some(self.action_error.clone(), |el, why| {
+                        el.child(refusal_strip(why, theme))
                     })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(self.render_dock(window_height, main_under_traffic_lights, theme))

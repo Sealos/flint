@@ -1560,3 +1560,153 @@ async fn maximize_dock_needs_the_dock_and_resets_when_it_hides(cx: &mut TestAppC
     press(cx, &t, "secondary-j");
     assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
 }
+
+fn draw_now(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn is_shown(cx: &mut TestAppContext, t: &TestWorkspace, id: &'static str) -> bool {
+    draw_now(cx, t);
+    cx.update_window(t.window, |_, window, _| window.try_find(id).is_some())
+        .unwrap()
+}
+
+// covers UP-158: a click on a collapsed sidebar's dot selects its cluster, and while clusters
+// are being chosen for a set it chooses instead; a settings error still shows as a marker.
+#[gpui_kit::test]
+async fn the_collapsed_sidebar_keeps_selecting_choosing_and_the_settings_error(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    assert!(is_shown(cx, &t, "collapsed-cluster-dot-kind-beta"));
+    assert!(!is_shown(cx, &t, "settings-error"));
+    t.workspace.update(cx, |ws, cx| {
+        ws.model
+            .update(cx, |m, _| m.settings_error = Some("bad toml".into()));
+    });
+    assert!(is_shown(cx, &t, "settings-error"));
+
+    t.click(cx, "collapsed-cluster-dot-kind-beta");
+    cx.run_until_parked();
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.model.read(cx).active.clone()),
+        Some("kind-beta".to_owned())
+    );
+
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    t.click(cx, "collapsed-cluster-dot-kind-alpha");
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.sets.is_picked("kind-alpha"));
+        assert_eq!(ws.model.read(cx).active.as_deref(), Some("kind-beta"));
+    });
+}
+
+// covers UP-158: opening a kind shows the main area again while the dock is maximized, and a
+// refusal stays on screen over the maximized dock.
+#[gpui_kit::test]
+async fn opening_a_kind_reveals_the_main_area_from_a_maximized_dock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    let state = cx
+        .update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap();
+    assert!(state.panes.dock_maximized && state.panes.main_covered);
+
+    t.workspace
+        .update(cx, |ws, cx| ws.refuse("not now".into(), cx));
+    assert!(is_shown(cx, &t, "action-error"));
+
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "deployments"}))
+        .ok();
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "pods"}))
+        .unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+}
+
+// covers UP-158: the View menu's pane items say what they do now, the navigation one works with
+// no cluster open, and a hidden navigation leaves a way back on screen.
+#[gpui_kit::test]
+async fn pane_menu_items_follow_the_state_and_navigation_leaves_a_cue(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view_items = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.get_menus()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.name == "View")
+                .map(|m| {
+                    m.items
+                        .iter()
+                        .filter_map(|i| match i {
+                            gpui_kit::OwnedMenuItem::Action { name, .. } => Some(name.to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    };
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    draw_now(cx, &t);
+    let items = view_items(cx);
+    assert!(
+        items.contains(&"Show Navigation Pane".to_owned()),
+        "{items:?}"
+    );
+    assert!(
+        items.contains(&"Show Cluster Sidebar".to_owned()),
+        "{items:?}"
+    );
+    assert!(items.contains(&"Show Dock".to_owned()), "{items:?}");
+
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    assert!(is_shown(cx, &t, "show-navigation"));
+    t.click(cx, "show-navigation");
+    cx.run_until_parked();
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.panes.navigation_collapsed)
+    );
+    assert!(!is_shown(cx, &t, "show-navigation"));
+}
+
+// covers UP-158: hiding a maximized dock gives focus back to the window, not to nothing.
+#[gpui_kit::test]
+async fn hiding_a_maximized_dock_returns_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    press(cx, &t, "secondary-j");
+    draw_now(cx, &t);
+    let state = cx
+        .update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap();
+    assert!(!state.panes.dock_maximized);
+    assert_ne!(state.focus, Focus::None);
+}

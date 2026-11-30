@@ -1091,6 +1091,23 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 
+### UP-158 Give the list more room
+- **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or
+  View > Hide Navigation Pane), or maximize the dock (Cmd-Alt-J, or View > Maximize Dock; Ctrl instead of Cmd on
+  Linux).
+- **Then** the sidebar shrinks to a strip with one status dot per cluster: its tooltip is the row's (name, server,
+  state), a click selects the cluster, or chooses it while I am choosing clusters for a set (the dot is ringed when
+  chosen), and a settings error shows as a marker with the same message. The navigation pane takes no room, and a
+  "Show navigation" cue at the sidebar's foot brings it back. The list and detail get the freed width.
+- Collapsed panes cannot be resized; expanding restores the widths I had. Both choices are kept in `state.toml` and
+  restored at launch. The menu items read Show or Hide (Maximize or Restore) by state; the navigation one also works
+  with no cluster open.
+- A maximized dock fills the main column (not saved): opening a kind, an object, an overview or Home shows the main
+  area again, hiding the dock ends it, and a refusal or drain notice stays visible over it. The keys do nothing while
+  I type in a field, and on Linux a shell tab keeps Ctrl-Alt-B and Ctrl-Alt-J for its program.
+- The automation state reports `panes` (sidebar and navigation collapsed, dock maximized, main covered).
+- Tests: ui (`ui/workspace_tests.rs`, `ui/palette_tests.rs`), unit (`ui/registry.rs`, `workspace.rs` layout).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

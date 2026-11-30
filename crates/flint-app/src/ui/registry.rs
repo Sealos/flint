@@ -1759,6 +1759,12 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // The pane toggles are the window's, not a text field's: typing in a field never collapses a
+    // pane, whichever keys the field's own editing binds.
+    let field = Some(parse(TEXT_FIELD));
+    for keys in PANE_TOGGLE_KEYS {
+        push(&mut bindings, keys, Box::new(NoAction), &field, cx);
+    }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
     // keys are off, and these answer for it.
     for keys in ["enter", "escape"] {
@@ -4107,6 +4113,10 @@ const fn terminal_close_tab_keys(mac: bool) -> &'static [&'static str] {
 pub(in crate::ui) const TERMINAL_CLOSE_TAB: &[&str] =
     terminal_close_tab_keys(cfg!(target_os = "macos"));
 
+/// The keys of Toggle Cluster Sidebar, Toggle Navigation Pane and Maximize Dock: refused in a
+/// text field, and passed to the shell in a shell tab on Linux (see [`TERMINAL_PASSTHROUGH`]).
+const PANE_TOGGLE_KEYS: &[&str] = &["secondary-b", "secondary-alt-b", "secondary-alt-j"];
+
 /// Keys a shell tab sends to its program even where the app or gpui-component bind them: Tab
 /// (focus traversal), Esc, Return and the arrows (lists, dialogs), and Ctrl with a letter or
 /// symbol (the app's shortcuts on Linux, where they use Ctrl, and gpui-component's Ctrl-C
@@ -4169,6 +4179,9 @@ pub const TERMINAL_PASSTHROUGH: &[&str] = &[
     "alt-down",
     "alt-left",
     "alt-right",
+    // Maximize Dock and Toggle Navigation Pane on Linux (Ctrl-Alt with a letter).
+    "ctrl-alt-b",
+    "ctrl-alt-j",
 ];
 
 #[cfg(test)]
@@ -4669,5 +4682,28 @@ pub mod tests {
             ActionError::rejected::<OpenView>("no such kind").to_string(),
             "workspace::OpenView: no such kind"
         );
+    }
+}
+
+#[cfg(test)]
+mod pane_key_tests {
+    use super::{PANE_TOGGLE_KEYS, TERMINAL_PASSTHROUGH, find};
+
+    // covers UP-158: the pane toggles' Ctrl-Alt keys on Linux reach the shell in a shell tab,
+    // and the three actions bind exactly the keys the text-field guard covers.
+    #[test]
+    fn pane_toggle_keys_stay_out_of_shells_and_fields() {
+        for name in [
+            "workspace::ToggleClusterSidebar",
+            "workspace::ToggleNavigation",
+            "workspace::MaximizeDock",
+        ] {
+            for key in find(name).unwrap().keys {
+                assert!(PANE_TOGGLE_KEYS.contains(key), "{name} {key}");
+            }
+        }
+        for key in ["ctrl-alt-b", "ctrl-alt-j"] {
+            assert!(TERMINAL_PASSTHROUGH.contains(&key), "{key}");
+        }
     }
 }

@@ -265,7 +265,7 @@ impl ClusterSets {
         }
     }
 
-    fn is_picked(&self, cluster: &str) -> bool {
+    pub(super) fn is_picked(&self, cluster: &str) -> bool {
         self.picked.iter().any(|pin| pin.context == cluster)
     }
 }

@@ -409,7 +409,7 @@ impl Workspace {
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
             .when::<ToggleClusterSidebar>(|_, _| true)
-            .when::<ToggleNavigation>(Self::nav_shown)
+            .when::<ToggleNavigation>(|_, _| true)
             .when::<MaximizeDock>(|ws, cx| ws.dock.read(cx).is_visible())
             .add::<SetPaneWidth>(|_, _| true, |ws, a, _| ws.check_pane_width(a))
             .add::<ToggleNavSection>(
@@ -2080,17 +2080,14 @@ impl Workspace {
         self.set_namespace_filter(ui_state::normalize(next), cx);
     }
 
-    /// Hides or restores navigation, moving focus if the pane being hidden held it.
+    /// Hides or restores navigation (also with no cluster open, where it takes effect once one
+    /// is), moving focus if the pane being hidden held it.
     fn toggle_navigation(
         &mut self,
         _: &ToggleNavigation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.nav_shown(cx) {
-            cx.propagate();
-            return;
-        }
         self.panes.navigation_collapsed = !self.panes.navigation_collapsed;
         if self.panes.navigation_collapsed
             && self

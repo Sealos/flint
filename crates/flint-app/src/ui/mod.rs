@@ -117,8 +117,8 @@ use clusters::ClustersModel;
 use gpui_kit::component::input;
 use registry::{
     About, AppearanceDark, AppearanceLight, AppearanceSystem, GoBack, GoForward, Hide, HideOthers,
-    MaximizeDock, MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleClusterSidebar,
-    ToggleCommandPalette, ToggleDock, ToggleNavigation, ToggleResourceSwitcher, ZoomWindow,
+    MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleCommandPalette,
+    ToggleResourceSwitcher, ZoomWindow,
 };
 use ui_state::UiState;
 use workspace::Workspace;
@@ -335,7 +335,7 @@ fn all_menus(inputs: &app_menus::MenuInputs, enabled: app_menus::Enabled) -> Vec
         ]),
         app_menus::file_menu(enabled),
         edit_menu(),
-        view_menu(inputs.appearance, enabled),
+        view_menu(inputs.appearance, inputs.panes, enabled),
         app_menus::cluster_menu(inputs, enabled),
         app_menus::resource_menu(enabled),
         Menu::new("Window").items([
@@ -381,8 +381,12 @@ fn edit_menu() -> Menu {
 }
 
 /// View: the palette, navigation history, appearance and pane controls.
-fn view_menu(appearance: Appearance, enabled: app_menus::Enabled) -> Menu {
-    Menu::new("View").items([
+fn view_menu(
+    appearance: Appearance,
+    panes: app_menus::PaneMenu,
+    enabled: app_menus::Enabled,
+) -> Menu {
+    let mut items = vec![
         MenuItem::action(
             registry::label::<ToggleCommandPalette>(),
             ToggleCommandPalette,
@@ -396,11 +400,9 @@ fn view_menu(appearance: Appearance, enabled: app_menus::Enabled) -> Menu {
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
         MenuItem::separator(),
-        app_menus::item(ToggleClusterSidebar, enabled),
-        app_menus::item(ToggleNavigation, enabled),
-        app_menus::item(ToggleDock, enabled),
-        app_menus::item(MaximizeDock, enabled),
-    ])
+    ];
+    items.extend(app_menus::pane_items(panes, enabled));
+    Menu::new("View").items(items)
 }
 
 /// View > Appearance: System, Light and Dark, with a check mark on the current setting.
