@@ -11,6 +11,7 @@ pub mod alerts;
 pub mod api_error;
 mod api_path;
 mod auth_plugin;
+pub mod autoscaler_hold;
 pub mod bootstrap;
 pub mod cache;
 pub mod cluster;
