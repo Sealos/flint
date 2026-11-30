@@ -26,7 +26,7 @@ use flint_core::settings::{
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Escape, IndentInline, Input, InputState, OutdentInline};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,9 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use super::registry;
 use super::settings_draft::{Change, Field};
-use super::settings_view::{
-    NextSettingsControl, PreviousSettingsControl, Section, SettingsPage, Stop, group, ring,
-};
+use super::settings_field::field_frame;
+use super::settings_view::{Section, SettingsPage, Stop, group, ring};
 
 /// Set the lines each log tab keeps, in the Settings draft.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -397,61 +396,15 @@ fn text_input(
     theme: &Theme,
 ) -> Option<impl IntoElement + use<>> {
     let input = page.logs_paths.input(field)?;
-    let error = page.draft.rejected(&field.field()).map(|r| r.why.clone());
-    let on = page.cursor == Some(Stop::Text(field));
-    let border = if error.is_some() {
-        theme.danger
-    } else if on {
-        theme.ring
-    } else {
-        theme.background
-    };
-    let view = page.focus.clone();
-    Some(
-        v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .w(px(320.))
-                    .rounded_md()
-                    .border_2()
-                    .border_color(border)
-                    // The field's own Tab, Shift-Tab and Escape, caught before it handles
-                    // them: Tab goes on round the view, Escape leaves the field for the view.
-                    .capture_action({
-                        let view = view.clone();
-                        move |_: &IndentInline, window, cx| {
-                            view.focus(window, cx);
-                            window.dispatch_action(NextSettingsControl.boxed_clone(), cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .capture_action({
-                        let view = view.clone();
-                        move |_: &OutdentInline, window, cx| {
-                            view.focus(window, cx);
-                            window.dispatch_action(PreviousSettingsControl.boxed_clone(), cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .capture_action(move |_: &Escape, window, cx| {
-                        view.focus(window, cx);
-                        cx.stop_propagation();
-                    })
-                    .child(Input::new(input).id(field.id()).small()),
-            )
-            .when_some(error, |el, error| {
-                el.child(
-                    div()
-                        .id(error_id(field))
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .aria_label(error.clone())
-                        .child(error)
-                        .test_support(),
-                )
-            }),
-    )
+    Some(field_frame(
+        &page.focus,
+        px(320.),
+        page.cursor == Some(Stop::Text(field)),
+        page.draft.rejected(&field.field()).map(|r| r.why.clone()),
+        error_id(field),
+        Input::new(input).id(field.id()).small(),
+        theme,
+    ))
 }
 
 fn error_id(field: TextField) -> &'static str {

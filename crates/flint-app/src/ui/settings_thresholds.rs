@@ -927,6 +927,7 @@ fn number_cell(
     {
         return div()
             .w(px(width))
+            .key_context(super::settings_view::THRESHOLD_ENTRY)
             .child(
                 Input::new(&entry.input)
                     .id(SharedString::from(format!("{}-input", stop.id())))

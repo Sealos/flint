@@ -122,6 +122,33 @@ impl History {
         self.forward.iter().rev().map(|(place, _)| place)
     }
 
+    /// The places a step reaches, latest first: Go Forward's with `forward`, else Go Back's.
+    fn places_toward(&self, forward: bool) -> Box<dyn Iterator<Item = &Place> + '_> {
+        if forward {
+            Box::new(self.forward_places())
+        } else {
+            Box::new(self.places())
+        }
+    }
+
+    /// The latest place a step reaches and its filter, forgotten.
+    fn pop_toward(&mut self, forward: bool) -> Option<(Place, String)> {
+        if forward {
+            self.pop_forward()
+        } else {
+            self.pop()
+        }
+    }
+
+    /// Remembers the place a step leaves, on the stack the opposite step reaches.
+    fn push_leaving(&mut self, forward: bool, place: Place, filter: String) {
+        if forward {
+            self.push_back(place, filter);
+        } else {
+            self.push_forward(place, filter);
+        }
+    }
+
     /// Remembers that the object was opened: first in [`History::recent`], once.
     pub fn opened(&mut self, kind: KindId, namespace: Option<String>, name: String) {
         let object = (kind, namespace, name);
@@ -358,22 +385,22 @@ impl Workspace {
     /// Whether Go Back has somewhere to go: a place other than the one shown, of a kind the
     /// cluster still serves.
     pub(super) fn can_go_back(&self, cx: &App) -> bool {
-        let here = self.shown_place(cx);
-        self.cluster.is_some()
-            && self
-                .history
-                .places()
-                .any(|p| here.as_ref() != Some(p) && self.place_served(p, cx))
+        self.can_step_place(false, cx)
     }
 
     /// Whether Go Forward has somewhere to go: a place Go Back left, other than the one shown,
     /// of a kind the cluster still serves.
     pub(super) fn can_go_forward(&self, cx: &App) -> bool {
+        self.can_step_place(true, cx)
+    }
+
+    /// Whether a step (forward with `forward`, else back) has somewhere to go.
+    fn can_step_place(&self, forward: bool, cx: &App) -> bool {
         let here = self.shown_place(cx);
         self.cluster.is_some()
             && self
                 .history
-                .forward_places()
+                .places_toward(forward)
                 .any(|p| here.as_ref() != Some(p) && self.place_served(p, cx))
     }
 
@@ -420,12 +447,7 @@ impl Workspace {
             .as_ref()
             .map_or_else(String::new, |list| list.read(cx).filter_text().to_owned());
         loop {
-            let next = if forward {
-                self.history.pop_forward()
-            } else {
-                self.history.pop()
-            };
-            let Some((place, filter)) = next else {
+            let Some((place, filter)) = self.history.pop_toward(forward) else {
                 return;
             };
             if here.as_ref() == Some(&place) {
@@ -436,11 +458,7 @@ impl Workspace {
                 continue;
             }
             if let Some(leaving) = leaving {
-                if forward {
-                    self.history.push_back(leaving, here_filter);
-                } else {
-                    self.history.push_forward(leaving, here_filter);
-                }
+                self.history.push_leaving(forward, leaving, here_filter);
             }
             if place.is_overview() {
                 self.show_overview(false, window, cx);

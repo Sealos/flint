@@ -889,15 +889,16 @@ Deferred until cluster sets are scheduled (#199).
   Across Set… or Scale Across Set….
 - **Then** Flint dry-runs every member and shows one confirmation that lists each member's change or the reason it is
   left out. Protected, paused and disconnected members are left out with that reason, and nothing here unlocks a
-  cluster. The run goes one member at a time and stops at the first failure, reporting which members were done and
-  which were not.
+  cluster. The run goes one member at a time, waits for each member's rollout to finish before the next, and stops at the
+  first failure or rollout that fails or times out, reporting which members were done and which were not.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`).
 
 ### UP-101 Apply one manifest to several clusters
 - **When** I choose Apply YAML Across Set… or Delete Across Set… in a cluster set.
 - **Then** I see a server-side dry-run result per member before anything changes. A member whose review or dry run
   failed is dropped from the list by hand before the run can start. Protected, paused and disconnected members are left
-  out as above, and the run goes one member at a time and stops at the first failure.
+  out as above, and the run goes one member at a time and stops at the first failure. Apply YAML waits for each
+  member's rollout before the next; delete does not wait.
 - Tests: unit, e2e (`flint-e2e/tests/fleet_actions.rs`).
 
 ## M8: Recordings (after 1.0)
