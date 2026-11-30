@@ -815,7 +815,13 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** Flint reads the cluster through the proxy with TLS to the API server itself, so a proxy that leads to
   another server fails the handshake. Such a context is never treated as a local cluster.
 - A cluster's own `proxy-url` wins over the setting, and the setting over `HTTPS_PROXY`. A server in the setting's
-  `no_proxy` list is reached directly. A proxy that is down is never skipped, and its credentials are never shown.
+  `no_proxy` list is reached directly, and so is one `NO_PROXY` names when `HTTPS_PROXY` applies; no list exempts a
+  server from its own `proxy-url`. A proxy that is down is never skipped, and its credentials are never shown.
+- A client through a proxy keeps the read-only rule and the write gate of every other client. Trust, unlocks and AI
+  exposure hold for the route they were given on, so another proxy is another definition: a write reviewed before the
+  proxy changed is refused.
+  A port forward on the same definition and server survives the change (`manager/forwards.rs`,
+  `same_definition_on_any_route`).
 - A `socks5://` proxy gets the server's address, a `socks5h://` proxy its name. Helm releases are not read through a
   SOCKS proxy.
 - With a `settings.toml` that can't be read, a cluster without its own `proxy-url` is refused, and the settings error
