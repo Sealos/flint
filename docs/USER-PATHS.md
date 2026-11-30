@@ -434,10 +434,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ## M3: Editing and actions
 
 ### UP-50 Edit with inline validation
-- **Status:** planned (#31, After 1.0), not built yet.
 - **When** I edit an object's YAML.
-- **Then** syntax errors are underlined as I type (tree-sitter), and so are schema errors from the cluster's OpenAPI
-  schema: unknown fields, wrong types, missing required fields.
+- **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
+  cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
+  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
+  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
+  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
+  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
+  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
+  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
+  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
+  cached per cluster stay in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
@@ -816,7 +823,13 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** Flint reads the cluster through the proxy with TLS to the API server itself, so a proxy that leads to
   another server fails the handshake. Such a context is never treated as a local cluster.
 - A cluster's own `proxy-url` wins over the setting, and the setting over `HTTPS_PROXY`. A server in the setting's
-  `no_proxy` list is reached directly. A proxy that is down is never skipped, and its credentials are never shown.
+  `no_proxy` list is reached directly, and so is one `NO_PROXY` names when `HTTPS_PROXY` applies; no list exempts a
+  server from its own `proxy-url`. A proxy that is down is never skipped, and its credentials are never shown.
+- A client through a proxy keeps the read-only rule and the write gate of every other client. Trust, unlocks and AI
+  exposure hold for the route they were given on, so another proxy is another definition: a write reviewed before the
+  proxy changed is refused.
+  A port forward on the same definition and server survives the change (`manager/forwards.rs`,
+  `same_definition_on_any_route`).
 - A `socks5://` proxy gets the server's address, a `socks5h://` proxy its name. Helm releases are not read through a
   SOCKS proxy.
 - With a `settings.toml` that can't be read, a cluster without its own `proxy-url` is refused, and the settings error
@@ -908,8 +921,8 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-132 See what syncs a Secret
 
 - **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
-- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
-- Tests: unit, ui.
+- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux. The operator's owner reference decides, not its labels; a Secret with only the label shows nothing.
+- Tests: unit, ui, e2e (fake API).
 
 ### UP-133 See HPAs that cannot scale or sit at their maximum
 - **When** a HorizontalPodAutoscaler on a watched cluster cannot read its metrics or change its target's scale

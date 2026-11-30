@@ -176,6 +176,50 @@ async fn the_header_marks_an_object_a_gitops_controller_manages(cx: &mut TestApp
     assert_eq!(shown.as_deref(), Some("Argo CD: shop"));
 }
 
+// covers UP-132: a Secret an ExternalSecret syncs says so in a "Synced by" line, from its owner
+// reference only; one nothing syncs has no such line, and its values stay masked.
+#[gpui_kit::test]
+async fn a_synced_secret_shows_a_synced_by_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let secrets = KindId::new("", "secrets");
+    open_and_select(cx, &t, secrets, &[("demo", "db-creds", 0)], "db-creds").await;
+    wait_for_failed_fetch(cx, &t).await;
+    let secret = |owners: Value| {
+        fetched(
+            json!({
+                "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                "metadata": {"name": "db-creds", "namespace": "demo", "uid": "uid-db-creds",
+                             "resourceVersion": "1", "ownerReferences": owners},
+                "data": {"password": "aHVudGVyMg=="}
+            }),
+            Vec::new(),
+        )
+    };
+    show_fetched(cx, &t, secret(json!([])));
+    assert!(t.find(cx, "detail-synced-by").is_none(), "not synced");
+    show_fetched(
+        cx,
+        &t,
+        secret(
+            json!([{"apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
+                       "name": "db", "uid": "o", "controller": true}]),
+        ),
+    );
+    assert!(t.find(cx, "detail-synced-by").is_some());
+    assert!(t.find(cx, "detail-managed-by").is_none());
+    let v = view(cx, &t);
+    let shown = v.read_with(cx, |v, _| match &v.fetch {
+        Fetch::Loaded { overview, .. } => overview.managed_by.as_ref().map(ToString::to_string),
+        _ => None,
+    });
+    assert_eq!(shown.as_deref(), Some("External Secrets: demo/db"));
+    assert_eq!(
+        t.description(cx, "reveal-password").as_deref(),
+        Some("Reveal value")
+    );
+}
+
 // covers UP-23: the pane shows the object's metadata, labels, owners, conditions and events,
 // and read-only YAML without managedFields until asked. Its tabs switch with the registry, their
 // keys and clicks, and moving to another row keeps the tab.

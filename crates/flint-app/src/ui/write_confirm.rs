@@ -143,9 +143,20 @@ fn evicts_managed_text(pods: &[String]) -> String {
 }
 
 /// What a warning about a change to `target` says. A review reads the live object, so for a
-/// Secret it does not name the manager: the detail view and MCP show no annotation value of one.
+/// Secret it names only an `ExternalSecret` (an owner reference's name) and otherwise not the
+/// manager: the detail view and MCP show no annotation value of a Secret.
 pub(in crate::ui) fn warning_text(target: &WriteTarget, warning: &WriteWarning) -> String {
     match warning {
+        // The name is an owner reference's, never a value or an annotation, so it may be shown
+        // for a Secret too.
+        WriteWarning::LikelyReverted(managed)
+            if managed.manager == flint_core::gitops::Manager::ExternalSecrets =>
+        {
+            format!(
+                "Synced by {managed}. The operator may overwrite or recreate it, so this change \
+                 may be lost."
+            )
+        }
         WriteWarning::LikelyReverted(_)
             if flint_core::redact::is_secret_list(target.kind.as_str()) =>
         {
@@ -450,6 +461,12 @@ mod tests {
         title: "Apply changes to",
         ok: "Apply",
         deliberate: false,
+    };
+
+    const DELETE: Wording = Wording {
+        title: "Delete",
+        ok: "Delete",
+        deliberate: true,
     };
 
     fn target() -> WriteTarget {
@@ -928,5 +945,32 @@ mod tests {
             ..target()
         };
         assert!(warning_text(&custom, &warning).contains("marker-value"));
+    }
+
+    // covers UP-132: editing or deleting a Secret an ExternalSecret syncs warns first, naming it
+    // (an owner reference's name, not a value) and saying the operator may overwrite or recreate
+    // it, above the object's details.
+    #[test]
+    fn a_synced_secret_warns_on_edit_and_delete() {
+        let warning = WriteWarning::LikelyReverted(ManagedBy {
+            manager: Manager::ExternalSecrets,
+            name: "db-creds".to_owned(),
+            namespace: Some("demo".to_owned()),
+        });
+        let secret = WriteTarget {
+            kind: KindId::new("", "secrets"),
+            ..target()
+        };
+        for wording in [APPLY, DELETE] {
+            let text = dialog_text(&secret, wording, std::slice::from_ref(&warning), "prod").text;
+            assert!(
+                text.starts_with(
+                    "Synced by External Secrets: demo/db-creds. The operator may overwrite or \
+                     recreate it, so this change may be lost."
+                ),
+                "{text}"
+            );
+            assert!(text.contains("\n\nContext: "), "{text}");
+        }
     }
 }

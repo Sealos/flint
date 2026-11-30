@@ -2757,3 +2757,42 @@ async fn a_pause_ending_on_a_changed_definition_republishes_nothing() {
     .await
     .expect("the new definition lists again");
 }
+
+// covers UP-50: the YAML editor's schemas are read by GET alone, from the document the index
+// names, and find a wrong type in a recorded Deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_editors_schemas_are_read_by_get_alone() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, Some("demo")).await;
+    let before = server.requests().len();
+    let schemas = core
+        .handle
+        .fetch_schemas(CONTEXT, "apps/v1")
+        .await
+        .expect("the apps/v1 schemas");
+    let sent = server.requests().split_off(before);
+    // The watches run on meanwhile: only the schema's requests are compared.
+    let paths: Vec<&str> = sent
+        .iter()
+        .map(|r| r.path.as_str())
+        .filter(|path| path.starts_with("/openapi/"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["/openapi/v3", "/openapi/v3/apis/apps/v1"],
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter().all(|r| r.method == http::Method::GET),
+        "{sent:?}"
+    );
+    let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: two\n  selector: {}\n  template: {}\n";
+    let problems = flint_core::yaml_check::check(yaml, Some(&schemas));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].line, 3);
+
+    // A group the cluster does not serve: an error, and still no write.
+    let missing = core.handle.fetch_schemas(CONTEXT, "example.dev/v1").await;
+    assert!(missing.is_err());
+    assert!(server.writes().is_empty(), "{:?}", server.writes());
+}
