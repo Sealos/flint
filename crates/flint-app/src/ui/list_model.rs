@@ -185,6 +185,41 @@ pub fn measure_columns(snapshot: &KindSnapshot, rows: &[u32], now: i64) -> Vec<u
         .collect()
 }
 
+/// The widths [`measure_columns`] gave for one snapshot and namespace selection. A text filter
+/// moves neither, so a filter edit reuses them instead of measuring again.
+#[derive(Clone, Debug)]
+pub struct MeasuredWidths {
+    version: u64,
+    namespaces: Vec<String>,
+    widths: Vec<usize>,
+}
+
+/// The measured widths of `snapshot` in `namespaces`: `prior` when it was measured for the same
+/// snapshot version and selection and no restart was asked for, else whatever `measure` returns.
+/// The second value is what to keep for the next call.
+pub fn measured_widths(
+    prior: Option<&MeasuredWidths>,
+    snapshot: &KindSnapshot,
+    namespaces: &[String],
+    restart: bool,
+    measure: impl FnOnce() -> Vec<usize>,
+) -> (Vec<usize>, MeasuredWidths) {
+    if let Some(prior) = prior
+        && !restart
+        && prior.version == snapshot.version
+        && prior.namespaces == namespaces
+    {
+        return (prior.widths.clone(), prior.clone());
+    }
+    let widths = measure();
+    let kept = MeasuredWidths {
+        version: snapshot.version,
+        namespaces: namespaces.to_vec(),
+        widths: widths.clone(),
+    };
+    (widths, kept)
+}
+
 /// Whether `row` draws a GitOps marker. A Secret list draws none.
 pub fn shows_marker(row: &flint_core::Row, secret_list: bool) -> bool {
     !secret_list && row.managed_by().is_some()
