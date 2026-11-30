@@ -9,7 +9,9 @@
 //! keep_watching tests check that an unattended run's stdin is empty. Each test prints what it
 //! observed, for the ADR, and asserts only what must hold: no unattended run prompts, a failure
 //! in the background stops that cluster alone with no retry, and selecting it is what runs it
-//! again.
+//! again. Unattended runs queue (follow-ups 1 and 3): no run meets another run of the same
+//! program, at most two go at once, and one still running at its 20 s deadline ends with a
+//! sign-in that may need a browser, while one still waiting for its turn is tried again.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -18,7 +20,7 @@ use std::time::Duration;
 
 use flint_core::Settings;
 use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
-use flint_core::keep_watching::KeepWatching;
+use flint_core::keep_watching::{BACKGROUND_SIGN_IN_DEADLINE, KeepWatching};
 use flint_core::settings::ClusterPin;
 use flint_e2e::fake_api::{FakeApiServer, Gvr, WatchStep};
 
@@ -40,20 +42,32 @@ const RUN_TIME: &str = "0.3";
 const QUIET: Duration = Duration::from_secs(2);
 
 /// The plugin shared by every cluster: `plugin.sh <cluster>`. It fails while `fail-<cluster>`
-/// exists, as a refresh does once the cloud session behind it has ended.
+/// exists, as a refresh does once the cloud session behind it has ended, and waits for a person
+/// who never comes while `hang-<cluster>` exists, as a browser sign-in does. Every run of any
+/// copy of it marks itself in `running/` while it runs, and notes how many runs it found there.
+/// Each copy has a cache lock of its own, next to it, as each program has its own cache.
 fn plugin(dir: &Path) -> (PathBuf, PathBuf) {
     let log = dir.join("plugin-log");
     let script = dir.join("plugin.sh");
+    std::fs::create_dir(dir.join("running")).unwrap();
     let text = format!(
         r#"#!/bin/sh
 dir='{dir}'
 log='{log}'
 if [ -t 0 ]; then tty=tty; else tty=no-tty; fi
 case "$KUBERNETES_EXEC_INFO" in *'"interactive":true'*) interactive=yes ;; *) interactive=no ;; esac
-if mkdir "$dir/cache.lock" 2>/dev/null; then held=1; lock=free; else held=0; lock=contended; fi
-echo "run $1 $tty interactive=$interactive lock=$lock" >> "$log"
+if [ -e "$dir/hang-$1" ]; then
+  echo "run $1 $tty interactive=$interactive lock=none at-once=0 hang" >> "$log"
+  sleep 600 &
+  wait
+fi
+touch "$dir/running/$1.$$"
+at_once=$(ls "$dir/running" | wc -l | tr -d ' ')
+if mkdir "$0.lock" 2>/dev/null; then held=1; lock=free; else held=0; lock=contended; fi
+echo "run $1 $tty interactive=$interactive lock=$lock at-once=$at_once" >> "$log"
 sleep {RUN_TIME}
-[ "$held" = 1 ] && rmdir "$dir/cache.lock"
+[ "$held" = 1 ] && rmdir "$0.lock"
+rm -f "$dir/running/$1.$$"
 if [ -e "$dir/fail-$1" ]; then
   echo "fail $1" >> "$log"
   echo "the session behind $1 has ended: sign in again" >&2
@@ -86,6 +100,8 @@ struct Measured {
     contended: usize,
     with_tty: usize,
     interactive: usize,
+    /// The most runs of any copy of the plugin going at once.
+    at_once: usize,
 }
 
 fn measure(log: &Path) -> Measured {
@@ -102,6 +118,12 @@ fn measure(log: &Path) -> Measured {
         measured.contended += usize::from(line.contains("lock=contended"));
         measured.with_tty += usize::from(line.contains(" tty "));
         measured.interactive += usize::from(line.contains("interactive=yes"));
+        let at_once = line
+            .split(' ')
+            .find_map(|word| word.strip_prefix("at-once="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default();
+        measured.at_once = measured.at_once.max(at_once);
     }
     measured
 }
@@ -119,8 +141,22 @@ struct Fixture {
     log: PathBuf,
 }
 
+/// Which program each plugin cluster runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Programs {
+    /// One program for all, as one cloud's binary serves all of its contexts.
+    Shared,
+    /// A copy of its own for each: different programs, which do not wait for each other.
+    OwnEach,
+}
+
 /// A core on `home` (static token) with `c1`..`c4` signing in through the shared plugin.
 async fn fixture() -> Fixture {
+    fixture_with(Programs::Shared).await
+}
+
+/// [`fixture`], with `programs` deciding which program each plugin cluster runs.
+async fn fixture_with(programs: Programs) -> Fixture {
     let home = FakeApiServer::start().await.unwrap();
     let mut servers = Vec::new();
     for _ in CLUSTERS {
@@ -130,10 +166,18 @@ async fn fixture() -> Fixture {
     let (script, log) = plugin(dir.path());
     let mut merged = serde_json::to_value(home.kubeconfig_named("home", Some("demo"))).unwrap();
     for (name, server) in CLUSTERS.iter().zip(&servers) {
+        let command = match programs {
+            Programs::Shared => script.clone(),
+            Programs::OwnEach => {
+                let copy = dir.path().join(format!("plugin-{name}.sh"));
+                std::fs::copy(&script, &copy).unwrap();
+                copy
+            }
+        };
         let mut one = serde_json::to_value(server.kubeconfig_named(name, Some("demo"))).unwrap();
         one["users"][0]["user"] = serde_json::json!({ "exec": {
             "apiVersion": "client.authentication.k8s.io/v1",
-            "command": script.to_str().unwrap(),
+            "command": command.to_str().unwrap(),
             "args": [name],
             "interactiveMode": "IfAvailable",
         }});
@@ -178,6 +222,20 @@ impl Fixture {
     /// Keep watching and the background sign-in toggle, one cluster at a time, as each takes a
     /// click of its own. Returns once each has signed in and its feed holds a Pods watch.
     async fn keep_watching(&self, clusters: &[&str]) {
+        self.turn_on(clusters).await;
+        for cluster in clusters {
+            self.until_status(cluster, KeepWatching::Watching).await;
+            self.until_runs(cluster, 1).await;
+            self.server(cluster)
+                .wait_for_watches(&Gvr::core("pods"), 1, WAIT)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Keep watching and the background sign-in toggle of each of `clusters`, without waiting
+    /// for their sign-ins.
+    async fn turn_on(&self, clusters: &[&str]) {
         for cluster in clusters {
             let definition = self.core.handle.keep_watching().await[*cluster].definition;
             self.core.handle.send(Command::SetKeepWatching {
@@ -204,14 +262,11 @@ impl Fixture {
                 .handle
                 .send(Command::ApproveKeepWatching(offer.approve()));
         }
-        for cluster in clusters {
-            self.until_status(cluster, KeepWatching::Watching).await;
-            self.until_runs(cluster, 1).await;
-            self.server(cluster)
-                .wait_for_watches(&Gvr::core("pods"), 1, WAIT)
-                .await
-                .unwrap();
-        }
+    }
+
+    /// Whether `cluster` needs a sign-in because its background sign-in ran out of time.
+    async fn may_need_browser(&self, cluster: &str) -> bool {
+        self.core.handle.keep_watching().await[cluster].may_need_browser
     }
 
     /// Ends the open Pods watch of each of `clusters`, as a server's timeout does: the feed
@@ -254,10 +309,13 @@ impl Fixture {
     }
 }
 
-/// No unattended run prompts: no terminal, `interactive: false`.
+/// No unattended run prompts (no terminal, `interactive: false`), none met another run of the
+/// same program at its shared cache, and at most two went at once.
 fn assert_unattended(measured: &Measured) {
     assert_eq!(measured.with_tty, 0, "{measured:?}");
     assert_eq!(measured.interactive, 0, "{measured:?}");
+    assert_eq!(measured.contended, 0, "a run met another: {measured:?}");
+    assert!(measured.at_once <= 2, "{measured:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -268,6 +326,9 @@ async fn four_watched_clusters_refresh_their_tokens_in_the_background() {
     for cluster in CLUSTERS {
         assert_eq!(started.runs_of(cluster), 1, "no refresh yet: {started:?}");
     }
+    // At launch the four sign-ins of one program took turns.
+    assert_unattended(&started);
+    assert_eq!(started.at_once, 1, "{started:?}");
     tokio::time::sleep(PAST_DUE).await;
     // All four watches end at once, as after a network change: each feed watches again. A
     // usage poll may refresh a token first; either way each cluster refreshes once.
@@ -371,4 +432,101 @@ async fn a_set_of_watched_clusters_signs_in_once_per_connection() {
         switched.runs, in_set.runs,
         "a switch to a member signs nothing in"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_of_different_programs_go_at_most_two_at_once() {
+    let f = fixture_with(Programs::OwnEach).await;
+    f.keep_watching(&CLUSTERS).await;
+    let started = measure(&f.log);
+    tokio::time::sleep(PAST_DUE).await;
+    // A network change: every feed asks for a token at once.
+    f.end_watches(&CLUSTERS);
+    for cluster in CLUSTERS {
+        f.until_runs(cluster, 2).await;
+    }
+    tokio::time::sleep(QUIET).await;
+    let refreshed = measure(&f.log);
+    eprintln!("several_logins: own programs, signed in {started:?}\nrefreshed {refreshed:?}");
+    assert_unattended(&refreshed);
+    for cluster in CLUSTERS {
+        assert_eq!(f.status(cluster).await, KeepWatching::Watching);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue() {
+    let f = fixture().await;
+    // c1 and c2 wait for a browser sign-in nobody does; c3 queues behind them.
+    for cluster in ["c1", "c2"] {
+        std::fs::write(f.dir.join(format!("hang-{cluster}")), "").unwrap();
+    }
+    let asked = tokio::time::Instant::now();
+    f.turn_on(&["c1", "c2", "c3"]).await;
+    f.until_runs("c1", 1).await;
+    // c2 and c3 wait for their turns behind c1.
+    until_queue(&f, |(running, waiting)| running == 1 && waiting == 2).await;
+    // c3's sign-in is turned off while it waits: it leaves the queue and never runs.
+    f.core
+        .handle
+        .send(Command::RevokeBackgroundSignIn("c3".to_owned()));
+    tokio::time::timeout(WAIT, async {
+        while f.status("c3").await == KeepWatching::Watching {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turning the sign-in off stops the watch");
+    until_queue(&f, |(_, waiting)| waiting <= 1).await;
+
+    // c2 waited behind c1 for c1's whole run: its queued time counts, so it ends by its own
+    // deadline from when it asked, not a whole deadline after its wait.
+    f.until_status("c1", KeepWatching::SignInNeeded).await;
+    until_queue(&f, |counts| counts == (0, 0)).await;
+    let ended = asked.elapsed();
+    tokio::time::sleep(QUIET).await;
+    let measured = measure(&f.log);
+    eprintln!("several_logins: out of time after {ended:?}: {measured:?}");
+    assert!(ended >= BACKGROUND_SIGN_IN_DEADLINE, "{ended:?}");
+    assert!(
+        ended < BACKGROUND_SIGN_IN_DEADLINE + Duration::from_secs(8),
+        "the queued sign-in had a deadline of its own after its wait: {ended:?}"
+    );
+    assert_unattended(&measured);
+    assert_eq!(measured.runs_of("c1"), 1, "{measured:?}");
+    assert_eq!(
+        measured.runs_of("c3"),
+        0,
+        "an ended sign-in never runs: {measured:?}"
+    );
+    assert!(f.may_need_browser("c1").await);
+    // c2's turn came as c1 ended, close to c2's own deadline: started before it, c2 ran out of
+    // time and may need a browser; still waiting at it, c2 never ran, so it says nothing of a
+    // browser and is tried again rather than stopped.
+    if measured.runs_of("c2") == 1 {
+        f.until_status("c2", KeepWatching::SignInNeeded).await;
+        assert!(f.may_need_browser("c2").await);
+    } else {
+        assert_eq!(measured.runs_of("c2"), 0, "{measured:?}");
+        assert_eq!(f.status("c2").await, KeepWatching::Watching);
+        assert!(!f.may_need_browser("c2").await);
+    }
+    assert_ne!(f.status("c3").await, KeepWatching::SignInNeeded);
+    assert!(!f.may_need_browser("c3").await);
+}
+
+/// Waits until the app's queue of unattended runs (running, waiting) is as `wanted` says.
+async fn until_queue(f: &Fixture, wanted: impl Fn((usize, usize)) -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !wanted(f.core.handle.plugin_queue_for_tests()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the queue never got there: {:?}",
+            f.core.handle.plugin_queue_for_tests()
+        )
+    });
 }

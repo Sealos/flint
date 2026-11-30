@@ -289,6 +289,9 @@ pub(super) struct KeepWatch {
     feeds: HashMap<ClusterId, KeptFeed>,
     /// Stopped after a failure, until the person acts.
     stopped: HashMap<ClusterId, Option<u64>>,
+    /// Of those stopped, the ones whose unattended sign-in was ended at its deadline: it may need
+    /// a browser.
+    out_of_time: HashSet<ClusterId>,
     /// Agreement to run a plugin, for the running app only. Nothing restores an entry removed
     /// from here but a new approval.
     consents: HashMap<ClusterId, Arc<PluginConsent>>,
@@ -320,6 +323,7 @@ impl Default for KeepWatch {
         KeepWatch {
             feeds: HashMap::new(),
             stopped: HashMap::new(),
+            out_of_time: HashSet::new(),
             consents: HashMap::new(),
             offers: HashMap::new(),
             view_key: ViewKey::new(),
@@ -546,7 +550,11 @@ impl ClusterManager {
     /// again until the person acts.
     pub(super) fn member_signed_out(&mut self, id: &str) {
         if self.keep_watching(id) && self.member_consent(id).is_some() {
-            self.stop_kept(id);
+            // The member's current access, whose run just failed.
+            let out_of_time = self
+                .cluster(id)
+                .is_some_and(|slot| slot.access.unattended() && slot.access.ran_out_of_time());
+            self.stop_kept(id, out_of_time);
         }
     }
 
@@ -912,7 +920,8 @@ impl ClusterManager {
         }
     }
 
-    /// A background connection finished. A plugin's cluster never retries by itself.
+    /// A background connection finished. A plugin's cluster never retries by itself, unless its
+    /// sign-in only waited behind others' until its deadline: its plugin never ran.
     pub(super) fn kept_connected(
         &mut self,
         id: &str,
@@ -969,8 +978,14 @@ impl ClusterManager {
                 );
                 kept.feed = Some(feed);
             }
-            Err(sign_in) if !kept.interrupted && (sign_in || kept.runs_plugin) => {
-                self.stop_kept(id);
+            // A sign-in that only waited behind others ran nothing: it is tried again below.
+            Err(sign_in)
+                if !kept.interrupted
+                    && !kept.access.waited_out()
+                    && (sign_in || kept.runs_plugin) =>
+            {
+                let out_of_time = kept.access.ran_out_of_time();
+                self.stop_kept(id, out_of_time);
             }
             Err(_) => {
                 self.keep.feeds.remove(id);
@@ -1002,15 +1017,27 @@ impl ClusterManager {
         if self.kept_feed_handed_over(id) {
             self.keep.feeds.remove(id);
         } else {
-            self.stop_kept(id);
+            let out_of_time = self
+                .keep
+                .feeds
+                .get(id)
+                .is_some_and(|kept| kept.access.ran_out_of_time());
+            self.stop_kept(id, out_of_time);
         }
     }
 
     /// Stops `id` until the person acts, keeping its last values in memory, marked with their age.
-    fn stop_kept(&mut self, id: &str) {
+    /// `out_of_time`: the access that failed ran out of time in a background sign-in, read from
+    /// that access alone, so an older one's says nothing of this failure.
+    fn stop_kept(&mut self, id: &str, out_of_time: bool) {
         self.telemetry.hold(id);
         let fingerprint = self.cluster(id).and_then(|slot| slot.fingerprint);
         self.keep.stopped.insert(id.to_owned(), fingerprint);
+        if out_of_time {
+            self.keep.out_of_time.insert(id.to_owned());
+        } else {
+            self.keep.out_of_time.remove(id);
+        }
         self.keep.feeds.remove(id);
         self.drop_stale_warm_lists(id);
     }
@@ -1291,8 +1318,11 @@ impl ClusterManager {
                         )
                     }
                 };
+                let status = self.keep_status(&id);
                 let view = KeepWatchView {
-                    status: self.keep_status(&id),
+                    status,
+                    may_need_browser: status == KeepWatching::SignInNeeded
+                        && self.keep.out_of_time.contains(&id),
                     sign_in,
                     command,
                     shown_sign_in,
