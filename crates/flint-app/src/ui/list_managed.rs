@@ -81,6 +81,7 @@ mod tests {
             namespace: None,
             resource_version: "1".into(),
             generation: None,
+            controller_owner: None,
             created: Some(0),
             labels,
             cells: Box::new([Cell::Name]),

@@ -56,9 +56,10 @@ use super::super::registry::{
     SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
     SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
     ToggleErrorsOnly, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
-    ToggleNamespace, ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
-    ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
-    ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    ToggleNamespace, ToggleNavSection, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
+    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -425,6 +426,11 @@ impl Workspace {
             })
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
+            .when::<ToggleOldRevisions>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).has_old_revision_toggle())
+            })
             .when::<ToggleProblemsOnly>(|ws, cx| {
                 ws.list
                     .as_ref()

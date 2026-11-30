@@ -1721,6 +1721,7 @@ impl Workspace {
                 .list_sort(&cluster, entry.id.as_str())
                 .cloned(),
             widths: self.ui_state.list_widths(&cluster, entry.id.as_str()),
+            show_old_revisions: self.ui_state.show_old_revisions(&cluster),
         };
         let list = cx.new(|cx| {
             ResourceList::new(
@@ -1761,23 +1762,33 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ListEvent::Selected(None) => {
+            ListEvent::Selected(None) | ListEvent::OldRevisionHidden => {
+                let revision_hidden = matches!(event, ListEvent::OldRevisionHidden);
                 if self.unapplied_edit(cx).is_some() {
                     if list.update(cx, |list, cx| list.undo_selection(cx)) {
-                        let list = list.clone();
-                        self.asks_before_leaving(window, cx, move |_, _, cx| {
-                            list.update(cx, |list, cx| list.clear_selection(cx));
-                        });
+                        if !revision_hidden {
+                            let list = list.clone();
+                            self.asks_before_leaving(window, cx, move |_, _, cx| {
+                                list.update(cx, |list, cx| list.clear_selection(cx));
+                            });
+                        }
+                    } else {
+                        self.drop_pane_unless_edited(cx);
                     }
                     return;
                 }
                 self.menu_row_pending = false;
                 self.clear_action_error(cx);
+                let detail_focused = self.detail.as_ref().is_some_and(|detail| {
+                    detail.read(cx).focus_handle().contains_focused(window, cx)
+                });
                 self.detail = None;
                 self._detail_subscriptions.clear();
                 self.close_changed_confirmations(window, cx);
                 let focus = list.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
+                if !revision_hidden || detail_focused || focus.is_focused(window) {
+                    window.focus(&focus, cx);
+                }
                 // The closed pane's YAML, if it had focus.
                 release_unfocused_input(window, cx);
             }
@@ -1796,6 +1807,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|d| *d.read(cx).object() == object)
                 {
+                    self.held_edit = None;
                     return;
                 }
                 if self.unapplied_edit(cx).is_some() {
@@ -1834,6 +1846,7 @@ impl Workspace {
                     }
                     detail
                 });
+                list.update(cx, |list, _| list.track_revision_detail(&detail));
                 self._detail_subscriptions =
                     vec![
                         Self::close_confirmations_on_change(&detail, window, cx),
@@ -1864,6 +1877,12 @@ impl Workspace {
                 let save =
                     self.ui_state
                         .set_list_sort(list.cluster(), list.kind().as_str(), sort.clone());
+                self.persist(save, cx);
+            }
+            ListEvent::ShowOldRevisionsChanged(show) => {
+                let save = self
+                    .ui_state
+                    .set_show_old_revisions(list.read(cx).cluster(), *show);
                 self.persist(save, cx);
             }
             ListEvent::WidthsChanged(widths) => {
