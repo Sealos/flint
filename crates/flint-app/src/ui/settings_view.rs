@@ -767,7 +767,7 @@ fn footer(page: &SettingsPage, invalid: bool, theme: &Theme) -> impl IntoElement
     // A threshold still being typed is entered by Save and dropped by Revert.
     let typing = page.thresholds.entry.is_some();
     // Revert also drops what is typed in the proxy fields.
-    let proxy_typed = page.network.is_typed();
+    let proxy_typed = page.network.is_unapplied();
     let saving = page.saving.is_some();
     let (note, color): (SharedString, Hsla) = match &page.save_note {
         _ if saving => ("Saving…".into(), theme.muted_foreground),
