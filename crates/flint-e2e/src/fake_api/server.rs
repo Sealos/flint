@@ -133,6 +133,10 @@ pub struct RequestRecord {
     /// The raw query string.
     pub query: String,
     pub verb: Verb,
+    /// The `Accept` header, empty when there was none. The server answers metadata-only
+    /// requests (`as=PartialObjectMetadataList`) with whole objects, as one that ignores the
+    /// header would, so a test can tell what the client asked for from what it parsed.
+    pub accept: String,
     /// `None` when the connection was dropped instead of answered.
     pub status: Option<u16>,
     /// The connection it came on: connections are numbered from 1, in the order the server
@@ -922,6 +926,7 @@ async fn handle(
         path: req.uri().path().to_owned(),
         query: req.uri().query().unwrap_or("").to_owned(),
         verb,
+        accept: accept.clone(),
         status: None,
         connection,
     };
@@ -949,6 +954,7 @@ async fn handle(
             return Err(io::Error::other("fault: connection dropped"));
         }
         Some(Effect::EndlessError) => forwards::endless_error(),
+        Some(Effect::Body(text)) => full(200, "application/json", text),
         Some(Effect::RefuseUpgrade) => execs::refused_upgrade(),
         Some(Effect::Forbidden) => error(&ApiError::new(
             403,
