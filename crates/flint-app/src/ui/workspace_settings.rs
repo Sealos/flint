@@ -678,7 +678,12 @@ impl Workspace {
             };
             confirm::open(window, cx, text, move |window, cx| {
                 let then = then.clone();
-                let _ = workspace.update(cx, |ws, cx| ws.revert_settings(cx));
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.revert_settings(cx);
+                    // An Apply under way keeps what was typed through a revert; Discard drops it
+                    // too, or the quit or close would ask again.
+                    ws.discard_network_fields();
+                });
                 then(window, cx);
             });
             return true;

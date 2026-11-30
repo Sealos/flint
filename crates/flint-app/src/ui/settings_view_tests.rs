@@ -514,6 +514,38 @@ async fn quit_and_close_ask_about_an_unapplied_proxy(cx: &mut TestAppContext) {
     assert!(!state(cx, &t).settings.network.typed);
 }
 
+// A proxy typed and applied, quit before the core answers: Discard drops the typed proxy, so the
+// quit goes on instead of asking again.
+#[gpui_kit::test]
+async fn discard_at_quit_during_an_apply_does_not_ask_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_settings(cx, dir.path()).await;
+    t.dispatch(
+        cx,
+        "settings::ShowSettingsSection",
+        json!({ "section": "network" }),
+    )
+    .unwrap();
+    t.dispatch(
+        cx,
+        "settings::EditProxyUrl",
+        json!({ "url": "http://127.0.0.1:9" }),
+    )
+    .unwrap();
+    t.workspace.update(cx, |ws, _| ws.set_network_applying());
+    assert!(state(cx, &t).settings.network.typed);
+
+    t.press_key_of(cx, "flint::Quit");
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        cx.try_global::<Quits>().is_some_and(|q| q.0 == 1)
+    })
+    .await;
+    assert!(!state(cx, &t).settings.network.typed);
+    assert!(!t.has_confirmation(cx), "the question does not open again");
+}
+
 // covers UP-126: Save in the quit question writes the draft, then quits.
 #[gpui_kit::test]
 async fn quit_with_a_draft_saves_then_quits(cx: &mut TestAppContext) {

@@ -131,6 +131,12 @@ impl Workspace {
         self.settings_page.network.progress.clone()
     }
 
+    /// Marks an Apply as sent and not answered, as a slow core leaves it.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_network_applying(&mut self) {
+        self.settings_page.network.progress = Some(Progress::Applying);
+    }
+
     /// The text in `stop`'s input.
     fn network_text(&self, stop: NetworkStop, cx: &App) -> String {
         self.settings_page
