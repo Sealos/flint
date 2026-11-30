@@ -53,7 +53,7 @@ use super::super::registry::{
     ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
     SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
     SelectText, SetDockHeight, SetLogContext, SetLogRange, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
+    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels,
     ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
     TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
@@ -393,6 +393,11 @@ impl Workspace {
             .when::<SelectLast>(view_open!(list_wide))
             .when::<CloseDetail>(view_open!(list_wide))
             .when::<OpenSelectedRow>(view_open!(list_wide))
+            .when::<ShowRowMenu>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).can_show_row_menu())
+            })
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
             .when::<ToggleProblemsOnly>(|ws, cx| {
@@ -467,19 +472,22 @@ impl Workspace {
             // A pod or a workload's pods not known yet: Shell waits for them.
             .when::<OpenShell>(|ws, cx| {
                 ws.sessions_open_here(cx)
-                    && detail(ws, cx).is_some_and(|d| d.shell_check::<OpenShell>(None).is_ok())
+                    && detail(ws, cx)
+                        .is_some_and(|d| d.shell_check::<OpenShell>(None, None).is_ok())
             })
             .add::<OpenContainerShell>(
                 |ws, cx| {
                     // Another container may take a shell while the default one is not running.
                     ws.sessions_open_here(cx)
                         && detail(ws, cx).is_some_and(|d| {
-                            d.shell_check::<OpenContainerShell>(None).is_ok()
+                            d.shell_check::<OpenContainerShell>(None, None).is_ok()
                                 || d.shell_picker().is_some()
                         })
                 },
                 |ws, a, cx| match detail(ws, cx) {
-                    Some(d) => d.shell_check::<OpenContainerShell>(Some(&a.container)),
+                    Some(d) => {
+                        d.shell_check::<OpenContainerShell>(Some(&a.container), a.pod.as_deref())
+                    }
                     None => Err(ActionError::unavailable::<OpenContainerShell>()),
                 },
             )

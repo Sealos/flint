@@ -803,7 +803,15 @@ fn manifest(replicas: u32) -> FleetAction {
 // and creating it where it does not, then applied on each in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_is_dry_run_per_cluster_then_creates_or_replaces_on_each() {
-    let fleet = Fleet::start_creating(&[]).await;
+    let fleet = Fleet::start_with(
+        &[],
+        Options {
+            accept_creates: true,
+            rollouts: Rollouts::Started,
+            ..Options::default()
+        },
+    )
+    .await;
     let c = fleet.server("c");
     assert!(c.remove_object(&deployments(), Some("demo"), NAME));
 
@@ -824,8 +832,70 @@ async fn an_apply_is_dry_run_per_cluster_then_creates_or_replaces_on_each() {
     }
     assert!(c.object(&deployments(), Some("demo"), NAME).is_none());
 
-    let report = fleet.run(preview).await;
-    assert_eq!(statuses(&report), [const { FleetStatus::Done }; 3]);
+    let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
+    for (index, name) in NAMES.iter().enumerate() {
+        until_waiting(&mut heard, name).await;
+        let server = fleet.server(name);
+        if index == 0 {
+            // The reads of the object since the replacement.
+            let reads = || {
+                server
+                    .arrivals()
+                    .into_iter()
+                    .skip_while(|r| r.method != http::Method::PUT || r.parsed_query().dry_run)
+                    .filter(|r| r.verb == Verb::Get && r.path.ends_with("/deployments/web"))
+                    .count()
+            };
+            let polled = |count: usize| async move {
+                while reads() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            // A second read after the replacement proves the wait saw the unobserved change.
+            tokio::select! {
+                result = heard.recv() => panic!("the run advanced before a rolled out: {result:?}"),
+                result = tokio::time::timeout(WAIT, polled(2)) => result.expect("a's rollout is polled"),
+            }
+            // Healthy, but for the generation before the write: not this change rolling out.
+            let mut previous = live(server);
+            let generation = previous["metadata"]["generation"].as_i64().unwrap();
+            previous["status"] = json!({
+                "observedGeneration": generation - 1,
+                "replicas": 4, "updatedReplicas": 4, "availableReplicas": 4,
+                "conditions": [{"type": "Progressing", "status": "True",
+                    "reason": "NewReplicaSetAvailable"}],
+            });
+            server.set_object(&deployments(), previous);
+            let after = reads();
+            tokio::select! {
+                result = heard.recv() => panic!("the run advanced on an earlier generation: {result:?}"),
+                result = tokio::time::timeout(WAIT, polled(after + 2)) => result.expect("a's rollout is polled"),
+            }
+            // Observed, with most of its replicas still unavailable: not rolled out either.
+            let mut observed = live(server);
+            observed["status"] = json!({
+                "observedGeneration": observed["metadata"]["generation"].clone(),
+                "replicas": 4, "updatedReplicas": 4, "availableReplicas": 1,
+            });
+            server.set_object(&deployments(), observed);
+            let after = reads();
+            tokio::select! {
+                result = heard.recv() => panic!("the run advanced on observation alone: {result:?}"),
+                result = tokio::time::timeout(WAIT, polled(after + 2)) => result.expect("a's rollout is polled"),
+            }
+        }
+        assert_eq!(stored_writes(server), 1);
+        for later in &NAMES[index + 1..] {
+            assert_eq!(
+                real_writes(fleet.server(later)),
+                0,
+                "before {name} rolls out"
+            );
+        }
+        server.finish_rollout(&deployments(), Some("demo"), NAME);
+    }
+    let report = run.await.unwrap();
+    assert_eq!(ends(&report), [const { FleetStatus::RolledOut }; 3]);
     for (index, server) in fleet.servers.iter().enumerate() {
         let object = live(server);
         assert_eq!(object["spec"]["replicas"], 4);
@@ -1255,6 +1325,112 @@ const STALLED: &str = "ReplicaSet \"web-7d4b9c\" has timed out progressing.";
 
 fn ends(report: &FleetReport) -> Vec<FleetStatus> {
     report.results.iter().map(|r| r.status.clone()).collect()
+}
+
+/// A fleet of `kind` objects in place of the Deployments, on servers that finish a rollout at
+/// once, with `on_delete`'s members updated `OnDelete` and the others rolling.
+async fn workloads(kind: &str, plural: &str, on_delete: &[&str]) -> (Fleet, Gvr) {
+    let fleet = Fleet::start_with(&[], finished()).await;
+    let gvr = Gvr::new("apps", "v1", plural);
+    for (index, (name, server)) in NAMES.iter().zip(&fleet.servers).enumerate() {
+        assert!(server.remove_object(&deployments(), Some("demo"), NAME));
+        let mut object = deployment(&format!("uid-{index}"), 2);
+        object["kind"] = json!(kind);
+        object["metadata"]["generation"] = json!(1);
+        let strategy = if on_delete.contains(name) {
+            "OnDelete"
+        } else {
+            "RollingUpdate"
+        };
+        object["spec"]["updateStrategy"] = json!({"type": strategy});
+        server.set_object(&gvr, object);
+    }
+    (fleet, gvr)
+}
+
+fn restart_plan(fleet: &Fleet, plural: &str) -> FleetPlan {
+    let object = FleetObject {
+        kind: KindId::new("apps", plural),
+        ..object()
+    };
+    FleetPlan::new(FleetAction::RolloutRestart, object, fleet.members.clone())
+        .unwrap()
+        .with_rollout_timeout(WAIT)
+}
+
+const WORKLOADS: [(&str, &str); 2] = [("StatefulSet", "statefulsets"), ("DaemonSet", "daemonsets")];
+
+// covers #892: a restart would be accepted on a workload updated OnDelete and replace no pod, so
+// its preview refuses that member and nothing is sent to it; left out, the others run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_on_delete_restart_is_refused_in_the_preview() {
+    for (kind, plural) in WORKLOADS {
+        let (fleet, _) = workloads(kind, plural, &["b"]).await;
+        let mut preview = fleet
+            .core
+            .handle
+            .preview_fleet(restart_plan(&fleet, plural))
+            .await;
+        assert_eq!(preview.unresolved(), ["b"], "{kind}");
+        let refusal = preview.entries()[1].refusal().map(ToString::to_string);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("its pods change only when deleted")),
+            "{kind}: {refusal:?}"
+        );
+        assert!(!preview.is_ready());
+        assert_eq!(
+            all_writes(fleet.server("b")),
+            0,
+            "{kind}: not even a dry run"
+        );
+
+        assert_eq!(preview.drop_refused(), ["b"]);
+        let report = fleet.run(preview).await;
+        assert_eq!(
+            ends(&report),
+            [
+                FleetStatus::RolledOut,
+                FleetStatus::Skipped(FleetSkip::Dropped),
+                FleetStatus::RolledOut,
+            ],
+            "{kind}"
+        );
+        assert_eq!(all_writes(fleet.server("b")), 0, "{kind}");
+    }
+}
+
+// covers #892: a workload switched to OnDelete after its preview is not restarted either; the run
+// stops there with nothing stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workload_switched_to_on_delete_after_the_preview_is_not_restarted() {
+    for (kind, plural) in WORKLOADS {
+        let (fleet, gvr) = workloads(kind, plural, &[]).await;
+        let preview = fleet
+            .core
+            .handle
+            .preview_fleet(restart_plan(&fleet, plural))
+            .await;
+        assert!(preview.is_ready(), "{kind}");
+        let a = fleet.server("a");
+        let mut switched = a.object(&gvr, Some("demo"), NAME).unwrap();
+        switched["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
+        a.set_object(&gvr, switched);
+
+        let report = fleet.run(preview).await;
+        assert_eq!(
+            ends(&report),
+            [
+                FleetStatus::Failed(WriteError::Conflict),
+                AFTER_FAILURE,
+                AFTER_FAILURE,
+            ],
+            "{kind}"
+        );
+        assert_eq!(real_writes(a), 0, "{kind}");
+        assert_eq!(real_writes(fleet.server("b")), 0, "{kind}");
+    }
 }
 
 // covers #871: each member's rollout finishes before the next member is written.

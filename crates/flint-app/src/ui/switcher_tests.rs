@@ -916,6 +916,7 @@ async fn a_limited_list_proves_an_object_gone_only_when_its_namespace_is_listed_
             denied: Vec::new(),
             reason: "pods is forbidden".into(),
             revisions: vec![demo],
+            unlisted: 0,
         }));
         snapshot
     };
@@ -1066,6 +1067,7 @@ async fn going_back_to_an_object_deleted_meanwhile_says_so(cx: &mut TestAppConte
             denied: Vec::new(),
             reason: "pods is forbidden".into(),
             revisions: vec![demo],
+            unlisted: 0,
         }));
         snapshot
     };

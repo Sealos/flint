@@ -212,7 +212,10 @@ actions!(
         /// Down in the list's text filter: back to the rows, selecting the first if none is.
         SelectFromFilter,
         /// Enter on the list's rows: open the selected row, as clicking it does.
-        OpenSelectedRow
+        OpenSelectedRow,
+        /// Shift-F10 or the Menu key on the list's rows: open the selected row's menu, as a
+        /// right-click does.
+        ShowRowMenu
     ]
 );
 actions!(
@@ -851,6 +854,9 @@ pub struct OpenContainerLogs {
 #[serde(deny_unknown_fields)]
 pub struct OpenContainerShell {
     pub container: String,
+    /// The pod of a workload to open in, instead of its first ready one.
+    #[serde(default)]
+    pub pod: Option<String>,
 }
 
 /// Open the merged logs of the pods matching a label selector, on the active cluster.
@@ -2445,7 +2451,15 @@ const SELECTOR: &[Arg] = &[
         ArgKind::Text,
     ),
 ];
-const SHELL_CONTAINER: &[Arg] = &[arg("container", "container name", ArgKind::Container)];
+const SHELL_CONTAINER: &[Arg] = &[
+    arg("container", "container name", ArgKind::Container),
+    Arg {
+        name: "pod",
+        description: "a workload's pod to open in, instead of its first ready one",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const FORWARD_ID: &[Arg] = &[arg("id", "the port-forward's id", ArgKind::Number)];
 const CELLS: &[Arg] = &[
     arg(
@@ -3260,6 +3274,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::List, S::List)
         .keys(&["enter"], Some(LIST_ALONE))
         .hidden(),
+        Spec::unit::<ShowRowMenu>(
+            "Show Row Menu",
+            "Open the selected row's menu (Logs, Shell and the row's other actions), as a right-click does.",
+        )
+        .of(C::List, S::List)
+        .keys(&["shift-f10", "menu"], Some(LIST_ALONE)),
         Spec::with_args::<SelectRow>(
             "Select Object…",
             "Select an object in the open list and show its details.",
