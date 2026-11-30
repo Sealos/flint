@@ -18,7 +18,8 @@
 //!
 //! To add an action: a [`WriteProposal`] variant, a [`WriteAction`] variant, and an arm in
 //! `prepare` and in `execute`. Each request goes through `RequestGate::client`. The resource
-//! actions (delete, scale, restart, cordon, drain) are in `write_actions`.
+//! actions (delete, scale, restart, cordon, drain, an autoscaler's pause) are in
+//! `write_actions`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use serde_json::Value;
 
 use crate::ClusterId;
 use crate::api_error::ApiError;
+use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::credential::CredentialBinding;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
@@ -98,6 +100,8 @@ pub enum WriteProposal {
         /// Also evict pods no controller will recreate.
         force: bool,
     },
+    /// Pause, hold or resume an autoscaler ([`crate::autoscaler_hold`]).
+    Autoscaler(HoldChange),
 }
 
 /// A reviewed change, ready to run.
@@ -173,6 +177,12 @@ pub enum ResourceChange {
     Drain {
         delete_emptydir_data: bool,
         force: bool,
+    },
+    /// From the state the review read: for a pause or a hold, another state by then is a
+    /// conflict. A resume removes the pause whatever it became.
+    Autoscaler {
+        change: HoldChange,
+        from: HoldState,
     },
 }
 
@@ -875,6 +885,11 @@ async fn prepare(
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
                 write_actions::reviewed(gate, &target.name, live, &change, scale).await?;
+            // The server checks a pause before it is offered: RBAC or a webhook refusing it
+            // shows at review, and nothing is stored.
+            if matches!(change, ResourceChange::Autoscaler { .. }) {
+                write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
+            }
             return Ok(WriteAction::Resource(ReviewedAction {
                 bound: target.clone(),
                 pin: gate.reviewed_pin()?,
