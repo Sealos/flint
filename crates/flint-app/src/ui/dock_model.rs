@@ -299,6 +299,22 @@ pub fn shown_title(title: &str) -> String {
     display::middle_truncate(title, TITLE_CHARS)
 }
 
+/// A title with its copy number: `web · app #2` for the second session of the same pod and
+/// container (a restarted shell, a reconnected log), so tabs side by side can be told apart. The
+/// first copy has no number.
+pub fn copy_title(title: &str, copy: u32) -> String {
+    if copy > 1 {
+        format!("{title} #{copy}")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// [`copy_title`] as drawn: the title is cut in the middle, the number is never cut.
+pub fn shown_copy_title(title: &str, copy: u32) -> String {
+    copy_title(&shown_title(title), copy)
+}
+
 /// What the tab list says of a tab: its title, its cluster and its status.
 pub fn list_label(title: &str, cluster: &str, status: &str) -> String {
     format!("{} — {cluster} · {status}", shown_title(title))
@@ -408,6 +424,20 @@ mod tests {
     }
 
     // covers UP-42: tabs name their cluster in its short form, and long titles keep both ends.
+    #[test]
+    fn a_copy_gets_a_number_the_first_does_not() {
+        assert_eq!(copy_title("Shell: web · app", 1), "Shell: web · app");
+        assert_eq!(copy_title("Shell: web · app", 2), "Shell: web · app #2");
+        assert_eq!(
+            copy_title("web · app (previous)", 3),
+            "web · app (previous) #3"
+        );
+        let long = format!("Shell: {} · app", "w".repeat(80));
+        let shown = shown_copy_title(&long, 2);
+        assert!(shown.ends_with(" · app #2"), "{shown}");
+        assert!(shown.chars().count() <= TITLE_CHARS + 3, "{shown}");
+    }
+
     #[test]
     fn titles_and_labels_stay_short() {
         let long = "Shell: checkout-api-7d9f8b6c5d-x2x9z · istio-proxy";

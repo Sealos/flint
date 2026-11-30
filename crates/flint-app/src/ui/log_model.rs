@@ -751,6 +751,26 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
     }
 }
 
+/// Whether Reconnect can help a session in `state`: it ended, its pod is not deleted, and the
+/// server did not refuse it for good. A permission or credential error fails the same way again.
+pub fn reconnect_can_help(state: &LogState, pod: bool) -> bool {
+    match state {
+        LogState::Ended {
+            pod_deleted: true, ..
+        } => false,
+        LogState::Ended {
+            error: Some(error),
+            hop,
+            ..
+        } => !matches!(
+            explain(error, *hop, pod).short,
+            "no permission" | "credentials rejected"
+        ),
+        LogState::Ended { .. } => true,
+        _ => false,
+    }
+}
+
 /// What the status line says: a few words in a tone, and the full story for its tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusText {
@@ -1599,6 +1619,38 @@ mod tests {
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000), "1,000");
+    }
+
+    // covers UP-40: Reconnect is offered where it can help, not on a refusal that repeats.
+    #[test]
+    fn reconnect_is_not_offered_for_a_refusal() {
+        let ended = |error: Option<&str>, pod_deleted| LogState::Ended {
+            hop: Default::default(),
+            error: error.map(str::to_owned),
+            pod_deleted,
+        };
+        assert!(reconnect_can_help(&ended(None, false), true));
+        assert!(reconnect_can_help(&ended(Some("EOF"), false), true));
+        assert!(reconnect_can_help(
+            &ended(
+                Some("can't reach the API server: connection refused"),
+                false
+            ),
+            true
+        ));
+        assert!(!reconnect_can_help(&ended(None, true), true));
+        assert!(!reconnect_can_help(
+            &ended(Some("Forbidden: pods is forbidden"), false),
+            true
+        ));
+        assert!(!reconnect_can_help(
+            &ended(
+                Some("Unauthorized: the server rejected the credentials"),
+                false
+            ),
+            false
+        ));
+        assert!(!reconnect_can_help(&LogState::Streaming, true));
     }
 
     // covers UP-40: a 403 or an unreachable server is said in plain words, once, with the

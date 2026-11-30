@@ -755,6 +755,12 @@ async fn a_failed_log_tab_reconnects_beside_itself(cx: &mut TestAppContext) {
     assert_eq!(dock.read_with(cx, |d, _| d.active_id()), Some(new));
     assert!(old.upgrade().is_some(), "the ended tab keeps its output");
     assert_eq!(status(cx), super::dock::TabStatus::Failed);
+    // The copy is numbered, so the two tabs of one request can be told apart.
+    let entry =
+        |cx: &mut TestAppContext, id| dock.read_with(cx, |d, cx| d.list_entry(id, cx).unwrap());
+    let (first, second) = (entry(cx, id), entry(cx, new));
+    assert!(!first.contains('#'), "{first}");
+    assert!(second.contains(" #2 — "), "{second}");
 }
 
 // covers UP-45: a deleted pod's ended log tab offers no Reconnect, by key, palette or button:

@@ -2046,9 +2046,10 @@ impl DockItem for LogView {
         self.focus.clone()
     }
 
-    /// Not a deleted pod's: there is nothing to reconnect to.
+    /// Not a deleted pod's (there is nothing to reconnect to), nor one the server refused for
+    /// good (no permission, rejected credentials): reconnecting would fail the same way.
     fn can_restart(&self) -> bool {
-        matches!(self.snapshot.state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+        log_model::reconnect_can_help(&self.snapshot.state, !self.is_workload())
     }
 }
 

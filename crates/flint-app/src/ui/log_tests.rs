@@ -1301,8 +1301,8 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
     assert_eq!(status, "Ended · no permission");
     cx.update_window(window, |_, window, _| {
         assert!(
-            window.try_find("log-reconnect").is_some(),
-            "Reconnect in the banner"
+            window.try_find("log-reconnect").is_none(),
+            "no Reconnect for a refusal: it would fail the same way"
         );
     })
     .unwrap();
