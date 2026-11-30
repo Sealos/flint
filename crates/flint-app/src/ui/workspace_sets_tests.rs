@@ -2783,6 +2783,34 @@ async fn a_chips_sign_in_is_its_own_control(cx: &mut TestAppContext) {
     );
 }
 
+// ADR-0022: a member whose Sign in waits for another cluster's sign-in names it on its chip,
+// with a Cancel in place of its Sign in, so no second click is spent while it waits.
+#[gpui_kit::test]
+async fn a_waiting_members_chip_names_the_sign_in_and_offers_cancel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_reports(cx, dir.path(), vec![signed_out("kind-beta")]).await;
+    t.wait_for_element(cx, "member-sign-in-kind-beta").await;
+
+    t.model.update(cx, |model, cx| {
+        let wait = flint_core::SignInWait::Behind("kind-alpha".to_owned());
+        model.set_sign_in_waits_for_test([("kind-beta".to_owned(), wait)].into());
+        cx.notify();
+    });
+
+    t.wait_for_element(cx, "member-cancel-sign-in-kind-beta")
+        .await;
+    assert_eq!(
+        t.label(cx, "member-sign-in-wait-kind-beta").as_deref(),
+        Some("waiting for the sign-in of kind-alpha")
+    );
+    let sign_in = cx
+        .update_window(t.window, |_, window, _| {
+            window.try_find("member-sign-in-kind-beta").is_some()
+        })
+        .unwrap();
+    assert!(!sign_in, "no Sign in while it waits");
+}
+
 #[gpui_kit::test]
 async fn paused_members_keep_the_rows_their_watches_still_supply(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

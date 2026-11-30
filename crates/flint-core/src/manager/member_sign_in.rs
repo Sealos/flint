@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use super::{ClusterId, ClusterManager, Internal};
 use crate::cluster::SendCheck;
-use crate::connection::member::{MemberEvent, MemberState, ServerIdentity};
+use crate::connection::member::{
+    AttemptOutcome, MemberAction, MemberEvent, MemberState, ServerIdentity,
+};
 use crate::connection::policy::{CredentialAccess, Role};
 use crate::handle::ConnectionState;
 use crate::handle::{AdmittedMember, Event};
@@ -26,6 +28,9 @@ use crate::keep_watching::{KeepWatching, PluginConsent, SignIn};
 /// How long a sign-in asked for waits for its program to start. Attempts start within seconds;
 /// one that starts later runs nothing, and the cluster asks for a sign-in again.
 const SIGN_IN_WINDOW: Duration = Duration::from_secs(60);
+
+/// Why a member whose Sign in click was withdrawn waits for a sign-in.
+const SIGN_IN_CANCELED: &str = "sign-in canceled";
 
 /// A click made at `clicked`, as the sign-in window counts it, while that window is still open:
 /// never later than now, so a click can't stretch it. `None` once it is [`SIGN_IN_WINDOW`] old.
@@ -133,8 +138,70 @@ impl ClusterManager {
         }
         let now = Instant::now();
         self.apply_member(id, MemberEvent::ConnectionLost, now);
+        // Started at once, not queued behind the background attempts waiting for a slot: its run
+        // goes ahead of theirs at the sign-in slot, which it would otherwise reach after them.
+        self.carry_out(id, MemberAction::StartNow, now);
         self.pump_members(now);
         Ok(())
+    }
+
+    /// Withdraws `id`'s Sign in click, from its home card or the set view, while its run still
+    /// waits for the sign-in slot: its connection ends before its program starts, nothing is
+    /// counted as failed, and the cluster asks for a sign-in again. The withdrawal and the
+    /// program's start are decided by one compare-exchange ([`CredentialAccess::withdraw`]):
+    /// once its program started, the Cancel says so and changes nothing.
+    pub(super) fn cancel_sign_in(&mut self, id: &str) {
+        let started = || Event::Error(format!("\"{id}\"'s sign-in already started."));
+        // The selected cluster's own sign-in waiting: its Cancel, as in the main area.
+        if self.active.as_deref() == Some(id) {
+            let Some(slot) = self
+                .cluster(id)
+                .filter(|slot| matches!(slot.state, ConnectionState::Connecting))
+            else {
+                return;
+            };
+            if !slot.access.withdraw() {
+                self.emit(started());
+                return;
+            }
+            let generation = slot.generation;
+            self.cancel_connection(id, generation);
+            return;
+        }
+        match self.cancel_kept_sign_in(id) {
+            Some(true) => {
+                self.publish_keep_watching();
+                return;
+            }
+            Some(false) => {
+                self.emit(started());
+                return;
+            }
+            None => {}
+        }
+        let Some(slot) = self.cluster(id) else {
+            return;
+        };
+        let queued = self.members.contains_key(id)
+            && slot.access.signed_in_once_access()
+            && matches!(slot.state, ConnectionState::Connecting);
+        if !queued {
+            return;
+        }
+        if !slot.access.withdraw() {
+            self.emit(started());
+            return;
+        }
+        slot.access.revoke();
+        let reason = crate::cluster::SafeErrorText::reduced(SIGN_IN_CANCELED);
+        let attempt = self.stop_attempt(id, reason.clone());
+        let outcome = AttemptOutcome::AuthRejected(reason.clone());
+        self.finish_member_attempt(id, attempt, outcome, Instant::now());
+        self.emit(Event::ConnectionChanged {
+            cluster: id.to_owned(),
+            state: ConnectionState::Failed(reason),
+        });
+        self.reconcile(id);
     }
 
     /// Why `id` can't sign in once now, if so: held under an old proxy setting, paused (also
@@ -296,6 +363,8 @@ impl ClusterManager {
                 });
             }),
             self.kept_grants().runs(),
+            id.to_owned(),
+            asked + SIGN_IN_WINDOW,
         );
         self.launch_kept(id, attempt, access, Some((consent, revoked)));
         self.publish_keep_watching();
@@ -366,6 +435,8 @@ impl ClusterManager {
                 });
             }),
             grants.runs(),
+            id.to_owned(),
+            pending.asked + SIGN_IN_WINDOW,
         );
         // Held with the members' grants: a quit or a new kubeconfig file list kills its program.
         grants.admit_member(id, &access);

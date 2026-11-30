@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use super::registry;
 use super::settings_draft::{Field, SettingsDraft};
+use super::settings_keep_watching::KeepWatchingColumn;
 use super::settings_logs_paths::{self as logs_paths, LogsPathsFields, TextField};
 use super::settings_network::{self as network, NetworkFields, NetworkStop};
 use super::settings_thresholds::{
@@ -345,13 +346,17 @@ impl SettingsPage {
     }
 
     /// The view as automation reads it, over `file` (`invalid`: it could not be read), with
-    /// the kubeconfig's `clusters`.
+    /// the kubeconfig's `clusters` and their keep-watching `views`.
     #[cfg(any(test, feature = "automation"))]
     pub fn state(
         &self,
         file: &Settings,
         invalid: bool,
         clusters: &[KnownCluster],
+        views: &std::collections::BTreeMap<
+            flint_core::ClusterId,
+            flint_core::keep_watching::KeepWatchView,
+        >,
     ) -> SettingsState {
         let shown = self.draft.shown(file);
         SettingsState {
@@ -382,7 +387,7 @@ impl SettingsPage {
                 })
                 .collect(),
             kubeconfig_note: self.logs_paths.kubeconfig_note.clone(),
-            thresholds: settings_thresholds::view_state(self, &shown, clusters),
+            thresholds: settings_thresholds::view_state(self, &shown, clusters, views),
             network: network::view_state(&self.network, &file.proxy, invalid),
             changed_on_disk: banner_shown(self, file),
             invalid,
@@ -489,12 +494,13 @@ pub(super) fn ring(
 }
 
 /// The Settings view, over `file` as the core last reported it, with the kubeconfig's
-/// `clusters`: the modal's content, filling it.
+/// `clusters` and what the Keep watching column needs: the modal's content, filling it.
 pub fn render(
     page: &SettingsPage,
     file: &Settings,
     invalid: bool,
     clusters: &[KnownCluster],
+    keep: &KeepWatchingColumn,
     theme: &Theme,
 ) -> AnyElement {
     let draft = &page.draft;
@@ -561,7 +567,7 @@ pub fn render(
                         .track_scroll(&page.scroll)
                         .p_4()
                         .gap_3()
-                        .children(section_body(page, &shown, invalid, clusters, theme)),
+                        .children(section_body(page, &shown, invalid, clusters, keep, theme)),
                 ),
         )
         .child(footer(page, invalid, theme))
@@ -663,6 +669,7 @@ fn section_body(
     shown: &Settings,
     invalid: bool,
     clusters: &[KnownCluster],
+    keep: &KeepWatchingColumn,
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let draft = &page.draft;
@@ -784,7 +791,7 @@ fn section_body(
         Section::ClusterOverrides => {
             let rows = settings_thresholds::override_rows(shown, clusters, &page.thresholds.added);
             let candidates = settings_thresholds::add_candidates(clusters, &rows);
-            settings_thresholds::render_overrides(page, shown, &rows, &candidates, theme)
+            settings_thresholds::render_overrides(page, shown, &rows, &candidates, keep, theme)
         }
         Section::Logs => logs_paths::logs_body(page, theme),
         Section::Paths => logs_paths::paths_body(page, shown, theme),
