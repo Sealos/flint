@@ -2106,11 +2106,9 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let server = cluster.info.server.clone();
         let title = names.of(&name);
-        let (keep, keep_sign_in) = keep_view
+        let keep = keep_view
             .as_ref()
-            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                (view.status, view.sign_in)
-            });
+            .map_or(KeepWatching::Off, |view| view.status);
         let keep_badge = keep_view.as_ref().and_then(keep_watching::session_badge);
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         let session_items = keep_watching::session_items(keep_view.as_ref());
@@ -2628,10 +2626,6 @@ impl Workspace {
     ) -> Button {
         let model = self.model.read(cx);
         let view = model.keep_watching(cluster);
-        let (status, sign_in) = view
-            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
-                (view.status, view.sign_in)
-            });
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()

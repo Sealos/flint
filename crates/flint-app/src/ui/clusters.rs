@@ -403,18 +403,17 @@ impl ClustersModel {
         self.send(Command::DisconnectCluster(cluster));
     }
 
-    /// Saves `writes` from the Settings view ([`CoreHandle::write_settings`]). Keep watching
-    /// turned off drops that cluster's background sign-in click still awaiting its offer.
-    pub(in crate::ui) fn write_settings(
+    /// Before a Settings save of `writes` is sent: keep watching turned off drops that cluster's
+    /// background sign-in click still awaiting its offer, as the toggle's Off does.
+    pub(in crate::ui) fn settings_saving(
         &mut self,
-        writes: Vec<flint_core::settings::SettingsWrite>,
-    ) -> impl std::future::Future<Output = Result<Arc<Settings>, String>> + Send + 'static {
-        for write in &writes {
+        writes: &[flint_core::settings::SettingsWrite],
+    ) {
+        for write in writes {
             if let flint_core::settings::SettingsWrite::KeepWatching { context, on: None } = write {
                 self.sign_in_asks.off(context);
             }
         }
-        self.core.write_settings(writes)
     }
 
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
