@@ -87,6 +87,10 @@ pub enum Command {
     /// Ends the selected cluster's connection attempt and its automatic retries, if it is still
     /// the slot `generation`. It stays failed until selected or retried.
     CancelConnection { cluster: ClusterId, generation: u64 },
+    /// Withdraws `cluster`'s Sign in click (home card or set view) while its run still waits for
+    /// the sign-in slot: nothing starts, and the cluster asks for a sign-in again. Ignored once
+    /// its program has started.
+    CancelSignIn(ClusterId),
     /// Stops everything Flint runs for a cluster (watches, feeds, retries, log streams, clients)
     /// and ends its keep-watching consent. Nothing connects it again until it is selected or a
     /// set with it is opened. Shells are the front end's to end.
@@ -325,6 +329,13 @@ pub(crate) enum Request {
         shown: u64,
         reply: oneshot::Sender<Result<crate::keep_watching::PluginOffer, String>>,
     },
+    /// An offer to turn on `cluster`'s background sign-in from a Settings row, for the
+    /// definition named `shown`, given with the Save that turns keep watching on.
+    OfferSettingsSignIn {
+        cluster: ClusterId,
+        shown: u64,
+        reply: oneshot::Sender<Result<crate::keep_watching::PluginOffer, String>>,
+    },
     /// Each member of the running set and its state.
     RunningSet {
         reply: oneshot::Sender<Vec<MemberReport>>,
@@ -379,6 +390,8 @@ pub(crate) enum Request {
     /// Write these settings in order, and say how that went.
     WriteSettings {
         writes: Vec<crate::settings::SettingsWrite>,
+        /// How many times the grant of each cluster turned on with consent was ended, when asked.
+        revoked: std::collections::HashMap<ClusterId, u64>,
         reply: oneshot::Sender<Result<Arc<crate::Settings>, String>>,
     },
     /// Save this proxy setting, put it in use and connect everything again on it.
@@ -571,6 +584,16 @@ pub enum ConnectionState {
     /// this cluster can be read. Nothing went wrong with the connection, and the load that ends
     /// the pause clears this. A context that is not paused never shows it.
     AwaitingConfirmation,
+}
+
+/// What a sign-in that may prompt waits for: one such sign-in runs at a time, and none beside a
+/// background sign-in (ADR-0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInWait {
+    /// The sign-in of this cluster, going now. It may be the waiting cluster's own earlier one.
+    Behind(ClusterId),
+    /// Background sign-ins already going, which their own deadline ends.
+    Background,
 }
 
 /// How the selected cluster's connection has been going since it was selected or last retried.
@@ -781,6 +804,9 @@ pub enum Event {
     /// The selected cluster's connection attempts, while it is not connected. `None` once there
     /// is nothing to show.
     ConnectionProgress(Option<ConnectionProgress>),
+    /// Clusters whose sign-in that may prompt waits, each with what it waits for: one such
+    /// sign-in runs at a time. Sent whole whenever it changes.
+    SignInWaits(Arc<std::collections::BTreeMap<ClusterId, SignInWait>>),
     /// Settings were loaded, reloaded, or written. When `settings.toml` cannot be read, `error`
     /// says why and `settings` are the defaults (nothing exposed), as the MCP server also treats
     /// an unreadable file as nothing exposed.
@@ -928,6 +954,29 @@ impl CoreHandle {
     {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::OfferKeepWatching {
+            cluster: cluster.to_owned(),
+            shown,
+            reply,
+        });
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Err("Flint is shutting down.".to_owned()))
+        }
+    }
+
+    /// [`Self::offer_keep_watching`], for the background sign-in switch of a Settings row, which
+    /// shows before the cluster is kept watched. The offer, approved, goes in the
+    /// [`KeepWatchingOn::sign_in`](crate::keep_watching::KeepWatchingOn::sign_in) of the Save
+    /// that turns keep watching on, and the core gives the consent only if that Save writes the
+    /// entry. A newer offer for the cluster replaces an older one.
+    pub fn offer_settings_sign_in(
+        &self,
+        cluster: &str,
+        shown: u64,
+    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
+    {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.requests.push(Request::OfferSettingsSignIn {
             cluster: cluster.to_owned(),
             shown,
             reply,
@@ -1378,12 +1427,28 @@ impl CoreHandle {
     /// they were not. The change also arrives as
     /// `Event::SettingsChanged`, and a failure as `Event::Error`. Like every settings write it
     /// refuses while `settings.toml` is invalid. Works on any executor.
+    ///
+    /// Keep watching turned off ([`crate::settings::SettingsWrite::KeepWatching`] with `on:
+    /// None`) ends that cluster's grant here, before the save is queued, as the overview's toggle
+    /// does: whatever runs under it, a Helm run's sign-in included, is ended whether or not the
+    /// save is then written.
     pub fn write_settings(
         &self,
         writes: Vec<crate::settings::SettingsWrite>,
     ) -> impl Future<Output = Result<Arc<crate::Settings>, String>> + Send + 'static {
+        for write in &writes {
+            if let crate::settings::SettingsWrite::KeepWatching { context, on: None } = write {
+                self.end_kept_grant(context);
+            }
+        }
+        // A consent a row's switch gave is refused if its grant is ended from now on.
+        let revoked = self.kept.signed_revocations(&writes);
         let (reply, rx) = oneshot::channel();
-        let sent = self.requests.push(Request::WriteSettings { writes, reply });
+        let sent = self.requests.push(Request::WriteSettings {
+            writes,
+            revoked,
+            reply,
+        });
         async move {
             if sent.is_err() {
                 return Err("the settings could not be sent to be written".to_owned());
@@ -1983,8 +2048,7 @@ impl CoreHandle {
             definition: None,
         } = &command
         {
-            self.kept.revoke(cluster);
-            self.forwards.end_cluster(cluster);
+            self.end_kept_grant(cluster);
         }
         if let Command::DisconnectCluster(cluster) = &command {
             self.disconnects.bump(cluster);
@@ -1992,6 +2056,14 @@ impl CoreHandle {
         if self.commands.push(command).is_err() {
             tracing::warn!("core is not running; command dropped");
         }
+    }
+
+    /// Ends `cluster`'s keep-watching grant and its port-forwards now, without the manager's
+    /// queue: what keep watching turned off, the background sign-in turned off and a disconnect
+    /// all do first.
+    fn end_kept_grant(&self, cluster: &str) {
+        self.kept.revoke(cluster);
+        self.forwards.end_cluster(cluster);
     }
 
     /// The event stream ([`crate::events`]): latest state per kind and cluster, and recent
@@ -2456,6 +2528,32 @@ mod tests {
             .await
             .expect("the wait is bounded");
         assert!(began.elapsed() >= crate::manager::QUIT_WAIT);
+    }
+
+    // covers UP-138: keep watching turned off in a Settings save ends the cluster's grant before
+    // the save is queued, as the overview's toggle does: a Helm run's sign-in held under it can't
+    // run on, whether or not the save is written.
+    #[tokio::test]
+    async fn keep_watching_off_in_a_settings_save_ends_its_grant_at_once() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path());
+        let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _held = core.kept.hold_access("dev", &helm);
+        let other = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _other = core.kept.hold_access("other", &other);
+        let grant = helm.grant(CredentialSource::Plugin);
+        assert!(grant.allowed());
+        let revocations = core.kept.revocations("dev");
+        let save = core.write_settings(vec![crate::settings::SettingsWrite::KeepWatching {
+            context: "dev".into(),
+            on: None,
+        }]);
+        assert!(!grant.allowed(), "ended before the save is answered");
+        assert_eq!(core.kept.revocations("dev"), revocations + 1);
+        assert!(other.grant(CredentialSource::Plugin).allowed());
+        let _ = save.await;
     }
 
     #[tokio::test]

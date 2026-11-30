@@ -737,6 +737,8 @@ async fn a_sign_in_once_starts_once() {
             told.fetch_add(1, Ordering::SeqCst);
         }),
         runs.clone(),
+        "a".to_owned(),
+        std::time::Instant::now() + Duration::from_secs(60),
     );
     let grant = access.grant(CredentialSource::Plugin);
     assert!(grant.allowed());
@@ -785,7 +787,13 @@ async fn a_sign_in_once_starts_once() {
 #[tokio::test]
 async fn a_refused_sign_in_once_is_used_up() {
     let verify = SendCheck::new(|| Box::pin(async { Err("changed".to_owned()) }));
-    let access = CredentialAccess::signed_in_once(verify, Arc::new(|| {}), PluginRuns::default());
+    let access = CredentialAccess::signed_in_once(
+        verify,
+        Arc::new(|| {}),
+        PluginRuns::default(),
+        "a".to_owned(),
+        std::time::Instant::now() + Duration::from_secs(60),
+    );
     let grant = access.grant(CredentialSource::Plugin);
     assert_eq!(
         grant.lease().launch_refusal().await.as_deref(),
@@ -793,4 +801,69 @@ async fn a_refused_sign_in_once_is_used_up() {
     );
     assert!(grant.lease().launch_refusal().await.is_some());
     assert!(!grant.allowed());
+}
+
+// A Sign in click's run and the selected cluster's wait for the app's sign-in slot; a kept
+// connection's never does, whatever it was made with.
+#[test]
+fn prompting_runs_take_the_sign_in_slot_and_unattended_ones_do_not() {
+    let runs = PluginRuns::default();
+    let once = CredentialAccess::signed_in_once(
+        SendCheck::new(|| Box::pin(async { Ok(()) })),
+        Arc::new(|| {}),
+        runs.clone(),
+        "clicked".to_owned(),
+        std::time::Instant::now() + Duration::from_secs(60),
+    );
+    let lease = once.grant(CredentialSource::Plugin).lease();
+    let slot = lease.sign_in_slot().expect("a click's run prompts");
+    assert_eq!(slot.cluster, "clicked");
+    assert!(slot.by.is_some(), "its wait ends with the click's window");
+    assert!(
+        lease.run_queue().is_none(),
+        "it does not queue as unattended"
+    );
+
+    let selected = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground).prompting(
+        runs.queue().clone(),
+        "selected".to_owned(),
+        None,
+    );
+    let lease = selected.grant(CredentialSource::Plugin).lease();
+    let slot = lease.sign_in_slot().expect("the selection's run prompts");
+    assert_eq!(slot.cluster, "selected");
+    assert!(slot.by.is_none(), "Cancel or its connection ends its wait");
+
+    let kept = CredentialAccess::consented(Arc::new(|| {}), None, runs.clone()).prompting(
+        runs.queue().clone(),
+        "kept".to_owned(),
+        None,
+    );
+    let lease = kept.grant(CredentialSource::Plugin).lease();
+    assert!(lease.sign_in_slot().is_none(), "nobody watches it");
+    assert!(lease.run_queue().is_some());
+}
+
+// A Cancel and a start are decided by one compare-exchange: a lease that already passed its
+// checks starts nothing once the access is withdrawn, and a withdrawal after a start loses.
+#[test]
+fn a_withdrawal_and_a_start_never_both_win() {
+    let withdrawn = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground);
+    let lease = withdrawn.grant(CredentialSource::Plugin).lease();
+    assert!(lease.holds(), "its checks passed");
+    assert!(withdrawn.withdraw());
+    assert_eq!(
+        lease.start_if_held(|| ()),
+        None,
+        "withdrawn first: nothing starts"
+    );
+    assert!(withdrawn.withdraw(), "still withdrawn");
+    assert!(!withdrawn.launched());
+
+    let started = CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground);
+    let lease = started.grant(CredentialSource::Plugin).lease();
+    assert_eq!(lease.start_if_held(|| 1), Some(1));
+    assert!(!started.withdraw(), "started first: the Cancel loses");
+    assert!(started.launched());
+    assert_eq!(lease.start_if_held(|| 2), Some(2), "later runs of it go on");
 }
