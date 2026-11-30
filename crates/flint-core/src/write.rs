@@ -255,9 +255,10 @@ pub struct ReviewedEdit {
     /// if it showed none), to which the write's must be equal: other than it, the cluster did not
     /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
     reviewed_spec: Option<Value>,
-    /// The labels and annotations the same dry run stored ([`kept_metadata`]), to which the
-    /// write's must be equal too. None for a Secret.
-    reviewed_metadata: Option<Value>,
+    /// The labels and annotations the apply sets or removes, as the same dry run stored them
+    /// ([`reviewed_metadata`]): the write's must be the same. Keys the apply does not touch are
+    /// not compared. None for a Secret.
+    reviewed_metadata: Option<Vec<KeptKey>>,
     before: String,
     after: String,
 }
@@ -769,7 +770,7 @@ async fn prepare_create(
         before: String::new(),
         after: render(&shown_value(&result, false))?,
         reviewed_spec: reviewed_spec(&body, &result),
-        reviewed_metadata: Some(kept_metadata(result.get("metadata"))),
+        reviewed_metadata: Some(reviewed_metadata(&body, None, &result)),
         body,
         secret: false,
         creates: true,
@@ -912,7 +913,7 @@ async fn prepare(
         } else {
             reviewed_spec(&body, &result)
         },
-        reviewed_metadata: (!secret).then(|| kept_metadata(result.get("metadata"))),
+        reviewed_metadata: (!secret).then(|| reviewed_metadata(&body, Some(live), &result)),
         body,
         secret,
         creates: false,
@@ -927,17 +928,82 @@ fn reviewed_spec(body: &Value, result: &Value) -> Option<Value> {
     }
 }
 
-/// The labels and annotations in an object's `metadata`, an empty map the same as none: the
-/// metadata an apply sets, for [`ReviewedEdit::reviewed_metadata`].
-fn kept_metadata(metadata: Option<&Value>) -> Value {
-    let field = |name: &str| {
-        metadata
-            .and_then(|metadata| metadata.get(name))
-            .filter(|value| value.as_object().is_none_or(|map| !map.is_empty()))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    serde_json::json!({"labels": field("labels"), "annotations": field("annotations")})
+/// The `metadata` maps an apply's write is checked against its dry run in, and what one of
+/// their keys is called in a message.
+const KEPT_METADATA: [(&str, &str); 2] = [("labels", "label"), ("annotations", "annotation")];
+
+/// A label or annotation an apply sets or removes, and its value as the dry run stored it
+/// (None: absent).
+#[derive(Clone, Debug, PartialEq)]
+struct KeptKey {
+    /// `labels` or `annotations`.
+    field: &'static str,
+    /// What a message calls one of the field's keys.
+    name: &'static str,
+    key: String,
+    value: Option<Value>,
+}
+
+/// One map of an object's `metadata`.
+fn metadata_map<'a>(object: &'a Value, field: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    object.get("metadata")?.get(field)?.as_object()
+}
+
+/// The labels and annotations `body` sets, and those of `live` it leaves out (removes), as the
+/// dry run `result` stored them, for [`ReviewedEdit::reviewed_metadata`]. A key it removes that
+/// the dry run still showed is put back by the cluster each time (a webhook's stamp): not the
+/// apply's, so not compared. Nor is any key the apply neither sets nor removes.
+fn reviewed_metadata(body: &Value, live: Option<&Value>, result: &Value) -> Vec<KeptKey> {
+    let mut kept = Vec::new();
+    for (field, name) in KEPT_METADATA {
+        let set = metadata_map(body, field);
+        let stored = |key: &str| {
+            metadata_map(result, field)
+                .and_then(|map| map.get(key))
+                .cloned()
+        };
+        let entry = |key: &String, value| KeptKey {
+            field,
+            name,
+            key: key.clone(),
+            value,
+        };
+        for key in set.into_iter().flat_map(|map| map.keys()) {
+            kept.push(entry(key, stored(key)));
+        }
+        let removed = live
+            .and_then(|live| metadata_map(live, field))
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .filter(|key| set.is_none_or(|set| !set.contains_key(*key)));
+        for key in removed {
+            if stored(key).is_none() {
+                kept.push(entry(key, None));
+            }
+        }
+    }
+    kept
+}
+
+/// The labels and annotations of `reviewed` that `written` does not hold as reviewed, as a
+/// message names them ("annotation note").
+fn altered_metadata(reviewed: &[KeptKey], written: &Value) -> Vec<String> {
+    reviewed
+        .iter()
+        .filter(|kept| {
+            metadata_map(written, kept.field).and_then(|map| map.get(&kept.key))
+                != kept.value.as_ref()
+        })
+        .map(|kept| format!("{} {}", kept.name, kept.key))
+        .collect()
+}
+
+/// What an apply whose write the cluster stored other than its dry run says: what differed.
+fn altered_text(altered: &[String]) -> String {
+    format!(
+        "the cluster stored the change but altered {} (an admission webhook?)",
+        altered.join(", ")
+    )
 }
 
 async fn execute(
@@ -971,23 +1037,26 @@ async fn execute(
             let mut outcome = WriteOutcome::of(&written);
             // Both are the server's, normalised and through admission: any difference is the
             // cluster's change to this write since the review.
+            let mut altered = Vec::new();
             match &edit.reviewed_spec {
                 Some(Value::Null) => outcome.stored = Stored::Unknown,
                 Some(reviewed) if written.data.get("spec") != Some(reviewed) => {
-                    outcome.stored = Stored::Altered(
-                        "the cluster did not keep the change as reviewed".to_owned(),
-                    );
+                    altered.push("its spec".to_owned());
                 }
                 _ => {}
             }
             if let Some(reviewed) = &edit.reviewed_metadata {
                 // Written either way: an answer it cannot read is not taken for the one reviewed.
-                let metadata = serde_json::to_value(&written.metadata).ok();
-                if metadata.is_none() || kept_metadata(metadata.as_ref()) != *reviewed {
-                    outcome.stored = Stored::Altered(
-                        "the cluster did not keep the change as reviewed".to_owned(),
-                    );
+                match serde_json::to_value(&written.metadata) {
+                    Ok(metadata) => altered.extend(altered_metadata(
+                        reviewed,
+                        &serde_json::json!({ "metadata": metadata }),
+                    )),
+                    Err(_) => altered.push("its metadata".to_owned()),
                 }
+            }
+            if !altered.is_empty() {
+                outcome.stored = Stored::Altered(altered_text(&altered));
             }
             Ok(outcome)
         }

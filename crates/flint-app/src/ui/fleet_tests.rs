@@ -246,6 +246,14 @@ fn each_member_says_where_its_rollout_stands() {
         texts(&lines, true)[0],
         "a: changed; the run was stopped before its rollout finished"
     );
+    // covers #904: a write the cluster altered says what it altered, as a failure.
+    let altered =
+        "the cluster stored the change but altered annotation note (an admission webhook?)";
+    record(
+        &mut lines,
+        &result("a", FleetStatus::Altered(altered.to_owned())),
+    );
+    assert_eq!(texts(&lines, true)[0], format!("a: failed: {altered}"));
 }
 
 #[test]

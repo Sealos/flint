@@ -1701,11 +1701,10 @@ async fn a_scale_the_cluster_changes_stops_the_run() {
         .await
         .unwrap();
     let results = ends(&report);
-    let FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(why))) = &results[0]
-    else {
-        panic!("{results:?}");
-    };
-    assert_eq!(why, "the cluster did not keep the 5 replicas asked for");
+    assert_eq!(
+        results[0],
+        FleetStatus::Altered("the cluster did not keep the 5 replicas asked for".to_owned())
+    );
     assert_eq!(results[1..], [AFTER_FAILURE, AFTER_FAILURE]);
     assert_eq!(stored_writes(a), 1);
     assert_eq!(replicas(a), 2);
@@ -1761,36 +1760,55 @@ async fn a_cancel_while_a_scale_reads_its_generation_is_a_cancel() {
 // then answered with an error, as it is when the answer finds the object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_before_a_failed_read_is_a_cancel() {
-    for action in [FleetAction::RolloutRestart, FleetAction::Scale { to: 5 }] {
-        let cancel = FleetCancel::new();
-        let fleet = Fleet::start_rolling().await;
-        let preview = fleet.preview(action.clone()).await;
-        let a = fleet.server("a");
-        let write = hold_patch(a, &action);
-        let (run, _heard) = fleet.start_run(preview, cancel.clone());
-        tokio::time::timeout(WAIT, write.reached()).await.unwrap();
-        // The write's own recheck has read the object: the next read is the wait's.
-        let read = hold_read(a);
-        write.release();
-        tokio::time::timeout(WAIT, read.reached()).await.unwrap();
-        assert_eq!(stored_writes(a), 1, "{action:?}");
-        // Answered with a 404.
-        assert!(a.remove_object(&deployments(), Some("demo"), NAME));
-        cancel.cancel();
-        read.release();
-
-        let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
-        assert_eq!(
-            ends(&report),
-            [
-                FleetStatus::RolloutNotAwaited,
-                FleetStatus::Skipped(FleetSkip::Cancelled),
-                FleetStatus::Skipped(FleetSkip::Cancelled),
-            ],
-            "{action:?}"
-        );
-        assert_eq!(real_writes(fleet.server("b")), 0, "{action:?}");
+    // The wait also looks for a cancel every 100 ms while its read is out, which would end it
+    // as cancelled without the read. The 404 is answered as soon as the run is cancelled, so the
+    // failed read nearly always ends the wait first; several rounds leave that look no real
+    // chance of deciding every one.
+    for round in 0..3 {
+        for action in [FleetAction::RolloutRestart, FleetAction::Scale { to: 5 }] {
+            assert_eq!(
+                cancelled_before_a_failed_read(&action).await,
+                [
+                    FleetStatus::RolloutNotAwaited,
+                    FleetStatus::Skipped(FleetSkip::Cancelled),
+                    FleetStatus::Skipped(FleetSkip::Cancelled),
+                ],
+                "round {round}: {action:?}"
+            );
+        }
     }
+}
+
+/// Runs `action` and holds the wait's first read on `a` until the run is cancelled, then answers
+/// it with a 404. Returns how each member ended.
+async fn cancelled_before_a_failed_read(action: &FleetAction) -> Vec<FleetStatus> {
+    let cancel = FleetCancel::new();
+    let fleet = Fleet::start_rolling().await;
+    let preview = fleet.preview(action.clone()).await;
+    let a = fleet.server("a");
+    let write = hold_patch(a, action);
+    let (run, _heard) = fleet.start_run(preview, cancel.clone());
+    tokio::time::timeout(WAIT, write.reached()).await.unwrap();
+    // The write's own recheck has read the object: the next read is the wait's.
+    let read = hold_read(a);
+    write.release();
+    tokio::time::timeout(WAIT, read.reached()).await.unwrap();
+    assert_eq!(stored_writes(a), 1, "{action:?}");
+    // Gone, the held read is answered with a 404 once released.
+    assert!(a.remove_object(&deployments(), Some("demo"), NAME));
+    cancel.cancel();
+    read.release();
+
+    let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
+    let answered: Vec<_> = a
+        .requests()
+        .into_iter()
+        .filter(|r| r.verb == Verb::Get && r.is_about(&deployments()))
+        .filter_map(|r| r.status)
+        .collect();
+    assert_eq!(answered.last(), Some(&404), "{action:?}: {answered:?}");
+    assert_eq!(real_writes(fleet.server("b")), 0, "{action:?}");
+    ends(&report)
 }
 
 // covers #879: a scale's own read of the generation it stored is the wait's, so it ends at the
@@ -1841,17 +1859,18 @@ async fn an_apply_the_cluster_reverts_stops_the_run() {
         .unwrap();
     assert_eq!(
         ends(&report),
-        [not_kept_as_reviewed(), AFTER_FAILURE, AFTER_FAILURE,]
+        [altered("its spec"), AFTER_FAILURE, AFTER_FAILURE]
     );
     assert_eq!(stored_writes(a), 1);
     assert_eq!(replicas(a), 2, "the webhook put the count back");
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
-fn not_kept_as_reviewed() -> FleetStatus {
-    FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
-        "the cluster did not keep the change as reviewed".to_owned(),
-    )))
+/// A member whose write the cluster stored with `what` altered.
+fn altered(what: &str) -> FleetStatus {
+    FleetStatus::Altered(format!(
+        "the cluster stored the change but altered {what} (an admission webhook?)"
+    ))
 }
 
 // covers #879: an apply whose count a webhook puts back while its annotation stays still moves
@@ -1880,7 +1899,7 @@ async fn an_apply_the_cluster_partly_reverts_stops_the_run() {
         .unwrap();
     assert_eq!(
         ends(&report),
-        [not_kept_as_reviewed(), AFTER_FAILURE, AFTER_FAILURE]
+        [altered("its spec"), AFTER_FAILURE, AFTER_FAILURE]
     );
     assert_eq!(replicas(a), 2, "the webhook put the count back");
     assert_eq!(
@@ -1924,7 +1943,7 @@ async fn an_apply_whose_annotation_the_cluster_strips_stops_the_run() {
         .unwrap();
     assert_eq!(
         ends(&report),
-        [not_kept_as_reviewed(), AFTER_FAILURE, AFTER_FAILURE]
+        [altered("annotation added"), AFTER_FAILURE, AFTER_FAILURE]
     );
     assert_eq!(stored_writes(a), 1);
     assert_eq!(
@@ -1934,6 +1953,94 @@ async fn an_apply_whose_annotation_the_cluster_strips_stops_the_run() {
     );
     assert_eq!(live(a)["metadata"]["generation"], 1, "the spec is the same");
     assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #904: a kind without a rollout (a Service) whose annotation a mutating admission
+// webhook takes out on the write fails too, saying what the cluster changed, and the run stops
+// before the next cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_apply_the_cluster_alters_stops_the_run() {
+    let services = Gvr::core("services");
+    let options = Options {
+        revert_webhook: Some("/metadata/annotations"),
+        ..finished()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    for (index, server) in fleet.servers.iter().enumerate() {
+        server.set_object(
+            &services,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": NAME, "namespace": "demo", "uid": format!("svc-{index}"),
+                             "resourceVersion": "100", "annotations": {"note": "kept"}},
+                "spec": {"clusterIP": "10.0.0.1", "clusterIPs": ["10.0.0.1"],
+                         "ports": [{"port": 80}]},
+            }),
+        );
+    }
+    let yaml = format!(
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: {NAME}\n  namespace: demo\n  \
+         annotations:\n    note: kept\n    added: next\nspec:\n  ports:\n  - port: 80\n"
+    );
+    let plan = FleetPlan::new(
+        FleetAction::ApplyYaml {
+            manifest: FleetManifest::new(yaml),
+        },
+        FleetObject {
+            kind: KindId::new("", "services"),
+            namespace: Some("demo".to_owned()),
+            name: NAME.to_owned(),
+        },
+        fleet.members.clone(),
+    )
+    .unwrap();
+    let preview = fleet.core.handle.preview_fleet(plan).await;
+    assert!(preview.is_ready(), "{preview:?}");
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&report),
+        [altered("annotation added"), AFTER_FAILURE, AFTER_FAILURE]
+    );
+    let a = fleet
+        .server("a")
+        .object(&services, Some("demo"), NAME)
+        .unwrap();
+    assert_eq!(a["metadata"]["annotations"], json!({"note": "kept"}));
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #904: a webhook that stamps every write with its own value, on an annotation the apply
+// does not set, is not taken for the cluster altering the change: the run goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stamp_on_an_annotation_the_apply_does_not_set_rolls_out() {
+    let options = Options {
+        stamp_webhook: Some("stamped"),
+        ..finished()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let yaml = format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {NAME}\n  namespace: demo\n  \
+         annotations:\n    note: next\nspec:\n  replicas: 2\n  template:\n    metadata: {{}}\n"
+    );
+    let action = FleetAction::ApplyYaml {
+        manifest: FleetManifest::new(yaml),
+    };
+    let preview = fleet.preview(action).await;
+    assert!(preview.is_ready(), "{preview:?}");
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(statuses(&report), [const { FleetStatus::Done }; 3]);
+    for server in &fleet.servers {
+        let annotations = &live(server)["metadata"]["annotations"];
+        assert_eq!(annotations["note"], "next");
+        assert!(annotations["stamped"].is_string(), "{annotations}");
+    }
 }
 
 // covers #879: a manifest that says what the cluster stores in other words (`1.5` cores for
@@ -1996,11 +2103,11 @@ async fn a_restart_the_cluster_strips_stops_the_run() {
     assert_eq!(
         ends(&report),
         [
-            FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
+            FleetStatus::Altered(
                 "the cluster did not keep the kubectl.kubernetes.io/restartedAt annotation the \
                  restart sets"
                     .to_owned()
-            ))),
+            ),
             AFTER_FAILURE,
             AFTER_FAILURE,
         ]

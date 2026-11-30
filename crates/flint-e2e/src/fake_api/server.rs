@@ -90,9 +90,13 @@ pub struct Options {
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
     /// A mutating admission webhook that puts back what is stored at this JSON pointer
-    /// (`/spec`, `/spec/replicas`, `/metadata/annotations`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
-    /// that is not a dry run. None by default.
+    /// (`/spec`, `/spec/replicas`, `/metadata/annotations`) on every `PUT` that is not a dry
+    /// run, of any kind. None by default.
     pub revert_webhook: Option<&'static str>,
+    /// A mutating admission webhook that sets this annotation on every `PUT`, dry runs
+    /// included, to a value no two requests share (the number of writes received). None by
+    /// default.
+    pub stamp_webhook: Option<&'static str>,
     /// Stores a written `spec` as the API server encodes it: empty lists and maps left out, and
     /// a `cpu` quantity in millicores (`1.5` is `1500m`). Dry runs too. Off by default.
     pub normalizes: bool,
@@ -115,6 +119,7 @@ impl Default for Options {
             scale_webhook: None,
             restart_webhook: false,
             revert_webhook: None,
+            stamp_webhook: None,
             normalizes: false,
         }
     }
@@ -1115,8 +1120,18 @@ fn put_object(
     {
         normalize(spec);
     }
+    if let Some(key) = inner.options.stamp_webhook
+        && let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut)
+    {
+        let stamp = lock(&inner.writes).len().to_string();
+        let annotations = metadata
+            .entry("annotations")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(annotations) = annotations.as_object_mut() {
+            annotations.insert(key.to_owned(), Value::String(stamp));
+        }
+    }
     if let Some(pointer) = inner.options.revert_webhook
-        && rollouts::is_workload(gvr)
         && !query.dry_run
         && let (Some(stored), Some(sent)) = (current.pointer(pointer), object.pointer_mut(pointer))
     {

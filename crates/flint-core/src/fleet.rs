@@ -392,6 +392,9 @@ pub enum FleetStatus {
     /// Written, and its rollout finished.
     RolledOut,
     Failed(WriteError),
+    /// Written, but the cluster stored something other than what was reviewed (a mutating
+    /// admission webhook, say), in these words. Stops the run, whatever the kind.
+    Altered(String),
     /// Written, but its rollout failed or did not finish in time. Stops the run.
     RolloutFailed(RolloutFailure),
     /// Written, but the run was cancelled before its rollout finished.
@@ -402,7 +405,10 @@ pub enum FleetStatus {
 impl FleetStatus {
     /// Whether this cluster stops the run.
     fn stops_run(&self) -> bool {
-        matches!(self, Self::Failed(_) | Self::RolloutFailed(_))
+        matches!(
+            self,
+            Self::Failed(_) | Self::Altered(_) | Self::RolloutFailed(_)
+        )
     }
 }
 
@@ -461,7 +467,8 @@ impl CoreHandle {
 
     /// Runs `preview` one cluster at a time, stopping at the first failure. After a write to a
     /// kind with rollouts, the next cluster starts only once that rollout has finished; a failed
-    /// or timed-out rollout is a failure. `on_result` hears each cluster as it ends, and before
+    /// or timed-out rollout is a failure, and so is a write the cluster stored other than
+    /// reviewed, whatever the kind. `on_result` hears each cluster as it ends, and before
     /// that as [`FleetStatus::WaitingForRollout`] while its rollout is awaited. While a cluster
     /// refused in the preview is not dropped, nothing runs: that cluster fails with its refusal
     /// and every other is not started. Writes are never retried.
@@ -504,8 +511,12 @@ impl CoreHandle {
                     at: k8s_openapi::jiff::Timestamp::now(),
                 };
                 let outcome = bound.run_write(intent.clone()).await?;
+                // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
+                if let Stored::Altered(why) = &outcome.stored {
+                    return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
+                }
                 if !waits {
-                    return Ok(None);
+                    return Ok(Turn::Ended(FleetStatus::Done));
                 }
                 let wait = Rollout {
                     core: bound,
@@ -518,7 +529,7 @@ impl CoreHandle {
                     cancel,
                     timeout,
                 };
-                Ok(Some(wait.awaited()))
+                Ok(Turn::Waits(wait.awaited()))
             }
         })
     }
@@ -695,6 +706,14 @@ struct Step<W> {
     work: W,
 }
 
+/// How a step's work in [`drive`] went on from its write.
+enum Turn<A> {
+    /// The cluster ended with this status.
+    Ended(FleetStatus),
+    /// A wait (its rollout) that ends the cluster.
+    Waits(A),
+}
+
 /// The run loop: knows nothing about what a step does. A step's work that leaves a wait
 /// (its rollout) is heard as waiting, then ends when the wait does. After a failure or a cancel,
 /// no later step's work starts.
@@ -705,7 +724,7 @@ async fn drive<W, F, A>(
     mut run: impl FnMut(W) -> F,
 ) -> FleetReport
 where
-    F: Future<Output = Result<Option<A>, WriteError>>,
+    F: Future<Output = Result<Turn<A>, WriteError>>,
     A: Future<Output = FleetStatus>,
 {
     let mut results = Vec::with_capacity(steps.len());
@@ -721,8 +740,8 @@ where
             FleetStatus::Skipped(FleetSkip::Cancelled)
         } else {
             let status = match run(step.work).await {
-                Ok(None) => FleetStatus::Done,
-                Ok(Some(wait)) => {
+                Ok(Turn::Ended(status)) => status,
+                Ok(Turn::Waits(wait)) => {
                     on_result(&FleetResult {
                         cluster: step.cluster.clone(),
                         status: FleetStatus::WaitingForRollout,
