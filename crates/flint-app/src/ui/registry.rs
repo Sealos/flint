@@ -432,6 +432,31 @@ pub struct ToggleKeepWatching {
     pub cluster: String,
 }
 
+/// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
+/// [`ToggleKeepWatching`].
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingForSession {
+    pub cluster: String,
+}
+
+/// Stop watching a cluster until Flint quits, without saving it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingForSession {
+    pub cluster: String,
+}
+
+/// Drop a cluster's keep-watching choice for this session: its saved one applies again.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct UseSavedKeepWatching {
+    pub cluster: String,
+}
+
 /// Stop everything Flint runs for a cluster until it is selected again. Asks first while it would
 /// end a live shell.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -2898,6 +2923,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<KeepWatchingForSession>(
+            "Keep Watching Cluster For This Session…",
+            "Keep watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingForSession>(
+            "Stop Watching Cluster For This Session…",
+            "Stop watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<UseSavedKeepWatching>(
+            "Use Saved Keep Watching Setting…",
+            "Drop a cluster's keep-watching choice for this session and use its saved setting.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),

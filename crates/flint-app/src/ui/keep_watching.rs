@@ -1,7 +1,7 @@
 //! The words of the keep-watching controls (ADR-0012): the sidebar's badge, the menu entry, and
 //! the toggle that lets a cluster's sign-in command run in the background.
 
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 
 /// What the background sign-in toggle says it does.
 pub(super) const SIGN_IN_LABEL: &str =
@@ -22,6 +22,118 @@ pub(super) fn badge(status: KeepWatching) -> Option<&'static str> {
         KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming => Some("sign-in needed"),
         KeepWatching::Off | KeepWatching::Paused => None,
     }
+}
+
+/// What a state set for the running session only adds to the words that show it (#962).
+pub(super) const SESSION_SUFFIX: &str = " · this session";
+
+/// `words`, marked as the session's choice when `session` is set.
+pub(super) fn for_session(words: &str, session: Option<bool>) -> String {
+    match session {
+        Some(_) => format!("{words}{SESSION_SUFFIX}"),
+        None => words.to_owned(),
+    }
+}
+
+/// The sidebar's badge for `view`: [`badge`], marked when the state is the session's choice. A
+/// cluster turned off for the session alone reads "paused".
+pub(super) fn session_badge(view: &KeepWatchView) -> Option<String> {
+    match (view.session, badge(view.status)) {
+        (Some(false), _) => Some(for_session("paused", view.session)),
+        (_, Some(word)) => Some(for_session(word, view.session)),
+        (_, None) => None,
+    }
+}
+
+/// What the tooltip adds while a choice for the session is set: what a restart goes back to.
+pub(super) fn session_tip(view: &KeepWatchView) -> Option<&'static str> {
+    view.session?;
+    Some(if view.saved {
+        "Set for this session only. After a restart, Flint keeps watching it, as saved."
+    } else {
+        "Set for this session only. After a restart, Flint stops watching it, as saved."
+    })
+}
+
+/// Whether the keep-watching button saves watching on, rather than off. It always saves. While a
+/// choice for the session is set, that choice decides what runs, so the button turns the saved
+/// choice over instead of following what it shows.
+pub(super) fn saves_on(view: &KeepWatchView) -> bool {
+    match view.session {
+        Some(_) => !view.saved,
+        None => turns_on(view.status, view.sign_in),
+    }
+}
+
+/// The keep-watching tooltip for `view`: [`toggle_tip`], or while a choice for the session is
+/// set, the state and what a restart goes back to. `click` adds what the button's click does.
+pub(super) fn view_tip(view: Option<&KeepWatchView>, click: bool) -> String {
+    let (status, may_need_browser) = view.map_or((KeepWatching::Off, false), |v| {
+        (v.status, v.may_need_browser)
+    });
+    let Some(session) = view.and_then(session_tip) else {
+        return toggle_tip(status, may_need_browser).to_owned();
+    };
+    let state = match status {
+        KeepWatching::Watching => "Watching in the background.",
+        KeepWatching::Off => "Not watching in the background.",
+        KeepWatching::SignInNeeded => "Its sign-in failed, so nothing runs.",
+        KeepWatching::NeedsConfirming => toggle_tip(status, may_need_browser),
+        KeepWatching::Paused => "Paused: a kubeconfig file defining this cluster can't be read.",
+    };
+    match view.and_then(session_click_tip).filter(|_| click) {
+        Some(click) => format!("{state} {session} {click}"),
+        None => format!("{state} {session}"),
+    }
+}
+
+/// What a click on the keep-watching button does while a choice for the session is set.
+pub(super) fn session_click_tip(view: &KeepWatchView) -> Option<&'static str> {
+    view.session?;
+    Some(if saves_on(view) {
+        "Click to save it on."
+    } else {
+        "Click to save it off."
+    })
+}
+
+/// One entry of the menu beside the keep-watching control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionItem {
+    /// Turn watching on until the app quits, without saving.
+    KeepForSession,
+    /// Turn watching off until the app quits, without saving.
+    StopForSession,
+    /// Drop the session's choice: the saved one applies again.
+    UseSaved,
+}
+
+impl SessionItem {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            SessionItem::KeepForSession => "Keep Watching Just This Session",
+            SessionItem::StopForSession => "Stop Watching Just This Session",
+            SessionItem::UseSaved => "Use Saved Setting",
+        }
+    }
+}
+
+/// The menu beside the keep-watching control: the session's turn on or off, the opposite of
+/// what the control shows now, and Use Saved Setting while a choice for the session is set.
+pub(super) fn session_items(view: Option<&KeepWatchView>) -> Vec<SessionItem> {
+    let Some(view) = view else {
+        return vec![SessionItem::KeepForSession];
+    };
+    let first = if turns_on(view.status, view.sign_in) {
+        SessionItem::KeepForSession
+    } else {
+        SessionItem::StopForSession
+    };
+    let mut items = vec![first];
+    if view.session.is_some() {
+        items.push(SessionItem::UseSaved);
+    }
+    items
 }
 
 /// Why a cluster needs a sign-in when its background sign-in ran out of time
@@ -106,6 +218,99 @@ pub(super) fn sign_in_tip(status: KeepWatching, sign_in: BackgroundSignIn) -> &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(status: KeepWatching, session: Option<bool>, saved: bool) -> KeepWatchView {
+        KeepWatchView {
+            status,
+            may_need_browser: false,
+            sign_in: BackgroundSignIn::NotNeeded,
+            command: None,
+            shown_sign_in: None,
+            definition: Some(7),
+            refusal: None,
+            session,
+            saved,
+            route: None,
+        }
+    }
+
+    // covers UP-137: the caret offers the session's opposite of what the control does now, and
+    // Use Saved Setting only while a choice for the session is set.
+    #[test]
+    fn the_caret_menu_turns_the_session_on_or_off_and_uses_the_saved_setting() {
+        let off = view(KeepWatching::Off, None, false);
+        assert_eq!(session_items(Some(&off)), [SessionItem::KeepForSession]);
+        let on = view(KeepWatching::Watching, None, true);
+        assert_eq!(session_items(Some(&on)), [SessionItem::StopForSession]);
+        let session_on = view(KeepWatching::Watching, Some(true), false);
+        assert_eq!(
+            session_items(Some(&session_on)),
+            [SessionItem::StopForSession, SessionItem::UseSaved]
+        );
+        let session_off = view(KeepWatching::Off, Some(false), true);
+        assert_eq!(
+            session_items(Some(&session_off)),
+            [SessionItem::KeepForSession, SessionItem::UseSaved]
+        );
+        assert_eq!(
+            SessionItem::KeepForSession.label(),
+            "Keep Watching Just This Session"
+        );
+        assert_eq!(SessionItem::UseSaved.label(), "Use Saved Setting");
+    }
+
+    // covers UP-137: the badge says when its state is the session's alone, and the tooltip says
+    // what a restart goes back to.
+    #[test]
+    fn a_session_state_is_marked_this_session() {
+        let on = view(KeepWatching::Watching, Some(true), false);
+        assert_eq!(
+            session_badge(&on).as_deref(),
+            Some("watching · this session")
+        );
+        let off = view(KeepWatching::Off, Some(false), true);
+        assert_eq!(
+            session_badge(&off).as_deref(),
+            Some("paused · this session")
+        );
+        let saved = view(KeepWatching::Watching, None, true);
+        assert_eq!(session_badge(&saved).as_deref(), Some("watching"));
+        assert_eq!(session_badge(&view(KeepWatching::Off, None, false)), None);
+        assert!(session_tip(&on).unwrap().contains("stops watching"));
+        assert!(session_tip(&off).unwrap().contains("keeps watching"));
+        assert_eq!(session_tip(&saved), None);
+        assert_eq!(
+            for_session("Stop Watching", Some(true)),
+            "Stop Watching · this session"
+        );
+        assert_eq!(for_session("Stop Watching", None), "Stop Watching");
+    }
+
+    // covers UP-137: the button always saves; while the session decides, it turns the saved
+    // choice over.
+    #[test]
+    fn the_button_saves_the_other_saved_choice_while_the_session_decides() {
+        assert!(saves_on(&view(KeepWatching::Off, None, false)));
+        assert!(!saves_on(&view(KeepWatching::Watching, None, true)));
+        let on_unsaved = view(KeepWatching::Watching, Some(true), false);
+        assert!(saves_on(&on_unsaved));
+        assert_eq!(session_click_tip(&on_unsaved), Some("Click to save it on."));
+        let off_saved = view(KeepWatching::Off, Some(false), true);
+        assert!(!saves_on(&off_saved));
+        assert_eq!(session_click_tip(&off_saved), Some("Click to save it off."));
+        assert_eq!(
+            session_click_tip(&view(KeepWatching::Off, None, false)),
+            None
+        );
+        let tip = view_tip(Some(&on_unsaved), true);
+        assert!(!tip.contains("Click to stop"), "{tip}");
+        assert!(tip.ends_with("Click to save it on."), "{tip}");
+        assert!(!view_tip(Some(&on_unsaved), false).contains("Click"));
+        assert_eq!(
+            view_tip(Some(&view(KeepWatching::Watching, None, true)), true),
+            toggle_tip(KeepWatching::Watching, false)
+        );
+    }
 
     #[test]
     fn a_paused_cluster_is_called_paused_in_its_tooltip() {

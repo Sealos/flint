@@ -55,6 +55,11 @@ pub(super) fn status_word(status: KeepWatching) -> &'static str {
     })
 }
 
+/// [`status_word`], marked when the state is the session's choice alone (#962).
+pub(super) fn card_status(status: KeepWatching, session: Option<bool>) -> String {
+    keep_watching::for_session(status_word(status), session)
+}
+
 /// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
 /// `may_need_browser`: its background sign-in ran out of time.
 pub(super) fn blocked_reason(status: KeepWatching, may_need_browser: bool) -> Option<String> {
@@ -258,6 +263,8 @@ pub(super) struct WatchedCard<'a> {
     /// Its name as shown.
     pub shown: String,
     pub status: KeepWatching,
+    /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
+    pub session: Option<bool>,
     /// Its card once read; until then its name and state stand in.
     pub card: Option<&'a HomeCard>,
     /// Its Sign in, or why it is disabled.
@@ -337,10 +344,11 @@ fn render_watched(
         cluster,
         shown,
         status,
+        session,
         card,
         sign_in,
     } = watched;
-    let status_text = status_word(*status);
+    let status_text = card_status(*status, *session);
     let status_color = match status {
         KeepWatching::Watching => theme.success,
         _ => theme.warning,
@@ -399,7 +407,7 @@ fn render_watched(
                         .child(
                             div()
                                 .id(SharedString::from(format!("home-status-{cluster}")))
-                                .aria_label(status_text)
+                                .aria_label(status_text.clone())
                                 .text_color(theme.muted_foreground)
                                 .child(status_text)
                                 .test_support(),
@@ -593,7 +601,7 @@ mod tests {
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
         CardRoute, CardSignIn, HomeCard, HomeRead, ROUTE_CHANGED, blocked_reason, build,
-        card_sign_in, keep_button, plan, status_word,
+        card_sign_in, card_status, keep_button, plan, status_word,
     };
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
@@ -605,7 +613,24 @@ mod tests {
             definition,
             refusal: None,
             may_need_browser: false,
+            session: None,
+            saved: false,
+            route: None,
         }
+    }
+
+    // covers UP-137: a card whose state is the session's choice alone says so.
+    #[test]
+    fn a_card_kept_for_the_session_says_this_session() {
+        assert_eq!(
+            card_status(KeepWatching::Watching, Some(true)),
+            "watching · this session"
+        );
+        assert_eq!(card_status(KeepWatching::Watching, None), "watching");
+        assert_eq!(
+            card_status(KeepWatching::NeedsConfirming, Some(true)),
+            "sign-in needed · this session"
+        );
     }
 
     #[test]

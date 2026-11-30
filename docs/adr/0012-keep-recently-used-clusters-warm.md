@@ -97,6 +97,12 @@ launch**.
 - **Last values.** A cluster that is unreachable or signed out keeps its last values in memory, marked with their
   age. Nothing is written to disk ([ADR-0017](./0017-cluster-dashboards.md)).
 - **Sidebar.** Only "watching" or "sign-in needed". Health badges are deferred.
+- **For this session only** (#962). A choice held in memory per cluster, over the saved one, turns keep watching on
+  or off until the app quits. While set it wins for the feed, alerts, home cards and port-forward survival; saving
+  does not clear it. It is bound to the route it was made on like a saved entry, so a context pointed elsewhere drops
+  it. It counts toward the limit of 32 and needs the same consent for an exec plugin. It is never written, so
+  `flint mcp` and the next launch see only the saved choice. The sidebar badge, home card and overview button add
+  "· this session"; a cluster turned off for the session alone reads "paused · this session".
 
 ## Amendment: no memory budget (2026-11-25)
 

@@ -406,16 +406,15 @@ impl Workspace {
                 let summary = self.cluster_summary(&cluster, cx);
                 let server = summary.and_then(|summary| summary.info.server.as_deref());
                 let now = summary.and_then(|summary| summary.info.grant_server());
+                let view = model.keep_watching(&cluster);
+                // The route kept watching for: the session's choice's, else the saved entry's.
                 let route = home::CardRoute {
                     now: now.as_deref(),
-                    kept: model
-                        .settings
-                        .watched_cluster(&cluster)
-                        .map(|entry| entry.server.as_str()),
+                    kept: view.and_then(|view| view.route.as_deref()),
                 };
                 let sign_in = home::card_sign_in(
                     &cluster,
-                    model.keep_watching(&cluster),
+                    view,
                     server,
                     route,
                     active == Some(cluster.as_str()) || in_set(&cluster),
@@ -425,6 +424,7 @@ impl Workspace {
                     shown: names.exact(&cluster),
                     cluster,
                     status,
+                    session: view.and_then(|view| view.session),
                     sign_in,
                 }
             })

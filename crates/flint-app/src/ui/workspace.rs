@@ -17,7 +17,7 @@ use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::switch::Switch;
@@ -59,6 +59,7 @@ use super::registry::{
     ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
     UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
+use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
 use super::row_menu;
 use super::scope_picker::{self, ScopePicker};
@@ -70,7 +71,7 @@ use super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::ui_state::{self, UiState};
 use super::write_confirm;
 use flint_core::display::{self, ClusterNames};
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterTag;
 
 /// The height of the main area's header and the list's toolbar.
@@ -1964,10 +1965,7 @@ impl Workspace {
                 model.writes_paused(cluster),
             );
             let ring = cursor.as_deref() == Some(cluster.info.name.as_str());
-            let keep = model.keep_watching(&cluster.info.name).map_or(
-                (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
-                |view| (view.status, view.sign_in, view.may_need_browser),
-            );
+            let keep = model.keep_watching(&cluster.info.name).cloned();
             list = list.child(self.render_cluster_row(
                 cluster,
                 (
@@ -2077,14 +2075,7 @@ impl Workspace {
         (is_active, ring, set_member, presence, tooltip): (bool, bool, bool, Presence<'_>, String),
         (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
-        (
-            settings_ok,
-            names,
-            tag,
-            (keep, keep_sign_in, keep_browser),
-            can_disconnect,
-            subtitle_chars,
-        ): (
+        (settings_ok, names, tag, keep_view, can_disconnect, subtitle_chars): (
             bool,
             &ClusterNames,
             Option<ClusterTag>,
@@ -2097,6 +2088,14 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let server = cluster.info.server.clone();
         let title = names.of(&name);
+        let (keep, keep_sign_in) = keep_view
+            .as_ref()
+            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
+                (view.status, view.sign_in)
+            });
+        let keep_badge = keep_view.as_ref().and_then(keep_watching::session_badge);
+        let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
+        let session_items = keep_watching::session_items(keep_view.as_ref());
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
@@ -2205,11 +2204,11 @@ impl Workspace {
                             ))
                             .test_support(),
                     )
-                    .when_some(keep_watching::badge(keep), |col, badge| {
+                    .when_some(keep_badge, |col, badge| {
                         col.child(
                             div()
                                 .id(SharedString::from(format!("cluster-watching-{name}")))
-                                .aria_label(badge)
+                                .aria_label(badge.clone())
                                 .pt_0p5()
                                 .flex()
                                 .child(if keep == KeepWatching::Watching {
@@ -2218,8 +2217,7 @@ impl Workspace {
                                     Tag::warning().outline().xsmall().child(badge)
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(keep_watching::toggle_tip(keep, keep_browser))
-                                        .build(window, cx)
+                                    Tooltip::new(keep_tip.clone()).build(window, cx)
                                 })
                                 .test_support(),
                         )
@@ -2313,6 +2311,7 @@ impl Workspace {
                     }),
                 ),
             );
+            let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(
                     PopupMenuItem::new("Disconnect").on_click(registry::on_click(
@@ -2479,9 +2478,13 @@ impl Workspace {
         let two_rows = self.header_has_two_rows(window_width, cx);
         let namespaces =
             self.render_namespace_filter(&ns_summary, ns_label, controls.namespaces, cx);
-        let keep_watching = self
-            .render_keep_watching(&name, None, cx)
-            .disabled(!controls.keep_watching || self.model.read(cx).settings_error.is_some());
+        let keep_watching =
+            h_flex()
+                .flex_none()
+                .child(self.render_keep_watching(&name, None, cx).disabled(
+                    !controls.keep_watching || self.model.read(cx).settings_error.is_some(),
+                ))
+                .child(self.render_keep_watching_caret(&name, controls.keep_watching, cx));
         let watch_mode = self.render_watch_mode(&name, two_rows, controls.watch_mode, cx);
         let access_mode = self.render_access_mode(cluster, two_rows, theme, cx);
         header_shell(
@@ -2575,20 +2578,46 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let model = self.model.read(cx);
-        let (status, sign_in, may_need_browser) = model.keep_watching(cluster).map_or(
-            (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
-            |view| (view.status, view.sign_in, view.may_need_browser),
-        );
+        let view = model.keep_watching(cluster);
+        let (status, sign_in) = view
+            .map_or((KeepWatching::Off, BackgroundSignIn::NotNeeded), |view| {
+                (view.status, view.sign_in)
+            });
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()
             .ghost()
-            .label(keep_watching::toggle_label(status, sign_in))
-            .tooltip(keep_watching::toggle_tip(status, may_need_browser))
+            .label(keep_watching::for_session(
+                keep_watching::toggle_label(status, sign_in),
+                view.and_then(|view| view.session),
+            ))
+            .tooltip(keep_watching::view_tip(view, true))
             .disabled(!settings_ok)
             .on_click(registry::on_click(ToggleKeepWatching {
                 cluster: cluster.to_owned(),
             }))
+    }
+
+    /// The caret beside the overview's keep-watching toggle: keep watching for this session only,
+    /// or use the saved setting again ([`keep_watching::session_items`]). Nothing is written.
+    fn render_keep_watching_caret(
+        &self,
+        cluster: &str,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let items = keep_watching::session_items(self.model.read(cx).keep_watching(cluster));
+        let cluster = cluster.to_owned();
+        Button::new("keep-watching-session")
+            .accessibility_label("Keep watching for this session only")
+            .icon(IconName::ChevronDown)
+            .xsmall()
+            .ghost()
+            .tooltip("Keep watching for this session only")
+            .disabled(!enabled)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                session_menu(menu, &cluster, &items)
+            })
     }
 
     /// The overview's toggle for running this cluster's sign-in command in the background, naming
@@ -3390,6 +3419,26 @@ pub(super) fn protection_text(
         }
         _ => text.to_owned(),
     }
+}
+
+/// `menu` with `items` ([`keep_watching::session_items`]) for `cluster`, each a registered action.
+fn session_menu(menu: PopupMenu, cluster: &str, items: &[keep_watching::SessionItem]) -> PopupMenu {
+    use keep_watching::SessionItem;
+    items.iter().fold(menu, |menu, item| {
+        let cluster = cluster.to_owned();
+        let entry = PopupMenuItem::new(item.label());
+        menu.item(match item {
+            SessionItem::KeepForSession => {
+                entry.on_click(registry::on_click(KeepWatchingForSession { cluster }))
+            }
+            SessionItem::StopForSession => {
+                entry.on_click(registry::on_click(StopWatchingForSession { cluster }))
+            }
+            SessionItem::UseSaved => {
+                entry.on_click(registry::on_click(UseSavedKeepWatching { cluster }))
+            }
+        })
+    })
 }
 
 /// A cluster as its row's controls name it: the title, then the full context when the title is
@@ -4619,9 +4668,8 @@ mod state;
 #[path = "workspace_unapplied.rs"]
 mod unapplied;
 
-/// A sidebar row's keep-watching state: its status, its background sign-in, and whether its
-/// sign-in may need a browser ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
-type KeepRowState = (KeepWatching, BackgroundSignIn, bool);
+/// A sidebar row's keep-watching toggle, once the core has reported it.
+type KeepRowState = Option<KeepWatchView>;
 
 #[cfg(test)]
 #[path = "workspace_unapplied_tests.rs"]

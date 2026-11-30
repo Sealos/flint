@@ -24,6 +24,7 @@ use super::super::registry::{
     ShowHelmValues,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::clusters::ClustersModel;
 use super::super::compare::{self, CompareView};
@@ -62,8 +63,8 @@ use super::super::registry::{
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
-    BackToList, DisconnectCluster, EditAiScope, Handler, ShowAgentActivity, ShowHelmReleases,
-    ToggleKeepWatching,
+    BackToList, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession, ShowAgentActivity,
+    ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
@@ -136,6 +137,18 @@ impl Workspace {
         .bind::<ExposeToAi>(Self::expose_to_ai)
         .bind::<HideFromAi>(Self::hide_from_ai)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, true, cx);
+        })
+        .bind::<StopWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, false, cx);
+        })
+        .bind::<UseSavedKeepWatching>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| {
+                m.set_session_keep_watching(cluster, SessionKeepWatching::UseSaved);
+            });
+        })
         .bind::<DisconnectCluster>(Self::ask_disconnect)
         .bind::<EditAiScope>(Self::edit_ai_scope)
         .bind::<ShowAgentActivity>(Self::show_agent_activity)
@@ -320,6 +333,19 @@ impl Workspace {
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
+            // Nothing is written: these need no readable settings.
+            .add::<KeepWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<KeepWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<StopWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<StopWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<UseSavedKeepWatching>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<UseSavedKeepWatching>(&a.cluster, cx),
+            )
             .add::<DisconnectCluster>(|_, _| true, |ws, a, cx| ws.check_disconnect(&a.cluster, cx))
             .add::<EditAiScope>(Self::settings_ok, |ws, a, cx| {
                 ws.scope_change(a, cx).map(drop)
@@ -1409,13 +1435,34 @@ impl Workspace {
         let Some(view) = self.model.read(cx).keep_watching(&cluster).cloned() else {
             return;
         };
-        if !keep_watching::turns_on(view.status, view.sign_in) {
+        if !keep_watching::saves_on(&view) {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, None));
         } else if let Some(definition) = view.definition {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
         }
+    }
+
+    /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving.
+    /// Turning it on lets no sign-in command run: that takes its background sign-in toggle.
+    fn keep_watching_for_session(&mut self, cluster: &str, on: bool, cx: &mut Context<Self>) {
+        let choice = if on {
+            let Some(definition) = self
+                .model
+                .read(cx)
+                .keep_watching(cluster)
+                .and_then(|view| view.definition)
+            else {
+                return;
+            };
+            SessionKeepWatching::On { definition }
+        } else {
+            SessionKeepWatching::Off
+        };
+        let cluster = cluster.to_owned();
+        self.model
+            .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
     }
 
     /// Opens the confirmation naming the context and its server (and the previous server, when

@@ -201,6 +201,13 @@ pub enum Command {
     ApproveKeepWatching(crate::keep_watching::PluginApproval),
     /// Turns the background sign-in toggle off: no new launch, and its background watch stops.
     RevokeBackgroundSignIn(ClusterId),
+    /// Keep watching `cluster` for the running session only, over its saved choice, or use the
+    /// saved choice again. Never written. Turning it on runs no exec plugin until its background
+    /// sign-in toggle is turned on, as for [`Command::SetKeepWatching`].
+    SetSessionKeepWatching {
+        cluster: ClusterId,
+        choice: crate::keep_watching::SessionKeepWatching,
+    },
 }
 
 /// What a member of the running set is doing.
@@ -1971,13 +1978,22 @@ impl CoreHandle {
     /// dropped.
     pub fn send(&self, command: Command) {
         // Ending a grant does not wait its turn behind a save the queue may be stuck on.
-        if let Command::RevokeBackgroundSignIn(cluster)
-        | Command::DisconnectCluster(cluster)
-        | Command::SetKeepWatching {
-            cluster,
-            definition: None,
-        } = &command
-        {
+        let ends = match &command {
+            Command::RevokeBackgroundSignIn(cluster)
+            | Command::DisconnectCluster(cluster)
+            | Command::SetSessionKeepWatching {
+                cluster,
+                choice: crate::keep_watching::SessionKeepWatching::Off,
+            } => Some(cluster),
+            // Saving off ends nothing while a choice for the session decides (#962). One set or
+            // dropped by a command still queued is checked again when this is handled.
+            Command::SetKeepWatching {
+                cluster,
+                definition: None,
+            } if !self.kept.has_session_choice(cluster) => Some(cluster),
+            _ => None,
+        };
+        if let Some(cluster) = ends {
             self.kept.revoke(cluster);
             self.forwards.end_cluster(cluster);
         }

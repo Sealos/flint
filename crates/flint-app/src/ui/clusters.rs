@@ -349,6 +349,16 @@ impl ClustersModel {
         });
     }
 
+    /// Sets keeping `cluster` watched for this session only, or uses its saved choice again.
+    /// Nothing is written. Turning it on never lets an exec plugin run either.
+    pub fn set_session_keep_watching(
+        &mut self,
+        cluster: ClusterId,
+        choice: flint_core::keep_watching::SessionKeepWatching,
+    ) {
+        self.send(Command::SetSessionKeepWatching { cluster, choice });
+    }
+
     /// Stops everything the core runs for `cluster` until it is selected again.
     pub(in crate::ui) fn disconnect(&mut self, cluster: ClusterId) {
         self.send(Command::DisconnectCluster(cluster));

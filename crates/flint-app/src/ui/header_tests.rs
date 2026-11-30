@@ -790,3 +790,41 @@ async fn header_buttons_are_off_the_tab_order(cx: &mut TestAppContext) {
     t.wait_for_element(cx, "ns-all").await;
     assert_focus(cx, &t, "ns-all");
 }
+
+// covers UP-137: the palette's "for This Session" actions turn keep watching on and off without
+// saving it; the overview's button, its tooltip and the sidebar badge say so, the caret is
+// there, and Use Saved Setting goes back to the saved choice.
+#[gpui_kit::test]
+async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.wait_for_label(cx, "keep-watching", "Keep Watching").await;
+    assert!(t.find(cx, "keep-watching-session").is_some(), "the caret");
+    let session = |action: &str, t: &TestWorkspace, cx: &mut TestAppContext| {
+        t.dispatch(cx, action, json!({ "cluster": "kind-alpha" }))
+            .unwrap();
+    };
+
+    session("workspace::KeepWatchingForSession", &t, cx);
+    t.wait_for_label(cx, "keep-watching", "Stop Watching · this session")
+        .await;
+    let tip = t.description(cx, "keep-watching").unwrap_or_default();
+    assert!(tip.contains("After a restart"), "{tip}");
+    let badge = t.find(cx, "cluster-watching-kind-alpha").expect("a badge");
+    assert_eq!(badge.label(), Some("watching · this session"));
+    assert!(
+        !t.settings_toml().contains("watched_clusters"),
+        "nothing is saved"
+    );
+
+    session("workspace::StopWatchingForSession", &t, cx);
+    t.wait_for_label(cx, "keep-watching", "Keep Watching · this session")
+        .await;
+    let badge = t.find(cx, "cluster-watching-kind-alpha").expect("a badge");
+    assert_eq!(badge.label(), Some("paused · this session"));
+
+    session("workspace::UseSavedKeepWatching", &t, cx);
+    t.wait_for_label(cx, "keep-watching", "Keep Watching").await;
+    assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
+}

@@ -980,6 +980,22 @@ Deferred until cluster sets are scheduled (#199).
   showed.
 - Tests: unit (`settings.rs`, `manager/keep_watching_settings_tests.rs`), ui (`ui/settings_keep_watching_tests.rs`).
 
+### UP-137 Keep a cluster watched for this session only
+- **When** I open the caret beside a cluster's Keep Watching button (its overview or its sidebar menu) and choose
+  **Keep Watching Just This Session** or **Stop Watching Just This Session**, or run the matching "… for This
+  Session" palette action.
+- **Then** keep watching turns on or off until Flint quits, without changing the saved choice (UP-123, UP-136). While
+  it is set it wins everywhere: the background feed, alerts, the home card and whether a port-forward survives a
+  switch away from the cluster. The sidebar badge, the home card and the overview button add `· this session`, and
+  their tooltip says what a restart goes back to.
+- Changing the saved choice, from the button or Settings, leaves the session's choice. **Use Saved Setting** (in the
+  caret, and the palette's **Use Saved Keep Watching Setting…**) or a restart drops it.
+- Clusters on for this session count toward the cap of 32. A cluster whose sign-in runs a command still runs nothing
+  until its background sign-in switch is turned on. A context pointed at another server or proxy drops the choice.
+  `flint mcp` sees only the saved choice, which is all that is written.
+- Tests: unit (`manager/keep_watching_session_tests.rs`, `ui/keep_watching.rs`, `ui/home.rs`), ui
+  (`ui/header_tests.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG
