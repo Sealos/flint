@@ -10,6 +10,7 @@
 
 use flint_core::action_kinds::ScalePaths;
 use flint_core::autoscaler_hold::{self, HoldState};
+use flint_core::karpenter_protect::{self, Protection};
 use flint_core::port_forward::{DeclaredPort, ForwardTarget, declared_ports};
 use flint_core::{KindId, LogSubject, LogTarget, PodSet, WorkloadPod, WorkloadTarget};
 use gpui_kit::*;
@@ -737,6 +738,19 @@ impl DetailView {
             Fetch::Loaded { detail, .. } => {
                 Ok(autoscaler_hold::state(&self.object.kind, &detail.object))
             }
+        }
+    }
+
+    /// How the node shown is protected from Karpenter disruption, once fetched; `Err` says why it
+    /// is not known, or that the object shown is not a node.
+    pub(in crate::ui) fn node_protection(&self) -> Result<Protection, String> {
+        if self.object.kind.as_str() != "nodes" {
+            return Err(format!("{} is not a node", self.object.name));
+        }
+        match &self.fetch {
+            Fetch::Loading => Err(format!("{} is still loading", self.object.name)),
+            Fetch::Failed(e) => Err(format!("the node could not be fetched: {e}")),
+            Fetch::Loaded { detail, .. } => Ok(karpenter_protect::state(&detail.object)),
         }
     }
 

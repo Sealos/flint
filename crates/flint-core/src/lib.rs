@@ -32,6 +32,7 @@ pub mod fleet;
 pub mod gitops;
 pub mod handle;
 pub mod helm;
+pub mod karpenter_protect;
 pub mod keep_watching;
 mod kind_use;
 pub mod kubeconfig;

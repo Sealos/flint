@@ -338,7 +338,7 @@ fn up_41_shell_into_a_container() -> Result<()> {
         json!({"state": "running", "command": "bash"})
     );
     assert_eq!(tab["status_text"], "Running bash");
-    assert_eq!(tab["title"], format!("Shell: {WEB} · nginx"));
+    assert_eq!(tab["title"], format!("{WEB} · nginx"));
     // The tab names its cluster.
     assert_eq!(tab["cluster"]["context"], cluster.context.as_str());
     assert_eq!(tab["cluster"]["chip"], FAKE_CHIP);
@@ -559,10 +559,7 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         &at(i, "status"),
         Equals(json!({"state": "running", "command": "/bin/sh"})),
     )?;
-    assert_eq!(
-        tab_at(&state, i)["title"],
-        format!("Shell: {PODINFO} · podinfo")
-    );
+    assert_eq!(tab_at(&state, i)["title"], format!("{PODINFO} · podinfo"));
     wait_for_row(&app, i, "~ $")?;
     assert_eq!(exec_commands(fake), [["bash"], ["/bin/sh"]]);
     let sessions = fake.exec_sessions();
@@ -650,10 +647,7 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         &at(j, "status"),
         Equals(json!({"state": "running", "command": "/bin/sh"})),
     )?;
-    assert_eq!(
-        tab_at(&state, j)["title"],
-        format!("Shell: {MULTI} · sidecar")
-    );
+    assert_eq!(tab_at(&state, j)["title"], format!("{MULTI} · sidecar"));
     wait_for_row(&app, j, "/ #")?;
     let requests = fake.exec_requests();
     let picked: Vec<(Option<String>, Vec<String>)> = requests[2..]
@@ -676,7 +670,7 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         Ok(())
     })?;
     let state = app.wait_for(&at(k, "status/state"), Equals("running".into()))?;
-    assert_eq!(tab_at(&state, k)["title"], format!("Shell: {MULTI} · app"));
+    assert_eq!(tab_at(&state, k)["title"], format!("{MULTI} · app"));
     assert_eq!(state["menu"], Value::Null);
     wait_for_row(&app, k, &format!("root@{MULTI}:/#"))?;
     assert_eq!(fake.last_exec().context("an exec")?.container(), "app");
@@ -746,7 +740,16 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
     );
     assert_eq!(tab["status_text"], "Failed");
     assert!(screen(&state, i).iter().any(|r| r == "before-the-break"));
+    let hidden = app.click("terminal-ended-detail").unwrap_err();
+    assert!(
+        hidden.message.contains("no element terminal-ended-detail"),
+        "{hidden}"
+    );
     app.screenshot_themes("up41-shell-connection-broke")?;
+    app.click("terminal-toggle-details")?;
+    app.click("terminal-ended-detail")?;
+    app.screenshot_themes("up41-shell-connection-details")?;
+    app.click("terminal-toggle-details")?;
 
     let pods_exec = || {
         Fault::forbidden()
@@ -761,6 +764,9 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
     fake.inject(Fault::refuse_upgrade().times(1));
     let (_, state) = restart_fails(&app, fake, i, upgrade)?;
     app.screenshot_themes("up41-shell-upgrade-refused")?;
+    app.click("terminal-toggle-details")?;
+    app.click("terminal-ended-detail")?;
+    app.screenshot_themes("up41-shell-upgrade-details")?;
     let i = tab_index(&state, state["dock"]["active"].as_u64().context("active")?)?;
 
     // A proxy strips the upgrade's headers: the API server's 400.

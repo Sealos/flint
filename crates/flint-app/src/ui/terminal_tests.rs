@@ -483,75 +483,172 @@ async fn an_exited_shell_shows_its_code_and_keeps_its_screen(cx: &mut TestAppCon
     );
 }
 
-// covers UP-41: a shell that could not run says why once, in its banner: plain words, then
-// "Details:" and what the server said, in full, wrapping (a long RBAC message keeps its user,
-// verb and namespace); the toolbar says only "Failed".
+// covers UP-41 and #271: failure headlines stay visible and the full details start collapsed.
 #[gpui_kit::test]
 async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
     let mut shell = open(cx);
-    let said = format!(
+    let forbidden = format!(
         "Forbidden: pods \"web-1\" is forbidden: User \"system:serviceaccount:{}:viewer\" \
          cannot create resource \"pods/exec\" in API group \"\" in the namespace \"demo\"",
         "a-rather-long-namespace-name-".repeat(6)
     );
+    let cases = [
+        (
+            ExecFailureKind::Server,
+            forbidden.as_str(),
+            "You don't have permission to open a shell in this pod.",
+        ),
+        (
+            ExecFailureKind::Connection,
+            "the exec connection broke: reset",
+            "The connection to the shell broke.",
+        ),
+        (
+            ExecFailureKind::Upgrade,
+            "failed to switch protocol: 200 OK",
+            "The connection to the cluster can't carry a shell (a proxy may be blocking WebSocket upgrades).",
+        ),
+        (
+            ExecFailureKind::MissingShell,
+            "exec: \"/bin/sh\": executable file not found",
+            "Neither bash nor sh is in this container.",
+        ),
+        (
+            ExecFailureKind::SignIn,
+            "exec credential plugin exited with code 1",
+            "Flint couldn't sign in to the cluster.",
+        ),
+        (
+            ExecFailureKind::Unreachable,
+            "dial tcp 127.0.0.1:6443: connection refused",
+            "Flint couldn't reach the cluster.",
+        ),
+    ];
+    let window = shell.window;
+    let texts = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    for (kind, said, headline) in cases {
+        shell
+            .fake
+            .set_state(ExecState::Failed(ExecFailure::new(kind, said)));
+        shell.settle(cx);
+        let collapsed = texts(cx);
+        assert_eq!(
+            collapsed.iter().filter(|t| t.as_str() == headline).count(),
+            1,
+            "{collapsed:?}"
+        );
+        let headline = headline.to_lowercase();
+        for word in ["failed", "broke"] {
+            assert!(headline.matches(word).count() <= 1, "{headline}");
+        }
+        assert!(!collapsed.iter().any(|t| t.contains(said)), "{collapsed:?}");
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.try_find("terminal-ended-detail").is_none());
+            assert!(window.try_find("terminal-copy-error").is_some());
+            assert_eq!(
+                window.try_find("terminal-restart").is_some(),
+                kind != ExecFailureKind::Server
+            );
+            assert_eq!(
+                window.find("terminal-toggle-details").label(),
+                Some("Show details")
+            );
+            shell.view.update(cx, |v, cx| v.toggle_error_details(cx));
+        })
+        .unwrap();
+        shell.settle(cx);
+        // The core's own lead-in is dropped where the headline already says it.
+        let shown = if kind == ExecFailureKind::Connection {
+            "reset"
+        } else {
+            said
+        };
+        let details = format!("Details: {shown}");
+        assert_eq!(
+            texts(cx)
+                .iter()
+                .filter(|t| t.contains(shown))
+                .collect::<Vec<_>>(),
+            [&details],
+        );
+        assert!(
+            !texts(cx)
+                .iter()
+                .any(|t| t.contains("exec connection broke")),
+            "the lead-in is not repeated"
+        );
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(
+                window.find("terminal-toggle-details").label(),
+                Some("Hide details")
+            );
+            let detail = window.find("terminal-ended-detail").bounds();
+            if kind == ExecFailureKind::Server {
+                assert!(
+                    f32::from(detail.size.height) > 36.,
+                    "the full message wraps: {detail:?}"
+                );
+            }
+            shell.view.update(cx, |v, cx| v.toggle_error_details(cx));
+        })
+        .unwrap();
+        shell.settle(cx);
+        assert!(!texts(cx).iter().any(|t| t.contains(said)));
+    }
+}
+
+// covers #271: a bearer token in what a failed shell said never reaches the headline, the
+// details or Copy error, and the rest of the text stays.
+#[gpui_kit::test]
+async fn a_failed_shell_never_shows_a_bearer_token(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    let said = "Forbidden: pods is forbidden; Authorization: Bearer abcdefghijklmnop0123 was sent";
     shell
         .fake
         .set_state(ExecState::Failed(flint_core::ExecFailure::new(
             flint_core::ExecFailureKind::Server,
-            said.clone(),
+            said,
         )));
     shell.settle(cx);
-    let (texts, banner) = cx
-        .update_window(shell.window, |_, window, _| {
-            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+    let window = shell.window;
+    let texts = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
                 .into_iter()
                 .map(|t| t.text().to_owned())
-                .collect();
-            (texts, window.find("terminal-ended").bounds())
+                .collect::<Vec<_>>()
         })
-        .unwrap();
-    assert!(
-        texts
-            .iter()
-            .any(|t| t == "You don't have permission to open a shell in this pod."),
-        "{texts:?}"
-    );
-    let details = format!("Details: {said}");
-    assert_eq!(
-        texts
-            .iter()
-            .filter(|t| t.contains(&said))
-            .collect::<Vec<_>>(),
-        [&details],
-        "the server's words once, in full"
-    );
-    // Wrapped over more than two lines, not clamped.
-    assert!(f32::from(banner.size.height) > 60., "{banner:?}");
-    // A permission refusal fails the same way again: Copy error, and no Restart shell.
-    let (restart, copy) = cx
-        .update_window(shell.window, |_, window, _| {
-            (
-                window.try_find("terminal-restart").is_some(),
-                window.try_find("terminal-copy-error").is_some(),
-            )
-        })
-        .unwrap();
-    assert!(!restart, "no Restart shell after a permission refusal");
-    assert!(copy, "Copy error on the failed banner");
-    // Another failure can be restarted from its banner, as an ended shell can.
-    shell
-        .fake
-        .set_state(ExecState::Failed(flint_core::ExecFailure::new(
-            flint_core::ExecFailureKind::Connection,
-            "the exec connection broke: reset",
-        )));
+        .unwrap()
+    };
+    assert!(!texts(cx).iter().any(|t| t.contains("abcdefghijklmnop0123")));
+    cx.update_window(window, |_, _, cx| {
+        shell.view.update(cx, |v, cx| v.toggle_error_details(cx))
+    })
+    .unwrap();
     shell.settle(cx);
-    let restart = cx
-        .update_window(shell.window, |_, window, _| {
-            window.try_find("terminal-restart").is_some()
-        })
-        .unwrap();
-    assert!(restart, "Restart shell on the failed banner");
+    let shown = texts(cx);
+    assert!(
+        shown.iter().any(|t| t.contains("pods is forbidden")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|t| t.contains("abcdefghijklmnop0123")),
+        "{shown:?}"
+    );
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+    // The button's action is the dock's; a lone shell window answers it directly.
+    shell.view.update(cx, |v, cx| v.copy_error(cx));
+    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+    assert!(copied.contains("pods is forbidden"), "{copied}");
+    assert!(!copied.contains("abcdefghijklmnop0123"), "{copied}");
 }
 
 // covers UP-41: the bell flashes the screen for a moment.
