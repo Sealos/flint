@@ -303,6 +303,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ---
 
+### UP-150 Controls take my mouse presses
+- **When** I press a row while the list is updating, a button or tab in the top bar, the top edge of a dock tab or the
+  edge of the navigation, or Cmd-click a cluster and press Open Together.
+- **Then** the thing I pressed acts: the row is the one I pressed even if it moved, a press on a control never drags
+  the window, and the edges of the resizable panes do not take presses meant for what is under them.
+- Tests: ui, e2e (real press and release events).
+
 ## M2: Logs and exec
 
 ### UP-40 Read pod logs
@@ -313,8 +320,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Jump to Newest Line) follows again; while it does not follow, the toolbar says "Not following" beside Jump. The tab
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
-  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server) with the
-  server's text under them; an unreachable node is told apart from an unreachable API server. Once a stream has
+  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
+  reveals the full error with credentials hidden, and Copy error copies it. A permission refusal offers Copy error
+  instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
   stays one row in a narrow dock (the toggles and Save move into a "⋯" menu), and one notice line at a time shows
@@ -334,11 +342,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cmd-V (Ctrl-Shift-C and Ctrl-Shift-V on Linux) copy the mouse selection and paste. The wheel scrolls back through
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
-  in this pod." or "Flint couldn't sign in to the cluster.", then what the server said in full), and the output
-  stays readable and copyable until I close the tab; Restart shell (Cmd-R; Ctrl+Shift+R on Linux) starts a new shell
-  in a tab beside it. The tab and its toolbar name the cluster the shell runs on, and two clusters never read the
-  same. Pasting several lines into a shell that would run each one as it arrives asks first, and a huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why.
+  in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
+  hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
+  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
+  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
+  API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
@@ -352,10 +361,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
   and loses any unapplied YAML edit. Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. With many tabs, the tab I open or show stays in view, also when the window is resized, and the tab list
-  (Shift-Cmd-J, or the button at the strip's end) shows every tab with its cluster and status. Opening the same logs
-  or shell again shows its tab while it runs; once it ended or failed, a fresh tab opens beside it, and Reconnect
-  (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's output. An empty dock says
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
+  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
+  strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
+  Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
+  beside it, and Reconnect (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's
+  output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
+  palette as Toggle Tab Error Details) and in Copy error. An empty dock says
   how to open logs or a shell. Log tabs share one memory budget (`log_total_mib`): over it, the tabs I looked at least
   recently drop their oldest lines first, never the one shown, keep streaming, and say "Older lines dropped to save
   memory". An ended tab can give back all its lines, and then says "All lines dropped to save memory."
@@ -381,8 +394,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open logs for a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job (Logs on its row or in its detail
   pane, or Cmd-L), or for a label selector (Open Logs by Label Selector in the palette, which asks for the namespace
   and then the selector).
-- **Then** one tab, titled with the kind and name, shows the lines of every pod and container merged in arrival order, each prefixed with its pod (the
-  part of its name that tells it from the others, and its container when it has several) in a colour of its own; the
+- **Then** one tab, titled `Deployment/web` for a workload or `-l app=web` for a selector, shows the lines of every
+  matching pod and container merged in arrival order. If a container was named, the title adds it as ` · app`.
+  Each line is prefixed with the part of the pod's name that tells it from the others, and its container when it
+  has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
   live, failed or over the limit. Search, severity, timestamps and selection work as for one pod.
@@ -1091,6 +1106,30 @@ Deferred until cluster sets are scheduled (#199).
   it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
+
+### UP-140 Protect a node from Karpenter disruption
+- **When** I select a node Karpenter manages, on a cluster that serves Karpenter, and choose Protect from Disruption…
+  from its row menu, or Allow Disruption… on a protected one.
+- **Then** a confirmation names the cluster, server and node, after any GitOps warning, and says what protection does:
+  Karpenter stops consolidating the node and replacing it for drift, while expiry, interruption and deletion still
+  remove it. Protect sets `karpenter.sh/do-not-disrupt: "true"`; Allow Disruption removes it. Nothing else of the node
+  is written. The server dry-runs the change at review, so RBAC or a webhook refusing it shows before the
+  confirmation. The write is one merge patch bound to the node's uid and to the version read just before it: an
+  annotation other than the reviewed one (even two values that read alike), a node Karpenter no longer manages, or any
+  change between that read and the write, is a conflict that opens a new review, and nothing is overwritten or
+  retried. A cluster that does not keep the annotation as sent shows a warning, not "Protected". A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Already being replaced.** A node Karpenter has already chosen to disrupt carries its `karpenter.sh/disrupted`
+  NoSchedule taint. Protect is still offered, but its confirmation says first that Karpenter is already replacing the
+  node and that protecting it now may not stop that, and once written it shows a warning that the replacement may
+  still go ahead, not "Protected". This is read from the node the review reads; the NodeClaim is not read.
+- **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
+  and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
+  only for the value `"true"`: a node with another value offers Protect, which replaces it.
+- The actions are for one node on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/karpenter_protect.rs`).
 
 ## M6: Install
 

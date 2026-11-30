@@ -8,7 +8,10 @@
 
 use flint_core::exec::fake::FakeExec;
 use flint_core::terminal::TerminalSize;
-use flint_core::{CoreConfig, CoreHandle, ExecState, LogSubject, LogTarget, Settings};
+use flint_core::{
+    CoreConfig, CoreHandle, ExecState, LogSubject, LogTarget, PodSet, Settings, WorkloadKind,
+    WorkloadTarget,
+};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -130,16 +133,23 @@ fn open_shell_on(
     context: &str,
     pod: &str,
 ) -> (u64, FakeExec) {
-    let (session, mut fake) =
-        FakeExec::open(shell_request_on(context, pod).exec_request(TerminalSize::default()));
+    open_shell_for(cx, window, dock, shell_request_on(context, pod))
+}
+
+fn open_shell_for(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    dock: &Entity<Dock>,
+    request: ShellRequest,
+) -> (u64, FakeExec) {
+    let (session, mut fake) = FakeExec::open(request.exec_request(TerminalSize::default()));
     let id = cx
         .update_window(window, |_, window, cx| {
             dock.update(cx, |dock, cx| {
-                let request = shell_request_on(context, pod);
                 let key = TabKey::Shell(request.clone());
                 dock.open(
                     key,
-                    TabCluster::new(context, Some("https://10.0.0.1:6443")),
+                    TabCluster::new(&request.cluster, Some("https://10.0.0.1:6443")),
                     |window, cx| {
                         DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
                     },
@@ -165,15 +175,25 @@ fn open_logs(
     dock: &Entity<Dock>,
     core: &CoreHandle,
 ) -> u64 {
+    open_logs_for(cx, window, dock, core, log_request())
+}
+
+fn open_logs_for(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    dock: &Entity<Dock>,
+    core: &CoreHandle,
+    request: LogRequest,
+) -> u64 {
     let core = core.clone();
     let id = cx
         .update_window(window, |_, window, cx| {
             dock.update(cx, |dock, cx| {
                 dock.open(
-                    TabKey::Logs(log_request()),
-                    TabCluster::new("test", None),
+                    TabKey::Logs(request.clone()),
+                    TabCluster::new(&request.cluster, None),
                     |window, cx| {
-                        DockTab::Logs(cx.new(|cx| LogView::new(core, log_request(), window, cx)))
+                        DockTab::Logs(cx.new(|cx| LogView::new(core, request, window, cx)))
                     },
                     window,
                     cx,
@@ -290,7 +310,7 @@ async fn the_dock_leaks_nothing_once_its_tabs_close(cx: &mut TestAppContext) {
             .map(|id| d.tab(id).unwrap().item(cx).tab_title().to_string())
             .collect::<Vec<_>>()
     });
-    assert_eq!(titles, ["web-1 · app", "Shell: web-1 · app"]);
+    assert_eq!(titles, ["web-1 · app", "web-1 · app"]);
     for action in ["dock::PrevTab", "dock::NextTab"] {
         cx.update_window(window, |_, window, cx| {
             registry::dispatch(action, json!(null), window, cx)
@@ -322,6 +342,90 @@ fn tab_label(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) -> Optio
     .unwrap()
 }
 
+fn assert_tab_title(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    dock: &Entity<Dock>,
+    id: u64,
+    kind: &str,
+    title: &str,
+) {
+    assert_eq!(
+        tab_label(cx, window, id).unwrap(),
+        format!("{kind}: {title} on test")
+    );
+    let entry = dock.read_with(cx, |dock, cx| dock.list_entry(id, cx).unwrap());
+    assert!(
+        entry.starts_with(&format!("{kind}: {title} — test · ")),
+        "{entry}"
+    );
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|drawn| drawn.text() == title),
+            "the tab draws {title:?}"
+        );
+    })
+    .unwrap();
+}
+
+// covers #269: every session tab draws the object and its qualifiers and names its kind.
+#[gpui_kit::test]
+async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, dock) = open_dock(cx);
+    let workload = |pods, container: Option<&str>| LogRequest {
+        subject: LogSubject::Workload(WorkloadTarget {
+            namespace: "demo".into(),
+            pods,
+            container: container.map(str::to_owned),
+        }),
+        ..log_request()
+    };
+    for (request, title) in [
+        (log_request(), "web-1 · app"),
+        (
+            LogRequest {
+                previous: true,
+                ..log_request()
+            },
+            "web-1 · app (previous)",
+        ),
+        (
+            workload(
+                PodSet::Workload {
+                    kind: WorkloadKind::Deployment,
+                    name: "web".into(),
+                },
+                Some("app"),
+            ),
+            "Deployment/web · app",
+        ),
+        (
+            workload(PodSet::Selector("app=web".into()), None),
+            "-l app=web",
+        ),
+    ] {
+        let id = open_logs_for(cx, window, &dock, &core, request);
+        assert_tab_title(cx, window, &dock, id, "Logs", title);
+        close(cx, window, id);
+    }
+    for (container, title) in [(Some("app".into()), "web-1 · app"), (None, "web-1")] {
+        let (id, _fake) = open_shell_for(
+            cx,
+            window,
+            &dock,
+            ShellRequest {
+                container,
+                ..shell_request()
+            },
+        );
+        assert_tab_title(cx, window, &dock, id, "Shell", title);
+        close(cx, window, id);
+    }
+}
+
 // covers UP-41, UP-42: a tab names the cluster its session runs on, and so does a shell's
 // toolbar, so a shell on one cluster never passes for one on another.
 #[gpui_kit::test]
@@ -332,7 +436,7 @@ async fn tabs_name_their_cluster(cx: &mut TestAppContext) {
     let (shell, _fake) = open_shell(cx, window, &dock);
     assert_eq!(
         tab_label(cx, window, logs).as_deref(),
-        Some("web-1 · app on test")
+        Some("Logs: web-1 · app on test")
     );
     assert_eq!(
         tab_label(cx, window, shell).as_deref(),
@@ -758,9 +862,9 @@ async fn a_failed_log_tab_reconnects_beside_itself(cx: &mut TestAppContext) {
     // The copy is numbered, so the two tabs of one request can be told apart.
     let entry =
         |cx: &mut TestAppContext, id| dock.read_with(cx, |d, cx| d.list_entry(id, cx).unwrap());
-    let (first, second) = (entry(cx, id), entry(cx, new));
-    assert!(!first.contains('#'), "{first}");
-    assert!(second.contains(" #2 — "), "{second}");
+    let first = entry(cx, id);
+    assert!(first.starts_with("Logs: web-1 · app — "), "{first}");
+    assert_tab_title(cx, window, &dock, new, "Logs", "web-1 · app #2");
 }
 
 // covers UP-45: a deleted pod's ended log tab offers no Reconnect, by key, palette or button:
@@ -823,6 +927,26 @@ async fn an_exited_shell_asks_to_restart(cx: &mut TestAppContext) {
     .unwrap();
     draw(cx, window);
     assert_eq!(*restarts.borrow(), [id, id]);
+
+    let request = shell_request();
+    let (session, _fake) = FakeExec::open(request.exec_request(TerminalSize::default()));
+    let copy = cx
+        .update_window(window, |_, window, cx| {
+            dock.update(cx, |dock, cx| {
+                dock.open_beside(
+                    id,
+                    TabCluster::new("test", None),
+                    |window, cx| {
+                        DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    draw(cx, window);
+    assert_tab_title(cx, window, &dock, copy.unwrap(), "Shell", "web-1 · app #2");
 }
 
 // covers UP-42: a shell opened again from the pod list while its ended tab stays open is
@@ -1255,6 +1379,25 @@ async fn a_failed_shells_copy_hides_credentials(cx: &mut TestAppContext) {
         assert!(!shown.contains("s3cr3tvalue99"), "{shown}");
         assert!(!shown.contains("abcdefghijklmnop0123"), "{shown}");
         assert!(shown.contains("https://"), "{shown}");
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.try_find("terminal-ended-detail").is_none());
+            window.click("terminal-toggle-details", cx);
+        })
+        .unwrap();
+        draw(cx, window);
+        cx.update_window(window, |_, window, _| {
+            // Details drop the core's own lead-in the headline already says.
+            let said = shown
+                .strip_prefix("the exec connection broke:")
+                .map_or(shown.as_str(), str::trim);
+            let detail = format!("Details: {said}");
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|t| t.text() == detail)
+            );
+        })
+        .unwrap();
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
         cx.update_window(window, |_, window, cx| {
             window.click("terminal-copy-error", cx)
@@ -1322,6 +1465,18 @@ async fn a_failed_log_tab_copies_its_error(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
         Some(said)
     );
+    // The details toggle is a palette action too, for a tab that has an error.
+    let detail_shown = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            window.try_find("log-ended-detail").is_some()
+        })
+        .unwrap()
+    };
+    assert!(!detail_shown(cx));
+    dispatch(cx, window, "dock::ToggleTabErrorDetails");
+    assert!(detail_shown(cx));
+    dispatch(cx, window, "dock::ToggleTabErrorDetails");
+    assert!(!detail_shown(cx));
 }
 
 // covers #270: a Previous Logs tab still reading counts toward a cluster's badge, which a

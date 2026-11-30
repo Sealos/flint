@@ -48,6 +48,9 @@ pub struct AppState {
     pub sets: ClusterSetsState,
     /// The Settings modal and its draft.
     pub settings: SettingsState,
+    /// How many presses asked the system to move or zoom the window (a press on the bare top
+    /// rows does; one on a control must not).
+    pub window_move_requests: usize,
 }
 
 /// The open dashboard of one cluster.
