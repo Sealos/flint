@@ -94,8 +94,8 @@ pub(super) struct CardRoute<'a> {
 
 /// Why a card's Sign in is disabled when its cluster's route changed since Keep Watching was
 /// turned on: the core refuses such a click, so the card does not offer it.
-pub(super) const ROUTE_CHANGED: &str =
-    "Its server or proxy changed since Keep Watching was turned on. Turn Keep Watching on again.";
+pub(super) const ROUTE_CHANGED: &str = "Its server or proxy changed since Keep Watching was \
+     turned on. Stop Watching, then Keep Watching again to sign in on the new route.";
 
 /// The Sign in of a watched cluster's card, if it shows one: only for a cluster that needs a
 /// sign-in through an exec plugin and does not sign in `elsewhere`: the selected cluster signs

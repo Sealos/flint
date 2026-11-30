@@ -190,6 +190,37 @@ async fn a_click_older_than_the_window_is_refused() {
     nothing_starts(&plugin).await;
 }
 
+// A cluster whose route (its server with its proxy) is no longer the one Keep Watching was turned
+// on for refuses the click, even from a card drawn for its server now, and nothing runs.
+#[tokio::test]
+async fn a_click_on_another_route_than_kept_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let r = revoked(&manager);
+    let settings = std::sync::Arc::make_mut(&mut manager.settings);
+    let entry = settings
+        .watched_clusters
+        .iter_mut()
+        .find(|entry| entry.context == "dev")
+        .unwrap();
+    entry.server = "http://127.0.0.1:2".to_owned();
+
+    let refused = manager.sign_in_watched(
+        "dev",
+        SERVER,
+        view.definition,
+        view.shown_sign_in,
+        r,
+        Instant::now(),
+    );
+
+    assert!(refused.unwrap_err().contains("changed"));
+    assert!(!manager.keep.has_feed("dev"));
+    nothing_starts(&plugin).await;
+}
+
 // A definition changed between the click and the plugin's start drops the connection before it
 // runs anything.
 #[tokio::test]

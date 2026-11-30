@@ -1367,6 +1367,33 @@ async fn a_sign_in_window_runs_from_the_click() {
     );
 }
 
+// A click admitted to its attempt just inside the window, whose program would start after it,
+// runs nothing: the launch check counts the window from the click too.
+#[tokio::test]
+async fn a_window_ending_before_the_launch_runs_nothing() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let view = manager.keep_watching_views()["dev"].clone();
+    let member = dev_member(&manager);
+    let clicked = Instant::now()
+        .checked_sub(Duration::from_millis(59_800))
+        .unwrap();
+    manager
+        .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
+        .expect("in time");
+
+    let access = manager
+        .take_member_sign_in("dev", Role::Background, 0)
+        .expect("admitted in time");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    let refused = lease.launch_refusal().await.expect("refused at the launch");
+    assert!(refused.contains("too long ago"), "{refused}");
+    assert!(plugin.starts().is_empty());
+}
+
 // A click made on a view that no longer shows the definition is refused, and runs nothing.
 #[tokio::test]
 async fn a_stale_sign_in_click_is_refused() {
