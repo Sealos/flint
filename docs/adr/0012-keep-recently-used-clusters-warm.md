@@ -88,6 +88,8 @@ launch**.
   context runs none, and neither does one whose files changed until they are read again. Turning the toggle off,
   removing the context or quitting the app kills a plugin that is running. Auth providers are not eligible, because
   their command cannot be stopped once it starts.
+- **Several plugin clusters at once.** Expiry off-screen and concurrent plugin runs are decided in
+  [ADR-0022](./0022-several-cloud-logins-at-once.md), which keeps these rules.
 - **Failure.** The first failure of a plugin, or a 401, stops the feed with no retry and shows **sign-in needed**
   until the person selects the cluster or changes the toggle. A background request is sent once, without the
   client's retries. A credential that runs nothing retries a failed connection after a minute.
