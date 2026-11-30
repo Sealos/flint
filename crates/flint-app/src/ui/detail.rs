@@ -2119,6 +2119,7 @@ impl Render for DetailView {
                 .min_h_0()
                 .child(self.render_yaml_bar(detail, &theme, cx))
                 .children(self.render_edit_message(&theme))
+                .children(self.render_edit_problems(&theme))
                 .child(div().flex_1().min_h_0().child(self.render_yaml_body()))
                 .into_any_element(),
         };
@@ -2152,6 +2153,9 @@ mod actions;
 
 #[path = "detail_edit.rs"]
 mod edit;
+
+#[path = "detail_edit_check.rs"]
+mod edit_check;
 
 #[path = "detail_pods.rs"]
 mod pods;
