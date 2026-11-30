@@ -247,6 +247,18 @@ impl State {
             .unwrap_or_else(|| json!([]))
     }
 
+    /// Adds a text column to a resource's Table, empty in every row it holds.
+    pub fn add_column(&mut self, gvr: &Gvr, name: &str) {
+        if let Some(table) = self.tables.get_mut(gvr) {
+            if let Some(columns) = table.columns.as_array_mut() {
+                columns.push(json!({"name": name, "type": "string", "format": "", "description": "", "priority": 0}));
+            }
+            for row in &mut table.rows {
+                row.push_cell(json!(""));
+            }
+        }
+    }
+
     /// The current rows matching a namespace and the query's selectors.
     pub fn rows(&self, gvr: &Gvr, namespace: Option<&str>, query: &Query) -> Vec<FakeRow> {
         self.tables

@@ -154,6 +154,13 @@ impl FakeRow {
             .and_then(Value::as_object_mut)
     }
 
+    /// Adds a cell at the end, for a column added to its Table.
+    pub(crate) fn push_cell(&mut self, value: Value) {
+        if let Some(cells) = self.cells_mut() {
+            cells.push(value);
+        }
+    }
+
     fn cells_mut(&mut self) -> Option<&mut Vec<Value>> {
         self.0.get_mut("cells").and_then(Value::as_array_mut)
     }
