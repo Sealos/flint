@@ -8,7 +8,8 @@
 //!
 //! Alerts are per [`AlertKey`]: a kind of problem on one workload. A rollout's replacement pods
 //! have new UIDs but the same owner, so they stay one alert. An object with no usable owner is
-//! its own group, keyed by name, so a recreated object continues the same alert.
+//! its own group, keyed by name, so a recreated object continues the same alert. Karpenter
+//! NodeClaims stuck on the way in are one alert per NodePool that launched them.
 //!
 //! # Life of an alert
 //!
@@ -181,6 +182,18 @@ pub struct AlertKey {
 fn key_of(problem: &Problem) -> AlertKey {
     let subject = match (&problem.id.subject, &problem.owner) {
         (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
+        // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
+        (
+            ProblemSubject::Scaler {
+                scaler: Scaler::NodeClaim,
+                ..
+            },
+            Some(pool),
+        ) => AlertSubject::Scaler {
+            scaler: Scaler::NodePool,
+            namespace: String::new(),
+            name: pool.name.clone(),
+        },
         (
             ProblemSubject::Scaler {
                 scaler,
@@ -245,11 +258,12 @@ fn key_of(problem: &Problem) -> AlertKey {
 
 /// The kind an alert is keyed by. A ScaledObject's two issues are one alert: its own failure and
 /// its HPA's limit can take turns while the object stays in trouble, and a switch is not news.
-/// Both kinds are always checked together, so the one standing for them is unchecked with them.
+/// A NodePool's are too, for the same reason. Both kinds are always checked together, so the one
+/// standing for them is unchecked with them.
 fn alert_kind(kind: ProblemKind) -> ProblemKind {
     match kind {
-        ProblemKind::Scaling(Scaler::Keda, _) => {
-            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale)
+        ProblemKind::Scaling(scaler @ (Scaler::Keda | Scaler::NodePool), _) => {
+            ProblemKind::Scaling(scaler, ScalingIssue::CannotScale)
         }
         other => other,
     }
@@ -379,6 +393,13 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         // Keyed by one kind for both of its issues: see `alert_kind`.
         ProblemKind::Scaling(Scaler::Keda, _) => {
             "ScaledObject no longer reported as unable to scale or at its maximum"
+        }
+        // Keyed by one kind for both of its issues: see `alert_kind`.
+        ProblemKind::Scaling(Scaler::NodePool, _) => {
+            "NodePool no longer reported as unable to launch nodes or at a resource limit"
+        }
+        ProblemKind::Scaling(Scaler::NodeClaim, _) => {
+            "NodePool's NodeClaims no longer reported as stuck"
         }
         ProblemKind::Scaling(_, ScalingIssue::CannotScale) => {
             "Autoscaler no longer reported as unable to scale"

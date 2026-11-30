@@ -991,6 +991,7 @@ impl ClusterManager {
                 snapshots,
                 paused,
                 budget,
+                retries,
             } => {
                 let internal = self.internal_tx.clone();
                 let context = cluster.clone();
@@ -1033,6 +1034,7 @@ impl ClusterManager {
                     Arc::new(KubeLogSource::new(lookup.clone())),
                     Arc::new(KubePodSource::new(lookup)),
                     self.route_changes.subscribe(),
+                    retries,
                 );
                 let sessions = &self.log_sessions;
                 let stop = self
@@ -9199,6 +9201,7 @@ users:
             snapshots,
             paused,
             budget: crate::logs::Budgeted::new(manager.log_budget(), 1),
+            retries: tokio::sync::mpsc::unbounded_channel().1,
         };
         if taken_late {
             rewrite_file(&mut manager, &path, &first).await;

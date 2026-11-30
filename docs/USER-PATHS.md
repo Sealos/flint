@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's nine kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -603,7 +603,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
+  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
+  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -798,8 +799,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs or KEDA ScaledObjects (or in a
-  combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
+  NodePools or NodeClaims (or in a combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -1022,6 +1023,43 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
+
+### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
+- **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready
+  or its validation failed) or `NodeRegistrationHealthy` false (Karpenter found the nodes it launches keep failing to
+  launch or register) for over two minutes; or has reached one of its non-zero `spec.limits` with what it has
+  provisioned (`status.resources`) for longer than the shared at-limit wait (15 minutes by default, UP-133); or a
+  NodeClaim's node registered but has not finished initializing ten minutes later, or Karpenter matched several nodes
+  to it for over two minutes.
+- **Then** the cluster dashboard and the set cards show one **Karpenter problems** count for NodePools and NodeClaims
+  together, apart from the HPA and KEDA counts, hidden while it is zero; clicking it opens NodePools filtered to those
+  with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
+  NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
+  and the problem lists name them (a NodeClaim grouped under its NodePool). A desktop alert follows the usual rules:
+  one per NodePool, which stays one alert while it switches between unable to launch and at its limit, and one per
+  NodePool for all of its stuck NodeClaims, however many there are.
+- Left out on purpose, so that a NodeClaim being replaced as designed is never a problem: one not yet launched or
+  registered (Karpenter deletes it after five or fifteen minutes and launches another, and the NodePool's
+  `NodeRegistrationHealthy` reports the pattern once), one waiting on a node that is not ready (that node's own
+  problem says so) or being rebooted, and one drifted (`Drifted` true) or deleting (its pace is set by disruption
+  budgets, `do-not-disrupt` and PodDisruptionBudgets). A deleting NodePool, a limit of zero, a static NodePool
+  (`spec.replicas`) and an `Unknown` condition are never problems either. `NodeRegistrationHealthy` stays false on a
+  NodePool that has launched nothing since, so it counts only while one of the pool's NodeClaims was seen on its way
+  in during the last 30 minutes. The two minutes count from the oldest failing condition's transition, and a failure
+  counts as over only after two minutes without it. Unable to launch and at a limit are judged apart, and the one that
+  has lasted longer is the NodePool's problem.
+- A limit counts as reached when what is provisioned is equal to it or more: a NodePool whose room left is smaller
+  than the next node it would launch is not seen as at its limit. Karpenter records no time for reaching a limit, so
+  its wait counts from the first time Flint saw it there, and starts over after NodePools could not be read.
+- Flint asks discovery whether a cluster serves `karpenter.sh/v1` NodePools and NodeClaims before reading them, and
+  asks again every ten minutes where it does not: without Karpenter there is nothing to check, the count is a hidden
+  zero, and they are never listed. When Flint may not read either of them on a cluster that serves Karpenter, the
+  count says it cannot be checked and is never zero, and so do that kind's badge and Problems toggle. Behaviour on a
+  real Karpenter cluster is not yet verified there. Older installs that serve only `karpenter.sh/v1beta1` count as not
+  serving Karpenter: their count is a hidden zero, not a check.
+- Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
+  `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
+  `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
 ### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.

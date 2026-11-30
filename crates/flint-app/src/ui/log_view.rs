@@ -59,9 +59,9 @@ use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
 use super::notice::notice;
 use super::registry::{
-    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs, SaveLines,
-    SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly,
-    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
+    RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
+    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -801,6 +801,18 @@ impl LogView {
         })
     }
 
+    /// Reads the stream of `pod`'s `container` again if it failed, and no other: the workload
+    /// session's own streams, so on the connection this tab opened on.
+    pub(in crate::ui) fn retry_stream(&self, pod: &str, uid: &str, container: &str) {
+        self.session.retry_stream(pod, uid, container);
+    }
+
+    /// Whether the tab's session can still take a retry: not once it was stopped (its cluster
+    /// disconnected), when the tab is reopened instead.
+    pub(in crate::ui) fn can_retry(&self) -> bool {
+        self.session.can_retry()
+    }
+
     /// How lines are drawn now.
     fn line_view(&self) -> log_model::LineView<'_> {
         log_model::LineView {
@@ -1491,9 +1503,16 @@ impl LogView {
                                 .child(count)
                                 .test_support(),
                         )
-                        .when_some(self.snapshot.pods.clone(), |el, pods| {
-                            el.child(Self::streams_button(&pods, theme))
-                        })
+                        .when_some(
+                            self.snapshot.pods.clone(),
+                            |el, pods| {
+                                el.child(Self::streams_button(
+                                    &pods,
+                                    self.session.can_retry(),
+                                    theme,
+                                ))
+                            },
+                        )
                     })
                     .child(div().flex_1())
                     .child(
@@ -1751,10 +1770,22 @@ impl LogView {
 
     /// The streams of a workload tab in a few words, opening the list of them: each pod's
     /// container with its state (and the error of one that failed), the ones that need a look
-    /// first. Choosing one opens that pod's logs in a tab of its own.
-    fn streams_button(pods: &Arc<flint_core::PodSetStatus>, theme: &Theme) -> impl IntoElement {
+    /// first. Choosing one opens that pod's logs in a tab of its own. A failed one can be read
+    /// again while the session can take it (`session_open`).
+    fn streams_button(
+        pods: &Arc<flint_core::PodSetStatus>,
+        session_open: bool,
+        theme: &Theme,
+    ) -> impl IntoElement {
         let rows = log_model::stream_rows(pods);
-        let notes = log_model::stream_notes(pods);
+        let mut notes = log_model::stream_notes(pods);
+        if !session_open
+            && rows
+                .iter()
+                .any(|row| row.error.is_some() && !row.pod_deleted)
+        {
+            notes.push(log_model::RETRY_ENDED_NOTE.to_owned());
+        }
         let color = if pods.failed() > 0 {
             theme.warning
         } else {
@@ -1771,17 +1802,56 @@ impl LogView {
             .dropdown_menu(move |menu, window, cx| {
                 menu_record::record(cx, "log-streams", || {
                     rows.iter()
-                        .map(|row| menu_record::Entry::new(row.entry(), true))
+                        .flat_map(|row| {
+                            let error = row
+                                .error_shown()
+                                .map(|error| menu_record::Entry::new(error, false));
+                            let retry = row.retry_entry(session_open).map(|entry| match entry {
+                                log_model::RetryEntry::Offer(label) => {
+                                    menu_record::Entry::new(label, true)
+                                }
+                                log_model::RetryEntry::Note(note) => {
+                                    menu_record::Entry::new(note, false)
+                                }
+                            });
+                            std::iter::once(menu_record::Entry::new(row.entry(), true))
+                                .chain(error)
+                                .chain(retry)
+                        })
+                        .chain(
+                            notes
+                                .iter()
+                                .map(|note| menu_record::Entry::new(note.clone(), false)),
+                        )
                         .collect()
                 });
+                // Each row opens that container's logs; a failed one also says what the server
+                // said, and offers to read it again.
                 let menu = rows.iter().fold(menu, |menu, row| {
-                    menu.item(PopupMenuItem::new(row.entry()).on_click(registry::on_click(
-                        OpenPodLogs {
+                    let menu = menu.item(PopupMenuItem::new(row.entry()).on_click(
+                        registry::on_click(OpenPodLogs {
                             pod: row.pod.clone(),
                             container: row.container.clone(),
                             uid: Some(row.uid.clone()),
-                        },
-                    )))
+                        }),
+                    ));
+                    let menu = match row.error_shown() {
+                        Some(error) => menu.label(error),
+                        None => menu,
+                    };
+                    match row.retry_entry(session_open) {
+                        Some(log_model::RetryEntry::Offer(label)) => {
+                            menu.item(PopupMenuItem::new(label).on_click(registry::on_click(
+                                RetryPodStream {
+                                    pod: row.pod.clone(),
+                                    container: row.container.clone(),
+                                    uid: row.uid.clone(),
+                                },
+                            )))
+                        }
+                        Some(log_model::RetryEntry::Note(note)) => menu.label(note),
+                        None => menu,
+                    }
                 });
                 let menu = notes
                     .iter()
