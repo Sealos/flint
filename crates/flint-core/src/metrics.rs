@@ -256,6 +256,11 @@ pub struct PodSample {
 }
 
 impl PodSample {
+    /// When the sample's window opened, in Unix seconds, if the server gave a usable window.
+    pub fn window_start(&self) -> Option<i64> {
+        self.window_start
+    }
+
     /// Whether this sample can belong to a pod created at `created` (Unix seconds). The metrics
     /// API sends no uid, so a pod recreated under the same name is told apart by its window,
     /// which cannot open before the pod exists. Without both times nothing is proved.
