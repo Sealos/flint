@@ -1216,7 +1216,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.navigated();
         match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
             Ok(()) => {
                 // Only a move that closes the pane: a set's member keeps it open.
@@ -1245,13 +1244,20 @@ impl Workspace {
                 {
                     return;
                 }
+                // The pick goes ahead: a click waiting on an earlier navigation is over.
+                self.navigated(cx);
                 // Selecting any cluster leaves Home, also for the active one's own view.
                 self.leave_home();
                 let cluster = action.cluster.clone();
                 // The sidebar's cursor follows the cluster picked, however it was picked.
                 self.sidebar_cursor = Some(cluster.clone());
                 let already_active = self.cluster.as_deref() == Some(cluster.as_str());
-                self.home.activating(&cluster);
+                // Asked for again, pinned to what was picked, if an activation still out undoes
+                // it on arrival.
+                if let Some(picked) = self.picked(&cluster, cx) {
+                    self.home.activating(&picked);
+                    self.model.update(cx, |m, _| m.picked = Some(picked));
+                }
                 self.model.update(cx, |m, _| m.activate(cluster));
                 if leaves_set && already_active {
                     // The core ignores activating the active cluster, so nothing else closes the
@@ -1765,6 +1771,7 @@ impl Workspace {
                 {
                     return;
                 }
+                self.navigated(cx);
                 self.open_kind(&entry, window, cx)
             }
             None => tracing::warn!("{}", self.check_open_view(action, cx).unwrap_err()),

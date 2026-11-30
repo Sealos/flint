@@ -16,6 +16,7 @@ use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
 use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, WatchStep, write_kubeconfigs};
+use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
@@ -854,4 +855,79 @@ fn delivery_records_the_refusal_and_the_list_is_bounded() {
         );
     }
     assert_eq!(tracker.recent().count(), MAX_RECENT);
+}
+
+#[test]
+fn a_disconnected_cluster_tells_how_to_connect_it_and_what_was_not_done() {
+    use flint_core::handle::ActivationRefused;
+    let open = super::refusal_text(ActivationRefused::Disconnected, "prod", false);
+    assert!(open.contains("was not opened"), "{open}");
+    assert!(open.contains("Select it in the sidebar"), "{open}");
+    let prompt = super::refusal_text(ActivationRefused::Disconnected, "prod", true);
+    assert!(prompt.contains("prompt was not copied"), "{prompt}");
+    assert!(prompt.contains("Select it in the sidebar"), "{prompt}");
+    assert!(!prompt.contains("not opened"), "{prompt}");
+}
+
+// An alert opened, then another navigation: the alert's activation answered late shows nothing,
+// and the selection goes back to what the person chose meanwhile.
+#[gpui_kit::test]
+async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.activate(cx, "kind-beta").await;
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    let tag = center.update(cx, |center, cx| {
+        let summary = center
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap()
+            .clone();
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: Arc::from("kind-alpha"),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: Some(ProblemSeverity::Critical),
+        });
+        let input = TrackerInput {
+            cluster: Arc::from("kind-alpha"),
+            origin: AlertOrigin::of(&summary),
+            label: "kind-alpha".to_owned(),
+            reading: Reading::Muted,
+        };
+        center.tracker.record(event, &input).tag
+    });
+    center.update(cx, |center, cx| center.open(&tag, cx));
+    // The person navigates before the answer: a pick of kind-beta.
+    t.model.update(cx, |model, _| {
+        model.navigation_epoch += 1;
+        let beta = model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        model.picked = Some(super::PickedCluster {
+            name: "kind-beta".into(),
+            pin: beta.read_pin(),
+            generation: beta.generation,
+            at: model.navigation_epoch,
+        });
+    });
+    cx.run_until_parked();
+    let wanted = center.read_with(cx, |center, _| center.wanted_overview().cloned());
+    assert_eq!(wanted, None, "no overview for a stale click");
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .active_cluster()
+            .is_some_and(|c| c.info.name == "kind-beta")
+    })
+    .await;
 }

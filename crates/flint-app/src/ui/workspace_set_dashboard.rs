@@ -74,8 +74,11 @@ impl Workspace {
     /// The navigation's Overview: of the set while one is open, else of the active cluster.
     pub(in super::super) fn open_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sets.is_open() {
+            self.leave_home();
             self.open_set_dashboard(&OpenClusterSetDashboard, window, cx);
-        } else {
+        } else if self.cluster.is_some() {
+            self.leave_home();
+            self.navigated(cx);
             self.open_dashboard(window, cx);
         }
     }
@@ -90,7 +93,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.navigated();
         if !self.sets.is_open() {
             return;
         }
@@ -99,6 +101,7 @@ impl Workspace {
             window.focus(&focus, cx);
             return;
         }
+        self.navigated(cx);
         self.close_set_detail(cx);
         let mut updates = self.model.read(cx).core().telemetry_updates();
         let workspace = cx.weak_entity();
@@ -157,6 +160,7 @@ impl Workspace {
             return;
         }
         let (kind, focus) = (run.kind.clone(), run.list.read(cx).focus_handle().clone());
+        self.navigated(cx);
         self.nav
             .update(cx, |nav, cx| nav.set_selected(Some(kind), cx));
         window.focus(&focus, cx);

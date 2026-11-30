@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::super::super::list::{CountedObjects, ObjectFilter};
+use super::super::super::registry;
 use super::super::super::support_tests::{TestWorkspace, WAIT, objects, open_workspace};
 use super::super::feed::{FeedId, ProblemList, ProblemLists};
 use super::super::{METRICS_WAITING, NO_VALUE, ProblemTile, category_label};
@@ -756,4 +757,102 @@ async fn closing_the_set_closes_its_dashboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!dashboard_open(cx, &t));
     assert!(!t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()));
+}
+
+fn click_waiting(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.begin_problem_for_test("kind-beta", window, cx)
+        });
+    })
+    .unwrap();
+    assert!(waiting(cx, t), "the click is waiting");
+}
+
+fn waiting(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    t.workspace
+        .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+}
+
+// Every way out of the dashboard ends a problem click that was waiting for its cluster.
+#[gpui_kit::test]
+async fn showing_the_list_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch("cluster_sets::ShowClusterSetList", Value::Null, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn opening_a_member_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch(OPEN_MEMBER, json!({ "cluster": "kind-beta" }), window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn opening_a_set_problem_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        registry::dispatch(
+            OPEN_PROBLEM,
+            json!({ "category": "failing_pods", "cluster": "kind-beta" }),
+            window,
+            cx,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!waiting(cx, &t));
+}
+
+#[gpui_kit::test]
+async fn a_dashboard_link_that_opens_nothing_keeps_a_waiting_problem_click(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path()).await;
+    click_waiting(cx, &t);
+    // A card of a cluster that is not a member: refused, and nothing opens.
+    let _ = cx
+        .update_window(t.window, |_, window, cx| {
+            registry::dispatch(OPEN_MEMBER, json!({ "cluster": "no-such" }), window, cx)
+        })
+        .unwrap();
+    assert!(waiting(cx, &t));
+}
+
+// A row that held focus went with a rebuild: focus falls back to the dashboard.
+#[gpui_kit::test]
+async fn focus_falls_back_to_the_dashboard_when_its_row_goes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    view.update(cx, |view, _| {
+        view.focus_inside = true;
+        view.refocus = 3;
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        let elsewhere = cx.focus_handle();
+        window.focus(&elsewhere, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(view.read(cx).focus.contains_focused(window, cx));
+    })
+    .unwrap();
 }

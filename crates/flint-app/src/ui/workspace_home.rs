@@ -9,6 +9,7 @@
 // module-tests: workspace_home_tests.rs
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flint_core::SlotBinding;
 use flint_core::handle::ReadPin;
@@ -19,6 +20,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
 use gpui_kit::*;
 use jiff::Timestamp;
 
+use super::super::clusters::PickedCluster;
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
     CardActions, CardTarget, ClusterRead, unreadable_state,
@@ -82,8 +84,20 @@ pub(in crate::ui) struct HomePage {
     pub(in crate::ui) activations_out: usize,
     /// The cluster picked in the sidebar while an activation was out: asked for again once the
     /// last answer is in, so the later choice wins.
-    pub(in crate::ui) reselect: Option<String>,
+    pub(in crate::ui) reselect: Option<Reselect>,
+    /// Home was opened while an activation was out: the cluster it moves to is no one's
+    /// navigation, so Home stays, until the next navigation.
+    pub(in crate::ui) adopt: bool,
     _activate_problem: Vec<Task<()>>,
+}
+
+/// A cluster the person picked, asked for again (pinned to what they picked) once the
+/// activations out are answered.
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct Reselect {
+    pub(in crate::ui) cluster: String,
+    pub(in crate::ui) pin: ReadPin,
+    pub(in crate::ui) generation: u64,
 }
 
 /// A problem click waiting for its cluster.
@@ -94,24 +108,52 @@ pub(in crate::ui) struct PendingProblem {
     pub(in crate::ui) epoch: u64,
     /// The running set at the click. A different one opened since is not this click's.
     pub(in crate::ui) set: Option<EntityId>,
+    /// The discovery that could not vouch for every API group and left the object unopened: the
+    /// click waits for the next one, and is refused if that fails as well.
+    pub(in crate::ui) partial: Option<Arc<flint_core::ClusterDiscovery>>,
 }
 
 impl HomePage {
     /// The person navigated: a waiting click and any pick to ask again are over.
-    pub(in crate::ui) fn navigated(&mut self) {
+    fn navigated(&mut self) {
         self.epoch += 1;
         self.opening_problem = None;
         self.reselect = None;
+        self.adopt = false;
     }
 
     /// `cluster` is about to be the selection by the person's last navigation: if activations
     /// are still out, it is asked for again after them, so it wins.
-    pub(in crate::ui) fn activating(&mut self, cluster: &str) {
-        self.reselect = (self.activations_out > 0).then(|| cluster.to_owned());
+    pub(in crate::ui) fn activating(&mut self, picked: &PickedCluster) {
+        self.reselect = (self.activations_out > 0).then(|| Reselect {
+            cluster: picked.name.clone(),
+            pin: picked.pin.clone(),
+            generation: picked.generation,
+        });
     }
 }
 
 impl Workspace {
+    /// Every navigation by the person passes here, once its checks have passed (a key that does
+    /// nothing is not one): a waiting problem click, here or on an alert, is over. Called from
+    /// each handler that changes the view or the cluster, and from nowhere else.
+    pub(in crate::ui) fn navigated(&mut self, cx: &mut Context<Self>) {
+        self.home.navigated();
+        self.model
+            .update(cx, |model, _| model.navigation_epoch += 1);
+    }
+
+    /// The cluster `name` as the person sees it now, for a pick that is asked for again pinned.
+    pub(in crate::ui) fn picked(&self, name: &str, cx: &App) -> Option<PickedCluster> {
+        let summary = self.cluster_summary(name, cx)?;
+        Some(PickedCluster {
+            name: name.to_owned(),
+            pin: summary.read_pin(),
+            generation: summary.generation,
+            at: self.model.read(cx).navigation_epoch,
+        })
+    }
+
     /// Reads the cards again whenever a feed changes, and as their values age.
     pub(super) fn watch_home_feeds(&mut self, cx: &mut Context<Self>) {
         let mut updates = self.model.read(cx).core().telemetry_updates();
@@ -146,7 +188,9 @@ impl Workspace {
 
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.navigated();
+        self.navigated(cx);
+        // An activation still out moves the cluster later: not a reason to leave Home.
+        self.home.adopt = self.home.activations_out > 0;
         self.home.open = true;
         self.home.opened_over = Some(self.main_key());
         // Out of a list or detail now hidden, onto the home screen, so keys reach the workspace
@@ -166,7 +210,11 @@ impl Workspace {
     /// cards when what they show changed. Called as the workspace draws.
     pub(super) fn home_follow_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.open && self.home.opened_over.as_ref() != Some(&self.main_key()) {
-            self.leave_home();
+            if self.home.adopt {
+                self.home.opened_over = Some(self.main_key());
+            } else {
+                self.leave_home();
+            }
         }
         // A problem row that held focus went with a refresh: focus falls back to the list, so
         // Up and Down keep moving through what is left. Only the frames right after the
@@ -469,18 +517,19 @@ impl Workspace {
             .cluster
             .clone()
             .expect("a problem row names its cluster");
-        self.home.navigated();
+        self.navigated(cx);
         let epoch = self.home.epoch;
         self.home.opening_problem = Some(PendingProblem {
             object,
             slot,
             epoch,
             set: self.sets.running.as_ref().map(|r| r.list.entity_id()),
+            partial: None,
         });
-        if self.finish_cross_cluster_problem(false, window, cx) {
-            // Opened at once, with no activation of its own: one still out for an earlier
-            // click must not move the selection away from it.
-            self.home.activating(&cluster);
+        // Opened at once only with no activation out: a later answer to an earlier one would
+        // move the cluster away from the object just opened. With one out, this click's own
+        // activation is asked for behind it, and the object opens when that is answered.
+        if self.home.activations_out == 0 && self.finish_cross_cluster_problem(false, window, cx) {
             return;
         }
         self.activate_for_problem(&cluster, pin, slot.generation, epoch, window, cx);
@@ -498,6 +547,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(picked) = self.picked(cluster, cx) {
+            self.model
+                .update(cx, |model, _| model.picked = Some(picked));
+        }
         let answer = self.model.update(cx, |model, _| {
             model.activate_pinned(cluster, pin, generation)
         });
@@ -507,7 +560,7 @@ impl Workspace {
         self.home.activations_out += 1;
         let task = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            let _ = this.update_in(cx, |ws, _, cx| {
+            let _ = this.update_in(cx, |ws, window, cx| {
                 ws.home.activations_out -= 1;
                 if let Err(error) = answer
                     && ws
@@ -523,14 +576,64 @@ impl Workspace {
                         cx,
                     );
                 }
-                if ws.home.activations_out == 0
-                    && let Some(cluster) = ws.home.reselect.take()
-                {
-                    ws.model.update(cx, |model, _| model.activate(cluster));
+                if ws.home.activations_out == 0 {
+                    if let Some(again) = ws.home.reselect.take() {
+                        ws.reselect(again, cx);
+                    } else {
+                        // The cluster may already be the active one, with nothing else to say
+                        // it changed.
+                        ws.finish_cross_cluster_problem(false, window, cx);
+                    }
                 }
             });
         });
         self.home._activate_problem.push(task);
+    }
+
+    /// Whether a problem click is waiting for its cluster.
+    #[cfg(test)]
+    pub(in crate::ui) fn problem_waiting_for_test(&self) -> bool {
+        self.home.opening_problem.is_some()
+    }
+
+    /// A click on a problem of `cluster`'s pod `demo/web`, as a row of the dashboard would make it.
+    #[cfg(test)]
+    pub(in crate::ui) fn begin_problem_for_test(
+        &mut self,
+        cluster: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = self
+            .cluster_summary(cluster, cx)
+            .expect("cluster is listed");
+        let (pin, slot, server) = (
+            summary.read_pin(),
+            summary.slot_binding(),
+            summary.info.server.clone(),
+        );
+        let object = OpenObject {
+            kind: "pods".into(),
+            namespace: Some("demo".into()),
+            name: "web".into(),
+            cluster: Some(cluster.to_owned()),
+            server,
+        };
+        self.begin_problem(object, slot, pin, window, cx);
+    }
+
+    /// Asks again for the cluster the person picked while activations were out. Pinned to what
+    /// they picked: if that changed since, or was disconnected, nothing moves.
+    fn reselect(&mut self, again: Reselect, cx: &mut Context<Self>) {
+        let answer = self.model.update(cx, |model, _| {
+            model.activate_pinned(&again.cluster, again.pin, again.generation)
+        });
+        cx.spawn(async move |_, _| {
+            if let Err(error) = answer.await {
+                tracing::warn!(?error, "the picked cluster was not selected again");
+            }
+        })
+        .detach();
     }
 
     /// Wait for the pinned activation and discovery, then use the single-cluster row handler.
@@ -569,6 +672,10 @@ impl Workspace {
             self.home.opening_problem = None;
             return false;
         }
+        // An activation still out moves the cluster when it is answered: wait for the last.
+        if self.home.activations_out > 0 {
+            return false;
+        }
         if !active
             || self
                 .model
@@ -576,6 +683,24 @@ impl Workspace {
                 .discovered(cluster)
                 .is_none_or(|found| found.discovery.is_none())
         {
+            return false;
+        }
+        // A discovery that could not vouch for every API group proves nothing about a kind it
+        // lacks: the click waits for the next one, and is refused if that lacks it too.
+        if self.nav_entry(&object.kind, cx).is_none()
+            && let Some(found) = self
+                .model
+                .read(cx)
+                .discovered(cluster)
+                .and_then(|found| found.discovery.clone())
+            && !found.incomplete_groups.is_empty()
+            && let Some(pending) = self.home.opening_problem.as_mut()
+            && pending
+                .partial
+                .as_ref()
+                .is_none_or(|seen| Arc::ptr_eq(seen, &found))
+        {
+            pending.partial = Some(found);
             return false;
         }
         let object = self

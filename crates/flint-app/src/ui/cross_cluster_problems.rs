@@ -218,8 +218,8 @@ impl CrossClusterProblems {
         })
     }
 
-    /// `scroll` is the one of the view that scrolls these rows: a row focused by the keyboard is
-    /// scrolled into view in it.
+    /// The list, with no scrolling to a row the keyboard reaches.
+    #[cfg(test)]
     pub fn render(&self, focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
         self.render_scrolling(focus, &ScrollHandle::new(), theme).0
     }

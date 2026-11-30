@@ -40,7 +40,7 @@ use serde::Deserialize;
 #[cfg(any(test, feature = "automation"))]
 use serde::Serialize;
 
-use super::clusters::{ClustersModel, Discovered};
+use super::clusters::{ClustersModel, Discovered, PickedCluster};
 use super::workspace::SettingsDir;
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
@@ -162,19 +162,20 @@ pub fn check_origin<'a>(
     label: &str,
 ) -> Result<&'a ClusterSummary, String> {
     let Some(summary) = clusters.iter().find(|c| c.info.name == context) else {
-        return Err(refusal_text(ActivationRefused::Removed, label));
+        return Err(refusal_text(ActivationRefused::Removed, label, false));
     };
     if !origin.holds(summary) {
-        return Err(refusal_text(ActivationRefused::Changed, label));
+        return Err(refusal_text(ActivationRefused::Changed, label, false));
     }
     if summary.paused {
-        return Err(refusal_text(ActivationRefused::Paused, label));
+        return Err(refusal_text(ActivationRefused::Paused, label, false));
     }
     Ok(summary)
 }
 
-/// What to tell the person when an alert's cluster was not opened.
-fn refusal_text(refused: ActivationRefused, label: &str) -> String {
+/// What to tell the person when an alert's cluster was not opened. `prompt`: it was Investigate
+/// (copy prompt) that asked, which opens nothing.
+fn refusal_text(refused: ActivationRefused, label: &str, prompt: bool) -> String {
     let label = clean(label);
     match refused {
         ActivationRefused::Removed => {
@@ -184,7 +185,15 @@ fn refusal_text(refused: ActivationRefused, label: &str) -> String {
             format!("\"{label}\" changed since this alert was raised, so it was not opened.")
         }
         ActivationRefused::Disconnected => {
-            format!("\"{label}\" was disconnected, so it was not opened.")
+            if prompt {
+                format!(
+                    "\"{label}\" was disconnected, so the prompt was not copied. Select it in the sidebar to connect it."
+                )
+            } else {
+                format!(
+                    "\"{label}\" was disconnected, so it was not opened. Select it in the sidebar to connect it."
+                )
+            }
         }
         ActivationRefused::Paused => {
             format!(
@@ -1013,7 +1022,16 @@ impl AlertCenter {
         cx: &mut Context<Self>,
     ) {
         self.overview = None;
+        let prompt = matches!(after, AfterActivation::CopyPrompt(_));
         let label = self.model.read(cx).names().exact(&context);
+        // A person's navigation after this click makes it stale: its answer moves nothing.
+        let epoch = self.model.read(cx).navigation_epoch;
+        let before = self.model.read(cx).active_cluster().map(|c| PickedCluster {
+            name: c.info.name.clone(),
+            pin: c.read_pin(),
+            generation: c.generation,
+            at: epoch,
+        });
         let overview = AlertOverview {
             context: context.clone(),
             generation: origin.generation,
@@ -1024,6 +1042,9 @@ impl AlertCenter {
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
+                Ok(()) if this.model.read(cx).navigation_epoch != epoch => {
+                    this.restore_selection(&context, epoch, before, cx)
+                }
                 Ok(()) => match after {
                     AfterActivation::ShowOverview => {
                         this.overview = Some(overview);
@@ -1031,8 +1052,39 @@ impl AlertCenter {
                     }
                     AfterActivation::CopyPrompt(recent) => this.copy_prompt(*recent, cx),
                 },
-                Err(refused) => this.refuse(refusal_text(refused, &label), cx),
+                Err(refused) => this.refuse(refusal_text(refused, &label, prompt), cx),
             });
+        })
+        .detach();
+    }
+
+    /// The person navigated after the click, so the activation it asked for must not stand: asks
+    /// again, pinned, for the cluster they last picked since, or else the one that was active at
+    /// the click. The pin is the one they saw, so a cluster that was disconnected, replaced or
+    /// paused meanwhile is not selected, and nothing here connects anything.
+    fn restore_selection(
+        &mut self,
+        moved_to: &str,
+        epoch: u64,
+        before: Option<PickedCluster>,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = self
+            .model
+            .read(cx)
+            .picked
+            .clone()
+            .filter(|picked| picked.at > epoch);
+        let Some(back) = picked.or(before).filter(|back| back.name != moved_to) else {
+            return;
+        };
+        let answer = self.model.update(cx, |model, _| {
+            model.activate_pinned(&back.name, back.pin, back.generation)
+        });
+        cx.spawn(async move |_, _| {
+            if let Err(error) = answer.await {
+                tracing::warn!(?error, "the selection was not restored after an alert");
+            }
         })
         .detach();
     }

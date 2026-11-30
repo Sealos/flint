@@ -391,10 +391,7 @@ impl Workspace {
                 };
                 this.open_view(&open, window, cx);
             }
-            NavEvent::OpenOverview => {
-                this.leave_home();
-                this.open_overview(window, cx)
-            }
+            NavEvent::OpenOverview => this.open_overview(window, cx),
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -2959,12 +2956,12 @@ impl Workspace {
 
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.navigated();
         // A key reaches this without the registry's guard.
         if self.main_panes(cx) != MainPanes::DetailAlone {
             cx.propagate();
             return;
         }
+        self.navigated(cx);
         self.list_in_front = true;
         if let Some(list) = &self.list {
             let focus = list.read(cx).focus_handle().clone();
