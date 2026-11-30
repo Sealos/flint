@@ -714,6 +714,57 @@ async fn a_preview_only_sends_dry_runs() {
     }
 }
 
+/// Waits until `server` has answered a write.
+async fn until_answered(server: &FakeApiServer) {
+    tokio::time::timeout(WAIT, async {
+        while !server.writes().iter().any(|w| w.status.is_some()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member's dry run is answered");
+}
+
+// covers #882: the members are reviewed at once, so a slow member holds up no other, and the
+// preview keeps the set's order when they answer out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_reviews_members_at_once_and_keeps_their_order() {
+    let fleet = Fleet::start(&[]).await;
+    for (index, server) in fleet.servers.iter().enumerate() {
+        let mut object = live(server);
+        object["spec"]["replicas"] = json!(index + 1);
+        server.set_object(&deployments(), object);
+    }
+    let action = FleetAction::Scale { to: 5 };
+    let (a, b, c) = (fleet.server("a"), fleet.server("b"), fleet.server("c"));
+    let (hold_a, hold_b) = (hold_patch(a, &action), hold_patch(b, &action));
+    let plan = FleetPlan::new(action, object(), fleet.members.clone()).unwrap();
+    let preview = tokio::spawn(fleet.core.handle.preview_fleet(plan));
+
+    // c answers first, then b, then a: in turn, each would wait on a held member forever.
+    tokio::time::timeout(WAIT, hold_a.reached()).await.unwrap();
+    tokio::time::timeout(WAIT, hold_b.reached()).await.unwrap();
+    until_answered(c).await;
+    hold_b.release();
+    until_answered(b).await;
+    hold_a.release();
+
+    let preview = tokio::time::timeout(WAIT, preview).await.unwrap().unwrap();
+    let entries: Vec<_> = preview
+        .entries()
+        .iter()
+        .map(|e| (e.cluster(), e.change().cloned()))
+        .collect();
+    let scaled = |from| Some(ResourceChange::Scale { from, to: 5 });
+    assert_eq!(
+        entries,
+        [("a", scaled(1)), ("b", scaled(2)), ("c", scaled(3))]
+    );
+    for server in &fleet.servers {
+        assert_eq!(real_writes(server), 0, "a preview sends only dry runs");
+    }
+}
+
 // covers UP-100: the plan the app confirms leaves a locked member out, so it gets no request and
 // the others still run, each heard as it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
