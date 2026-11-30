@@ -692,7 +692,7 @@ pub(in crate::ui) fn lists_of(
                 uid,
             } => {
                 let namespace = Some(namespace.as_str()).filter(|n| !n.is_empty());
-                scalers[*scaler as usize].insert(namespace, name, uid.as_deref());
+                scalers[scaler.index()].insert(namespace, name, uid.as_deref());
             }
         }
     }

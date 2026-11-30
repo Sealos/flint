@@ -487,13 +487,14 @@ impl Tracked for HorizontalPodAutoscaler {
         &mut stores.hpas
     }
 
-    /// Keeps the replica bounds and the conditions without their messages, which carry
-    /// server-supplied text. The target, metrics and behaviour are not read.
+    /// Keeps the replica bounds, the target and the conditions without their messages, which
+    /// carry server-supplied text. The metrics and behaviour are not read.
     fn trim(&mut self) {
         trim_meta(&mut self.metadata);
         self.spec = HorizontalPodAutoscalerSpec {
             min_replicas: self.spec.min_replicas,
             max_replicas: self.spec.max_replicas,
+            scale_target_ref: std::mem::take(&mut self.spec.scale_target_ref),
             ..HorizontalPodAutoscalerSpec::default()
         };
         self.status = self.status.take().map(|status| {
@@ -577,6 +578,7 @@ mod tests {
             assert!(!text.contains(gone), "{gone} was kept: {text}");
         }
         assert_eq!((hpa.spec.min_replicas, hpa.spec.max_replicas), (Some(2), 5));
+        assert_eq!(hpa.spec.scale_target_ref.name, "web");
         let conditions = hpa.status.unwrap().conditions.unwrap();
         assert_eq!(conditions[0].reason.as_deref(), Some("TooManyReplicas"));
     }

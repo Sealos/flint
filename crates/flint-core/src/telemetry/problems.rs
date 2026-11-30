@@ -17,6 +17,7 @@ use super::{
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::problems::{
     Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
+    ScalerHistory,
 };
 use crate::rollout::rollouts_of;
 
@@ -30,7 +31,7 @@ pub(super) async fn run(
     sender: watch::Sender<Arc<TelemetrySnapshot>>,
     timing: TelemetryTiming,
 ) {
-    let mut summariser = ProblemSummariser::default();
+    let mut memory = PassMemory::default();
     let mut tick = tokio::time::interval(timing.evaluate_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -45,7 +46,7 @@ pub(super) async fn run(
             evaluate(
                 &cluster,
                 &stores,
-                &mut summariser,
+                &mut memory,
                 metrics,
                 version,
                 Timestamp::now(),
@@ -64,11 +65,18 @@ pub(super) async fn run(
     }
 }
 
+/// What a feed keeps from one pass to the next.
+#[derive(Default)]
+pub(super) struct PassMemory {
+    summariser: ProblemSummariser,
+    scalers: ScalerHistory,
+}
+
 /// One pass over the objects held.
 fn evaluate(
     cluster: &Arc<str>,
     stores: &Stores,
-    summariser: &mut ProblemSummariser,
+    memory: &mut PassMemory,
     metrics: MetricsCheck,
     version: VersionCheck,
     now: Timestamp,
@@ -98,7 +106,10 @@ fn evaluate(
     extend(&mut problems, stores.daemon_sets.current(), |d| {
         classifier.daemon_set(d)
     });
-    extend(&mut problems, stores.hpas.current(), |h| classifier.hpa(h));
+    if let Some(hpas) = stores.hpas.current() {
+        let found = classifier.hpas(hpas, &problems, &mut memory.scalers);
+        problems.extend(found);
+    }
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
@@ -107,6 +118,7 @@ fn evaluate(
         .into_iter()
         .filter(|kind| unchecked_categories.contains(&ProblemCategory::of_kind(*kind)))
         .collect();
+    let summariser = &mut memory.summariser;
     let counts = summariser.summarise(
         &ProblemSnapshot {
             problems: &problems,
@@ -255,7 +267,7 @@ mod tests {
         evaluate(
             &Arc::from("one"),
             stores,
-            &mut ProblemSummariser::default(),
+            &mut PassMemory::default(),
             MetricsCheck::Waiting,
             VersionCheck::Waiting,
             now(),

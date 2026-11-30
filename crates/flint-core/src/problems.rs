@@ -26,7 +26,7 @@
 
 // module-tests: problems_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use k8s_openapi::api::apps::v1::{
@@ -125,6 +125,13 @@ pub enum Scaler {
 impl Scaler {
     /// Every autoscaler.
     pub const ALL: [Self; 1] = [Self::Hpa];
+
+    /// Its place in [`Self::ALL`], for an array with one entry per autoscaler.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Hpa => 0,
+        }
+    }
 
     /// The API group of its objects.
     pub const fn group(self) -> &'static str {
@@ -320,6 +327,18 @@ impl ProblemReason {
             Self::InvalidMetricSourceType => "InvalidMetricSourceType",
             Self::TooManyReplicas => TOO_MANY_REPLICAS,
         }
+    }
+
+    /// Whether an autoscaler failed to read a metric.
+    pub fn is_metric_read(self) -> bool {
+        matches!(
+            self,
+            Self::FailedGetResourceMetric
+                | Self::FailedGetContainerResourceMetric
+                | Self::FailedGetPodsMetric
+                | Self::FailedGetObjectMetric
+                | Self::FailedGetExternalMetric
+        )
     }
 
     fn of_hpa(reason: Option<&str>) -> Option<Self> {
@@ -592,15 +611,32 @@ pub struct Problem {
     /// When this was last known to start, if the object says.
     ///
     /// For a crash loop or OOM kill, the latest termination, so it moves on each restart. For a
-    /// node, Job, Deployment or autoscaler, the last transition of its condition. For a stuck
-    /// Pending pod,
-    /// its creation. Image pull failures and
-    /// StatefulSet or DaemonSet shortfalls have no time in their status, so this is `None`.
-    /// Never part of the identity.
+    /// node, Job or Deployment, the last transition of its condition. For an autoscaler, when its
+    /// failure or its stay at its maximum started, as far as its conditions and earlier passes
+    /// tell. For a stuck Pending pod, its creation. Image pull failures and StatefulSet or
+    /// DaemonSet shortfalls have no time in their status, so this is `None`. Never part of the
+    /// identity.
     pub since: Option<Timestamp>,
 }
 
 impl Problem {
+    /// The namespace and controller of the workload this problem is part of: the workload
+    /// itself, or the known controller of a pod or container.
+    pub fn workload(&self) -> Option<(&str, ProblemOwner)> {
+        match &self.id.subject {
+            ProblemSubject::Workload {
+                kind,
+                namespace,
+                name,
+                ..
+            } => Some((namespace, ProblemOwner::workload(*kind, name))),
+            ProblemSubject::Pod { namespace, .. } | ProblemSubject::Container { namespace, .. } => {
+                Some((namespace, self.owner.clone().filter(|_| self.owner_known)?))
+            }
+            _ => None,
+        }
+    }
+
     /// The kind of problem.
     pub fn kind(&self) -> ProblemKind {
         self.id.kind
@@ -1011,16 +1047,63 @@ impl Classifier {
         self.workload(WorkloadKind::DaemonSet, meta, None, None)
     }
 
+    /// The problems of every HorizontalPodAutoscaler of a complete list, given the other
+    /// problems of the same pass, and `history` brought up to date.
+    ///
+    /// An autoscaler that cannot read its metrics while its target workload already has a
+    /// problem is left out: unready or failing pods report no metrics, and the workload's own
+    /// problem says more. It still counts in `history`, so it is reported at once if the
+    /// workload recovers and the autoscaler still cannot read its metrics.
+    pub fn hpas(
+        &self,
+        hpas: &[HorizontalPodAutoscaler],
+        others: &[Problem],
+        history: &mut ScalerHistory,
+    ) -> Vec<Problem> {
+        let troubled: HashSet<(&str, ProblemOwner)> =
+            others.iter().filter_map(Problem::workload).collect();
+        let found = hpas
+            .iter()
+            .filter_map(|hpa| {
+                let problem = self.hpa_seen(hpa, history)?;
+                let metrics = problem.reason.is_some_and(ProblemReason::is_metric_read);
+                let target = hpa_target(hpa);
+                (!metrics || target.is_none_or(|target| !troubled.contains(&target)))
+                    .then_some(problem)
+            })
+            .collect();
+        history.forget_unseen(self.now);
+        found
+    }
+
+    /// The problem of one HorizontalPodAutoscaler judged from this object alone, as if Flint
+    /// had never seen it before. Test-only, so production code has to keep a [`ScalerHistory`].
+    #[cfg(test)]
+    pub fn hpa(&self, hpa: &HorizontalPodAutoscaler) -> Option<Problem> {
+        self.hpa_seen(hpa, &mut ScalerHistory::default())
+    }
+
     /// The problem of one HorizontalPodAutoscaler, if it cannot scale or has wanted more than its
-    /// maximum for longer than the at-limit wait.
+    /// maximum for longer than the at-limit wait. `history` holds what earlier passes saw of it.
     ///
     /// Cannot scale is `AbleToScale=False` or `ScalingActive=False` for longer than
-    /// [`SCALER_CANNOT_SCALE_GRACE`]. `ScalingActive=False` with reason `ScalingDisabled` means
-    /// its target was scaled to zero on purpose, which turns the autoscaler off and is no problem.
+    /// [`SCALER_CANNOT_SCALE_GRACE`], counted from the oldest failing condition, or from when
+    /// `history` first saw the failure if that is earlier: the controller sets `AbleToScale` back
+    /// to True before each attempt to change the scale, so a write that keeps failing gets a new
+    /// transition time every reconcile. A failure counts as over only once it has stayed away
+    /// for a whole grace. `ScalingActive=False` with reason `ScalingDisabled` means its target
+    /// was scaled to zero on purpose, which turns the autoscaler off and is no problem.
+    ///
     /// At its maximum is `ScalingLimited=True` with reason `TooManyReplicas`, since its last
-    /// transition. An autoscaler whose minimum equals its maximum is never at its maximum: it
-    /// cannot scale by design. Cannot scale comes first, so one autoscaler has one problem.
-    pub fn hpa(&self, hpa: &HorizontalPodAutoscaler) -> Option<Problem> {
+    /// transition, or since the pass after `history` last saw another reason: the controller
+    /// keeps the transition time when only the reason changes, from `TooFewReplicas` say. An
+    /// autoscaler whose minimum equals its maximum is never at its maximum: it cannot scale by
+    /// design. Cannot scale comes first, so one autoscaler has one problem.
+    pub fn hpa_seen(
+        &self,
+        hpa: &HorizontalPodAutoscaler,
+        history: &mut ScalerHistory,
+    ) -> Option<Problem> {
         let meta = &hpa.metadata;
         if meta.deletion_timestamp.is_some() {
             return None;
@@ -1032,27 +1115,40 @@ impl Classifier {
             .as_deref()
             .unwrap_or_default();
         let condition = |type_: &str| conditions.iter().find(|c| c.type_ == type_);
-        let disabled = condition(SCALING_ACTIVE).is_some_and(is_scaling_disabled);
+        let created = time(&meta.creation_timestamp);
+        // The longest-standing failure decides.
         let stuck = [condition(ABLE_TO_SCALE), condition(SCALING_ACTIVE)]
             .into_iter()
             .flatten()
-            .find(|c| c.status == "False" && !is_scaling_disabled(c));
-        if let Some(stuck) = stuck {
-            let since = time(&stuck.last_transition_time).or(time(&meta.creation_timestamp));
-            if since.is_some_and(|since| self.within(since, SCALER_CANNOT_SCALE_GRACE)) {
+            .filter(|c| c.status == "False" && !is_scaling_disabled(c))
+            .map(|c| (time(&c.last_transition_time).or(created), c))
+            .min_by_key(|(since, _)| since.unwrap_or(self.now));
+        let disabled = condition(SCALING_ACTIVE).is_some_and(is_scaling_disabled);
+        let min = hpa.spec.min_replicas.unwrap_or(DEFAULT_REPLICAS);
+        let limited = condition(SCALING_LIMITED)
+            .filter(|c| c.status == "True" && c.reason.as_deref() == Some(TOO_MANY_REPLICAS))
+            .filter(|_| !disabled && min < hpa.spec.max_replicas);
+
+        let subject = scaler_subject(Scaler::Hpa, meta)?;
+        let seen = history.seen.entry(subject).or_default();
+        seen.at = Some(self.now);
+        let failing = seen.failing(stuck.map(|(since, _)| since.unwrap_or(self.now)), self);
+        let at_max = seen.at_maximum(limited.map(|c| time(&c.last_transition_time)), self.now);
+
+        if let Some(since) = failing {
+            if self.within(since, SCALER_CANNOT_SCALE_GRACE) {
                 return None;
             }
-            let reason = ProblemReason::of_hpa(stuck.reason.as_deref());
-            return self.scaler(Scaler::Hpa, ScalingIssue::CannotScale, meta, reason, since);
+            let reason = stuck.and_then(|(_, c)| ProblemReason::of_hpa(c.reason.as_deref()));
+            return self.scaler(
+                Scaler::Hpa,
+                ScalingIssue::CannotScale,
+                meta,
+                reason,
+                Some(since),
+            );
         }
-        let min = hpa.spec.min_replicas.unwrap_or(DEFAULT_REPLICAS);
-        if disabled || min >= hpa.spec.max_replicas {
-            return None;
-        }
-        let limited = condition(SCALING_LIMITED)
-            .filter(|c| c.status == "True" && c.reason.as_deref() == Some(TOO_MANY_REPLICAS))?;
-        let since = time(&limited.last_transition_time)
-            .filter(|since| !self.within(*since, self.at_limit_after))?;
+        let since = at_max.filter(|since| !self.within(*since, self.at_limit_after))?;
         let reason = Some(ProblemReason::TooManyReplicas);
         self.scaler(
             Scaler::Hpa,
@@ -1071,12 +1167,7 @@ impl Classifier {
         reason: Option<ProblemReason>,
         since: Option<Timestamp>,
     ) -> Option<Problem> {
-        let subject = ProblemSubject::Scaler {
-            scaler,
-            namespace: meta.namespace.clone().unwrap_or_default(),
-            name: meta.name.clone()?,
-            uid: meta.uid.clone(),
-        };
+        let subject = scaler_subject(scaler, meta)?;
         let kind = ProblemKind::Scaling(scaler, issue);
         Some(self.problem(kind, subject, None, reason, since))
     }
@@ -1250,6 +1341,113 @@ impl ProblemWaits {
             at_limit_after: thresholds.get(ThresholdMetric::AtLimitSeconds),
         }
     }
+}
+
+/// What a feed has seen of each autoscaler across its passes. A failing condition rewritten on
+/// every reconcile, or a reason changed under an old transition time, is judged by this.
+///
+/// Keep one per feed, pass it to every [`Classifier::hpa_seen`] of a pass, then call
+/// [`Self::forget_unseen`] with that pass's time once the whole list was read.
+#[derive(Debug, Default)]
+pub struct ScalerHistory {
+    seen: HashMap<ProblemSubject, ScalerSeen>,
+}
+
+impl ScalerHistory {
+    /// Forgets every autoscaler the pass at `now` did not see, as deleted.
+    pub fn forget_unseen(&mut self, now: Timestamp) {
+        self.seen.retain(|_, seen| seen.at == Some(now));
+    }
+
+    /// How many autoscalers it remembers.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether it remembers no autoscaler.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// What the passes saw of one autoscaler.
+#[derive(Debug, Default)]
+struct ScalerSeen {
+    /// The pass that last saw it.
+    at: Option<Timestamp>,
+    /// When its current failure started.
+    failing_since: Option<Timestamp>,
+    /// The first pass since `failing_since` that saw it without a failure.
+    recovered_at: Option<Timestamp>,
+    /// When it reached its maximum.
+    at_maximum_since: Option<Timestamp>,
+    /// The last pass that saw it not at its maximum.
+    below_maximum_at: Option<Timestamp>,
+}
+
+impl ScalerSeen {
+    /// When the failure seen now started, given when its oldest failing condition says.
+    fn failing(&mut self, now: Option<Timestamp>, classifier: &Classifier) -> Option<Timestamp> {
+        let Some(since) = now else {
+            if self.failing_since.is_none() {
+                return None;
+            }
+            let back = *self.recovered_at.get_or_insert(classifier.now);
+            if !classifier.within(back, SCALER_CANNOT_SCALE_GRACE) {
+                self.failing_since = None;
+                self.recovered_at = None;
+            }
+            return None;
+        };
+        self.recovered_at = None;
+        let since = self.failing_since.map_or(since, |first| first.min(since));
+        self.failing_since = Some(since);
+        Some(since)
+    }
+
+    /// When it reached its maximum, if `limited` says it is there now with the transition time
+    /// of its condition. The pass at `at` is the first to see it there if nothing says earlier.
+    fn at_maximum(
+        &mut self,
+        limited: Option<Option<Timestamp>>,
+        at: Timestamp,
+    ) -> Option<Timestamp> {
+        let Some(transition) = limited else {
+            self.at_maximum_since = None;
+            self.below_maximum_at = Some(at);
+            return None;
+        };
+        let since =
+            self.at_maximum_since
+                .unwrap_or_else(|| match (transition, self.below_maximum_at) {
+                    (Some(transition), Some(below)) => transition.max(below),
+                    (Some(transition), None) => transition,
+                    (None, _) => at,
+                });
+        self.at_maximum_since = Some(since);
+        Some(since)
+    }
+}
+
+/// The namespace and workload an HPA scales.
+fn hpa_target(hpa: &HorizontalPodAutoscaler) -> Option<(&str, ProblemOwner)> {
+    let target = &hpa.spec.scale_target_ref;
+    let owner = ProblemOwner {
+        group: api_group(target.api_version.as_deref().unwrap_or_default()).to_owned(),
+        kind: target.kind.clone(),
+        name: target.name.clone(),
+    };
+    Some((hpa.metadata.namespace.as_deref()?, owner))
+}
+
+/// The subject of an autoscaler, which must have a name.
+fn scaler_subject(scaler: Scaler, meta: &ObjectMeta) -> Option<ProblemSubject> {
+    Some(ProblemSubject::Scaler {
+        scaler,
+        namespace: meta.namespace.clone().unwrap_or_default(),
+        name: meta.name.clone()?,
+        uid: meta.uid.clone(),
+    })
 }
 
 /// Whether `condition` says the autoscaler is off because its target was scaled to zero.

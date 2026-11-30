@@ -279,13 +279,16 @@ async fn hpas_it_may_not_read_are_unknown_never_zero() {
     let store = trends();
     let mut feed = start(&server, &store).await;
 
+    // Every other kind read, so only the autoscaler kinds can be unchecked.
     let partial = until(&mut feed, "the partial read", |s| {
         s.availability == Availability::Partial
             && matches!(
                 s.kind(WatchedKind::HorizontalPodAutoscalers),
                 KindCheck::Failed(_)
             )
-            && s.counts.get(ProblemCategory::FailingPods).is_some()
+            && s.kinds.iter().all(|(kind, check)| {
+                *kind == WatchedKind::HorizontalPodAutoscalers || *check == KindCheck::Current
+            })
     })
     .await;
     let KindCheck::Failed(failure) = partial.kind(WatchedKind::HorizontalPodAutoscalers) else {

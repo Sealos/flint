@@ -2411,3 +2411,156 @@ fn a_stuck_hpa_without_a_transition_time_is_judged_by_its_age() {
         Some(HPA_CANNOT_SCALE)
     );
 }
+
+/// A classifier `minutes` after [`now`].
+fn classifier_at(minutes: i64) -> Classifier {
+    Classifier::new("cluster-a", now() + SignedDuration::from_secs(minutes * 60))
+}
+
+/// A condition whose last transition was `minutes` after [`now`].
+fn hpa_condition_at(type_: &str, status: &str, reason: &str, minutes: i64) -> Value {
+    hpa_condition(type_, status, reason, -minutes)
+}
+
+/// Each pass's problem of `hpa`, with the time it counts from.
+fn hpa_pass(
+    history: &mut ScalerHistory,
+    minute: i64,
+    hpa: &HorizontalPodAutoscaler,
+) -> Option<(ProblemKind, Timestamp)> {
+    classifier_at(minute)
+        .hpa_seen(hpa, history)
+        .map(|problem| (problem.kind(), problem.since.unwrap()))
+}
+
+// The controller sets AbleToScale back to True before each write, so a write that keeps failing
+// shows False with a new transition time on every reconcile.
+#[test]
+fn an_hpa_whose_scale_writes_keep_failing_is_reported_past_its_grace() {
+    let failing_at = |minute: i64| {
+        hpa(
+            Some(1),
+            5,
+            hpa_with(hpa_condition_at(
+                "AbleToScale",
+                "False",
+                "FailedUpdateScale",
+                minute,
+            )),
+        )
+    };
+    let healthy = hpa(Some(1), 5, Value::Array(healthy_hpa_conditions()));
+    let history = &mut ScalerHistory::default();
+    for minute in 0..2 {
+        let found = hpa_pass(history, minute, &failing_at(minute));
+        assert_eq!(found, None, "minute {minute}");
+    }
+    assert_eq!(
+        hpa_pass(history, 3, &failing_at(3)),
+        Some((HPA_CANNOT_SCALE, now())),
+        "counted from the first failure seen"
+    );
+
+    // A short recovery does not restart the grace.
+    assert_eq!(hpa_pass(history, 4, &healthy), None);
+    assert_eq!(
+        hpa_pass(history, 5, &failing_at(5)),
+        Some((HPA_CANNOT_SCALE, now()))
+    );
+
+    // A recovery that lasts a whole grace does.
+    assert_eq!(hpa_pass(history, 6, &healthy), None);
+    assert_eq!(hpa_pass(history, 8, &healthy), None);
+    assert_eq!(hpa_pass(history, 9, &failing_at(9)), None);
+}
+
+#[test]
+fn an_hpa_whose_limit_reason_flips_to_too_many_counts_from_the_flip() {
+    // The controller keeps the transition time when only the reason changes.
+    let limited = |reason: &str| {
+        hpa(
+            Some(2),
+            10,
+            hpa_with(hpa_condition("ScalingLimited", "True", reason, 600)),
+        )
+    };
+    let history = &mut ScalerHistory::default();
+    assert_eq!(hpa_pass(history, 0, &limited("TooFewReplicas")), None);
+    assert_eq!(hpa_pass(history, 1, &limited("TooManyReplicas")), None);
+    assert_eq!(hpa_pass(history, 14, &limited("TooManyReplicas")), None);
+    assert_eq!(
+        hpa_pass(history, 15, &limited("TooManyReplicas")),
+        Some((HPA_AT_MAXIMUM, now())),
+        "from the last pass that saw another reason"
+    );
+    // Leaving the maximum starts over.
+    assert_eq!(hpa_pass(history, 17, &limited("TooFewReplicas")), None);
+    assert_eq!(hpa_pass(history, 18, &limited("TooManyReplicas")), None);
+}
+
+#[test]
+fn the_oldest_failing_condition_of_an_hpa_decides() {
+    let mut conditions = healthy_hpa_conditions();
+    conditions[0] = hpa_condition("AbleToScale", "False", "FailedUpdateScale", 1);
+    conditions[1] = hpa_condition("ScalingActive", "False", "FailedGetPodsMetric", 10);
+    let problem = classifier()
+        .hpa(&hpa(Some(1), 5, Value::Array(conditions)))
+        .unwrap();
+    assert_eq!(problem.kind(), HPA_CANNOT_SCALE);
+    assert_eq!(problem.reason, Some(ProblemReason::FailedGetPodsMetric));
+    assert_eq!(problem.since.unwrap().to_string(), ago(10));
+}
+
+#[test]
+fn an_hpa_short_of_metrics_is_left_to_its_troubled_workload() {
+    let stuck = |reason: &str, target: &str| {
+        let mut hpa = hpa(
+            Some(1),
+            5,
+            hpa_with(hpa_condition("ScalingActive", "False", reason, 10)),
+        );
+        hpa.spec.scale_target_ref.api_version = Some("apps/v1".into());
+        hpa.spec.scale_target_ref.name = target.into();
+        hpa.metadata.name = Some(format!("{reason}-{target}"));
+        hpa.metadata.uid = Some(format!("{reason}-{target}"));
+        hpa
+    };
+    let workload = classifier().problem(
+        ProblemKind::WorkloadShort,
+        ProblemSubject::Workload {
+            kind: WorkloadKind::Deployment,
+            namespace: "ns".into(),
+            name: "web".into(),
+            uid: Some("d".into()),
+        },
+        None,
+        None,
+        None,
+    );
+    let hpas = [
+        stuck("FailedGetResourceMetric", "web"),
+        stuck("FailedGetResourceMetric", "api"),
+        stuck("FailedGetScale", "web"),
+    ];
+    let names = |found: Vec<Problem>| -> Vec<String> {
+        found
+            .into_iter()
+            .map(|problem| match problem.id.subject {
+                ProblemSubject::Scaler { name, .. } => name,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let mut history = ScalerHistory::default();
+    let found = classifier().hpas(&hpas, std::slice::from_ref(&workload), &mut history);
+    assert_eq!(
+        names(found),
+        ["FailedGetResourceMetric-api", "FailedGetScale-web"]
+    );
+    assert_eq!(history.len(), 3, "the one left out is still remembered");
+
+    // Once the workload recovers it is reported, and a deleted HPA is forgotten.
+    let found = classifier_at(1).hpas(&hpas[..1], &[], &mut history);
+    assert_eq!(names(found), ["FailedGetResourceMetric-web"]);
+    assert_eq!(history.len(), 1);
+}

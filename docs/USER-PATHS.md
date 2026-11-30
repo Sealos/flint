@@ -920,8 +920,14 @@ Deferred until cluster sets are scheduled (#199).
   Problems toggle keeps only those rows, the problem lists on Home and the set dashboard name them, and a desktop
   alert follows the usual grouping, baseline, cooldown and "could not be checked" rules.
 - An HPA turned off by scaling its target to zero is no problem, and one whose minimum equals its maximum is never
-  at its maximum (it can still be unable to scale). When Flint may not read HPAs, the count says it cannot be checked
-  and is never zero.
+  at its maximum (it can still be unable to scale). An HPA that keeps failing to change its target's scale counts
+  from when Flint first saw the failure, and a failure counts as over only after two minutes without it. The at-limit
+  wait counts from when the HPA started wanting more than its maximum, not from an earlier stay at its minimum.
+- An HPA that cannot read its metrics while its target workload already has a problem (its pods unready or failing,
+  say) is not counted on its own: the workload's problem is. It is counted once the workload recovers, if the
+  metrics are still missing.
+- When Flint may not read HPAs, the count says it cannot be checked and is never zero. A user whose access does not
+  include HPAs therefore keeps a "cannot be checked" HPA count on that cluster for as long as the access stays so.
 - Tests: unit (`problems_tests.rs`, `telemetry/problems.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
