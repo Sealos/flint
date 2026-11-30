@@ -98,7 +98,7 @@ pub fn trend_after(samples: &[Sample], warmup_secs: f64) -> Result<Trend> {
 }
 
 /// Fails if `trend` climbs faster than `bound_kib_per_min` over the window, or faster than
-/// [`TAIL_BOUND_FACTOR`] times that over its last third, or has grown by more than the bound
+/// twice that over its last third, or has grown by more than the bound
 /// allows between the first third and the last.
 pub fn check_bound(trend: &Trend, bound_kib_per_min: f64) -> Result<()> {
     ensure!(
