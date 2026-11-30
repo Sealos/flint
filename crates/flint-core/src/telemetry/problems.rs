@@ -123,8 +123,11 @@ fn evaluate(
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
-    // An optional kind the cluster does not serve.
-    let absent = |kind: WatchedKind| kinds[kind as usize].1.known(kind) && !current(kind);
+    // An optional kind the cluster does not serve, while something else can be read: a cluster
+    // that cannot be read at all may have installed it since.
+    let readable = kinds.iter().any(|(_, check)| *check == KindCheck::Current);
+    let absent =
+        |kind: WatchedKind| readable && kinds[kind as usize].1.known(kind) && !current(kind);
     let unchecked_categories = unchecked_categories(&current, &absent);
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
@@ -723,6 +726,17 @@ mod tests {
         for category in ProblemCategory::ALL {
             assert_eq!(snapshot.counts.get(category), None, "{category:?}");
         }
+
+        // KEDA found missing earlier tells nothing about a cluster that cannot be read now.
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::NotServed));
+        let snapshot = pass(&stores);
+        assert!(matches!(
+            snapshot.availability,
+            Availability::CannotBeChecked(_)
+        ));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
     }
 
     #[test]

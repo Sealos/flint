@@ -154,6 +154,7 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         .map(|gvr| gvr.collection_path(None))
         .chain(["/version".to_owned()])
         .collect();
+    let keda = scaled_objects().collection_path(None);
     let requests = server.requests();
     for request in &requests {
         assert_eq!(request.method, "GET", "{}", request.path);
@@ -164,7 +165,8 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
                 Some("type=Warning"),
                 "{request}"
             );
-        } else if polled.contains(&request.path) {
+        } else if polled.contains(&request.path) || request.path == keda {
+            // ScaledObjects, which the recorded cluster does not serve, are listed, never watched.
             assert_eq!(request.verb, Verb::List, "{request}");
         } else {
             assert!(
