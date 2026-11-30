@@ -258,6 +258,19 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
                "checked": false, "submenu": []}),
         json!({"label": "Matching Lines Only", "enabled": true, "reason": null,
                "checked": false, "submenu": []}),
+        // How far back the tab reads, which a narrow toolbar has no button for.
+        json!({"label": "All lines", "enabled": true, "reason": null,
+               "checked": true, "submenu": []}),
+        json!({"label": "Newest 100 lines", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
+        json!({"label": "Newest 1,000 lines", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
+        json!({"label": "Last 5 min", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
+        json!({"label": "Last 1 h", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
+        json!({"label": "Last 24 h", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
     ];
     let s = state(cx, &t);
     assert_eq!(s["focus"], "menu");

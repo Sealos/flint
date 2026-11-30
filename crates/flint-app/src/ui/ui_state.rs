@@ -161,6 +161,11 @@ impl UiState {
         Some(self.to_save())
     }
 
+    /// Everything to write, changed or not: for a save that must not be lost.
+    pub fn snapshot(&self) -> (PathBuf, State) {
+        self.to_save()
+    }
+
     fn to_save(&self) -> (PathBuf, State) {
         (self.dir.clone(), self.state.clone())
     }

@@ -42,6 +42,10 @@ pub const EXIT_CODE: i32 = 3;
 /// end of file, so it never outlives a harness that was killed.
 pub const EXIT_ON_STDIN_EOF_ENV: &str = "FLINT_AUTOMATION_EXIT_ON_STDIN_EOF";
 
+/// Overrides how long the workspace waits before saving a changed pane size, in milliseconds, so
+/// a test can tell the save on quit from the save after the pause.
+pub const PANE_SAVE_DELAY_ENV: &str = "FLINT_AUTOMATION_PANE_SAVE_DELAY_MS";
+
 /// How long a quit may take after stdin closes before the process exits anyway.
 const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 

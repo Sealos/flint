@@ -74,8 +74,11 @@ impl Workspace {
     /// The navigation's Overview: of the set while one is open, else of the active cluster.
     pub(in super::super) fn open_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sets.is_open() {
+            self.leave_home();
             self.open_set_dashboard(&OpenClusterSetDashboard, window, cx);
-        } else {
+        } else if self.cluster.is_some() {
+            self.leave_home();
+            self.navigated(cx);
             self.open_dashboard(window, cx);
         }
     }
@@ -90,10 +93,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.navigated();
         if !self.sets.is_open() {
             return;
         }
+        // Back to a dashboard kept open under Home counts as a navigation too.
+        self.navigated(cx);
         if let Some(view) = self.set_dashboard() {
             let focus = view.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -157,6 +161,7 @@ impl Workspace {
             return;
         }
         let (kind, focus) = (run.kind.clone(), run.list.read(cx).focus_handle().clone());
+        self.navigated(cx);
         self.nav
             .update(cx, |nav, cx| nav.set_selected(Some(kind), cx));
         window.focus(&focus, cx);
@@ -454,6 +459,7 @@ impl Workspace {
             }
             None => format!("{label} on every cluster"),
         };
+        self.navigated(cx);
         self.show_set_kind(id, kind_label.to_owned(), window, cx);
         if let Some(run) = &self.sets.running {
             run.list.update(cx, |list, cx| {

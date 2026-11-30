@@ -79,9 +79,9 @@ pub use handle::{
 };
 pub use logs::{
     FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
-    LogLines, LogOptions, LogSearch, LogSince, LogSnapshot, LogState, LogSubject, LogTarget,
-    PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind, WorkloadPod,
-    WorkloadTarget,
+    LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
+    LogTarget, PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind,
+    WorkloadPod, WorkloadTarget,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{

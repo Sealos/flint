@@ -13,6 +13,7 @@ mod filter;
 mod line;
 mod pattern;
 mod pods;
+mod range;
 mod search;
 mod selection;
 mod session;
@@ -32,6 +33,7 @@ pub use pattern::{
     PatternError, ScanCancel,
 };
 pub use pods::{Freshness, PodSet, WorkloadKind, WorkloadPod, WorkloadTarget};
+pub use range::LogRange;
 pub use search::{LogSearch, SearchMatcher, SearchQuery};
 pub use selection::LineSelection;
 pub use session::{
