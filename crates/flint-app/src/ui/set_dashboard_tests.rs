@@ -322,6 +322,8 @@ fn every_problem_list_kind_has_an_entry() {
         "daemonsets",
         "horizontalpodautoscalers",
         "scaledobjects",
+        "nodepools",
+        "nodeclaims",
     ] {
         assert!(kind_entry(kind).is_some(), "{kind}");
     }
@@ -537,6 +539,40 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
     assert!(!dashboard_open(cx, &t), "the KEDA link opened nothing");
     let label = shown_label(cx, &t).expect("a filtered list");
     assert!(label.contains("ScaledObjects"), "{label}");
+    assert!(label.contains("kind-beta"), "{label}");
+}
+
+// covers UP-137: a member's NodePool count opens NodePools filtered to what it counted.
+#[gpui_kit::test]
+async fn a_node_pool_count_opens_the_filtered_node_pools(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    view.update(cx, |view, _| {
+        let mut counted = CountedObjects::default();
+        counted.insert(None, "gpu", Some("uid-gpu"));
+        let lists = ProblemLists::from([(
+            ProblemCategory::NodePools,
+            vec![ProblemList {
+                kind: "nodepools",
+                filter: ObjectFilter {
+                    label: "NodePools that cannot launch nodes or sit at a limit".to_owned(),
+                    objects: Arc::new(counted),
+                },
+            }],
+        )]);
+        let test = view.test_feeds.as_mut().unwrap();
+        test.lists.insert("kind-beta".to_owned(), lists);
+    });
+    t.dispatch(
+        cx,
+        OPEN_PROBLEM,
+        json!({ "category": "node_pools", "cluster": "kind-beta" }),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t), "the NodePool link opened nothing");
+    let label = shown_label(cx, &t).expect("a filtered list");
+    assert!(label.contains("NodePools"), "{label}");
     assert!(label.contains("kind-beta"), "{label}");
 }
 

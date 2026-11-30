@@ -76,6 +76,8 @@ pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> 
         ),
         // A custom resource, named as the navigation names it.
         "scaledobjects" => ("keda.sh", "scaledobjects", "ScaledObjects"),
+        "nodepools" => ("karpenter.sh", "nodepools", "NodePools"),
+        "nodeclaims" => ("karpenter.sh", "nodeclaims", "NodeClaims"),
         _ => return None,
     };
     Some((KindId::new(group, plural), label))

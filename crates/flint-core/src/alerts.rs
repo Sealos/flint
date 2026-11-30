@@ -380,6 +380,13 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::Scaling(Scaler::Keda, _) => {
             "ScaledObject no longer reported as unable to scale or at its maximum"
         }
+        ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale) => {
+            "NodePool no longer reported as unable to launch nodes"
+        }
+        ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum) => {
+            "NodePool no longer reported at its resource limit"
+        }
+        ProblemKind::Scaling(Scaler::NodeClaim, _) => "NodeClaim no longer reported as stuck",
         ProblemKind::Scaling(_, ScalingIssue::CannotScale) => {
             "Autoscaler no longer reported as unable to scale"
         }

@@ -54,11 +54,15 @@ pub enum ProblemCategory {
     Hpas,
     /// KEDA ScaledObjects that cannot scale or have stayed at their maximum.
     Keda,
+    /// Karpenter NodePools that cannot launch nodes or have stayed at a resource limit.
+    NodePools,
+    /// Karpenter NodeClaims whose node is stuck on the way into the cluster.
+    NodeClaims,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
@@ -67,6 +71,8 @@ impl ProblemCategory {
         Self::ShortWorkloads,
         Self::Hpas,
         Self::Keda,
+        Self::NodePools,
+        Self::NodeClaims,
     ];
 
     /// The category of an autoscaler's problems. Each autoscaler has its own.
@@ -74,13 +80,18 @@ impl ProblemCategory {
         match scaler {
             Scaler::Hpa => Self::Hpas,
             Scaler::Keda => Self::Keda,
+            Scaler::NodePool => Self::NodePools,
+            Scaler::NodeClaim => Self::NodeClaims,
         }
     }
 
     /// Whether a dashboard shows this count only when it is not zero. An autoscaler's count is
     /// one: most clusters never have a problem with one, and some run none.
     pub const fn hidden_when_zero(self) -> bool {
-        matches!(self, Self::Hpas | Self::Keda)
+        matches!(
+            self,
+            Self::Hpas | Self::Keda | Self::NodePools | Self::NodeClaims
+        )
     }
 
     /// The category a classified problem counts under.
@@ -107,7 +118,9 @@ impl ProblemCategory {
             | Self::FailedJobs
             | Self::ShortWorkloads
             | Self::Hpas
-            | Self::Keda => None,
+            | Self::Keda
+            | Self::NodePools
+            | Self::NodeClaims => None,
         }
     }
 

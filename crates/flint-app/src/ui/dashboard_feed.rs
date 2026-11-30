@@ -738,6 +738,8 @@ const fn scaler_list_label(scaler: Scaler) -> &'static str {
     match scaler {
         Scaler::Hpa => "HPAs that cannot scale or sit at their maximum",
         Scaler::Keda => "ScaledObjects that cannot scale or sit at their maximum",
+        Scaler::NodePool => "NodePools that cannot launch nodes or sit at a limit",
+        Scaler::NodeClaim => "NodeClaims whose node is stuck joining",
     }
 }
 
