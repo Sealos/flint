@@ -40,23 +40,24 @@ use super::super::nav::NavPanel;
 use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent};
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
-    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ClearSelection, Close, CloseActiveTab,
-    CloseDetail, CloseTab, CopyLines, CopyText, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly,
-    DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown, ExtendSelectionUp, FocusFilter,
-    FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
-    Guards, Hide, HideFromAi, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, NextMatch, NextTab,
-    OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs,
-    OpenObject, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName,
-    PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell,
-    RetryConnection, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
-    SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly,
-    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
-    ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSources, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
+    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyText, DefaultWatchAllKinds,
+    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown,
+    ExtendSelectionUp, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
+    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideFromAi, HideOthers, JumpToEnd,
+    JumpToStart, LeaveSearch, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
+    OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
+    OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
+    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, ReviewYamlEdit,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
+    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
+    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetNamespaces, SetPaneWidth, ShowAll,
+    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
+    SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels,
+    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
+    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
     WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
@@ -250,6 +251,7 @@ impl Workspace {
         })
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
+        .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
                 let height = f32::from(window.viewport_size().height);
@@ -557,6 +559,14 @@ impl Workspace {
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
             )
+            // On the workload tab's own cluster, whichever one is navigated.
+            .add::<OpenPodLogs>(
+                |ws, cx| {
+                    ws.shown_workload_logs(cx)
+                        .is_some_and(|(_, tab, _)| ws.sessions_blocked(&tab.cluster, cx).is_none())
+                },
+                |_, a, _| check_pod_logs(a),
+            )
             // The dock's.
             .when::<CloseActiveTab>(|ws, cx| {
                 let dock = ws.dock.read(cx);
@@ -608,6 +618,12 @@ impl Workspace {
             .when::<ToggleErrorsOnly>(view_open!(log))
             .when::<ToggleLogRegex>(view_open!(log))
             .add::<SetLogContext>(view_open!(log), |_, a, _| LogView::check_context(a.lines))
+            .add::<SetLogRange>(view_open!(log), |_, a, _| {
+                LogView::check_range(a).map(|_| ())
+            })
+            .add::<ChooseLogRange>(view_open!(log), |_, a, _| {
+                LogView::check_range_choice(a).map(|_| ())
+            })
             .when::<FocusSearch>(view_open!(log))
             .when::<NextMatch>(view_open!(log, LogView::has_matches))
             .when::<PrevMatch>(view_open!(log, LogView::has_matches))
@@ -1208,6 +1224,90 @@ impl Workspace {
             previous: false,
         };
         self.open_logs(request, true, window, cx);
+    }
+
+    /// The workload log tab the dock shows, if it is one: its id, its request and what it reads.
+    fn shown_workload_logs(&self, cx: &App) -> Option<(u64, LogRequest, WorkloadTarget)> {
+        let dock = self.dock.read(cx);
+        let id = dock.shown_tab()?;
+        let TabKey::Logs(request) = dock.tab(id)?.item(cx).tab_key() else {
+            return None;
+        };
+        match request.subject.clone() {
+            LogSubject::Workload(target) => Some((id, request, target)),
+            LogSubject::Pod(_) => None,
+        }
+    }
+
+    /// Opens one container's logs of a pod the shown workload tab reads, in a tab bound to the
+    /// connection that tab's session uses: its set row's admitted definition, if any, and its
+    /// server. Refused when the context changed since that tab opened, or the pod listed was
+    /// replaced by another of the same name.
+    fn open_pod_logs(&mut self, action: &OpenPodLogs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = check_pod_logs(action) {
+            let why = super::super::detail::reason(&e);
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let Some((id, tab, workload)) = self.shown_workload_logs(cx) else {
+            self.refuse(
+                refused(Opening::Logs, "the dock shows no workload log tab"),
+                cx,
+            );
+            return;
+        };
+        if let Some(reason) = self.sessions_blocked(&tab.cluster, cx) {
+            self.refuse(refused(Opening::Logs, &reason), cx);
+            return;
+        }
+        let dock = self.dock.read(cx);
+        let (Some(DockTab::Logs(view)), Some((opened_on, repointed))) =
+            (dock.tab(id), dock.tab_cluster(id))
+        else {
+            return;
+        };
+        let opened_on = opened_on.clone();
+        let view = view.read(cx);
+        if let Some(uid) = &action.uid
+            && !view.reads_pod(&action.pod, uid)
+        {
+            let why = format!(
+                "{} is no longer the pod listed: it was replaced or removed",
+                action.pod
+            );
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let pinned = view.pinned_server().map(|s| s.map(str::to_owned));
+        let request = LogRequest {
+            cluster: tab.cluster.clone(),
+            subject: LogSubject::Pod(flint_core::LogTarget {
+                namespace: workload.namespace,
+                pod: action.pod.clone(),
+                container: Some(action.container.clone()),
+            }),
+            previous: false,
+        };
+        // The context as it is now must be the one the workload tab opened on: same server,
+        // same definition. Else its pods are another cluster's.
+        if repointed || self.tab_cluster(&TabKey::Logs(request.clone()), cx) != opened_on {
+            let shown = self.cluster_names(cx).exact(&tab.cluster);
+            let why = format!("{shown} has changed since this log tab opened");
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let member = self.sets.tab_pin(id).cloned();
+        if member.is_some()
+            && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
+        {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let server = match pinned {
+            Some(server) => server,
+            None => self.shown_server(&tab.cluster, cx),
+        };
+        self.open_logs_bound(request, member, server, true, window, cx);
     }
 
     pub(super) fn select_cluster(
@@ -1895,6 +1995,16 @@ fn shell<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a TerminalView> {
 /// The log tab the dock shows, if it is visible and shows one.
 fn log<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a LogView> {
     ws.dock.read(cx).active_log().map(|l| l.read(cx))
+}
+
+/// [`OpenPodLogs`] names a pod and a container.
+fn check_pod_logs(action: &OpenPodLogs) -> Result<(), ActionError> {
+    if action.pod.trim().is_empty() || action.container.trim().is_empty() {
+        return Err(ActionError::rejected::<OpenPodLogs>(
+            "give the pod and its container",
+        ));
+    }
+    Ok(())
 }
 
 /// [`OpenSelectorLogs`] takes a namespace and a selector that selects something: an empty

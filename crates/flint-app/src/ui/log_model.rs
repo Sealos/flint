@@ -14,13 +14,13 @@ use std::ops::Range;
 
 use flint_core::logs::{ContainerWait, FailedHop, LineRanges, NETWORK_FAILURES};
 use flint_core::{
-    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogState, LogSubject, PodSet,
-    PodSetStatus, SearchQuery, WorkloadTarget,
+    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogRange, LogState,
+    LogSubject, PodSet, PodSetStatus, SearchQuery, WorkloadTarget,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::registry::SaveScope;
+use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
 /// leave at the oldest end (the ring buffer evicted them) and arrive at the newest.
@@ -1058,6 +1058,12 @@ pub enum MenuRow {
         scope: SaveScope,
         enabled: bool,
     },
+    /// A range to read, chosen when `on`.
+    Range {
+        label: String,
+        on: bool,
+        range: LogRange,
+    },
 }
 
 /// What a log tab's toolbar menus depend on.
@@ -1078,6 +1084,8 @@ pub struct MenuFacts {
     pub matching_only: bool,
     /// Lines of context, while a filter is on.
     pub context: Option<usize>,
+    /// How far back the tab reads.
+    pub range: LogRange,
 }
 
 /// The Save menu: how lines are written, then a Save entry per scope.
@@ -1111,11 +1119,13 @@ pub fn menu_entries(rows: &[MenuRow]) -> Vec<super::menu_record::Entry> {
             MenuRow::Label(_) | MenuRow::Separator => None,
             MenuRow::Toggle { label, on, .. } => Some(Entry::toggle(*label, *on)),
             MenuRow::Save { label, enabled, .. } => Some(Entry::new(*label, *enabled)),
+            MenuRow::Range { label, on, .. } => Some(Entry::toggle(label.clone(), *on)),
         })
         .collect()
 }
 
-/// The "⋯" menu of a narrow tab: the view toggles, then Save's entries once there are lines.
+/// The "⋯" menu of a narrow tab: the view toggles, the range (which a narrow toolbar leaves
+/// out), then Save's entries once there are lines.
 pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     let toggle = |label, on, toggle| MenuRow::Toggle { label, on, toggle };
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
@@ -1142,6 +1152,9 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
             rows.push(toggle(label, lines == context, Toggle::Context(lines)));
         }
     }
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Label("Read:"));
+    rows.extend(range_menu(f.range, f.workload));
     rows.push(MenuRow::Separator);
     if f.has_lines {
         rows.extend(save_menu(f));
@@ -1173,6 +1186,159 @@ pub fn streams_text(status: &PodSetStatus) -> String {
         }
     }
     parts.join(" · ")
+}
+
+/// One pod container's stream in the list the tab's streams button opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRow {
+    pub pod: String,
+    /// The pod's uid when the list was drawn: a pod recreated under its name is not this one.
+    pub uid: String,
+    pub container: String,
+    /// `web-2/app`.
+    pub label: String,
+    /// The stream's state in words: `Streaming`, `Failed · You don't have permission …`.
+    pub state: String,
+    pub tone: Tone,
+}
+
+impl StreamRow {
+    /// The entry the list shows: the stream, then its state.
+    pub fn entry(&self) -> String {
+        format!("{} · {}", self.label, self.state)
+    }
+}
+
+/// How a stream's state reads in the list: [`state_text`], but an end on an error is a failure,
+/// and says what the error means rather than a few words of it.
+fn stream_state_text(state: &LogState) -> StatusText {
+    match state {
+        LogState::Ended {
+            error: Some(error),
+            hop,
+            ..
+        } if state.previous_not_available().is_none() => StatusText {
+            tone: Tone::Danger,
+            text: format!("Failed · {}", explain(error, *hop, true).headline),
+            tooltip: Some(error.clone()),
+        },
+        state => state_text(state, true),
+    }
+}
+
+/// A workload session's streams, one row each, the ones that need a look first (failed, then
+/// those opening or waiting to reopen, then those reading, then those that ended); each group
+/// keeps the pods' order.
+pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
+    let rank = |state: &LogState| match state {
+        LogState::Ended { error: Some(_), .. } => 0,
+        LogState::Connecting | LogState::Reconnecting { .. } | LogState::Waiting { .. } => 1,
+        LogState::Streaming => 2,
+        LogState::Ended { .. } => 3,
+    };
+    let mut streams: Vec<_> = status.streams.iter().collect();
+    streams.sort_by_key(|s| rank(&s.state));
+    streams
+        .into_iter()
+        .map(|s| {
+            let text = stream_state_text(&s.state);
+            StreamRow {
+                pod: s.source.pod().to_owned(),
+                uid: s.uid.clone(),
+                container: s.source.container().to_owned(),
+                label: s.source.label().to_owned(),
+                state: text.text,
+                tone: text.tone,
+            }
+        })
+        .collect()
+}
+
+/// What the streams list says about containers that have no stream: not started, or waiting for
+/// a stream to end (at most [`flint_core::logs::MAX_STREAMS`] are read at once).
+pub fn stream_notes(status: &PodSetStatus) -> Vec<String> {
+    let mut notes = Vec::new();
+    if status.waiting > 0 {
+        notes.push(format!(
+            "{} not started yet: read once they start.",
+            plural(status.waiting, "container")
+        ));
+    }
+    if status.capped > 0 {
+        notes.push(format!(
+            "{} not read: at most {} streams are read at once. They start as others end.",
+            plural(status.capped, "container"),
+            status.max_streams
+        ));
+    }
+    notes
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun}"),
+        n => format!("{} {noun}s", thousands(n as u64)),
+    }
+}
+
+/// The range menu: the presets, the one read now checked.
+pub fn range_menu(current: LogRange, workload: bool) -> Vec<MenuRow> {
+    LogRange::PRESETS
+        .iter()
+        .map(|&range| MenuRow::Range {
+            label: range_text(range, workload),
+            on: range == current,
+            range,
+        })
+        .collect()
+}
+
+/// The words the palette's Set Log Range… offers, one per [`LogRange::PRESETS`] entry.
+pub const RANGE_CHOICES: [&str; 6] = [
+    "all",
+    "newest_100",
+    "newest_1000",
+    "last_5_min",
+    "last_1_h",
+    "last_24_h",
+];
+
+/// The preset a palette word names.
+pub fn range_of_choice(word: &str) -> Option<LogRange> {
+    RANGE_CHOICES
+        .iter()
+        .position(|w| *w == word.trim())
+        .map(|ix| LogRange::PRESETS[ix])
+}
+
+/// The action that chooses `range`, as a range menu entry performs it.
+pub fn range_action(range: LogRange) -> SetLogRange {
+    let mut action = SetLogRange::default();
+    match range {
+        LogRange::Buffer => {}
+        LogRange::Tail(n) => action.tail = u32::try_from(n).ok(),
+        LogRange::Last(s) => action.last_seconds = u32::try_from(s).ok(),
+        LogRange::Since(at) => action.since = Some(at.to_string()),
+    }
+    action
+}
+
+/// How far back a tab reads, as the range button says it. A workload tab reads its newest
+/// lines `per_container`.
+pub fn range_text(range: LogRange, per_container: bool) -> String {
+    match range {
+        LogRange::Buffer => "All lines".to_owned(),
+        LogRange::Tail(n) if per_container => {
+            format!("Newest {} lines per container", thousands(n as u64))
+        }
+        LogRange::Tail(n) => format!("Newest {} lines", thousands(n as u64)),
+        LogRange::Last(seconds) => match seconds {
+            s if s % 3_600 == 0 => format!("Last {} h", s / 3_600),
+            s if s % 60 == 0 => format!("Last {} min", s / 60),
+            s => format!("Last {s} s"),
+        },
+        LogRange::Since(at) => format!("Since {}", at.strftime("%Y-%m-%d %H:%M UTC")),
+    }
 }
 
 /// What a session reads, as a tab names it: `web-1`, `deployment/web`, `-l app=web`.
@@ -1466,6 +1632,7 @@ mod tests {
     fn stream_counts_leave_out_zeros() {
         let stream = |state| StreamStatus {
             source: Arc::new(LineSource::new("web-1", "app")),
+            uid: "uid-web-1".into(),
             state,
         };
         let mut status = PodSetStatus {
@@ -1488,6 +1655,82 @@ mod tests {
         status.streams.truncate(1);
         assert_eq!(streams_text(&status), "1 pod · 1 live · 4 not read");
         assert_eq!(streams_text(&PodSetStatus::default()), "0 pods · 0 live");
+    }
+
+    // covers #268: the streams list puts the failed streams first, says what their error means,
+    // and says what the containers without a stream wait for.
+    #[test]
+    fn stream_rows_lead_with_the_failed() {
+        let stream = |pod: &str, state| StreamStatus {
+            source: Arc::new(LineSource::new(pod, "app")),
+            uid: format!("uid-{pod}"),
+            state,
+        };
+        let ended = |error: Option<&str>| LogState::Ended {
+            hop: Default::default(),
+            error: error.map(str::to_owned),
+            pod_deleted: false,
+        };
+        let status = PodSetStatus {
+            pods: 4,
+            streams: vec![
+                stream("web-1", LogState::Streaming),
+                stream("web-2", ended(None)),
+                stream("web-3", ended(Some("Forbidden: pods is forbidden"))),
+                stream("web-4", LogState::Connecting),
+            ],
+            waiting: 1,
+            capped: 2,
+            max_streams: 32,
+            ..Default::default()
+        };
+        let rows: Vec<_> = stream_rows(&status).iter().map(StreamRow::entry).collect();
+        assert_eq!(
+            rows,
+            [
+                "web-3/app · Failed · You don't have permission to read this pod's logs.",
+                "web-4/app · Connecting…",
+                "web-1/app · Streaming",
+                "web-2/app · Ended",
+            ]
+        );
+        assert_eq!(stream_rows(&status)[0].tone, Tone::Danger);
+        assert_eq!(
+            stream_notes(&status),
+            [
+                "1 container not started yet: read once they start.",
+                "2 containers not read: at most 32 streams are read at once. They start as others end.",
+            ]
+        );
+        assert!(stream_notes(&PodSetStatus::default()).is_empty());
+    }
+
+    // covers #265: a range reads in a few words; a workload tab's newest lines are per
+    // container. Each palette word names a preset.
+    #[test]
+    fn ranges_read_in_a_few_words() {
+        let range_text_pod = |range| range_text(range, false);
+        assert_eq!(range_text_pod(LogRange::Buffer), "All lines");
+        assert_eq!(range_text_pod(LogRange::Tail(1_000)), "Newest 1,000 lines");
+        assert_eq!(range_text_pod(LogRange::Last(300)), "Last 5 min");
+        assert_eq!(range_text_pod(LogRange::Last(3_600)), "Last 1 h");
+        assert_eq!(range_text_pod(LogRange::Last(86_400)), "Last 24 h");
+        assert_eq!(range_text_pod(LogRange::Last(90)), "Last 90 s");
+        assert_eq!(
+            range_text_pod(LogRange::Since("2024-05-01T12:00:00Z".parse().unwrap())),
+            "Since 2024-05-01 12:00 UTC"
+        );
+        assert_eq!(
+            range_text(LogRange::Tail(100), true),
+            "Newest 100 lines per container"
+        );
+        assert_eq!(range_text(LogRange::Last(300), true), "Last 5 min");
+        let named: Vec<_> = RANGE_CHOICES
+            .iter()
+            .map(|w| range_of_choice(w).unwrap())
+            .collect();
+        assert_eq!(named, LogRange::PRESETS);
+        assert_eq!(range_of_choice("yesterday"), None);
     }
 
     #[test]
@@ -1784,6 +2027,7 @@ mod tests {
                 .iter()
                 .map(|(pod, container)| StreamStatus {
                     source: Arc::new(LineSource::new(pod, container)),
+                    uid: format!("uid-{pod}"),
                     state: LogState::Streaming,
                 })
                 .collect(),
