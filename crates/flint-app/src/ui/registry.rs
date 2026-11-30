@@ -2445,7 +2445,7 @@ const LOG_RANGE_CHOICE: &[Arg] = &[arg(
 )];
 const LOG_SINCE: &[Arg] = &[arg(
     "since",
-    "the time to read from, as 2024-05-01T12:00:00Z",
+    "a past time to read from (RFC 3339), as 2024-05-01T12:00:00Z",
     ArgKind::Text,
 )];
 const POD_STREAM: &[Arg] = &[

@@ -391,6 +391,7 @@ mod tests {
             source: Arc::new(LineSource::new(pod, "app")),
             uid: format!("uid-{pod}"),
             state,
+            queued: false,
         };
         let counts = stream_counts(&PodSetStatus {
             selector: Some("app=web".into()),

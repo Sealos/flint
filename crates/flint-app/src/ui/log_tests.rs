@@ -877,6 +877,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -1139,6 +1140,7 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
             source: Arc::new(LineSource::new(pod, "api")),
             uid: format!("uid-{pod}"),
             state: LogState::Streaming,
+            queued: false,
         };
         let pods = PodSetStatus {
             selector: Some("app=api".into()),
@@ -1803,6 +1805,7 @@ async fn the_state_reports_a_workloads_streams_and_sources(cx: &mut TestAppConte
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -3142,6 +3145,7 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -3560,6 +3564,203 @@ async fn retry_reads_only_the_failed_pods_stream_again(cx: &mut TestAppContext) 
     assert_eq!(asked("talker"), talker_before, "the other stream stayed");
 }
 
+// covers #268: a retry must confirm the pod is still the one listed, since the pod watch may be
+// behind. Where getting the pod is not allowed, the retry is refused, saying why, and the log is
+// never opened by name.
+#[gpui_kit::test]
+async fn a_retry_that_cannot_confirm_the_pod_is_refused(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Gvr, Verb};
+    let workload = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let (server, _dir, _window, view) = on_fake_api_with(cx, workload, |server| {
+        server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", "refused"), "late\n");
+        // Neither the pod nor its log may be read: the first open skips the pod check it may
+        // not make, and fails on the log.
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::new("", "v1", "pods"))
+                .named("refused")
+                .verb(Verb::Get),
+        );
+    });
+    let asked = || {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains("/pods/refused/log"))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
+    let before = asked();
+    assert!(before >= 1);
+    let uid = view.read_with(cx, |v, _| {
+        let pods = v.session.peek().pods.clone().unwrap();
+        let refused = pods.streams.iter().find(|s| s.source.pod() == "refused");
+        refused.unwrap().uid.clone()
+    });
+
+    view.read_with(cx, |v, _| v.retry_stream("refused", &uid, "app"));
+    until_pods(cx, &view, |p| {
+        p.streams.iter().any(|s| {
+            s.source.pod() == "refused"
+                && matches!(&s.state, LogState::Ended { error: Some(e), .. }
+                    if e.starts_with("Retry refused") && e.contains("Reopen the logs"))
+        })
+    })
+    .await;
+    assert_eq!(asked(), before, "the log was not opened by name");
+}
+
+/// A workspace whose only context is the fake API server's, shown, with a workload tab reading
+/// `app=talker`: `talker` streams, `refused`'s log is refused once, and `other`'s always.
+async fn workspace_on_fake_api(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (
+    flint_e2e::fake_api::FakeApiServer,
+    crate::ui::support_tests::TestWorkspace,
+    Entity<LogView>,
+) {
+    use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options};
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    for pod in ["talker", "refused", "other"] {
+        server.add_pod(FakePod::new("demo", pod, &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", pod), "hello\n");
+    }
+    let log = |pod: &str| {
+        Fault::forbidden()
+            .on(&Gvr::new("", "v1", "pods"))
+            .named(pod)
+            .subresource("log")
+    };
+    server.inject(log("refused").times(1));
+    server.inject(log("other"));
+    let t = crate::ui::support_tests::open_workspace_with(cx, dir, |dir, _| {
+        let path = dir.join("fake-kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.dispatch(
+        cx,
+        "logs::OpenSelectorLogs",
+        serde_json::json!({"namespace": "demo", "selector": "app=talker"}),
+    )
+    .unwrap();
+    let view = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_log().cloned())
+        .expect("the workload's tab");
+    (server, t, view)
+}
+
+// covers #268: Retry from the palette or the streams list goes through the workspace to the tab's
+// own session: the core reads exactly that pod's stream again, and no other. Once the tab's
+// session has ended (its cluster was disconnected, then connected again), Retry is no longer
+// offered and is refused, saying to reopen the logs.
+#[gpui_kit::test]
+async fn a_retry_through_the_workspace_reads_that_pod_until_the_session_ends(
+    cx: &mut TestAppContext,
+) {
+    use flint_e2e::fake_api::CONTEXT;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, t, view) = workspace_on_fake_api(cx, dir.path()).await;
+    let asked = |pod: &str| {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains(&format!("/pods/{pod}/log")))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 2 && p.live() == 1).await;
+    let uid = |pod: &str| {
+        view.read_with(cx, |v, _| {
+            let pods = v.session.peek().pods.clone().unwrap();
+            let stream = pods.streams.iter().find(|s| s.source.pod() == pod);
+            stream.unwrap().uid.clone()
+        })
+    };
+    let (refused_uid, other_uid) = (uid("refused"), uid("other"));
+    let before = ["talker", "refused", "other"].map(asked);
+    // The tab has drawn the streams the retry names (it checks them against what it shows).
+    let deadline = std::time::Instant::now() + WAIT;
+    while !view.read_with(cx, |v, _| {
+        v.reads_pod("refused", &refused_uid) && v.reads_pod("other", &other_uid)
+    }) {
+        assert!(std::time::Instant::now() < deadline, "never drawn");
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    t.dispatch(
+        cx,
+        "logs::RetryPodStream",
+        serde_json::json!({"pod": "refused", "container": "app", "uid": refused_uid}),
+    )
+    .unwrap();
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 2).await;
+    assert_eq!(
+        ["talker", "refused", "other"].map(asked),
+        [before[0], before[1] + 1, before[2]],
+        "only refused was read again"
+    );
+    let error = |t: &crate::ui::support_tests::TestWorkspace, cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    assert_eq!(error(&t, cx), "");
+
+    // Disconnected, then connected again: the tab keeps its ended session.
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        serde_json::json!({"cluster": CONTEXT}),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while view.read_with(cx, |v, _| v.can_retry()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session never ended"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    t.activate(cx, CONTEXT).await;
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, cx| window.click("log-streams", cx))
+        .unwrap();
+    let entries = menu_entries(cx, t.window);
+    assert!(
+        !entries.iter().any(|e| e.starts_with("Retry ")),
+        "{entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e == crate::ui::log_model::RETRY_ENDED_NOTE),
+        "{entries:?}"
+    );
+    press(cx, t.window, "escape");
+
+    let _ = t.dispatch(
+        cx,
+        "logs::RetryPodStream",
+        serde_json::json!({"pod": "other", "container": "app", "uid": other_uid}),
+    );
+    let why = error(&t, cx);
+    assert!(why.contains("reopen the logs"), "{why}");
+    assert_eq!(asked("other"), before[2], "nothing read");
+}
+
 /// Waits, in real time, until the tab's session has published a pod set that passes `pred`: a
 /// session on the fake API server answers on the core's threads, not on the test clock.
 async fn until_pods(
@@ -3581,7 +3782,7 @@ async fn until_pods(
     }
 }
 
-// covers #265: the palette's Read Logs Since a Time… takes a time and reopens the stream from it;
+// covers #268: the palette's Read Logs Since a Time… takes a time and reopens the stream from it;
 // something that is not a time is refused.
 #[gpui_kit::test]
 async fn reading_logs_since_a_time_reopens_the_stream_from_it(cx: &mut TestAppContext) {
@@ -3589,11 +3790,19 @@ async fn reading_logs_since_a_time_reopens_the_stream_from_it(cx: &mut TestAppCo
     let spec = registry::find("logs::SetLogSince").expect("registered");
     assert_eq!(spec.visibility, registry::Visibility::Palette);
     assert!(spec.args[0].required);
-    assert!(
+    let since = |since: &str| {
         LogView::check_since(&SetLogSince {
-            since: "yesterday".into()
+            since: since.into(),
         })
-        .is_err()
+    };
+    // The refusal says what is taken; a time to come has nothing to read yet.
+    let not_a_time = format!("{:?}", since("yesterday").unwrap_err());
+    assert!(not_a_time.contains("RFC 3339"), "{not_a_time}");
+    let future = format!("{:?}", since("2999-01-01T00:00:00Z").unwrap_err());
+    assert!(future.contains("in the future"), "{future}");
+    assert!(
+        since("2024-05-01T14:00:00+02:00").is_ok(),
+        "an offset is taken"
     );
     let pod = LogSubject::Pod(LogTarget {
         namespace: "demo".into(),

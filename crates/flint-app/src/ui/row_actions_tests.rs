@@ -725,6 +725,7 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state: LogState::Streaming,
+        queued: false,
     };
     let status = PodSetStatus {
         selector: Some("app=web".into()),
@@ -2747,6 +2748,7 @@ async fn open_web_workload(
             source: Arc::new(LineSource::new("web-1", "app")),
             uid: "uid-web-1".into(),
             state: LogState::Streaming,
+            queued: false,
         }],
         ..Default::default()
     };

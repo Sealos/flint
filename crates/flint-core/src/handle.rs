@@ -2200,6 +2200,13 @@ impl LogSession {
         });
     }
 
+    /// Whether [`LogSession::retry_stream`] can still reach the session: not once it was stopped
+    /// (its cluster disconnected) or the core has stopped. A tab whose session ended this way
+    /// is reopened to read again.
+    pub fn can_retry(&self) -> bool {
+        !self.retry.is_closed()
+    }
+
     /// Whether this session's tab is the one shown. The shared log memory budget trims the
     /// sessions viewed least recently first and never the shown one (see
     /// [`crate::logs::LogBudget`]).

@@ -1381,6 +1381,16 @@ impl Workspace {
             return;
         };
         let (view, opened_on) = (view.clone(), opened_on.clone());
+        if !view.read(cx).can_retry() {
+            self.refuse(
+                refused(
+                    Opening::Logs,
+                    "this log tab's stream has ended: reopen the logs to read it again",
+                ),
+                cx,
+            );
+            return;
+        }
         if !view.read(cx).reads_pod(&action.pod, &action.uid) {
             let why = format!(
                 "{} is no longer the pod listed: it was replaced or removed",
