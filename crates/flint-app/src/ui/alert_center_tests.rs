@@ -931,3 +931,102 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
     })
     .await;
 }
+
+#[test]
+fn a_refusal_for_investigate_says_the_prompt_was_not_copied() {
+    use flint_core::handle::ActivationRefused;
+    for refused in [
+        ActivationRefused::Removed,
+        ActivationRefused::Changed,
+        ActivationRefused::Paused,
+    ] {
+        let prompt = super::refusal_text(refused, "prod", true);
+        assert!(prompt.contains("prompt was not copied"), "{prompt}");
+        assert!(!prompt.contains("opened"), "{prompt}");
+    }
+    let open = super::refusal_text(ActivationRefused::Paused, "prod", false);
+    assert!(open.contains("was not opened"), "{open}");
+}
+
+// An alert for a cluster outside the open set, clicked, then Show Cluster Set List before the
+// reply: the click is cancelled, and the cluster it moves to must not close the set.
+#[gpui_kit::test]
+async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppContext) {
+    use super::super::support_tests::kubeconfig_yaml;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.refused.as_str()),
+            ("kind-gamma", servers.refused.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    let null = serde_json::Value::Null;
+    // `kind-alpha` is selected, and the set opens over it.
+    t.activate(cx, "kind-alpha").await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", null.clone())
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            serde_json::json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", null.clone())
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", null.clone())
+        .unwrap();
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    cx.update(|cx| cx.set_global(super::Alerts(center.clone())));
+    let tag = center.update(cx, |center, cx| {
+        let summary = center
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-gamma")
+            .unwrap()
+            .clone();
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: Arc::from("kind-gamma"),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: Some(ProblemSeverity::Critical),
+        });
+        let input = TrackerInput {
+            cluster: Arc::from("kind-gamma"),
+            origin: AlertOrigin::of(&summary),
+            label: "kind-gamma".to_owned(),
+            reading: Reading::Muted,
+        };
+        center.tracker.record(event, &input).tag
+    });
+    // The person navigates (Show Cluster Set List) before the core answers: the model moves to
+    // the alert's cluster with the click already cancelled.
+    center.update(cx, |center, cx| {
+        center.open(&tag, cx);
+        center
+            .model
+            .update(cx, |model, _| model.navigation_epoch += 1);
+    });
+    let watched = center.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched.read(cx).activating.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(
+        t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()),
+        "the set stayed open"
+    );
+}

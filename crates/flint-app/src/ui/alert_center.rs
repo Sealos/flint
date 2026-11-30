@@ -161,14 +161,25 @@ pub fn check_origin<'a>(
     clusters: &'a [ClusterSummary],
     label: &str,
 ) -> Result<&'a ClusterSummary, String> {
+    check_origin_for(context, origin, clusters, label, false)
+}
+
+/// [`check_origin`], worded for Investigate (`prompt`) or for opening the alert.
+fn check_origin_for<'a>(
+    context: &str,
+    origin: &AlertOrigin,
+    clusters: &'a [ClusterSummary],
+    label: &str,
+    prompt: bool,
+) -> Result<&'a ClusterSummary, String> {
     let Some(summary) = clusters.iter().find(|c| c.info.name == context) else {
-        return Err(refusal_text(ActivationRefused::Removed, label, false));
+        return Err(refusal_text(ActivationRefused::Removed, label, prompt));
     };
     if !origin.holds(summary) {
-        return Err(refusal_text(ActivationRefused::Changed, label, false));
+        return Err(refusal_text(ActivationRefused::Changed, label, prompt));
     }
     if summary.paused {
-        return Err(refusal_text(ActivationRefused::Paused, label, false));
+        return Err(refusal_text(ActivationRefused::Paused, label, prompt));
     }
     Ok(summary)
 }
@@ -177,28 +188,27 @@ pub fn check_origin<'a>(
 /// (copy prompt) that asked, which opens nothing.
 fn refusal_text(refused: ActivationRefused, label: &str, prompt: bool) -> String {
     let label = clean(label);
+    // What was not done: the prompt not copied, or the cluster not opened.
+    let undone = if prompt {
+        "the prompt was not copied"
+    } else {
+        "it was not opened"
+    };
     match refused {
+        ActivationRefused::Removed if prompt => {
+            format!("\"{label}\" was removed from kubeconfig, so {undone}.")
+        }
         ActivationRefused::Removed => {
             format!("\"{label}\" was removed from kubeconfig, so this alert cannot be opened.")
         }
         ActivationRefused::Changed => {
-            format!("\"{label}\" changed since this alert was raised, so it was not opened.")
+            format!("\"{label}\" changed since this alert was raised, so {undone}.")
         }
-        ActivationRefused::Disconnected => {
-            if prompt {
-                format!(
-                    "\"{label}\" was disconnected, so the prompt was not copied. Select it in the sidebar to connect it."
-                )
-            } else {
-                format!(
-                    "\"{label}\" was disconnected, so it was not opened. Select it in the sidebar to connect it."
-                )
-            }
-        }
+        ActivationRefused::Disconnected => format!(
+            "\"{label}\" was disconnected, so {undone}. Select it in the sidebar to connect it."
+        ),
         ActivationRefused::Paused => {
-            format!(
-                "\"{label}\" is paused until its kubeconfig is confirmed, so it was not opened."
-            )
+            format!("\"{label}\" is paused until its kubeconfig is confirmed, so {undone}.")
         }
         ActivationRefused::Stopped => {
             format!("\"{label}\" was not opened because Flint's core stopped.")
@@ -676,6 +686,9 @@ pub struct AlertCenter {
     muted: Arc<Mutex<MutedClusters>>,
     /// An overview to show once the workspace is on this cluster.
     overview: Option<AlertOverview>,
+    /// Activations asked for by a click and not answered yet: the cluster and the navigation
+    /// epoch of the click.
+    activating: Vec<(String, u64)>,
     /// What the OS last answered, from turning on or from a notification.
     delivery: Option<Delivery>,
     /// Changes at each toggle: work started under an older value is cancelled.
@@ -756,6 +769,7 @@ impl AlertCenter {
             global: false,
             muted: Arc::default(),
             overview: None,
+            activating: Vec::new(),
             delivery: None,
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
@@ -1000,6 +1014,15 @@ impl AlertCenter {
         self.overview.as_ref()
     }
 
+    /// Whether a click activating `context` is still out after the person navigated
+    /// (`epoch` is the navigation count now): the cluster it moves to is no one's choice, and
+    /// its answer asks for the earlier selection again.
+    pub fn cancelled_activation_of(&self, context: &str, epoch: u64) -> bool {
+        self.activating
+            .iter()
+            .any(|(cluster, at)| cluster == context && *at != epoch)
+    }
+
     /// The workspace showed the overview, or moved to another cluster first.
     pub fn clear_overview(&mut self) {
         self.overview = None;
@@ -1039,23 +1062,43 @@ impl AlertCenter {
         let answer = self.model.update(cx, |model, _| {
             model.activate_pinned(&context, origin.pin.clone(), origin.generation)
         });
+        self.activating.push((context.clone(), epoch));
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
                 Ok(()) if this.model.read(cx).navigation_epoch != epoch => {
+                    // The entry stays until the selection is restored: the cluster the click
+                    // moved to must not take the open set with it meanwhile.
                     this.restore_selection(&context, epoch, before, cx)
                 }
-                Ok(()) => match after {
-                    AfterActivation::ShowOverview => {
-                        this.overview = Some(overview);
-                        cx.notify();
+                Ok(()) => {
+                    this.settle_activation(&context, epoch);
+                    match after {
+                        AfterActivation::ShowOverview => {
+                            this.overview = Some(overview);
+                            cx.notify();
+                        }
+                        AfterActivation::CopyPrompt(recent) => this.copy_prompt(*recent, cx),
                     }
-                    AfterActivation::CopyPrompt(recent) => this.copy_prompt(*recent, cx),
-                },
-                Err(refused) => this.refuse(refusal_text(refused, &label, prompt), cx),
+                }
+                Err(refused) => {
+                    this.settle_activation(&context, epoch);
+                    this.refuse(refusal_text(refused, &label, prompt), cx)
+                }
             });
         })
         .detach();
+    }
+
+    /// The click on `context` made at `epoch` is answered, and anything it moved is settled.
+    fn settle_activation(&mut self, context: &str, epoch: u64) {
+        if let Some(at) = self
+            .activating
+            .iter()
+            .position(|(cluster, at)| cluster == context && *at == epoch)
+        {
+            self.activating.remove(at);
+        }
     }
 
     /// The person navigated after the click, so the activation it asked for must not stand: asks
@@ -1076,15 +1119,18 @@ impl AlertCenter {
             .clone()
             .filter(|picked| picked.at > epoch);
         let Some(back) = picked.or(before).filter(|back| back.name != moved_to) else {
+            self.settle_activation(moved_to, epoch);
             return;
         };
         let answer = self.model.update(cx, |model, _| {
             model.activate_pinned(&back.name, back.pin, back.generation)
         });
-        cx.spawn(async move |_, _| {
+        let moved_to = moved_to.to_owned();
+        cx.spawn(async move |this, cx| {
             if let Err(error) = answer.await {
                 tracing::warn!(?error, "the selection was not restored after an alert");
             }
+            let _ = this.update(cx, |this, _| this.settle_activation(&moved_to, epoch));
         })
         .detach();
     }
@@ -1137,7 +1183,7 @@ impl AlertCenter {
         let context = &*recent.notification.cluster;
         let model = self.model.read(cx);
         let label = model.names().exact(context);
-        check_origin(context, &recent.origin, &model.clusters, &label)?;
+        check_origin_for(context, &recent.origin, &model.clusters, &label, true)?;
         let discovered = verified_discovery(model.discovery.get(context), recent.origin.generation)
             .map(|d| DiscoveredKinds {
                 kinds: d.kinds.clone(),

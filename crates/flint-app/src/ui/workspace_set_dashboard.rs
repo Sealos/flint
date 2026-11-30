@@ -96,12 +96,13 @@ impl Workspace {
         if !self.sets.is_open() {
             return;
         }
+        // Back to a dashboard kept open under Home counts as a navigation too.
+        self.navigated(cx);
         if let Some(view) = self.set_dashboard() {
             let focus = view.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             return;
         }
-        self.navigated(cx);
         self.close_set_detail(cx);
         let mut updates = self.model.read(cx).core().telemetry_updates();
         let workspace = cx.weak_entity();
@@ -458,6 +459,7 @@ impl Workspace {
             }
             None => format!("{label} on every cluster"),
         };
+        self.navigated(cx);
         self.show_set_kind(id, kind_label.to_owned(), window, cx);
         if let Some(run) = &self.sets.running {
             run.list.update(cx, |list, cx| {

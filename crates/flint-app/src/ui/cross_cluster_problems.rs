@@ -169,10 +169,28 @@ impl CrossClusterProblems {
         self
     }
 
-    /// Whether a row of `previous` is gone from this list.
-    pub fn dropped_a_row_of(&self, previous: &Self) -> bool {
+    /// The row focus is in, by its handle, if any.
+    pub fn focused_row(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.handle.clone())
+            .find(|handle| handle.contains_focused(window, cx))
+    }
+
+    /// Whether the row `held` (a handle from [`Self::focused_row`] of `previous`) is gone from
+    /// this list.
+    pub fn dropped_row_held(&self, previous: &Self, held: &FocusHandle) -> bool {
         let now: std::collections::HashSet<_> = self.rows.iter().map(Row::id).collect();
-        previous.rows.iter().any(|row| !now.contains(&row.id()))
+        previous
+            .rows
+            .iter()
+            .any(|row| row.handle.as_ref() == Some(held) && !now.contains(&row.id()))
+    }
+
+    /// The focus handle of the `index`th row, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn handle_for_test(&self, index: usize) -> FocusHandle {
+        self.rows[index].handle.clone().expect("rows have handles")
     }
 
     /// The element id of the `index`th row, for tests.

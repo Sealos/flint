@@ -276,6 +276,8 @@ pub struct SetDashboardView {
     refocus: u8,
     /// Focus was inside the dashboard when it was last drawn.
     focus_inside: bool,
+    /// The problem row that held focus when it was last drawn.
+    held_row: Option<FocusHandle>,
     #[cfg(test)]
     pub(in crate::ui) test_feeds: Option<TestFeeds>,
     /// A build is running.
@@ -302,6 +304,7 @@ impl SetDashboardView {
             scroll: ScrollHandle::new(),
             refocus: 0,
             focus_inside: false,
+            held_row: None,
             #[cfg(test)]
             test_feeds: None,
             reading: false,
@@ -317,7 +320,12 @@ impl SetDashboardView {
         // A row keeps its focus across rebuilds.
         model.problems = model.problems.with_focus(&self.model.problems, cx);
         if self.model != model {
-            if model.problems.dropped_a_row_of(&self.model.problems) {
+            // Only a row that held focus gives it back: focus the person put elsewhere stays.
+            if self
+                .held_row
+                .as_ref()
+                .is_some_and(|held| model.problems.dropped_row_held(&self.model.problems, held))
+            {
                 self.refocus = 3;
             }
             let feeds_moved = self.model.cards.len() != model.cards.len()
@@ -365,6 +373,7 @@ impl Render for SetDashboardView {
             }
         }
         self.focus_inside = inside;
+        self.held_row = self.model.problems.focused_row(window, cx);
         let theme = cx.theme();
         let members = self.model.cards.len();
         let drawn = self.drawn_feeds;

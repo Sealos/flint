@@ -35,6 +35,9 @@ use super::super::registry::{
 };
 use super::Workspace;
 
+/// How long a click waits for a discovery that vouches for its kind, after one that could not.
+pub(super) const PARTIAL_DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What the main area shows, as far as the home screen gives way to a change of it: another
 /// cluster or a set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub(in crate::ui) struct HomePage {
     refocus: u8,
     /// Focus was inside the home screen when it was last drawn.
     focus_inside: bool,
+    /// The problem row that held focus when the home screen was last drawn.
+    held_row: Option<FocusHandle>,
     /// Pinned activations asked for and not answered yet. The core reads them apart from the
     /// commands, so while any is out, a later selection may be undone by its arrival.
     pub(in crate::ui) activations_out: usize,
@@ -89,6 +94,8 @@ pub(in crate::ui) struct HomePage {
     /// navigation, so Home stays, until the next navigation.
     pub(in crate::ui) adopt: bool,
     _activate_problem: Vec<Task<()>>,
+    /// Ends the wait for a fuller discovery.
+    _partial_wait: Option<Task<()>>,
 }
 
 /// A cluster the person picked, asked for again (pinned to what they picked) once the
@@ -120,6 +127,7 @@ impl HomePage {
         self.opening_problem = None;
         self.reselect = None;
         self.adopt = false;
+        self._partial_wait = None;
     }
 
     /// `cluster` is about to be the selection by the person's last navigation: if activations
@@ -229,6 +237,7 @@ impl Workspace {
             }
         }
         self.home.focus_inside = inside;
+        self.home.held_row = self.home.problems.focused_row(window, cx);
         if self.home_shown(cx)
             && !self.home.reading
             && (!self.home.current || self.home.built_for != self.home_plan(cx).watched)
@@ -325,28 +334,33 @@ impl Workspace {
             );
             (cards, problems)
         });
-        self.home._read = Some(cx.spawn(async move |this, cx| {
-            let (cards, problems) = job.await;
-            let _ = this.update(cx, |ws, cx| {
-                ws.home.reading = false;
-                // Read from a feed that has since been replaced or stopped: read again.
-                let stale = cards
-                    .iter()
-                    .any(|card| !ws.feed_still_runs(card.cluster(), card.card.feed.as_ref(), cx));
-                if !stale {
-                    ws.home.cards = cards;
-                    let problems = problems.with_focus(&ws.home.problems, cx);
-                    if problems.dropped_a_row_of(&ws.home.problems) {
-                        ws.home.refocus = 3;
-                    }
-                    ws.home.problems = problems;
-                }
-                if std::mem::take(&mut ws.home.dirty) || stale {
-                    ws.refresh_home(cx);
-                }
-                cx.notify();
-            });
-        }));
+        self.home._read =
+            Some(cx.spawn(async move |this, cx| {
+                let (cards, problems) = job.await;
+                let _ =
+                    this.update(cx, |ws, cx| {
+                        ws.home.reading = false;
+                        // Read from a feed that has since been replaced or stopped: read again.
+                        let stale = cards.iter().any(|card| {
+                            !ws.feed_still_runs(card.cluster(), card.card.feed.as_ref(), cx)
+                        });
+                        if !stale {
+                            ws.home.cards = cards;
+                            let problems = problems.with_focus(&ws.home.problems, cx);
+                            // Only a row that held focus gives it back.
+                            if ws.home.held_row.as_ref().is_some_and(|held| {
+                                problems.dropped_row_held(&ws.home.problems, held)
+                            }) {
+                                ws.home.refocus = 3;
+                            }
+                            ws.home.problems = problems;
+                        }
+                        if std::mem::take(&mut ws.home.dirty) || stale {
+                            ws.refresh_home(cx);
+                        }
+                        cx.notify();
+                    });
+            }));
     }
 
     /// Whether `cluster`'s feed is still `feed`, the one a card was read from (`None`: the card
@@ -700,7 +714,12 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|seen| Arc::ptr_eq(seen, &found))
         {
+            let epoch = pending.epoch;
+            let first = pending.partial.is_none();
             pending.partial = Some(found);
+            if first {
+                self.give_up_on_partial_discovery(epoch, window, cx);
+            }
             return false;
         }
         let object = self
@@ -722,6 +741,41 @@ impl Workspace {
         self.open_object(&object, window, cx);
         cx.notify();
         true
+    }
+
+    /// Bounds the wait for a fuller discovery: the click is refused when none came in time,
+    /// instead of waiting silently for good. Moves on with the next navigation or click.
+    fn give_up_on_partial_discovery(
+        &mut self,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home._partial_wait = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PARTIAL_DISCOVERY_WAIT).await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let waiting = ws
+                    .home
+                    .opening_problem
+                    .as_ref()
+                    .is_some_and(|pending| pending.epoch == epoch && pending.partial.is_some());
+                if !waiting {
+                    return;
+                }
+                let pending = ws.home.opening_problem.take().expect("checked above");
+                match ws.check_open_object(&pending.object, cx) {
+                    Err(error) => ws.refuse(error.for_person(), cx),
+                    // The kind arrived without a change that said so: open it now.
+                    Ok(()) => {
+                        ws.home.opening_problem = Some(PendingProblem {
+                            partial: None,
+                            ..pending
+                        });
+                        ws.finish_cross_cluster_problem(false, window, cx);
+                    }
+                }
+            });
+        }));
     }
 
     /// For a click on a card's Sign in alone ([`home::CardSignIn`]): runs the cluster's sign-in

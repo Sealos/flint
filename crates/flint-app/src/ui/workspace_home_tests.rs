@@ -700,6 +700,44 @@ async fn a_re_pick_is_pinned_to_the_cluster_as_picked(cx: &mut TestAppContext) {
     assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
 }
 
+#[gpui_kit::test]
+async fn open_settings_ends_a_waiting_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    dispatch(cx, &t, "flint::OpenSettings", json!(null));
+    assert!(!pending(cx, &t));
+    settled(cx, &t).await;
+}
+
+// An alert overview for the cluster a Home click waits on replaces that click.
+#[gpui_kit::test]
+async fn an_alert_overview_ends_a_waiting_click_on_its_cluster(cx: &mut TestAppContext) {
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::AlertCenter;
+    let dir = tempfile::tempdir().unwrap();
+    let t = waiting_click(cx, dir.path()).await;
+    // The click's cluster is active now and has no discovery yet: the click still waits.
+    settled(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-beta"));
+    assert!(pending(cx, &t), "the click waits for discovery");
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    cx.update(|cx| cx.set_global(crate::ui::alert_center::Alerts(center.clone())));
+    let generation = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-beta", cx).unwrap().generation
+    });
+    center.update(cx, |center, _| {
+        center.want_overview("kind-beta", generation)
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.show_alert_overview_for_test(window, cx))
+    })
+    .unwrap();
+    assert!(!pending(cx, &t), "the alert overview replaced the click");
+}
+
 /// Feeds `kind-alpha` a discovery of the standard kinds, plus StatefulSets if asked, that could
 /// not vouch for `incomplete`.
 fn feed_discovery(
@@ -794,4 +832,26 @@ async fn a_second_partial_discovery_refuses_the_click(cx: &mut TestAppContext) {
     feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
     finish(cx, &t);
     assert!(!pending(cx, &t), "refused after the retry");
+}
+
+// A fuller discovery that never comes does not leave the click waiting for good: it is refused.
+#[gpui_kit::test]
+async fn a_partial_discovery_with_no_successor_refuses_the_click_in_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    click_on_a_statefulset(cx, &t).await;
+    assert!(pending(cx, &t), "waits for a full discovery");
+    cx.executor().advance_clock(
+        super::home_entry::PARTIAL_DISCOVERY_WAIT + std::time::Duration::from_secs(1),
+    );
+    cx.run_until_parked();
+    assert!(!pending(cx, &t), "refused once the wait ran out");
+    let error = t.workspace.read_with(cx, |ws, _| ws.action_error.clone());
+    assert!(
+        error.is_some_and(|e| e.contains("does not serve statefulsets")),
+        "a plain refusal is shown"
+    );
 }
