@@ -563,6 +563,7 @@ async fn a_karpenter_count_opens_the_filtered_node_pools(cx: &mut TestAppContext
                 filter: ObjectFilter {
                     label: "NodePools that cannot launch nodes or sit at a limit".to_owned(),
                     objects: Arc::new(counted),
+                    found_by: Default::default(),
                 },
             }],
         )]);
