@@ -316,7 +316,13 @@ actions!(
         /// and confirm it.
         HoldReplicas,
         /// Let the selected autoscaler scale again, after a review and a confirmation.
-        ResumeAutoscaler
+        ResumeAutoscaler,
+        /// Protect the selected Karpenter node from disruption, after a review and a
+        /// confirmation.
+        ProtectNode,
+        /// Remove the selected Karpenter node's protection from disruption, after a review and a
+        /// confirmation.
+        UnprotectNode
     ]
 );
 actions!(
@@ -3688,6 +3694,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Resume Selected Autoscaler",
             "Let the selected KEDA ScaledObject or held HorizontalPodAutoscaler scale again, \
              after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ProtectNode>(
+            "Protect Selected Node from Disruption",
+            "Keep Karpenter from consolidating the selected node it manages or replacing it for \
+             drift, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<UnprotectNode>(
+            "Allow Disruption of Selected Node",
+            "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
