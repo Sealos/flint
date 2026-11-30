@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use flint_core::table::ControllerOwner;
 use flint_core::{
     Cell, Column, ColumnRole, ColumnType, ConnectionState, CoreConfig, CoreHandle, KindId,
     KindSnapshot, RefusalCause, Row, Settings, SyncState,
@@ -66,6 +67,7 @@ fn pods(rows: &[(&str, &str, i64)], state: SyncState, version: u64) -> Arc<KindS
                 namespace: Some((*ns).into()),
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: Box::new([
@@ -101,14 +103,14 @@ fn open_sized(
     label: &'static str,
     width: f32,
 ) -> (AnyWindowHandle, Entity<ResourceList>) {
-    open_kind(cx, core, "pods", label, width)
+    open_kind(cx, core, ("", "pods", "Pod"), label, width)
 }
 
-/// A list of the core kind `plural` titled `label`, in a window `width` wide.
+/// A list of the given kind titled `label`, in a window `width` wide.
 fn open_kind(
     cx: &mut TestAppContext,
     core: CoreHandle,
-    plural: &'static str,
+    (group, plural, kind): (&str, &str, &str),
     label: &'static str,
     width: f32,
 ) -> (AnyWindowHandle, Entity<ResourceList>) {
@@ -130,7 +132,7 @@ fn open_kind(
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let entry = crate::ui::support_tests::entry("", plural, "Pod", label, true);
+                    let entry = crate::ui::support_tests::entry(group, plural, kind, label, true);
                     let mut list = ResourceList::new(
                         core,
                         "test".into(),
@@ -175,6 +177,108 @@ fn visible_rows(window: &Window, uids: &[&str]) -> Vec<String> {
 }
 
 const ALL: &[&str] = &["uid-api", "uid-web", "uid-db", "uid-dns"];
+
+#[gpui_kit::test]
+async fn old_revisions_hide_by_default_and_search_reveals_matches_dimmed(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_kind(
+        cx,
+        core,
+        ("apps", "replicasets", "ReplicaSet"),
+        "Replica Sets",
+        900.,
+    );
+    let mut snapshot = Arc::unwrap_or_clone(pods(
+        &[
+            ("demo", "web-a", 0),
+            ("demo", "web-b", 0),
+            ("demo", "web-c", 0),
+        ],
+        SyncState::Synced,
+        1,
+    ));
+    snapshot.kind = KindId::new("apps", "replicasets");
+    snapshot.columns = [
+        column("Name", ColumnRole::Name, ColumnType::String, 0),
+        column("Namespace", ColumnRole::Namespace, ColumnType::String, 0),
+        column("Current", ColumnRole::Value, ColumnType::Integer, 0),
+        column("Desired", ColumnRole::Value, ColumnType::Integer, 0),
+    ]
+    .into();
+    for (row, current) in snapshot.rows.iter_mut().zip([0, 0, 1]) {
+        let row = Arc::make_mut(row);
+        row.controller_owner = Some(ControllerOwner {
+            kind: "Deployment".into(),
+            uid: "deployment-uid".into(),
+        });
+        row.cells = Box::new([
+            Cell::Name,
+            Cell::Namespace,
+            Cell::Int(current),
+            Cell::Int(0),
+        ]);
+    }
+    list.update(cx, |list, cx| list.set_snapshot(Arc::new(snapshot), cx));
+
+    let ids = ["uid-web-a", "uid-web-b", "uid-web-c"];
+    cx.wait_for(window, WAIT, move |window, _| {
+        visible_rows(window, &ids) == ["uid-web-c"]
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.count, "1");
+    assert_eq!(state.old_revisions_hidden, Some(2));
+    cx.update_window(window, |_, window, cx| {
+        window.press("home", cx);
+        window.press("down", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        list.read_with(cx, |list, _| list.selected_name())
+            .as_deref(),
+        Some("web-c")
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("list-filter", cx);
+        window.input("web-a", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, move |window, _| {
+        visible_rows(window, &ids) == ["uid-web-a"]
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert!(state.rows[0].dimmed);
+    assert_eq!(state.count, "1 of 2");
+    assert_eq!(state.old_revisions_hidden, Some(1));
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("toggle-old-revisions", cx);
+        list.update(cx, |list, cx| list.restore_filter("", window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, move |window, _| {
+        visible_rows(window, &ids) == ids
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.show_old_revisions, Some(true));
+    assert_eq!(state.old_revisions_hidden, None);
+    assert_eq!(state.count, "3");
+    assert!(state.rows.iter().all(|row| !row.dimmed));
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("row-uid-web-a", cx);
+        window.click("toggle-old-revisions", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, move |window, _| {
+        visible_rows(window, &ids) == ["uid-web-c"]
+    })
+    .await;
+    assert_eq!(list.read_with(cx, |list, _| list.selected_name()), None);
+}
 
 // covers UP-21: beside an open detail pane the list is about 280 px wide, and a long kind name
 // must not push the filter out of the toolbar.
@@ -364,6 +468,7 @@ fn pod_like(plural: &str, name: &str, status: &str) -> Arc<KindSnapshot> {
         namespace: Some(NARROW_NAMESPACE.into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(0),
         labels: Box::new([]),
         cells: Box::new([
@@ -546,7 +651,7 @@ async fn a_narrow_list_drops_usage_before_age_and_restarts(cx: &mut TestAppConte
 #[gpui_kit::test]
 async fn a_narrow_list_keeps_a_custom_ready_column(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_kind(cx, core, "widgets", "Widgets", 400.);
+    let (window, list) = open_kind(cx, core, ("", "widgets", "Widget"), "Widgets", 400.);
     let widget = pod_like("widgets", LONG_POD, "CrashLoopBackOff");
     show_narrow(cx, window, &list, widget, &[NARROW_NAMESPACE]).await;
     assert!(has_header(cx, window, "Ready"));
@@ -614,7 +719,7 @@ fn hover_cell(
 #[gpui_kit::test]
 async fn a_secret_list_masks_its_non_safe_columns(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_kind(cx, core, "secrets", "Secrets", 900.);
+    let (window, list) = open_kind(cx, core, ("", "secrets", "Secret"), "Secrets", 900.);
     let columns: Arc<[Column]> = vec![
         column("Name", ColumnRole::Name, ColumnType::String, 0),
         column("Type", ColumnRole::Value, ColumnType::String, 0),
@@ -627,6 +732,7 @@ async fn a_secret_list_masks_its_non_safe_columns(cx: &mut TestAppContext) {
         namespace: Some("demo".into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(0),
         labels: Box::new([]),
         cells: Box::new([
@@ -675,6 +781,7 @@ fn secrets_with_tokens() -> Arc<KindSnapshot> {
                 namespace: Some("demo".into()),
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: Box::new([Cell::Name, Cell::Text(token.into())]),
@@ -701,7 +808,7 @@ fn secrets_with_tokens() -> Arc<KindSnapshot> {
 #[gpui_kit::test]
 async fn a_masked_column_header_does_not_sort(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_kind(cx, core, "secrets", "Secrets", 900.);
+    let (window, list) = open_kind(cx, core, ("", "secrets", "Secret"), "Secrets", 900.);
     list.update(cx, |list, cx| list.set_snapshot(secrets_with_tokens(), cx));
     cx.wait_for(window, WAIT, |window, _| {
         window.try_find("sort-Token").is_some()
@@ -743,7 +850,7 @@ async fn a_masked_column_header_does_not_sort(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_remembered_sort_on_a_masked_column_is_suspended(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_kind(cx, core, "secrets", "Secrets", 900.);
+    let (window, list) = open_kind(cx, core, ("", "secrets", "Secret"), "Secrets", 900.);
     list.update(cx, |list, cx| {
         list.query.sort = Some(super::SortSpec {
             column: "server:Token".into(),
@@ -766,7 +873,7 @@ async fn a_remembered_sort_on_a_masked_column_is_suspended(cx: &mut TestAppConte
 #[gpui_kit::test]
 async fn a_repeated_safe_header_is_masked_in_a_secret_list(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_kind(cx, core, "secrets", "Secrets", 1600.);
+    let (window, list) = open_kind(cx, core, ("", "secrets", "Secret"), "Secrets", 1600.);
     let columns: Arc<[Column]> = vec![
         column("Name", ColumnRole::Name, ColumnType::String, 0),
         column("Namespace", ColumnRole::Namespace, ColumnType::String, 0),
@@ -785,6 +892,7 @@ async fn a_repeated_safe_header_is_masked_in_a_secret_list(cx: &mut TestAppConte
         namespace: Some("demo".into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(0),
         labels: Box::new([]),
         cells: Box::new([
@@ -1607,6 +1715,7 @@ async fn new_columns_are_reported_before_the_next_frame(cx: &mut TestAppContext)
     ]
     .into();
     fewer.rows = vec![Arc::new(Row {
+        controller_owner: None,
         cells: Box::new([Cell::Name, Cell::Text("1d".into())]),
         ..(*fewer.rows[0]).clone()
     })];

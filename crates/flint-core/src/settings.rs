@@ -894,6 +894,9 @@ pub struct State {
     /// ([`crate::Column::key`]). Missing means the kind's default order.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub list_sorts: BTreeMap<String, BTreeMap<String, ListSort>>,
+    /// Cluster context names whose Replica Sets list shows old revisions.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub show_old_revisions: BTreeSet<String>,
     /// The column widths of each list as last measured, per cluster (context name) and kind id,
     /// so a list opens at its final widths. Missing means measure from scratch.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -4749,6 +4752,32 @@ mod tests {
                 dock: Some(300),
             },
             ..Default::default()
+        };
+        save_state(dir.path(), &state).unwrap();
+        assert_eq!(load_state(dir.path()).unwrap(), state);
+    }
+
+    #[test]
+    fn old_revision_preferences_round_trip_and_are_omitted_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = State::default();
+        save_state(dir.path(), &defaults).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(STATE_FILE)).unwrap();
+        assert!(!text.contains("show_old_revisions"), "{text}");
+        assert!(
+            load_state(dir.path())
+                .unwrap()
+                .show_old_revisions
+                .is_empty()
+        );
+
+        let state = State {
+            show_old_revisions: [
+                "kind-dev".to_owned(),
+                "arn:aws:eks:eu-north-1:123456789012:cluster/payments".to_owned(),
+            ]
+            .into(),
+            ..defaults
         };
         save_state(dir.path(), &state).unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), state);

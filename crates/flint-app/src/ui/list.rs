@@ -32,14 +32,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use list_model::{CELL_PADDING, CHAR_WIDTH};
 
-use super::list_model::{self, ColumnWidths, SortSpec};
+use super::list_model::{self, ColumnWidths, OldRevisionColumns, OldRevisions, SortSpec};
 use super::notice::notice;
 use super::row_menu::{OpenRowMenu, RowMenu};
 use flint_core::settings::SavedColumnWidths;
 
 use super::registry::{
     self, CloseDetail, SelectFirst, SelectLast, SelectNext, SelectPrev, SelectRow,
-    ShowAllNamespaces, SortBy, ToggleProblemsOnly, ToggleWide,
+    ShowAllNamespaces, SortBy, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
 };
 
 /// The list's key context; the registry binds the list's keys in it.
@@ -83,6 +83,8 @@ pub enum ListEvent {
     /// The user changed the sort (`None`: back to the default order), to remember for the
     /// cluster and kind.
     SortChanged(Option<SortSpec>),
+    /// The user changed whether old ReplicaSet revisions show on this cluster.
+    ShowOldRevisionsChanged(bool),
     /// The columns' widths as last measured changed, to remember for the cluster and kind.
     WidthsChanged(SavedColumnWidths),
 }
@@ -94,6 +96,7 @@ impl EventEmitter<ListEvent> for ResourceList {}
 pub struct Remembered {
     pub sort: Option<SortSpec>,
     pub widths: SavedColumnWidths,
+    pub show_old_revisions: bool,
 }
 
 /// What the list is filtered and sorted by.
@@ -215,6 +218,8 @@ pub struct ResourceList {
     query: Query,
     problems: problems::ProblemFilter,
     show_wide: bool,
+    show_old_revisions: bool,
+    old_revisions: OldRevisions,
     widths: ColumnWidths,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
@@ -400,7 +405,13 @@ impl ResourceList {
                 this.recompute(cx);
             }
         });
-        let Remembered { sort, widths } = remembered;
+        let Remembered {
+            sort,
+            widths,
+            show_old_revisions,
+        } = remembered;
+        let show_old_revisions =
+            show_old_revisions && kind.as_str() == list_model::OLD_REVISION_KIND;
         let mut usage = ListUsage::reserving(&kind, &widths);
         let shown_columns = usage.columns_for(&latest.columns);
         let mut list = ResourceList {
@@ -421,6 +432,8 @@ impl ResourceList {
             },
             problems: Default::default(),
             show_wide: false,
+            show_old_revisions,
+            old_revisions: OldRevisions::default(),
             saved_widths: widths,
             selected: None,
             selected_ix: None,
@@ -838,9 +851,12 @@ impl ResourceList {
             return;
         };
         self.missing = None;
+        let row = Arc::clone(&self.latest.rows[row]);
+        if self.old_revision_hidden(&self.latest, &row) {
+            return;
+        }
         self.selection_before = Some(self.selection_now());
         self.selected_seen = rows_revision(&self.latest, namespace);
-        let row = Arc::clone(&self.latest.rows[row]);
         if self.problems.hides(&self.kind, &self.cluster, &row) {
             // Named from outside the list: a row the filter hides is not a target.
             self.clear_selection(cx);
@@ -900,6 +916,9 @@ impl ResourceList {
         let job_only = only.clone();
         let job_measured = self.measured.clone();
         let job_problems = self.problems.row_filter(&self.kind, &self.cluster);
+        let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
+        let show_old_revisions = self.show_old_revisions;
+        let searching = !job_text.trim().is_empty();
         #[cfg(test)]
         let gate = self.compute_gate.clone();
         let job = cx.background_spawn(async move {
@@ -926,6 +945,17 @@ impl ResourceList {
                     .filter(|&i| filter.keeps(&job_snapshot.rows[i as usize]))
                     .collect(),
                 None => rows,
+            };
+            let (rows, old_revisions) = if let Some(columns) = revision_columns {
+                columns.filter(
+                    &job_snapshot,
+                    rows,
+                    &namespaces,
+                    show_old_revisions,
+                    searching,
+                )
+            } else {
+                (rows, OldRevisions::default())
             };
             let awaiting = job_problems.as_ref().map_or(0, |filter| {
                 rows.iter()
@@ -956,7 +986,7 @@ impl ResourceList {
                     .position(|&i| job_snapshot.rows[i as usize].uid == *uid)
             });
             (
-                rows,
+                (rows, old_revisions),
                 widths,
                 scoped,
                 selected_uid,
@@ -968,6 +998,7 @@ impl ResourceList {
         });
         self._compute = cx.spawn(async move |this, cx| {
             let (rows, widths, scoped, uid, position, usage, awaiting, measured_now) = job.await;
+            let (rows, old_revisions) = rows;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -987,6 +1018,9 @@ impl ResourceList {
                     || usage_generation != list.usage.generation()
                     || only_now != only.as_ref()
                     || (list.restoring_filter && job_text != list.query.text)
+                    || (revision_columns.is_some()
+                        && (show_old_revisions != list.show_old_revisions
+                            || (!show_old_revisions && job_text != list.query.text)))
                 {
                     list.remeasure |= restart;
                     list.recompute(cx);
@@ -998,6 +1032,7 @@ impl ResourceList {
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
                 list.scoped = scoped;
+                list.old_revisions = old_revisions;
                 list.remember_widths(&columns, &widths, cx);
                 list.rows_in_one_namespace = one_namespace;
                 list.usage.set_values(usage);
@@ -1064,6 +1099,7 @@ impl ResourceList {
         self.reconcile_problem_selection(cx);
         self.shown = snapshot;
         self.rows = rows;
+        self.reconcile_revision_selection(cx);
         // `drawn` indexes into the snapshot's columns, and the automation state and `SortBy` read
         // it before the next frame lays it out, so lay it out again for these columns now.
         let (drawn, dropped) = self.layout(self.laid_out_width);
@@ -1141,13 +1177,52 @@ impl ResourceList {
         }
     }
 
+    fn old_revision_hidden(&self, snapshot: &KindSnapshot, row: &Row) -> bool {
+        !self.show_old_revisions
+            && OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns)
+                .is_some_and(|columns| columns.is_old(row))
+            && (self.query.text.trim().is_empty()
+                || !flint_core::view::text_filter(snapshot, &self.query.text, unix_now())(row))
+    }
+
+    fn hides_revision_selection(&self, selected: &Selected) -> bool {
+        if self.show_old_revisions || self.kind.as_str() != list_model::OLD_REVISION_KIND {
+            return false;
+        }
+        find_row(&self.shown, selected.namespace.as_deref(), &selected.name)
+            .map(|i| &self.shown.rows[i])
+            .filter(|row| row.uid == selected.uid)
+            .is_some_and(|row| self.old_revision_hidden(&self.shown, row))
+    }
+
+    fn reconcile_revision_selection(&mut self, cx: &mut Context<Self>) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| self.hides_revision_selection(selected))
+        {
+            self.hidden_selected = None;
+            self.clear_selection(cx);
+        }
+    }
+
+    pub(in crate::ui) fn has_old_revision_toggle(&self) -> bool {
+        self.old_revisions.in_scope > 0 || self.show_old_revisions
+    }
+
+    pub(in crate::ui) fn filter_focused(&self, window: &Window, cx: &App) -> bool {
+        self.filter.focus_handle(cx).is_focused(window)
+    }
+
     fn select_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(&row_ix) = self.rows.get(ix) else {
             return;
         };
         let row = &self.shown.rows[row_ix as usize];
         // Drawn from an earlier filter, with the new rows still being computed.
-        if self.problems.hides(&self.kind, &self.cluster, row) {
+        if self.problems.hides(&self.kind, &self.cluster, row)
+            || self.old_revision_hidden(&self.shown, row)
+        {
             return;
         }
         self.problems.clear_hidden_pick();
@@ -1215,6 +1290,13 @@ impl ResourceList {
         let Some(before) = self.selection_before.take() else {
             return false;
         };
+        if before
+            .selected
+            .as_ref()
+            .is_some_and(|selected| self.hides_revision_selection(selected))
+        {
+            return false;
+        }
         self.selected = before.selected;
         self.selected_ix = before.ix;
         self.selected_seen = before.seen;
@@ -1423,6 +1505,7 @@ impl ResourceList {
                 break;
             };
             let row = &self.shown.rows[row_ix as usize];
+            let muted = stale || self.old_revisions.dims(row);
             let is_selected = selected_uid == Some(&*row.uid);
             let select = SelectRow {
                 namespace: row.namespace.as_deref().map(str::to_owned),
@@ -1444,7 +1527,7 @@ impl ResourceList {
                         ))
                 })
                 .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
-                .when(stale, |el| el.text_color(theme.muted_foreground))
+                .when(muted, |el| el.text_color(theme.muted_foreground))
                 // By name, not position: rows may have been reordered by the time the press
                 // is handled. On the press, not the click: GPUI drops a click whose row is no
                 // longer under the pointer on release, and a live list moves rows (#753).
@@ -1454,7 +1537,7 @@ impl ResourceList {
                     cell_text(row, i, now).to_string()
                 });
             let flags = list_model::RowFlags {
-                stale,
+                stale: muted,
                 health,
                 finished,
                 masked: false,
@@ -1687,6 +1770,44 @@ impl ResourceList {
                     .tooltip(move |window, cx| Tooltip::new(count.tip.clone()).build(window, cx)),
             )
             .child(state_chip(&self.latest.state, self.latest.feed, theme))
+            .when(self.has_old_revision_toggle(), |el| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .when_some(self.old_revisions.hidden_text(), |el, text| {
+                            el.child(
+                                div()
+                                    .id("old-revisions-hidden")
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(text.clone())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(text.clone()).build(window, cx)
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("toggle-old-revisions")
+                                .xsmall()
+                                .ghost()
+                                .flex_none()
+                                .label(if self.show_old_revisions {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                })
+                                .tooltip(if self.show_old_revisions {
+                                    "Hide old ReplicaSet revisions"
+                                } else {
+                                    "Show old ReplicaSet revisions"
+                                })
+                                .on_click(registry::on_click(ToggleOldRevisions)),
+                        ),
+                )
+            })
             .when(self.usage.no_feed(), |el| {
                 el.child(
                     div()
@@ -1756,8 +1877,8 @@ impl ResourceList {
         };
         list_model::row_count(
             self.rows.len(),
-            self.scoped,
-            self.shown.rows.len(),
+            self.scoped - self.old_revisions.hidden_in_scope,
+            self.shown.rows.len() - self.old_revisions.hidden_total,
             namespaces,
         )
     }
@@ -1939,12 +2060,11 @@ impl ResourceList {
                         .test_support()
                         .into_any_element()
                 } else if filtered {
+                    let hidden = snapshot.rows.len() - self.old_revisions.hidden_total;
                     message(
                         format!("No {label} match the filters"),
-                        Some(format!(
-                            "{} hidden by the namespace or text filter.",
-                            snapshot.rows.len()
-                        )),
+                        (hidden > 0)
+                            .then(|| format!("{hidden} hidden by the namespace or text filter.")),
                         theme.muted_foreground,
                     )
                 } else {

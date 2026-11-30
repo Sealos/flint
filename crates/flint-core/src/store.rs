@@ -228,10 +228,15 @@ pub(crate) struct Store {
     revision: u64,
 }
 
-/// The interned strings a row uses: its namespace, label keys and values, and text cells.
+/// The interned strings a row uses, including the controller owner and text cells.
 fn row_strings(row: &Row) -> impl Iterator<Item = &Arc<str>> {
     row.namespace
         .iter()
+        .chain(
+            row.controller_owner
+                .iter()
+                .flat_map(|owner| [&owner.kind, &owner.uid]),
+        )
         .chain(row.labels.iter().flat_map(|(k, v)| [k, v]))
         .chain(row.cells.iter().filter_map(|cell| match cell {
             crate::table::Cell::Text(s) => Some(s),

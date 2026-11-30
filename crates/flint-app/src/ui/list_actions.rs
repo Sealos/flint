@@ -8,7 +8,7 @@ use gpui_kit::*;
 use super::super::registry::{
     ActionError, Bind, CloseDetail, FocusFilter, FocusRows, OnView, OpenSelectedRow, SelectFirst,
     SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, ShowRowMenu, SortBy,
-    SortByAscending, SortByDescending, ToggleProblemsOnly, ToggleWide,
+    SortByAscending, SortByDescending, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
 };
 use super::{ResourceList, find_row, list_model};
 
@@ -25,6 +25,7 @@ impl ResourceList {
             .bind::<SortByAscending>(Self::sort_by_ascending)
             .bind::<SortByDescending>(Self::sort_by_descending)
             .bind::<ToggleWide>(Self::toggle_wide)
+            .bind::<ToggleOldRevisions>(Self::toggle_old_revisions)
             .bind::<ToggleProblemsOnly>(Self::toggle_problems)
             .bind::<FocusFilter>(Self::focus_filter)
             .bind::<FocusRows>(Self::focus_rows)
@@ -40,7 +41,11 @@ impl ResourceList {
     /// The position of the object among the rows passing the filters.
     fn row_position(&self, namespace: Option<&str>, name: &str) -> Option<usize> {
         let row = find_row(&self.shown, namespace, name)?;
-        self.position_of(&self.shown.rows[row].uid)
+        let row = &self.shown.rows[row];
+        if self.old_revision_hidden(&self.shown, row) {
+            return None;
+        }
+        self.position_of(&row.uid)
     }
 
     /// [`SelectRow`] needs the object among the rows passing the filters.
@@ -168,6 +173,23 @@ impl ResourceList {
         // A remembered sort on a wide column applies only while Wide is on.
         self.recompute(cx);
         cx.notify();
+    }
+
+    fn toggle_old_revisions(
+        &mut self,
+        _: &ToggleOldRevisions,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_old_revision_toggle() {
+            return;
+        }
+        self.show_old_revisions = !self.show_old_revisions;
+        self.reconcile_revision_selection(cx);
+        cx.emit(super::ListEvent::ShowOldRevisionsChanged(
+            self.show_old_revisions,
+        ));
+        self.recompute(cx);
     }
 
     fn toggle_problems(&mut self, _: &ToggleProblemsOnly, _: &mut Window, cx: &mut Context<Self>) {

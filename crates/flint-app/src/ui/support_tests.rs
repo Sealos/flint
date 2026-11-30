@@ -881,6 +881,7 @@ pub fn objects(
                 namespace: (!ns.is_empty()).then(|| (*ns).into()),
                 resource_version: version.to_string().into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: cells.into_boxed_slice(),

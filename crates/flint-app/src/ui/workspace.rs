@@ -1721,6 +1721,7 @@ impl Workspace {
                 .list_sort(&cluster, entry.id.as_str())
                 .cloned(),
             widths: self.ui_state.list_widths(&cluster, entry.id.as_str()),
+            show_old_revisions: self.ui_state.show_old_revisions(&cluster),
         };
         let list = cx.new(|cx| {
             ResourceList::new(
@@ -1768,6 +1769,9 @@ impl Workspace {
                         self.asks_before_leaving(window, cx, move |_, _, cx| {
                             list.update(cx, |list, cx| list.clear_selection(cx));
                         });
+                    } else {
+                        // A newly hidden revision cannot be selected again. Keep its edit open.
+                        self.drop_pane_unless_edited(cx);
                     }
                     return;
                 }
@@ -1776,8 +1780,13 @@ impl Workspace {
                 self.detail = None;
                 self._detail_subscriptions.clear();
                 self.close_changed_confirmations(window, cx);
-                let focus = list.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
+                let list = list.read(cx);
+                if list.kind().as_str() != super::list_model::OLD_REVISION_KIND
+                    || !list.filter_focused(window, cx)
+                {
+                    let focus = list.focus_handle().clone();
+                    window.focus(&focus, cx);
+                }
                 // The closed pane's YAML, if it had focus.
                 release_unfocused_input(window, cx);
             }
@@ -1796,6 +1805,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|d| *d.read(cx).object() == object)
                 {
+                    self.held_edit = None;
                     return;
                 }
                 if self.unapplied_edit(cx).is_some() {
@@ -1864,6 +1874,12 @@ impl Workspace {
                 let save =
                     self.ui_state
                         .set_list_sort(list.cluster(), list.kind().as_str(), sort.clone());
+                self.persist(save, cx);
+            }
+            ListEvent::ShowOldRevisionsChanged(show) => {
+                let save = self
+                    .ui_state
+                    .set_show_old_revisions(list.read(cx).cluster(), *show);
                 self.persist(save, cx);
             }
             ListEvent::WidthsChanged(widths) => {

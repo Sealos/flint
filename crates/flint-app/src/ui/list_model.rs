@@ -6,12 +6,104 @@ use std::sync::Arc;
 
 use flint_core::redact::{is_masked_column, is_secret_list};
 use flint_core::settings::SavedColumnWidths;
-use flint_core::{Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, SortBy};
+use flint_core::{Cell, Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, Row, SortBy};
 
 /// The user's sort choice, by column key ([`Column::key`]), as `state.toml` keeps it per cluster
 /// and kind. Columns can change between snapshots (an edited CRD's printer columns), so the
 /// index is looked up again for every snapshot.
 pub type SortSpec = flint_core::settings::ListSort;
+
+pub const OLD_REVISION_KIND: &str = "replicasets.apps";
+
+/// Positions of the replica counts in a ReplicaSet server Table.
+#[derive(Debug, Clone, Copy)]
+pub struct OldRevisionColumns {
+    desired: usize,
+    current: usize,
+}
+
+impl OldRevisionColumns {
+    pub fn for_list(kind: &str, columns: &[Column]) -> Option<Self> {
+        if kind != OLD_REVISION_KIND {
+            return None;
+        }
+        Some(Self {
+            desired: columns.iter().position(|c| &*c.name == "Desired")?,
+            current: columns.iter().position(|c| &*c.name == "Current")?,
+        })
+    }
+
+    pub fn is_old(self, row: &Row) -> bool {
+        row.controller_owner
+            .as_ref()
+            .is_some_and(|owner| &*owner.kind == "Deployment")
+            && matches!(row.cells.get(self.desired), Some(Cell::Int(0)))
+            && matches!(row.cells.get(self.current), Some(Cell::Int(0)))
+    }
+
+    /// Applies the revision preference to the rows already matched by the list's filters.
+    pub fn filter(
+        self,
+        snapshot: &KindSnapshot,
+        rows: Arc<[u32]>,
+        namespaces: &[String],
+        show: bool,
+        searching: bool,
+    ) -> (Arc<[u32]>, OldRevisions) {
+        let total = snapshot.rows.iter().filter(|row| self.is_old(row)).count();
+        let in_scope = if namespaces.is_empty() || !snapshot.namespaced {
+            total
+        } else {
+            snapshot
+                .in_namespaces(namespaces)
+                .filter(|row| self.is_old(row))
+                .count()
+        };
+        let is_old = |index: u32| self.is_old(&snapshot.rows[index as usize]);
+        let revealed = if !show && searching {
+            rows.iter().filter(|&&i| is_old(i)).count()
+        } else {
+            0
+        };
+        let rows = if !show && !searching && in_scope > 0 {
+            rows.iter().copied().filter(|&i| !is_old(i)).collect()
+        } else {
+            rows
+        };
+        (
+            rows,
+            OldRevisions {
+                in_scope,
+                hidden_in_scope: if show { 0 } else { in_scope - revealed },
+                hidden_total: if show { 0 } else { total - revealed },
+                dimmed: (!show && searching).then_some(self),
+            },
+        )
+    }
+}
+
+/// Old revisions in the drawn snapshot, with search matches counted among the visible rows.
+#[derive(Default)]
+pub struct OldRevisions {
+    pub in_scope: usize,
+    pub hidden_in_scope: usize,
+    pub hidden_total: usize,
+    dimmed: Option<OldRevisionColumns>,
+}
+
+impl OldRevisions {
+    pub fn dims(&self, row: &Row) -> bool {
+        self.dimmed.is_some_and(|columns| columns.is_old(row))
+    }
+
+    pub fn hidden_text(&self) -> Option<String> {
+        match self.hidden_in_scope {
+            0 => None,
+            1 => Some("1 old revision hidden".to_owned()),
+            n => Some(format!("{n} old revisions hidden")),
+        }
+    }
+}
 
 /// Indexes of the columns to show: every default column, plus the `-o wide` ones (priority 1
 /// and up) when `show_wide` is set.
@@ -1317,7 +1409,7 @@ pub mod combined {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_core::{Cell, Row};
+    use flint_core::table::ControllerOwner;
 
     fn col(name: &str, priority: i32, role: ColumnRole, ty: ColumnType) -> Column {
         Column {
@@ -1488,10 +1580,96 @@ mod tests {
             namespace: Some("default".into()),
             resource_version: "1".into(),
             generation: None,
+            controller_owner: None,
             created: Some(0),
             labels: Box::new([]),
             cells: Box::new([Cell::Name, Cell::Namespace, Cell::Text(ready.into())]),
         })
+    }
+
+    #[test]
+    fn only_deployment_controlled_replica_sets_with_integer_zero_counts_are_old() {
+        let current = col("Current", 0, ColumnRole::Value, ColumnType::Integer);
+        let desired = col("Desired", 0, ColumnRole::Value, ColumnType::Integer);
+        let columns = [current, desired];
+        let counts = OldRevisionColumns::for_list("replicasets.apps", &columns).unwrap();
+        assert!(OldRevisionColumns::for_list("replicasets", &columns).is_none());
+        assert!(OldRevisionColumns::for_list("replicasets.example.com", &columns).is_none());
+        assert!(OldRevisionColumns::for_list("replicasets.apps", &columns[..1]).is_none());
+
+        for (name, owner_kind, cells, expected) in [
+            (
+                "random-name",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Int(0)],
+                true,
+            ),
+            (
+                "web-7b9c8d5f4",
+                None,
+                vec![Cell::Int(0), Cell::Int(0)],
+                false,
+            ),
+            (
+                "web-7b9c8d5f4",
+                Some("StatefulSet"),
+                vec![Cell::Int(0), Cell::Int(0)],
+                false,
+            ),
+            (
+                "scaling-down",
+                Some("Deployment"),
+                vec![Cell::Int(1), Cell::Int(0)],
+                false,
+            ),
+            (
+                "scaling-up",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Int(1)],
+                false,
+            ),
+            ("missing", Some("Deployment"), vec![Cell::Int(0)], false),
+            (
+                "null",
+                Some("Deployment"),
+                vec![Cell::Null, Cell::Int(0)],
+                false,
+            ),
+            (
+                "float",
+                Some("Deployment"),
+                vec![Cell::Float(0.), Cell::Int(0)],
+                false,
+            ),
+            (
+                "string",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Text("0".into())],
+                false,
+            ),
+        ] {
+            let mut row = Arc::unwrap_or_clone(row(name, ""));
+            row.controller_owner = owner_kind.map(|kind| ControllerOwner {
+                kind: kind.into(),
+                uid: "owner".into(),
+            });
+            row.cells = cells.into();
+            assert_eq!(counts.is_old(&row), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_old_revision_header_uses_singular_and_plural() {
+        let text = |hidden_in_scope| {
+            OldRevisions {
+                hidden_in_scope,
+                ..Default::default()
+            }
+            .hidden_text()
+        };
+        assert_eq!(text(0), None);
+        assert_eq!(text(1).as_deref(), Some("1 old revision hidden"));
+        assert_eq!(text(2).as_deref(), Some("2 old revisions hidden"));
     }
 
     // covers UP-20, UP-21
@@ -1985,6 +2163,7 @@ mod tests {
                 namespace: None,
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: Box::new([Cell::Name, Cell::Text(token.into())]),
