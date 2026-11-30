@@ -58,10 +58,17 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
         gated.push(Gated::PortForward);
     }
     gated.extend(
-        resource_actions::offered_for(kind, scalable, true, None)
+        resource_actions::offered_for(kind, scalable, true, None, None)
             .into_iter()
             .map(Gated::Write),
     );
+    // Offered once the node loads, on a cluster serving Karpenter: checked before.
+    if kind.as_str() == "nodes" {
+        gated.extend([
+            Gated::Write(ResourceAction::Protect),
+            Gated::Write(ResourceAction::Unprotect),
+        ]);
+    }
     gated
 }
 
@@ -195,14 +202,16 @@ impl ObjectAccess {
                     ..on("", "pods", None, None, "list")
                 },
             ],
-            // An autoscaler's pause is a merge patch of its annotations.
+            // An autoscaler's pause and a node's protection are merge patches of annotations.
             Gated::Write(
                 ResourceAction::RolloutRestart
                 | ResourceAction::Cordon
                 | ResourceAction::Uncordon
                 | ResourceAction::Pause
                 | ResourceAction::HoldReplicas
-                | ResourceAction::Resume,
+                | ResourceAction::Resume
+                | ResourceAction::Protect
+                | ResourceAction::Unprotect,
             ) => vec![object("patch")],
         }
     }

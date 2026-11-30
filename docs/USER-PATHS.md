@@ -1023,6 +1023,26 @@ Deferred until cluster sets are scheduled (#199).
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
 
+### UP-140 Protect a node from Karpenter disruption
+- **When** I select a node Karpenter manages, on a cluster that serves Karpenter, and choose Protect from Disruption…
+  from its row menu, or Allow Disruption… on a protected one.
+- **Then** a confirmation names the cluster, server and node, after any GitOps warning, and says what protection does:
+  Karpenter stops consolidating the node and replacing it for drift, while expiry, interruption and deletion still
+  remove it. Protect sets `karpenter.sh/do-not-disrupt: "true"`; Allow Disruption removes it. Nothing else of the node
+  is written. The server dry-runs the change at review, so RBAC or a webhook refusing it shows before the
+  confirmation. The write is one merge patch bound to the node's uid and to the version read just before it: an
+  annotation other than the reviewed one (even two values that read alike), a node Karpenter no longer manages, or any
+  change between that read and the write, is a conflict that opens a new review, and nothing is overwritten or
+  retried. A cluster that does not keep the annotation as sent shows a warning, not "Protected". A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
+  and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
+  only for the value `"true"`: a node with another value offers Protect, which replaces it.
+- The actions are for one node on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/karpenter_protect.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

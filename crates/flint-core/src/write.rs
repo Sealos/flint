@@ -34,6 +34,7 @@ use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::credential::CredentialBinding;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
+use crate::karpenter_protect::{ProtectChange, Protection};
 use crate::protection::WriteRefusal;
 use crate::read::{self, KindId, KindInfo};
 use crate::recheck::ContextPin;
@@ -102,6 +103,9 @@ pub enum WriteProposal {
     },
     /// Pause, hold or resume an autoscaler ([`crate::autoscaler_hold`]).
     Autoscaler(HoldChange),
+    /// Protect a node from Karpenter disruption, or remove that protection
+    /// ([`crate::karpenter_protect`]).
+    Disruption(ProtectChange),
 }
 
 /// A reviewed change, ready to run.
@@ -183,6 +187,11 @@ pub enum ResourceChange {
     Autoscaler {
         change: HoldChange,
         from: HoldState,
+    },
+    /// From the protection the review read: another raw annotation by then is a conflict.
+    Disruption {
+        change: ProtectChange,
+        from: Protection,
     },
 }
 
@@ -885,9 +894,12 @@ async fn prepare(
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
-            // The server checks a pause before it is offered: RBAC or a webhook refusing it
-            // shows at review, and nothing is stored.
-            if matches!(change, ResourceChange::Autoscaler { .. }) {
+            // The server checks a pause or a node's protection before it is offered: RBAC or a
+            // webhook refusing it shows at review, and nothing is stored.
+            if matches!(
+                change,
+                ResourceChange::Autoscaler { .. } | ResourceChange::Disruption { .. }
+            ) {
                 write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
             }
             return Ok(WriteAction::Resource(ReviewedAction {
