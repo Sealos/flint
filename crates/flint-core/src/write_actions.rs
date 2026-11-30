@@ -164,22 +164,13 @@ pub(crate) fn review(
             let Some(from) = autoscaler_hold::state(&kind.id(), live) else {
                 return refuse("paused or held");
             };
-            // KEDA reads the count as an `int32`: a larger one would not hold anything.
-            if let HoldChange::Hold { replicas } = change
-                && i32::try_from(replicas).is_err()
-            {
-                return Err(WriteError::Rejected(format!(
-                    "{replicas} replicas is more than Kubernetes can keep"
-                )));
-            }
             if let Some(why) = autoscaler_hold::no_change(change, from) {
                 return Err(WriteError::Rejected(format!("Nothing to change: {why}.")));
             }
-            if change == HoldChange::Pause && from == HoldState::Unreadable {
-                return Err(WriteError::Rejected(format!(
-                    "Can't pause it: it {}.",
-                    autoscaler_hold::UNREADABLE_PAUSE
-                )));
+            // A count past an `int32` or below the kind's least, a pause over an annotation whose
+            // effect is not known, or an HPA whose saved hold can't be read or that KEDA runs.
+            if let Some(why) = autoscaler_hold::invalid(&kind.id(), change, from) {
+                return Err(WriteError::Rejected(why));
             }
             Ok(ResourceChange::Autoscaler { change, from })
         }
@@ -209,6 +200,9 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
+    /// For an autoscaler's pause, hold or resume: the fields it binds to, exactly as reviewed
+    /// ([`autoscaler_hold::binding`]). Any other value of them by the run is a conflict.
+    pub(crate) pause: Option<Value>,
 }
 
 /// The `restartedAt` annotation of a workload's pod template.
@@ -262,6 +256,7 @@ impl std::fmt::Debug for ReviewedSpec {
 /// the paths its count was read at, which its write uses.
 pub(crate) async fn reviewed(
     gate: &mut impl ActionGate,
+    kind: &KindInfo,
     name: &str,
     live: &Value,
     change: &ResourceChange,
@@ -279,6 +274,12 @@ pub(crate) async fn reviewed(
         hold_spec: false,
         scale,
         restarted_at: (*change == ResourceChange::RolloutRestart).then(|| restarted_at(live)),
+        pause: match change {
+            ResourceChange::Autoscaler { change, .. } => {
+                autoscaler_hold::binding(&kind.id(), *change, live)
+            }
+            _ => None,
+        },
     })
 }
 
@@ -365,7 +366,7 @@ async fn recheck(
             .as_ref()
             .is_some_and(|at| *at != restarted_at(&live))
         || changed_before_delete
-        || pause_moved(kind, change, &live)
+        || pause_moved(kind, change, reviewed, &live)
     {
         return Err(WriteError::Conflict);
     }
@@ -385,18 +386,31 @@ async fn recheck(
     Ok(Rechecked { live, held })
 }
 
-/// Whether `live` is no longer in the pause state a pause or a hold was reviewed from.
-fn pause_moved(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
+/// Whether `live` no longer has what an autoscaler's change was reviewed from: its scale target,
+/// and for a change that binds to its state ([`autoscaler_hold::binds_to_state`]) the exact pause
+/// annotations, saved hold and range read ([`Reviewed::pause`]), or the state they read as. A
+/// review without that binding fails closed.
+fn pause_moved(
+    kind: &KindInfo,
+    change: &ResourceChange,
+    reviewed: &Reviewed,
+    live: &Value,
+) -> bool {
     match change {
-        ResourceChange::Autoscaler { change, from } => {
-            change.binds_to_state() && autoscaler_hold::state(&kind.id(), live) != Some(*from)
+        ResourceChange::Autoscaler { change: hold, from } => {
+            let bound = autoscaler_hold::binding(&kind.id(), *hold, live);
+            bound.is_none()
+                || bound != reviewed.pause
+                || (autoscaler_hold::binds_to_state(&kind.id(), *hold)
+                    && autoscaler_hold::state(&kind.id(), live) != Some(*from))
         }
         _ => false,
     }
 }
 
-/// Whether a resume finds `live` scaling already: resumed another way since its review, so it
-/// has nothing to write.
+/// Whether a KEDA resume finds `live` scaling already: resumed another way since its review, so it
+/// has nothing to write. An HPA's resume is bound to the saved hold it read, so a resume elsewhere
+/// is a conflict there ([`pause_moved`]).
 fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
     matches!(
         change,
@@ -492,7 +506,7 @@ pub(crate) async fn run(
         }
         ResourceChange::Autoscaler { change, .. } => {
             let answer = send_hold(gate, kind, &object, *change, &checked.live, mode).await?;
-            stored = hold_stored(kind, *change, &answer);
+            stored = hold_stored(kind, *change, &checked.live, &answer);
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -543,11 +557,16 @@ fn restart_stored(answer: &Value, sent: &str) -> Stored {
     generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
 }
 
-/// What a pause, hold or resume stored, `answer` being the PATCH's answer: altered when the
-/// stored object is not in the state the change leaves (a webhook dropped an annotation, say).
-fn hold_stored(kind: &KindInfo, change: HoldChange, answer: &Value) -> Stored {
-    if !autoscaler_hold::kept(&kind.id(), change, answer) {
-        return Stored::Altered("the cluster did not keep the pause annotations sent".to_owned());
+/// What a pause, hold or resume of `live`, the object its patch was made from, stored, `answer`
+/// being the PATCH's answer: altered when the stored object is not in the state the change
+/// leaves (a webhook dropped an annotation or put a range back, say).
+fn hold_stored(kind: &KindInfo, change: HoldChange, live: &Value, answer: &Value) -> Stored {
+    let kept = autoscaler_hold::state(&kind.id(), live)
+        .is_some_and(|from| autoscaler_hold::kept(&kind.id(), change, from, answer));
+    if !kept {
+        return Stored::Altered(
+            "the cluster did not keep the annotations or replica range sent".to_owned(),
+        );
     }
     generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
 }
@@ -999,8 +1018,9 @@ fn restart_patch(uid: &str, held: Option<&Held>, metadata: &Value, now: &str) ->
     Value::Array(operations)
 }
 
-/// Pauses, holds or resumes an autoscaler: a JSON Merge Patch of its pause annotations alone,
-/// so nothing else changed since is written back, bound to its uid and to the `resourceVersion`
+/// Pauses, holds or resumes an autoscaler: a JSON Merge Patch of its pause annotations alone
+/// (and of an HPA's replica range), so nothing else changed since is written back, made from
+/// `live`'s state ([`autoscaler_hold::patch`]) and bound to its uid and to the `resourceVersion`
 /// of `live`, the recheck's read: an object changed after that read (another pause, say) is a
 /// conflict and a new review, never overwritten.
 async fn send_hold(
@@ -1912,6 +1932,94 @@ mod tests {
                 "deployments cannot be paused or held".to_owned()
             ))
         );
+    }
+
+    // covers UP-135: an HPA's hold or resume is reviewed from its range and saved hold; one KEDA
+    // runs, one whose saved hold can't be read, a hold at 0 and a pause are refused.
+    #[test]
+    fn a_review_of_an_hpa_hold_reads_its_range_and_saved_hold() {
+        use crate::autoscaler_hold::{HPA_HELD, HoldState, ReplicaRange, SavedHold};
+        let hpas = kind_info(resource(
+            "autoscaling",
+            "v2",
+            "HorizontalPodAutoscaler",
+            "horizontalpodautoscalers",
+        ));
+        let hpa = |min: u32, max: u32, annotations: Value| {
+            json!({"metadata": {"name": "web", "annotations": annotations},
+                   "spec": {"minReplicas": min, "maxReplicas": max}})
+        };
+        let record = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        let scaling = hpa(2, 10, json!({}));
+        let held = hpa(3, 3, json!({HPA_HELD: record}));
+        let hold = |replicas| WriteProposal::Autoscaler(HoldChange::Hold { replicas });
+        let resume = WriteProposal::Autoscaler(HoldChange::Resume);
+        assert_eq!(
+            review(&hpas, &scaling, hold(4)),
+            Ok(ResourceChange::Autoscaler {
+                change: HoldChange::Hold { replicas: 4 },
+                from: HoldState::Range {
+                    now: ReplicaRange { min: 2, max: 10 },
+                    saved: None,
+                },
+            })
+        );
+        assert_eq!(
+            review(&hpas, &held, resume.clone()),
+            Ok(ResourceChange::Autoscaler {
+                change: HoldChange::Resume,
+                from: HoldState::Range {
+                    now: ReplicaRange { min: 3, max: 3 },
+                    saved: Some(SavedHold {
+                        range: ReplicaRange { min: 2, max: 10 },
+                        held: 3,
+                    }),
+                },
+            })
+        );
+        let mut keda = scaling.clone();
+        keda["metadata"]["ownerReferences"] =
+            json!([{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"}]);
+        let bad = hpa(3, 3, json!({HPA_HELD: "{}"}));
+        for (live, proposal, why) in [
+            (
+                &scaling,
+                resume.clone(),
+                "Nothing to change: it is not held.",
+            ),
+            (
+                &held,
+                hold(3),
+                "Nothing to change: it is held at 3 replicas already.",
+            ),
+            (
+                &scaling,
+                hold(0),
+                "Can't hold it: it holds at least 1 replica",
+            ),
+            (
+                &keda,
+                hold(2),
+                "Can't hold it: it is run by a KEDA ScaledObject",
+            ),
+            (
+                &bad,
+                resume.clone(),
+                "Can't resume it: it has a replica range or",
+            ),
+            (&bad, hold(2), "Can't hold it: it has a replica range or"),
+            (
+                &scaling,
+                WriteProposal::Autoscaler(HoldChange::Pause),
+                "Can't pause it: it has no pause",
+            ),
+        ] {
+            let result = review(&hpas, live, proposal.clone());
+            assert!(
+                matches!(&result, Err(WriteError::Rejected(text)) if text.starts_with(why)),
+                "{proposal:?} on {live}: {result:?}"
+            );
+        }
     }
 
     // covers UP-53: a review reads the count it changes from, and each action is for its kinds.
