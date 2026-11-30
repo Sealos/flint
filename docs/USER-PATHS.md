@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's eight kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's nine kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -603,7 +603,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs with a problem when there are any (UP-133). Clicking a count opens the
+  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -798,7 +798,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes or HPAs (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs or KEDA ScaledObjects (or in a
+  combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -975,6 +976,32 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
   `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
+
+### UP-136 See KEDA ScaledObjects that cannot scale or sit at their maximum
+- **When** a KEDA ScaledObject on a watched cluster is not ready (`Ready` false: an invalid spec or missing target,
+  failing triggers, or a target it cannot read or scale) or holds its fallback replicas (`Fallback` true) for over two
+  minutes, or the HPA it owns cannot scale or sits at its maximum by the rules of UP-133.
+- **Then** the cluster dashboard and the set cards show a **KEDA problems** count, apart from the HPA count and hidden
+  while it is zero; clicking it opens ScaledObjects filtered to those objects. The ScaledObjects navigation entry
+  shows the same count, the Problems toggle keeps only those rows, the problem lists name them, and a desktop alert
+  follows the usual rules.
+- A ScaledObject and its HPA give **one** problem, count and alert, under KEDA and named after the ScaledObject: the
+  HPA is matched by its owner reference, never by name, and the ScaledObject's own failure comes before its HPA's.
+  An HPA whose ScaledObject is not in the current list (deleted, or ScaledObjects cannot be read) keeps its problem
+  under HPA. A switch between cannot scale and at its maximum stays one alert.
+  A paused ScaledObject is never a problem, its HPA's included: paused by KEDA's `Paused` condition, a `paused`
+  annotation of any value but a false, or a `paused-replicas` count, read as for UP-134. One whose minimum equals its
+  maximum is never at its maximum. KEDA's conditions carry no time, so the two minutes count from when Flint first saw
+  the failure; a failure counts as over only after two minutes without it, and a new one after that starts its own
+  two minutes. One not ready for a reason Flint does not know says to see its conditions.
+- Flint asks discovery whether a cluster serves ScaledObjects before reading them, and asks again every ten minutes
+  where it does not: without KEDA there is nothing to check, the count is a hidden zero, and ScaledObjects are never
+  listed, even for an identity that may not list them. When Flint may not read ScaledObjects or HPAs on a cluster
+  that serves KEDA, the KEDA count, the ScaledObjects badge and their Problems toggle say it cannot be checked and are
+  never zero. ScaledJobs are not covered.
+- Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
+  (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
+  `telemetry.rs`).
 
 ## M6: Install
 

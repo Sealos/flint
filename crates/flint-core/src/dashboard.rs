@@ -52,11 +52,13 @@ pub enum ProblemCategory {
     ShortWorkloads,
     /// HorizontalPodAutoscalers that cannot scale or have stayed at their maximum.
     Hpas,
+    /// KEDA ScaledObjects that cannot scale or have stayed at their maximum.
+    Keda,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
@@ -64,19 +66,21 @@ impl ProblemCategory {
         Self::FailedJobs,
         Self::ShortWorkloads,
         Self::Hpas,
+        Self::Keda,
     ];
 
     /// The category of an autoscaler's problems. Each autoscaler has its own.
     pub const fn of_scaler(scaler: Scaler) -> Self {
         match scaler {
             Scaler::Hpa => Self::Hpas,
+            Scaler::Keda => Self::Keda,
         }
     }
 
     /// Whether a dashboard shows this count only when it is not zero. An autoscaler's count is
     /// one: most clusters never have a problem with one, and some run none.
     pub const fn hidden_when_zero(self) -> bool {
-        matches!(self, Self::Hpas)
+        matches!(self, Self::Hpas | Self::Keda)
     }
 
     /// The category a classified problem counts under.
@@ -102,7 +106,8 @@ impl ProblemCategory {
             | Self::PendingClaims
             | Self::FailedJobs
             | Self::ShortWorkloads
-            | Self::Hpas => None,
+            | Self::Hpas
+            | Self::Keda => None,
         }
     }
 

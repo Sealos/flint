@@ -19,7 +19,9 @@ use serde::de::DeserializeOwned;
 
 use super::capacity::ALLOCATABLE_KEYS;
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
+use super::served::AddOnKind;
 use super::{KindCheck, WatchedKind};
+use crate::problems::{ScaledObject, Scaler};
 
 /// The most objects of one kind a feed holds.
 pub const MAX_OBJECTS_PER_KIND: usize = 50_000;
@@ -157,6 +159,7 @@ pub(super) struct Stores {
     pub(super) daemon_sets: KindStore<DaemonSet>,
     pub(super) replica_sets: KindStore<ReplicaSet>,
     pub(super) hpas: KindStore<HorizontalPodAutoscaler>,
+    pub(super) scaled_objects: KindStore<ScaledObject>,
 }
 
 impl Stores {
@@ -172,6 +175,7 @@ impl Stores {
                 WatchedKind::DaemonSets => &self.daemon_sets.check,
                 WatchedKind::ReplicaSets => &self.replica_sets.check,
                 WatchedKind::HorizontalPodAutoscalers => &self.hpas.check,
+                WatchedKind::ScaledObjects => &self.scaled_objects.check,
             };
             (kind, check.clone())
         })
@@ -190,6 +194,10 @@ pub(super) trait Tracked:
 
     /// What the index keeps to take this object back out of the totals.
     type TallySlot: Default + Debug + Send + Sync + 'static;
+
+    /// Set for a kind an add-on serves, which the feed lists only where discovery says it is
+    /// served.
+    const ADD_ON: Option<AddOnKind> = None;
 
     /// This kind's store.
     fn store(stores: &mut Stores) -> &mut KindStore<Self>;
@@ -510,6 +518,44 @@ impl Tracked for HorizontalPodAutoscaler {
     }
 }
 
+impl Tracked for ScaledObject {
+    type Extra = ();
+    type Totals = ();
+    type TallySlot = ();
+
+    const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
+        group: Scaler::Keda.group(),
+        version: "v1alpha1",
+        resource: Scaler::Keda.resource(),
+    });
+
+    fn store(stores: &mut Stores) -> &mut KindStore<Self> {
+        &mut stores.scaled_objects
+    }
+
+    /// Keeps the conditions without their messages, which carry server-supplied text, and KEDA's
+    /// pause annotations. The spec is not read.
+    fn trim(&mut self) {
+        let annotations = self.metadata.annotations.take().map(|mut all| {
+            all.retain(|name, _| KEDA_PAUSE_ANNOTATIONS.contains(&name.as_str()));
+            all
+        });
+        trim_meta(&mut self.metadata);
+        self.metadata.annotations = annotations.filter(|kept| !kept.is_empty());
+        if let Some(status) = &mut self.status {
+            for condition in status.conditions.iter_mut().flatten() {
+                condition.message = None;
+            }
+        }
+    }
+}
+
+/// The annotations that pause a KEDA ScaledObject.
+const KEDA_PAUSE_ANNOTATIONS: [&str; 2] = [
+    "autoscaling.keda.sh/paused",
+    "autoscaling.keda.sh/paused-replicas",
+];
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -581,6 +627,30 @@ mod tests {
         assert_eq!(hpa.spec.scale_target_ref.name, "web");
         let conditions = hpa.status.unwrap().conditions.unwrap();
         assert_eq!(conditions[0].reason.as_deref(), Some("TooManyReplicas"));
+    }
+
+    #[test]
+    fn a_trimmed_scaled_object_keeps_its_conditions_and_pause_and_no_server_text() {
+        let mut scaled: ScaledObject = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "demo", "uid": "u",
+                         "annotations": {"note": "secret-looking",
+                                         "autoscaling.keda.sh/paused": "true"}},
+            "spec": {"scaleTargetRef": {"name": "web"},
+                     "triggers": [{"type": "kafka", "metadata": {"topic": "queue"}}]},
+            "status": {"conditions": [{
+                "type": "Ready", "status": "False", "reason": "TriggerError",
+                "message": "server text"}]}
+        }))
+        .unwrap();
+        scaled.trim();
+        let text = serde_json::to_string(&scaled).unwrap();
+        for gone in ["secret-looking", "server text", "queue", "kafka"] {
+            assert!(!text.contains(gone), "{gone} was kept: {text}");
+        }
+        let annotations = scaled.metadata.annotations.unwrap();
+        assert_eq!(annotations.len(), 1);
+        let conditions = scaled.status.unwrap().conditions.unwrap();
+        assert_eq!(conditions[0].reason.as_deref(), Some("TriggerError"));
     }
 
     #[test]
