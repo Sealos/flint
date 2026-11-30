@@ -13,7 +13,9 @@ use flint_core::telemetry::{
     TelemetryTiming, UsageRead, VersionCheck, WatchedKind, start_for_tests,
 };
 use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
-use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
+use flint_e2e::fake_api::fixtures::{
+    FIXTURES_DIR, copy_with_karpenter, copy_with_keda, node_claims, node_pools, scaled_objects,
+};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb, WatchStep};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -168,7 +170,7 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         } else if polled.contains(&request.path) {
             assert_eq!(request.verb, Verb::List, "{request}");
         } else if request.path == "/apis" {
-            // Discovery, asked whether the cluster serves ScaledObjects.
+            // Discovery, asked whether the cluster serves ScaledObjects, NodePools and NodeClaims.
         } else {
             assert!(
                 watched.contains(&request.path),
@@ -183,6 +185,13 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         !requests.iter().any(|r| r.path.starts_with(&keda)),
         "ScaledObjects were read on a cluster without KEDA"
     );
+    for gvr in [node_pools(), node_claims()] {
+        let karpenter = gvr.collection_path(None);
+        assert!(
+            !requests.iter().any(|r| r.path.starts_with(&karpenter)),
+            "{karpenter} was read on a cluster without Karpenter"
+        );
+    }
 }
 
 /// Whether the polled reads have each succeeded once.
@@ -335,9 +344,9 @@ async fn scaled_objects_it_may_not_read_are_unknown_never_zero() {
     let partial = until(&mut feed, "the partial read", |s| {
         s.availability == Availability::Partial
             && matches!(s.kind(WatchedKind::ScaledObjects), KindCheck::Failed(_))
-            && s.kinds.iter().all(|(kind, check)| {
-                *kind == WatchedKind::ScaledObjects || *check == KindCheck::Current
-            })
+            && s.kinds
+                .iter()
+                .all(|(kind, check)| *kind == WatchedKind::ScaledObjects || check.known(*kind))
     })
     .await;
     let KindCheck::Failed(failure) = partial.kind(WatchedKind::ScaledObjects) else {
@@ -382,6 +391,79 @@ async fn scaled_objects_missing_from_discovery_are_a_known_zero_and_never_listed
     feed.stop().await;
     let keda = scaled_objects().collection_path(None);
     assert!(!server.requests().iter().any(|r| r.path.starts_with(&keda)));
+}
+
+// covers UP-137: NodeClaims it may not read make the Karpenter count "cannot be checked", never
+// a healthy zero, on a cluster that serves Karpenter, though NodePools are still read.
+#[tokio::test]
+async fn node_claims_it_may_not_read_are_unknown_never_zero() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_karpenter(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    server.inject(Fault::forbidden().on(&node_claims()).verb(Verb::List));
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+
+    let partial = until(&mut feed, "the partial read", |s| {
+        s.availability == Availability::Partial
+            && matches!(s.kind(WatchedKind::NodeClaims), KindCheck::Failed(_))
+            && *s.kind(WatchedKind::NodePools) == KindCheck::Current
+            && s.kinds
+                .iter()
+                .all(|(kind, check)| *kind == WatchedKind::NodeClaims || check.known(*kind))
+    })
+    .await;
+    let KindCheck::Failed(failure) = partial.kind(WatchedKind::NodeClaims) else {
+        unreachable!();
+    };
+    assert_eq!(failure.cause, FailureCause::Forbidden);
+    // One count for NodePools and NodeClaims: unknown while either is.
+    assert_eq!(partial.counts.get(ProblemCategory::Karpenter), None);
+    assert_eq!(
+        partial.unchecked,
+        [
+            ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+            ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
+            ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
+        ]
+    );
+    feed.stop().await;
+}
+
+// covers UP-137: on a cluster whose discovery lists no Karpenter, NodePools and NodeClaims are
+// known zeros and are never listed.
+#[tokio::test]
+async fn karpenter_missing_from_discovery_is_a_known_zero_and_never_listed() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_karpenter(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        hidden: vec![node_pools(), node_claims()],
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+    let snapshot = until(&mut feed, "the first read", checked).await;
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
+    assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    for kind in [WatchedKind::NodePools, WatchedKind::NodeClaims] {
+        let KindCheck::Failed(failure) = snapshot.kind(kind) else {
+            panic!("{:?}", snapshot.kind(kind));
+        };
+        assert_eq!(failure.cause, FailureCause::NotServed);
+    }
+    feed.stop().await;
+    for gvr in [node_pools(), node_claims()] {
+        let path = gvr.collection_path(None);
+        assert!(!server.requests().iter().any(|r| r.path.starts_with(&path)));
+    }
 }
 
 #[tokio::test]

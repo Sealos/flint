@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's nine kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -603,7 +603,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
+  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
+  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -798,8 +799,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs or KEDA ScaledObjects (or in a
-  combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
+  NodePools or NodeClaims (or in a combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -953,10 +954,11 @@ Deferred until cluster sets are scheduled (#199).
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
   changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
-  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
-  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
-  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
+  conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
+  and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting
+  one back) shows a warning, not "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
   action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
   Resume on one that is not paused or held.
 - **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
@@ -967,6 +969,34 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
   `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
+
+### UP-135 Hold an HPA's replicas and resume it
+- **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
+- **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
+  object, after any GitOps warning, and says its range now. Hold sets `minReplicas` and `maxReplicas` to the count and
+  saves the range it had in the `flint.dev/held-replicas` annotation, in the same write; holding a held HPA again keeps
+  the range saved first. Resume's confirmation shows both the saved range and the current one. While the range is the
+  one the hold set, Resume restores the saved range and removes the annotation; if `minReplicas` or `maxReplicas`
+  changed during the hold, it keeps the current range and only removes the annotation. The server dry-runs the change
+  at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range,
+  saved hold or `scaleTargetRef` other than the reviewed one (a saved hold removed since included), or any change
+  between that read and the write, is a conflict that opens a new review, and nothing is overwritten or retried. A
+  cluster that does not keep the range or the saved hold as sent shows a warning, not "Held". The confirmation says the
+  target moves to the count when the autoscaler next acts, and that a target scaled to 0 stays at 0, as Kubernetes keeps
+  the autoscaler off then. A protected cluster, a kubeconfig that can't be read or a refused permission disables or
+  refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled on an HPA that is not
+  held. An HPA has no Pause.
+- **Saved hold.** The annotation is read strictly, as server data: exactly a minimum, a maximum and the held count, each
+  a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
+  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML. A
+  hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
+- **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
+  writes its range back, so hold the ScaledObject instead (UP-134).
+- A held HPA's minimum equals its maximum, so it is never reported as at its maximum (UP-133).
+- The actions are for one object on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/hpa_hold.rs`).
 
 ### UP-136 See KEDA ScaledObjects that cannot scale or sit at their maximum
 - **When** a KEDA ScaledObject on a watched cluster is not ready (`Ready` false: an invalid spec or missing target,
@@ -994,32 +1024,81 @@ Deferred until cluster sets are scheduled (#199).
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
 
-### UP-136 Keep clusters watched from Settings
+### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
+- **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready
+  or its validation failed) or `NodeRegistrationHealthy` false (Karpenter found the nodes it launches keep failing to
+  launch or register) for over two minutes; or has reached one of its non-zero `spec.limits` with what it has
+  provisioned (`status.resources`) for longer than the shared at-limit wait (15 minutes by default, UP-133); or a
+  NodeClaim's node registered but has not finished initializing ten minutes later, or Karpenter matched several nodes
+  to it for over two minutes.
+- **Then** the cluster dashboard and the set cards show one **Karpenter problems** count for NodePools and NodeClaims
+  together, apart from the HPA and KEDA counts, hidden while it is zero; clicking it opens NodePools filtered to those
+  with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
+  NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
+  and the problem lists name them (a NodeClaim grouped under its NodePool). A desktop alert follows the usual rules:
+  one per NodePool, which stays one alert while it switches between unable to launch and at its limit, and one per
+  NodePool for all of its stuck NodeClaims, however many there are.
+- Left out on purpose, so that a NodeClaim being replaced as designed is never a problem: one not yet launched or
+  registered (Karpenter deletes it after five or fifteen minutes and launches another, and the NodePool's
+  `NodeRegistrationHealthy` reports the pattern once), one waiting on a node that is not ready (that node's own
+  problem says so) or being rebooted, and one drifted (`Drifted` true) or deleting (its pace is set by disruption
+  budgets, `do-not-disrupt` and PodDisruptionBudgets). A deleting NodePool, a limit of zero, a static NodePool
+  (`spec.replicas`) and an `Unknown` condition are never problems either. `NodeRegistrationHealthy` stays false on a
+  NodePool that has launched nothing since, so it counts only while one of the pool's NodeClaims was seen on its way
+  in during the last 30 minutes. The two minutes count from the oldest failing condition's transition, and a failure
+  counts as over only after two minutes without it. Unable to launch and at a limit are judged apart, and the one that
+  has lasted longer is the NodePool's problem.
+- A limit counts as reached when what is provisioned is equal to it or more: a NodePool whose room left is smaller
+  than the next node it would launch is not seen as at its limit. Karpenter records no time for reaching a limit, so
+  its wait counts from the first time Flint saw it there, and starts over after NodePools could not be read.
+- Flint asks discovery whether a cluster serves `karpenter.sh/v1` NodePools and NodeClaims before reading them, and
+  asks again every ten minutes where it does not: without Karpenter there is nothing to check, the count is a hidden
+  zero, and they are never listed. When Flint may not read either of them on a cluster that serves Karpenter, the
+  count says it cannot be checked and is never zero, and so do that kind's badge and Problems toggle. Behaviour on a
+  real Karpenter cluster is not yet verified there. Older installs that serve only `karpenter.sh/v1beta1` count as not
+  serving Karpenter: their count is a hidden zero, not a check.
+- Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
+  `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
+  `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
+
+### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.
 - **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
   cluster kept watched has a row. There is no global default: a cluster without a row is off. Changing it waits in
-  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is.
+  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is. A
+  context saved for a server it no longer points to shows Off until turned on again.
+- A cluster the overview's toggle could not turn on now (disconnected, an unreadable kubeconfig, no server) can't be
+  turned on here either, by click, keyboard or action; turning one off always can, and ends what runs under its
+  background sign-in at once, as the toggle does.
 - A Save that would keep more than 32 clusters watched is refused whole, with the same message as the toggle. A
-  cluster whose definition changed since it was turned on is refused too.
+  cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
+  the kubeconfig files at once.
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
-  naming the command. Only a click on it gives consent, which is never saved. Saving without it leaves the cluster
-  off and the row says why; with it, the cluster is saved on and the consent applies to the definition the switch
-  showed.
-- Tests: unit (`settings.rs`, `manager/keep_watching_settings_tests.rs`), ui (`ui/settings_keep_watching_tests.rs`).
+  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
+  entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
+  (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
+- Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
+  (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 
-### UP-137 Keep a cluster watched for this session only
+### UP-139 Keep a cluster watched for this session only
 - **When** I open the caret beside a cluster's Keep Watching button (its overview or its sidebar menu) and choose
   **Keep Watching Just This Session** or **Stop Watching Just This Session**, or run the matching "… for This
   Session" palette action.
-- **Then** keep watching turns on or off until Flint quits, without changing the saved choice (UP-123, UP-136). While
+- **Then** keep watching turns on or off until Flint quits, without changing the saved choice (UP-123, UP-138). While
   it is set it wins everywhere: the background feed, alerts, the home card and whether a port-forward survives a
   switch away from the cluster. The sidebar badge, the home card and the overview button add `· this session`, and
   their tooltip says what a restart goes back to.
 - Changing the saved choice, from the button or Settings, leaves the session's choice. **Use Saved Setting** (in the
   caret, and the palette's **Use Saved Keep Watching Setting…**) or a restart drops it.
 - Clusters on for this session count toward the cap of 32. A cluster whose sign-in runs a command still runs nothing
-  until its background sign-in switch is turned on. A context pointed at another server or proxy drops the choice.
-  `flint mcp` sees only the saved choice, which is all that is written.
+  until its background sign-in switch is turned on, and that consent lasts until Flint quits at most. Every Off ends
+  the cluster's sign-in at once, before anything queued: Stop Watching Just This Session, Use Saved Setting when the
+  saved choice is off, turning the saved choice off from the button or Settings (the session's choice still decides
+  whether it is watched, but its sign-in has to be turned on again), and the background sign-in switch. A click on
+  that switch answered after an Off, or after a newer click, is dropped. A context pointed at another server or proxy
+  drops the choice. `flint mcp` sees only the saved choice, which is all that is written.
 - Tests: unit (`manager/keep_watching_session_tests.rs`, `ui/keep_watching.rs`, `ui/home.rs`), ui
   (`ui/header_tests.rs`).
 

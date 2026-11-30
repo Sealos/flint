@@ -619,7 +619,7 @@ mod tests {
         }
     }
 
-    // covers UP-137: a card whose state is the session's choice alone says so.
+    // covers UP-139: a card whose state is the session's choice alone says so.
     #[test]
     fn a_card_kept_for_the_session_says_this_session() {
         assert_eq!(

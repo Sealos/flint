@@ -18,7 +18,11 @@ fn manager_with(plugin: &FakePlugin, config_dir: PathBuf) -> (ClusterManager, Pa
 }
 
 /// [`manager_with`], with `more` (YAML) appended to its contexts, each with a slot of its own.
-fn manager_on(plugin: &FakePlugin, config_dir: PathBuf, more: &str) -> (ClusterManager, PathBuf) {
+pub(in crate::manager) fn manager_on(
+    plugin: &FakePlugin,
+    config_dir: PathBuf,
+    more: &str,
+) -> (ClusterManager, PathBuf) {
     let path = plugin.dir.path().join("kubeconfig");
     let yaml = format!(
         "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: \

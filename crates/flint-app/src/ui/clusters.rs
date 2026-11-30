@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use flint_core::activity::ActivityRecord;
 use flint_core::handle::{ActivationRefused, ReadPin};
-use flint_core::keep_watching::KeepWatchView;
+use flint_core::keep_watching::{KeepWatchView, SessionKeepWatching};
 use flint_core::settings::{AiExposureState, AiScope, ClusterTag, TrustState};
 use flint_core::{
     Appearance, ClusterDiscovery, ClusterId, ClusterSummary, Command, ConnectionState, CoreHandle,
@@ -60,6 +60,8 @@ pub struct ClustersModel {
     pub activity_keys: flint_core::activity::ServerKeys,
     /// Each cluster's keep-watching toggle, as the core last reported it.
     keep_watching: Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>>,
+    /// Background sign-in clicks whose offer is awaited: only the newest one's answer counts.
+    sign_in_asks: super::keep_watching::SignInAsks,
     /// The selected cluster's connection attempts, while it is not connected.
     connection_progress: Option<flint_core::ConnectionProgress>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
@@ -118,6 +120,7 @@ impl ClustersModel {
             connection_progress: None,
             activity_keys: Default::default(),
             keep_watching: Arc::default(),
+            sign_in_asks: Default::default(),
             startup_cluster,
             navigation_epoch: 0,
             picked: None,
@@ -278,6 +281,20 @@ impl ClustersModel {
     /// `Event::Error`, which arrives after this (both channels are FIFO).
     fn send(&mut self, command: Command) {
         self.last_error = None;
+        // An Off drops the background sign-in click still awaiting its offer.
+        if let Command::RevokeBackgroundSignIn(cluster)
+        | Command::DisconnectCluster(cluster)
+        | Command::SetKeepWatching {
+            cluster,
+            definition: None,
+        }
+        | Command::SetSessionKeepWatching {
+            cluster,
+            choice: SessionKeepWatching::Off | SessionKeepWatching::UseSaved,
+        } = &command
+        {
+            self.sign_in_asks.off(cluster);
+        }
         self.core.send(command);
     }
 
@@ -351,11 +368,7 @@ impl ClustersModel {
 
     /// Sets keeping `cluster` watched for this session only, or uses its saved choice again.
     /// Nothing is written. Turning it on never lets an exec plugin run either.
-    pub fn set_session_keep_watching(
-        &mut self,
-        cluster: ClusterId,
-        choice: flint_core::keep_watching::SessionKeepWatching,
-    ) {
+    pub fn set_session_keep_watching(&mut self, cluster: ClusterId, choice: SessionKeepWatching) {
         self.send(Command::SetSessionKeepWatching { cluster, choice });
     }
 
@@ -381,14 +394,21 @@ impl ClustersModel {
             cx.notify();
             return;
         }
+        let ask = self.sign_in_asks.ask(&cluster);
         let offer = self.core.offer_keep_watching(&cluster, shown);
         cx.spawn(async move |this, cx| {
             let offer = offer.await;
-            let _ = this.update(cx, |model, cx| match offer {
-                Ok(offer) => model.send(Command::ApproveKeepWatching(offer.approve())),
-                Err(why) => {
-                    model.last_error = Some(why);
-                    cx.notify();
+            let _ = this.update(cx, |model, cx| {
+                // An answer to an older click, or one turned off since, is dropped.
+                if !model.sign_in_asks.answered(&cluster, ask) {
+                    return;
+                }
+                match offer {
+                    Ok(offer) => model.send(Command::ApproveKeepWatching(offer.approve())),
+                    Err(why) => {
+                        model.last_error = Some(why);
+                        cx.notify();
+                    }
                 }
             });
         })

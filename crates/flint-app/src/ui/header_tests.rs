@@ -791,7 +791,7 @@ async fn header_buttons_are_off_the_tab_order(cx: &mut TestAppContext) {
     assert_focus(cx, &t, "ns-all");
 }
 
-// covers UP-137: the palette's "for This Session" actions turn keep watching on and off without
+// covers UP-139: the palette's "for This Session" actions turn keep watching on and off without
 // saving it; the overview's button, its tooltip and the sidebar badge say so, the caret is
 // there, and Use Saved Setting goes back to the saved choice.
 #[gpui_kit::test]

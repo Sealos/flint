@@ -46,15 +46,22 @@ pub struct WatchedCluster {
 }
 
 /// Turning keep watching on from the Settings view ([`crate::settings::SettingsWrite::KeepWatching`]):
-/// the entry to save, and the definition it was asked on. The core refuses it if the context no
-/// longer has exactly that definition and server, as it refuses the overview's toggle. It never
-/// lets an exec plugin run: that takes the background sign-in toggle.
+/// the entry to save, the definition it was asked on, and the consent its background sign-in
+/// switch gave, if any. The core refuses it if the context no longer has exactly that definition
+/// and server, as it refuses the overview's toggle. Without `sign_in` it never lets an exec
+/// plugin run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepWatchingOn {
     /// The exact API server, as [`WatchedCluster::server`].
     pub server: String,
     /// The [`KeepWatchView::definition`] it was turned on over.
     pub definition: u64,
+    /// The Settings row's background sign-in switch, turned on
+    /// ([`CoreHandle::offer_settings_sign_in`](crate::CoreHandle::offer_settings_sign_in)). The
+    /// core gives the consent in the same save that writes the entry, and only while the
+    /// definition and the program it runs are still the ones the offer sealed; otherwise it
+    /// refuses the whole save. Never written to the file.
+    pub sign_in: Option<PluginApproval>,
 }
 
 /// The entries of `watched_clusters` this version can read. One it can't is left out, and never
@@ -493,16 +500,20 @@ impl PluginOffer {
         PluginApproval {
             context: self.context,
             ticket: self.ticket,
+            revocations: None,
         }
     }
 }
 
 /// A confirmed [`PluginOffer`], for [`Command::ApproveKeepWatching`](crate::Command). The core
 /// accepts it once, and only while the definition is the one the offer showed.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PluginApproval {
     pub(crate) context: String,
     pub(crate) ticket: OfferTicket,
+    /// How many times the cluster's grant was ended when the approval was sent
+    /// ([`crate::CoreHandle::send`]): one ended since is not brought back by it.
+    pub(crate) revocations: Option<u64>,
 }
 
 impl std::fmt::Debug for PluginApproval {

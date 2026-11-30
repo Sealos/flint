@@ -215,6 +215,41 @@ pub(super) fn sign_in_tip(status: KeepWatching, sign_in: BackgroundSignIn) -> &'
     }
 }
 
+/// The newest click on each cluster's background sign-in toggle whose offer is still awaited: an
+/// offer that answers an older click, or one made before the toggle, keep watching for the
+/// session or the cluster was turned off, is dropped, so a late answer never turns a sign-in
+/// command on after an Off.
+#[derive(Debug, Default)]
+pub(super) struct SignInAsks {
+    asked: std::collections::HashMap<String, u64>,
+    /// The number of the next click; never reused.
+    next: u64,
+}
+
+impl SignInAsks {
+    /// A click on `cluster`'s toggle: the number its answer must carry. It replaces any before.
+    pub fn ask(&mut self, cluster: &str) -> u64 {
+        self.next += 1;
+        self.asked.insert(cluster.to_owned(), self.next);
+        self.next
+    }
+
+    /// Whether the answer to click `ask` still counts: it is the newest for `cluster`, and
+    /// nothing turned it off since. It counts once.
+    pub fn answered(&mut self, cluster: &str, ask: u64) -> bool {
+        if self.asked.get(cluster) != Some(&ask) {
+            return false;
+        }
+        self.asked.remove(cluster);
+        true
+    }
+
+    /// An Off for `cluster`: an answer still awaited no longer counts.
+    pub fn off(&mut self, cluster: &str) {
+        self.asked.remove(cluster);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,7 +269,7 @@ mod tests {
         }
     }
 
-    // covers UP-137: the caret offers the session's opposite of what the control does now, and
+    // covers UP-139: the caret offers the session's opposite of what the control does now, and
     // Use Saved Setting only while a choice for the session is set.
     #[test]
     fn the_caret_menu_turns_the_session_on_or_off_and_uses_the_saved_setting() {
@@ -259,7 +294,7 @@ mod tests {
         assert_eq!(SessionItem::UseSaved.label(), "Use Saved Setting");
     }
 
-    // covers UP-137: the badge says when its state is the session's alone, and the tooltip says
+    // covers UP-139: the badge says when its state is the session's alone, and the tooltip says
     // what a restart goes back to.
     #[test]
     fn a_session_state_is_marked_this_session() {
@@ -286,7 +321,7 @@ mod tests {
         assert_eq!(for_session("Stop Watching", None), "Stop Watching");
     }
 
-    // covers UP-137: the button always saves; while the session decides, it turns the saved
+    // covers UP-139: the button always saves; while the session decides, it turns the saved
     // choice over.
     #[test]
     fn the_button_saves_the_other_saved_choice_while_the_session_decides() {
@@ -410,6 +445,8 @@ mod tests {
             // Settings' Cluster overrides: its background sign-in switch alone.
             "consent_to_settings_sign_in",
             "on_consent",
+            "offer_settings_sign_in",
+            "HeldSignIn",
         ] {
             for source in elsewhere {
                 let code = source.split("#[cfg(test)]").next().unwrap_or(source);
@@ -423,21 +460,40 @@ mod tests {
             .matches(".turn_background_sign_in(")
             .count();
         assert_eq!(callers, 1, "only the toggle's handler");
-        // Settings: the row's switch records consent, and a written Save hands it on.
+        // Settings: the row's switch asks the core for an offer and approves it; a Save carries
+        // it, and the core gives the consent with the write.
         let code = |source: &'static str| source.split("#[cfg(test)]").next().unwrap_or(source);
         let column = code(include_str!("settings_keep_watching.rs"));
         assert_eq!(column.matches("on_consent(&").count(), 1, "only the switch");
         let page = code(include_str!("workspace_settings.rs"));
         assert_eq!(page.matches(".consent_to_settings_sign_in(").count(), 1);
+        assert_eq!(page.matches(".offer_settings_sign_in(").count(), 0);
         let thresholds = code(include_str!("workspace_thresholds.rs"));
         assert_eq!(
             thresholds.matches(".consent_to_settings_sign_in(").count(),
             0
         );
-        assert_eq!(
-            thresholds.matches(".turn_background_sign_in(").count(),
-            1,
-            "only once a Save is written"
-        );
+        assert_eq!(thresholds.matches(".offer_settings_sign_in(").count(), 1);
+        assert_eq!(thresholds.matches(".approve()").count(), 1);
+        assert_eq!(thresholds.matches(".turn_background_sign_in(").count(), 0);
+    }
+
+    // covers UP-139: a late answer to the background sign-in toggle counts only for the newest
+    // click, once, and not after an Off (the toggle, keep watching or the session's choice).
+    #[test]
+    fn only_the_newest_sign_in_click_is_answered() {
+        let mut asks = SignInAsks::default();
+        let older = asks.ask("a");
+        let newer = asks.ask("a");
+        assert!(!asks.answered("a", older), "a newer click replaces it");
+        assert!(asks.answered("a", newer));
+        assert!(!asks.answered("a", newer), "it counts once");
+
+        let before_off = asks.ask("b");
+        asks.off("b");
+        assert!(!asks.answered("b", before_off), "turned off since");
+        let again = asks.ask("b");
+        assert_ne!(again, before_off, "numbers are never reused");
+        assert!(asks.answered("b", again));
     }
 }

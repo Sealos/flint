@@ -324,6 +324,9 @@ impl ThresholdTarget {
 pub struct KnownCluster {
     pub context: String,
     pub server: Option<String>,
+    /// What keep watching binds it to: its server and the proxy it is reached through
+    /// ([`flint_core::kubeconfig::ContextInfo::grant_server`]).
+    pub watch_server: Option<String>,
 }
 
 /// One row of Cluster overrides.
@@ -335,6 +338,8 @@ pub struct OverrideRow {
     pub server: Option<String>,
     /// Whether the kubeconfig defines the context now.
     pub known: bool,
+    /// What keep watching binds it to now ([`KnownCluster::watch_server`]).
+    pub watch_server: Option<String>,
 }
 
 impl OverrideRow {
@@ -363,12 +368,21 @@ impl OverrideRow {
         WatchChoice::of(shown.cluster_watch_mode.get(&self.context).copied())
     }
 
-    /// Whether `shown` keeps it watched in the background. There is no global default.
+    /// Whether `shown` keeps it watched in the background, at the server it points to now: an
+    /// entry saved for another server keeps nothing watched, so it shows Off. A context gone from
+    /// the kubeconfig shows any entry it has, so it can be turned off. There is no global default.
     pub fn keep_watching(&self, shown: &Settings) -> bool {
+        self.watch_entries(shown)
+            .any(|server| !self.known || self.watch_server.as_deref() == Some(server))
+    }
+
+    /// The servers `shown` keeps it watched at.
+    fn watch_entries<'a>(&'a self, shown: &'a Settings) -> impl Iterator<Item = &'a str> + 'a {
         shown
             .watched_clusters
             .iter()
-            .any(|entry| entry.context == self.context)
+            .filter(|entry| entry.context == self.context)
+            .map(|entry| entry.server.as_str())
     }
 
     /// Whether anything of it differs from the global settings.
@@ -380,7 +394,8 @@ impl OverrideRow {
         thresholds
             || self.alerts(shown) != AlertsChoice::Default
             || self.watch(shown) != WatchChoice::Default
-            || self.keep_watching(shown)
+            // Saved for another server too: the row shows it Off, and can turn it on again.
+            || self.watch_entries(shown).next().is_some()
     }
 }
 
@@ -433,6 +448,7 @@ fn row_for(shown: &Settings, clusters: &[KnownCluster], context: &str) -> Overri
         context: context.to_owned(),
         server,
         known: known.is_some(),
+        watch_server: known.and_then(|known| known.watch_server.clone()),
     }
 }
 
@@ -1128,6 +1144,7 @@ mod unit_tests {
         KnownCluster {
             context: context.to_owned(),
             server: server.map(str::to_owned),
+            watch_server: server.map(str::to_owned),
         }
     }
 

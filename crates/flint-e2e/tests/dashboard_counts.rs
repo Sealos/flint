@@ -18,7 +18,9 @@ use flint_core::telemetry::{
 };
 use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
 use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
-use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
+use flint_e2e::fake_api::fixtures::{
+    FIXTURES_DIR, copy_with_karpenter, copy_with_keda, node_claims, node_pools, scaled_objects,
+};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr, Options};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
@@ -348,6 +350,86 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     let (snapshot, watched, polled) = dashboard(&server).await;
     assert_eq!(watched, base, "{snapshot:#?}");
     assert_eq!(polled, polled_base);
+    assert!(server.writes().is_empty());
+}
+
+/// A NodePool limited to 100 CPUs, with 40 provisioned, whose conditions are `conditions`.
+fn node_pool(name: &str, conditions: Value) -> Value {
+    object(
+        "karpenter.sh/v1",
+        "NodePool",
+        None,
+        name,
+        json!({"spec": {"limits": {"cpu": "100"},
+                        "template": {"spec": {"nodeClassRef": {"name": "default"}}}},
+               "status": {"resources": {"cpu": "40", "nodes": "10"}, "conditions": conditions}}),
+    )
+}
+
+/// A NodeClaim of the NodePool `general`, registered two hours ago, whose `Initialized`
+/// condition is `initialized`.
+fn node_claim(name: &str, initialized: Value) -> Value {
+    let mut claim = object(
+        "karpenter.sh/v1",
+        "NodeClaim",
+        None,
+        name,
+        json!({"status": {"conditions": [
+            condition("Launched", "True", "Launched"),
+            condition("Registered", "True", "Registered"),
+            initialized,
+        ]}}),
+    );
+    claim["metadata"]["ownerReferences"] = json!([{
+        "apiVersion": "karpenter.sh/v1", "kind": "NodePool", "name": "general",
+        "uid": "uid-general", "blockOwnerDeletion": true}]);
+    claim
+}
+
+// covers UP-137: a NodePool not ready and a NodeClaim whose node never initializes are counted
+// together, one problem each under its own kind; a NodeClaim waiting on a node that is not ready
+// is left to the node, and a cluster without Karpenter has a hidden zero.
+#[tokio::test]
+async fn up_137_karpenter_problems_are_counted_together() {
+    let plain = FakeApiServer::start().await.unwrap();
+    let (snapshot, _, _) = dashboard(&plain).await;
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
+    assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_karpenter(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let (_, base, _) = dashboard(&server).await;
+    let healthy = json!([
+        condition("Ready", "True", "Ready"),
+        condition("NodeClassReady", "True", "Ready"),
+        condition("NodeRegistrationHealthy", "True", "Ready"),
+    ]);
+    server.set_object(&node_pools(), node_pool("general", healthy));
+    let broken = json!([
+        condition("Ready", "False", "NodeClassReady"),
+        condition("NodeClassReady", "False", "NodeClassNotFound"),
+    ]);
+    server.set_object(&node_pools(), node_pool("gpu", broken));
+    let stuck = condition("Initialized", "Unknown", "StartupTaintsExist");
+    server.set_object(&node_claims(), node_claim("general-stuck", stuck));
+    let done = condition("Initialized", "True", "Initialized");
+    server.set_object(&node_claims(), node_claim("general-done", done));
+    let waiting = condition("Initialized", "Unknown", "NodeNotReady");
+    server.set_object(&node_claims(), node_claim("general-waiting", waiting));
+
+    let (snapshot, watched, _) = dashboard(&server).await;
+    assert_eq!(watched, base, "{snapshot:#?}");
+    assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(2));
+    let pool_cannot = ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale);
+    assert_eq!(named(&snapshot, pool_cannot), ["scaler/gpu"]);
+    let claim_stuck = ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale);
+    assert_eq!(named(&snapshot, claim_stuck), ["scaler/general-stuck"]);
     assert!(server.writes().is_empty());
 }
 

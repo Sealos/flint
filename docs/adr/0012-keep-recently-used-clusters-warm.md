@@ -100,9 +100,10 @@ launch**.
 - **For this session only** (#962). A choice held in memory per cluster, over the saved one, turns keep watching on
   or off until the app quits. While set it wins for the feed, alerts, home cards and port-forward survival; saving
   does not clear it. It is bound to the route it was made on like a saved entry, so a context pointed elsewhere drops
-  it. It counts toward the limit of 32 and needs the same consent for an exec plugin. It is never written, so
-  `flint mcp` and the next launch see only the saved choice. The sidebar badge, home card and overview button add
-  "· this session"; a cluster turned off for the session alone reads "paused · this session".
+  it. It counts toward the limit of 32 and needs the same consent for an exec plugin, held under the same grant: every
+  Off ends that grant at once, a saved Off included, and an approval sent before an Off or a quit is not held. It is
+  never written, so `flint mcp` and the next launch see only the saved choice. The sidebar badge, home card and
+  overview button add "· this session"; a cluster turned off for the session alone reads "paused · this session".
 
 ## Amendment: no memory budget (2026-11-25)
 

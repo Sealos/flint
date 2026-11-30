@@ -417,22 +417,29 @@ impl Workspace {
         if !self.can_save_settings(cx) {
             return;
         }
-        // A cluster whose sign-in runs a command, turned on without its consent, stays off.
-        if self.decline_unconsented_keep_watching(cx) && !self.can_save_settings(cx) {
-            if !self.has_settings_draft(cx)
-                && let Some(then) = then
-            {
-                then(window, cx);
-            }
+        // A switch turned on for a definition changed since refuses the whole Save: it was not
+        // agreed to what runs now.
+        if self.refuse_stale_keep_watching(cx) {
             cx.notify();
             return;
         }
+        // A cluster whose sign-in runs a command, turned on without its consent, stays off, and
+        // Settings stays open (a Save and close or quit included) so its row can say why.
+        let then = if self.decline_unconsented_keep_watching(cx) {
+            if !self.can_save_settings(cx) {
+                cx.notify();
+                return;
+            }
+            None
+        } else {
+            then
+        };
         let writes = self.settings_page.draft.edits();
-        let reply = self
-            .model
-            .read(cx)
-            .core()
-            .write_settings(SettingsDraft::confirmed(&writes, confirmed.as_ref()));
+        // Each cluster turned on with its row's switch on carries that consent, which the core
+        // gives with the write, so a Save answered late loses nothing.
+        let sent =
+            self.signed_keep_watching(SettingsDraft::confirmed(&writes, confirmed.as_ref()), cx);
+        let reply = self.model.read(cx).core().write_settings(sent);
         let written = writes.clone();
         let answer = cx.spawn_in(window, async move |this, cx| {
             let result = reply.await;
@@ -484,7 +491,7 @@ impl Workspace {
             Ok(_) => {
                 self.settings_page.draft.saved(writes);
                 self.saved_thresholds_page();
-                self.grant_saved_consents(writes, cx);
+                self.saved_keep_watching(writes);
                 if self.has_settings_draft(cx) {
                     if !saving.after.is_empty() {
                         self.settings_page.save_note = Some(EDITED_WHILE_SAVING.to_owned());

@@ -1168,3 +1168,62 @@ async fn a_scaled_object_at_its_maximum_raises_one_alert(cx: &mut TestAppContext
     assert!(!about_b[0].contains("keda-hpa"), "{about_b:?}");
     assert!(server.writes().is_empty(), "{:?}", server.writes());
 }
+
+// covers UP-137: a NodePool whose NodeClass is not ready, on a cluster kept watching that serves
+// Karpenter, raises an alert naming the NodePool.
+#[gpui_kit::test]
+async fn a_node_pool_that_cannot_launch_nodes_raises_an_alert(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_karpenter, node_pools};
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_karpenter(std::path::Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&server, "b", Some("demo"))]).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\n\
+             server = \"{}\"\n",
+            server.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let notifier = Arc::clone(&sender);
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
+    pass_until(cx, &center, "b is checked", |center| {
+        center.tracker.checked.contains("b")
+    });
+
+    let since = "2020-01-01T00:00:00Z";
+    server.set_object(
+        &node_pools(),
+        serde_json::json!({
+            "apiVersion": "karpenter.sh/v1",
+            "kind": "NodePool",
+            "metadata": {"name": "gpu-pool", "uid": "np-1", "resourceVersion": "1"},
+            "spec": {"limits": {"cpu": "100"}},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "False", "reason": "NodeClassReady",
+                 "lastTransitionTime": since},
+                {"type": "NodeClassReady", "status": "False", "reason": "NodeClassNotFound",
+                 "lastTransitionTime": since}]},
+        }),
+    );
+    server.send_watch(&node_pools(), WatchStep::Expired);
+    pass_until(cx, &center, "b raises an alert", |center| {
+        center
+            .tracker
+            .recent()
+            .any(|r| &*r.notification.cluster == "b" && r.notification.body.contains("gpu-pool"))
+    });
+    assert!(server.writes().is_empty(), "{:?}", server.writes());
+}
