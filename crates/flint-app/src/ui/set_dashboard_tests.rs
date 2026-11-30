@@ -520,6 +520,7 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
             vec![ProblemList {
                 kind: "scaledobjects",
                 filter: ObjectFilter {
+                    found_by: Default::default(),
                     label: "ScaledObjects that cannot scale or sit at their maximum".to_owned(),
                     objects: Arc::new(counted),
                 },
