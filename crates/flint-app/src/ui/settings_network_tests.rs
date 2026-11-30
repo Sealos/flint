@@ -195,6 +195,39 @@ fn show_network(cx: &mut TestAppContext, t: &TestWorkspace) {
     .unwrap();
 }
 
+// covers #890: Esc leaves the Network text fields for the view, and a second Esc closes Settings.
+#[gpui_kit::test]
+async fn escape_leaves_a_network_field_then_closes_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_network(cx, &t);
+    for _ in 0..40 {
+        if state(cx, &t).settings.cursor.as_deref() == Some("settings-proxy-url") {
+            break;
+        }
+        t.press(cx, "tab");
+    }
+    assert_eq!(
+        state(cx, &t).settings.cursor.as_deref(),
+        Some("settings-proxy-url")
+    );
+    t.press(cx, "escape");
+    assert!(
+        state(cx, &t).settings.open,
+        "the first Esc only leaves the field"
+    );
+    t.type_text(cx, "x");
+    assert!(
+        !state(cx, &t).settings.network.typed,
+        "typing after Esc must not reach the field"
+    );
+    t.press(cx, "escape");
+    assert!(
+        !state(cx, &t).settings.open,
+        "the second Esc closes Settings"
+    );
+}
+
 fn field(cx: &mut TestAppContext, t: &TestWorkspace, stop: NetworkStop) -> String {
     t.workspace
         .read_with(cx, |ws, cx| ws.network_field_text(stop, cx))
