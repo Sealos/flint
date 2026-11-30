@@ -334,6 +334,15 @@ enum ReadFor {
     Refresh,
 }
 
+/// A write check waiting for a read of the kubeconfig files that starts after it was asked.
+struct WriteCheck {
+    cluster: ClusterId,
+    pin: ContextPin,
+    /// The files when it was asked. A read of another list does not answer it.
+    paths: Vec<PathBuf>,
+    reply: oneshot::Sender<Result<(), WriteError>>,
+}
+
 enum Internal {
     /// Put a new proxy setting in use, then say what that did ([`crate::CoreHandle::apply_proxy`]).
     ApplyProxy {
@@ -415,18 +424,17 @@ enum Internal {
     SettleEmptied,
     /// Time to read again files that were still changing when a read gave up.
     ReadAgain,
-    /// The read of the kubeconfig files made for one write check, started after it was asked.
+    /// The read of the kubeconfig files made for the write checks in `checks`, started after each
+    /// of them was asked.
     WriteRead {
-        cluster: ClusterId,
-        pin: ContextPin,
+        checks: Vec<WriteCheck>,
         paths: Vec<PathBuf>,
         /// Which read it was ([`ClusterManager::read_seq`]).
         seq: u64,
         read: Option<Box<FileRead>>,
-        /// When the check has to be answered by, a second read included.
+        /// When the checks have to be answered by, a second read included.
         deadline: tokio::time::Instant,
-        reply: oneshot::Sender<Result<(), WriteError>>,
-        /// Counts this check as still to report ([`ClusterManager::write_checks`]).
+        /// Counts these checks as still to report ([`ClusterManager::write_checks`]).
         check: Arc<()>,
     },
     Discovered {
@@ -554,6 +562,12 @@ pub(crate) struct ClusterManager {
     /// Cloned into each write check until its result is handled, so the count says how many are
     /// still to come.
     write_checks: Arc<()>,
+    /// A read for write checks is running. Checks asked meanwhile wait in `next_write_checks`.
+    write_read_running: bool,
+    /// Write checks asked while a read for others was running. One read, started when that one
+    /// is handled, answers them all, so concurrent checks share reads instead of queueing one
+    /// read each behind the others.
+    next_write_checks: Vec<WriteCheck>,
     /// Which reads count ([`ReadMarks`]).
     marks: ReadMarks,
     /// The files found emptied and still waiting to count as really empty.
@@ -697,6 +711,8 @@ impl ClusterManager {
             reread: false,
             refresh_only: false,
             write_checks: Arc::default(),
+            write_read_running: false,
+            next_write_checks: Vec::new(),
             marks: ReadMarks::default(),
             emptied: EmptiedFiles::default(),
             empty_settle: EMPTY_SETTLE,
@@ -1672,16 +1688,15 @@ impl ClusterManager {
                 }
             }
             Internal::WriteRead {
-                cluster,
-                pin,
+                checks,
                 paths,
                 seq,
                 read,
                 deadline,
-                reply,
                 check,
             } => {
                 drop(check);
+                self.write_read_running = false;
                 // A late result already applied leaves nothing to hold for.
                 let timed_out =
                     read.is_none() && paths == self.kubeconfig_paths && seq > self.applied_read;
@@ -1696,21 +1711,34 @@ impl ClusterManager {
                 } else {
                     ReadFor::Refresh
                 };
-                let (answer, differs) = if behind_a_read {
-                    (Err(WriteError::KubeconfigUnreadable), false)
+                let answers: Vec<(Result<(), WriteError>, bool)> = if behind_a_read {
+                    checks
+                        .iter()
+                        .map(|_| (Err(WriteError::KubeconfigUnreadable), false))
+                        .collect()
                 } else if read.is_some() && (!in_order || !self.marks.current(seq)) {
-                    let answer = self
-                        .revalidate_write(&cluster, &pin, &paths, deadline, why)
-                        .await;
-                    (answer, false)
+                    let asked: Vec<_> = checks.iter().map(|c| (&*c.cluster, &c.pin)).collect();
+                    self.revalidate_writes(&asked, &paths, deadline, why)
+                        .await
+                        .into_iter()
+                        .map(|answer| (answer, false))
+                        .collect()
                 } else {
-                    self.fresh_write_gate(&cluster, &pin, &paths, read)
+                    checks
+                        .iter()
+                        .map(|c| self.fresh_write_gate(&c.cluster, &c.pin, &paths, read.as_deref()))
+                        .collect()
                 };
-                // Not writable on screen once a check of the files refused: the load comes next.
-                if answer.is_err() && (differs || timed_out || behind_a_read) {
-                    self.holds.hold_writes(&cluster);
+                let mut differs = false;
+                for (check, (answer, refused_by_files)) in checks.into_iter().zip(answers) {
+                    differs |= refused_by_files;
+                    // Not writable on screen once a check of the files refused: the load comes
+                    // next.
+                    if answer.is_err() && (refused_by_files || timed_out || behind_a_read) {
+                        self.holds.hold_writes(&check.cluster);
+                    }
+                    let _ = check.reply.send(answer);
                 }
-                let _ = reply.send(answer);
                 if behind_a_read {
                     // The running read's result comes through this loop and runs the refresh.
                     self.queue_refresh();
@@ -1732,6 +1760,8 @@ impl ClusterManager {
                 if !self.reader.busy(&self.kubeconfig_paths) {
                     self.publish_holds();
                 }
+                // The checks asked while this read ran share one read, started only now.
+                self.start_write_read();
             }
             Internal::Connected {
                 cluster,
@@ -2346,7 +2376,9 @@ impl ClusterManager {
     }
 
     /// Answers whether a write may go out on `pin`, from a read of the files that starts after
-    /// this call. The read runs off this loop, which goes on meanwhile.
+    /// this call. The read runs off this loop, which goes on meanwhile. A check asked while a read
+    /// for other checks runs waits for the next read, shared with every check asked by the time it
+    /// starts: never one that started before it.
     fn check_write_pin(
         &mut self,
         cluster: ClusterId,
@@ -2357,7 +2389,37 @@ impl ClusterManager {
             let _ = reply.send(Err(refused));
             return;
         }
+        self.next_write_checks.push(WriteCheck {
+            cluster,
+            pin,
+            paths: self.kubeconfig_paths.clone(),
+            reply,
+        });
+        if !self.write_read_running {
+            self.start_write_read();
+        }
+    }
+
+    /// Starts one read of the files for every write check waiting, if any still wants an answer.
+    /// A check nobody waits on any more is dropped, and one asked of another list of files is
+    /// refused: the read would be of files it did not ask about.
+    fn start_write_read(&mut self) {
         let paths = self.kubeconfig_paths.clone();
+        let mut checks = Vec::new();
+        for check in std::mem::take(&mut self.next_write_checks) {
+            if check.reply.is_closed() {
+                continue;
+            }
+            if check.paths != paths {
+                let _ = check.reply.send(Err(WriteError::ConnectionChanged));
+                continue;
+            }
+            checks.push(check);
+        }
+        if checks.is_empty() {
+            return;
+        }
+        self.write_read_running = true;
         let (seq, on_late) = self.next_read(&paths);
         let (reader, internal) = (self.reader.clone(), self.internal_tx.clone());
         let deadline = reader.deadline();
@@ -2365,13 +2427,11 @@ impl ClusterManager {
         tokio::spawn(async move {
             let read = reader.read_fresh(&paths, on_late).await.map(Box::new);
             let _ = internal.send(Internal::WriteRead {
-                cluster,
-                pin,
+                checks,
                 paths,
                 seq,
                 read,
                 deadline,
-                reply,
                 check,
             });
         });
@@ -2384,7 +2444,7 @@ impl ClusterManager {
         cluster: &str,
         pin: &ContextPin,
         paths: &[PathBuf],
-        read: Option<Box<FileRead>>,
+        read: Option<&FileRead>,
     ) -> (Result<(), WriteError>, bool) {
         if let Err(refused) = self.write_pin_gate(cluster, pin) {
             return (Err(refused), false);
@@ -2395,7 +2455,7 @@ impl ClusterManager {
         let Some(fresh) = read else {
             return (Err(WriteError::KubeconfigUnreadable), false);
         };
-        let answer = self.read_gives_pin(cluster, pin, &fresh);
+        let answer = self.read_gives_pin(cluster, pin, fresh);
         let differs = answer.is_err();
         (answer, differs)
     }
@@ -2419,36 +2479,61 @@ impl ClusterManager {
         }
     }
 
-    /// Answers a write check whose read predates a known change, from one new read that must
+    /// Answers write checks whose read predates a known change, from one new read that must
     /// finish by `deadline`. That read is also the reload the change asked for. If it can't
-    /// start or finish in time the write is refused; it is never sent on the older read.
-    async fn revalidate_write(
+    /// start or finish in time the writes are refused; none is sent on the older read.
+    async fn revalidate_writes(
         &mut self,
-        cluster: &str,
-        pin: &ContextPin,
+        asked: &[(&str, &ContextPin)],
         paths: &[PathBuf],
         deadline: tokio::time::Instant,
         why: ReadFor,
-    ) -> Result<(), WriteError> {
-        self.write_pin_gate(cluster, pin)?;
-        if paths != self.kubeconfig_paths {
-            return Err(WriteError::ConnectionChanged);
+    ) -> Vec<Result<(), WriteError>> {
+        let mut answers: Vec<_> = asked
+            .iter()
+            .map(|(cluster, pin)| self.write_pin_gate(cluster, pin))
+            .collect();
+        let refusal = if paths != self.kubeconfig_paths {
+            Some(WriteError::ConnectionChanged)
+        } else if tokio::time::Instant::now() >= deadline {
+            Some(WriteError::KubeconfigUnreadable)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
+                *answer = Err(refusal.clone());
+            }
+            return answers;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(WriteError::KubeconfigUnreadable);
+        if answers.iter().all(Result::is_err) {
+            return answers;
         }
-        let mut answer = Err(WriteError::KubeconfigUnreadable);
+        let mut from_read = None;
         let applied = self
             .read_and_apply(Some(deadline), why, |manager, read| {
-                answer = manager.read_gives_pin(cluster, pin, read);
+                let gave: Vec<_> = asked
+                    .iter()
+                    .map(|(cluster, pin)| manager.read_gives_pin(cluster, pin, read))
+                    .collect();
+                from_read = Some(gave);
             })
             .await;
-        if !applied {
-            return Err(WriteError::KubeconfigUnreadable);
+        for (i, answer) in answers.iter_mut().enumerate() {
+            if answer.is_err() {
+                continue;
+            }
+            let (cluster, pin) = asked[i];
+            *answer = match from_read.as_ref().filter(|_| applied) {
+                // Applying can lock the cluster or move its gate. A refusal from the read itself
+                // stands.
+                Some(gave) => gave[i]
+                    .clone()
+                    .and_then(|()| self.write_pin_gate(cluster, pin)),
+                None => Err(WriteError::KubeconfigUnreadable),
+            };
         }
-        // Applying can lock the cluster or move its gate. A refusal from the read itself stands.
-        answer?;
-        self.write_pin_gate(cluster, pin)
+        answers
     }
 
     /// `cluster`'s protection for `server`, if it allows changes.
@@ -4215,6 +4300,126 @@ mod tests {
         assert!(manager.held("dev"), "later writes are refused at once");
     }
 
+    /// Hands the manager its internal messages until no write check waits, and says how many
+    /// reads answered write checks.
+    async fn until_write_checks_answered(manager: &mut ClusterManager) -> usize {
+        let mut reads = 0;
+        while manager.write_read_running || !manager.next_write_checks.is_empty() {
+            let message = next_internal(manager).await;
+            reads += usize::from(matches!(message, Internal::WriteRead { .. }));
+            manager.handle_internal(message).await;
+        }
+        reads
+    }
+
+    // covers UP-54, UP-100: write checks asked together on slow files share reads instead of
+    // queueing a read each, so none times out waiting for the others and nothing is held. One
+    // read per check would take three times the timeout here.
+    #[tokio::test]
+    async fn concurrent_write_checks_on_slow_files_share_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://dev")).await;
+        manager.unlocks.unlock("dev", "https://dev");
+        let pin = manager.contexts.pin_confirmed("dev");
+        manager.reader = KubeconfigReader::new(slow_load, Duration::from_millis(400));
+
+        let answers: Vec<_> = (0..10).map(|_| ask_write(&mut manager, &pin)).collect();
+        let reads = until_write_checks_answered(&mut manager).await;
+
+        for answer in answers {
+            assert_eq!(answer.await.unwrap(), Ok(()));
+        }
+        assert_eq!(
+            reads, 2,
+            "the first check's read, then one for all the others"
+        );
+        assert!(!manager.held("dev"), "queueing alone holds nothing");
+    }
+
+    // covers UP-54: a write check asked while another's read runs is not answered from that
+    // read, which began before it, but from the next one.
+    #[tokio::test]
+    async fn a_write_check_never_shares_a_read_that_began_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://dev")).await;
+        manager.unlocks.unlock("dev", "https://dev");
+        let pin = manager.contexts.pin_confirmed("dev");
+        let hold = ReadHold::on(&dir.path().join("kubeconfig"));
+        manager.reader = KubeconfigReader::new(held_read, Duration::from_secs(5));
+
+        let first = ask_write(&mut manager, &pin);
+        hold.until_holding().await;
+        let mut second = ask_write(&mut manager, &pin);
+        drop(hold);
+        let read = next_internal(&mut manager).await;
+        assert!(matches!(&read, Internal::WriteRead { checks, .. } if checks.len() == 1));
+        manager.handle_internal(read).await;
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert!(
+            second.try_recv().is_err(),
+            "not from the read that began first"
+        );
+
+        assert_eq!(until_write_checks_answered(&mut manager).await, 1);
+        assert_eq!(second.await.unwrap(), Ok(()));
+    }
+
+    // covers UP-54: a file changed after one shared read refuses the checks waiting for the next.
+    #[tokio::test]
+    async fn a_change_between_shared_reads_refuses_the_waiting_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kubeconfig");
+        let yaml = kubeconfig_with("https://dev");
+        let mut manager = manager_reading(dir.path(), &yaml).await;
+        manager.unlocks.unlock("dev", "https://dev");
+        let pin = manager.contexts.pin_confirmed("dev");
+        let hold = ReadHold::on(&path);
+        manager.reader = KubeconfigReader::new(held_read, Duration::from_secs(5));
+
+        let first = ask_write(&mut manager, &pin);
+        hold.until_holding().await;
+        let waiting: Vec<_> = (0..3).map(|_| ask_write(&mut manager, &pin)).collect();
+        drop(hold);
+        let read = next_internal(&mut manager).await;
+        std::fs::write(&path, yaml.replace("user: {}", "user: {token: another}")).unwrap();
+        manager.handle_internal(read).await;
+        assert_eq!(first.await.unwrap(), Ok(()), "its read showed the old file");
+
+        assert_eq!(until_write_checks_answered(&mut manager).await, 1);
+        for answer in waiting {
+            assert_eq!(answer.await.unwrap(), Err(WriteError::ConnectionChanged));
+        }
+    }
+
+    // covers UP-54, UP-100: checks nobody waits for any more, as from a dropped preview, start no
+    // read of their own.
+    #[tokio::test]
+    async fn dropped_write_checks_start_no_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://dev")).await;
+        manager.unlocks.unlock("dev", "https://dev");
+        let pin = manager.contexts.pin_confirmed("dev");
+        let hold = ReadHold::on(&dir.path().join("kubeconfig"));
+        manager.reader = KubeconfigReader::new(held_read, Duration::from_secs(5));
+
+        let first = ask_write(&mut manager, &pin);
+        hold.until_holding().await;
+        drop(
+            (0..3)
+                .map(|_| ask_write(&mut manager, &pin))
+                .collect::<Vec<_>>(),
+        );
+        drop(hold);
+        let read = next_internal(&mut manager).await;
+        manager.handle_internal(read).await;
+        assert_eq!(first.await.unwrap(), Ok(()));
+
+        assert!(!manager.write_read_running, "no read started for them");
+        assert!(manager.next_write_checks.is_empty());
+        let internal = manager.internal_rx.as_mut().unwrap();
+        assert!(internal.try_recv().is_err());
+    }
+
     /// Parses the files, then waits on a FIFO named `gate` beside them if there is one, so what
     /// it returns is older than the files by the time it returns.
     fn load_then_wait(paths: &[PathBuf]) -> LoadedKubeconfig {
@@ -4293,23 +4498,37 @@ mod tests {
         .expect("the read parsed the file");
     }
 
+    /// A write check of `pin` on `cluster` asked of the current files, and its answer.
+    fn write_check(
+        manager: &ClusterManager,
+        cluster: &str,
+        pin: &ContextPin,
+    ) -> (WriteCheck, oneshot::Receiver<Result<(), WriteError>>) {
+        let (reply, answer) = oneshot::channel();
+        let check = WriteCheck {
+            cluster: cluster.into(),
+            pin: pin.clone(),
+            paths: manager.kubeconfig_paths.clone(),
+            reply,
+        };
+        (check, answer)
+    }
+
     /// Hands the manager a write check whose read did not finish, and returns its answer.
     async fn timed_out_write(
         manager: &mut ClusterManager,
         pin: &ContextPin,
         seq: u64,
     ) -> Result<(), WriteError> {
-        let (reply, answer) = oneshot::channel();
+        let (check, answer) = write_check(manager, "dev", pin);
         let paths = manager.kubeconfig_paths.clone();
         manager
             .handle_internal(Internal::WriteRead {
-                cluster: "dev".into(),
-                pin: pin.clone(),
+                checks: vec![check],
                 paths,
                 seq,
                 read: None,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                reply,
                 check: manager.write_checks.clone(),
             })
             .await;
@@ -4566,17 +4785,15 @@ mod tests {
         seq: u64,
         read: FileRead,
     ) -> Result<(), WriteError> {
-        let (reply, answer) = oneshot::channel();
+        let (check, answer) = write_check(manager, cluster, pin);
         let paths = manager.kubeconfig_paths.clone();
         manager
             .handle_internal(Internal::WriteRead {
-                cluster: cluster.into(),
-                pin: pin.clone(),
+                checks: vec![check],
                 paths,
                 seq,
                 read: Some(Box::new(read)),
                 deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                reply,
                 check: manager.write_checks.clone(),
             })
             .await;
@@ -5140,9 +5357,9 @@ mod tests {
 
         assert_eq!(
             manager
-                .revalidate_write("dev", &pin, &paths, deadline, ReadFor::Refresh)
+                .revalidate_writes(&[("dev", &pin)], &paths, deadline, ReadFor::Refresh)
                 .await,
-            Err(WriteError::KubeconfigUnreadable)
+            [Err(WriteError::KubeconfigUnreadable)]
         );
         assert!(manager.change_queued(), "still a change");
         assert_eq!(manager.marks.stale_through, stale_through);
