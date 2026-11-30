@@ -49,10 +49,12 @@ pub enum ProblemListKind {
     DaemonSets,
     Hpas,
     ScaledObjects,
+    NodePools,
+    NodeClaims,
 }
 
 impl ProblemListKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -61,6 +63,8 @@ impl ProblemListKind {
         Self::DaemonSets,
         Self::Hpas,
         Self::ScaledObjects,
+        Self::NodePools,
+        Self::NodeClaims,
     ];
 
     /// The list of an autoscaler's objects.
@@ -68,6 +72,8 @@ impl ProblemListKind {
         match scaler {
             Scaler::Hpa => Self::Hpas,
             Scaler::Keda => Self::ScaledObjects,
+            Scaler::NodePool => Self::NodePools,
+            Scaler::NodeClaim => Self::NodeClaims,
         }
     }
 
@@ -82,6 +88,8 @@ impl ProblemListKind {
             "daemonsets.apps" => Some(Self::DaemonSets),
             "horizontalpodautoscalers.autoscaling" => Some(Self::Hpas),
             "scaledobjects.keda.sh" => Some(Self::ScaledObjects),
+            "nodepools.karpenter.sh" => Some(Self::NodePools),
+            "nodeclaims.karpenter.sh" => Some(Self::NodeClaims),
             _ => None,
         }
     }
@@ -96,6 +104,10 @@ impl ProblemListKind {
             Self::DaemonSets => KindId::new("apps", "daemonsets"),
             Self::Hpas => KindId::new(Scaler::Hpa.group(), Scaler::Hpa.resource()),
             Self::ScaledObjects => KindId::new(Scaler::Keda.group(), Scaler::Keda.resource()),
+            Self::NodePools => KindId::new(Scaler::NodePool.group(), Scaler::NodePool.resource()),
+            Self::NodeClaims => {
+                KindId::new(Scaler::NodeClaim.group(), Scaler::NodeClaim.resource())
+            }
         }
     }
 
@@ -109,6 +121,8 @@ impl ProblemListKind {
             Self::DaemonSets => WatchedKind::DaemonSets,
             Self::Hpas => WatchedKind::HorizontalPodAutoscalers,
             Self::ScaledObjects => WatchedKind::ScaledObjects,
+            Self::NodePools => WatchedKind::NodePools,
+            Self::NodeClaims => WatchedKind::NodeClaims,
         }
     }
 
