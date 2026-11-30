@@ -1,12 +1,15 @@
 //! Several clusters signing in through exec plugins at once (#443, ADR-0022), against fake API
 //! servers and one fake plugin shared by all of them, as one `aws` or `kubelogin` binary serves
-//! every context of its cloud. Its tokens live a couple of seconds, so refreshes come quickly.
+//! every context of its cloud. Its tokens fall due ten seconds after they are issued, so
+//! refreshes come quickly.
 //!
-//! The plugin notes every run (cluster, terminal, input, `interactive`), and whether another run
-//! held its shared cache lock at the time: the hazard of real plugins that share one cache file.
-//! Each test prints what it measured, for the ADR, and asserts only what must hold: no run
-//! prompts, a failure in the background stops that cluster alone with no retry, and selecting it
-//! is what runs it again.
+//! The plugin notes every run (cluster, terminal, `interactive`), and whether another run held
+//! its shared cache lock at the time: the hazard of real plugins that share one cache file. It
+//! reads no stdin (a foreground run inherits the test's, which may never end); the
+//! keep_watching tests check that an unattended run's stdin is empty. Each test prints what it
+//! observed, for the ADR, and asserts only what must hold: no unattended run prompts, a failure
+//! in the background stops that cluster alone with no retry, and selecting it is what runs it
+//! again.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::handle::{Command, MemberStatus};
+use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::ClusterPin;
 use flint_e2e::fake_api::{FakeApiServer, Gvr, WatchStep};
@@ -27,10 +30,14 @@ use core_support::{Core, WAIT};
 /// The plugin clusters. `home` signs in with a static token and is selected at start.
 const CLUSTERS: [&str; 4] = ["c1", "c2", "c3", "c4"];
 /// Seconds a token lives. Flint refreshes one a minute before it expires, so this one is due
-/// about two seconds after it was issued.
-const LIFETIME: u32 = 62;
+/// about ten seconds after it was issued: a slow start adds no refresh before a test measures.
+const LIFETIME: u32 = 70;
+/// Long enough for every token issued at the start to be due.
+const PAST_DUE: Duration = Duration::from_secs(11);
 /// How long each run takes, holding the shared cache lock: a token request to a cloud API.
 const RUN_TIME: &str = "0.3";
+/// Longer than a run, so a run that has just started is seen.
+const QUIET: Duration = Duration::from_secs(2);
 
 /// The plugin shared by every cluster: `plugin.sh <cluster>`. It fails while `fail-<cluster>`
 /// exists, as a refresh does once the cloud session behind it has ended.
@@ -42,10 +49,9 @@ fn plugin(dir: &Path) -> (PathBuf, PathBuf) {
 dir='{dir}'
 log='{log}'
 if [ -t 0 ]; then tty=tty; else tty=no-tty; fi
-input=$(cat)
 case "$KUBERNETES_EXEC_INFO" in *'"interactive":true'*) interactive=yes ;; *) interactive=no ;; esac
 if mkdir "$dir/cache.lock" 2>/dev/null; then held=1; lock=free; else held=0; lock=contended; fi
-echo "run $1 $tty input=[$input] interactive=$interactive lock=$lock" >> "$log"
+echo "run $1 $tty interactive=$interactive lock=$lock" >> "$log"
 sleep {RUN_TIME}
 [ "$held" = 1 ] && rmdir "$dir/cache.lock"
 if [ -e "$dir/fail-$1" ]; then
@@ -80,7 +86,6 @@ struct Measured {
     contended: usize,
     with_tty: usize,
     interactive: usize,
-    with_input: usize,
 }
 
 fn measure(log: &Path) -> Measured {
@@ -97,9 +102,14 @@ fn measure(log: &Path) -> Measured {
         measured.contended += usize::from(line.contains("lock=contended"));
         measured.with_tty += usize::from(line.contains(" tty "));
         measured.interactive += usize::from(line.contains("interactive=yes"));
-        measured.with_input += usize::from(!line.contains("input=[]"));
     }
     measured
+}
+
+impl Measured {
+    fn runs_of(&self, cluster: &str) -> usize {
+        self.runs.get(cluster).copied().unwrap_or(0)
+    }
 }
 
 struct Fixture {
@@ -166,7 +176,7 @@ impl Fixture {
     }
 
     /// Keep watching and the background sign-in toggle, one cluster at a time, as each takes a
-    /// click of its own.
+    /// click of its own. Returns once each has signed in and its feed holds a Pods watch.
     async fn keep_watching(&self, clusters: &[&str]) {
         for cluster in clusters {
             let definition = self.core.handle.keep_watching().await[*cluster].definition;
@@ -196,21 +206,12 @@ impl Fixture {
         }
         for cluster in clusters {
             self.until_status(cluster, KeepWatching::Watching).await;
+            self.until_runs(cluster, 1).await;
+            self.server(cluster)
+                .wait_for_watches(&Gvr::core("pods"), 1, WAIT)
+                .await
+                .unwrap();
         }
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let runs = measure(&self.log).runs;
-                let started = clusters.iter().all(|c| {
-                    runs.get(*c).is_some_and(|n| *n >= 1) && self.core.handle.telemetry(c).is_some()
-                });
-                if started {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("every watched cluster signs in and starts its feed");
     }
 
     /// Ends the open Pods watch of each of `clusters`, as a server's timeout does: the feed
@@ -224,7 +225,7 @@ impl Fixture {
 
     async fn until_runs(&self, cluster: &str, count: usize) {
         tokio::time::timeout(WAIT, async {
-            while measure(&self.log).runs.get(cluster).copied().unwrap_or(0) < count {
+            while measure(&self.log).runs_of(cluster) < count {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -232,50 +233,52 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("{cluster}'s plugin never ran {count} times"));
     }
 
-    /// Requests each server answered: how much a background cluster still reads.
-    fn requests(&self) -> BTreeMap<&'static str, usize> {
-        CLUSTERS
-            .iter()
-            .map(|c| (*c, self.server(c).requests().len()))
-            .collect()
+    /// Selects `cluster` and waits until it is connected as the selected cluster.
+    async fn select(&self, cluster: &str) {
+        let events = self.core.handle.events();
+        self.core.handle.send(Command::Activate(cluster.to_owned()));
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Event::ConnectionChanged {
+                    cluster: changed,
+                    state: ConnectionState::Connected(_),
+                } = events.recv().await.expect("core running")
+                    && changed == cluster
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{cluster} never became the connected selection"));
     }
 }
 
-/// Nothing prompts: no terminal, no input, `interactive: false`.
+/// No unattended run prompts: no terminal, `interactive: false`.
 fn assert_unattended(measured: &Measured) {
     assert_eq!(measured.with_tty, 0, "{measured:?}");
     assert_eq!(measured.interactive, 0, "{measured:?}");
-    assert_eq!(measured.with_input, 0, "{measured:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_watched_clusters_refresh_only_when_a_request_needs_a_token() {
+async fn four_watched_clusters_refresh_their_tokens_in_the_background() {
     let f = fixture().await;
     f.keep_watching(&CLUSTERS).await;
     let started = measure(&f.log);
-    let requests = f.requests();
-    // Every token is due two seconds after it was issued. Idle feeds hold their watches open.
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    let idle = measure(&f.log);
-    let idle_requests = f.requests();
-    // All four watches end at once, as after a network change: each feed watches again.
+    for cluster in CLUSTERS {
+        assert_eq!(started.runs_of(cluster), 1, "no refresh yet: {started:?}");
+    }
+    tokio::time::sleep(PAST_DUE).await;
+    // All four watches end at once, as after a network change: each feed watches again. A
+    // usage poll may refresh a token first; either way each cluster refreshes once.
     f.end_watches(&CLUSTERS);
     for cluster in CLUSTERS {
         f.until_runs(cluster, 2).await;
     }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(QUIET).await;
     let refreshed = measure(&f.log);
-    eprintln!(
-        "several_logins: signed in {started:?}, requests {requests:?}\n\
-         6 s idle with every token due: {idle:?}, requests {idle_requests:?}\n\
-         after every watch ended at once: {refreshed:?}, requests {:?}",
-        f.requests()
-    );
+    eprintln!("several_logins: signed in {started:?}\nrefreshed after due: {refreshed:?}");
     assert_unattended(&refreshed);
-    assert_eq!(
-        idle.runs, started.runs,
-        "nothing refreshes without a request"
-    );
     for cluster in CLUSTERS {
         assert_eq!(f.status(cluster).await, KeepWatching::Watching);
     }
@@ -287,34 +290,32 @@ async fn an_ended_session_off_screen_stops_only_its_cluster() {
     f.keep_watching(&CLUSTERS).await;
     // The cloud session behind c2 ends: its next refresh fails.
     std::fs::write(f.dir.join("fail-c2"), "").unwrap();
-    let before = measure(&f.log);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(PAST_DUE).await;
     f.end_watches(&CLUSTERS);
     f.until_status("c2", KeepWatching::SignInNeeded).await;
     for cluster in ["c1", "c3", "c4"] {
         f.until_runs(cluster, 2).await;
     }
-    // Later watch ends on c2 find its feed stopped: nothing retries.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Nothing retries c2, even when its server ends a watch again; the session stays ended.
+    let failed = measure(&f.log);
     f.end_watches(&CLUSTERS);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(QUIET).await;
     let after = measure(&f.log);
-    eprintln!("several_logins: before {before:?}\nafter c2's session ended: {after:?}");
+    eprintln!("several_logins: c2's refresh failed {failed:?}\nlater {after:?}");
     assert_unattended(&after);
-    assert_eq!(
-        after.failures.get("c2"),
-        Some(&1),
-        "one failed run, no retry"
-    );
+    assert_eq!(after.runs_of("c2"), 2, "sign-in and one failed refresh");
+    assert_eq!(after.failures.get("c2"), Some(&1), "no retry: {after:?}");
     for cluster in ["c1", "c3", "c4"] {
         assert_eq!(f.status(cluster).await, KeepWatching::Watching, "{cluster}");
     }
+    assert_eq!(f.status("c2").await, KeepWatching::SignInNeeded);
 
     // Selecting it is what runs it again, in the foreground.
     std::fs::remove_file(f.dir.join("fail-c2")).unwrap();
-    f.core.handle.send(Command::Activate("c2".to_owned()));
-    f.until_runs("c2", after.runs["c2"] + 1).await;
-    eprintln!("several_logins: c2 selected: {:?}", measure(&f.log));
+    f.select("c2").await;
+    let selected = measure(&f.log);
+    eprintln!("several_logins: c2 selected: {selected:?}");
+    assert!(selected.runs_of("c2") > after.runs_of("c2"), "{selected:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -350,11 +351,11 @@ async fn a_set_of_watched_clusters_signs_in_once_per_connection() {
     })
     .await
     .expect("every member connects under its consent");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(QUIET).await;
     let in_set = measure(&f.log);
     // Switching to a member keeps its connection.
-    f.core.handle.send(Command::Activate("c1".to_owned()));
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.select("c1").await;
+    tokio::time::sleep(QUIET).await;
     let switched = measure(&f.log);
     eprintln!(
         "several_logins: watched only {watched:?}\nset open {in_set:?}\nc1 selected {switched:?}"
@@ -362,8 +363,8 @@ async fn a_set_of_watched_clusters_signs_in_once_per_connection() {
     assert_unattended(&switched);
     for cluster in members {
         assert!(
-            in_set.runs[cluster] > watched.runs[cluster],
-            "the member's own connection signs in apart from its feed: {in_set:?}"
+            in_set.runs_of(cluster) > watched.runs_of(cluster),
+            "opening the set signs each member in again: {in_set:?}"
         );
     }
     assert_eq!(
