@@ -248,4 +248,13 @@ async fn lists_recover_after_the_api_server_restarts() {
     drop(cms);
     let namespaces: Api<Namespace> = Api::all(kube);
     let _ = namespaces.delete(NAMESPACE, &DeleteParams::default()).await;
+    // After the control-plane restart the namespace can stay Terminating for a while; leave
+    // nothing behind for the leftovers check.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while namespaces.get_opt(NAMESPACE).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the m1fix-recovery namespace finished deleting");
 }
