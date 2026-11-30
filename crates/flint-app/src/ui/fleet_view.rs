@@ -687,7 +687,12 @@ fn start_run(
     let cancel = FleetCancel::new();
     let view = cx.new(|_| FleetRunView::new(result_lines(lines), cancel.clone()));
     let text = run_dialog(&action, object, keys.len());
-    confirm::open_with(window, cx, text, Some(view.clone().into()), |_, _| true);
+    // Cancelled as it closes, not when the view drops after the exit animation: a write that
+    // answers in between must not start the next cluster's.
+    let stop = cancel.clone();
+    confirm::open_with_closing(window, cx, text, Some(view.clone().into()), move || {
+        stop.cancel()
+    });
     let (sender, receiver) = async_channel::unbounded::<FleetResult>();
     let run = core.run_fleet(preview, cancel, move |result| {
         let _ = sender.try_send(result.clone());

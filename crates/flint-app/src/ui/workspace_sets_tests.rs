@@ -4,7 +4,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use flint_core::handle::{MemberReport, MemberStatus, OpenedSet};
 use flint_core::protection::WriteRefusal;
@@ -33,7 +33,7 @@ use crate::ui::list::combined::row_id;
 use crate::ui::resource_actions::{ResourceAction, available, request, target_of};
 use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, kubeconfig_yaml, objects, open_window_over,
-    open_workspace_with, standard_sections,
+    open_workspace, open_workspace_with, standard_sections,
 };
 
 fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
@@ -220,6 +220,12 @@ async fn a_saved_set_opens_its_combined_list(cx: &mut TestAppContext) {
 
 /// Forwards to `upstream`, counting the PATCH, PUT and DELETE requests that pass.
 fn counting_proxy(upstream: &str) -> (String, Arc<AtomicUsize>) {
+    counting_proxy_holding(upstream, Arc::new(AtomicBool::new(false)))
+}
+
+/// [`counting_proxy`], which keeps each write it has counted from reaching `upstream` while
+/// `hold` is set.
+fn counting_proxy_holding(upstream: &str, hold: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
     let upstream = upstream.trim_start_matches("http://").to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -233,6 +239,7 @@ fn counting_proxy(upstream: &str) -> (String, Arc<AtomicUsize>) {
             let (mut from_client, mut to_server) = (client.try_clone().unwrap(), server);
             let (mut from_server, mut to_client) = (to_server.try_clone().unwrap(), client);
             let counted = counted.clone();
+            let hold = hold.clone();
             std::thread::spawn(move || {
                 let mut buffer = [0; 16 * 1024];
                 while let Ok(read @ 1..) = from_client.read(&mut buffer) {
@@ -242,6 +249,9 @@ fn counting_proxy(upstream: &str) -> (String, Arc<AtomicUsize>) {
                         .any(|verb| sent.starts_with(verb))
                     {
                         counted.fetch_add(1, Ordering::SeqCst);
+                        while hold.load(Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                     }
                     if to_server.write_all(&buffer[..read]).is_err() {
                         break;
@@ -277,6 +287,8 @@ struct OpenRow {
     beta_url: String,
     alpha_writes: Arc<AtomicUsize>,
     beta_writes: Arc<AtomicUsize>,
+    /// While set, a write to `kind-alpha` waits before it reaches the API.
+    hold_alpha: Arc<AtomicBool>,
     _apis: (LocalApi, LocalApi),
 }
 
@@ -291,7 +303,8 @@ async fn open_beta_row_answering(
     alpha_statuses: &[u16],
 ) -> OpenRow {
     let (alpha_api, beta_api) = (LocalApi::start(alpha_statuses), LocalApi::start(&[]));
-    let (alpha_url, alpha_writes) = counting_proxy(&alpha_api.url);
+    let hold_alpha = Arc::new(AtomicBool::new(false));
+    let (alpha_url, alpha_writes) = counting_proxy_holding(&alpha_api.url, hold_alpha.clone());
     let (beta_url, beta_writes) = counting_proxy(&beta_api.url);
     let urls = (alpha_url.clone(), beta_url.clone());
     let t = open_workspace_with(cx, dir, move |dir, _| {
@@ -356,6 +369,7 @@ async fn open_beta_row_answering(
         beta_url,
         alpha_writes,
         beta_writes,
+        hold_alpha,
         _apis: (alpha_api, beta_api),
     }
 }
@@ -2000,19 +2014,86 @@ async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppCo
     t.click(cx, "ok");
     t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
         .await;
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
-    cx.update_window(t.window, |_, window, _| {
-        assert_eq!(window.find_all("ok").len(), 1, "the results alone");
-    })
-    .unwrap();
+    // The results are the newest dialog; closing them must leave none, once any exit animation
+    // has ended: a plan left underneath would stay.
     t.click(cx, "ok");
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
-    cx.update_window(t.window, |_, window, cx| {
-        assert!(!confirm::any_open(window, cx), "no plan left underneath");
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").is_empty() && !confirm::any_open(window, cx)
     })
-    .unwrap();
+    .await;
+}
+
+// covers #891: closing the results stops the run at once, not when the dialog's view is dropped
+// after its exit animation: a write that answers meanwhile must not start the next cluster's.
+#[gpui_kit::test]
+async fn closing_the_fleet_results_stops_the_next_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    // Alpha's write is held on its way: close the results, then let it answer.
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+    })
+    .await;
+    t.click(cx, "ok");
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    // Long enough for the run to have started beta's write, had it not been stopped.
+    for _ in 0..20 {
+        cx.executor()
+            .timer(std::time::Duration::from_millis(50))
+            .await;
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        row.beta_writes.load(Ordering::SeqCst),
+        1,
+        "beta had its dry run and no write"
+    );
+}
+
+// covers #891: Close and Escape stop the run in the handler itself. The test keeps the results'
+// view alive, as a dialog's exit animation does, so only that handler can have done it.
+#[gpui_kit::test]
+async fn closing_the_fleet_results_cancels_before_the_view_drops(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    for key in [None, Some("escape")] {
+        let cancel = flint_core::fleet::FleetCancel::new();
+        let view = cx.new(|_| fleet_view::FleetRunView::new(Vec::new(), cancel.clone()));
+        let (stop, content) = (cancel.clone(), view.clone().into());
+        let text = confirm::DialogText {
+            title: "Restarting web on 2 clusters".into(),
+            text: "Results.".into(),
+            ok: "Close".into(),
+            cancel: String::new(),
+            id: "fleet-run-description",
+            default_cancel: false,
+        };
+        cx.update_window(t.window, |_, window, cx| {
+            confirm::open_with_closing(window, cx, text, Some(content), move || stop.cancel())
+        })
+        .unwrap();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+        match key {
+            None => t.click(cx, "ok"),
+            Some(key) => t.press(cx, key),
+        }
+        assert!(cancel.is_cancelled(), "stopped by {key:?}, view still held");
+        drop(view);
+    }
 }
 
 // covers UP-100: the first member's failure stops the run: the next gets its dry run and nothing
