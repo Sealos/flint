@@ -804,7 +804,7 @@ impl FlintMcp {
     }
 
     #[tool(
-        description = "Get one object as YAML. A `# managed_by=` header line names the Argo CD or Flux object that manages it, whose sync may revert a change. managedFields are removed and Secret values redacted. Credentials in messages, annotations and container args and commands are replaced with [REDACTED:<kind>] markers; a first line `# redacted=N` says how many.",
+        description = "Get one object as YAML. A `# managed_by=` header line names the Argo CD or Flux object that manages it, whose sync may revert a change. managedFields are removed and Secret values redacted. Credentials in messages, annotations, environment values, args and commands are replaced with [REDACTED:<kind>] markers; a first line `# redacted=N` says how many.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_resource(&self, Parameters(p): Parameters<GetResourceParams>) -> ToolResult {
@@ -853,7 +853,7 @@ impl FlintMcp {
 #[tool_handler(
     router = self.tool_router,
     name = "flint",
-    instructions = "Read-only access to Kubernetes clusters the user has opted in to in Flint (Expose to AI). Start with list_clusters. Nothing can be created, changed, or deleted. Values of Secret objects are redacted, also when a Secret is nested in another object or held as JSON or YAML in an object field, list cell or event message; pod logs get credential redaction only, and other custom resource fields are shown as stored. Values that look like credentials in pod logs, event messages, list cells, object messages, annotations and container args and commands are replaced with [REDACTED:<kind>] markers, and each result's `redacted` count says how many. Large outputs are cut short with truncated=true."
+    instructions = "Read-only access to Kubernetes clusters the user has opted in to in Flint (Expose to AI). Start with list_clusters. Nothing can be created, changed, or deleted. Values of Secret objects are redacted, also when a Secret is nested in another object or held as JSON or YAML in an object field, list cell or event message; pod logs get credential redaction only, and other custom resource fields are shown as stored. Values that look like credentials in pod logs, event messages, list cells, object messages, annotations, environment values, args and commands are replaced with [REDACTED:<kind>] markers, and each result's `redacted` count says how many. Large outputs are cut short with truncated=true."
 )]
 impl ServerHandler for FlintMcp {
     /// Every call, with its own `CALL` note, within the [`Limits`]: admitted (or refused at
@@ -2505,7 +2505,10 @@ mod tests {
         let instructions = server.get_info().instructions.unwrap_or_default();
         assert!(instructions.contains("[REDACTED:<kind>]"), "{instructions}");
         assert!(instructions.contains("`redacted` count"), "{instructions}");
-        assert!(instructions.contains("container args"), "{instructions}");
+        assert!(
+            instructions.contains("environment values, args and commands"),
+            "{instructions}"
+        );
         let get = server
             .tool_router
             .list_all()
