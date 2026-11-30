@@ -263,9 +263,11 @@ pub struct ResourceList {
     rows_namespaces: Vec<String>,
     /// The selected object, when the rows drawn exist without it: the filters exclude it.
     hidden_selected: Option<Box<str>>,
-    /// The namespace or text filter changed: the next measurement starts the column widths
+    /// The namespace selection or the narrowing (`only`) changed: the next measurement starts the column widths
     /// over, so they fit the rows now shown. Live updates under the same filters only grow them.
     remeasure: bool,
+    /// The last column measurement, reused while only the filter text changes.
+    measured: Option<list_model::MeasuredWidths>,
     /// Rows of the shown snapshot in the selected namespaces (all rows with no filter), which
     /// the count is out of.
     scoped: usize,
@@ -440,6 +442,7 @@ impl ResourceList {
             rows_namespaces: Vec::new(),
             hidden_selected: None,
             remeasure: false,
+            measured: None,
             scoped: 0,
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
@@ -871,6 +874,7 @@ impl ResourceList {
         let job_snapshot = snapshot.clone();
         let only = self.query.only.as_ref().map(|only| only.objects.clone());
         let job_only = only.clone();
+        let job_measured = self.measured.clone();
         let job_problems = self.problems.row_filter(&self.kind, &self.cluster);
         #[cfg(test)]
         let gate = self.compute_gate.clone();
@@ -911,8 +915,16 @@ impl ResourceList {
                     usage.sorted(&rows, role, sort.descending)
                 })
                 .unwrap_or(rows);
-            let measured = list_model::rows_to_measure(&job_snapshot, &namespaces);
-            let mut widths = list_model::measure_columns(&job_snapshot, &measured, unix_now());
+            let (mut widths, measured_now) = list_model::measured_widths(
+                job_measured.as_ref(),
+                &job_snapshot,
+                &namespaces,
+                restart,
+                || {
+                    let measured = list_model::rows_to_measure(&job_snapshot, &namespaces);
+                    list_model::measure_columns(&job_snapshot, &measured, unix_now())
+                },
+            );
             list_usage::fit_widths(&mut widths, &job_columns, &usage);
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
@@ -927,10 +939,11 @@ impl ResourceList {
                 position,
                 usage,
                 awaiting,
+                measured_now,
             )
         });
         self._compute = cx.spawn(async move |this, cx| {
-            let (rows, widths, scoped, uid, position, usage, awaiting) = job.await;
+            let (rows, widths, scoped, uid, position, usage, awaiting, measured_now) = job.await;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -958,6 +971,7 @@ impl ResourceList {
                 list.restoring_filter = false;
                 list.rows_text = job_text;
                 list.rows_namespaces = job_namespaces;
+                list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
                 list.scoped = scoped;
                 list.remember_widths(&columns, &widths, cx);
