@@ -757,6 +757,10 @@ pub(crate) struct KubeconfigReader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadBusy;
 
+/// Nobody wanted a read any more when its turn came, so it did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadUnwanted;
+
 /// The lock of each list of files.
 type ReadTurns = HashMap<Vec<PathBuf>, Arc<Mutex<()>>>;
 
@@ -841,18 +845,26 @@ impl KubeconfigReader {
     /// and a new one starts after it. `None` if that does not finish within the timeout, the
     /// wait included. Files that change during the read are read again within that time; if they
     /// never hold still the result is [inconsistent](FileRead::consistent). A read that finishes
-    /// after that hands its result to `on_late`.
+    /// after that hands its result to `on_late`. If `wanted` says no once its turn has come, the
+    /// read does not start: [`ReadUnwanted`].
     pub(crate) async fn read_fresh(
         &self,
         paths: &[PathBuf],
+        wanted: impl FnOnce() -> bool,
         on_late: impl FnOnce(FileRead) + Clone + Send + 'static,
-    ) -> Option<FileRead> {
+    ) -> Result<Option<FileRead>, ReadUnwanted> {
         let deadline = Instant::now() + self.timeout;
-        let turn = tokio::time::timeout_at(deadline, self.turn(paths).lock_owned())
-            .await
-            .ok()?;
-        let answer = self.start(paths, turn, Some(deadline), on_late.clone())?;
-        answer_by(answer, deadline, on_late).await
+        let Ok(turn) = tokio::time::timeout_at(deadline, self.turn(paths).lock_owned()).await
+        else {
+            return Ok(None);
+        };
+        if !wanted() {
+            return Err(ReadUnwanted);
+        }
+        let Some(answer) = self.start(paths, turn, Some(deadline), on_late.clone()) else {
+            return Ok(None);
+        };
+        Ok(answer_by(answer, deadline, on_late).await)
     }
 
     /// Starts a read on its own thread, which holds `turn` until the files are read. With
@@ -1359,7 +1371,12 @@ mod tests {
 
     async fn fresh_server(paths: &[PathBuf]) -> Option<String> {
         let reader = KubeconfigReader::new(load_then_change, Duration::from_secs(5));
-        let read = reader.read_fresh(paths, |_| {}).await.expect("settled");
+        let read = reader
+            .read_fresh(paths, || true, |_| {})
+            .await
+            .ok()
+            .flatten()
+            .expect("settled");
         read.loaded.context("dev").and_then(|c| c.server.clone())
     }
 
