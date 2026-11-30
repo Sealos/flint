@@ -132,8 +132,8 @@ pub enum PluginProblem {
     /// A token refresh did not finish within [`CONNECT_TIMEOUT`]: it may wait for a login.
     TimedOut,
     /// A run nobody watches (under keep-watching consent) did not finish within
-    /// [`crate::auth_plugin::UNATTENDED_DEADLINE`], its time queued included: it may wait for a
-    /// browser sign-in nobody sees.
+    /// [`crate::keep_watching::BACKGROUND_SIGN_IN_DEADLINE`], its time queued included: it may
+    /// wait for a browser sign-in nobody sees.
     TimedOutUnattended,
     /// It timed out before and may prompt, so it is not run again until `until` (local
     /// `HH:MM`), unless the cluster is selected or retried.
