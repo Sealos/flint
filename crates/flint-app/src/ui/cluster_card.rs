@@ -74,6 +74,8 @@ pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> 
             "horizontalpodautoscalers",
             "Horizontal Pod Autoscalers",
         ),
+        // A custom resource, named as the navigation names it.
+        "scaledobjects" => ("keda.sh", "scaledobjects", "ScaledObjects"),
         _ => return None,
     };
     Some((KindId::new(group, plural), label))
