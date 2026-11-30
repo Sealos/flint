@@ -328,3 +328,34 @@ fn refused_clusters_are_dropped_and_never_run() {
     assert!(!preview.entries()[0].will_run());
     assert_eq!(preview.unresolved(), ["a"]);
 }
+
+// covers #879: a wait is tied to the object and generation its write stored; a write the cluster
+// did not show, or altered, fails the wait instead of taking the first read for its own.
+#[test]
+fn a_wait_needs_the_object_and_generation_its_write_made() {
+    let known = Stored::Generation(3);
+    assert_eq!(written(Some("uid-1"), &known), Ok(("uid-1", 3)));
+    let altered = Stored::Altered("the cluster did not keep the 5 replicas asked for".to_owned());
+    assert_eq!(
+        written(Some("uid-1"), &altered),
+        Err(RolloutFailure::Unread(WriteError::Failed(
+            "the cluster did not keep the 5 replicas asked for".to_owned()
+        )))
+    );
+    assert_eq!(
+        written(Some("uid-1"), &Stored::Superseded),
+        Err(RolloutFailure::Superseded)
+    );
+    for (case, (uid, stored)) in [(None, &known), (Some("uid-1"), &Stored::Unknown)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            matches!(
+                written(uid, stored),
+                Err(RolloutFailure::Unread(WriteError::Failed(_)))
+            ),
+            "case {case}"
+        );
+    }
+}
