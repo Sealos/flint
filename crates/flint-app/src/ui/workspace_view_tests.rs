@@ -229,6 +229,34 @@ async fn a_failed_cluster_offers_one_retry_and_no_dead_controls(cx: &mut TestApp
     assert!(shown(cx, &t, "watch-mode"));
 }
 
+// A long searched path with no spaces is laid out in full inside the sidebar: broken over several
+// lines, not cut at the end and not spilling out.
+#[gpui_kit::test]
+async fn a_long_searched_path_wraps_inside_the_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let long = dir.path().join(
+        "a-very-long-directory-name-with-no-spaces/another-quite-long-directory-name/\
+         and-yet-another-nested-directory/finally-the-missing-kubeconfig-file.yaml",
+    );
+    let base = vec![long];
+    let t = open_workspace_with(cx, dir.path(), move |_, _| base).await;
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        let path = window.find(("searched-path", 0usize)).bounds();
+        let side = window.find("kubeconfig-empty").bounds();
+        assert!(
+            f32::from(path.size.height) > 24.,
+            "the searched path is on one line: {path:?}"
+        );
+        assert!(
+            path.right() <= side.right() + px(1.),
+            "the searched path overflows its column: {path:?} in {side:?}"
+        );
+    })
+    .unwrap();
+}
+
 // covers UP-02: with no contexts at all, the main area says where Flint looked and what to do,
 // not "Select a cluster".
 #[gpui_kit::test]
@@ -240,12 +268,7 @@ async fn no_contexts_explains_where_flint_looked(cx: &mut TestAppContext) {
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("main-no-contexts").is_some());
-            // One line per path, however long: cut, not wrapped mid-name.
-            let path = window.find(("searched-path", 0usize)).bounds();
-            assert!(
-                f32::from(path.size.height) < 20.,
-                "the searched path wraps: {path:?}"
-            );
+            assert!(window.try_find("kubeconfig-open-settings").is_some());
             let env = window.find("kubeconfig-env").bounds();
             assert!(
                 f32::from(env.size.height) < 24.,
