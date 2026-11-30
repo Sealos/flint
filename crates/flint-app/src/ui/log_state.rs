@@ -24,6 +24,7 @@ impl LogView {
             trimmed: self.snapshot.trimmed,
             paused: !ended && (self.snapshot.paused || self.is_paused()),
             follows: self.follows(),
+            range: log_model::range_text(self.range),
             following: self.list.is_following_tail(),
             timestamps: self.timestamps,
             sources: self.format().source,

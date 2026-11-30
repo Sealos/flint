@@ -33,8 +33,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::{
-    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogSearch,
-    LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
+    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogRange,
+    LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -59,9 +59,9 @@ use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
 use super::notice::notice;
 use super::registry::{
-    self, DragSelection, JumpToEnd, NextMatch, PrevMatch, ReconnectLogs, SaveLines, SaveScope,
-    SelectLine, SetLogContext, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
-    ToggleSources, ToggleTimestamps, ToggleWrap,
+    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs, SaveLines,
+    SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly,
+    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -127,6 +127,11 @@ pub struct Note {
 
 pub struct LogView {
     request: LogRequest,
+    /// How far back the session reads. Part of the tab, not of its request: changing it reopens
+    /// the stream in place ([`LogView::set_range`]).
+    range: LogRange,
+    /// The server the session is pinned to, kept to open it again.
+    server: Option<Option<String>>,
     core: CoreHandle,
     /// Dropping the view drops the session, which stops the stream.
     session: LogSession,
@@ -282,7 +287,8 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (session, pump) = Self::open_session(&core, &request, server, cx);
+        let (session, pump) =
+            Self::open_session(&core, &request, LogRange::default(), server.clone(), cx);
         let list = ListState::new(0, ListAlignment::Top, px(LINE_HEIGHT * 20.));
         list.set_follow_mode(FollowMode::Tail);
         // Redraw the toolbar's Jump button when scrolling starts or stops following.
@@ -320,6 +326,8 @@ impl LogView {
         LogView {
             reconnect_blocked: None,
             request,
+            range: LogRange::default(),
+            server,
             core,
             session,
             snapshot: Arc::new(LogSnapshot {
@@ -380,17 +388,19 @@ impl LogView {
     fn open_session(
         core: &CoreHandle,
         request: &LogRequest,
+        range: LogRange,
         server: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) -> (LogSession, Task<()>) {
+        let options = range.apply(request.options());
         let session = match server {
             Some(server) => core.open_logs_at(
                 &request.cluster,
                 server.as_deref(),
                 request.subject.clone(),
-                request.options(),
+                options,
             ),
-            None => core.open_logs(&request.cluster, request.subject.clone(), request.options()),
+            None => core.open_logs(&request.cluster, request.subject.clone(), options),
         };
         let mut updates = session.updates();
         let pump = cx.spawn(async move |this, cx| {
@@ -421,6 +431,53 @@ impl LogView {
     #[cfg(test)]
     pub fn stop_streaming(&mut self) {
         self._pump = Task::ready(());
+    }
+
+    /// Reads `range` instead: the stream is opened again, so the lines shown (which are not the
+    /// range's) go, with their selection and matches, and the new ones come in their place. The
+    /// search, the filters and the pause setting stay; what is paused is the new stream's start,
+    /// so it is resumed.
+    fn set_range(&mut self, range: LogRange, cx: &mut Context<Self>) {
+        if range == self.range {
+            return;
+        }
+        self.range = range;
+        let (session, pump) =
+            Self::open_session(&self.core, &self.request, range, self.server.clone(), cx);
+        // The old session stops with the drop.
+        self.session = session;
+        self._pump = pump;
+        let first = self.session.peek();
+        let old = std::mem::replace(
+            &mut self.snapshot,
+            Arc::new(LogSnapshot {
+                lines: Default::default(),
+                ..(*first).clone()
+            }),
+        );
+        cx.background_spawn(async move { drop(old) }).detach();
+        self.list.reset(0);
+        self.end_selection();
+        self.current_match = None;
+        self.held_anchor = None;
+        self.user_paused = false;
+        self.selection_paused = false;
+        self.sync_pause();
+        // Matches and rows found in the old lines are of no use: both start again.
+        self.filter = None;
+        *self.shown_matches.borrow_mut() = None;
+        self.rows_generation += 1;
+        self.refilter(None, cx);
+        self.requery(cx);
+        self.set_note(
+            Tone::Muted,
+            format!(
+                "{}: the lines shown before are replaced.",
+                log_model::range_text(range)
+            ),
+            cx,
+        );
+        cx.notify();
     }
 
     /// Takes in a newer snapshot of the session: splices the list and keeps the selection on the
@@ -1374,25 +1431,9 @@ impl LogView {
                                 .child(count)
                                 .test_support(),
                         )
-                        .when_some(
-                            self.snapshot.pods.clone(),
-                            |el, pods| {
-                                el.child(
-                                    div()
-                                        .id("log-streams")
-                                        .min_w_0()
-                                        .flex_shrink(1.)
-                                        .truncate()
-                                        .text_color(if pods.failed() > 0 {
-                                            theme.warning
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .child(log_model::streams_text(&pods))
-                                        .test_support(),
-                                )
-                            },
-                        )
+                        .when_some(self.snapshot.pods.clone(), |el, pods| {
+                            el.child(Self::streams_button(&pods, theme))
+                        })
                     })
                     .child(div().flex_1())
                     .child(
@@ -1502,6 +1543,7 @@ impl LogView {
                     .when(has_query && !fit.match_count, |el| {
                         el.children(Self::match_buttons(has_matches))
                     })
+                    .when(fit.toggles, |el| el.child(self.range_button()))
                     .when(fit.toggles, |el| {
                         el.child(
                             Button::new("log-timestamps")
@@ -1645,6 +1687,80 @@ impl LogView {
                     .test_support(),
             )
             .test_support()
+    }
+
+    /// The streams of a workload tab in a few words, opening the list of them: each pod's
+    /// container with its state (and the error of one that failed), the ones that need a look
+    /// first. Choosing one opens that pod's logs in a tab of its own.
+    fn streams_button(pods: &Arc<flint_core::PodSetStatus>, theme: &Theme) -> impl IntoElement {
+        let rows = log_model::stream_rows(pods);
+        let notes = log_model::stream_notes(pods);
+        let color = if pods.failed() > 0 {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        Button::new("log-streams")
+            .xsmall()
+            .ghost()
+            .min_w_0()
+            .flex_shrink(1.)
+            .text_color(color)
+            .label(log_model::streams_text(pods))
+            .tooltip("Each pod's stream, and why one failed")
+            .dropdown_menu(move |menu, window, cx| {
+                menu_record::record(cx, "log-streams", || {
+                    rows.iter()
+                        .map(|row| menu_record::Entry::new(row.entry(), true))
+                        .collect()
+                });
+                let menu = rows.iter().fold(menu, |menu, row| {
+                    menu.item(PopupMenuItem::new(row.entry()).on_click(registry::on_click(
+                        OpenPodLogs {
+                            pod: row.pod.clone(),
+                            container: row.container.clone(),
+                        },
+                    )))
+                });
+                let menu = notes
+                    .iter()
+                    .fold(menu.separator(), |menu, note| menu.label(note.clone()));
+                // Every pod stays reachable in a short window.
+                menu.scrollable(true)
+                    .max_h(log_model::menu_max_height(window.viewport_size().height))
+            })
+    }
+
+    /// How far back the tab reads, opening the menu to choose it. Choosing one opens the stream
+    /// again: the lines shown are replaced by the range's.
+    fn range_button(&self) -> impl IntoElement {
+        let current = self.range;
+        Button::new("log-range")
+            .xsmall()
+            .ghost()
+            .label(log_model::range_text(current))
+            .selected(current != LogRange::default())
+            .tooltip(
+                "How far back to read. Choosing a range opens the stream again and replaces the \
+                 lines shown.",
+            )
+            .dropdown_menu(move |menu, _, cx| {
+                menu_record::record(cx, "log-range", || {
+                    LogRange::PRESETS
+                        .iter()
+                        .map(|&r| {
+                            menu_record::Entry::toggle(log_model::range_text(r), r == current)
+                        })
+                        .collect()
+                });
+                LogRange::PRESETS.iter().fold(menu, |menu, &range| {
+                    menu.item(
+                        PopupMenuItem::new(log_model::range_text(range))
+                            .checked(range == current)
+                            .on_click(registry::on_click(log_model::range_action(range))),
+                    )
+                })
+            })
     }
 
     /// The search's previous and next buttons.

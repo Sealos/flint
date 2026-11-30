@@ -5,15 +5,16 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use flint_core::{LineId, LineSelection};
+use flint_core::{LineId, LineSelection, LogRange};
 use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, ClearSelection, CopyLines, DragSelection, ExtendSelectionDown,
     ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch, NextMatch, OnView,
     PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
-    SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext, ToggleErrorsOnly,
-    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext, SetLogRange,
+    ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -103,6 +104,11 @@ impl LogView {
                         view.refilter(None, cx);
                     }
                     cx.notify();
+                }
+            })
+            .bind::<SetLogRange>(|view, action, _, cx| {
+                if let Ok(range) = Self::check_range(action) {
+                    view.set_range(range, cx);
                 }
             })
             .bind::<FocusSearch>(|view, _, window, cx| {
@@ -348,6 +354,27 @@ impl LogView {
             Err(ActionError::rejected::<SetLogContext>(format!(
                 "context is 0 to {max} lines, not {lines}"
             )))
+        }
+    }
+
+    /// [`SetLogRange`] takes at most one of a line count, a number of seconds and a time, each
+    /// above zero.
+    pub(in crate::ui) fn check_range(action: &SetLogRange) -> Result<LogRange, ActionError> {
+        let reject = |why: &str| Err(ActionError::rejected::<SetLogRange>(why));
+        let range = match (&action.tail, &action.last_seconds, &action.since) {
+            (None, None, None) => LogRange::Buffer,
+            (Some(n), None, None) => LogRange::Tail(i64::from(*n)),
+            (None, Some(s), None) => LogRange::Last(i64::from(*s)),
+            (None, None, Some(time)) => match time.trim().parse() {
+                Ok(at) => LogRange::Since(at),
+                Err(_) => return reject("since is a time like 2024-05-01T12:00:00Z"),
+            },
+            _ => return reject("give one of tail, last_seconds and since"),
+        };
+        if range.is_valid() {
+            Ok(range)
+        } else {
+            reject("tail and last_seconds are above zero")
         }
     }
 

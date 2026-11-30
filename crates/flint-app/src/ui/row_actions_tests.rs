@@ -20,7 +20,7 @@ use gpui_kit::{AppContext as _, DismissEvent, Focusable as _, SharedString, Test
 use serde_json::{Value, json};
 
 use crate::ui::detail::{PENDING_TIMEOUT, TestPodLister};
-use crate::ui::dock::DockTab;
+use crate::ui::dock::{DockTab, TabKey};
 use crate::ui::list::{ListEvent, Remembered, ResourceList, Selected};
 use crate::ui::registry::{self, ActionError};
 use crate::ui::row_menu::{OpenRowMenu, RowMenu};
@@ -2531,5 +2531,68 @@ async fn a_refused_entry_says_why_in_words(cx: &mut TestAppContext) {
     assert_eq!(
         why,
         "Can't open a shell: kind-alpha is not connected: connection refused."
+    );
+}
+
+// covers #268: the streams list of a workload tab opens one pod's logs in a tab of its own, on
+// the workload tab's cluster and namespace; it needs a workload tab shown and a pod and container.
+#[gpui_kit::test]
+async fn a_workload_tab_opens_one_pods_logs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pod_logs = json!({"pod": "web-1", "container": "app"});
+    activate(cx, &t, "kind-alpha").await;
+    assert_eq!(
+        dispatch(cx, &t, "logs::OpenPodLogs", pod_logs.clone()),
+        Err(ActionError::NotAvailable("logs::OpenPodLogs".into())),
+        "no workload tab shown"
+    );
+    dispatch(
+        cx,
+        &t,
+        "logs::OpenSelectorLogs",
+        json!({"namespace": "demo", "selector": "app=web"}),
+    )
+    .unwrap();
+    draw(cx, &t);
+    assert!(matches!(
+        dispatch(
+            cx,
+            &t,
+            "logs::OpenPodLogs",
+            json!({"pod": " ", "container": "app"})
+        ),
+        Err(ActionError::Rejected { .. })
+    ));
+    dispatch(cx, &t, "logs::OpenPodLogs", pod_logs.clone()).unwrap();
+    draw(cx, &t);
+    let shown = t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        let tabs = dock.tab_ids().len();
+        match dock
+            .tab(dock.shown_tab().unwrap())
+            .unwrap()
+            .item(cx)
+            .tab_key()
+        {
+            TabKey::Logs(request) => (tabs, Some(request)),
+            _ => (tabs, None),
+        }
+    });
+    let request = shown.1.expect("a log tab");
+    assert_eq!(shown.0, 2, "the workload's tab, and the pod's");
+    assert_eq!(request.cluster, "kind-alpha");
+    assert_eq!(
+        request.subject,
+        flint_core::LogSubject::Pod(flint_core::LogTarget {
+            namespace: "demo".into(),
+            pod: "web-1".into(),
+            container: Some("app".into()),
+        })
+    );
+    assert_eq!(
+        dispatch(cx, &t, "logs::OpenPodLogs", pod_logs),
+        Err(ActionError::NotAvailable("logs::OpenPodLogs".into())),
+        "a pod's own tab has no pods to open"
     );
 }

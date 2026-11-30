@@ -3128,3 +3128,172 @@ async fn an_empty_filtered_tab_jumps_and_clears_its_selection(cx: &mut TestAppCo
     run(cx, window, "logs::ClearSelection", serde_json::Value::Null);
     view.read_with(cx, |v, _| assert!(v.selection.is_none()));
 }
+
+// covers #268: a workload tab's streams button lists each container with its state, the ones that
+// failed first and with what the error means, and Escape closes it.
+#[gpui_kit::test]
+async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let stream = |pod: &str, state| StreamStatus {
+        source: Arc::new(LineSource::new(pod, "app")),
+        state,
+    };
+    let pods = PodSetStatus {
+        selector: Some("app=web".into()),
+        pods: 3,
+        streams: vec![
+            stream("web-1", LogState::Streaming),
+            stream(
+                "web-2",
+                LogState::Ended {
+                    hop: Default::default(),
+                    error: Some("Forbidden: pods \"web-2\" is forbidden".into()),
+                    pod_deleted: false,
+                },
+            ),
+            stream(
+                "web-3",
+                LogState::Waiting {
+                    wait: flint_core::logs::ContainerWait::NotStarted(Some(
+                        "ImagePullBackOff".into(),
+                    )),
+                },
+            ),
+        ],
+        waiting: 1,
+        capped: 2,
+        max_streams: 32,
+    };
+    let mut lines = Feed::new(10);
+    let mut snapshot = (*lines.streaming()).clone();
+    snapshot.pods = Some(Arc::new(pods));
+    feed(cx, &view, Arc::new(snapshot));
+    draw(cx, window);
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-streams").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| window.click("log-streams", cx))
+        .unwrap();
+    let entries = menu_entries(cx, window);
+    assert_eq!(
+        entries,
+        [
+            "web-2/app · Failed · You don't have permission to read this pod's logs.",
+            "web-3/app · Container hasn't started: ImagePullBackOff",
+            "web-1/app · Streaming",
+            // The separator, then what the containers without a stream wait for.
+            "",
+            "1 container not started yet: read once they start.",
+            "2 containers not read: at most 32 streams are read at once. They start as others end.",
+        ],
+        "the failed one first, with its error"
+    );
+    press(cx, window, "escape");
+}
+
+// covers #265: a range is a choice of the tab: the range menu offers the presets with the current
+// one checked, choosing one replaces the lines shown, and the tab says so.
+#[gpui_kit::test]
+async fn choosing_a_range_replaces_the_lines_and_says_so(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut lines = Feed::new(100);
+    feed(cx, &view, lines.push(0, 30).streaming());
+    draw(cx, window);
+    view.update(cx, |v, cx| v.set_query("line 1".into(), cx));
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    // The errors: lines 4, 9, 14, 19, 24 and 29.
+    until_rows(cx, window, &view, 6).await;
+    assert_eq!(state(cx, &view)["tab"]["range"], "All lines");
+    cx.update_window(window, |_, window, cx| window.click("log-range", cx))
+        .unwrap();
+    assert_eq!(
+        menu_entries(cx, window),
+        [
+            "All lines",
+            "Newest 100 lines",
+            "Newest 1,000 lines",
+            "Last 5 min",
+            "Last 1 h",
+            "Last 24 h",
+        ]
+    );
+    press(cx, window, "escape");
+
+    run(
+        cx,
+        window,
+        "logs::SetLogRange",
+        serde_json::json!({"last_seconds": 3600}),
+    );
+    view.update(cx, |v, _| v.stop_streaming());
+    draw(cx, window);
+    let tab = state(cx, &view)["tab"].clone();
+    assert_eq!(tab["range"], "Last 1 h");
+    assert_eq!(tab["lines"], 0, "the lines shown before are replaced");
+    assert_eq!(tab["search"]["query"], "line 1", "the search stays");
+    assert_eq!(tab["filter"]["errors_only"], true, "so do the filters");
+    view.read_with(cx, |v, _| {
+        assert!(v.selection.is_none() && v.current_match.is_none());
+        assert_eq!(v.list.item_count(), 0);
+        let note = v.note.as_ref().unwrap();
+        assert!(note.text.starts_with("Last 1 h:"), "{note:?}");
+        assert!(note.text.contains("replaced"), "{note:?}");
+    });
+    // The same range again changes nothing; the buffer's returns to the default.
+    run(
+        cx,
+        window,
+        "logs::SetLogRange",
+        serde_json::json!({"last_seconds": 3600}),
+    );
+    run(cx, window, "logs::SetLogRange", serde_json::json!({}));
+    assert_eq!(state(cx, &view)["tab"]["range"], "All lines");
+}
+
+// covers #265: a range takes one of a line count, seconds and a time, each above zero.
+#[test]
+fn a_range_action_is_checked() {
+    use crate::ui::registry::SetLogRange;
+    use flint_core::LogRange;
+
+    let check = |tail, last_seconds, since: Option<&str>| {
+        LogView::check_range(&SetLogRange {
+            tail,
+            last_seconds,
+            since: since.map(str::to_owned),
+        })
+    };
+    assert_eq!(check(None, None, None).unwrap(), LogRange::Buffer);
+    assert_eq!(check(Some(100), None, None).unwrap(), LogRange::Tail(100));
+    assert_eq!(check(None, Some(300), None).unwrap(), LogRange::Last(300));
+    let at = "2024-05-01T12:00:00Z";
+    assert_eq!(
+        check(None, None, Some(at)).unwrap(),
+        LogRange::Since(at.parse().unwrap())
+    );
+    for refused in [
+        check(Some(0), None, None),
+        check(None, Some(0), None),
+        check(Some(1), Some(1), None),
+        check(None, None, Some("yesterday")),
+        check(Some(1), None, Some(at)),
+    ] {
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    // What a menu entry performs is the range it names.
+    for range in LogRange::PRESETS
+        .into_iter()
+        .chain([LogRange::Since(at.parse().unwrap())])
+    {
+        let action = crate::ui::log_model::range_action(range);
+        assert_eq!(LogView::check_range(&action).unwrap(), range);
+    }
+}

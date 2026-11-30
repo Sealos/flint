@@ -46,12 +46,12 @@ use super::super::registry::{
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
     Guards, Hide, HideFromAi, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, NextMatch, NextTab,
     OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs,
-    OpenObject, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName,
-    PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell,
-    RetryConnection, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetNamespaces,
+    OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell,
+    OpenView, PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit,
+    RestartShell, RetryConnection, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines,
+    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop,
+    SelectAllLines, SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine,
+    SelectPrev, SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetNamespaces,
     SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
     SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly,
     ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
@@ -250,6 +250,7 @@ impl Workspace {
         })
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
+        .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
                 let height = f32::from(window.viewport_size().height);
@@ -556,6 +557,10 @@ impl Workspace {
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
+            )
+            .add::<OpenPodLogs>(
+                |ws, cx| ws.shown_workload_logs(cx).is_some() && ws.sessions_open_here(cx),
+                |_, a, _| check_pod_logs(a),
             )
             // The dock's.
             .when::<CloseActiveTab>(|ws, cx| {
@@ -1204,6 +1209,44 @@ impl Workspace {
                 namespace: action.namespace.trim().to_owned(),
                 pods: PodSet::Selector(action.selector.trim().to_owned()),
                 container: None,
+            }),
+            previous: false,
+        };
+        self.open_logs(request, true, window, cx);
+    }
+
+    /// The workload log tab the dock shows, if it is one.
+    fn shown_workload_logs(&self, cx: &App) -> Option<(LogRequest, WorkloadTarget)> {
+        let dock = self.dock.read(cx);
+        let TabKey::Logs(request) = dock.tab(dock.shown_tab()?)?.item(cx).tab_key() else {
+            return None;
+        };
+        match request.subject.clone() {
+            LogSubject::Workload(target) => Some((request, target)),
+            LogSubject::Pod(_) => None,
+        }
+    }
+
+    /// Opens one container's logs of a pod the shown workload tab reads, on that tab's cluster.
+    fn open_pod_logs(&mut self, action: &OpenPodLogs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = check_pod_logs(action) {
+            let why = super::super::detail::reason(&e);
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let Some((tab, workload)) = self.shown_workload_logs(cx) else {
+            self.refuse(
+                refused(Opening::Logs, "the dock shows no workload log tab"),
+                cx,
+            );
+            return;
+        };
+        let request = LogRequest {
+            cluster: tab.cluster,
+            subject: LogSubject::Pod(flint_core::LogTarget {
+                namespace: workload.namespace,
+                pod: action.pod.clone(),
+                container: Some(action.container.clone()),
             }),
             previous: false,
         };
@@ -1888,6 +1931,16 @@ fn shell<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a TerminalView> {
 /// The log tab the dock shows, if it is visible and shows one.
 fn log<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a LogView> {
     ws.dock.read(cx).active_log().map(|l| l.read(cx))
+}
+
+/// [`OpenPodLogs`] names a pod and a container.
+fn check_pod_logs(action: &OpenPodLogs) -> Result<(), ActionError> {
+    if action.pod.trim().is_empty() || action.container.trim().is_empty() {
+        return Err(ActionError::rejected::<OpenPodLogs>(
+            "give the pod and its container",
+        ));
+    }
+    Ok(())
 }
 
 /// [`OpenSelectorLogs`] takes a namespace and a selector that selects something: an empty
