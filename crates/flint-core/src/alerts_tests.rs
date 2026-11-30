@@ -73,6 +73,7 @@ fn render(event: &AlertEvent) -> String {
         AlertSubject::Workload { owner, .. } => owner.name.clone(),
         AlertSubject::Pod { name, .. }
         | AlertSubject::Job { name, .. }
+        | AlertSubject::Scaler { name, .. }
         | AlertSubject::Node { name } => name.clone(),
     };
     match event {

@@ -15,7 +15,7 @@ use flint_core::metrics_trend::TrendStore;
 use flint_core::telemetry::{
     Availability, Telemetry, TelemetrySnapshot, TelemetryTiming, start_for_tests,
 };
-use flint_core::{ProblemKind, ProblemSubject};
+use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
 use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr};
 use k8s_openapi::jiff::Timestamp;
@@ -68,25 +68,26 @@ async fn until(
     waited.unwrap_or_else(|_| panic!("timed out on {what}: {:#?}", feed.latest()))
 }
 
-/// The counts the watched kinds give: failing pods, not-ready nodes, failed jobs and short
-/// workloads, once the feed has read them all.
-fn watched_counts(snapshot: &TelemetrySnapshot) -> Option<[u32; 4]> {
+/// The counts the watched kinds give: failing pods, not-ready nodes, failed jobs, short
+/// workloads and HPAs, once the feed has read them all.
+fn watched_counts(snapshot: &TelemetrySnapshot) -> Option<[u32; 5]> {
     if snapshot.availability != Availability::Checked {
         return None;
     }
-    let mut all = [0; 4];
+    let mut all = [0; 5];
     for (slot, category) in all.iter_mut().zip([
         ProblemCategory::FailingPods,
         ProblemCategory::NotReadyNodes,
         ProblemCategory::FailedJobs,
         ProblemCategory::ShortWorkloads,
+        ProblemCategory::Hpas,
     ]) {
         *slot = snapshot.counts.get(category)?;
     }
     Some(all)
 }
 
-fn plus(base: [u32; 4], extra: [u32; 4]) -> [u32; 4] {
+fn plus(base: [u32; 5], extra: [u32; 5]) -> [u32; 5] {
     std::array::from_fn(|i| base[i] + extra[i])
 }
 
@@ -105,7 +106,7 @@ fn polled_counts(feed: &Telemetry) -> Option<[u32; 2]> {
 /// What a fresh feed reports once every category has been read: the problems and counts of the
 /// watched kinds, and the polled warnings and claims. The fake server's objects change silently,
 /// so each reading is a new feed; the live following of pods is `telemetry.rs`.
-async fn dashboard(server: &FakeApiServer) -> (Arc<TelemetrySnapshot>, [u32; 4], [u32; 2]) {
+async fn dashboard(server: &FakeApiServer) -> (Arc<TelemetrySnapshot>, [u32; 5], [u32; 2]) {
     let mut feed = start(server).await;
     let snapshot = until(&mut feed, "the first full read", |s| {
         watched_counts(s).is_some()
@@ -207,6 +208,20 @@ fn deployment(name: &str, available: i64) -> Value {
     )
 }
 
+/// An HPA from one to five replicas whose condition `condition` changed two hours ago.
+fn hpa(name: &str, min: i64, condition: Value) -> Value {
+    object(
+        "autoscaling/v2",
+        "HorizontalPodAutoscaler",
+        Some("demo"),
+        name,
+        json!({
+        "spec": {"minReplicas": min, "maxReplicas": 5,
+                 "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}},
+        "status": {"currentReplicas": 5, "desiredReplicas": 5, "conditions": [condition]}}),
+    )
+}
+
 fn event(name: &str, kind: &str, minutes: i64) -> Value {
     object(
         "v1",
@@ -237,6 +252,7 @@ fn subject_name(subject: &ProblemSubject) -> String {
         ProblemSubject::Node { name, .. } => format!("node/{name}"),
         ProblemSubject::Job { name, .. } => format!("job/{name}"),
         ProblemSubject::Workload { name, .. } => format!("workload/{name}"),
+        ProblemSubject::Scaler { name, .. } => format!("scaler/{name}"),
     }
 }
 
@@ -251,6 +267,8 @@ fn named(snapshot: &TelemetrySnapshot, kind: ProblemKind) -> Vec<String> {
     names
 }
 
+// covers UP-129: HPAs that cannot scale or sit at their maximum are counted and named, and an HPA
+// turned off or pinned at one size is not.
 // covers UP-65: each count matches what the cluster holds and names exactly those objects, and
 // goes back down once they are fixed or removed.
 #[tokio::test]
@@ -263,6 +281,7 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     let deployments = Gvr::new("apps", "v1", "deployments");
     let events = Gvr::core("events");
     let claims = Gvr::core("persistentvolumeclaims");
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
 
     // One problem of each category, and healthy twins that must not count.
     server.add_pod(failing_pod("crashing", "CrashLoopBackOff"));
@@ -279,10 +298,18 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     server.set_object(&events, event("normal", "Normal", 5));
     server.set_object(&claims, claim("waiting-claim", "Pending"));
     server.set_object(&claims, claim("bound-claim", "Bound"));
+    let at_max = || condition("ScalingLimited", "True", "TooManyReplicas");
+    let no_metrics = condition("ScalingActive", "False", "FailedGetResourceMetric");
+    server.set_object(&hpas, hpa("blind-hpa", 1, no_metrics));
+    server.set_object(&hpas, hpa("full-hpa", 1, at_max()));
+    server.set_object(&hpas, hpa("pinned-hpa", 5, at_max()));
+    let off = condition("ScalingActive", "False", "ScalingDisabled");
+    server.set_object(&hpas, hpa("off-hpa", 1, off));
 
-    // Failing pods, not-ready nodes, failed jobs and short workloads; then warnings and claims.
+    // Failing pods, not-ready nodes, failed jobs, short workloads and HPAs; then warnings and
+    // claims.
     let (snapshot, watched, polled) = dashboard(&server).await;
-    assert_eq!(watched, plus(base, [2, 1, 1, 1]), "{snapshot:#?}");
+    assert_eq!(watched, plus(base, [2, 1, 1, 1, 2]), "{snapshot:#?}");
     assert_eq!(polled, plus2(polled_base, [1, 1]));
     assert_eq!(named(&snapshot, ProblemKind::NodeNotReady), ["node/down"]);
     assert_eq!(named(&snapshot, ProblemKind::JobFailed), ["job/failed-job"]);
@@ -290,6 +317,10 @@ async fn up_65_dashboard_counts_match_the_cluster() {
         named(&snapshot, ProblemKind::WorkloadShort),
         ["workload/short-deploy"]
     );
+    let cannot_scale = ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale);
+    assert_eq!(named(&snapshot, cannot_scale), ["scaler/blind-hpa"]);
+    let at_maximum = ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum);
+    assert_eq!(named(&snapshot, at_maximum), ["scaler/full-hpa"]);
     let crashing = named(&snapshot, ProblemKind::CrashLoop);
     assert!(
         crashing.contains(&"pod/crashing".to_owned()),
@@ -309,6 +340,9 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     server.set_object(&deployments, deployment("short-deploy", 3));
     server.remove_object(&events, Some("demo"), "warned");
     server.remove_object(&claims, Some("demo"), "waiting-claim");
+    server.remove_object(&hpas, Some("demo"), "blind-hpa");
+    let within = condition("ScalingLimited", "False", "DesiredWithinRange");
+    server.set_object(&hpas, hpa("full-hpa", 1, within));
     let (snapshot, watched, polled) = dashboard(&server).await;
     assert_eq!(watched, base, "{snapshot:#?}");
     assert_eq!(polled, polled_base);

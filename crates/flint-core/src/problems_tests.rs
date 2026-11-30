@@ -2157,3 +2157,257 @@ fn a_container_problem_is_reported_instead_of_pending() {
     );
     assert_eq!(pending_kinds(&classifier(), &pod), [ProblemKind::ImagePull]);
 }
+
+fn hpa(min: Option<i32>, max: i32, conditions: Value) -> HorizontalPodAutoscaler {
+    serde_json::from_value(json!({
+        "metadata": {"name": "web", "namespace": "ns", "uid": "hpa-uid",
+                     "creationTimestamp": ago(60)},
+        "spec": {"minReplicas": min, "maxReplicas": max,
+                 "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+        "status": {"desiredReplicas": max, "conditions": conditions},
+    }))
+    .unwrap()
+}
+
+/// A condition `minutes` after its last transition.
+fn hpa_condition(type_: &str, status: &str, reason: &str, minutes: i64) -> Value {
+    json!({"type": type_, "status": status, "reason": reason, "lastTransitionTime": ago(minutes)})
+}
+
+/// The conditions of an HPA that can scale and is within its range.
+fn healthy_hpa_conditions() -> Vec<Value> {
+    vec![
+        hpa_condition("AbleToScale", "True", "ReadyForNewScale", 60),
+        hpa_condition("ScalingActive", "True", "ValidMetricFound", 60),
+        hpa_condition("ScalingLimited", "False", "DesiredWithinRange", 60),
+    ]
+}
+
+/// The healthy conditions with `condition` in place of the one of its type.
+fn hpa_with(condition: Value) -> Value {
+    let mut conditions = healthy_hpa_conditions();
+    for existing in &mut conditions {
+        if existing["type"] == condition["type"] {
+            *existing = condition.clone();
+        }
+    }
+    Value::Array(conditions)
+}
+
+fn hpa_problem(classifier: &Classifier, hpa: &HorizontalPodAutoscaler) -> Option<ProblemKind> {
+    classifier.hpa(hpa).map(|problem| problem.kind())
+}
+
+const HPA_CANNOT_SCALE: ProblemKind = ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale);
+const HPA_AT_MAXIMUM: ProblemKind = ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum);
+
+#[test]
+fn an_hpa_that_cannot_scale_is_a_problem_past_its_grace() {
+    use ProblemReason as R;
+    let cases = [
+        ("AbleToScale", "FailedGetScale", Some(R::FailedGetScale)),
+        (
+            "AbleToScale",
+            "FailedUpdateScale",
+            Some(R::FailedUpdateScale),
+        ),
+        (
+            "ScalingActive",
+            "FailedGetResourceMetric",
+            Some(R::FailedGetResourceMetric),
+        ),
+        (
+            "ScalingActive",
+            "FailedGetExternalMetric",
+            Some(R::FailedGetExternalMetric),
+        ),
+        ("ScalingActive", "InvalidSelector", Some(R::InvalidSelector)),
+        ("ScalingActive", "SomethingNew", None),
+    ];
+    for (type_, reason, expected) in cases {
+        let stuck = hpa(
+            Some(1),
+            5,
+            hpa_with(hpa_condition(type_, "False", reason, 3)),
+        );
+        let problem = classifier().hpa(&stuck).expect(reason);
+        assert_eq!(problem.kind(), HPA_CANNOT_SCALE, "{reason}");
+        assert_eq!(problem.reason, expected, "{reason}");
+        assert_eq!(problem.severity(), ProblemSeverity::Warning);
+        assert_eq!(problem.since.unwrap().to_string(), ago(3));
+        assert_eq!(
+            problem.id.subject,
+            ProblemSubject::Scaler {
+                scaler: Scaler::Hpa,
+                namespace: "ns".into(),
+                name: "web".into(),
+                uid: Some("hpa-uid".into()),
+            }
+        );
+        assert!(problem.owner.is_none() && problem.owner_known);
+
+        let fresh = hpa(
+            Some(1),
+            5,
+            hpa_with(hpa_condition(type_, "False", reason, 1)),
+        );
+        assert_eq!(
+            hpa_problem(&classifier(), &fresh),
+            None,
+            "{reason} within grace"
+        );
+    }
+    let update = hpa_with(hpa_condition(
+        "AbleToScale",
+        "False",
+        "FailedUpdateScale",
+        3,
+    ));
+    assert_eq!(
+        classifier()
+            .hpa(&hpa(Some(1), 5, update))
+            .unwrap()
+            .summary(),
+        "Autoscaler cannot change its target's replicas"
+    );
+}
+
+#[test]
+fn an_hpa_turned_off_by_a_target_at_zero_is_not_a_problem() {
+    let disabled = hpa_with(hpa_condition(
+        "ScalingActive",
+        "False",
+        "ScalingDisabled",
+        600,
+    ));
+    assert_eq!(hpa_problem(&classifier(), &hpa(Some(1), 5, disabled)), None);
+    // Turned off, it is not at its maximum either, whatever it said before.
+    let mut conditions = healthy_hpa_conditions();
+    conditions[1] = hpa_condition("ScalingActive", "False", "ScalingDisabled", 600);
+    conditions[2] = hpa_condition("ScalingLimited", "True", "TooManyReplicas", 600);
+    assert_eq!(
+        hpa_problem(&classifier(), &hpa(Some(1), 5, Value::Array(conditions))),
+        None
+    );
+}
+
+#[test]
+fn an_hpa_at_its_maximum_is_a_problem_only_past_the_at_limit_wait() {
+    let limited = |minutes| {
+        hpa(
+            Some(2),
+            10,
+            hpa_with(hpa_condition(
+                "ScalingLimited",
+                "True",
+                "TooManyReplicas",
+                minutes,
+            )),
+        )
+    };
+    assert_eq!(hpa_problem(&classifier(), &limited(14)), None);
+    let problem = classifier().hpa(&limited(16)).unwrap();
+    assert_eq!(problem.kind(), HPA_AT_MAXIMUM);
+    assert_eq!(problem.reason, Some(ProblemReason::TooManyReplicas));
+    assert_eq!(problem.severity(), ProblemSeverity::Warning);
+    assert_eq!(problem.since.unwrap().to_string(), ago(16));
+
+    // The wait is adjustable.
+    let short = classifier().with_at_limit_after(5 * 60);
+    assert_eq!(hpa_problem(&short, &limited(6)), Some(HPA_AT_MAXIMUM));
+    let long = classifier().with_waits(ProblemWaits {
+        pending_after: 300,
+        at_limit_after: 3600,
+    });
+    assert_eq!(hpa_problem(&long, &limited(16)), None);
+
+    // At its minimum, or within its range, is not at its maximum.
+    let at_minimum = hpa(
+        Some(2),
+        10,
+        hpa_with(hpa_condition(
+            "ScalingLimited",
+            "True",
+            "TooFewReplicas",
+            600,
+        )),
+    );
+    assert_eq!(hpa_problem(&classifier(), &at_minimum), None);
+    let within = hpa(Some(2), 10, Value::Array(healthy_hpa_conditions()));
+    assert_eq!(hpa_problem(&classifier(), &within), None);
+}
+
+#[test]
+fn an_hpa_whose_minimum_equals_its_maximum_is_never_at_its_maximum() {
+    let pinned = |min| {
+        hpa(
+            min,
+            3,
+            hpa_with(hpa_condition(
+                "ScalingLimited",
+                "True",
+                "TooManyReplicas",
+                600,
+            )),
+        )
+    };
+    assert_eq!(hpa_problem(&classifier(), &pinned(Some(3))), None);
+    assert_eq!(
+        hpa_problem(&classifier(), &pinned(Some(2))),
+        Some(HPA_AT_MAXIMUM)
+    );
+    // With no minimum set, the API's default of one applies.
+    let one = hpa(
+        None,
+        1,
+        hpa_with(hpa_condition(
+            "ScalingLimited",
+            "True",
+            "TooManyReplicas",
+            600,
+        )),
+    );
+    assert_eq!(hpa_problem(&classifier(), &one), None);
+
+    // It can still be unable to scale.
+    let mut conditions = healthy_hpa_conditions();
+    conditions[1] = hpa_condition("ScalingActive", "False", "FailedGetResourceMetric", 10);
+    conditions[2] = hpa_condition("ScalingLimited", "True", "TooManyReplicas", 600);
+    let stuck = hpa(Some(3), 3, Value::Array(conditions));
+    assert_eq!(hpa_problem(&classifier(), &stuck), Some(HPA_CANNOT_SCALE));
+}
+
+#[test]
+fn an_hpa_has_at_most_one_problem_and_none_while_deleting_or_unread() {
+    let mut conditions = healthy_hpa_conditions();
+    conditions[0] = hpa_condition("AbleToScale", "False", "FailedGetScale", 10);
+    conditions[2] = hpa_condition("ScalingLimited", "True", "TooManyReplicas", 600);
+    let both = hpa(Some(1), 5, Value::Array(conditions));
+    assert_eq!(hpa_problem(&classifier(), &both), Some(HPA_CANNOT_SCALE));
+
+    let mut deleting = both.clone();
+    deleting.metadata.deletion_timestamp = Some(Time(now()));
+    assert_eq!(hpa_problem(&classifier(), &deleting), None);
+
+    let mut unread = both;
+    unread.status = None;
+    assert_eq!(hpa_problem(&classifier(), &unread), None);
+}
+
+#[test]
+fn a_stuck_hpa_without_a_transition_time_is_judged_by_its_age() {
+    let stuck = |created: i64| {
+        let mut hpa = hpa(
+            Some(1),
+            5,
+            json!([{"type": "ScalingActive", "status": "False", "reason": "FailedGetPodsMetric"}]),
+        );
+        hpa.metadata.creation_timestamp = Some(Time(ago(created).parse().unwrap()));
+        hpa
+    };
+    assert_eq!(hpa_problem(&classifier(), &stuck(1)), None);
+    assert_eq!(
+        hpa_problem(&classifier(), &stuck(3)),
+        Some(HPA_CANNOT_SCALE)
+    );
+}

@@ -708,3 +708,105 @@ async fn turning_problems_on_closes_a_row_it_hides(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+/// An HPA from one to five replicas, in `demo`, whose `condition` changed two hours before the
+/// fixtures' "now".
+fn hpa_object(name: &str, condition: (&str, &str, &str)) -> serde_json::Value {
+    let (type_, status, reason) = condition;
+    let since = Timestamp::from_second(flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS - 7200)
+        .unwrap()
+        .to_string();
+    serde_json::json!({
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": name, "namespace": "demo", "uid": format!("uid-{name}"),
+                     "creationTimestamp": since},
+        "spec": {"minReplicas": 1, "maxReplicas": 5,
+                 "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}},
+        "status": {"currentReplicas": 5, "desiredReplicas": 5, "conditions": [
+            {"type": type_, "status": status, "reason": reason, "lastTransitionTime": since}]},
+    })
+}
+
+// covers UP-129: on the fake API an HPA at its maximum gets the navigation badge, the Problems
+// toggle keeps only it, and the overview counts it; a healthy one is none of these.
+#[gpui_kit::test]
+async fn an_hpa_at_its_maximum_is_badged_filtered_and_counted(cx: &mut TestAppContext) {
+    use flint_core::dashboard::ProblemCategory;
+
+    cx.executor().allow_parking();
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let hpas = flint_e2e::fake_api::Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    let at_max = ("ScalingLimited", "True", "TooManyReplicas");
+    server.set_object(&hpas, hpa_object("full-hpa", at_max));
+    let fine = ("ScalingLimited", "False", "DesiredWithinRange");
+    server.set_object(&hpas, hpa_object("fine-hpa", fine));
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+        .await;
+
+    let kind = KindId::new("autoscaling", "horizontalpodautoscalers");
+    let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
+    let badged = kind.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        nav.read(cx)
+            .problem_badge(&badged)
+            .is_some_and(|badge| badge.text == "1")
+    })
+    .await;
+
+    t.dispatch(
+        cx,
+        "workspace::OpenView",
+        serde_json::json!({ "kind": "horizontalpodautoscalers" }),
+    )
+    .unwrap();
+    let list = t.list(cx).expect("a list is open");
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched.read(cx).view_state().rows.len() == 2
+    })
+    .await;
+    t.dispatch(
+        cx,
+        "resource_list::ToggleProblemsOnly",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = watched.read(cx).view_state();
+        view.problems_only && view.banners.is_empty() && view.rows.len() == 1
+    })
+    .await;
+    let names: Vec<String> = list.read_with(cx, |list, _| {
+        list.view_state().rows.into_iter().map(|r| r.name).collect()
+    });
+    assert_eq!(names, ["full-hpa"]);
+
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let dashboard = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .expect("the overview is open");
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let tiles = &dashboard.read(cx).model().tiles;
+        tiles
+            .iter()
+            .any(|tile| tile.category == ProblemCategory::Hpas && tile.count == Some(1))
+    })
+    .await;
+    assert!(server.writes().is_empty());
+}

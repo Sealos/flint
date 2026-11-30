@@ -1030,3 +1030,55 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
         "the set stayed open"
     );
 }
+
+// covers UP-129: an HPA that cannot scale on a cluster kept watching raises an alert naming it,
+// after the cluster's first check took its baseline.
+#[gpui_kit::test]
+async fn an_hpa_that_cannot_scale_raises_an_alert(cx: &mut TestAppContext) {
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&server, "b", Some("demo"))]).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\n\
+             server = \"{}\"\n",
+            server.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let notifier = Arc::clone(&sender);
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
+    pass_until(cx, &center, "b is checked", |center| {
+        center.tracker.checked.contains("b")
+    });
+
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    server.set_object(
+        &hpas,
+        serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "blind-hpa", "namespace": "demo", "uid": "hpa-1",
+                         "resourceVersion": "1"},
+            "spec": {"minReplicas": 1, "maxReplicas": 5,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+            "status": {"desiredReplicas": 1, "conditions": [{
+                "type": "ScalingActive", "status": "False",
+                "reason": "FailedGetResourceMetric",
+                "lastTransitionTime": "2020-01-01T00:00:00Z"}]},
+        }),
+    );
+    server.send_watch(&hpas, WatchStep::Expired);
+    pass_until(cx, &center, "b raises an alert", |center| {
+        center
+            .tracker
+            .recent()
+            .any(|r| &*r.notification.cluster == "b" && r.notification.body.contains("blind-hpa"))
+    });
+    assert!(server.writes().is_empty(), "{:?}", server.writes());
+}

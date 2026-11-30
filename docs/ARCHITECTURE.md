@@ -335,7 +335,7 @@ Two modes, set globally with an optional per-cluster override ([ADR-0008](./adr/
   watched. Moving between lists is instant.
 - **On view:** Flint watches a kind only while a list or detail view for it is open. Uses less memory on very large
   clusters, but a list may need a moment to load when you open it. Problem detection still runs (#715): the
-  telemetry feed, with its seven kinds and per-kind caps, runs while the cluster is connected as the selected cluster
+  telemetry feed, with its eight kinds and per-kind caps, runs while the cluster is connected as the selected cluster
   or an open set member, overview open or not. It follows that connection and never makes one: a member whose
   sign-in runs a program has a feed in the background only with keep-watching consent.
 

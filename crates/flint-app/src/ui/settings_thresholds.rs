@@ -227,6 +227,7 @@ pub fn metric_label(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::RestartsLastHour => "Restarts",
         ThresholdMetric::WarningEventsLastHour => "Warning events",
         ThresholdMetric::PendingPodSeconds => "Pending pods",
+        ThresholdMetric::AtLimitSeconds => "Autoscalers at limit",
         ThresholdMetric::HistoryHours => "History",
     }
 }
@@ -240,6 +241,7 @@ fn metric_unit(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::RestartsLastHour => "restarts in the last hour",
         ThresholdMetric::WarningEventsLastHour => "Warning events in the last hour",
         ThresholdMetric::PendingPodSeconds => "seconds Pending",
+        ThresholdMetric::AtLimitSeconds => "seconds an HPA stays at its maximum",
         ThresholdMetric::HistoryHours => "hours of CPU and memory history: 1, 3, 6, 12 or 24",
     }
 }
@@ -252,6 +254,7 @@ fn metric_heading(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::RestartsLastHour => "Restarts/h",
         ThresholdMetric::WarningEventsLastHour => "Warnings/h",
         ThresholdMetric::PendingPodSeconds => "Pending s",
+        ThresholdMetric::AtLimitSeconds => "At limit s",
         ThresholdMetric::HistoryHours => "History h",
     }
 }
@@ -1209,16 +1212,16 @@ mod unit_tests {
             rows: 2,
             candidates: Some(3),
         });
-        assert_eq!(stops.len(), 2 * 9 + 1 + 3);
+        assert_eq!(stops.len(), 2 * 10 + 1 + 3);
         assert_eq!(
             stops[0],
             ThresholdStop::Cell(0, ThresholdMetric::CpuPercent)
         );
         assert_eq!(
-            stops[9],
+            stops[10],
             ThresholdStop::Cell(1, ThresholdMetric::CpuPercent)
         );
-        assert_eq!(stops[18], ThresholdStop::Add);
+        assert_eq!(stops[20], ThresholdStop::Add);
         assert_eq!(global_stops().len(), ThresholdMetric::ALL.len());
         let ids: std::collections::BTreeSet<_> = stops.iter().map(|s| s.id()).collect();
         assert_eq!(ids.len(), stops.len(), "ids are unique");

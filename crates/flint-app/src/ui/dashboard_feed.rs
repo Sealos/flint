@@ -16,7 +16,7 @@ use flint_core::dashboard::{
     count_recent_warnings,
 };
 use flint_core::metrics_trend::TrendStore;
-use flint_core::problems::{Problem, ProblemSubject, WorkloadKind};
+use flint_core::problems::{Problem, ProblemSubject, Scaler, WorkloadKind};
 use flint_core::telemetry::{
     Availability, ClusterTelemetry, Inventory, KindCheck, MetricsCheck, SideRead,
     TelemetrySnapshot, UsageRead, VersionCheck, WatchedKind,
@@ -652,6 +652,7 @@ pub(in crate::ui) fn lists_of(
     let mut deployments = CountedObjects::default();
     let mut stateful_sets = CountedObjects::default();
     let mut daemon_sets = CountedObjects::default();
+    let mut scalers = Scaler::ALL.map(|_| CountedObjects::default());
     for problem in problems {
         match &problem.id.subject {
             ProblemSubject::Container {
@@ -684,6 +685,15 @@ pub(in crate::ui) fn lists_of(
                 };
                 set.insert(Some(namespace), name, uid.as_deref());
             }
+            ProblemSubject::Scaler {
+                scaler,
+                namespace,
+                name,
+                uid,
+            } => {
+                let namespace = Some(namespace.as_str()).filter(|n| !n.is_empty());
+                scalers[*scaler as usize].insert(namespace, name, uid.as_deref());
+            }
         }
     }
     let short = short_lists(
@@ -692,7 +702,7 @@ pub(in crate::ui) fn lists_of(
         daemon_sets,
         counts.get(ProblemCategory::ShortWorkloads),
     );
-    ProblemLists::from([
+    let mut lists = ProblemLists::from([
         (
             ProblemCategory::FailingPods,
             vec![list("pods", "failing pods", pods)],
@@ -714,7 +724,20 @@ pub(in crate::ui) fn lists_of(
             vec![list("jobs", "failed jobs", jobs)],
         ),
         (ProblemCategory::ShortWorkloads, short),
-    ])
+    ]);
+    for (scaler, objects) in Scaler::ALL.into_iter().zip(scalers) {
+        let label = scaler_list_label(scaler);
+        let category = ProblemCategory::of_scaler(scaler);
+        lists.insert(category, vec![list(scaler.resource(), label, objects)]);
+    }
+    lists
+}
+
+/// What the list an autoscaler's count opens is filtered to.
+const fn scaler_list_label(scaler: Scaler) -> &'static str {
+    match scaler {
+        Scaler::Hpa => "HPAs that cannot scale or sit at their maximum",
+    }
 }
 
 /// One list per kind the short-workloads tile counts.
