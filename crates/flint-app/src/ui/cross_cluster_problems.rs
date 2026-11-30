@@ -3,9 +3,10 @@
 // module-tests: cross_cluster_problems_tests.rs
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use flint_core::problem_list::{self, ClusterInput};
-use flint_core::problems::{ProblemKind, ProblemReason, ProblemSeverity};
+use flint_core::problems::{ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Theme, h_flex, v_flex};
@@ -13,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 
+use super::super::focus::AfterMove;
 use super::super::registry::{self, OpenCrossClusterProblem, OpenObject};
 use super::FeedId;
 use super::cleaned;
@@ -34,6 +36,11 @@ struct Row {
     cluster: String,
     object: String,
     kind: ProblemKind,
+    /// The container a row of a bare pod is about: two of one pod are two rows.
+    container: Option<String>,
+    /// The row's focus and where it scrolls to, so the keyboard can bring it into view. Set by
+    /// [`CrossClusterProblems::with_focus`].
+    handle: Option<FocusHandle>,
     severity: ProblemSeverity,
     summary: &'static str,
     reason: Option<&'static str>,
@@ -48,6 +55,7 @@ impl Row {
             server: (!card.server.is_empty()).then(|| card.server.clone()),
         };
         let (kind, _, namespace, name) = subject_parts(&row.subject);
+        let grouped = row.owner.is_some() && row.count > 1;
         let (object, open) = match row.owner {
             Some(owner) if row.count > 1 => {
                 let qualifier = if owner.group.is_empty() {
@@ -71,6 +79,11 @@ impl Row {
             object,
             open,
             kind: row.kind,
+            container: match (&row.subject, grouped) {
+                (ProblemSubject::Container { container, .. }, false) => Some(container.clone()),
+                _ => None,
+            },
+            handle: None,
             feed: card.feed.clone(),
             severity: row.severity,
             summary: row.summary,
@@ -138,6 +151,30 @@ impl CrossClusterProblems {
         }
     }
 
+    /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
+    /// keeps its focus across refreshes.
+    pub fn with_focus(mut self, previous: &Self, cx: &mut App) -> Self {
+        let old: HashMap<_, _> = previous
+            .rows
+            .iter()
+            .filter_map(|row| Some((row.id(), row.handle.clone()?)))
+            .collect();
+        for row in &mut self.rows {
+            row.handle = Some(
+                old.get(&row.id())
+                    .cloned()
+                    .unwrap_or_else(|| cx.focus_handle()),
+            );
+        }
+        self
+    }
+
+    /// Whether a row of `previous` is gone from this list.
+    pub fn dropped_a_row_of(&self, previous: &Self) -> bool {
+        let now: std::collections::HashSet<_> = self.rows.iter().map(Row::id).collect();
+        previous.rows.iter().any(|row| !now.contains(&row.id()))
+    }
+
     /// The element id of the `index`th row, for tests.
     #[cfg(test)]
     fn row_id(&self, index: usize) -> String {
@@ -181,8 +218,38 @@ impl CrossClusterProblems {
         })
     }
 
+    /// `scroll` is the one of the view that scrolls these rows: a row focused by the keyboard is
+    /// scrolled into view in it.
     pub fn render(&self, focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
-        v_flex()
+        self.render_scrolling(focus, &ScrollHandle::new(), theme).0
+    }
+
+    /// The list, and what scrolls the row that has focus into view in `scroll`, for the view
+    /// to run after Up and Down: they move focus without scrolling.
+    pub fn render_scrolling(
+        &self,
+        focus: &FocusHandle,
+        scroll: &ScrollHandle,
+        theme: &Theme,
+    ) -> (AnyElement, AfterMove) {
+        let mut reveal = Vec::new();
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let anchor = ScrollAnchor::for_handle(scroll.clone());
+                reveal.extend(row.handle.clone().map(|handle| (handle, anchor.clone())));
+                row.render(focus, theme, anchor)
+            })
+            .collect();
+        let reveal: AfterMove = Rc::new(move |window, cx| {
+            for (handle, anchor) in &reveal {
+                if handle.contains_focused(window, cx) {
+                    anchor.scroll_to(window, cx);
+                }
+            }
+        });
+        let list = v_flex()
             .id("cross-cluster-problems")
             .w_full()
             .min_w_0()
@@ -206,8 +273,10 @@ impl CrossClusterProblems {
                     theme.warning,
                 ))
             })
-            .children(self.rows.iter().map(|row| row.render(focus, theme)))
+            .children(rows)
             .test_support()
+            .into_any_element();
+        (list, reveal)
     }
 }
 
@@ -226,25 +295,37 @@ impl Row {
     /// with the same problem when the list refreshes and never passes to the next one.
     fn id(&self) -> String {
         let open = &self.open;
-        format!(
-            "cross-cluster-problem-{}-{:?}-{}-{}-{}",
+        let kind = format!("{:?}", self.kind);
+        // Each field after its length, so no two rows share an id whatever the names hold.
+        let fields = [
             open.cluster.as_deref().unwrap_or_default(),
-            self.kind,
-            open.kind,
+            &kind,
+            &open.kind,
             open.namespace.as_deref().unwrap_or_default(),
-            open.name,
-        )
+            &open.name,
+            self.container.as_deref().unwrap_or_default(),
+        ];
+        let mut id = String::from("cross-cluster-problem");
+        for field in fields {
+            id.push_str(&format!("-{}:{field}", field.len()));
+        }
+        id
     }
 }
 
 impl Row {
-    fn render(&self, focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
+    fn render(&self, focus: &FocusHandle, theme: &Theme, anchor: ScrollAnchor) -> impl IntoElement {
         let details = self.details();
         let color = match self.severity {
             ProblemSeverity::Critical => theme.danger,
             ProblemSeverity::Warning => theme.warning,
         };
-        Button::new(self.id())
+        let id = self.id();
+        let mut button = Button::new(id.clone());
+        if let Some(handle) = &self.handle {
+            button = button.track_focus(handle);
+        }
+        let button = button
             .accessibility_label(format!(
                 "Open {} on {}. {details}",
                 self.object, self.cluster
@@ -276,7 +357,12 @@ impl Row {
                     object: self.open.clone(),
                     feed: self.feed.clone(),
                 },
-            ))
+            ));
+        div()
+            .id(format!("{id}-row"))
+            .w_full()
+            .anchor_scroll(Some(anchor))
+            .child(button)
     }
 }
 

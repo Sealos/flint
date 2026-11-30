@@ -90,6 +90,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home.navigated();
         if !self.sets.is_open() {
             return;
         }

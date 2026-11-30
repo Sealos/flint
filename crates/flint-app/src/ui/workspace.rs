@@ -2959,6 +2959,7 @@ impl Workspace {
 
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.navigated();
         // A key reaches this without the registry's guard.
         if self.main_panes(cx) != MainPanes::DetailAlone {
             cx.propagate();
@@ -4183,7 +4184,7 @@ impl Render for Workspace {
         self.sync_namespace_picker_with_dialog(window, cx);
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
-        self.home_follow_main(cx);
+        self.home_follow_main(window, cx);
         self.follow_threshold_rows(cx);
         self.close_orphaned_threshold_entry(window, cx);
         self.sync_settings_fields(window, cx);

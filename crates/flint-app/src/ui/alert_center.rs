@@ -183,6 +183,9 @@ fn refusal_text(refused: ActivationRefused, label: &str) -> String {
         ActivationRefused::Changed => {
             format!("\"{label}\" changed since this alert was raised, so it was not opened.")
         }
+        ActivationRefused::Disconnected => {
+            format!("\"{label}\" was disconnected, so it was not opened.")
+        }
         ActivationRefused::Paused => {
             format!(
                 "\"{label}\" is paused until its kubeconfig is confirmed, so it was not opened."

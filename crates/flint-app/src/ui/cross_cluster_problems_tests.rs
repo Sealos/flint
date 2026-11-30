@@ -331,3 +331,39 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
         "No problems found in available data."
     );
 }
+
+fn crash_of(namespace: &str, pod: &str, container: &str) -> Problem {
+    let mut problem = crash("east", pod, 100, None);
+    problem.id.subject = ProblemSubject::Container {
+        namespace: namespace.into(),
+        pod: pod.into(),
+        pod_uid: None,
+        container: container.into(),
+    };
+    problem
+}
+
+// covers UP-128
+#[test]
+fn row_ids_stay_apart_whatever_the_names_hold() {
+    let east = card(
+        "east",
+        vec![
+            crash_of("team-a", "web", "app"),
+            crash_of("team", "a-web", "app"),
+            crash_of("ops", "web-api", "app"),
+            crash_of("ops-web", "api", "app"),
+            crash_of("demo", "bare", "app"),
+            crash_of("demo", "bare", "sidecar"),
+        ],
+        vec![],
+    );
+    let list = CrossClusterProblems::build([("east", Some(&east))], at(180));
+    let ids: std::collections::HashSet<_> = list
+        .view_state()
+        .rows
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids.len(), 6, "{ids:?}");
+}

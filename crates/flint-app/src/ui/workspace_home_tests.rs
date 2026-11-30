@@ -10,7 +10,7 @@ use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
 use crate::ui::registry;
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
+use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, serve_pods};
 use crate::ui::view_state::{AppState, HomeCardState, HomeRowState, Main};
 
 fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
@@ -414,42 +414,63 @@ async fn the_selected_clusters_card_offers_no_sign_in(cx: &mut TestAppContext) {
     assert!(!offers_sign_in(cx, &t, "kind-beta"));
 }
 
-/// A click on a problem of `cluster`, waiting for it as the click leaves it.
-fn pend(
-    cx: &mut TestAppContext,
-    t: &TestWorkspace,
-    cluster: &str,
-) -> super::home_entry::PendingProblem {
-    t.workspace.update(cx, |ws, cx| {
-        let summary = ws.cluster_summary(cluster, cx).expect("cluster is listed");
-        let (server, slot) = (summary.info.server.clone(), summary.slot_binding());
-        ws.home.problem_clicks += 1;
-        super::home_entry::PendingProblem {
-            object: crate::ui::registry::OpenObject {
+fn begin(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            let summary = ws.cluster_summary(cluster, cx).expect("cluster is listed");
+            let (pin, slot, server) = (
+                summary.read_pin(),
+                summary.slot_binding(),
+                summary.info.server.clone(),
+            );
+            let object = crate::ui::registry::OpenObject {
                 kind: "pods".into(),
                 namespace: Some("demo".into()),
                 name: "web".into(),
                 cluster: Some(cluster.to_owned()),
                 server,
-            },
-            slot,
-            click: ws.home.problem_clicks,
-            set: None,
-        }
+            };
+            ws.begin_problem(object, slot, pin, window, cx);
+        });
     })
+    .unwrap();
 }
 
-// A later pick in the sidebar wins over a problem click whose activation is still out: the
-// core reads the two apart, so the pick is asked again once the activation is answered.
+async fn settled(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).home.activations_out == 0
+    })
+    .await;
+    cx.run_until_parked();
+}
+
+async fn select(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &'static str) {
+    dispatch(
+        cx,
+        t,
+        "workspace::SelectCluster",
+        json!({"cluster": cluster}),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.as_deref() == Some(cluster)
+    })
+    .await;
+}
+
+fn active(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.model
+        .read_with(cx, |m, _| m.active_cluster().map(|c| c.info.name.clone()))
+}
+
+// A pick made after a problem click wins: the core reads the click's activation apart from the
+// pick, so the pick is asked again once the activation is answered.
 #[gpui_kit::test]
-async fn a_pick_after_a_problem_click_is_asked_again_after_its_activation(cx: &mut TestAppContext) {
+async fn a_pick_after_a_problem_click_wins(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    let pending = pend(cx, &t, "kind-beta");
-    t.workspace.update(cx, |ws, _| {
-        ws.home.opening_problem = Some(pending);
-        ws.home.activations_out = 1;
-    });
+    begin(cx, &t, "kind-beta");
     dispatch(
         cx,
         &t,
@@ -460,16 +481,45 @@ async fn a_pick_after_a_problem_click_is_asked_again_after_its_activation(cx: &m
         assert!(ws.home.opening_problem.is_none());
         assert_eq!(ws.home.reselect.as_deref(), Some("kind-alpha"));
     });
-    // No activation out: nothing to ask again.
-    t.workspace.update(cx, |ws, _| ws.home.activations_out = 0);
-    dispatch(
-        cx,
-        &t,
-        "workspace::SelectCluster",
-        json!({"cluster": "kind-beta"}),
-    );
+    settled(cx, &t).await;
+    t.workspace.read_with(cx, |ws, _| {
+        assert!(ws.home.reselect.is_none(), "asked again")
+    });
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+}
+
+// A click on the active cluster's problem, while an earlier click's activation is still out,
+// opens at once and is not moved away by that activation.
+#[gpui_kit::test]
+async fn a_click_on_the_active_cluster_wins_over_an_activation_still_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    select(cx, &t, "kind-alpha").await;
+    serve_pods(cx, &t);
+    begin(cx, &t, "kind-beta");
+    begin(cx, &t, "kind-alpha");
+    t.workspace.read_with(cx, |ws, _| {
+        assert!(ws.home.opening_problem.is_none(), "opened at once");
+        assert_eq!(ws.home.reselect.as_deref(), Some("kind-alpha"));
+    });
+    settled(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+}
+
+// Opening Home ends a waiting click and the pick to ask again.
+#[gpui_kit::test]
+async fn navigating_ends_a_waiting_problem_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    begin(cx, &t, "kind-beta");
     t.workspace
-        .read_with(cx, |ws, _| assert!(ws.home.reselect.is_none()));
+        .update(cx, |ws, _| ws.home.activating("kind-alpha"));
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    t.workspace.read_with(cx, |ws, _| {
+        assert!(ws.home.opening_problem.is_none());
+        assert!(ws.home.reselect.is_none());
+    });
+    settled(cx, &t).await;
 }
 
 // A second click while the first activation is out keeps its target when the first click's
@@ -478,22 +528,13 @@ async fn a_pick_after_a_problem_click_is_asked_again_after_its_activation(cx: &m
 async fn a_second_problem_click_survives_the_first_activation(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    dispatch(
-        cx,
-        &t,
-        "workspace::SelectCluster",
-        json!({"cluster": "kind-alpha"}),
-    );
-    let workspace = t.workspace.clone();
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        workspace.read(cx).cluster.as_deref() == Some("kind-alpha")
-    })
-    .await;
-    let pending = pend(cx, &t, "kind-beta");
-    t.workspace.update(cx, |ws, _| {
-        ws.home.opening_problem = Some(pending);
-        ws.home.activations_out = 2;
+    select(cx, &t, "kind-alpha").await;
+    begin(cx, &t, "kind-beta");
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.home.activations_out, 1);
+        assert!(ws.home.opening_problem.is_some());
     });
+    // The earlier click's cluster became active: moved, and not the second click's.
     cx.update_window(t.window, |_, window, cx| {
         t.workspace.update(cx, |ws, cx| {
             assert!(!ws.finish_cross_cluster_problem(true, window, cx));
@@ -501,10 +542,8 @@ async fn a_second_problem_click_survives_the_first_activation(cx: &mut TestAppCo
                 ws.home.opening_problem.is_some(),
                 "the second click was lost"
             );
-            ws.home.activations_out = 0;
-            assert!(!ws.finish_cross_cluster_problem(true, window, cx));
-            assert!(ws.home.opening_problem.is_none());
         });
     })
     .unwrap();
+    settled(cx, &t).await;
 }

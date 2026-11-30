@@ -1216,7 +1216,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.picked();
+        self.home.navigated();
         match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
             Ok(()) => {
                 // Only a move that closes the pane: a set's member keeps it open.

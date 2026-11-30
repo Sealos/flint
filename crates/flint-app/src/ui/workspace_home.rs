@@ -66,8 +66,17 @@ pub(in crate::ui) struct HomePage {
     _watch: Vec<Task<()>>,
     /// The problem a click is waiting to open, until its cluster is active and discovered.
     pub(super) opening_problem: Option<PendingProblem>,
-    /// Counts the clicks, so an answer for an earlier one cannot refuse a later one.
-    pub(in crate::ui) problem_clicks: u64,
+    /// Moves on with every navigation by the person (a pick, Disconnect, Home, a set, the list,
+    /// another problem click). A waiting click and an answer to it count only in the epoch they
+    /// were made in.
+    pub(in crate::ui) epoch: u64,
+    /// The home screen's scroll, to bring a row the keyboard reaches into view.
+    pub(in crate::ui) scroll: ScrollHandle,
+    /// A row of the list went while the keyboard was in the home screen: focus goes back to it
+    /// if the row held it.
+    refocus: u8,
+    /// Focus was inside the home screen when it was last drawn.
+    focus_inside: bool,
     /// Pinned activations asked for and not answered yet. The core reads them apart from the
     /// commands, so while any is out, a later selection may be undone by its arrival.
     pub(in crate::ui) activations_out: usize,
@@ -82,19 +91,22 @@ pub(in crate::ui) struct HomePage {
 pub(in crate::ui) struct PendingProblem {
     pub(in crate::ui) object: OpenObject,
     pub(in crate::ui) slot: SlotBinding,
-    pub(in crate::ui) click: u64,
+    pub(in crate::ui) epoch: u64,
     /// The running set at the click. A different one opened since is not this click's.
     pub(in crate::ui) set: Option<EntityId>,
 }
 
 impl HomePage {
-    /// A pick in the sidebar ends any waiting problem click.
-    pub(super) fn picked(&mut self) {
+    /// The person navigated: a waiting click and any pick to ask again are over.
+    pub(in crate::ui) fn navigated(&mut self) {
+        self.epoch += 1;
         self.opening_problem = None;
+        self.reselect = None;
     }
 
-    /// The pick is about to be activated: asked again after the activations still out.
-    pub(super) fn activating(&mut self, cluster: &str) {
+    /// `cluster` is about to be the selection by the person's last navigation: if activations
+    /// are still out, it is asked for again after them, so it wins.
+    pub(in crate::ui) fn activating(&mut self, cluster: &str) {
         self.reselect = (self.activations_out > 0).then(|| cluster.to_owned());
     }
 }
@@ -134,7 +146,7 @@ impl Workspace {
 
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.opening_problem = None;
+        self.home.navigated();
         self.home.open = true;
         self.home.opened_over = Some(self.main_key());
         // Out of a list or detail now hidden, onto the home screen, so keys reach the workspace
@@ -152,10 +164,23 @@ impl Workspace {
 
     /// Leaves the home screen when another cluster or a set was opened meanwhile, and reads the
     /// cards when what they show changed. Called as the workspace draws.
-    pub(super) fn home_follow_main(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn home_follow_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.open && self.home.opened_over.as_ref() != Some(&self.main_key()) {
             self.leave_home();
         }
+        // A problem row that held focus went with a refresh: focus falls back to the list, so
+        // Up and Down keep moving through what is left. Only the frames right after the
+        // refresh count, so focus the person moved elsewhere is left alone.
+        let inside = self.home_shown(cx) && self.home_focus.contains_focused(window, cx);
+        if self.home.refocus > 0 {
+            self.home.refocus -= 1;
+            if self.home.focus_inside && !inside && self.home_shown(cx) {
+                self.home.refocus = 0;
+                let list = self.home_focus.clone();
+                window.defer(cx, move |window, cx| window.focus(&list, cx));
+            }
+        }
+        self.home.focus_inside = inside;
         if self.home_shown(cx)
             && !self.home.reading
             && (!self.home.current || self.home.built_for != self.home_plan(cx).watched)
@@ -262,6 +287,10 @@ impl Workspace {
                     .any(|card| !ws.feed_still_runs(card.cluster(), card.card.feed.as_ref(), cx));
                 if !stale {
                     ws.home.cards = cards;
+                    let problems = problems.with_focus(&ws.home.problems, cx);
+                    if problems.dropped_a_row_of(&ws.home.problems) {
+                        ws.home.refocus = 3;
+                    }
                     ws.home.problems = problems;
                 }
                 if std::mem::take(&mut ws.home.dirty) || stale {
@@ -424,22 +453,53 @@ impl Workspace {
         }) {
             return;
         }
-        let object = action.object.clone();
-        let cluster = object.cluster.clone().expect("checked above");
-        self.home.problem_clicks += 1;
-        let click = self.home.problem_clicks;
-        self.home.reselect = None;
+        self.begin_problem(action.object.clone(), slot, pin, window, cx);
+    }
+
+    /// The click on a problem, once the dashboard it is on and anything open have agreed.
+    pub(super) fn begin_problem(
+        &mut self,
+        object: OpenObject,
+        slot: SlotBinding,
+        pin: ReadPin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cluster = object
+            .cluster
+            .clone()
+            .expect("a problem row names its cluster");
+        self.home.navigated();
+        let epoch = self.home.epoch;
         self.home.opening_problem = Some(PendingProblem {
             object,
             slot,
-            click,
+            epoch,
             set: self.sets.running.as_ref().map(|r| r.list.entity_id()),
         });
         if self.finish_cross_cluster_problem(false, window, cx) {
+            // Opened at once, with no activation of its own: one still out for an earlier
+            // click must not move the selection away from it.
+            self.home.activating(&cluster);
             return;
         }
+        self.activate_for_problem(&cluster, pin, slot.generation, epoch, window, cx);
+    }
+
+    /// Asks the core to activate the click's cluster, if it is still the slot and identity the
+    /// row was drawn for. The answer comes apart from the commands after it, so a pick made
+    /// since is asked again once the answer is in.
+    pub(super) fn activate_for_problem(
+        &mut self,
+        cluster: &str,
+        pin: ReadPin,
+        generation: u64,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let answer = self.model.update(cx, |model, _| {
-            model.activate_pinned(&cluster, pin, slot.generation)
+            model.activate_pinned(cluster, pin, generation)
         });
         if self.home.activations_out == 0 {
             self.home._activate_problem.clear();
@@ -454,7 +514,7 @@ impl Workspace {
                         .home
                         .opening_problem
                         .as_ref()
-                        .is_some_and(|pending| pending.click == click)
+                        .is_some_and(|pending| pending.epoch == epoch)
                 {
                     ws.home.opening_problem = None;
                     tracing::warn!(?error, "problem's cluster could not be selected");
@@ -591,6 +651,7 @@ impl Workspace {
             &on_sign_in,
             &self.focus,
             &self.home_focus,
+            &self.home.scroll,
             theme,
         ))
     }
