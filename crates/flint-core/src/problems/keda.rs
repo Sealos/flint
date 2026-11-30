@@ -8,7 +8,9 @@
 //! KEDA drives each ScaledObject through an HPA it owns. That HPA's problems, cannot scale or at
 //! its maximum by the rules of [`Classifier::hpa_seen`], belong to the ScaledObject: matched by
 //! controller owner reference, never by name, they become one problem of the ScaledObject, which
-//! keeps its own failure first. A paused ScaledObject has no problem, its HPA's included.
+//! keeps its own failure first. A paused ScaledObject has no problem, its HPA's included: paused
+//! by KEDA's condition or by its pause annotations. An HPA whose ScaledObject is not in the
+//! current list, deleted or unreadable, keeps its problem.
 
 // module-tests: keda_tests.rs
 
@@ -19,6 +21,8 @@ use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde::{Deserialize, Serialize};
+
+use crate::autoscaler_hold::{HoldState, keda_state_of};
 
 use super::{
     Classifier, Problem, ProblemKind, ProblemReason, ProblemSubject, SCALER_CANNOT_SCALE_GRACE,
@@ -107,9 +111,14 @@ impl ScaledObject {
             .find(|c| c.type_ == type_)
     }
 
-    /// Whether KEDA says it is paused.
+    /// Whether it is paused: KEDA says so, or its pause annotations do, read as
+    /// [`autoscaler_hold`](crate::autoscaler_hold) reads them. A `paused` of false, whose effect
+    /// depends on the KEDA version, or a held count KEDA cannot read, does not count.
     pub fn is_paused(&self) -> bool {
-        self.condition(PAUSED).is_some_and(|c| c.status == "True")
+        let annotations = self.metadata.annotations.as_ref();
+        let held = keda_state_of(|name| annotations?.get(name).map(|value| Some(value.as_str())));
+        matches!(held, HoldState::Paused | HoldState::Held(_))
+            || self.condition(PAUSED).is_some_and(|c| c.status == "True")
     }
 
     /// Why it cannot scale now, if it cannot: `Ready` False first, then `Fallback` True. A
@@ -131,11 +140,12 @@ impl ScaledObject {
 
 impl Classifier {
     /// The autoscaler problems of a pass with ScaledObjects: `hpa_problems`, from
-    /// [`Classifier::hpas`] over `hpas`, with those of HPAs a ScaledObject owns moved under it,
-    /// and the ScaledObjects' own. `history` is brought up to date.
+    /// [`Classifier::hpas`] over `hpas`, with those of HPAs a listed ScaledObject owns moved
+    /// under it, and the ScaledObjects' own. `history` is brought up to date.
     ///
-    /// `scaled_objects` is `None` when they cannot be read: an owned HPA's problem still moves
-    /// under its ScaledObject, whose pause is then not known.
+    /// An HPA's problem moves only to a ScaledObject in `scaled_objects`: one deleted since,
+    /// or any while `scaled_objects` is `None` because they cannot be read, leaves it under the
+    /// HPA, whose pause is then not known.
     pub fn keda(
         &self,
         scaled_objects: Option<&[ScaledObject]>,
@@ -144,12 +154,11 @@ impl Classifier {
         history: &mut ScalerHistory,
     ) -> Vec<Problem> {
         let mut own: Vec<Problem> = Vec::new();
-        let mut paused = HashSet::new();
+        // Whether each listed ScaledObject is paused, by uid.
+        let mut listed: HashMap<&str, bool> = HashMap::new();
         for scaled in scaled_objects.into_iter().flatten() {
-            if scaled.is_paused()
-                && let Some(uid) = scaled.metadata.uid.as_deref()
-            {
-                paused.insert(uid);
+            if let Some(uid) = scaled.metadata.uid.as_deref() {
+                listed.insert(uid, scaled.is_paused());
             }
             own.extend(self.scaled_object_seen(scaled, history));
         }
@@ -182,14 +191,16 @@ impl Classifier {
                     ..
                 } => owners
                     .get(&(namespace.as_str(), name.as_str()))
-                    .map(|owner| (namespace.clone(), *owner)),
+                    .and_then(|owner| {
+                        Some((namespace.clone(), *owner, *listed.get(owner.uid.as_str())?))
+                    }),
                 _ => None,
             };
-            let Some((namespace, owner)) = owner else {
+            let Some((namespace, owner, paused)) = owner else {
                 found.push(problem);
                 continue;
             };
-            if paused.contains(owner.uid.as_str()) {
+            if paused {
                 continue;
             }
             let ProblemKind::Scaling(_, issue) = problem.id.kind else {

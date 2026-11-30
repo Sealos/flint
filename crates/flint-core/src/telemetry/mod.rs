@@ -10,10 +10,11 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the nine kinds, reads node metrics and asks once for the
-//! server version, nothing else. A cluster that does not serve KEDA's ScaledObjects answers
-//! their list with not found: it is listed again only after the longest backoff, and never
-//! watched.
+//! none to give. It lists and watches the nine kinds, reads node metrics, asks once for the
+//! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
+//! KEDA, an add-on: before listing them it asks discovery whether the cluster serves them, and
+//! where it does not they are known to be none, never listed, and asked about again only every
+//! ten minutes.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -40,6 +41,7 @@ mod metrics;
 mod objects;
 mod pods;
 mod problems;
+mod served;
 mod side;
 mod usage;
 

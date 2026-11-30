@@ -978,11 +978,17 @@ Deferred until cluster sets are scheduled (#199).
   follows the usual rules.
 - A ScaledObject and its HPA give **one** problem, count and alert, under KEDA and named after the ScaledObject: the
   HPA is matched by its owner reference, never by name, and the ScaledObject's own failure comes before its HPA's.
-  A paused ScaledObject is never a problem, its HPA's included, and one whose minimum equals its maximum is never at
-  its maximum. KEDA's conditions carry no time, so the two minutes count from when Flint first saw the failure, and a
-  failure counts as over only after two minutes without it.
-- ScaledObjects are watched only on clusters that serve them: without KEDA there is nothing to check and no count.
-  When Flint may not read ScaledObjects on a cluster that serves them, the KEDA count says it cannot be checked and is
+  An HPA whose ScaledObject is not in the current list (deleted, or ScaledObjects cannot be read) keeps its problem
+  under HPA. A switch between cannot scale and at its maximum stays one alert.
+  A paused ScaledObject is never a problem, its HPA's included: paused by KEDA's `Paused` condition, a `paused`
+  annotation of any value but a false, or a `paused-replicas` count, read as for UP-134. One whose minimum equals its
+  maximum is never at its maximum. KEDA's conditions carry no time, so the two minutes count from when Flint first saw
+  the failure; a failure counts as over only after two minutes without it, and a new one after that starts its own
+  two minutes. One not ready for a reason Flint does not know says to see its conditions.
+- Flint asks discovery whether a cluster serves ScaledObjects before reading them, and asks again every ten minutes
+  where it does not: without KEDA there is nothing to check, the count is a hidden zero, and ScaledObjects are never
+  listed, even for an identity that may not list them. When Flint may not read ScaledObjects or HPAs on a cluster
+  that serves KEDA, the KEDA count, the ScaledObjects badge and their Problems toggle say it cannot be checked and are
   never zero. ScaledJobs are not covered.
 - Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,

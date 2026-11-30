@@ -377,7 +377,7 @@ fn keda_hpa(name: &str, owner: &str, condition: Value) -> Value {
 // name, a paused ScaledObject gives none, a cluster without KEDA has a hidden zero, and the
 // counts of HPAs and KEDA stay apart.
 #[tokio::test]
-async fn up_135_keda_problems_are_counted_apart_from_hpas() {
+async fn up_136_keda_problems_are_counted_apart_from_hpas() {
     // No KEDA in the recorded cluster: a known zero, and the cluster fully checked.
     let plain = FakeApiServer::start().await.unwrap();
     let (snapshot, _, _) = dashboard(&plain).await;

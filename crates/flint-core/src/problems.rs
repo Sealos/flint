@@ -775,6 +775,11 @@ impl Problem {
                     | R::InvalidMetricSourceType,
                 ),
             ) => "Autoscaler cannot read its metrics",
+            // Not ready, or its HPA failing, for a reason Flint does not know: KEDA's conditions
+            // carry the detail.
+            (ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale), None) => {
+                "ScaledObject cannot scale: see its conditions"
+            }
             (ProblemKind::Scaling(_, ScalingIssue::CannotScale), _) => "Autoscaler cannot scale",
             (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
                 "Autoscaler has wanted more than its maximum for longer than its threshold"
@@ -1439,18 +1444,25 @@ struct ScalerSeen {
 
 impl ScalerSeen {
     /// When the failure seen now started, given when its oldest failing condition says.
+    ///
+    /// A failure is over once it has stayed away for a whole [`SCALER_CANNOT_SCALE_GRACE`]: a
+    /// new one after that starts its own grace, and one after a shorter recovery goes on from the
+    /// first. That holds whether or not a pass ran while the recovery was a grace old.
     fn failing(&mut self, now: Option<Timestamp>, classifier: &Classifier) -> Option<Timestamp> {
+        let over = |back: Timestamp| !classifier.within(back, SCALER_CANNOT_SCALE_GRACE);
         let Some(since) = now else {
             // Nothing to recover from.
             self.failing_since?;
             let back = *self.recovered_at.get_or_insert(classifier.now);
-            if !classifier.within(back, SCALER_CANNOT_SCALE_GRACE) {
+            if over(back) {
                 self.failing_since = None;
                 self.recovered_at = None;
             }
             return None;
         };
-        self.recovered_at = None;
+        if self.recovered_at.take().is_some_and(over) {
+            self.failing_since = None;
+        }
         let since = self.failing_since.map_or(since, |first| first.min(since));
         self.failing_since = Some(since);
         Some(since)

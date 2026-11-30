@@ -238,8 +238,20 @@ fn key_of(problem: &Problem) -> AlertKey {
         },
     };
     AlertKey {
-        kind: problem.kind(),
+        kind: alert_kind(problem.kind()),
         subject,
+    }
+}
+
+/// The kind an alert is keyed by. A ScaledObject's two issues are one alert: its own failure and
+/// its HPA's limit can take turns while the object stays in trouble, and a switch is not news.
+/// Both kinds are always checked together, so the one standing for them is unchecked with them.
+fn alert_kind(kind: ProblemKind) -> ProblemKind {
+    match kind {
+        ProblemKind::Scaling(Scaler::Keda, _) => {
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale)
+        }
+        other => other,
     }
 }
 
@@ -364,6 +376,10 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::ImagePull => "Image pull failure no longer reported",
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
+        // Keyed by one kind for both of its issues: see `alert_kind`.
+        ProblemKind::Scaling(Scaler::Keda, _) => {
+            "ScaledObject no longer reported as unable to scale or at its maximum"
+        }
         ProblemKind::Scaling(_, ScalingIssue::CannotScale) => {
             "Autoscaler no longer reported as unable to scale"
         }

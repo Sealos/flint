@@ -19,8 +19,9 @@ use serde::de::DeserializeOwned;
 
 use super::capacity::ALLOCATABLE_KEYS;
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
+use super::served::AddOnKind;
 use super::{KindCheck, WatchedKind};
-use crate::problems::ScaledObject;
+use crate::problems::{ScaledObject, Scaler};
 
 /// The most objects of one kind a feed holds.
 pub const MAX_OBJECTS_PER_KIND: usize = 50_000;
@@ -193,6 +194,10 @@ pub(super) trait Tracked:
 
     /// What the index keeps to take this object back out of the totals.
     type TallySlot: Default + Debug + Send + Sync + 'static;
+
+    /// Set for a kind an add-on serves, which the feed lists only where discovery says it is
+    /// served.
+    const ADD_ON: Option<AddOnKind> = None;
 
     /// This kind's store.
     fn store(stores: &mut Stores) -> &mut KindStore<Self>;
@@ -517,6 +522,12 @@ impl Tracked for ScaledObject {
     type Extra = ();
     type Totals = ();
     type TallySlot = ();
+
+    const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
+        group: Scaler::Keda.group(),
+        version: "v1alpha1",
+        resource: Scaler::Keda.resource(),
+    });
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {
         &mut stores.scaled_objects

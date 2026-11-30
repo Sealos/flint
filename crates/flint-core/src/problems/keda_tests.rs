@@ -144,6 +144,13 @@ fn each_known_ready_reason_is_kept_and_others_dropped() {
         at(0).scaled_object_seen(&broken, &mut history);
         let problem = at(5).scaled_object_seen(&broken, &mut history).unwrap();
         assert_eq!(problem.reason, kept, "{reason}");
+        if kept.is_none() {
+            // Flint says what it knows, and where the rest is.
+            assert_eq!(
+                problem.summary(),
+                "ScaledObject cannot scale: see its conditions"
+            );
+        }
     }
 }
 
@@ -207,6 +214,89 @@ fn a_flapping_failure_keeps_its_first_start() {
     at(3).scaled_object_seen(&fine, &mut history);
     at(6).scaled_object_seen(&fine, &mut history);
     assert_eq!(at(7).scaled_object_seen(&broken, &mut history), None);
+}
+
+// Seconds, not minutes: a failure at 0 s, ready at 115 s, failing again at 121 s goes on from
+// 0 s, as the recovery was shorter than the grace. One whose recovery outlasted the grace starts
+// over, even with no pass at the moment the grace ran out.
+#[test]
+fn a_new_failure_restarts_the_grace_only_after_a_whole_recovery() {
+    let at_secs = |secs: i64| {
+        let now: Timestamp = NOW.parse().unwrap();
+        Classifier::new("cluster-a", now + SignedDuration::from_secs(secs))
+    };
+    let broken = scaled("web", vec![condition("Ready", "False", "TriggerError")]);
+    let fine = scaled("web", vec![ready()]);
+
+    let mut history = ScalerHistory::default();
+    assert_eq!(at_secs(0).scaled_object_seen(&broken, &mut history), None);
+    assert_eq!(at_secs(115).scaled_object_seen(&fine, &mut history), None);
+    let problem = at_secs(121)
+        .scaled_object_seen(&broken, &mut history)
+        .unwrap();
+    assert_eq!(problem.since, Some(at_secs(0).now));
+
+    let mut history = ScalerHistory::default();
+    at_secs(0).scaled_object_seen(&broken, &mut history);
+    at_secs(10).scaled_object_seen(&fine, &mut history);
+    // Ready from 10 s to 300 s with no pass between: a new failure, with its own grace.
+    assert_eq!(at_secs(300).scaled_object_seen(&broken, &mut history), None);
+    assert_eq!(at_secs(419).scaled_object_seen(&broken, &mut history), None);
+    let problem = at_secs(420)
+        .scaled_object_seen(&broken, &mut history)
+        .unwrap();
+    assert_eq!(problem.since, Some(at_secs(300).now));
+}
+
+#[test]
+fn pause_annotations_pause_as_keda_reads_them() {
+    let broken = || scaled("web", vec![condition("Ready", "False", "TriggerError")]);
+    let with = |name: &str, value: &str| {
+        let mut object = broken();
+        object.metadata.annotations = Some([(name.to_owned(), value.to_owned())].into());
+        object
+    };
+    for paused in [
+        with("autoscaling.keda.sh/paused", "true"),
+        with("autoscaling.keda.sh/paused", "yes"),
+        with("autoscaling.keda.sh/paused-replicas", "0"),
+        with("autoscaling.keda.sh/paused-replicas", "3"),
+    ] {
+        assert!(paused.is_paused(), "{:?}", paused.metadata.annotations);
+        let mut history = ScalerHistory::default();
+        at(0).scaled_object_seen(&paused, &mut history);
+        assert_eq!(at(10).scaled_object_seen(&paused, &mut history), None);
+    }
+    // A false, which only some KEDA versions follow, and a count KEDA cannot read do not count.
+    for scaling in [
+        broken(),
+        with("autoscaling.keda.sh/paused", "false"),
+        with("autoscaling.keda.sh/paused-replicas", "many"),
+    ] {
+        assert!(!scaling.is_paused(), "{:?}", scaling.metadata.annotations);
+    }
+
+    // Its HPA's problem goes with it.
+    let mut held = with("autoscaling.keda.sh/paused-replicas", "2");
+    held.status = Some(ScaledObjectStatus::default());
+    let hpas = [hpa("keda-hpa-web", Some("web"), at_maximum())];
+    assert!(pass(&at(0), Some(&[held][..]), &hpas, &mut Default::default()).is_empty());
+}
+
+#[test]
+fn an_hpa_of_a_deleted_scaled_object_stays_an_hpa() {
+    let objects = [scaled("other", vec![ready()])];
+    let hpas = [hpa("keda-hpa-web", Some("web"), at_maximum())];
+    let found = pass(&at(0), Some(&objects[..]), &hpas, &mut Default::default());
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(
+        found[0].kind(),
+        ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum)
+    );
+    assert_eq!(
+        subject(&found[0]),
+        (Scaler::Hpa, "keda-hpa-web", Some("hpa-keda-hpa-web"))
+    );
 }
 
 #[test]
@@ -291,13 +381,18 @@ fn a_paused_scaled_object_hides_its_hpas_problems() {
     assert!(pass(&at(0), Some(&objects[..]), &hpas, &mut Default::default()).is_empty());
 }
 
+// Unread ScaledObjects say nothing of its pause, or whether it still exists: the HPA keeps its
+// problem, counted where it can be.
 #[test]
-fn an_owned_hpa_is_keda_even_when_scaled_objects_cannot_be_read() {
+fn an_owned_hpa_stays_an_hpa_while_scaled_objects_cannot_be_read() {
     let hpas = [hpa("keda-hpa-web", Some("web"), at_maximum())];
     let found = pass(&at(0), None, &hpas, &mut Default::default());
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].kind(), KEDA_AT_MAX);
-    assert_eq!(subject(&found[0]), (Scaler::Keda, "web", Some("so-web")));
+    assert_eq!(
+        found[0].kind(),
+        ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum)
+    );
+    assert_eq!(subject(&found[0]).0, Scaler::Hpa);
 }
 
 #[test]

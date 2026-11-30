@@ -154,17 +154,23 @@ fn annotation<'a>(object: &'a Value, name: &str) -> Option<&'a Value> {
     object.pointer("/metadata/annotations")?.get(name)
 }
 
+fn keda_state(object: &Value) -> HoldState {
+    keda_state_of(|name| annotation(object, name).map(Value::as_str))
+}
+
+/// A KEDA ScaledObject's pause, from `annotation`, which gives the value of the annotation
+/// named, `Some(None)` for one that is not a string.
+///
 /// As every KEDA version reads them: `paused-replicas` wins, as an `int32` count; `paused`
 /// pauses unless it is a false, whose effect depends on the version (see the module).
-fn keda_state(object: &Value) -> HoldState {
-    if let Some(count) = annotation(object, KEDA_PAUSED_REPLICAS) {
+pub fn keda_state_of<'a>(annotation: impl Fn(&str) -> Option<Option<&'a str>>) -> HoldState {
+    if let Some(count) = annotation(KEDA_PAUSED_REPLICAS) {
         return count
-            .as_str()
             .and_then(|text| text.parse::<i32>().ok())
             .and_then(|n| u32::try_from(n).ok())
             .map_or(HoldState::Unreadable, HoldState::Held);
     }
-    match annotation(object, KEDA_PAUSED).map(Value::as_str) {
+    match annotation(KEDA_PAUSED) {
         None => HoldState::Scaling,
         Some(Some("0" | "f" | "F" | "false" | "FALSE" | "False")) | Some(None) => {
             HoldState::Unreadable

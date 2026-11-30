@@ -165,9 +165,10 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
                 Some("type=Warning"),
                 "{request}"
             );
-        } else if polled.contains(&request.path) || request.path == keda {
-            // ScaledObjects, which the recorded cluster does not serve, are listed, never watched.
+        } else if polled.contains(&request.path) {
             assert_eq!(request.verb, Verb::List, "{request}");
+        } else if request.path == "/apis" {
+            // Discovery, asked whether the cluster serves ScaledObjects.
         } else {
             assert!(
                 watched.contains(&request.path),
@@ -177,6 +178,11 @@ async fn it_reads_only_the_watched_kinds_and_metrics() {
         }
     }
     assert!(requests.iter().any(|r| r.path == events));
+    // The recorded cluster does not serve ScaledObjects, which discovery says: never read.
+    assert!(
+        !requests.iter().any(|r| r.path.starts_with(&keda)),
+        "ScaledObjects were read on a cluster without KEDA"
+    );
 }
 
 /// Whether the polled reads have each succeeded once.
@@ -348,6 +354,34 @@ async fn scaled_objects_it_may_not_read_are_unknown_never_zero() {
         ]
     );
     feed.stop().await;
+}
+
+// covers UP-136: on a cluster whose discovery lists no ScaledObjects, they are a known zero and
+// are never listed, so an identity that may not list them (refused before the server looks for
+// the kind) still gets that zero.
+#[tokio::test]
+async fn scaled_objects_missing_from_discovery_are_a_known_zero_and_never_listed() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        hidden: vec![scaled_objects()],
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+    let snapshot = until(&mut feed, "the first read", checked).await;
+    assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+    assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    let KindCheck::Failed(failure) = snapshot.kind(WatchedKind::ScaledObjects) else {
+        panic!("{:?}", snapshot.kind(WatchedKind::ScaledObjects));
+    };
+    assert_eq!(failure.cause, FailureCause::NotServed);
+    feed.stop().await;
+    let keda = scaled_objects().collection_path(None);
+    assert!(!server.requests().iter().any(|r| r.path.starts_with(&keda)));
 }
 
 #[tokio::test]

@@ -944,3 +944,30 @@ async fn a_scaled_object_at_its_maximum_is_badged_filtered_and_counted(cx: &mut 
     .await;
     assert!(server.writes().is_empty());
 }
+
+// A ScaledObject's problems are its own and its HPA's: while HPAs cannot be read, its rows stay
+// with the toggle on and its count is unknown, never a healthy zero.
+#[test]
+fn scaled_objects_are_unchecked_while_hpas_cannot_be_read() {
+    let scaled_objects = KindId::new("keda.sh", "scaledobjects");
+    let mut read = snapshot(Vec::new(), Availability::Partial, KindCheck::Current);
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    assert!(filter.is_checked(&scaled_objects, "c"));
+
+    read.kinds[WatchedKind::HorizontalPodAutoscalers as usize].1 = KindCheck::Starting;
+    let problems = ClusterProblems::read(Some(&read));
+    let filter = filter_of("c", problems.clone());
+    assert!(!filter.is_checked(&scaled_objects, "c"));
+    let keep = filter.row_filter(&scaled_objects, "c").unwrap();
+    assert!(keep.keeps(&row("busy", "uid-busy")));
+    assert_eq!(nav_badges(&[problems], &[])[&scaled_objects].text, "?");
+
+    // Without KEDA there are none to check, whatever HPAs say.
+    read.kinds[WatchedKind::ScaledObjects as usize].1 =
+        KindCheck::Failed(flint_core::telemetry::CheckFailure {
+            cause: flint_core::telemetry::FailureCause::NotServed,
+            detail: flint_core::SafeErrorText::reduced("not served"),
+        });
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    assert!(filter.is_checked(&scaled_objects, "c"));
+}
