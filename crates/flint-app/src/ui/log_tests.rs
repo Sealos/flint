@@ -3476,3 +3476,33 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+/// A quick measure of what one frame of a log tab costs while lines stream in fast: each frame
+/// appends 200 lines to a full 10,000-line buffer and feeds the new snapshot (the tab follows
+/// the tail), then draws. Ignored: run it with an optimized build, `--ignored --nocapture`.
+#[gpui_kit::test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+async fn measure_frame_cost_with_a_fast_log_stream(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut lines = Feed::new(10_000);
+    feed(cx, &view, lines.push(0, 10_000).streaming());
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find(line_id(9_999)).is_some()
+    })
+    .await;
+    let frames = 300usize;
+    let mut times = Vec::with_capacity(frames);
+    for n in 0..frames as u64 {
+        let started = std::time::Instant::now();
+        let snapshot = lines.push(10_000 + n * 200, 10_200 + n * 200).streaming();
+        feed(cx, &view, snapshot);
+        cx.update_window(window, |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        times.push(started.elapsed());
+    }
+    times.sort();
+    let (p50, p95) = (times[frames / 2], times[frames * 95 / 100]);
+    eprintln!("fast log stream: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
+}
