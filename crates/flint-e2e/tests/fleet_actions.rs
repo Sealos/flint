@@ -173,17 +173,18 @@ impl Fleet {
         fleet
     }
 
-    /// Waits until every background member has connected.
+    /// Waits until every background member has connected and its discovery is in: a member is
+    /// live as soon as it connects, before its discovery answers, and a review needs the kinds.
     async fn until_connected(&self) {
         tokio::time::timeout(WAIT, async {
             loop {
                 let reports = self.core.handle.running_set().await;
-                let ready = NAMES.iter().all(|name| {
+                let live = NAMES.iter().all(|name| {
                     reports
                         .iter()
                         .any(|r| r.cluster == *name && r.status == MemberStatus::Live)
                 });
-                if ready {
+                if live && self.every_discovery_is_in().await {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -191,6 +192,15 @@ impl Fleet {
         })
         .await
         .expect("every member connects");
+    }
+
+    async fn every_discovery_is_in(&self) -> bool {
+        for name in NAMES {
+            if self.core.handle.discovery(name).await.is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     async fn preview(&self, action: FleetAction) -> FleetPreview {
@@ -693,7 +703,8 @@ async fn a_preview_only_sends_dry_runs() {
         let fleet = Fleet::start(&[]).await;
         let before: Vec<_> = fleet.servers.iter().map(live).collect();
         let preview = fleet.preview(action.clone()).await;
-        assert!(preview.entries().iter().all(|e| e.refusal().is_none()));
+        let refusals: Vec<_> = preview.entries().iter().map(|e| e.refusal()).collect();
+        assert_eq!(refusals, [None; 3], "{action:?}");
         for (server, before) in fleet.servers.iter().zip(&before) {
             let writes = server.writes();
             assert_eq!(writes.len(), 1, "{action:?}");
