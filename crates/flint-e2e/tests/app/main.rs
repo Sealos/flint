@@ -31,6 +31,7 @@ mod m3_write_requests;
 mod m3_writes;
 mod m4;
 mod notifications;
+mod pointer;
 mod quit;
 mod settings;
 mod soak;

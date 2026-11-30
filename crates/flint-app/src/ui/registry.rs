@@ -316,7 +316,13 @@ actions!(
         /// and confirm it.
         HoldReplicas,
         /// Let the selected autoscaler scale again, after a review and a confirmation.
-        ResumeAutoscaler
+        ResumeAutoscaler,
+        /// Protect the selected Karpenter node from disruption, after a review and a
+        /// confirmation.
+        ProtectNode,
+        /// Remove the selected Karpenter node's protection from disruption, after a review and a
+        /// confirmation.
+        UnprotectNode
     ]
 );
 actions!(
@@ -354,7 +360,9 @@ actions!(
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Copy the full error text of the active shell or log tab that failed.
-        CopyTabError
+        CopyTabError,
+        /// Show or hide the full error text of the active shell or log tab that failed.
+        ToggleTabErrorDetails
     ]
 );
 actions!(
@@ -1722,14 +1730,15 @@ pub fn on_click_or<E: ?Sized>(
 }
 
 /// [`on_click`] for a control inside another clickable element (a button on a row): the click
-/// stops there.
+/// stops there. It stops after the action ran: dispatching an action resets GPUI's
+/// propagation flag, which would undo a stop made before it.
 pub fn on_click_contained<E: ?Sized, A: Action>(
     action: A,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     let perform = on_click(action);
     move |event, window, cx| {
-        cx.stop_propagation();
         perform(event, window, cx);
+        cx.stop_propagation();
     }
 }
 
@@ -3748,6 +3757,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::unit::<ProtectNode>(
+            "Protect Selected Node from Disruption",
+            "Keep Karpenter from consolidating the selected node it manages or replacing it for \
+             drift, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<UnprotectNode>(
+            "Allow Disruption of Selected Node",
+            "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
             "Compare Across Clusters",
             "Compare the selected object across the connected clusters. Read-only.",
@@ -3838,6 +3858,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
              it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
+        Spec::unit::<ToggleTabErrorDetails>(
+            "Toggle Tab Error Details",
+            "Show or hide the full error text the active shell or log tab that failed was given \
+             (the headline stays).",
         )
         .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
@@ -4710,5 +4736,68 @@ pub mod tests {
             ActionError::rejected::<OpenView>("no such kind").to_string(),
             "workspace::OpenView: no such kind"
         );
+    }
+    mod contained {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui_kit::test::{TestSupportExt as _, TestWindowExt as _};
+        use gpui_kit::{
+            AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
+            ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+            TestAppContext, Window, actions, div, px,
+        };
+
+        use crate::ui::registry::on_click_contained;
+
+        actions!(probe, [Press]);
+
+        /// A parent that counts clicks, around a control whose action hands the event on, as
+        /// GPUI's dispatch of an action can leave it.
+        struct Probe {
+            focus: FocusHandle,
+            parent_clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.parent_clicks.clone();
+                div()
+                    .id("parent")
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|_, _: &Press, _, cx| cx.propagate()))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(
+                        div()
+                            .id("child")
+                            .size(px(40.))
+                            .on_click(on_click_contained(Press))
+                            .test_support(),
+                    )
+            }
+        }
+
+        #[gpui_kit::test]
+        async fn a_contained_click_does_not_reach_the_parent_after_its_action_ran(
+            cx: &mut TestAppContext,
+        ) {
+            let clicks = Rc::new(Cell::new(0));
+            let seen = clicks.clone();
+            let window = cx.add_window(move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Probe {
+                    focus,
+                    parent_clicks: seen,
+                }
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("child", cx);
+            })
+            .unwrap();
+            assert_eq!(clicks.get(), 0, "the click went on to the parent");
+        }
     }
 }

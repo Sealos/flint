@@ -1864,17 +1864,17 @@ impl Workspace {
                         .child(div().text_color(theme.muted_foreground).child(line))
                         .children(cause.action().map(|action| {
                             let id = SharedString::from(format!("set-member-action-{cluster}"));
-                            let label = match action {
-                                MemberAction::SignIn => sign_in.label(&cluster),
-                                MemberAction::Retry => action.label(),
-                            };
-                            let button = Button::new(id).xsmall().outline().label(label);
                             match action {
-                                // not-an-action: the click is the consent for one sign-in run.
-                                MemberAction::SignIn => button.on_click(sign_in.on_click(&cluster)),
-                                MemberAction::Retry => button.on_click(registry::on_click(
+                                MemberAction::SignIn => Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .label(sign_in.label(&cluster))
+                                    // not-an-action: the click is the consent for one sign-in run.
+                                    .on_click(sign_in.on_click(&cluster)),
+                                MemberAction::Retry => super::theme::retry_button(
+                                    id,
                                     set_members::retry_member(&cluster),
-                                )),
+                                ),
                             }
                         }))
                         .test_support()
