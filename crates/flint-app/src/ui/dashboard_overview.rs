@@ -8,14 +8,13 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use flint_core::metrics::{Share, Usage, share};
+pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
 use flint_core::problems::{Problem, ProblemId, ProblemSeverity, ProblemSubject, WorkloadKind};
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 
 use super::super::registry::{OpenObject, OpenView};
 use super::{NO_VALUE, cleaned, format_cpu, format_memory};
 
-/// The most individual problems listed.
-pub const MAX_PROBLEM_ROWS: usize = 20;
 /// The most nodes in the allocation table.
 pub const MAX_NODE_ROWS: usize = 50;
 /// What a requested amount shows when it could not be read.
@@ -77,7 +76,7 @@ impl ProblemRow {
 }
 
 /// The kind as `OpenObject` takes it, the kind as shown, and the object's place.
-fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static str, &str, &str) {
+pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static str, &str, &str) {
     match subject {
         ProblemSubject::Container { namespace, pod, .. } => ("pods", "Pod", namespace, pod),
         ProblemSubject::Pod {
@@ -103,30 +102,43 @@ fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static str, &str,
     }
 }
 
-fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
-    let (kind, shown, namespace, name) = subject_parts(&problem.id.subject);
+pub(super) fn object_label(shown: &str, namespace: &str, name: &str) -> String {
     let place = if namespace.is_empty() {
         cleaned(name)
     } else {
         format!("{}/{}", cleaned(namespace), cleaned(name))
     };
-    let object = match &problem.id.subject {
-        ProblemSubject::Container { container, .. } => {
-            format!("{shown} {place} ({})", cleaned(container))
+    format!("{} {place}", cleaned(shown))
+}
+
+pub(super) fn subject_label(subject: &ProblemSubject) -> String {
+    let (_, shown, namespace, name) = subject_parts(subject);
+    let object = object_label(shown, namespace, name);
+    match subject {
+        ProblemSubject::Container { container, .. } => format!("{object} ({})", cleaned(container)),
+        _ => object,
+    }
+}
+
+impl OpenScope {
+    pub(super) fn object(&self, kind: String, namespace: &str, name: &str) -> OpenObject {
+        OpenObject {
+            kind,
+            namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
+            name: name.to_owned(),
+            cluster: Some(self.cluster.clone()),
+            server: self.server.clone(),
         }
-        _ => format!("{shown} {place}"),
-    };
+    }
+}
+
+fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
+    let (kind, _, namespace, name) = subject_parts(&problem.id.subject);
     ProblemRow {
         severity: problem.severity(),
         summary: problem.summary(),
-        object,
-        open: OpenObject {
-            kind: kind.to_owned(),
-            namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
-            name: name.to_owned(),
-            cluster: Some(scope.cluster.clone()),
-            server: scope.server.clone(),
-        },
+        object: subject_label(&problem.id.subject),
+        open: scope.object(kind.to_owned(), namespace, name),
     }
 }
 

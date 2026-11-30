@@ -83,6 +83,23 @@ jobs:
           wait: 120s
       - name: Install fixtures
         run: scripts/cluster-fixtures.sh
+      # The Helm tests (UP-71, UP-72) read releases the real `helm` made. Pinned, and checked
+      # against the checksum in the release notes (github.com/helm/helm/releases/tag/v4.3.1).
+      - name: Install helm
+        env:
+          HELM_VERSION: v4.3.1
+          HELM_SHA256: 0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  helm-${HELM_VERSION}-linux-amd64.tar.gz" | sha256sum --check
+          tar -xzf "helm-${HELM_VERSION}-linux-amd64.tar.gz" linux-amd64/helm
+          # Flint only runs a helm that other accounts cannot replace, so it goes in a folder of
+          # the runner's own, ahead of any helm the image carries.
+          install -D -m 0755 linux-amd64/helm "$HOME/helm-bin/helm"
+          echo "$HOME/helm-bin" >> "$GITHUB_PATH"
+          "$HOME/helm-bin/helm" version
+          ls -ld "$HOME" "$HOME/helm-bin" "$HOME/helm-bin/helm"
       - name: flint-core tests
         run: cargo test -p flint-core --locked --no-fail-fast -- --include-ignored
       - name: flint-mcp e2e
@@ -104,7 +121,7 @@ jobs:
         run: |
           leftovers="$(
             # gadgets.fixtures.flint.dev is a permanent fixture (scripts/cluster-fixtures.sh).
-            kubectl get ns,crd -o name | grep -E 'm1fix|flint|pf-test-' | grep -v 'gadgets.fixtures.flint.dev' || true
+            kubectl get ns,crd -o name | grep -E 'm1fix|flint|helm-test-|pf-test-' | grep -v 'gadgets.fixtures.flint.dev' || true
             kubectl -n demo get secret -o name | grep flint-test || true
           )"
           if [ -n "$leftovers" ]; then

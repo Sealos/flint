@@ -885,6 +885,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home.navigated();
         // As asked for: opening again after a question must open the same set.
         let again = (pins.clone(), saved.clone());
         if self.asks_before_leaving(window, cx, move |ws, window, cx| {
@@ -1640,6 +1641,7 @@ impl Workspace {
     }
 
     fn close_set(&mut self, _: &CloseClusterSet, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.navigated();
         if self.asks_before_leaving(window, cx, |ws, window, cx| {
             ws.close_set(&CloseClusterSet, window, cx)
         }) {

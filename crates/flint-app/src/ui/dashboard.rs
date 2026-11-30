@@ -36,6 +36,8 @@ use super::registry::{Bind, OnView, OpenObject, OpenView};
 
 #[path = "cluster_card.rs"]
 pub(in crate::ui) mod cluster_card;
+#[path = "cross_cluster_problems.rs"]
+pub(in crate::ui) mod cross_cluster;
 #[path = "dashboard_feed.rs"]
 mod feed;
 #[path = "dashboard_overview.rs"]
