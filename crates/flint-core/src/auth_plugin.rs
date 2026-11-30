@@ -46,13 +46,16 @@ use tower::BoxError;
 use tower::filter::{AsyncFilterLayer, AsyncPredicate};
 
 use crate::cluster::{CONNECT_TIMEOUT, PluginProblem};
-use crate::connection::policy::{CredentialGrant, CredentialLease, DeadlineEnd};
+use crate::connection::policy::{CredentialGrant, CredentialLease, DeadlineEnd, SignInSlot};
 use crate::connection::proxy::PluginVariable;
 use crate::redact;
 
 mod run_queue;
 
-pub(crate) use run_queue::{RunQueue, Turn, UNATTENDED_DEADLINE};
+pub(crate) use run_queue::{
+    Reservation, RunQueue, SignInHold, SlotWaits, Turn, UNATTENDED_DEADLINE,
+    timeout_excluding_waits,
+};
 
 /// A token this close to its expiry is refreshed first, as kube does.
 const REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
@@ -64,9 +67,10 @@ const STDERR_CAP: usize = 64 * 1024;
 pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often a running plugin is checked for having exited, while its output is still open.
 const EXIT_POLL: Duration = Duration::from_millis(25);
-/// How long an unattended run's turn is kept after its plugin was killed, for the plugin and
-/// what it started to be gone, so the next run of the program does not meet them.
-const REAP_BOUND: Duration = Duration::from_secs(2);
+/// How long a run's turn or sign-in slot is kept after its plugin ended or was killed, for the
+/// plugin and what it left in its group to be gone, so the next run does not meet them. A group
+/// still there then is killed, and the turn or slot goes on.
+const REAP_BOUND: Duration = Duration::from_secs(10);
 /// How often a plugin that must prompt checks whether Flint came to the foreground.
 const FOREGROUND_POLL: Duration = Duration::from_millis(100);
 /// How long a prompting plugin waits for another one to give the terminal back.
@@ -268,10 +272,44 @@ async fn take_turn(queue: &RunQueue, exec: &ExecConfig, program: &str) -> Turn {
     }
 }
 
+/// Waits for the app's sign-in slot, for a prompting run under `lease`: until the slot's `by` at
+/// the latest, a Sign in click's window. Past it, the click is used up
+/// ([`CredentialLease::spend_once`]), so the cluster asks for a sign-in again, and nothing
+/// starts. A click already used up is refused before it waits for anything. The wait is counted
+/// in the access's [`SlotWaits`], which the time it is bounded by leaves out.
+async fn wait_for_sign_in(
+    lease: &CredentialLease,
+    slot: &SignInSlot,
+) -> Result<SignInHold, AuthError> {
+    // A refresh under a spent click (its token due) would only be refused after its turn.
+    if lease.once_used()
+        && let Some(refusal) = lease.launch_refusal().await
+    {
+        return Err(AuthError::AuthExec(refusal));
+    }
+    let _waiting = lease.slot_waits().waiting();
+    // In the line since its connection began preparing, if it took a place then.
+    let wait = lease
+        .take_reservation()
+        .unwrap_or_else(|| slot.queue.reserve(slot.cluster.clone()))
+        .hold();
+    let Some(by) = slot.by else {
+        return Ok(wait.await);
+    };
+    if let Ok(hold) = tokio::time::timeout_at(by, wait).await {
+        return Ok(hold);
+    }
+    lease.spend_once();
+    Err(AuthError::AuthExec(
+        "other sign-ins went on past its window; sign in again".to_owned(),
+    ))
+}
+
 /// Runs `exec` once and reads its `ExecCredential`, unless `lease` has ended by the moment it
-/// would start. An unattended run waits for its turn in the app's queue first ([`RunQueue`]),
-/// and holds it until its plugin is gone. Dropping the future kills the plugin's process group,
-/// or leaves the queue.
+/// would start. A prompting run waits for the app's sign-in slot first ([`wait_for_sign_in`]),
+/// an unattended one for its turn in the app's queue ([`RunQueue`]), and either holds what it
+/// got until its plugin is gone. Dropping the future kills the plugin's process group, or
+/// leaves the queue.
 async fn run(
     exec: &ExecConfig,
     proxy: &[PluginVariable],
@@ -298,6 +336,11 @@ async fn run(
                 .filter_map(|e| Some((e.get("name")?, e.get("value")?))),
         );
     }
+    // First, before the terminal: a run that holds it must not wait behind one that waits for it.
+    let sign_in = match lease.sign_in_slot() {
+        Some(slot) => Some(wait_for_sign_in(lease, slot).await?),
+        None => None,
+    };
     // An access that takes no input never prompts, whatever the definition asks for.
     let mut interactive =
         exec.interactive_mode != Some(ExecInteractiveMode::Never) && !lease.takes_no_input();
@@ -429,6 +472,7 @@ async fn run(
         killed: false,
         terminal,
         turn,
+        sign_in,
     };
     // Only once it started: a plugin that cannot be started never had the terminal.
     running.hand_over_terminal();
@@ -677,6 +721,8 @@ struct Running {
     terminal: Option<Terminal>,
     /// An unattended run's turn in the queue, kept until the plugin is gone.
     turn: Option<Turn>,
+    /// A prompting run's hold of the sign-in slot, kept as long.
+    sign_in: Option<SignInHold>,
 }
 
 impl Running {
@@ -754,27 +800,41 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.kill_group();
         self.give_back_terminal();
-        let Some(turn) = self.turn.take() else {
+        let held = (self.turn.take(), self.sign_in.take());
+        if matches!(held, (None, None)) {
+            return;
+        }
+        // Its turn or slot is kept until the plugin and its group are gone, within
+        // [`REAP_BOUND`]: one killed (cancelled, timed out) until they are reaped and ended, one
+        // that ended by itself until a helper it left in its group (a login's callback server)
+        // has ended too. So the next run does not meet them on a cache lock or a callback port.
+        // A group still there at the bound is killed before the next run goes.
+        let Some(pgid) = self.pid else {
             return;
         };
-        // A plugin that ended by itself is gone. One killed (cancelled, timed out) keeps its
-        // turn until it and its group are, within [`REAP_BOUND`], so the next run of the
-        // program does not meet them on its cache lock.
-        let (Some(child), Some(pgid), true) = (self.child.take(), self.pid, self.killed) else {
-            return;
-        };
+        let child = self.child.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(REAP_BOUND, gone(child, pgid)).await;
-                drop(turn);
+                if tokio::time::timeout(REAP_BOUND, gone(child, pgid))
+                    .await
+                    .is_err()
+                {
+                    // SAFETY: killpg takes plain integers. A process of the group is still
+                    // there, so the id is still that group's.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
+                drop(held);
             });
         }
     }
 }
 
-/// Resolves once killed plugin `child` is reaped and no process of its group `pgid` is left.
-async fn gone(mut child: tokio::process::Child, pgid: libc::pid_t) {
-    let _ = child.wait().await;
+/// Resolves once plugin `child`, if not reaped yet, is, and no process of its group `pgid` is
+/// left.
+async fn gone(child: Option<tokio::process::Child>, pgid: libc::pid_t) {
+    if let Some(mut child) = child {
+        let _ = child.wait().await;
+    }
     // SAFETY: signal 0 only checks that some process of the group exists.
     while unsafe { libc::killpg(pgid, 0) } == 0 {
         tokio::time::sleep(EXIT_POLL).await;
@@ -889,8 +949,9 @@ pub(crate) type TokenLayer = AsyncFilterLayer<RefreshingToken>;
 
 /// A plugin token that expires, shared by every request of one client. The first request that
 /// finds it within [`REFRESH_MARGIN`] of its expiry starts a refresh: the plugin runs again in a
-/// task of its own, bounded by [`CONNECT_TIMEOUT`] ([`UNATTENDED_DEADLINE`] for a run nobody
-/// watches, its time in the queue included), and stores what it got. Requests wait for that
+/// task of its own, bounded by [`CONNECT_TIMEOUT`] once it has the sign-in slot
+/// ([`UNATTENDED_DEADLINE`] for a run nobody watches, its time in the queue included), and
+/// stores what it got. Requests wait for that
 /// one refresh; one that gives up (its own deadline) stops waiting, and the refresh goes on for
 /// the next. So one client runs at most one plugin at a time, and a slow login is not restarted
 /// by every short request.
@@ -1089,7 +1150,6 @@ impl RefreshingToken {
         let stopped = AuthError::AuthExec(format!("{STOPPED}{name}"));
         // From the moment it asked, its time in the queue included.
         let deadline = unattended_deadline(&lease);
-        let bound = deadline.unwrap_or_else(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
         let task = tokio::spawn(async move {
             let mut started = false;
             if deadline.is_some() {
@@ -1099,8 +1159,9 @@ impl RefreshingToken {
             let result = tokio::select! {
                 biased;
                 () = lease.revoked() => None,
-                result = tokio::time::timeout_at(
-                    bound,
+                result = refresh_bounded(
+                    &lease,
+                    deadline,
                     run(&exec, &proxy, &lease, deadline, terminal, || started = true),
                 ) => Some(result),
             };
@@ -1111,7 +1172,7 @@ impl RefreshingToken {
                 return Err(Arc::new(not_allowed()));
             };
             match result {
-                Ok(Ok(Credential::Token {
+                Some(Ok(Credential::Token {
                     token,
                     expires: Some(expires),
                 })) => {
@@ -1127,24 +1188,24 @@ impl RefreshingToken {
                     Ok(token)
                 }
                 // kube's answer when a refresh no longer returns an expiring token.
-                Ok(Ok(_)) => {
+                Some(Ok(_)) => {
                     lease.note_failed();
                     Err(Arc::new(AuthError::UnrefreshableTokenResponse))
                 }
                 // It never ran: nothing failed, and the next request tries again.
-                Ok(Err(e)) if waited_out(&e) => Err(Arc::new(e)),
-                Ok(Err(e)) => {
+                Some(Err(e)) if waited_out(&e) => Err(Arc::new(e)),
+                Some(Err(e)) => {
                     lease.note_failed();
                     Err(Arc::new(e))
                 }
-                Err(_) if deadline.is_some() => {
+                None if deadline.is_some() => {
                     let error = past_deadline(&lease, &exec, started);
                     if started {
                         lease.note_failed();
                     }
                     Err(Arc::new(error))
                 }
-                Err(_) => {
+                None => {
                     lease.note_failed();
                     if started && exec.interactive_mode != Some(ExecInteractiveMode::Never) {
                         state.resting = Some((
@@ -1165,6 +1226,19 @@ impl RefreshingToken {
         async move { task.await.unwrap_or_else(|_| Err(Arc::new(stopped))) }
             .boxed()
             .shared()
+    }
+}
+
+/// A refresh's `running`, bounded by an unattended run's `deadline`, or else by
+/// [`CONNECT_TIMEOUT`] from the moment it got the sign-in slot. `None` if it ran out of time.
+async fn refresh_bounded<T>(
+    lease: &CredentialLease,
+    deadline: Option<tokio::time::Instant>,
+    running: impl Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, running).await.ok(),
+        None => timeout_excluding_waits(lease.slot_waits(), CONNECT_TIMEOUT, running).await,
     }
 }
 
