@@ -37,11 +37,21 @@ pub(crate) struct Hub {
     /// Channels of subscriptions bound to an admitted member, by subscription id. Each gets what
     /// the hub publishes only until [`Hub::detach_member`], so it never sees another server's rows.
     member_feeds: Mutex<HashMap<u64, MemberFeed>>,
-    /// Whether the published snapshot only stands in for rows let go while nobody read them
-    /// ([`Hub::forget_rows`]). A new subscriber waits for the task's next snapshot instead of
-    /// reading it. Held across every delivery, so a subscriber never reads it as current.
-    unread: Mutex<bool>,
+    /// Held while [`Hub::forget_rows`] checks that nobody reads the hub and sends what stands
+    /// in for its rows, and while a subscriber or member feed joins, so a new reader either
+    /// arrives first (and the rows stay) or finds the stand-in (and waits for the task's next
+    /// snapshot). Whether a snapshot is a stand-in is [`KindSnapshot::stand_in`]: carried by
+    /// the snapshot itself, so no reader can pair the flag with other rows.
+    joining: Mutex<()>,
+    /// Test hook: called whenever the recorded state may have changed, at the first moment
+    /// another thread could read it, as if the manager stopped the watch right then.
+    #[cfg(test)]
+    pub state_probe: Mutex<Option<StateProbe>>,
 }
+
+/// A test hook on the recorded state ([`Hub::state_probe`]).
+#[cfg(test)]
+pub(crate) type StateProbe = Box<dyn FnMut(&Hub) + Send>;
 
 /// The channel of one subscription bound to an admitted member.
 pub(crate) type MemberFeed = watch::Sender<Arc<KindSnapshot>>;
@@ -83,7 +93,9 @@ impl Hub {
             peeks: Mutex::new(Vec::new()),
             outage: None,
             member_feeds: Mutex::new(HashMap::new()),
-            unread: Mutex::new(false),
+            joining: Mutex::new(()),
+            #[cfg(test)]
+            state_probe: Mutex::new(None),
         }
     }
 
@@ -111,14 +123,6 @@ impl Hub {
 
     /// Sends `snapshot` to every subscription, those bound to a member included.
     fn deliver(&self, snapshot: Arc<KindSnapshot>) {
-        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-        *unread = false;
-        self.send_to_all(snapshot);
-        drop(unread);
-    }
-
-    /// [`Hub::deliver`] without touching [`Hub::unread`]: the caller holds its lock.
-    fn send_to_all(&self, snapshot: Arc<KindSnapshot>) {
         self.tx.send_replace(snapshot.clone());
         let mut feeds = self.member_feeds.lock().unwrap_or_else(|e| e.into_inner());
         feeds.retain(|_, feed| !feed.is_closed());
@@ -129,16 +133,17 @@ impl Hub {
 
     /// Starts `feed` on what the hub holds now. Under the lock [`Hub::deliver`] takes last, so no
     /// publish falls between the two.
-    /// Rows let go while nobody read them are not sent: the feed gets the task's next snapshot.
+    /// A stand-in for rows let go is not sent: the feed gets the task's next snapshot.
     fn attach_member(&self, id: u64, feed: MemberFeed) {
-        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        let joining = self.joining.lock().unwrap_or_else(|e| e.into_inner());
         let mut feeds = self.member_feeds.lock().unwrap_or_else(|e| e.into_inner());
-        if !*unread {
-            feed.send_replace(self.latest());
+        let latest = self.latest();
+        if !latest.stand_in {
+            feed.send_replace(latest);
         }
         feeds.insert(id, feed);
         drop(feeds);
-        drop(unread);
+        drop(joining);
         self.wake.notify_one();
     }
 
@@ -180,6 +185,7 @@ impl Hub {
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<KindSnapshot>> {
+        let _joining = self.joining.lock().unwrap_or_else(|e| e.into_inner());
         self.tx.subscribe()
     }
 
@@ -189,9 +195,9 @@ impl Hub {
     /// which it publishes when woken. A new subscriber never reads an empty list made up for
     /// nobody.
     pub fn subscribe_current(&self) -> watch::Receiver<Arc<KindSnapshot>> {
-        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        let _joining = self.joining.lock().unwrap_or_else(|e| e.into_inner());
         let mut rx = self.tx.subscribe();
-        if !*unread {
+        if !rx.borrow().stand_in {
             rx.mark_changed();
         }
         rx
@@ -200,13 +206,13 @@ impl Hub {
     /// What the task last published, if someone subscribes and so it is current: not what
     /// stands in for rows let go ([`Hub::forget_rows`]), nor rows nobody reads.
     pub fn read_current(&self) -> Option<Arc<KindSnapshot>> {
-        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-        (!*unread && self.listeners() > 0).then(|| self.latest())
+        let latest = self.latest();
+        (!latest.stand_in && self.listeners() > 0).then_some(latest)
     }
 
     /// Whether the published snapshot only stands in for rows let go ([`Hub::forget_rows`]).
     pub fn is_unread(&self) -> bool {
-        *self.unread.lock().unwrap_or_else(|e| e.into_inner())
+        self.tx.borrow().stand_in
     }
 
     pub fn latest(&self) -> Arc<KindSnapshot> {
@@ -266,23 +272,23 @@ impl Hub {
 
     /// Lets go of the rows last published, if `epoch` still owns the hub and nobody reads it:
     /// a watch that keeps running (All mode) holds its own store, so the old rows would only
-    /// outlive the objects they show. What stands in for them is marked [`Hub::unread`], so
-    /// whoever subscribes next waits for the task's next snapshot, which it publishes when
-    /// woken, and a one-off read asks the task. The recorded state stays the task's, so status
-    /// displays do not change.
+    /// outlive the objects they show. What stands in for them is marked
+    /// [`KindSnapshot::stand_in`], so whoever subscribes next waits for the task's next
+    /// snapshot, which it publishes when woken, and a one-off read asks the task. The recorded
+    /// state stays the task's, so status displays do not change.
     pub fn forget_rows(&self, epoch: u64) {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         if *owner != epoch {
             return;
         }
-        let mut flag = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        let joining = self.joining.lock().unwrap_or_else(|e| e.into_inner());
         // Someone subscribed meanwhile: the task publishes for them. A lane's hub is always read
         // by its merger; the lane's task asked the merged list's hub instead.
         if self.on_publish.is_none() && self.listeners() > 0 {
             return;
         }
         let latest = self.latest();
-        if latest.rows.is_empty() {
+        if latest.rows.is_empty() || latest.stand_in {
             return;
         }
         let mut unread = KindSnapshot::empty(
@@ -293,10 +299,10 @@ impl Hub {
         unread.namespaced = latest.namespaced;
         unread.feed = latest.feed;
         unread.version = VERSION.fetch_add(1, Ordering::Relaxed) + 1;
+        unread.stand_in = true;
         drop(latest);
-        *flag = true;
-        self.send_to_all(Arc::new(unread));
-        drop(flag);
+        self.deliver(Arc::new(unread));
+        drop(joining);
         drop(owner);
     }
 
@@ -306,10 +312,25 @@ impl Hub {
         if *owner == epoch {
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
             self.end_outage_if_synced(state);
+            #[cfg(test)]
+            self.probe_state();
             // A merger follows the state of its lanes even while they publish no snapshots.
             if let Some(notify) = &self.on_publish {
                 notify.notify_one();
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn probe_state(&self) {
+        let probe = self
+            .state_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut probe) = probe {
+            probe(self);
+            *self.state_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
         }
     }
 
@@ -348,6 +369,8 @@ impl Hub {
         snapshot.version = VERSION.fetch_add(1, Ordering::Relaxed) + 1;
         self.deliver(Arc::new(snapshot));
         drop(state);
+        #[cfg(test)]
+        self.probe_state();
         if let Some(notify) = &self.on_publish {
             notify.notify_one();
         }
@@ -367,7 +390,7 @@ impl Hub {
     /// watch task's, so a kind nothing watches never counts as reconnecting.
     fn show_outage(&self, error: &str, rows: Option<&Arc<KindSnapshot>>) {
         let _owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_unread() {
+        if self.latest().stand_in {
             // A running watch let its rows go: its next snapshot, rows and state, shows the
             // outage.
             return;
@@ -566,7 +589,8 @@ impl HubRegistry {
             rows: HashMap::new(),
         });
         outage.error = error;
-        if !latest.rows.is_empty() {
+        // A stand-in is no rows at all, not an empty list.
+        if !latest.rows.is_empty() && !latest.stand_in {
             outage.rows.insert(kind.clone(), latest);
         }
     }

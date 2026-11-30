@@ -116,6 +116,11 @@ pub struct KindSnapshot {
     /// Set when the user may not list this kind in all namespaces, so it is listed namespace
     /// by namespace instead: the rows come only from these namespaces.
     pub limited_to: Option<Arc<NamespaceLimit>>,
+    /// Set on a rowless snapshot that only stands in for rows a watch let go while nobody read
+    /// them: it is not the kind's list, and is never read as current. A new subscriber waits
+    /// for the watch's next snapshot instead, and a merged list built from one is not
+    /// published.
+    pub stand_in: bool,
 }
 
 /// Which namespaces a namespace-limited list covers (see [`KindSnapshot::limited_to`]).

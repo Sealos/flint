@@ -1043,9 +1043,11 @@ fn a_limited_member_counts_the_namespaces_it_left_out() {
     assert_eq!(
         super::limit_detail("Pods", &limit(&[])),
         "Could not list Pods in any namespace: pods is forbidden. 4 more namespaces were not \
-         listed: pick the ones you need in the namespace filter."
+         listed: select this cluster to pick the ones you need in its namespace filter."
     );
+    // The set's header offers no namespace filter: the text never points at one there.
     assert!(super::limit_detail("Pods", &limit(&["demo"])).ends_with(
-        "4 more namespaces were not listed: pick the ones you need in the namespace filter."
+        "4 more namespaces were not listed: select this cluster to pick the ones you need in \
+         its namespace filter."
     ));
 }

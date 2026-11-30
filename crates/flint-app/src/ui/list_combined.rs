@@ -46,8 +46,8 @@ use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip, tabular_figures,
-    unlisted_text,
+    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip,
+    tabular_figures, unlisted_text,
 };
 
 /// Selects a row by its cluster and uid, as clicking it does.
@@ -1545,11 +1545,13 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
         })
 }
 
-/// What a limited member's rows cover, in full.
+/// What a limited member's rows cover, in full. The set's list has no namespace filter of its
+/// own, so namespaces left out are picked once the member's cluster is selected.
 pub(super) fn limit_detail(label: &str, limit: &flint_core::NamespaceLimit) -> String {
+    let pick = NamespacePick::SelectCluster;
     if limit.listed.is_empty() {
         let failed = format!("Could not list {label} in any namespace: {}", limit.reason);
-        match unlisted_text(limit) {
+        match unlisted_text(limit, pick) {
             Some(unlisted) => {
                 let stop = if failed.ends_with('.') { "" } else { "." };
                 format!("{failed}{stop} {unlisted}")
@@ -1557,7 +1559,7 @@ pub(super) fn limit_detail(label: &str, limit: &flint_core::NamespaceLimit) -> S
             None => failed,
         }
     } else {
-        limited_text(label, limit)
+        limited_text(label, limit, pick)
     }
 }
 

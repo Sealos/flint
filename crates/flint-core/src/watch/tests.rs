@@ -1986,6 +1986,119 @@ async fn a_watch_nobody_reads_keeps_its_rows_for_an_outage() {
     assert_eq!(first.rows.len(), 1, "the outage kept them");
 }
 
+/// Calls `stop` on the hub's state, once, at the first moment another thread could read a lost
+/// connection, as the manager stopping the watch right then would.
+fn stop_when_outage_shows(
+    hub: &Hub,
+    mut stop: impl FnMut(&Hub) + Send + 'static,
+) -> Arc<AtomicBool> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let seen = stopped.clone();
+    *hub.state_probe.lock().unwrap() = Some(Box::new(move |hub: &Hub| {
+        if matches!(hub.state(), SyncState::Reconnecting { error: Some(_) })
+            && !seen.swap(true, Ordering::SeqCst)
+        {
+            stop(hub);
+        }
+    }));
+    stopped
+}
+
+/// Waits (in paused time) until `flag` is set.
+async fn until_set(flag: &AtomicBool) {
+    for _ in 0..1000 {
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never set");
+}
+
+// covers UP-27: a watch that let its rows go records a lost connection and puts the rows back
+// in one step, so a stop at the very moment the outage shows keeps them for the next view
+// (#143).
+#[tokio::test(start_paused = true)]
+async fn a_stop_as_the_outage_shows_keeps_the_rows_let_go() {
+    let fake = Fake::new();
+    fake.list("pods", pod("u1", "web", "Running", "5", true));
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, None);
+    until(&mut rx, |s| {
+        s.state == SyncState::Synced && s.rows.len() == 1
+    })
+    .await;
+    drop(rx);
+    hub.wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(hub.is_unread());
+
+    let hubs = HubRegistry::default();
+    let kept = hubs.clone();
+    let stopped = stop_when_outage_shows(&hub, move |hub| {
+        kept.keep_for_outage("c", &KindId::pods(), hub);
+    });
+    lose_connection(&fake, "pods");
+    until_set(&stopped).await;
+    let resume = hubs.resume("c", &KindId::pods()).expect("in an outage");
+    assert_eq!(resume.rows.map(|r| r.rows.len()), Some(1), "kept");
+    task.abort();
+}
+
+// covers UP-27: a namespace-limited list nobody reads, one of whose namespaces loses its
+// connection while the other still stands in for its rows, never makes the first namespace's
+// rows alone its list: not for the next subscriber, nor for a stop during the outage. The next
+// subscriber's first read has both namespaces (#143).
+#[tokio::test(start_paused = true)]
+async fn a_merged_list_never_shows_one_lanes_rows_as_the_outage() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    fake.list(
+        "pods/a",
+        pod_table(&[("u1", "a", "x", "Running")], true, "10"),
+    );
+    fake.list(
+        "pods/b",
+        pod_table(&[("u2", "b", "y", "Running")], true, "10"),
+    );
+    let (_scope_tx, scope) = tokio::sync::watch::channel::<Arc<[String]>>(Arc::from(vec![
+        "a".to_owned(),
+        "b".to_owned(),
+    ]));
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    until(&mut rx, |s| names(s) == ["x", "y"]).await;
+    drop(rx);
+    hub.wake.notify_one();
+    tokio::time::sleep(config().publish_interval * 2).await;
+    assert!(hub.is_unread(), "the merged rows went");
+
+    let hubs = HubRegistry::default();
+    let kept = hubs.clone();
+    let stopped = stop_when_outage_shows(&hub, move |hub| {
+        kept.keep_for_outage("c", &KindId::pods(), hub);
+    });
+    lose_connection(&fake, "pods/a");
+    until_set(&stopped).await;
+    let resume = hubs.resume("c", &KindId::pods()).expect("in an outage");
+    assert!(
+        resume.rows.is_none(),
+        "no partial list kept: {:?}",
+        resume.rows
+    );
+    let latest = hub.latest();
+    assert!(latest.stand_in && latest.rows.is_empty(), "{latest:?}");
+
+    let mut rx = hub.subscribe_current();
+    assert!(!rx.has_changed().unwrap(), "nothing to read yet");
+    hub.wake.notify_one();
+    rx.changed().await.unwrap();
+    let first = rx.borrow_and_update().clone();
+    assert_eq!(names(&first), ["x", "y"]);
+    assert!(is_reconnecting(&first), "{:?}", first.state);
+    task.abort();
+}
+
 // covers UP-27: rows from one connection never show on the next, and a synced kind ends it.
 #[tokio::test]
 async fn what_an_outage_kept_goes_with_the_connection_or_a_synced_kind() {

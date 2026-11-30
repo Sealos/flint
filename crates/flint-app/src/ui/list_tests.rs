@@ -1334,7 +1334,11 @@ fn a_denied_limited_list_names_its_namespaces() {
 // banner claims neither, and no server text reaches it.
 #[test]
 fn the_limited_banner_does_not_call_a_failed_namespace_forbidden() {
-    let text = super::limited_text("Pods", &namespace_limit(&["demo"], &["gone"]));
+    let text = super::limited_text(
+        "Pods",
+        &namespace_limit(&["demo"], &["gone"]),
+        super::NamespacePick::Filter,
+    );
     assert_eq!(
         text,
         "Showing Pods in 1 namespace only (demo): you may not list Pods in all namespaces. \
@@ -1365,7 +1369,7 @@ fn a_list_refused_in_every_namespace_tried_counts_those_left_out() {
 fn the_limited_banner_counts_namespaces_left_out() {
     let mut limit = namespace_limit(&["demo"], &[]);
     limit.unlisted = 3;
-    let text = super::limited_text("Pods", &limit);
+    let text = super::limited_text("Pods", &limit, super::NamespacePick::Filter);
     assert!(
         text.ends_with(
             " 3 more namespaces were not listed: pick the ones you need in the namespace filter."

@@ -2111,10 +2111,25 @@ fn rows_revision(snapshot: &KindSnapshot, namespace: Option<&str>) -> Option<u64
     (revision > 0).then_some(revision)
 }
 
+/// Where the namespaces a list left out past its cap are picked: a cluster's own namespace
+/// filter, which a cluster set's list does not offer, so a set member's text says to select
+/// that cluster first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespacePick {
+    /// The list's own namespace filter.
+    Filter,
+    /// The namespace filter of the member's cluster, once selected.
+    SelectCluster,
+}
+
 /// "Showing Pods in 2 namespaces only (demo, team-a): you may not list Pods in all namespaces."
 /// Then the namespaces whose lists failed, and how many were left out, if any. A list that
 /// listed no namespace leaves the first sentence out: its state says why.
-pub fn limited_text(label: &str, limit: &flint_core::NamespaceLimit) -> String {
+pub fn limited_text(
+    label: &str,
+    limit: &flint_core::NamespaceLimit,
+    pick: NamespacePick,
+) -> String {
     let mut sentences = Vec::new();
     if !limit.listed.is_empty() {
         let names = limit.listed.join(", ");
@@ -2133,24 +2148,33 @@ pub fn limited_text(label: &str, limit: &flint_core::NamespaceLimit) -> String {
             limit.denied.join(", ")
         ));
     }
-    sentences.extend(unlisted_text(limit));
+    sentences.extend(unlisted_text(limit, pick));
     sentences.join(" ")
 }
 
 /// The banner of a namespace-limited list: [`limited_text`], when it lists some namespaces or
 /// left some out. One that listed none and left none out has its state say why.
 pub fn limited_banner(label: &str, limit: &flint_core::NamespaceLimit) -> Option<String> {
-    (!limit.listed.is_empty() || limit.unlisted > 0).then(|| limited_text(label, limit))
+    (!limit.listed.is_empty() || limit.unlisted > 0)
+        .then(|| limited_text(label, limit, NamespacePick::Filter))
 }
 
-/// "3 more namespaces were not listed: …", for a list that left namespaces out past its cap.
-pub fn unlisted_text(limit: &flint_core::NamespaceLimit) -> Option<String> {
+/// "3 more namespaces were not listed: ...", for a list that left namespaces out past its cap.
+pub fn unlisted_text(limit: &flint_core::NamespaceLimit, pick: NamespacePick) -> Option<String> {
+    let (it, them) = match pick {
+        NamespacePick::Filter => (
+            "pick it in the namespace filter",
+            "pick the ones you need in the namespace filter",
+        ),
+        NamespacePick::SelectCluster => (
+            "select this cluster to pick it in its namespace filter",
+            "select this cluster to pick the ones you need in its namespace filter",
+        ),
+    };
     match limit.unlisted {
         0 => None,
-        1 => Some("1 more namespace was not listed: pick it in the namespace filter.".to_owned()),
-        n => Some(format!(
-            "{n} more namespaces were not listed: pick the ones you need in the namespace filter."
-        )),
+        1 => Some(format!("1 more namespace was not listed: {it}.")),
+        n => Some(format!("{n} more namespaces were not listed: {them}.")),
     }
 }
 
