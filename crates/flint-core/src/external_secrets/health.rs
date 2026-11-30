@@ -167,6 +167,22 @@ pub fn stale(es: &ExternalSecret, now: Timestamp) -> Option<Stale> {
     })
 }
 
+/// Whether checking for this target can change the resource's finding. A non-Merge sync
+/// failure takes precedence over a missing target unless the operator says it is missing.
+pub(crate) fn needs_target_check(es: &ExternalSecret, now: Timestamp) -> bool {
+    es.checks_target()
+        && !es.target_deleted_on_purpose()
+        && (es.operator_reports_target_missing()
+            || ((es.creation == CreationPolicy::Merge
+                || !matches!(es.ready, Readiness::NotReady { .. }))
+                && target_grace_passed(es, now)))
+}
+
+fn target_grace_passed(es: &ExternalSecret, now: Timestamp) -> bool {
+    es.refresh_time
+        .is_some_and(|synced| now.duration_since(synced) >= TARGET_MISSING_GRACE)
+}
+
 impl Inventory {
     /// Judges every resource at `now`.
     pub fn assess(&self, now: Timestamp) -> Assessment {
@@ -349,10 +365,7 @@ impl Inventory {
         if es.operator_reports_target_missing() {
             return exists != Some(true);
         }
-        exists == Some(false)
-            && es
-                .refresh_time
-                .is_some_and(|synced| now.duration_since(synced) >= TARGET_MISSING_GRACE)
+        exists == Some(false) && target_grace_passed(es, now)
     }
 }
 

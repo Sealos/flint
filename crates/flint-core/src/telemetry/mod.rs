@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the eleven kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the fifteen kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,7 +10,7 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the eleven kinds, reads node metrics, asks once for the
+//! none to give. It lists and watches the fifteen kinds, reads node metrics, asks once for the
 //! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
 //! KEDA and NodePools and NodeClaims from Karpenter, add-ons: before listing one of them it asks
 //! discovery whether the cluster serves it, and where it does not it is known to have none,
@@ -35,6 +35,7 @@
 mod board;
 mod capacity;
 mod checked;
+mod external_secrets;
 mod feed;
 mod kept_discovery;
 mod metrics;
@@ -127,11 +128,15 @@ pub enum WatchedKind {
     NodePools,
     /// Karpenter's, on a cluster that serves them.
     NodeClaims,
+    ExternalSecrets,
+    ClusterExternalSecrets,
+    SecretStores,
+    ClusterSecretStores,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -143,14 +148,34 @@ impl WatchedKind {
         Self::ScaledObjects,
         Self::NodePools,
         Self::NodeClaims,
+        Self::ExternalSecrets,
+        Self::ClusterExternalSecrets,
+        Self::SecretStores,
+        Self::ClusterSecretStores,
     ];
+
+    pub const fn of_external_secrets(kind: crate::external_secrets::EsKind) -> Self {
+        use crate::external_secrets::EsKind;
+        match kind {
+            EsKind::ExternalSecret => Self::ExternalSecrets,
+            EsKind::ClusterExternalSecret => Self::ClusterExternalSecrets,
+            EsKind::SecretStore => Self::SecretStores,
+            EsKind::ClusterSecretStore => Self::ClusterSecretStores,
+        }
+    }
 
     /// Whether a cluster may lack it: it comes from an add-on whose CRD is not installed
     /// everywhere. Not served, it holds no objects, so nothing is unchecked for want of it.
     pub const fn optional(self) -> bool {
         matches!(
             self,
-            Self::ScaledObjects | Self::NodePools | Self::NodeClaims
+            Self::ScaledObjects
+                | Self::NodePools
+                | Self::NodeClaims
+                | Self::ExternalSecrets
+                | Self::ClusterExternalSecrets
+                | Self::SecretStores
+                | Self::ClusterSecretStores
         )
     }
 }
@@ -254,6 +279,8 @@ pub struct TelemetrySnapshot {
     pub settling: Vec<ProblemId>,
     /// The objects this pass judged, so a list can tell a healthy row from one not seen yet.
     pub checked: Arc<CheckedObjects>,
+    /// Failing ExternalSecrets grouped under another problem, for the individual list rows.
+    pub grouped_external_secrets: Arc<[crate::external_secrets::Subject]>,
     pub counts: ProblemCounts,
     pub metrics: MetricsCheck,
     /// `None` while nodes cannot be relied on.
@@ -279,6 +306,7 @@ impl TelemetrySnapshot {
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             settling: Vec::new(),
             checked: Arc::default(),
+            grouped_external_secrets: Arc::default(),
             counts: summariser.summarise(&ProblemSnapshot::unavailable(), at),
             metrics: MetricsCheck::Waiting,
             capacity: None,
@@ -315,6 +343,7 @@ impl TelemetrySnapshot {
             && self.unchecked == other.unchecked
             && self.settling == other.settling
             && self.checked == other.checked
+            && self.grouped_external_secrets == other.grouped_external_secrets
             && self.counts == other.counts
             && self.metrics == other.metrics
             && self.capacity == other.capacity
@@ -368,6 +397,7 @@ impl Default for TelemetryTiming {
 #[derive(Debug)]
 struct Shared {
     stores: Mutex<Stores>,
+    external_secrets_discovery: served::ExternalSecretsDiscoveryCache,
     metrics: Mutex<MetricsCheck>,
     version: Mutex<VersionCheck>,
     /// Something changed, so the next pass should run.
@@ -382,6 +412,7 @@ impl Shared {
     fn new(waits: ProblemWaits) -> Self {
         Self {
             stores: Mutex::default(),
+            external_secrets_discovery: Default::default(),
             metrics: Mutex::default(),
             version: Mutex::default(),
             dirty: Notify::new(),
@@ -489,7 +520,25 @@ impl Telemetry {
         tasks.spawn(kind.clone().run::<HorizontalPodAutoscaler>());
         tasks.spawn(kind.clone().run::<crate::problems::ScaledObject>());
         tasks.spawn(kind.clone().run::<crate::problems::NodePool>());
-        tasks.spawn(kind.run::<crate::problems::NodeClaim>());
+        tasks.spawn(kind.clone().run::<crate::problems::NodeClaim>());
+        tasks.spawn(
+            kind.clone()
+                .run::<external_secrets::WatchedExternalSecret>(),
+        );
+        tasks.spawn(
+            kind.clone()
+                .run::<external_secrets::WatchedClusterExternalSecret>(),
+        );
+        tasks.spawn(kind.clone().run::<external_secrets::WatchedSecretStore>());
+        tasks.spawn(kind.run::<external_secrets::WatchedClusterSecretStore>());
+        tasks.spawn(external_secrets::check_targets(
+            client.clone(),
+            requests.clone(),
+            Arc::clone(&shared),
+            timing
+                .list_timeout
+                .min(crate::external_secrets::READ_DEADLINE),
+        ));
         tasks.spawn(read_version(
             client.clone(),
             requests.clone(),

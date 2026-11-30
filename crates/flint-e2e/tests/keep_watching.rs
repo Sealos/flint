@@ -603,9 +603,9 @@ async fn a_kept_connection_discovers_on_the_token_it_holds() {
     assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
 }
 
-// covers #210
+// covers UP-141
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
+async fn up_141_a_due_token_is_not_refreshed_for_kept_discovery() {
     let f = fixture(EXPIRED, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
@@ -619,20 +619,22 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
     })
     .await
     .unwrap();
-    // The ScaledObjects feed asks discovery once, on a new token like its other first reads,
-    // whether the cluster serves them; it does not, so it asks again only ten minutes later.
+    // The feed's optional-kind checks ask /apis during startup, on a new token like its
+    // other first reads. Kept coverage starts with /api and needs a token already held.
     f.b.wait_for_request(WAIT, |request| request.path == "/apis")
         .await
         .unwrap();
     let runs = runs_once_settled(&f).await;
+    let startup_discovery = discovery_requests(&f.b);
     // Past discovery's first retries: each would need a new token.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        1,
-        "nothing was sent without a token, past the feed's own question"
+        startup_discovery,
+        "nothing was sent without a token after the feed's own questions"
     );
+    assert!(f.b.requests().iter().all(|request| request.path != "/api"));
     assert!(vouches_for_none(&f));
     assert_eq!(
         f.status().await,

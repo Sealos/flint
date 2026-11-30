@@ -98,6 +98,16 @@ impl<'a> Target<'a> {
                 kind: "Node",
                 name,
             },
+            AlertSubject::ExternalSecrets {
+                kind,
+                namespace,
+                name,
+            } => Self {
+                namespace: namespace.as_deref(),
+                group: flint_core::external_secrets::GROUP,
+                kind: kind.kind(),
+                name,
+            },
             AlertSubject::Scaler {
                 scaler,
                 namespace,
@@ -334,7 +344,8 @@ fn comes_from_pods(kind: ProblemKind) -> bool {
         ProblemKind::NodeNotReady
         | ProblemKind::JobFailed
         | ProblemKind::WorkloadShort
-        | ProblemKind::Scaling(..) => false,
+        | ProblemKind::Scaling(..)
+        | ProblemKind::ExternalSecrets(..) => false,
     }
 }
 

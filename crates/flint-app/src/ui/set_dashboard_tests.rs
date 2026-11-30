@@ -940,6 +940,7 @@ fn crashing_card(pods: &[&str]) -> SetCard {
                 },
                 owner: None,
                 owner_known: true,
+                affected: 0,
                 reason: Some(ProblemReason::CrashLoopBackOff),
                 since: Some(Timestamp::from_second(1_000).unwrap()),
             })
@@ -1041,4 +1042,66 @@ async fn returning_to_the_set_overview_ends_a_waiting_problem_click(cx: &mut Tes
     t.dispatch(cx, "workspace::OpenClusterOverview", Value::Null)
         .unwrap();
     assert!(!waiting(cx, &t));
+}
+
+// covers UP-141
+#[test]
+fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
+    use flint_core::external_secrets::{EsKind, Subject};
+    use flint_core::problems::{
+        ExternalSecretsIssue, Problem, ProblemId, ProblemKind, ProblemSubject,
+    };
+
+    let category = ProblemCategory::ExternalSecrets;
+    let member = |cluster: &str, count, kind: Option<EsKind>| {
+        let counts = |at| if at == category { count } else { Some(0) };
+        let problem = kind.map(|kind| Problem {
+            id: ProblemId {
+                cluster: cluster.into(),
+                kind: ProblemKind::ExternalSecrets(
+                    kind,
+                    if kind == EsKind::ExternalSecret {
+                        ExternalSecretsIssue::SyncFailed
+                    } else {
+                        ExternalSecretsIssue::StoreNotReady
+                    },
+                ),
+                subject: ProblemSubject::ExternalSecrets(Subject {
+                    kind,
+                    namespace: Some("demo".into()),
+                    name: "broken".into(),
+                    uid: None,
+                }),
+            },
+            owner: None,
+            owner_known: true,
+            reason: None,
+            since: None,
+            affected: if kind == EsKind::ExternalSecret { 0 } else { 2 },
+        });
+        SetCard {
+            tiles: tiles(counts),
+            counts: ProblemCounts::from_fn(counts),
+            problems: Some(problem.into_iter().collect()),
+            ..card_with(cluster, CardState::Live, Some(0), cluster)
+        }
+    };
+    let model = assemble(vec![
+        member("a", Some(1), Some(EsKind::ExternalSecret)),
+        member("b", Some(1), Some(EsKind::SecretStore)),
+        member("c", None, None),
+        member("d", Some(0), None),
+    ]);
+    let eso = total(&model, category);
+    assert_eq!(eso.known, 2);
+    assert_eq!(eso.missing, 1);
+    assert_eq!(eso.value(4), "2+");
+    assert!(eso.opens);
+    assert_eq!(
+        total_kind(&model.cards, category),
+        Some("secretstores.external-secrets.io")
+    );
+    assert_eq!(total(&model, ProblemCategory::Karpenter).known, 0);
+    assert!(total(&assemble(vec![member("d", Some(0), None)]), category).hidden());
+    assert!(!total(&assemble(vec![member("c", None, None)]), category).hidden());
 }

@@ -46,7 +46,7 @@ pub struct ProblemRow {
     pub reason: Option<ProblemReason>,
     /// Age of the newest known start, clamped to zero for future timestamps.
     pub age: Option<SignedDuration>,
-    /// Number of problems in this group.
+    /// Number of problems in this group, or affected ExternalSecrets for a grouped finding.
     pub count: usize,
 }
 
@@ -117,7 +117,11 @@ pub fn build<'a>(
             let (representative, count) = groups
                 .entry((cluster, problem.kind(), target))
                 .or_insert((problem, 0));
-            *count += 1;
+            *count += if matches!(problem.kind(), ProblemKind::ExternalSecrets(..)) {
+                problem.affected
+            } else {
+                1
+            };
             if representative_key(problem) < representative_key(representative) {
                 *representative = problem;
             }
@@ -190,6 +194,7 @@ enum ObjectIdentity<'a> {
     Job(Option<&'a str>),
     Workload(WorkloadKind, Option<&'a str>),
     Scaler(Scaler, Option<&'a str>),
+    ExternalSecrets(crate::external_secrets::EsKind, Option<&'a str>),
 }
 
 impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
@@ -246,6 +251,11 @@ impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
                 namespace.as_str(),
                 ObjectIdentity::Scaler(*scaler, uid.as_deref()),
             ),
+            ProblemSubject::ExternalSecrets(subject) => (
+                subject.name.as_str(),
+                subject.namespace.as_deref().unwrap_or_default(),
+                ObjectIdentity::ExternalSecrets(subject.kind, subject.uid.as_deref()),
+            ),
         };
         Self {
             name,
@@ -278,6 +288,7 @@ mod tests {
             },
             owner: Some(ProblemOwner::workload(WorkloadKind::Deployment, "shop")),
             owner_known: true,
+            affected: 0,
             reason: Some(ProblemReason::CrashLoopBackOff),
             since: since.map(at),
         }
@@ -295,6 +306,7 @@ mod tests {
             },
             owner: None,
             owner_known: true,
+            affected: 0,
             reason: None,
             since: since.map(at),
         }

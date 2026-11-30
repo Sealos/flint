@@ -67,9 +67,10 @@ use std::sync::Arc;
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::external_secrets::EsKind;
 use crate::problems::{
-    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity, ProblemSubject, Scaler,
-    ScalingIssue,
+    ExternalSecretsIssue, Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity,
+    ProblemSubject, Scaler, ScalingIssue,
 };
 
 /// How long a group must stay absent before it resolves and can raise again.
@@ -150,6 +151,11 @@ pub enum AlertSubject {
         namespace: String,
         name: String,
     },
+    ExternalSecrets {
+        kind: EsKind,
+        namespace: Option<String>,
+        name: String,
+    },
 }
 
 impl AlertSubject {
@@ -167,6 +173,14 @@ impl AlertSubject {
                 namespace, name, ..
             } => namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES,
             Self::Node { name } => name.len() <= MAX_NAME_BYTES,
+            Self::ExternalSecrets {
+                namespace, name, ..
+            } => {
+                name.len() <= MAX_NAME_BYTES
+                    && namespace
+                        .as_ref()
+                        .is_none_or(|ns| ns.len() <= MAX_NAME_BYTES)
+            }
         }
     }
 }
@@ -182,6 +196,11 @@ pub struct AlertKey {
 fn key_of(problem: &Problem) -> AlertKey {
     let subject = match (&problem.id.subject, &problem.owner) {
         (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
+        (ProblemSubject::ExternalSecrets(subject), _) => AlertSubject::ExternalSecrets {
+            kind: subject.kind,
+            namespace: subject.namespace.clone(),
+            name: subject.name.clone(),
+        },
         // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
         (
             ProblemSubject::Scaler {
@@ -265,8 +284,24 @@ fn alert_kind(kind: ProblemKind) -> ProblemKind {
         ProblemKind::Scaling(scaler @ (Scaler::Keda | Scaler::NodePool), _) => {
             ProblemKind::Scaling(scaler, ScalingIssue::CannotScale)
         }
+        ProblemKind::ExternalSecrets(EsKind::ClusterExternalSecret, _) => {
+            ProblemKind::ExternalSecrets(
+                EsKind::ClusterExternalSecret,
+                ExternalSecretsIssue::SyncFailed,
+            )
+        }
         other => other,
     }
+}
+
+fn groups_external_secrets(kind: ProblemKind) -> bool {
+    matches!(
+        kind,
+        ProblemKind::ExternalSecrets(
+            EsKind::SecretStore | EsKind::ClusterSecretStore | EsKind::ClusterExternalSecret,
+            _
+        )
+    )
 }
 
 /// One pass over a cluster.
@@ -297,7 +332,7 @@ impl<'a> ClusterSnapshot<'a> {
 pub struct Alert {
     pub cluster: Arc<str>,
     pub key: AlertKey,
-    /// How many problems the group held when last seen.
+    /// How many problems the group held, or how many ExternalSecrets failed behind it.
     pub affected: u32,
     /// Flint's description, from [`Problem::summary`].
     pub summary: &'static str,
@@ -358,7 +393,10 @@ impl AlertEvent {
     /// Flint's wording for this event. Never contains names or server-supplied text.
     pub fn text(&self) -> String {
         match self {
-            Self::Raised(alert) if alert.affected > 1 => {
+            Self::Raised(alert)
+                if alert.affected > 1
+                    || (groups_external_secrets(alert.key.kind) && alert.affected > 0) =>
+            {
                 format!("{} ({} affected)", alert.summary, alert.affected)
             }
             Self::Raised(alert) => alert.summary.to_owned(),
@@ -390,6 +428,7 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::ImagePull => "Image pull failure no longer reported",
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
+        ProblemKind::ExternalSecrets(..) => "External Secrets problem no longer reported",
         // Keyed by one kind for both of its issues: see `alert_kind`.
         ProblemKind::Scaling(Scaler::Keda, _) => {
             "ScaledObject no longer reported as unable to scale or at its maximum"
@@ -1048,15 +1087,17 @@ fn group(
             continue;
         }
         let summary = problem.summary();
+        let affected = if groups_external_secrets(problem.kind()) {
+            saturating_u32(problem.affected)
+        } else {
+            1
+        };
         seen.entry(key)
             .and_modify(|group| {
-                group.affected = group.affected.saturating_add(1);
+                group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
-            .or_insert(Seen {
-                affected: 1,
-                summary,
-            });
+            .or_insert(Seen { affected, summary });
     }
     (seen, oversized)
 }

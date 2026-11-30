@@ -5,7 +5,7 @@
 //! and every kind stays unchecked. Each round asks only whether the resources problems are read
 //! from are served, and what it found is kept as a [`KeptCoverage`] of fixed size.
 //!
-//! A round sends at most eight requests, one at a time, and every feed takes
+//! A round sends at most ten requests, one at a time, and every feed takes
 //! its turns from one [`DiscoveryPace`]. Every request and every publication asks the connection's
 //! grant first, so ending the grant stops discovery without waiting for the manager.
 
@@ -20,9 +20,11 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use super::RequestGate;
+use super::served::{ExternalSecretsDiscovery, external_secrets_preferred};
 use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
 use crate::connection::policy::{CredentialGrant, CredentialLease};
+use crate::external_secrets::GROUP as EXTERNAL_SECRETS_GROUP;
 use crate::problems::{ProblemKind, Scaler};
 use crate::read::DISCOVERY_REQUEST_TIMEOUT;
 
@@ -36,9 +38,10 @@ const COVERAGE_LIFETIME: Duration = Duration::from_secs(55);
 const ROUND_TIMEOUT: Duration = Duration::from_secs(25);
 /// The shortest time between two discovery requests of any feeds.
 const REQUEST_GAP: Duration = Duration::from_millis(50);
-/// Two aggregated requests, then one per group on a server without aggregated discovery.
+/// Two aggregated requests, then one per pinned group and up to two for the operator's
+/// preferred version on a server without aggregated discovery.
 #[cfg(test)]
-const MAX_REQUESTS_PER_ROUND: usize = 2 + GROUPS.len();
+const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len();
 
 const PODS: u16 = 1 << 0;
 const NODES: u16 = 1 << 1;
@@ -51,6 +54,8 @@ const HPAS: u16 = 1 << 7;
 const SCALED_OBJECTS: u16 = 1 << 8;
 const NODE_POOLS: u16 = 1 << 9;
 const NODE_CLAIMS: u16 = 1 << 10;
+// One complete discovery answer vouches for the entire optional group.
+const EXTERNAL_SECRETS: u16 = 1 << 11;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 ///
@@ -129,6 +134,7 @@ const fn needs(kind: ProblemKind) -> u16 {
         ProblemKind::Scaling(Scaler::Keda, _) => SCALED_OBJECTS | HPAS,
         ProblemKind::Scaling(Scaler::NodePool, _) => NODE_POOLS,
         ProblemKind::Scaling(Scaler::NodeClaim, _) => NODE_CLAIMS,
+        ProblemKind::ExternalSecrets(..) => EXTERNAL_SECRETS,
     }
 }
 
@@ -429,6 +435,22 @@ impl KeptDiscovery {
                 }
             }
         }
+        // This group follows the preferred version instead of pinning one version.
+        if let Some(Ok(groups)) = self.ask(client.list_api_groups()).await {
+            match external_secrets_preferred(groups) {
+                Ok(None) => *served |= EXTERNAL_SECRETS,
+                Ok(Some(version)) => {
+                    let version = format!("{EXTERNAL_SECRETS_GROUP}/{version}");
+                    if matches!(
+                        self.ask(client.list_api_group_resources(&version)).await,
+                        Some(Ok(_))
+                    ) {
+                        *served |= EXTERNAL_SECRETS;
+                    }
+                }
+                Err(()) => {}
+            }
+        }
         *served
     }
 }
@@ -480,6 +502,12 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
             None if group.optional => served |= group.all(),
             None => {}
         }
+    }
+    let eso = apis.items.iter().find(|listed| {
+        listed.metadata.as_ref().and_then(|m| m.name.as_deref()) == Some(EXTERNAL_SECRETS_GROUP)
+    });
+    if eso.is_none_or(|listed| ExternalSecretsDiscovery::from_aggregated(listed).is_some()) {
+        served |= EXTERNAL_SECRETS;
     }
     served
 }
@@ -738,7 +766,8 @@ mod tests {
             | HPAS
             | SCALED_OBJECTS
             | NODE_POOLS
-            | NODE_CLAIMS;
+            | NODE_CLAIMS
+            | EXTERNAL_SECRETS;
         assert_eq!(
             cache.read(&original, decode).unwrap(),
             (Some(expected | JOBS), false)
@@ -983,8 +1012,9 @@ mod tests {
     }
 
     // However many groups a server reports, only those problems are read from count.
+    // covers UP-141
     #[test]
-    fn only_the_groups_problems_are_read_from_count() {
+    fn up_141_only_the_groups_problems_are_read_from_count() {
         let all = PODS
             | NODES
             | REPLICA_SETS
@@ -995,7 +1025,8 @@ mod tests {
             | HPAS
             | SCALED_OBJECTS
             | NODE_POOLS
-            | NODE_CLAIMS;
+            | NODE_CLAIMS
+            | EXTERNAL_SECRETS;
         let core = served_in_core(&list(core())).unwrap();
         let mut reported = apis(&["jobs"]);
         let items = reported["items"].as_array_mut().unwrap();
@@ -1086,9 +1117,36 @@ mod tests {
         );
     }
 
+    // covers UP-141
     #[test]
-    fn coverage_is_a_small_fixed_size_value() {
+    fn up_141_coverage_is_a_small_fixed_size_value() {
         assert!(size_of::<KeptCoverage>() <= 32);
-        assert_eq!(MAX_REQUESTS_PER_ROUND, 8);
+        assert_eq!(MAX_REQUESTS_PER_ROUND, 10);
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_kept_coverage_vouches_for_an_absent_or_current_external_secrets_group() {
+        use crate::external_secrets::EsKind;
+        use crate::problems::ExternalSecretsIssue;
+        let kind =
+            ProblemKind::ExternalSecrets(EsKind::SecretStore, ExternalSecretsIssue::StoreNotReady);
+        let covered = |json| {
+            KeptCoverage {
+                served: served_in_apis(&serde_json::from_value(json).unwrap()),
+                until: Some(Instant::now() + COVERAGE_LIFETIME),
+            }
+            .vouches_for(kind)
+        };
+
+        assert!(covered(apis(&["jobs"])));
+        let mut list = apis(&["jobs"]);
+        let mut group = group_at(EXTERNAL_SECRETS_GROUP, "v1beta1", &["secretstores"]);
+        list["items"].as_array_mut().unwrap().push(group.clone());
+        assert!(covered(list));
+        group["versions"][0]["freshness"] = json!("Stale");
+        let mut list = apis(&["jobs"]);
+        list["items"].as_array_mut().unwrap().push(group);
+        assert!(!covered(list));
     }
 }

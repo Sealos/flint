@@ -34,6 +34,7 @@ fn observation(kind: ProblemKind, subject: ProblemSubject, owner: Option<&str>) 
         },
         owner: owner.map(|name| ProblemOwner::workload(WorkloadKind::Deployment, name)),
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     }
@@ -114,7 +115,8 @@ fn render(event: &AlertEvent) -> String {
         AlertSubject::Pod { name, .. }
         | AlertSubject::Job { name, .. }
         | AlertSubject::Scaler { name, .. }
-        | AlertSubject::Node { name } => name.clone(),
+        | AlertSubject::Node { name }
+        | AlertSubject::ExternalSecrets { name, .. } => name.clone(),
     };
     match event {
         AlertEvent::Raised(a) => format!("raise {} x{}", name(a), a.affected),
@@ -1504,4 +1506,71 @@ fn an_outage_of_one_kind_does_not_resend_its_overflow() {
         grown.iter().map(render).collect::<Vec<_>>(),
         ["summary new=0 resolved=0 untracked=1"]
     );
+}
+
+// covers UP-141
+#[test]
+fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
+    use crate::external_secrets::Subject;
+    use crate::problems::ExternalSecretsIssue;
+
+    let cluster = cluster();
+    let mut engine = AlertEngine::new(config());
+    let observe = |engine: &mut AlertEngine, minute, problems: &[Problem]| {
+        engine
+            .observe(
+                &cluster,
+                at(minute),
+                ClusterSnapshot::Available {
+                    problems,
+                    unchecked: &[],
+                },
+            )
+            .unwrap()
+    };
+    let store = |kind: EsKind, namespace: Option<&str>, affected| {
+        let mut problem = observation(
+            ProblemKind::ExternalSecrets(kind, ExternalSecretsIssue::StoreNotReady),
+            ProblemSubject::ExternalSecrets(Subject {
+                kind,
+                namespace: namespace.map(str::to_owned),
+                name: "vault".into(),
+                uid: Some("vault-uid".into()),
+            }),
+            None,
+        );
+        problem.affected = affected;
+        problem
+    };
+    assert!(observe(&mut engine, 0, &[]).is_empty());
+    let mut namespaced = store(EsKind::SecretStore, Some("demo"), 2);
+    let clustered = store(EsKind::ClusterSecretStore, None, 1);
+    let alerts = observe(&mut engine, 1, &[namespaced.clone(), clustered.clone()]);
+    assert_eq!(alerts.len(), 2);
+    assert!(
+        alerts
+            .iter()
+            .any(|event| event.text().ends_with("(2 affected)"))
+    );
+    assert!(
+        alerts
+            .iter()
+            .any(|event| event.text().ends_with("(1 affected)"))
+    );
+
+    namespaced.affected = 3;
+    assert!(observe(&mut engine, 2, &[namespaced.clone(), clustered.clone()]).is_empty());
+    let alerts = engine.open(&cluster);
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().any(|alert| alert.affected == 3));
+
+    assert!(observe(&mut engine, 3, std::slice::from_ref(&clustered)).is_empty());
+    assert!(matches!(
+        observe(&mut engine, 13, &[clustered]).as_slice(),
+        [AlertEvent::Resolved(alert)] if alert.affected == 3
+    ));
+    assert!(matches!(
+        observe(&mut engine, 14, &[namespaced]).as_slice(),
+        [AlertEvent::Raised(alert)] if alert.affected == 3
+    ));
 }

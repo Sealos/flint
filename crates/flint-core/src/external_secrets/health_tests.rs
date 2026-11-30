@@ -668,3 +668,129 @@ fn a_broken_store_takes_a_child_before_its_parent() {
         ]
     );
 }
+
+// covers UP-141
+#[test]
+fn up_141_classifies_all_external_secrets_problem_kinds() {
+    use crate::problems::{Classifier, ExternalSecretsIssue as Issue, ProblemKind, ProblemReason};
+
+    let rows = vec![
+        es("ready", Value::Null, Value::Null),
+        es("sync-failed", Value::Null, not_ready("SecretSyncedError")),
+        es("missing", Value::Null, Value::Null),
+        es("stale", json!({"refreshInterval": "2m"}), Value::Null),
+        es(
+            "on-change",
+            json!({"refreshInterval": "2m", "refreshPolicy": "OnChange"}),
+            Value::Null,
+        ),
+        es(
+            "recent",
+            Value::Null,
+            json!({"refreshTime": ago(SignedDuration::from_secs(59))}),
+        ),
+        es("deleted", Value::Null, not_ready("SecretDeleted")),
+    ];
+    let mut inventory = inventory(
+        rows,
+        vec![store("bad", Some("shop"), false), store("good", None, true)],
+    );
+    for name in ["missing", "recent", "deleted"] {
+        inventory.secrets.set("shop", name, false);
+    }
+    inventory.cluster_external_secrets = KindRead::Listed(vec![
+        ClusterExternalSecret::from_object(&json!({
+            "metadata": {"name": "cluster"},
+            "status": {"failedNamespaces": [{"namespace": "dev", "reason": "message hunter2"}]},
+        }))
+        .unwrap(),
+    ]);
+    let classifier = Classifier::new("one", now());
+    let (problems, grouped) = classifier.external_secrets(&inventory);
+    assert!(grouped.is_empty());
+    assert_eq!(problems.len(), 5);
+    for kind in [
+        ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::SyncFailed),
+        ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::TargetMissing),
+        ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::Stale),
+        ProblemKind::ExternalSecrets(EsKind::ClusterExternalSecret, Issue::NamespacesFailing),
+        ProblemKind::ExternalSecrets(EsKind::SecretStore, Issue::StoreNotReady),
+    ] {
+        assert!(
+            problems.iter().any(|problem| problem.kind() == kind),
+            "{kind:?}"
+        );
+    }
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.reason == Some(ProblemReason::SecretSyncedError))
+    );
+    assert!(!format!("{problems:?}").contains("hunter2"));
+
+    inventory.secrets.insert(
+        "shop",
+        "missing",
+        TargetPresence::Unknown(ReadGap::Forbidden),
+    );
+    let (problems, _) = classifier.external_secrets(&inventory);
+    assert!(
+        !problems.iter().any(|p| p.kind()
+            == ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::TargetMissing))
+    );
+}
+
+// covers UP-141
+#[test]
+fn up_141_groups_behind_stores_and_the_cluster_parent_and_recovers() {
+    use crate::problems::{Classifier, ProblemSubject};
+
+    let mut parent_child = es(
+        "parent-child",
+        json!({"secretStoreRef": null}),
+        not_ready("SecretSyncedError"),
+    );
+    parent_child.made_by = Some("parent".into());
+    let ns_child = es(
+        "namespaced-child",
+        Value::Null,
+        not_ready("SecretSyncedError"),
+    );
+    let cluster_child = es(
+        "cluster-child",
+        json!({"secretStoreRef": {"name": "vault", "kind": "ClusterSecretStore"}}),
+        not_ready("SecretSyncedError"),
+    );
+    let parent = |failed| {
+        ClusterExternalSecret::from_object(&json!({
+        "metadata": {"name": "parent"},
+        "status": {"failedNamespaces": if failed { json!([{"namespace": "shop"}]) } else { json!([]) }},
+    })).unwrap()
+    };
+    let mut inventory = inventory(
+        vec![parent_child, ns_child, cluster_child],
+        vec![
+            store("vault", Some("shop"), false),
+            store("vault", None, false),
+        ],
+    );
+    inventory.cluster_external_secrets = KindRead::Listed(vec![parent(true)]);
+    let classifier = Classifier::new("one", now());
+    let (problems, grouped) = classifier.external_secrets(&inventory);
+    assert_eq!(grouped.len(), 3);
+    assert_eq!(problems.len(), 3);
+    assert!(problems.iter().all(|p| p.affected == 1));
+    assert!(problems.iter().any(|p| matches!(&p.id.subject,
+        ProblemSubject::ExternalSecrets(subject) if subject.kind == EsKind::SecretStore && subject.namespace.as_deref() == Some("shop"))));
+    assert!(problems.iter().any(|p| matches!(&p.id.subject,
+        ProblemSubject::ExternalSecrets(subject) if subject.kind == EsKind::ClusterSecretStore && subject.namespace.is_none())));
+    inventory.cluster_external_secrets = KindRead::Listed(vec![parent(false)]);
+    inventory.secret_stores = KindRead::Listed(vec![store("vault", Some("shop"), true)]);
+    inventory.cluster_secret_stores = KindRead::Listed(vec![store("vault", None, true)]);
+    if let KindRead::Listed(external) = &mut inventory.external_secrets {
+        for es in external {
+            es.ready = Readiness::Ready { reason: None };
+        }
+    }
+    assert_eq!(classifier.external_secrets(&inventory), (vec![], vec![]));
+}

@@ -339,7 +339,7 @@ async fn list_kind<T>(
 /// (labels, annotations, and `data` from a server that ignores the metadata-only request) is
 /// skipped by the parser without being kept, and only an item of exactly that name counts, in
 /// case the server ignores the field selector too.
-async fn target_presence(
+pub(crate) async fn target_presence(
     client: &Client,
     namespace: &str,
     name: &str,

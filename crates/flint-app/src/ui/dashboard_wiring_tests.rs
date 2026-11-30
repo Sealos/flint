@@ -119,6 +119,7 @@ fn short(kind: WorkloadKind, name: &str) -> Problem {
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     }
@@ -457,6 +458,7 @@ fn show_problem_row(
     server: Option<String>,
 ) {
     let row = ProblemRow {
+        affected: 0,
         severity: ProblemSeverity::Critical,
         summary: "Container keeps crashing and restarting",
         object: "Pod demo/web-0 (app)".to_owned(),

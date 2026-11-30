@@ -7,10 +7,15 @@
 
 use std::time::Duration;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
-use kube::core::discovery::v2::{ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscoveryList};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{APIGroupList, APIResourceList};
+use kube::core::discovery::v2::{
+    ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscovery, APIGroupDiscoveryList,
+};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::RequestGate;
+use crate::external_secrets::{EsKind, GROUP as EXTERNAL_SECRETS_GROUP};
 
 /// What discovery says of a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +105,149 @@ impl AddOnKind {
             Err(kube::Error::Api(status)) if status.code == 404 => Served::No,
             Err(_) => Served::Unknown,
         }
+    }
+}
+
+/// The External Secrets group's preferred version, if it is served, and the kinds served at
+/// that version. An incomplete answer does not vouch for any kind.
+#[derive(Clone, Debug)]
+pub(super) struct ExternalSecretsDiscovery {
+    version: String,
+    served: [bool; EsKind::ALL.len()],
+}
+
+impl ExternalSecretsDiscovery {
+    pub(super) fn version_for(&self, kind: EsKind) -> Option<&str> {
+        self.served[kind as usize].then_some(&self.version)
+    }
+
+    /// The preferred version that aggregated discovery lists first, as in full discovery.
+    pub(super) fn from_aggregated(group: &APIGroupDiscovery) -> Option<Self> {
+        let version = group.versions.first()?;
+        if version.freshness.as_deref().is_some_and(|f| f != "Current") {
+            return None;
+        }
+        let name = version.version.as_ref()?;
+        crate::api_path::validate_group_version(EXTERNAL_SECRETS_GROUP, name).ok()?;
+        Some(Self {
+            version: name.clone(),
+            served: EsKind::ALL.map(|kind| {
+                version
+                    .resources
+                    .iter()
+                    .any(|r| r.resource.as_deref() == Some(kind.plural()))
+            }),
+        })
+    }
+}
+
+/// The group's preferred version from legacy discovery, or absence confirmed by the group list.
+pub(super) fn external_secrets_preferred(groups: APIGroupList) -> Result<Option<String>, ()> {
+    let Some(group) = groups
+        .groups
+        .into_iter()
+        .find(|g| g.name == EXTERNAL_SECRETS_GROUP)
+    else {
+        return Ok(None);
+    };
+    let preferred = group
+        .preferred_version
+        .or_else(|| group.versions.into_iter().next())
+        .ok_or(())?;
+    crate::api_path::validate_api_version(
+        EXTERNAL_SECRETS_GROUP,
+        &preferred.version,
+        &preferred.group_version,
+    )
+    .map_err(|_| ())?;
+    Ok(Some(preferred.version))
+}
+
+type EsoDiscovery = Result<Option<ExternalSecretsDiscovery>, ()>;
+
+async fn discover_external_secrets(
+    client: &kube::Client,
+    requests: &RequestGate,
+    timeout: Duration,
+) -> EsoDiscovery {
+    let request = http::Request::get("/apis")
+        .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
+        .body(Vec::new())
+        .expect("valid aggregated discovery request");
+    match tokio::time::timeout(timeout, requests.run(client.request_text(request))).await {
+        Ok(Ok(body)) => {
+            if let Some(list) = serde_json::from_str::<APIGroupDiscoveryList>(&body)
+                .ok()
+                .filter(|list| !list.items.is_empty())
+            {
+                return list
+                    .items
+                    .iter()
+                    .find(|g| {
+                        g.metadata.as_ref().and_then(|m| m.name.as_deref())
+                            == Some(EXTERNAL_SECRETS_GROUP)
+                    })
+                    .map(|group| ExternalSecretsDiscovery::from_aggregated(group).ok_or(()))
+                    .transpose();
+            }
+            // Older servers may have sent the legacy group list to the same request.
+            if let Ok(groups) = serde_json::from_str::<APIGroupList>(&body) {
+                return read_external_secrets_version(client, requests, timeout, groups).await;
+            }
+        }
+        Ok(Err(kube::Error::Api(status))) if matches!(status.code, 404 | 406) => {}
+        _ => return Err(()),
+    }
+    let groups = tokio::time::timeout(timeout, requests.run(client.list_api_groups()))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    read_external_secrets_version(client, requests, timeout, groups).await
+}
+
+async fn read_external_secrets_version(
+    client: &kube::Client,
+    requests: &RequestGate,
+    timeout: Duration,
+    groups: APIGroupList,
+) -> EsoDiscovery {
+    let Some(version) = external_secrets_preferred(groups)? else {
+        return Ok(None);
+    };
+    let group_version = format!("{EXTERNAL_SECRETS_GROUP}/{version}");
+    let list = tokio::time::timeout(
+        timeout,
+        requests.run(client.list_api_group_resources(&group_version)),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    Ok(Some(ExternalSecretsDiscovery {
+        version,
+        served: EsKind::ALL.map(|kind| list.resources.iter().any(|r| r.name == kind.plural())),
+    }))
+}
+
+/// Shares a discovery round across the four tasks starting, retrying or rechecking together.
+#[derive(Debug, Default)]
+pub(super) struct ExternalSecretsDiscoveryCache(Mutex<Option<(Instant, EsoDiscovery)>>);
+
+impl ExternalSecretsDiscoveryCache {
+    pub(super) async fn discover(
+        &self,
+        client: &kube::Client,
+        requests: &RequestGate,
+        timeout: Duration,
+    ) -> EsoDiscovery {
+        let mut cached = self.0.lock().await;
+        if let Some((at, answer)) = &*cached
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return answer.clone();
+        }
+        let answer = discover_external_secrets(client, requests, timeout).await;
+        *cached = Some((Instant::now(), answer.clone()));
+        answer
     }
 }
 
