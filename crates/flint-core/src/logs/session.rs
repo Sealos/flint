@@ -23,7 +23,7 @@ use super::line::LogLine;
 use super::pods::{PodSource, WorkloadTarget};
 use super::source::{LogError, LogSource};
 use super::stream::{Backoff, Stream};
-use super::workload::{PodSetStatus, WorkloadFeed};
+use super::workload::{PodSetStatus, RetryReceiver, WorkloadFeed};
 use crate::recheck::{RECHECK_EVERY, Recheck};
 use crate::redact;
 
@@ -288,13 +288,16 @@ pub(crate) fn feed(
     logs: Arc<dyn LogSource>,
     pods: Arc<dyn PodSource>,
     route_changes: watch::Receiver<u64>,
+    retries: RetryReceiver,
 ) -> Box<dyn Feed> {
     match subject {
         LogSubject::Pod(target) => {
             Box::new(PodFeed::new(logs, target, options, config).rechecking(pods, route_changes))
         }
         LogSubject::Workload(target) => Box::new(
-            WorkloadFeed::new(logs, pods, target, options, *config).rechecking_on(route_changes),
+            WorkloadFeed::new(logs, pods, target, options, *config)
+                .rechecking_on(route_changes)
+                .retrying_on(retries),
         ),
     }
 }

@@ -21,7 +21,7 @@ use super::capacity::ALLOCATABLE_KEYS;
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
 use super::served::AddOnKind;
 use super::{KindCheck, WatchedKind};
-use crate::problems::{ScaledObject, Scaler};
+use crate::problems::{NodeClaim, NodePool, ScaledObject, Scaler};
 
 /// The most objects of one kind a feed holds.
 pub const MAX_OBJECTS_PER_KIND: usize = 50_000;
@@ -160,6 +160,8 @@ pub(super) struct Stores {
     pub(super) replica_sets: KindStore<ReplicaSet>,
     pub(super) hpas: KindStore<HorizontalPodAutoscaler>,
     pub(super) scaled_objects: KindStore<ScaledObject>,
+    pub(super) node_pools: KindStore<NodePool>,
+    pub(super) node_claims: KindStore<NodeClaim>,
 }
 
 impl Stores {
@@ -176,6 +178,8 @@ impl Stores {
                 WatchedKind::ReplicaSets => &self.replica_sets.check,
                 WatchedKind::HorizontalPodAutoscalers => &self.hpas.check,
                 WatchedKind::ScaledObjects => &self.scaled_objects.check,
+                WatchedKind::NodePools => &self.node_pools.check,
+                WatchedKind::NodeClaims => &self.node_claims.check,
             };
             (kind, check.clone())
         })
@@ -550,6 +554,62 @@ impl Tracked for ScaledObject {
     }
 }
 
+impl Tracked for NodePool {
+    type Extra = ();
+    type Totals = ();
+    type TallySlot = ();
+
+    const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
+        group: Scaler::NodePool.group(),
+        version: crate::problems::KARPENTER_VERSION,
+        resource: Scaler::NodePool.resource(),
+    });
+
+    fn store(stores: &mut Stores) -> &mut KindStore<Self> {
+        &mut stores.node_pools
+    }
+
+    /// Keeps the limits, whether it is static, what it has provisioned and the conditions
+    /// without their messages, which carry server-supplied text. The templates are not read.
+    fn trim(&mut self) {
+        trim_meta(&mut self.metadata);
+        if let Some(status) = &mut self.status {
+            trim_karpenter_conditions(status.conditions.as_mut());
+        }
+    }
+}
+
+impl Tracked for NodeClaim {
+    type Extra = ();
+    type Totals = ();
+    type TallySlot = ();
+
+    const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
+        group: Scaler::NodeClaim.group(),
+        version: crate::problems::KARPENTER_VERSION,
+        resource: Scaler::NodeClaim.resource(),
+    });
+
+    fn store(stores: &mut Stores) -> &mut KindStore<Self> {
+        &mut stores.node_claims
+    }
+
+    /// Keeps the conditions without their messages, which carry server-supplied text, and the
+    /// owner reference naming its NodePool. The spec is not read.
+    fn trim(&mut self) {
+        trim_meta(&mut self.metadata);
+        if let Some(status) = &mut self.status {
+            trim_karpenter_conditions(status.conditions.as_mut());
+        }
+    }
+}
+
+fn trim_karpenter_conditions(conditions: Option<&mut Vec<crate::problems::KarpenterCondition>>) {
+    for condition in conditions.into_iter().flatten() {
+        condition.message = None;
+    }
+}
+
 /// The annotations that pause a KEDA ScaledObject.
 const KEDA_PAUSE_ANNOTATIONS: [&str; 2] = [
     "autoscaling.keda.sh/paused",
@@ -627,6 +687,38 @@ mod tests {
         assert_eq!(hpa.spec.scale_target_ref.name, "web");
         let conditions = hpa.status.unwrap().conditions.unwrap();
         assert_eq!(conditions[0].reason.as_deref(), Some("TooManyReplicas"));
+    }
+
+    #[test]
+    fn trimmed_karpenter_objects_keep_their_limits_and_conditions_and_no_server_text() {
+        let condition = json!({"type": "Ready", "status": "False", "reason": "NodeClassReady",
+                               "message": "server text"});
+        let mut pool: NodePool = serde_json::from_value(json!({
+            "metadata": {"name": "general", "uid": "u", "labels": {"team": "secret-looking"}},
+            "spec": {"limits": {"cpu": "100"},
+                     "template": {"spec": {"nodeClassRef": {"name": "private-class"}}}},
+            "status": {"resources": {"cpu": "40"}, "conditions": [condition.clone()]}
+        }))
+        .unwrap();
+        pool.trim();
+        let mut claim: NodeClaim = serde_json::from_value(json!({
+            "metadata": {"name": "general-x", "uid": "c",
+                         "ownerReferences": [{"apiVersion": "karpenter.sh/v1", "kind": "NodePool",
+                                              "name": "general", "uid": "u"}]},
+            "spec": {"requirements": [{"key": "secret-looking", "operator": "Exists"}]},
+            "status": {"providerID": "aws:///zone/i-secret", "conditions": [condition]}
+        }))
+        .unwrap();
+        claim.trim();
+        let text = serde_json::to_string(&(&pool, &claim)).unwrap();
+        for gone in ["secret-looking", "server text", "private-class", "i-secret"] {
+            assert!(!text.contains(gone), "{gone} was kept: {text}");
+        }
+        assert!(pool.spec.limits.is_some());
+        assert!(pool.status.unwrap().resources.is_some());
+        assert_eq!(claim.metadata.owner_references.unwrap().len(), 1);
+        let conditions = claim.status.unwrap().conditions.unwrap();
+        assert_eq!(conditions[0].reason.as_deref(), Some("NodeClassReady"));
     }
 
     #[test]
