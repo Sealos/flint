@@ -13,7 +13,7 @@
 pub(crate) mod patterns;
 mod text;
 
-pub use text::{Redacted, credential_flag, redact_credentials};
+pub use text::{Redacted, credential_flag, credential_name, redact_credentials};
 
 use serde_json::Value;
 

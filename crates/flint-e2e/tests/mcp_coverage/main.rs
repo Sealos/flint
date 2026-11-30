@@ -6,6 +6,7 @@
 
 mod activity;
 mod boundary;
+mod exact_markers;
 mod kubeconfig_files;
 mod redaction;
 mod scope;
