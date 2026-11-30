@@ -1739,6 +1739,10 @@ impl ClusterManager {
                 result,
             } => {
                 self.end_invalid_retry();
+                // A background attempt for a forward nobody needs any more: nothing is kept.
+                if self.drop_unneeded_background_result(&cluster, attempt) {
+                    return;
+                }
                 let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
                 let paused = self.paused(&cluster);
                 let active = self.active.as_deref() == Some(cluster.as_str());
