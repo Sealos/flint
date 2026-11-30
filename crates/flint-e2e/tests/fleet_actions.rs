@@ -789,7 +789,15 @@ fn manifest(replicas: u32) -> FleetAction {
 // and creating it where it does not, then applied on each in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_is_dry_run_per_cluster_then_creates_or_replaces_on_each() {
-    let fleet = Fleet::start_creating(&[]).await;
+    let fleet = Fleet::start_with(
+        &[],
+        Options {
+            accept_creates: true,
+            rollouts: Rollouts::Started,
+            ..Options::default()
+        },
+    )
+    .await;
     let c = fleet.server("c");
     assert!(c.remove_object(&deployments(), Some("demo"), NAME));
 
@@ -810,8 +818,43 @@ async fn an_apply_is_dry_run_per_cluster_then_creates_or_replaces_on_each() {
     }
     assert!(c.object(&deployments(), Some("demo"), NAME).is_none());
 
-    let report = fleet.run(preview).await;
-    assert_eq!(statuses(&report), [const { FleetStatus::Done }; 3]);
+    let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
+    for (index, name) in NAMES.iter().enumerate() {
+        until_waiting(&mut heard, name).await;
+        let server = fleet.server(name);
+        if index == 0 {
+            // A second read after the replacement proves the wait saw the incomplete rollout.
+            let polls = async {
+                loop {
+                    let reads = server
+                        .arrivals()
+                        .into_iter()
+                        .skip_while(|r| r.method != http::Method::PUT || r.parsed_query().dry_run)
+                        .filter(|r| r.verb == Verb::Get && r.path.ends_with("/deployments/web"))
+                        .count();
+                    if reads >= 2 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = heard.recv() => panic!("the run advanced before a rolled out: {result:?}"),
+                result = tokio::time::timeout(WAIT, polls) => result.expect("a's rollout is polled"),
+            }
+        }
+        assert_eq!(stored_writes(server), 1);
+        for later in &NAMES[index + 1..] {
+            assert_eq!(
+                real_writes(fleet.server(later)),
+                0,
+                "before {name} rolls out"
+            );
+        }
+        server.finish_rollout(&deployments(), Some("demo"), NAME);
+    }
+    let report = run.await.unwrap();
+    assert_eq!(ends(&report), [const { FleetStatus::RolledOut }; 3]);
     for (index, server) in fleet.servers.iter().enumerate() {
         let object = live(server);
         assert_eq!(object["spec"]["replicas"], 4);
@@ -1241,6 +1284,71 @@ const STALLED: &str = "ReplicaSet \"web-7d4b9c\" has timed out progressing.";
 
 fn ends(report: &FleetReport) -> Vec<FleetStatus> {
     report.results.iter().map(|r| r.status.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_on_delete_restart_stops_the_run() {
+    for (kind, plural, status) in [
+        (
+            "StatefulSet",
+            "statefulsets",
+            json!({"replicas": 2, "readyReplicas": 2,
+            "availableReplicas": 2, "updatedReplicas": 0, "currentRevision": "old",
+            "updateRevision": "new"}),
+        ),
+        (
+            "DaemonSet",
+            "daemonsets",
+            json!({"currentNumberScheduled": 2, "desiredNumberScheduled": 2,
+            "numberMisscheduled": 0, "numberReady": 2, "numberAvailable": 2,
+            "updatedNumberScheduled": 0}),
+        ),
+    ] {
+        let fleet = Fleet::start_rolling().await;
+        let gvr = Gvr::new("apps", "v1", plural);
+        for (index, server) in fleet.servers.iter().enumerate() {
+            let mut object = deployment(&format!("uid-{index}"), 2);
+            object["kind"] = json!(kind);
+            object["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
+            object["status"] = status.clone();
+            server.set_object(&gvr, object);
+        }
+        let plan = FleetPlan::new(
+            FleetAction::RolloutRestart,
+            FleetObject {
+                kind: KindId::new("apps", plural),
+                ..object()
+            },
+            fleet.members.clone(),
+        )
+        .unwrap()
+        .with_rollout_timeout(WAIT);
+        let preview = fleet.core.handle.preview_fleet(plan).await;
+        let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
+        until_waiting(&mut heard, "a").await;
+        let first = fleet.server("a");
+        let mut written = first.object(&gvr, Some("demo"), NAME).unwrap();
+        written["status"]["observedGeneration"] = written["metadata"]["generation"].clone();
+        first.set_object(&gvr, written);
+
+        let failure = FleetStatus::RolloutFailed(RolloutFailure::Failed(
+            "OnDelete pods change only when deleted".to_owned(),
+        ));
+        let result = tokio::time::timeout(WAIT, heard.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, failure, "{kind}");
+        let report = run.await.unwrap();
+        assert_eq!(
+            ends(&report),
+            [failure, AFTER_FAILURE, AFTER_FAILURE],
+            "{kind}"
+        );
+        assert_eq!(stored_writes(first), 1);
+        assert_eq!(real_writes(fleet.server("b")), 0);
+        assert_eq!(real_writes(fleet.server("c")), 0);
+    }
 }
 
 // covers #871: each member's rollout finishes before the next member is written.

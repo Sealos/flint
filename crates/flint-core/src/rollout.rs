@@ -182,15 +182,17 @@ impl<'a> Reading<'a> {
             .unwrap_or_default()
             .iter()
             .find(|c| c.type_.as_deref() == Some(PROGRESSING));
-        let stalled = !caught_up
+        let observed = has_observed(deployment.metadata.generation, status.observed_generation);
+        // The controller can advance observedGeneration while copying conditions unchanged.
+        // It preserves a previous timeout when paused and does not check deadlines then.
+        // lastUpdateTime dates the condition, and the spec generation has no matching timestamp.
+        let stalled = observed
+            && deployment.spec.paused != Some(true)
+            && !caught_up
             && progressing.is_some_and(|c| {
                 c.status.as_deref() == Some("False")
                     && c.reason.as_deref() == Some(PROGRESS_DEADLINE_EXCEEDED)
             });
-        let observed = match (status.observed_generation, deployment.metadata.generation) {
-            (Some(observed), Some(generation)) => observed >= generation,
-            _ => true,
-        };
         Self {
             desired,
             updated,
@@ -210,9 +212,9 @@ impl<'a> Reading<'a> {
 pub enum RolloutWait {
     /// Still on its way, and how far it has got.
     Waiting(String),
-    /// Every replica asked for runs the latest spec and is available.
+    /// The workload's rollout or readiness requirements are met.
     Finished,
-    /// The controller gave up, in its own words.
+    /// The rollout cannot finish automatically, or the controller gave up.
     Failed(String),
 }
 
@@ -221,18 +223,28 @@ pub enum RolloutWait {
 /// that is not its kind. A StatefulSet or DaemonSet updated `OnDelete` is waited for until its
 /// pods are up, not until they run the new revision.
 pub fn rollout_wait(kind: &KindId, object: &Value) -> Option<RolloutWait> {
+    rollout_wait_for(kind, object, false)
+}
+
+/// A fleet restart also requires the workload to replace its pods automatically.
+pub(crate) fn rollout_wait_for(
+    kind: &KindId,
+    object: &Value,
+    restart: bool,
+) -> Option<RolloutWait> {
     if !crate::action_kinds::restarts(kind) {
         return None;
     }
     match kind.plural() {
         "deployments" => deployment_wait(&serde_json::from_value(object.clone()).ok()?),
-        "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?),
-        "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?),
+        "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
+        "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
         _ => None,
     }
 }
 
 const NOT_SEEN: &str = "the controller has not seen the change yet";
+const ON_DELETE_RESTART: &str = "OnDelete pods change only when deleted";
 
 /// Judged only once the controller has seen the latest spec: a failure or a success it reports
 /// before that is about an earlier change.
@@ -240,10 +252,10 @@ fn deployment_wait(deployment: &Deployment) -> Option<RolloutWait> {
     let Some(status) = deployment.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     };
-    if !has_observed(deployment.metadata.generation, status.observed_generation) {
+    let reading = Reading::of(deployment, status);
+    if !reading.observed {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     }
-    let reading = Reading::of(deployment, status);
     Some(if reading.stalled {
         let message = reading.progressing.and_then(|c| c.message.clone());
         RolloutWait::Failed(message.unwrap_or_else(|| "progress deadline exceeded".to_owned()))
@@ -273,9 +285,13 @@ fn on_delete(strategy: Option<&str>) -> bool {
     strategy == Some("OnDelete")
 }
 
-fn stateful_set_wait(set: &StatefulSet) -> Option<RolloutWait> {
+fn stateful_set_wait(set: &StatefulSet, restart: bool) -> Option<RolloutWait> {
     let spec = &set.spec;
     let strategy = spec.update_strategy.as_ref();
+    let on_delete = on_delete(strategy.and_then(|s| s.type_.as_deref()));
+    if restart && on_delete {
+        return Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()));
+    }
     let Some(status) = set.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     };
@@ -292,7 +308,7 @@ fn stateful_set_wait(set: &StatefulSet) -> Option<RolloutWait> {
             ready.min(status.replicas)
         )));
     }
-    if on_delete(strategy.and_then(|s| s.type_.as_deref())) {
+    if on_delete {
         return Some(RolloutWait::Finished);
     }
     let updated = status.updated_replicas.unwrap_or(0);
@@ -315,8 +331,12 @@ fn stateful_set_wait(set: &StatefulSet) -> Option<RolloutWait> {
     })
 }
 
-fn daemon_set_wait(set: &DaemonSet) -> Option<RolloutWait> {
+fn daemon_set_wait(set: &DaemonSet, restart: bool) -> Option<RolloutWait> {
     let strategy = set.spec.update_strategy.as_ref();
+    let on_delete = on_delete(strategy.and_then(|s| s.type_.as_deref()));
+    if restart && on_delete {
+        return Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()));
+    }
     let Some(status) = set.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     };
@@ -324,7 +344,7 @@ fn daemon_set_wait(set: &DaemonSet) -> Option<RolloutWait> {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     }
     let desired = status.desired_number_scheduled;
-    let updated = if on_delete(strategy.and_then(|s| s.type_.as_deref())) {
+    let updated = if on_delete {
         desired
     } else {
         status.updated_number_scheduled.unwrap_or(0)

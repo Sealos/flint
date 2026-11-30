@@ -40,7 +40,7 @@ use crate::ClusterId;
 use crate::api_path::validate_names;
 use crate::handle::{AdmittedMember, CoreHandle};
 use crate::read::KindId;
-use crate::rollout::{RolloutWait, rollout_wait};
+use crate::rollout::{RolloutWait, rollout_wait_for};
 use crate::write::{
     ResourceChange, ReviewedEdit, WriteAction, WriteError, WriteIntent, WriteProposal, WriteTarget,
     WriteWarning,
@@ -353,7 +353,7 @@ pub enum FleetSkip {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RolloutFailure {
-    /// The controller gave up (`ProgressDeadlineExceeded`), in its own words.
+    /// The rollout cannot finish automatically, or the controller gave up.
     #[error("the rollout failed: {0}")]
     Failed(String),
     #[error("the rollout did not finish within {}", wait_text(*.0))]
@@ -471,6 +471,7 @@ impl CoreHandle {
         let blocked = !preview.unresolved().is_empty();
         let waits = preview.action != FleetAction::Delete
             && crate::action_kinds::restarts(&preview.object.kind);
+        let restart = preview.action == FleetAction::RolloutRestart;
         let kind = preview.object.kind.clone();
         let timeout = preview.rollout_timeout;
         let steps = preview
@@ -502,6 +503,7 @@ impl CoreHandle {
                     core: bound,
                     intent,
                     kind,
+                    restart,
                     disconnects,
                     cancel,
                     timeout,
@@ -529,6 +531,7 @@ struct Rollout {
     /// The write, whose gate every read goes through.
     intent: WriteIntent,
     kind: KindId,
+    restart: bool,
     /// [`CoreHandle::disconnects_of`] the member before the write.
     disconnects: u64,
     cancel: FleetCancel,
@@ -587,7 +590,7 @@ impl Rollout {
                 Some(written) if written != live => return failed(RolloutFailure::Superseded),
                 Some(_) => {}
             }
-            match rollout_wait(&self.kind, &object) {
+            match rollout_wait_for(&self.kind, &object, self.restart) {
                 None => return FleetStatus::Done,
                 Some(RolloutWait::Finished) => return FleetStatus::RolledOut,
                 Some(RolloutWait::Failed(why)) => return failed(RolloutFailure::Failed(why)),

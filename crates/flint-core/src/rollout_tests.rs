@@ -254,6 +254,30 @@ fn a_deployment_past_its_progress_deadline_fails_the_wait() {
 }
 
 #[test]
+fn a_paused_deployment_can_scale_to_zero_after_a_previous_progress_deadline() {
+    let mut paused = deployment(
+        json!({"replicas": 3, "updatedReplicas": 0, "availableReplicas": 3,
+            "conditions": [condition("False", "ProgressDeadlineExceeded", 1)]}),
+        json!({"paused": true, "replicas": 0}),
+    );
+    assert_eq!(rollout_of(&paused, now()), None);
+    let wait = |d: &Deployment| wait_of("deployments", serde_json::to_value(d).unwrap());
+    assert!(matches!(wait(&paused), Some(RolloutWait::Waiting(_))));
+
+    let status = paused.status.as_mut().unwrap();
+    status.replicas = Some(0);
+    status.available_replicas = Some(0);
+    assert_eq!(wait(&paused), Some(RolloutWait::Finished));
+}
+
+#[test]
+fn the_dashboard_does_not_stall_a_generation_the_controller_has_not_seen() {
+    let state = state_of(json!({"observedGeneration": 1, "updatedReplicas": 1,
+        "availableReplicas": 2, "conditions": [condition("False", "ProgressDeadlineExceeded", 1)]}));
+    assert_eq!(state, Some(RolloutState::Started));
+}
+
+#[test]
 fn a_stateful_set_wait_follows_ready_replicas_revisions_and_partition() {
     let set = |status: Value, strategy: Value| {
         json!({
@@ -286,9 +310,14 @@ fn a_stateful_set_wait_follows_ready_replicas_revisions_and_partition() {
     let old_revision = json!({"observedGeneration": 2, "replicas": 3, "readyReplicas": 3,
         "availableReplicas": 3, "updatedReplicas": 0, "currentRevision": "r1",
         "updateRevision": "r2"});
+    let ready = set(old_revision, on_delete.clone());
     assert_eq!(
-        wait_of("statefulsets", set(old_revision, on_delete.clone())),
+        wait_of("statefulsets", ready.clone()),
         Some(RolloutWait::Finished)
+    );
+    assert_eq!(
+        rollout_wait_for(&KindId::new("apps", "statefulsets"), &ready, true),
+        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
     );
     let starting = json!({"observedGeneration": 2, "replicas": 3, "readyReplicas": 1});
     assert!(matches!(
@@ -364,6 +393,16 @@ fn a_daemon_set_wait_follows_updated_and_available_pods() {
         wait_of("daemonsets", set(1, 2)),
         Some(RolloutWait::Waiting(_))
     ));
+    let mut on_delete = set(0, 2);
+    on_delete["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
+    assert_eq!(
+        rollout_wait_for(&KindId::new("apps", "daemonsets"), &on_delete, true),
+        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
+    );
+    assert_eq!(
+        wait_of("daemonsets", on_delete),
+        Some(RolloutWait::Finished)
+    );
 }
 
 #[test]
