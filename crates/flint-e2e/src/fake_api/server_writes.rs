@@ -114,12 +114,13 @@ pub(super) fn serve(
         _ => return Err(ApiError::not_found("not an object")),
     };
     known(inner, gvr, namespace)?;
-    let body: Value = if write.body.is_empty() {
+    let mut body: Value = if write.body.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&write.body)
             .map_err(|e| ApiError::new(400, "BadRequest", e.to_string()))?
     };
+    inner.clock.unbase(&mut body);
     let dry_run = query.dry_run;
     if write.method == Method::PATCH {
         if matches!(route, Route::Subresource { .. }) {
@@ -169,6 +170,7 @@ fn create(
     }
     let mut object: Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::new(400, "BadRequest", e.to_string()))?;
+    inner.clock.unbase(&mut object);
     let sent_namespace = object
         .pointer("/metadata/namespace")
         .and_then(Value::as_str);
@@ -303,6 +305,9 @@ fn patch(
         }
         merge(&mut object, body);
     }
+    if inner.options.restart_webhook && super::rollouts::is_workload(gvr) {
+        strip_restart(&mut object);
+    }
     // Checked first, so a dry run refuses what the write would, and a refusal moves no version.
     state
         .row_for_object(gvr, &mut object, &[])
@@ -321,6 +326,25 @@ fn patch(
     tell_watches(inner, gvr, change);
     drop(state);
     Ok(rebased(inner, object))
+}
+
+/// What [`Options::restart_webhook`] does to a workload about to be stored.
+fn strip_restart(object: &mut Value) {
+    let Some(metadata) = object
+        .pointer_mut("/spec/template/metadata")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(annotations) = metadata
+        .get_mut("annotations")
+        .and_then(Value::as_object_mut)
+    {
+        annotations.remove("kubectl.kubernetes.io/restartedAt");
+        if annotations.is_empty() {
+            metadata.remove("annotations");
+        }
+    }
 }
 
 /// A JSON Patch of `test`, `replace` and `add`.
@@ -379,6 +403,13 @@ fn patch_scale(
         "spec": spec,
     });
     apply_json_patch(&mut scale, operations)?;
+    if let Some(count) = inner.options.scale_webhook {
+        scale["spec"] = if count > 0 {
+            json!({ "replicas": count })
+        } else {
+            json!({})
+        };
+    }
     if dry_run {
         drop(state);
         return Ok(rebased(inner, scale));
@@ -392,11 +423,12 @@ fn patch_scale(
     super::rollouts::after_write(inner.options.rollouts, gvr, Some(&before), &mut object);
     let version = state.bump();
     object["metadata"]["resourceVersion"] = version.to_string().into();
-    scale["metadata"]["resourceVersion"] = version.to_string().into();
     let row = state
         .row_for_object(gvr, &mut object, &[])
         .map_err(|e| ApiError::new(400, "BadRequest", e))?;
     let change = state.apply_object(gvr, "MODIFIED", object, row);
+    // As on the API server, the answer is the object as stored: a later read has its version.
+    scale["metadata"]["resourceVersion"] = change.object["metadata"]["resourceVersion"].clone();
     tell_watches(inner, gvr, change);
     drop(state);
     Ok(rebased(inner, scale))

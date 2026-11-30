@@ -603,7 +603,10 @@ fn deployment() -> Value {
     json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web", "resourceVersion": "7"},
+        // One generation throughout: a fleet wait reads this object and must find the generation
+        // its write answered with.
+        "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web", "resourceVersion": "7",
+                     "generation": 1},
         // The API server requires template labels that match the selector.
         "spec": {
             "replicas": 2,
@@ -611,8 +614,26 @@ fn deployment() -> Value {
             "template": {"metadata": {"labels": {"app": "web"}}},
         },
         // Rolled out, so a fleet run that waits for its rollout moves on at once.
-        "status": {"replicas": 2, "updatedReplicas": 2, "availableReplicas": 2},
+        "status": {"observedGeneration": 1, "replicas": 2, "updatedReplicas": 2,
+                   "availableReplicas": 2},
     })
+}
+
+/// The Deployment with a JSON Patch's `add` operations in `body` applied, as a PATCH answers:
+/// a restart's answer carries the `restartedAt` it sent.
+fn patched(body: &[u8]) -> Value {
+    let mut object = deployment();
+    let operations: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    for operation in operations.as_array().into_iter().flatten() {
+        let path = operation["path"].as_str().unwrap_or_default();
+        if operation["op"] == "add"
+            && let Some((parent, key)) = path.rsplit_once('/')
+            && let Some(parent) = object.pointer_mut(parent).and_then(Value::as_object_mut)
+        {
+            parent.insert(key.to_owned(), operation["value"].clone());
+        }
+    }
+    object
 }
 
 /// Answers one connection's requests.
@@ -745,7 +766,9 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             while control.hold.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            (200, sent)
+            let mut stored = sent;
+            stored["metadata"]["generation"] = json!(1);
+            (200, stored)
         }
         ("DELETE", WEB) => match control.statuses.lock().unwrap().pop_front().unwrap_or(200) {
             200 => (200, deployment()),
@@ -782,7 +805,7 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
                                         "resourceVersion": "7"},
                            "spec": {"replicas": 2}}),
                 ),
-                200 => (200, deployment()),
+                200 => (200, patched(body)),
                 code => (
                     code,
                     json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
