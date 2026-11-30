@@ -89,9 +89,13 @@ pub struct Options {
     /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
-    /// A mutating admission webhook that puts back the stored `spec` of every `PUT` of a
-    /// Deployment, StatefulSet or DaemonSet, dry runs included. Off by default.
-    pub revert_webhook: bool,
+    /// A mutating admission webhook that puts back what is stored at this JSON pointer
+    /// (`/spec`, `/spec/replicas`) on every `PUT` of a Deployment, StatefulSet or DaemonSet
+    /// that is not a dry run. None by default.
+    pub revert_webhook: Option<&'static str>,
+    /// Stores a written `spec` as the API server encodes it: empty lists and maps left out, and
+    /// a `cpu` quantity in millicores (`1.5` is `1500m`). Dry runs too. Off by default.
+    pub normalizes: bool,
 }
 
 impl Default for Options {
@@ -110,7 +114,8 @@ impl Default for Options {
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
             restart_webhook: false,
-            revert_webhook: false,
+            revert_webhook: None,
+            normalizes: false,
         }
     }
 }
@@ -1098,8 +1103,17 @@ fn put_object(
             "the namespace does not match",
         ));
     }
-    if inner.options.revert_webhook && rollouts::is_workload(gvr) {
-        object["spec"] = current["spec"].clone();
+    if inner.options.normalizes
+        && let Some(spec) = object.get_mut("spec")
+    {
+        normalize(spec);
+    }
+    if let Some(pointer) = inner.options.revert_webhook
+        && rollouts::is_workload(gvr)
+        && !query.dry_run
+        && let (Some(stored), Some(sent)) = (current.pointer(pointer), object.pointer_mut(pointer))
+    {
+        *sent = stored.clone();
     }
     keep_server_metadata(&mut object, &current, ns);
     rollouts::after_write(inner.options.rollouts, gvr, Some(&current), &mut object);
@@ -1117,6 +1131,35 @@ fn put_object(
         .retain(|w| w.tx.send(outgoing.clone()).is_ok());
     drop(state);
     Ok(rebased(inner, stored))
+}
+
+/// What [`Options::normalizes`] does to a written `spec`.
+fn normalize(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (field, value) in fields.iter_mut() {
+                if field == "cpu"
+                    && let Some(cores) = value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                {
+                    *value = format!("{}m", (cores * 1000.0).round()).into();
+                }
+                normalize(value);
+            }
+            fields.retain(|_, value| !is_empty(value));
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize),
+        _ => {}
+    }
+}
+
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
 }
 
 /// The metadata only the API server sets: a replacement can neither change nor clear it.

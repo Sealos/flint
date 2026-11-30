@@ -592,6 +592,10 @@ impl Rollout {
                 Ok(Err(error)) => return failed(RolloutFailure::Unread(error)),
                 Ok(Ok(object)) => object,
             };
+            // A cancel while that read was answered wins over what it found.
+            if self.cancel.is_cancelled() {
+                return FleetStatus::RolloutNotAwaited;
+            }
             // The object written, not one made since under its name.
             if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
                 return failed(RolloutFailure::Unread(WriteError::Replaced));

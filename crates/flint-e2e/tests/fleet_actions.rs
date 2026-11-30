@@ -1402,15 +1402,26 @@ async fn changed_after_the_write(
     passed: usize,
     change: fn(&mut Value),
 ) -> Vec<FleetStatus> {
-    changed_after_the_write_with(action, passed, change, false).await
+    changed_after_the_write_with(action, passed, change, Cancel::No).await
 }
 
-/// [`changed_after_the_write`], with the run cancelled while that read is held if `cancels`.
+/// Whether and when [`changed_after_the_write_with`] cancels the run.
+#[derive(Clone, Copy, PartialEq)]
+enum Cancel {
+    No,
+    /// While the read is held, then waits for the run to end before letting it go.
+    WhileHeld,
+    /// While the read is held, then lets it go at once.
+    BeforeTheAnswer,
+}
+
+/// [`changed_after_the_write`], with the run cancelled while that read is held as `cancels`
+/// says.
 async fn changed_after_the_write_with(
     action: FleetAction,
     passed: usize,
     change: fn(&mut Value),
-    cancels: bool,
+    cancels: Cancel,
 ) -> Vec<FleetStatus> {
     let cancel = FleetCancel::new();
     let fleet = Fleet::start_rolling().await;
@@ -1437,7 +1448,11 @@ async fn changed_after_the_write_with(
     changed["metadata"]["resourceVersion"] = json!("101");
     a.set_object(&deployments(), changed);
     a.finish_rollout(&deployments(), Some("demo"), NAME);
-    let report = if cancels {
+    if cancels == Cancel::BeforeTheAnswer {
+        cancel.cancel();
+        read.release();
+    }
+    let report = if cancels == Cancel::WhileHeld {
         // The cancel ends the run while the read is still held.
         cancel.cancel();
         let report = tokio::time::timeout(WAIT, run).await;
@@ -1546,16 +1561,24 @@ async fn a_count_changed_after_a_scale_supersedes_it() {
 // not as the failure that read finds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_while_a_scale_reads_its_generation_is_a_cancel() {
-    let results =
-        changed_after_the_write_with(FleetAction::Scale { to: 5 }, 0, autoscaled, true).await;
-    assert_eq!(
-        results,
-        [
-            FleetStatus::RolloutNotAwaited,
-            FleetStatus::Skipped(FleetSkip::Cancelled),
-            FleetStatus::Skipped(FleetSkip::Cancelled),
-        ]
-    );
+    for cancel in [Cancel::WhileHeld, Cancel::BeforeTheAnswer] {
+        let results =
+            changed_after_the_write_with(FleetAction::Scale { to: 5 }, 0, autoscaled, cancel).await;
+        assert_eq!(
+            results,
+            [
+                FleetStatus::RolloutNotAwaited,
+                FleetStatus::Skipped(FleetSkip::Cancelled),
+                FleetStatus::Skipped(FleetSkip::Cancelled),
+            ],
+            "the answer comes {}",
+            if cancel == Cancel::WhileHeld {
+                "after the run ends"
+            } else {
+                "before"
+            }
+        );
+    }
 }
 
 // covers #879: a scale's own read of the generation it stored is the wait's, so it ends at the
@@ -1594,7 +1617,7 @@ async fn a_held_read_after_a_scale_ends_at_the_rollout_timeout() {
 async fn an_apply_the_cluster_reverts_stops_the_run() {
     let options = Options {
         rollouts: Rollouts::Finished,
-        revert_webhook: true,
+        revert_webhook: Some("/spec"),
         ..Options::default()
     };
     let fleet = Fleet::start_with(&[], options).await;
@@ -1606,19 +1629,94 @@ async fn an_apply_the_cluster_reverts_stops_the_run() {
         .unwrap();
     assert_eq!(
         ends(&report),
-        [
-            FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
-                "the cluster did not keep the change to the spec (the generation did not move)"
-                    .to_owned()
-            ))),
-            AFTER_FAILURE,
-            AFTER_FAILURE,
-        ]
+        [not_kept_as_reviewed(), AFTER_FAILURE, AFTER_FAILURE,]
     );
     assert_eq!(stored_writes(a), 1);
     assert_eq!(replicas(a), 2, "the webhook put the count back");
-    assert_eq!(live(a)["metadata"]["generation"], 1);
     assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+fn not_kept_as_reviewed() -> FleetStatus {
+    FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
+        "the cluster did not keep the change as reviewed".to_owned(),
+    )))
+}
+
+// covers #879: an apply whose count a webhook puts back while its annotation stays still moves
+// a Deployment's generation, but its spec is not the one reviewed: the member fails and the run
+// stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_the_cluster_partly_reverts_stops_the_run() {
+    let options = Options {
+        rollouts: Rollouts::Finished,
+        revert_webhook: Some("/spec/replicas"),
+        ..Options::default()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let a = fleet.server("a");
+    let yaml = format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {NAME}\n  namespace: demo\n  \
+         annotations:\n    note: next\nspec:\n  replicas: 5\n  template:\n    metadata: {{}}\n"
+    );
+    let action = FleetAction::ApplyYaml {
+        manifest: FleetManifest::new(yaml),
+    };
+    let preview = fleet.preview(action).await;
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(
+        ends(&report),
+        [not_kept_as_reviewed(), AFTER_FAILURE, AFTER_FAILURE]
+    );
+    assert_eq!(replicas(a), 2, "the webhook put the count back");
+    assert_eq!(
+        live(a)["metadata"]["generation"],
+        2,
+        "the annotation moved it"
+    );
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #879: a manifest that says what the cluster stores in other words (`1.5` cores for
+// `1500m`, empty lists and maps) changes nothing, and is not taken for a change the cluster did
+// not keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_in_other_words_rolls_out() {
+    let options = Options {
+        rollouts: Rollouts::Finished,
+        normalizes: true,
+        ..Options::default()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let container = |cpu: Value| json!({"name": "app", "image": "web", "resources": {"requests": {"cpu": cpu}}});
+    for server in &fleet.servers {
+        let mut object = live(server);
+        object["metadata"]["annotations"] = json!({"note": "kept"});
+        object["spec"]["template"] = json!({"spec": {"containers": [container(json!("1500m"))]}});
+        server.set_object(&deployments(), object);
+    }
+    let mut sent = container(json!(1.5));
+    sent["args"] = json!([]);
+    let yaml = format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {NAME}\n  namespace: demo\n  \
+         annotations:\n    note: kept\nspec:\n  replicas: 2\n  template:\n    metadata:\n      labels: {{}}\n    spec:\n      \
+         containers: [{sent}]\n"
+    );
+    let action = FleetAction::ApplyYaml {
+        manifest: FleetManifest::new(yaml),
+    };
+    let preview = fleet.preview(action).await;
+    assert!(preview.is_ready(), "{preview:?}");
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(ends(&report), [const { FleetStatus::RolledOut }; 3]);
+    for server in &fleet.servers {
+        assert_eq!(live(server)["metadata"]["generation"], 1, "nothing changed");
+    }
 }
 
 // covers #879: a restart whose `restartedAt` a mutating admission webhook strips leaves the old

@@ -251,9 +251,10 @@ pub struct ReviewedEdit {
     /// Whether it creates the object, which did not exist when reviewed: run, it is refused if
     /// the object exists by then.
     creates: bool,
-    /// The live generation, if the edit sets a spec field to a value the live object did not
-    /// have: the write must store a generation past it, or the cluster did not keep the change.
-    spec_from: Option<i64>,
+    /// The `spec` the server dry run of this edit stored, admission and defaults applied (`Null`
+    /// if it showed none), to which the write's must be equal: other than it, the cluster did not
+    /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
+    reviewed_spec: Option<Value>,
     before: String,
     after: String,
 }
@@ -764,10 +765,10 @@ async fn prepare_create(
         credential: gate.reviewed_credential()?,
         before: String::new(),
         after: render(&shown_value(&result, false))?,
+        reviewed_spec: reviewed_spec(&body, &result),
         body,
         secret: false,
         creates: true,
-        spec_from: None,
     }))
 }
 
@@ -902,28 +903,22 @@ async fn prepare(
         credential: gate.reviewed_credential()?,
         before: render(&shown_value(live, status))?,
         after: shown_after(live, &result, status)?,
-        spec_from: (!secret && sets_other(body.get("spec"), live.get("spec")))
-            .then(|| live.pointer("/metadata/generation").and_then(Value::as_i64))
-            .flatten(),
+        reviewed_spec: if secret {
+            None
+        } else {
+            reviewed_spec(&body, &result)
+        },
         body,
         secret,
         creates: false,
     }))
 }
 
-/// Whether `sent` sets a field to a value `live` does not have. Fields `sent` leaves out are
-/// not counted: a manifest leaves out what the cluster defaults.
-fn sets_other(sent: Option<&Value>, live: Option<&Value>) -> bool {
-    match (sent, live) {
-        (None | Some(Value::Null), _) => false,
-        (Some(Value::Object(sent)), Some(Value::Object(live))) => sent
-            .iter()
-            .any(|(field, value)| sets_other(Some(value), live.get(field))),
-        (Some(Value::Array(sent)), Some(Value::Array(live))) if sent.len() == live.len() => sent
-            .iter()
-            .zip(live)
-            .any(|(sent, live)| sets_other(Some(sent), Some(live))),
-        (Some(sent), live) => Some(sent) != live,
+/// The `spec` the dry run `result` of `body` stored, for [`ReviewedEdit::reviewed_spec`].
+fn reviewed_spec(body: &Value, result: &Value) -> Option<Value> {
+    match (body.get("spec"), result.get("spec")) {
+        (None, None) => None,
+        (_, spec) => Some(spec.cloned().unwrap_or(Value::Null)),
     }
 }
 
@@ -956,14 +951,16 @@ async fn execute(
                 replace(&client, kind, &intent.target, &edit.body, false).await?
             };
             let mut outcome = WriteOutcome::of(&written);
-            // The write is held to the version reviewed, so the spec it changed was that one's.
-            if let (Some(before), Stored::Generation(stored)) = (edit.spec_from, &outcome.stored)
-                && *stored <= before
-            {
-                outcome.stored = Stored::Altered(
-                    "the cluster did not keep the change to the spec (the generation did not move)"
-                        .to_owned(),
-                );
+            // Both are the server's, normalised and through admission: any difference is the
+            // cluster's change to this write since the review.
+            match &edit.reviewed_spec {
+                Some(Value::Null) => outcome.stored = Stored::Unknown,
+                Some(reviewed) if written.data.get("spec") != Some(reviewed) => {
+                    outcome.stored = Stored::Altered(
+                        "the cluster did not keep the change as reviewed".to_owned(),
+                    );
+                }
+                _ => {}
             }
             Ok(outcome)
         }

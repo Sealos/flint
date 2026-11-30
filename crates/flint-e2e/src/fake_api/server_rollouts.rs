@@ -36,7 +36,12 @@ pub(super) fn after_write(mode: Rollouts, gvr: &Gvr, before: Option<&Value>, obj
     }
     // The API server gives every stored object a generation from 1: a fixture without one has 1.
     let generation = before.map_or(0, generation_of);
-    let changed = before.is_none_or(|b| b.get("spec") != object.get("spec"));
+    // A Deployment's generation also moves with its annotations, as on the API server.
+    let annotations = |o: &Value| o.pointer("/metadata/annotations").cloned();
+    let changed = before.is_none_or(|b| {
+        b.get("spec") != object.get("spec")
+            || (gvr.resource == "deployments" && annotations(b) != annotations(object))
+    });
     let generation = if changed { generation + 1 } else { generation };
     if let Some(meta) = object.get_mut("metadata").and_then(Value::as_object_mut) {
         meta.insert("generation".into(), generation.into());
