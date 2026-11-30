@@ -43,9 +43,12 @@ async fn create_namespace(client: &Client, namespace: &str) {
 
 async fn delete_namespace(client: &Client, namespace: &str) {
     let namespaces: Api<Namespace> = Api::all(client.clone());
-    let _ = namespaces
+    if let Err(e) = namespaces
         .delete(namespace, &DeleteParams::background().grace_period(0))
-        .await;
+        .await
+    {
+        eprintln!("WARNING: namespace {namespace} was not deleted and is left behind: {e}");
+    }
 }
 
 fn pod(name: &str, containers: serde_json::Value) -> Pod {
@@ -57,12 +60,14 @@ fn pod(name: &str, containers: serde_json::Value) -> Pod {
 }
 
 fn nginx() -> serde_json::Value {
-    json!({"name": "nginx", "image": "nginx:1.27", "imagePullPolicy": "IfNotPresent"})
+    json!({"name": "nginx", "image": "nginx:1.27", "imagePullPolicy": "IfNotPresent",
+           "readinessProbe": {"httpGet": {"port": 80}, "periodSeconds": 1}})
 }
 
 fn podinfo() -> serde_json::Value {
     json!({"name": "podinfo", "image": "ghcr.io/stefanprodan/podinfo:6.17.0",
-           "imagePullPolicy": "IfNotPresent", "command": ["./podinfo", "--port=9898"]})
+           "imagePullPolicy": "IfNotPresent", "command": ["./podinfo", "--port=9898"],
+           "readinessProbe": {"httpGet": {"port": 9898}, "periodSeconds": 1}})
 }
 
 fn is_ready(pod: &Pod) -> bool {
@@ -79,9 +84,10 @@ async fn ready_pods(client: &Client, namespace: &str, selector: &str, count: usi
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        let all = pods
-            .list(&ListParams::default().labels(selector))
+        let left = deadline.saturating_duration_since(Instant::now());
+        let all = tokio::time::timeout(left, pods.list(&ListParams::default().labels(selector)))
             .await
+            .unwrap_or_else(|_| panic!("listing the pods of {selector} timed out"))
             .unwrap()
             .items;
         if all.len() == count && all.iter().all(is_ready) {
@@ -257,13 +263,17 @@ async fn local_ports(core: &Core, context: &str, namespace: &str) {
     answers_http(chosen).await;
 
     // It listens on 127.0.0.1 only.
-    if let Some(ip) = outbound_address() {
-        assert!(
+    match outbound_address() {
+        Some(ip) => assert!(
             TcpStream::connect(SocketAddrV4::new(ip, chosen))
                 .await
                 .is_err(),
             "{ip}:{chosen} answered"
-        );
+        ),
+        None => eprintln!(
+            "WARNING: this computer has no non-loopback IPv4 address: the check that the \
+             forward does not answer on it was NOT run"
+        ),
     }
     assert!(
         TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, chosen))
@@ -282,8 +292,16 @@ async fn local_ports(core: &Core, context: &str, namespace: &str) {
     answers_http(picked).await;
 
     // A port in use, by a forward or by anything else, is refused with nothing started.
+    // Not covered: that no request reached the cluster before the refusal (the cluster's own
+    // request log is not readable here); the snapshot shows no pod and no connection.
     let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    for taken in [chosen, other.local_addr().unwrap().port()] {
+    // A listener on every address: a loopback bind beside it must be refused too.
+    let wildcard = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    for taken in [
+        chosen,
+        other.local_addr().unwrap().port(),
+        wildcard.local_addr().unwrap().port(),
+    ] {
         let refused =
             core.handle
                 .port_forward(request(context, namespace, target(), 80, Some(taken)));
@@ -299,7 +317,8 @@ async fn local_ports(core: &Core, context: &str, namespace: &str) {
     // The first forward still answers after the refusals.
     answers_http(chosen).await;
     forward.stop();
-    until(&forward, |s| s.state == ForwardState::Stopped).await;
+    let stopped = until(&forward, |s| s.state.is_finished()).await;
+    assert_eq!(stopped.state, ForwardState::Stopped, "{stopped:?}");
     free.stop();
 }
 
@@ -327,18 +346,25 @@ async fn several_ports(core: &Core, context: &str, namespace: &str) {
     assert!(line.contains(" 200"), "{line}");
     // The two are told apart by who answers.
     let header = |port: u16| async move {
-        let mut stream = TcpStream::connect(local(port)).await.unwrap();
-        stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await.unwrap();
-        String::from_utf8_lossy(&answer).to_lowercase()
+        let work = async {
+            let mut stream = TcpStream::connect(local(port)).await.unwrap();
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            String::from_utf8_lossy(&answer).to_lowercase()
+        };
+        tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .expect("an answer in time")
     };
     assert!(header(a).await.contains("server: nginx"));
     assert!(!header(b).await.contains("server: nginx"));
     nginx.stop();
     info.stop();
-    until(&nginx, |s| s.state == ForwardState::Stopped).await;
-    until(&info, |s| s.state == ForwardState::Stopped).await;
+    for forward in [&nginx, &info] {
+        let stopped = until(forward, |s| s.state.is_finished()).await;
+        assert_eq!(stopped.state, ForwardState::Stopped, "{stopped:?}");
+    }
 }
 
 // A pod that dies ends its forward with a clear error on the next connection.
@@ -374,7 +400,10 @@ async fn pod_death(core: &Core, admin: &Client, context: &str, namespace: &str) 
         panic!("{shown:?}");
     };
     assert_eq!(failure.kind, ForwardFailureKind::TargetGone, "{shown:?}");
-    assert!(!failure.message.trim().is_empty());
+    assert!(
+        failure.message.contains(DOOMED) && failure.message.contains("no longer exists"),
+        "{failure:?}"
+    );
     assert!(
         TcpStream::connect(local(port)).await.is_err(),
         "the port is released"
@@ -383,6 +412,8 @@ async fn pod_death(core: &Core, admin: &Client, context: &str, namespace: &str) 
 
 // A Service forward carries on through another ready pod when the one it used is deleted.
 async fn service_survives_its_pod(core: &Core, admin: &Client, context: &str, namespace: &str) {
+    // The two pods ready now: the one left must be the other of them, not a replacement.
+    let ready = ready_pods(admin, namespace, &format!("app={WEB}"), 2).await;
     let forward = core.handle.port_forward(request(
         context,
         namespace,
@@ -408,7 +439,10 @@ async fn service_survives_its_pod(core: &Core, admin: &Client, context: &str, na
         if http_status(local(port))
             .await
             .is_ok_and(|l| l.contains(" 200"))
-            && forward.snapshot().pod.is_some_and(|p| p != used)
+            && forward
+                .snapshot()
+                .pod
+                .is_some_and(|p| p != used && ready.contains(&p))
         {
             break;
         }
