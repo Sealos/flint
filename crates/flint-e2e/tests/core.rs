@@ -2283,7 +2283,7 @@ fn kubeconfig_with_user(server: &FakeApiServer, context: &str, user: serde_json:
 
 /// A core on two files giving `context` different tokens, active on the first. Broken, that file
 /// leaves the second's definition showing, which pauses the context.
-/// Waits until each of the seven kinds an overview needs has `open` watches or not.
+/// Waits until each of the eight kinds an overview needs has `open` watches or not.
 async fn until_overview_watches(server: &FakeApiServer, open: bool, what: &str) {
     let kinds = [
         Gvr::core("pods"),
@@ -2293,6 +2293,7 @@ async fn until_overview_watches(server: &FakeApiServer, open: bool, what: &str) 
         Gvr::new("apps", "v1", "statefulsets"),
         Gvr::new("apps", "v1", "daemonsets"),
         Gvr::new("apps", "v1", "replicasets"),
+        Gvr::new("autoscaling", "v2", "horizontalpodautoscalers"),
     ];
     tokio::time::timeout(WAIT, async {
         while !kinds

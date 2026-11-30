@@ -98,6 +98,12 @@ impl TotalTile {
         }
     }
 
+    /// Whether the total is left out: a count shown only when it is not zero, at zero on every
+    /// member. One a member could not count stays.
+    pub fn hidden(&self) -> bool {
+        self.category.hidden_when_zero() && self.known == 0 && self.missing == 0
+    }
+
     /// The tile in one line, for accessibility and tests.
     pub fn description(&self, members: usize) -> String {
         let value = self.value(members);
@@ -409,36 +415,43 @@ impl Render for SetDashboardView {
                     .id("set-dashboard-totals")
                     .flex_wrap()
                     .gap_2()
-                    .children(self.model.totals.iter().map(|total| {
-                        let name = category_name(total.category);
-                        let action = total.opens.then(|| OpenSetProblem {
-                            category: name.to_owned(),
-                            cluster: None,
-                            kind: total_kind(&self.model.cards, total.category).map(str::to_owned),
-                            drawn: Some(drawn),
-                        });
-                        div()
-                            .id(SharedString::from(format!("set-total-tile-{name}")))
-                            .aria_label(total.description(members))
-                            .w(px(150.))
-                            .p_1()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(count_link(
-                                format!("set-total-{name}"),
-                                total.label.to_owned(),
-                                total.value(members),
-                                match (total.known, total.missing) {
-                                    (0, 0) => theme.foreground,
-                                    (0, _) => theme.muted_foreground,
-                                    _ => theme.warning,
-                                },
-                                action.map(|action| Box::new(action) as Box<dyn Action>),
-                                focus,
-                                theme,
-                            ))
-                    }))
+                    .children(
+                        self.model
+                            .totals
+                            .iter()
+                            .filter(|t| !t.hidden())
+                            .map(|total| {
+                                let name = category_name(total.category);
+                                let action = total.opens.then(|| OpenSetProblem {
+                                    category: name.to_owned(),
+                                    cluster: None,
+                                    kind: total_kind(&self.model.cards, total.category)
+                                        .map(str::to_owned),
+                                    drawn: Some(drawn),
+                                });
+                                div()
+                                    .id(SharedString::from(format!("set-total-tile-{name}")))
+                                    .aria_label(total.description(members))
+                                    .w(px(150.))
+                                    .p_1()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(count_link(
+                                        format!("set-total-{name}"),
+                                        total.label.to_owned(),
+                                        total.value(members),
+                                        match (total.known, total.missing) {
+                                            (0, 0) => theme.foreground,
+                                            (0, _) => theme.muted_foreground,
+                                            _ => theme.warning,
+                                        },
+                                        action.map(|action| Box::new(action) as Box<dyn Action>),
+                                        focus,
+                                        theme,
+                                    ))
+                            }),
+                    )
                     .test_support(),
             )
             .when_some(self.model.partial.clone(), |el, partial| {
