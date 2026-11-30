@@ -42,7 +42,7 @@ fn pods_to_generate() -> Result<usize> {
 }
 
 /// A whole number from the environment variable `name`, if it is set.
-fn env_number(name: &str) -> Result<Option<u64>> {
+pub(crate) fn env_number(name: &str) -> Result<Option<u64>> {
     std::env::var(name)
         .ok()
         .map(|v| {
@@ -56,7 +56,7 @@ fn pod_name(index: usize) -> String {
     format!("load-{index:05}")
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -110,7 +110,7 @@ fn latency_bound() -> Duration {
 }
 
 /// The resident memory of process `pid`, in KiB.
-fn rss_kib(pid: u32) -> Result<u64> {
+pub(crate) fn rss_kib(pid: u32) -> Result<u64> {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()?;

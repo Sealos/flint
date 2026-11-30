@@ -31,5 +31,6 @@ mod m4;
 mod notifications;
 mod quit;
 mod settings;
+mod soak;
 mod support;
 mod window_close;
