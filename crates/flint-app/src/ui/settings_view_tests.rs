@@ -514,29 +514,38 @@ async fn quit_and_close_ask_about_an_unapplied_proxy(cx: &mut TestAppContext) {
     assert!(!state(cx, &t).settings.network.typed);
 }
 
-// A proxy typed and applied, quit before the core answers: Discard drops the typed proxy, so the
-// quit goes on instead of asking again.
-#[gpui_kit::test]
-async fn discard_at_quit_during_an_apply_does_not_ask_again(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_settings(cx, dir.path()).await;
+/// Settings on Network with a proxy typed.
+async fn type_proxy(cx: &mut TestAppContext, t: &TestWorkspace, url: &str) {
     t.dispatch(
         cx,
         "settings::ShowSettingsSection",
         json!({ "section": "network" }),
     )
     .unwrap();
-    t.dispatch(
-        cx,
-        "settings::EditProxyUrl",
-        json!({ "url": "http://127.0.0.1:9" }),
-    )
-    .unwrap();
-    t.workspace.update(cx, |ws, _| ws.set_network_applying());
+    t.dispatch(cx, "settings::EditProxyUrl", json!({ "url": url }))
+        .unwrap();
+}
+
+// A proxy typed and applied, then more typed before the core answers: Discard at quit drops it,
+// so the quit goes on instead of asking again.
+#[gpui_kit::test]
+async fn discard_at_quit_during_an_apply_does_not_ask_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_settings(cx, dir.path()).await;
+    type_proxy(cx, &t, "http://127.0.0.1:9").await;
+    t.workspace.update(cx, |ws, _| {
+        ws.set_network_applying();
+        ws.set_network_typed_after_apply();
+    });
     assert!(state(cx, &t).settings.network.typed);
 
     t.press_key_of(cx, "flint::Quit");
-    shown_dialog(cx, &t).await;
+    let dialog = shown_dialog(cx, &t).await;
+    assert!(
+        dialog.text.starts_with("The proxy you typed after Apply"),
+        "{}",
+        dialog.text
+    );
     t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
     cx.wait_for(t.window, WAIT, |_, cx| {
         cx.try_global::<Quits>().is_some_and(|q| q.0 == 1)
@@ -544,6 +553,36 @@ async fn discard_at_quit_during_an_apply_does_not_ask_again(cx: &mut TestAppCont
     .await;
     assert!(!state(cx, &t).settings.network.typed);
     assert!(!t.has_confirmation(cx), "the question does not open again");
+}
+
+// The proxy an Apply is writing was confirmed, so it is not unsaved: quit does not ask.
+#[gpui_kit::test]
+async fn quit_during_an_apply_does_not_ask_about_its_proxy(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_settings(cx, dir.path()).await;
+    type_proxy(cx, &t, "http://127.0.0.1:9").await;
+    t.workspace.update(cx, |ws, _| ws.set_network_applying());
+
+    t.press_key_of(cx, "flint::Quit");
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        cx.try_global::<Quits>().is_some_and(|q| q.0 == 1)
+    })
+    .await;
+    assert!(!t.has_confirmation(cx), "no question was asked");
+}
+
+// Revert is there for text typed after an Apply, not for the proxy the Apply is writing.
+#[gpui_kit::test]
+async fn revert_ignores_the_proxy_an_apply_is_writing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_settings(cx, dir.path()).await;
+    type_proxy(cx, &t, "http://127.0.0.1:9").await;
+    assert!(t.available(cx).contains(&"settings::RevertSettings"));
+    t.workspace.update(cx, |ws, _| ws.set_network_applying());
+    assert!(!t.available(cx).contains(&"settings::RevertSettings"));
+    t.workspace
+        .update(cx, |ws, _| ws.set_network_typed_after_apply());
+    assert!(t.available(cx).contains(&"settings::RevertSettings"));
 }
 
 // covers UP-126: Save in the quit question writes the draft, then quits.

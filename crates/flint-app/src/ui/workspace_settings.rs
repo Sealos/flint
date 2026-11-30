@@ -119,7 +119,7 @@ impl Workspace {
             .when::<RevertSettings>(|ws, _| {
                 (ws.settings_page.draft.is_dirty()
                     || ws.settings_page.thresholds.entry.is_some()
-                    || ws.settings_page.network.is_typed())
+                    || ws.settings_page.network.is_unapplied())
                     && ws.settings_page.saving.is_none()
             })
     }
@@ -263,7 +263,7 @@ impl Workspace {
     fn settings_unsaved(&self, cx: &App) -> bool {
         self.has_settings_draft(cx)
             || self.settings_page.thresholds.entry.is_some()
-            || self.settings_page.network.is_typed()
+            || self.settings_page.network.is_unapplied()
     }
 
     /// Drops whatever Settings holds and closes the modal, which gives focus back to where it
@@ -618,7 +618,7 @@ impl Workspace {
     /// Whether closing the app or window would lose something typed in Settings: the draft (see
     /// [`Self::has_settings_draft`]) or proxy text not applied.
     pub(in crate::ui) fn has_unsaved_settings(&self, cx: &App) -> bool {
-        self.has_settings_draft(cx) || self.settings_page.network.is_typed()
+        self.has_settings_draft(cx) || self.settings_page.network.is_unapplied()
     }
 
     /// Asks Save / Discard / Cancel about unsaved settings, if there are any; Save (once
@@ -658,18 +658,24 @@ impl Workspace {
         let invalid = self.settings_invalid(cx);
         let rejected = self.settings_page.draft.has_rejected();
         let workspace = cx.weak_entity();
-        if self.settings_page.network.is_typed() {
+        if self.settings_page.network.is_unapplied() {
             // Save cannot apply a proxy (Apply asks first and reconnects the clusters), so the
             // question can only drop what was typed.
             let text = DialogText {
                 title: "Discard unsaved settings?".into(),
-                text: if self.settings_page.draft.is_dirty() {
-                    format!(
-                        "The proxy you typed is not applied, and Settings has unsaved edits. \
-                         {ending} drops both."
-                    )
-                } else {
-                    format!("The proxy you typed is not applied. {ending} drops it.")
+                text: {
+                    // An Apply under way goes on whatever is chosen: only the text typed after
+                    // it is at stake.
+                    let proxy = if self.settings_page.network.applying() {
+                        "The proxy you typed after Apply is not applied"
+                    } else {
+                        "The proxy you typed is not applied"
+                    };
+                    if self.settings_page.draft.is_dirty() {
+                        format!("{proxy}, and Settings has unsaved edits. {ending} drops both.")
+                    } else {
+                        format!("{proxy}. {ending} drops it.")
+                    }
                 },
                 ok: "Discard".into(),
                 cancel: "Cancel".into(),

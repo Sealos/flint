@@ -137,6 +137,12 @@ impl Workspace {
         self.settings_page.network.progress = Some(Progress::Applying);
     }
 
+    /// Marks the fields as typed in after the Apply under way.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_network_typed_after_apply(&mut self) {
+        self.settings_page.network.typed_while_applying = true;
+    }
+
     /// The text in `stop`'s input.
     fn network_text(&self, stop: NetworkStop, cx: &App) -> String {
         self.settings_page
@@ -249,7 +255,6 @@ impl Workspace {
         self.recheck_proxy(cx);
     }
 
-    /// Drops what was typed in the proxy fields: they show the saved proxy again.
     /// Drops what was typed in the proxy fields, even during an Apply, which goes on: closing
     /// Settings with Discard. The fields show the saved proxy when Settings opens again.
     pub(super) fn discard_network_fields(&mut self) {

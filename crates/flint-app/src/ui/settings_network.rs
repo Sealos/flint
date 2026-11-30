@@ -382,6 +382,12 @@ impl NetworkFields {
         !self.typed.is_empty()
     }
 
+    /// Whether the fields hold text no Apply has taken: what an Apply already confirmed is on its
+    /// way to the file, so only text typed after it counts.
+    pub fn is_unapplied(&self) -> bool {
+        self.is_typed() && (!self.applying() || self.typed_while_applying)
+    }
+
     /// Whether an Apply waits for the core's answer.
     pub fn applying(&self) -> bool {
         self.progress == Some(Progress::Applying)
