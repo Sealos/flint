@@ -1058,6 +1058,12 @@ pub enum MenuRow {
         scope: SaveScope,
         enabled: bool,
     },
+    /// A range to read, chosen when `on`.
+    Range {
+        label: String,
+        on: bool,
+        range: LogRange,
+    },
 }
 
 /// What a log tab's toolbar menus depend on.
@@ -1078,6 +1084,8 @@ pub struct MenuFacts {
     pub matching_only: bool,
     /// Lines of context, while a filter is on.
     pub context: Option<usize>,
+    /// How far back the tab reads.
+    pub range: LogRange,
 }
 
 /// The Save menu: how lines are written, then a Save entry per scope.
@@ -1111,11 +1119,13 @@ pub fn menu_entries(rows: &[MenuRow]) -> Vec<super::menu_record::Entry> {
             MenuRow::Label(_) | MenuRow::Separator => None,
             MenuRow::Toggle { label, on, .. } => Some(Entry::toggle(*label, *on)),
             MenuRow::Save { label, enabled, .. } => Some(Entry::new(*label, *enabled)),
+            MenuRow::Range { label, on, .. } => Some(Entry::toggle(label.clone(), *on)),
         })
         .collect()
 }
 
-/// The "⋯" menu of a narrow tab: the view toggles, then Save's entries once there are lines.
+/// The "⋯" menu of a narrow tab: the view toggles, the range (which a narrow toolbar leaves
+/// out), then Save's entries once there are lines.
 pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     let toggle = |label, on, toggle| MenuRow::Toggle { label, on, toggle };
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
@@ -1142,6 +1152,9 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
             rows.push(toggle(label, lines == context, Toggle::Context(lines)));
         }
     }
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Label("Read:"));
+    rows.extend(range_menu(f.range, f.workload));
     rows.push(MenuRow::Separator);
     if f.has_lines {
         rows.extend(save_menu(f));
@@ -1179,6 +1192,8 @@ pub fn streams_text(status: &PodSetStatus) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRow {
     pub pod: String,
+    /// The pod's uid when the list was drawn: a pod recreated under its name is not this one.
+    pub uid: String,
     pub container: String,
     /// `web-2/app`.
     pub label: String,
@@ -1229,6 +1244,7 @@ pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
             let text = stream_state_text(&s.state);
             StreamRow {
                 pod: s.source.pod().to_owned(),
+                uid: s.uid.clone(),
                 container: s.source.container().to_owned(),
                 label: s.source.label().to_owned(),
                 state: text.text,
@@ -1265,6 +1281,36 @@ fn plural(n: usize, noun: &str) -> String {
     }
 }
 
+/// The range menu: the presets, the one read now checked.
+pub fn range_menu(current: LogRange, workload: bool) -> Vec<MenuRow> {
+    LogRange::PRESETS
+        .iter()
+        .map(|&range| MenuRow::Range {
+            label: range_text(range, workload),
+            on: range == current,
+            range,
+        })
+        .collect()
+}
+
+/// The words the palette's Set Log Range… offers, one per [`LogRange::PRESETS`] entry.
+pub const RANGE_CHOICES: [&str; 6] = [
+    "all",
+    "newest_100",
+    "newest_1000",
+    "last_5_min",
+    "last_1_h",
+    "last_24_h",
+];
+
+/// The preset a palette word names.
+pub fn range_of_choice(word: &str) -> Option<LogRange> {
+    RANGE_CHOICES
+        .iter()
+        .position(|w| *w == word.trim())
+        .map(|ix| LogRange::PRESETS[ix])
+}
+
 /// The action that chooses `range`, as a range menu entry performs it.
 pub fn range_action(range: LogRange) -> SetLogRange {
     let mut action = SetLogRange::default();
@@ -1277,10 +1323,14 @@ pub fn range_action(range: LogRange) -> SetLogRange {
     action
 }
 
-/// How far back a tab reads, as the range button says it.
-pub fn range_text(range: LogRange) -> String {
+/// How far back a tab reads, as the range button says it. A workload tab reads its newest
+/// lines `per_container`.
+pub fn range_text(range: LogRange, per_container: bool) -> String {
     match range {
         LogRange::Buffer => "All lines".to_owned(),
+        LogRange::Tail(n) if per_container => {
+            format!("Newest {} lines per container", thousands(n as u64))
+        }
         LogRange::Tail(n) => format!("Newest {} lines", thousands(n as u64)),
         LogRange::Last(seconds) => match seconds {
             s if s % 3_600 == 0 => format!("Last {} h", s / 3_600),
@@ -1582,6 +1632,7 @@ mod tests {
     fn stream_counts_leave_out_zeros() {
         let stream = |state| StreamStatus {
             source: Arc::new(LineSource::new("web-1", "app")),
+            uid: "uid-web-1".into(),
             state,
         };
         let mut status = PodSetStatus {
@@ -1612,6 +1663,7 @@ mod tests {
     fn stream_rows_lead_with_the_failed() {
         let stream = |pod: &str, state| StreamStatus {
             source: Arc::new(LineSource::new(pod, "app")),
+            uid: format!("uid-{pod}"),
             state,
         };
         let ended = |error: Option<&str>| LogState::Ended {
@@ -1653,19 +1705,32 @@ mod tests {
         assert!(stream_notes(&PodSetStatus::default()).is_empty());
     }
 
-    // covers #265: a range reads in a few words.
+    // covers #265: a range reads in a few words; a workload tab's newest lines are per
+    // container. Each palette word names a preset.
     #[test]
     fn ranges_read_in_a_few_words() {
-        assert_eq!(range_text(LogRange::Buffer), "All lines");
-        assert_eq!(range_text(LogRange::Tail(1_000)), "Newest 1,000 lines");
-        assert_eq!(range_text(LogRange::Last(300)), "Last 5 min");
-        assert_eq!(range_text(LogRange::Last(3_600)), "Last 1 h");
-        assert_eq!(range_text(LogRange::Last(86_400)), "Last 24 h");
-        assert_eq!(range_text(LogRange::Last(90)), "Last 90 s");
+        let range_text_pod = |range| range_text(range, false);
+        assert_eq!(range_text_pod(LogRange::Buffer), "All lines");
+        assert_eq!(range_text_pod(LogRange::Tail(1_000)), "Newest 1,000 lines");
+        assert_eq!(range_text_pod(LogRange::Last(300)), "Last 5 min");
+        assert_eq!(range_text_pod(LogRange::Last(3_600)), "Last 1 h");
+        assert_eq!(range_text_pod(LogRange::Last(86_400)), "Last 24 h");
+        assert_eq!(range_text_pod(LogRange::Last(90)), "Last 90 s");
         assert_eq!(
-            range_text(LogRange::Since("2024-05-01T12:00:00Z".parse().unwrap())),
+            range_text_pod(LogRange::Since("2024-05-01T12:00:00Z".parse().unwrap())),
             "Since 2024-05-01 12:00 UTC"
         );
+        assert_eq!(
+            range_text(LogRange::Tail(100), true),
+            "Newest 100 lines per container"
+        );
+        assert_eq!(range_text(LogRange::Last(300), true), "Last 5 min");
+        let named: Vec<_> = RANGE_CHOICES
+            .iter()
+            .map(|w| range_of_choice(w).unwrap())
+            .collect();
+        assert_eq!(named, LogRange::PRESETS);
+        assert_eq!(range_of_choice("yesterday"), None);
     }
 
     #[test]
@@ -1962,6 +2027,7 @@ mod tests {
                 .iter()
                 .map(|(pod, container)| StreamStatus {
                     source: Arc::new(LineSource::new(pod, container)),
+                    uid: format!("uid-{pod}"),
                     state: LogState::Streaming,
                 })
                 .collect(),

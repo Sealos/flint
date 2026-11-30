@@ -9,11 +9,11 @@ use flint_core::{LineId, LineSelection, LogRange};
 use gpui_kit::*;
 
 use super::super::registry::{
-    ActionError, Bind, ClearSelection, CopyLines, DragSelection, ExtendSelectionDown,
-    ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch, NextMatch, OnView,
-    PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
-    SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext, SetLogRange,
-    ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ActionError, Bind, ChooseLogRange, ClearSelection, CopyLines, DragSelection,
+    ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
+    NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
+    SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
+    SetLogRange, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
     ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
@@ -108,6 +108,11 @@ impl LogView {
             })
             .bind::<SetLogRange>(|view, action, _, cx| {
                 if let Ok(range) = Self::check_range(action) {
+                    view.set_range(range, cx);
+                }
+            })
+            .bind::<ChooseLogRange>(|view, action, _, cx| {
+                if let Ok(range) = Self::check_range_choice(action) {
                     view.set_range(range, cx);
                 }
             })
@@ -376,6 +381,18 @@ impl LogView {
         } else {
             reject("tail and last_seconds are above zero")
         }
+    }
+
+    /// [`ChooseLogRange`] names one of the range menu's choices.
+    pub(in crate::ui) fn check_range_choice(
+        action: &ChooseLogRange,
+    ) -> Result<LogRange, ActionError> {
+        log_model::range_of_choice(&action.range).ok_or_else(|| {
+            ActionError::rejected::<ChooseLogRange>(format!(
+                "range is one of {}",
+                log_model::RANGE_CHOICES.join(", ")
+            ))
+        })
     }
 
     /// [`SelectLine`] and [`DragSelection`] take a line shown now.

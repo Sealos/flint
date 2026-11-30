@@ -875,6 +875,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
     }
     let stream = |pod: &str, state| StreamStatus {
         source: Arc::new(LineSource::new(pod, "app")),
+        uid: format!("uid-{pod}"),
         state,
     };
     let pods = PodSetStatus {
@@ -1136,6 +1137,7 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
         }
         let stream = |pod: &str| StreamStatus {
             source: Arc::new(LineSource::new(pod, "api")),
+            uid: format!("uid-{pod}"),
             state: LogState::Streaming,
         };
         let pods = PodSetStatus {
@@ -1799,6 +1801,7 @@ async fn the_state_reports_a_workloads_streams_and_sources(cx: &mut TestAppConte
     buffer.push(line);
     let stream = |pod: &str, state| StreamStatus {
         source: Arc::new(LineSource::new(pod, "app")),
+        uid: format!("uid-{pod}"),
         state,
     };
     let pods = PodSetStatus {
@@ -3137,6 +3140,7 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
     let (window, view) = open_request(cx, core, workload_request());
     let stream = |pod: &str, state| StreamStatus {
         source: Arc::new(LineSource::new(pod, "app")),
+        uid: format!("uid-{pod}"),
         state,
     };
     let pods = PodSetStatus {
@@ -3296,4 +3300,179 @@ fn a_range_action_is_checked() {
         let action = crate::ui::log_model::range_action(range);
         assert_eq!(LogView::check_range(&action).unwrap(), range);
     }
+}
+
+// covers #265: a new range keeps what the tab had: the dock does not tell the new session again
+// that its tab is the one shown, so it is told here, and Pause stays on (the new stream starts
+// paused).
+#[gpui_kit::test]
+async fn a_new_range_keeps_the_shown_tab_and_the_pause(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut lines = Feed::new(100);
+    feed(cx, &view, lines.push(0, 3).streaming());
+    view.read_with(cx, |v, _| v.set_shown(true));
+    run(cx, window, "logs::TogglePause", serde_json::Value::Null);
+    run(
+        cx,
+        window,
+        "logs::SetLogRange",
+        serde_json::json!({"tail": 100}),
+    );
+    view.update(cx, |v, _| v.stop_streaming());
+    view.read_with(cx, |v, _| {
+        assert!(v.is_shown(), "the shown tab keeps the budget's protection");
+        assert!(v.is_paused(), "the pause stays");
+        assert!(v.session.is_paused(), "and the new stream starts paused");
+    });
+}
+
+// covers #265: a filtered tab's new range shows only the lines its filter passes, from the very
+// first ones that come: none waits for a scan unfiltered, so none is saved either.
+#[gpui_kit::test]
+async fn a_new_range_filters_its_first_lines(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut lines = Feed::new(100);
+    feed(cx, &view, lines.push(0, 10).streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 2).await;
+    run(
+        cx,
+        window,
+        "logs::SetLogRange",
+        serde_json::json!({"last_seconds": 300}),
+    );
+    view.update(cx, |v, _| v.stop_streaming());
+    // The new session's first lines: an error every fifth.
+    let mut fresh = Feed::new(100);
+    feed(cx, &view, fresh.push(0, 10).streaming());
+    view.read_with(cx, |v, _| {
+        assert!(v.is_filtered(), "filtered from its first lines");
+        assert!(v.row_count() <= 2, "no line the filter hides is shown");
+    });
+    draw(cx, window);
+    assert_eq!(rows(cx, &view), [4, 9], "the errors only");
+}
+
+// covers #265: the palette's Set Log Range… asks which of the range menu's choices to read
+// rather than run at once; the exact form is for automation only.
+#[test]
+fn the_palette_asks_which_range() {
+    use crate::ui::log_model::RANGE_CHOICES;
+    use crate::ui::registry::{ArgKind, Visibility, find};
+    let spec = find("logs::ChooseLogRange").expect("registered");
+    assert_eq!(spec.label, "Set Log Range…");
+    assert_eq!(spec.visibility, Visibility::Palette);
+    assert!(spec.args[0].required);
+    assert_eq!(spec.args[0].kind, ArgKind::Choice(&RANGE_CHOICES));
+    let exact = find("logs::SetLogRange").expect("registered");
+    assert_eq!(exact.visibility, Visibility::Hidden);
+}
+
+/// A log tab on the fake API server's context reading `subject`, its session streaming from
+/// it, with pod `talker`'s container `app` logging.
+fn on_fake_api(
+    cx: &mut TestAppContext,
+    subject: LogSubject,
+) -> (
+    flint_e2e::fake_api::FakeApiServer,
+    tempfile::TempDir,
+    AnyWindowHandle,
+    Entity<LogView>,
+) {
+    use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Options};
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    server.add_pod(FakePod::new("demo", "talker", &["app"]).label("app", "talker"));
+    server.append_log(&ContainerLog::new("demo", "talker"), "hello\n");
+    let dir = tempfile::tempdir().unwrap();
+    let kubeconfig = dir.path().join("kubeconfig");
+    server.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
+    let core = CoreHandle::start(CoreConfig {
+        config_dir: dir.path().join("config"),
+        settings: Settings::default(),
+        settings_error: None,
+        kubeconfig_base: vec![kubeconfig],
+        home: None,
+        watch_files: false,
+        watch_timing: Default::default(),
+    })
+    .unwrap();
+    core.send(flint_core::Command::Activate(CONTEXT.to_owned()));
+    let request = LogRequest {
+        cluster: CONTEXT.into(),
+        subject,
+        previous: false,
+    };
+    let (window, view) = open_request(cx, core, request);
+    (server, dir, window, view)
+}
+
+/// Waits until the fake API server has had a log request whose query passes `pred`.
+async fn until_log_request(
+    cx: &mut TestAppContext,
+    server: &flint_e2e::fake_api::FakeApiServer,
+    what: &str,
+    pred: impl Fn(&flint_e2e::fake_api::Query) -> bool,
+) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !server
+        .log_requests()
+        .iter()
+        .any(|r| pred(&r.parsed_query()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: never asked for"
+        );
+        cx.background_executor
+            .timer(Duration::from_millis(20))
+            .await;
+        cx.run_until_parked();
+    }
+}
+
+// covers #265: the stream a range reopens asks the API server for that range, as `tailLines` or
+// `sinceSeconds`: in a pod's tab, and in a workload's for each container.
+#[gpui_kit::test]
+async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
+    let pod = LogSubject::Pod(LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: Some("app".into()),
+    });
+    let (server, _dir, window, _view) = on_fake_api(cx, pod);
+    run(
+        cx,
+        window,
+        "logs::SetLogRange",
+        serde_json::json!({"tail": 100}),
+    );
+    until_log_request(cx, &server, "the pod's newest 100 lines", |q| {
+        q.tail_lines == Some(100) && q.since_seconds.is_none()
+    })
+    .await;
+
+    let workload = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let (server, _dir, window, _view) = on_fake_api(cx, workload);
+    run(
+        cx,
+        window,
+        "logs::ChooseLogRange",
+        serde_json::json!({"range": "last_5_min"}),
+    );
+    until_log_request(cx, &server, "the workload's last 5 minutes", |q| {
+        q.since_seconds == Some(300) && q.container.as_deref() == Some("app")
+    })
+    .await;
 }

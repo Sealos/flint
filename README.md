@@ -406,9 +406,10 @@ where the table says otherwise and in a focused shell, which keeps Ctrl with a l
 With a log tab focused, run **Set Context Lines…** from the command palette to show 0 to 100 lines before and after
 each filtered match.
 
-A log tab's range button chooses how far back it reads: all lines the buffer holds, the newest 100 or 1,000 lines, or
-the last 5 minutes, hour or 24 hours (**Set Log Range…** in the palette also takes a start time). Choosing one opens
-the stream again and replaces the lines shown; the search and filters stay. In a workload tab the streams button
+A log tab's range button (in the "⋯" menu of a narrow tab, and **Set Log Range…** in the palette) chooses how far back
+it reads: all lines the buffer holds, the newest 100 or 1,000 lines (per container in a workload tab), or the last 5
+minutes, hour or 24 hours. Choosing one opens the stream again and replaces the lines shown; the search, the filters and
+Pause stay. In a workload tab the streams button
 (`3 pods · 2 live · 1 failed`) lists each pod's container with its state and, for a failed one, what the error means;
 choosing a row opens that pod's logs in a tab of its own.
 

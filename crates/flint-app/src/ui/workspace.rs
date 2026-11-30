@@ -693,13 +693,27 @@ impl Workspace {
                 return;
             }
         };
-        let core = self.session_core(member.as_ref(), cx);
-        let key = TabKey::Logs(request.clone());
-        let cluster = self.tab_cluster(&key, cx);
         let server = match &member {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
+        self.open_logs_bound(request, member, server, focus, window, cx);
+    }
+
+    /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
+    /// admitted definition) if any and pinned to `server`.
+    pub(in crate::ui) fn open_logs_bound(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        server: Option<String>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.session_core(member.as_ref(), cx);
+        let key = TabKey::Logs(request.clone());
+        let cluster = self.tab_cluster(&key, cx);
         let id = self.open_tab(
             key,
             cluster,

@@ -435,17 +435,20 @@ impl LogView {
 
     /// Reads `range` instead: the stream is opened again, so the lines shown (which are not the
     /// range's) go, with their selection and matches, and the new ones come in their place. The
-    /// search, the filters and the pause setting stay; what is paused is the new stream's start,
-    /// so it is resumed.
-    fn set_range(&mut self, range: LogRange, cx: &mut Context<Self>) {
+    /// search, the filters and Pause stay: a paused tab's new stream starts paused, and a filtered
+    /// tab shows only the new lines its filter passes, from the first one.
+    pub(super) fn set_range(&mut self, range: LogRange, cx: &mut Context<Self>) {
         if range == self.range {
             return;
         }
         self.range = range;
+        let shown = self.session.is_shown();
         let (session, pump) =
             Self::open_session(&self.core, &self.request, range, self.server.clone(), cx);
-        // The old session stops with the drop.
+        // The old session stops with the drop. The dock tells only a change of the tab shown,
+        // so the new session is told here whether its tab is the one shown.
         self.session = session;
+        self.session.set_shown(shown);
         self._pump = pump;
         let first = self.session.peek();
         let old = std::mem::replace(
@@ -460,20 +463,16 @@ impl LogView {
         self.end_selection();
         self.current_match = None;
         self.held_anchor = None;
-        self.user_paused = false;
-        self.selection_paused = false;
         self.sync_pause();
-        // Matches and rows found in the old lines are of no use: both start again.
-        self.filter = None;
-        *self.shown_matches.borrow_mut() = None;
-        self.rows_generation += 1;
-        self.refilter(None, cx);
+        // Matches and rows found in the old lines are of no use: both start again, the filter
+        // before the new session's first lines come, so none it hides is ever shown.
+        self.restart_filter_empty();
         self.requery(cx);
         self.set_note(
             Tone::Muted,
             format!(
                 "{}: the lines shown before are replaced.",
-                log_model::range_text(range)
+                self.range_text()
             ),
             cx,
         );
@@ -759,7 +758,29 @@ impl LogView {
             regex: self.regex,
             matching_only: self.matching_only,
             context: self.filter_spec().is_active().then_some(self.context),
+            range: self.range,
         }
+    }
+
+    /// How far back the tab reads, in words: a workload tab's newest lines are per container.
+    pub(super) fn range_text(&self) -> String {
+        log_model::range_text(self.range, self.is_workload())
+    }
+
+    /// The server the session is pinned to, as it was opened: `None` for a test's tab that
+    /// takes the server its context points at.
+    pub(in crate::ui) fn pinned_server(&self) -> Option<Option<&str>> {
+        self.server.as_ref().map(Option::as_deref)
+    }
+
+    /// Whether pod `pod` with uid `uid` is still among the pods this workload tab reads, as
+    /// its newest snapshot says: a pod recreated under the same name has another uid.
+    pub(in crate::ui) fn reads_pod(&self, pod: &str, uid: &str) -> bool {
+        self.snapshot.pods.as_ref().is_some_and(|pods| {
+            pods.streams
+                .iter()
+                .any(|s| s.source.pod() == pod && s.uid == uid)
+        })
     }
 
     /// How lines are drawn now.
@@ -1719,6 +1740,7 @@ impl LogView {
                         OpenPodLogs {
                             pod: row.pod.clone(),
                             container: row.container.clone(),
+                            uid: Some(row.uid.clone()),
                         },
                     )))
                 });
@@ -1735,31 +1757,24 @@ impl LogView {
     /// again: the lines shown are replaced by the range's.
     fn range_button(&self) -> impl IntoElement {
         let current = self.range;
+        let workload = self.is_workload();
         Button::new("log-range")
             .xsmall()
             .ghost()
-            .label(log_model::range_text(current))
+            .label(self.range_text())
             .selected(current != LogRange::default())
             .tooltip(
                 "How far back to read. Choosing a range opens the stream again and replaces the \
                  lines shown.",
             )
             .dropdown_menu(move |menu, _, cx| {
-                menu_record::record(cx, "log-range", || {
-                    LogRange::PRESETS
-                        .iter()
-                        .map(|&r| {
-                            menu_record::Entry::toggle(log_model::range_text(r), r == current)
-                        })
-                        .collect()
-                });
-                LogRange::PRESETS.iter().fold(menu, |menu, &range| {
-                    menu.item(
-                        PopupMenuItem::new(log_model::range_text(range))
-                            .checked(range == current)
-                            .on_click(registry::on_click(log_model::range_action(range))),
-                    )
-                })
+                fill_menu(
+                    menu,
+                    log_model::range_menu(current, workload),
+                    false,
+                    "log-range",
+                    cx,
+                )
             })
     }
 
@@ -2097,6 +2112,11 @@ fn fill_menu(
                 })),
             })
         }
+        MenuRow::Range { label, on, range } => menu.item(
+            PopupMenuItem::new(label)
+                .checked(on)
+                .on_click(registry::on_click(log_model::range_action(range))),
+        ),
         MenuRow::Save {
             label,
             scope,

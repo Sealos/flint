@@ -478,6 +478,15 @@ impl Dock {
         ))
     }
 
+    /// The cluster tab `id`'s session runs on, and whether its context was re-pointed at
+    /// another server since it opened.
+    pub fn tab_cluster(&self, id: u64) -> Option<(&TabCluster, bool)> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| (&t.cluster, t.repointed))
+    }
+
     /// Whether tab `id`'s context was re-pointed at another server since it opened.
     #[cfg(test)]
     pub fn is_repointed(&self, id: u64) -> bool {
