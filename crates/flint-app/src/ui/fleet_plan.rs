@@ -430,11 +430,18 @@ pub(in crate::ui) fn run_dialog(
         FleetAction::Delete => format!("Deleting {name} on {on}"),
         _ => format!("Restarting {name} on {on}"),
     };
+    // As the core decides: a delete, and a kind with no rollout, wait for none.
+    let waits = *action != FleetAction::Delete && flint_core::action_kinds::restarts(&object.kind);
+    let text = if waits {
+        "One cluster at a time, each waiting for its rollout to finish; the first failure \
+         stops the rest. Closing this stops the run before the next cluster."
+    } else {
+        "One cluster at a time; the first failure stops the rest. Closing this stops the run \
+         before the next cluster."
+    };
     DialogText {
         title,
-        text: "One cluster at a time, each waiting for its rollout to finish; the first failure \
-               stops the rest. Closing this stops the run before the next cluster."
-            .to_owned(),
+        text: text.to_owned(),
         ok: "Close".to_owned(),
         cancel: String::new(),
         id: "fleet-run-description",
