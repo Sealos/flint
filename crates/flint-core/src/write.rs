@@ -614,7 +614,7 @@ pub(crate) async fn read_live(
         .map_err(write_actions::ActionError::from)?;
     let object = tokio::time::timeout(WRITE_TIMEOUT, api.get(&target.name))
         .await
-        .map_err(|_| timed_out())?
+        .map_err(|_| read_timed_out())?
         .map_err(write_error)?;
     let mut value = serde_json::to_value(&object)
         .map_err(|e| WriteError::Failed(format!("cannot read the object: {e}")))?;
@@ -623,6 +623,14 @@ pub(crate) async fn read_live(
         value["kind"] = kind.kind().into();
     }
     Ok(value)
+}
+
+/// A read that went unanswered: it changed nothing, so it says nothing about a change applying.
+fn read_timed_out() -> WriteError {
+    WriteError::Failed(format!(
+        "the API server did not answer within {} s",
+        WRITE_TIMEOUT.as_secs()
+    ))
 }
 
 fn timed_out() -> WriteError {
