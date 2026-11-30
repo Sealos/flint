@@ -70,6 +70,7 @@ mod scope_picker;
 mod set_kinds;
 mod set_members;
 mod settings_draft;
+mod settings_field;
 mod settings_logs_paths;
 #[cfg(test)]
 mod settings_logs_paths_tests;
