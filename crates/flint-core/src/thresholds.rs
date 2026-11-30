@@ -46,9 +46,11 @@ const SERVER_KEY: &str = "server";
 const PERCENT_RANGE: RangeInclusive<u32> = 1..=100;
 const COUNT_RANGE: RangeInclusive<u32> = 1..=10_000;
 /// One second to one day.
-const PENDING_SECONDS_RANGE: RangeInclusive<u32> = 1..=86_400;
+const WAIT_SECONDS_RANGE: RangeInclusive<u32> = 1..=86_400;
 /// How long a pod stays Pending before it counts as a problem: five minutes.
 const DEFAULT_PENDING_POD_SECONDS: u32 = 300;
+/// How long an autoscaler stays at its limit before it counts as a problem: fifteen minutes.
+const DEFAULT_AT_LIMIT_SECONDS: u32 = 900;
 
 /// Something the dashboard warns about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,6 +65,9 @@ pub enum ThresholdMetric {
     WarningEventsLastHour,
     /// Seconds a pod may stay Pending before it counts as a problem.
     PendingPodSeconds,
+    /// Seconds an autoscaler may stay at its limit before it counts as a problem: an HPA at its
+    /// maximum replicas, and the other autoscalers' limits as they are added.
+    AtLimitSeconds,
     /// Hours of CPU and memory history the dashboard keeps. Not a warning level: it sets how long
     /// the trend lines are (ADR-0017), and follows the same global and per-cluster levels.
     HistoryHours,
@@ -82,12 +87,13 @@ struct MetricSpec {
 
 impl ThresholdMetric {
     /// Every metric, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CpuPercent,
         Self::MemoryPercent,
         Self::RestartsLastHour,
         Self::WarningEventsLastHour,
         Self::PendingPodSeconds,
+        Self::AtLimitSeconds,
         Self::HistoryHours,
     ];
 
@@ -116,7 +122,12 @@ impl ThresholdMetric {
             Self::PendingPodSeconds => MetricSpec {
                 key: "pending_pod_seconds",
                 default: DEFAULT_PENDING_POD_SECONDS,
-                range: PENDING_SECONDS_RANGE,
+                range: WAIT_SECONDS_RANGE,
+            },
+            Self::AtLimitSeconds => MetricSpec {
+                key: "at_limit_seconds",
+                default: DEFAULT_AT_LIMIT_SECONDS,
+                range: WAIT_SECONDS_RANGE,
             },
             Self::HistoryHours => MetricSpec {
                 key: "history_hours",

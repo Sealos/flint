@@ -105,7 +105,7 @@ pub fn problem_tiles(
 ) -> impl IntoElement {
     let mut row = h_flex().flex_wrap().gap_2().w_full();
     let mut by_kind: &[ProblemList] = &[];
-    for tile in tiles {
+    for tile in tiles.iter().filter(|tile| !tile.hidden()) {
         let drill = lists.get(&tile.category).map(Vec::as_slice);
         if let Some(several @ [_, _, ..]) = drill.filter(|_| tile.opens_list()) {
             by_kind = several;

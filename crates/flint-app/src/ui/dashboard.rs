@@ -171,6 +171,7 @@ pub const CATEGORY_NAMES: [&str; ProblemCategory::ALL.len()] = [
     category_name(ProblemCategory::ALL[3]),
     category_name(ProblemCategory::ALL[4]),
     category_name(ProblemCategory::ALL[5]),
+    category_name(ProblemCategory::ALL[6]),
 ];
 
 const fn category_name(category: ProblemCategory) -> &'static str {
@@ -181,6 +182,7 @@ const fn category_name(category: ProblemCategory) -> &'static str {
         ProblemCategory::PendingClaims => "pending_claims",
         ProblemCategory::FailedJobs => "failed_jobs",
         ProblemCategory::ShortWorkloads => "short_workloads",
+        ProblemCategory::Hpas => "hpas",
     }
 }
 
@@ -264,6 +266,12 @@ impl ProblemTile {
     /// Whether the tile opens a list. A count that could not be read has no list to trust.
     pub fn opens_list(&self) -> bool {
         self.count.is_some()
+    }
+
+    /// Whether the tile is left out: a count shown only when it is not zero, at zero. One that
+    /// could not be read stays, so a missing check never looks healthy.
+    pub fn hidden(&self) -> bool {
+        self.category.hidden_when_zero() && self.count == Some(0)
     }
 
     /// The tile in one line, for accessibility and tests.
@@ -452,6 +460,7 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
         WatchedKind::StatefulSets => "StatefulSets",
         WatchedKind::DaemonSets => "DaemonSets",
         WatchedKind::ReplicaSets => "ReplicaSets",
+        WatchedKind::HorizontalPodAutoscalers => "HorizontalPodAutoscalers",
     }
 }
 
@@ -482,6 +491,7 @@ const fn category_label(category: ProblemCategory) -> &'static str {
         ProblemCategory::PendingClaims => "Pending claims",
         ProblemCategory::FailedJobs => "Failed jobs",
         ProblemCategory::ShortWorkloads => "Short workloads",
+        ProblemCategory::Hpas => "HPA problems",
     }
 }
 
