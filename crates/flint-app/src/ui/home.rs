@@ -599,16 +599,32 @@ pub(super) fn render(
                 ),
         );
     }
-    link_focus_then(v_flex().id("home"), scope, reveal)
+    let screen = link_focus_then(v_flex().id("home"), scope, reveal)
         .track_focus(scope)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .px_6()
+        .pb_6()
+        .pt_4()
+        .child(content)
+        .test_support();
+    // The top strip is its own element, outside the focusable screen: a press on the screen
+    // takes focus and arrives handled, so a strip under it would never move the window. The
+    // window's drag strip sits under this blank band.
+    v_flex()
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .p_6()
-        .child(content)
-        .test_support()
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(super::workspace::HEADER_HEIGHT)),
+        )
+        .child(screen)
         .into_any_element()
 }
 

@@ -160,17 +160,10 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     Ok(())
 }
 
-// covers UP-150: the bare strip over the main area moves the window while Home is shown. A press
-// there reaches the strip's handler but arrives already handled (a focusable view over the strip
-// takes it first), so the window never moves.
+// covers UP-150: the bare strip over the main area moves the window while Home is shown (#976).
 #[test]
-#[ignore = "#976"]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
-    // CI runs every ignored app test, so this one stays out of it until the bug is fixed.
-    if std::env::var_os("FLINT_E2E_KNOWN_BUGS").is_none() {
-        eprintln!("skipped: a known bug (set FLINT_E2E_KNOWN_BUGS to run it)");
-        return Ok(());
-    }
     let two = TwoClusters::start()?;
     let app = launch(&two)?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
