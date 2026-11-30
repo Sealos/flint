@@ -1389,9 +1389,8 @@ impl ScalerSeen {
     /// When the failure seen now started, given when its oldest failing condition says.
     fn failing(&mut self, now: Option<Timestamp>, classifier: &Classifier) -> Option<Timestamp> {
         let Some(since) = now else {
-            if self.failing_since.is_none() {
-                return None;
-            }
+            // Nothing to recover from.
+            self.failing_since?;
             let back = *self.recovered_at.get_or_insert(classifier.now);
             if !classifier.within(back, SCALER_CANNOT_SCALE_GRACE) {
                 self.failing_since = None;
