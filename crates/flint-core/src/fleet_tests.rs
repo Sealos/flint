@@ -49,7 +49,12 @@ async fn driven_hearing(
             if cancel_after == Some(cluster.as_str()) {
                 cancel.cancel();
             }
-            async move { outcome.map(|wait| wait.map(std::future::ready)) }
+            async move {
+                outcome.map(|wait| match wait {
+                    Some(status) => Turn::Waits(std::future::ready(status)),
+                    None => Turn::Ended(FleetStatus::Done),
+                })
+            }
         },
     )
     .await;
