@@ -1023,6 +1023,23 @@ Deferred until cluster sets are scheduled (#199).
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
 
+### UP-155 Use a terminal-style keymap
+- **When** I choose "Flint and terminal-style" under Settings > Keyboard and save.
+- **Then** the keys in [`KEYMAP.md`](./KEYMAP.md) work at once, with no restart: `j` and `k` move over rows and panes,
+  `g` and `Shift-G` jump to the first and last row, `/` filters, `:` opens the resource switcher, `?` the command
+  palette, `l` opens the selected object's logs, `p` its previous logs, `s` a shell, `d` the overview, `y` the YAML and
+  `Ctrl-D` starts a delete. The command palette lists each key beside the action. I can open logs, open a shell and ask
+  to delete a pod without the mouse.
+- The keys are off until chosen. They run the registered actions through their handlers and guards, so a write keeps its
+  review and confirmation: `Ctrl-D` opens the delete confirmation and deletes nothing until I confirm. No other write
+  has a key in this keymap.
+- A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
+  run as commands.
+- The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
+- Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/app/keymap.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

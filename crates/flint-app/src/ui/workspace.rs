@@ -4408,7 +4408,9 @@ impl Render for Workspace {
         let traffic_lights = super::theme::traffic_light_inset(window);
         h_flex()
             .id("workspace")
-            .key_context(registry::WORKSPACE)
+            .key_context(super::keymap::workspace_context(
+                self.model.read(cx).settings.keymap,
+            ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))

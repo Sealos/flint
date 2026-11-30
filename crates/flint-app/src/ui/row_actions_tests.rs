@@ -426,7 +426,10 @@ fn click_submenu(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
 }
 
 /// The dock: its tabs' titles, left to right, and the active one's position.
-fn dock_tabs(cx: &mut TestAppContext, t: &TestWorkspace) -> (Vec<String>, Option<usize>) {
+pub(super) fn dock_tabs(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> (Vec<String>, Option<usize>) {
     t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
         let ids = dock.tab_ids();
@@ -445,7 +448,7 @@ pub(super) fn press(cx: &mut TestAppContext, t: &TestWorkspace, key: &str) {
     cx.run_until_parked();
 }
 
-fn focus_list(cx: &mut TestAppContext, t: &TestWorkspace) {
+pub(super) fn focus_list(cx: &mut TestAppContext, t: &TestWorkspace) {
     let focus = t.workspace.read_with(cx, |ws, cx| {
         ws.list.as_ref().unwrap().read(cx).focus_handle().clone()
     });
@@ -1958,7 +1961,7 @@ async fn feed(cx: &mut TestAppContext, t: &TestWorkspace, snapshot: Arc<KindSnap
 }
 
 /// Selects the row of `name` in `demo` and draws.
-fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, name: &str) {
+pub(super) fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, name: &str) {
     dispatch(
         cx,
         t,

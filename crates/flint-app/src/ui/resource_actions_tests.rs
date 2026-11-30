@@ -701,6 +701,8 @@ struct Control {
     watches: Mutex<WatchConnections>,
     /// PATCH requests received.
     patches: AtomicUsize,
+    /// DELETE requests received that were not dry runs.
+    deletes: AtomicUsize,
     /// The status of the next PATCH and DELETE requests; 200 once empty.
     statuses: Mutex<VecDeque<u16>>,
     /// PATCH requests wait while this is set, so a write stays running.
@@ -767,6 +769,11 @@ impl LocalApi {
 
     pub(super) fn patches(&self) -> usize {
         self.control.patches.load(Ordering::SeqCst)
+    }
+
+    /// DELETE requests that were not dry runs.
+    fn deletes(&self) -> usize {
+        self.control.deletes.load(Ordering::SeqCst)
     }
 
     pub(super) fn hold(&self, held: bool) {
@@ -945,14 +952,19 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             stored["metadata"]["generation"] = json!(1);
             (200, stored)
         }
-        ("DELETE", WEB) => match control.statuses.lock().unwrap().pop_front().unwrap_or(200) {
-            200 => (200, deployment()),
-            code => (
-                code,
-                json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
-                       "reason": "Invalid", "code": code, "message": "refused"}),
-            ),
-        },
+        ("DELETE", WEB) => {
+            if !query.contains("dryRun") {
+                control.deletes.fetch_add(1, Ordering::SeqCst);
+            }
+            match control.statuses.lock().unwrap().pop_front().unwrap_or(200) {
+                200 => (200, deployment()),
+                code => (
+                    code,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                           "reason": "Invalid", "code": code, "message": "refused"}),
+                ),
+            }
+        }
         ("PATCH", WEB | WEB_SCALE | NODE) => {
             control
                 .patch_bodies
@@ -1128,6 +1140,85 @@ async fn a_conflict_opens_a_new_review(cx: &mut TestAppContext) {
     .await;
     draw(cx, &t);
     assert!(!t.has_dialog(cx));
+}
+
+/// Connects `kind-alpha` to a [`LocalApi`] and shows deployment `web` selected, with `settings`
+/// in the config dir and the rows focused.
+async fn web_selected_on_local_api(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    settings: &str,
+) -> (TestWorkspace, LocalApi) {
+    std::fs::write(dir.join("settings.toml"), settings).unwrap();
+    let api = LocalApi::start(&[]);
+    let url = api.url.clone();
+    let t = open_workspace_with(cx, dir, move |dir, _| {
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, kubeconfig_yaml(&[("kind-alpha", &url)])).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, "kind-alpha").await;
+    t.wait_for_state(cx, "kind-alpha", |s| {
+        matches!(s, ConnectionState::Connected(_))
+    })
+    .await;
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .discovered("kind-alpha")
+            .is_some_and(|d| d.discovery.is_some())
+    })
+    .await;
+    open_deployments(cx, &t).await;
+    right_click(cx, &t, "web").await;
+    let detail = t.detail(cx).unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        detail
+            .read(cx)
+            .replicas(&flint_core::action_kinds::ScalePaths::built_in())
+            == Some(2)
+    })
+    .await;
+    t.press(cx, "escape");
+    t.focus_workspace(cx);
+    draw(cx, &t);
+    (t, api)
+}
+
+// covers UP-155: with the terminal-style keymap, Ctrl-D reviews the delete and asks: nothing is
+// deleted until the confirmation is answered, and cancelling deletes nothing. Without the
+// keymap the key does nothing.
+#[gpui_kit::test]
+async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
+    let off = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, off.path(), "").await;
+    t.press(cx, "ctrl-d");
+    draw(cx, &t);
+    assert!(!t.has_dialog(cx), "the key is not bound");
+    assert_eq!(api.deletes(), 0);
+    drop(t);
+
+    let on = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, on.path(), "keymap = \"terminal\"\n").await;
+    t.press(cx, "ctrl-d");
+    let text = wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    assert!(text.contains("web"), "{text}");
+    assert_eq!(api.deletes(), 0, "asking deletes nothing");
+    t.press(cx, "escape");
+    wait_for_no_dialog(cx, &t).await;
+    assert_eq!(api.deletes(), 0, "cancelling deletes nothing");
+    // Only the confirmation's button deletes.
+    t.press(cx, "ctrl-d");
+    wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    wait_for_one_ok(cx, &t).await;
+    t.click(cx, "ok");
+    let control = api.control.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        control.deletes.load(Ordering::SeqCst) == 1
+    })
+    .await;
 }
 
 /// `web` as the detail pane fetches it once its review came back, with `replicas` and `uid`.

@@ -526,9 +526,13 @@ impl CommandPalette {
             })
             .map(|spec| Entry {
                 spec,
-                shortcut: spec
-                    .shortcut_in(&contexts, &origin, window, cx)
-                    .map(SharedString::from),
+                shortcut: super::keymap::with_alias(
+                    spec.name,
+                    spec.shortcut_in(&contexts, &origin, window, cx),
+                    &contexts,
+                    cx,
+                )
+                .map(SharedString::from),
             })
             .collect();
         self.show_actions(String::new(), window, cx);

@@ -21,6 +21,8 @@ pub struct AppState {
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
+    /// The keymap in use (the saved `keymap` setting): `default` or `terminal`.
+    pub keymap: &'static str,
     /// Where the contexts come from.
     pub kubeconfig: KubeconfigState,
     pub clusters: Vec<ClusterState>,
@@ -95,6 +97,8 @@ pub struct SettingsState {
     pub edited: Vec<String>,
     /// The values shown: the file with the edits on top.
     pub appearance: &'static str,
+    /// The `keymap` setting: `default` or `terminal`.
+    pub keymap: &'static str,
     pub desktop_notifications: bool,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,

@@ -20,7 +20,7 @@
 
 use std::rc::Rc;
 
-use flint_core::{Appearance, Settings, WatchMode};
+use flint_core::{Appearance, Keymap, Settings, WatchMode};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -93,6 +93,14 @@ pub struct EditAppearance {
     pub appearance: Appearance,
 }
 
+/// Set the keymap in the Settings draft.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = settings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct EditKeymap {
+    pub keymap: Keymap,
+}
+
 /// Turn desktop notifications on or off in the Settings draft.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = settings, no_json)]
@@ -115,6 +123,7 @@ pub struct EditWatchMode {
 pub enum Section {
     #[default]
     Appearance,
+    Keyboard,
     Alerts,
     Watching,
     Thresholds,
@@ -126,8 +135,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::Appearance,
+        Section::Keyboard,
         Section::Alerts,
         Section::Watching,
         Section::Thresholds,
@@ -141,6 +151,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
+            Section::Keyboard => "Keyboard",
             Section::Alerts => "Alerts",
             Section::Watching => "Watching",
             Section::Thresholds => "Thresholds",
@@ -155,6 +166,7 @@ impl Section {
     fn id(self) -> &'static str {
         match self {
             Section::Appearance => "settings-section-appearance",
+            Section::Keyboard => "settings-section-keyboard",
             Section::Alerts => "settings-section-alerts",
             Section::Watching => "settings-section-watching",
             Section::Thresholds => "settings-section-thresholds",
@@ -170,6 +182,7 @@ impl Section {
     pub fn holds(self, field: &Field) -> bool {
         match self {
             Section::Appearance => *field == Field::Appearance,
+            Section::Keyboard => *field == Field::Keymap,
             Section::Alerts => *field == Field::DesktopNotifications,
             Section::Watching => *field == Field::WatchMode,
             Section::Thresholds => settings_thresholds::holds(field, false),
@@ -195,6 +208,7 @@ pub enum Stop {
     SaveAnyway,
     Section(Section),
     Appearance(Appearance),
+    Keymap(Keymap),
     DesktopNotifications,
     WatchMode(WatchMode),
     Threshold(ThresholdStop),
@@ -221,6 +235,8 @@ impl Stop {
             Stop::Appearance(Appearance::System) => "settings-appearance-system".into(),
             Stop::Appearance(Appearance::Light) => "settings-appearance-light".into(),
             Stop::Appearance(Appearance::Dark) => "settings-appearance-dark".into(),
+            Stop::Keymap(Keymap::Default) => "settings-keymap-default".into(),
+            Stop::Keymap(Keymap::Terminal) => "settings-keymap-terminal".into(),
             Stop::DesktopNotifications => "settings-desktop-notifications".into(),
             Stop::WatchMode(WatchMode::All) => "settings-watch-all".into(),
             Stop::WatchMode(WatchMode::OnView) => "settings-watch-on-view".into(),
@@ -253,6 +269,7 @@ pub fn stops(
         Section::Appearance => stops.extend(
             [Appearance::System, Appearance::Light, Appearance::Dark].map(Stop::Appearance),
         ),
+        Section::Keyboard => stops.extend([Keymap::Default, Keymap::Terminal].map(Stop::Keymap)),
         Section::Alerts => stops.push(Stop::DesktopNotifications),
         Section::Watching => stops.extend([WatchMode::All, WatchMode::OnView].map(Stop::WatchMode)),
         Section::Thresholds => stops.extend(
@@ -343,6 +360,7 @@ impl SettingsPage {
             dirty: self.draft.is_dirty(),
             edited: self.draft.edited().map(Field::key).collect(),
             appearance: appearance_name(shown.appearance),
+            keymap: keymap_name(shown.keymap),
             desktop_notifications: shown.desktop_notifications,
             watch_mode: watch_mode_name(shown.watch_mode),
             log_buffer_lines: shown.log_buffer_lines,
@@ -387,6 +405,14 @@ pub fn banner_shown(page: &SettingsPage, file: &Settings) -> bool {
 }
 
 #[cfg(any(test, feature = "automation"))]
+/// The name of a keymap, as `settings.toml` writes it.
+pub fn keymap_name(keymap: Keymap) -> &'static str {
+    match keymap {
+        Keymap::Default => "default",
+        Keymap::Terminal => "terminal",
+    }
+}
+
 pub fn appearance_name(appearance: Appearance) -> &'static str {
     match appearance {
         Appearance::System => "system",
@@ -665,6 +691,36 @@ fn section_body(
                             .label(label)
                             .selected(shown.appearance == appearance)
                             .on_click(registry::on_click(EditAppearance { appearance })),
+                    )
+                }),
+            ),
+        )
+        .into_any_element()),
+        Section::Keyboard => one(group(
+            "Keymap",
+            "Flint's own keys, or Flint's keys plus a terminal-style set: j and k move, / filters, \
+             l opens logs, s a shell, d the overview, y the YAML and Ctrl-D asks before deleting. \
+             The extra keys work outside text fields and shell tabs. Docs: docs/KEYMAP.md.",
+            draft.is_edited(&Field::Keymap),
+            theme,
+        )
+        .child(
+            h_flex().gap_1().children(
+                [
+                    (Keymap::Default, "Flint"),
+                    (Keymap::Terminal, "Flint and terminal-style"),
+                ]
+                .map(|(keymap, label)| {
+                    let stop = Stop::Keymap(keymap);
+                    ring(
+                        page,
+                        stop,
+                        theme,
+                        Button::new(stop.id())
+                            .small()
+                            .label(label)
+                            .selected(shown.keymap == keymap)
+                            .on_click(registry::on_click(EditKeymap { keymap })),
                     )
                 }),
             ),

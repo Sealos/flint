@@ -2176,6 +2176,10 @@ mod cluster_text_tests;
 mod row_actions_tests;
 
 #[cfg(test)]
+#[path = "keymap_tests.rs"]
+mod keymap_tests;
+
+#[cfg(test)]
 #[path = "resource_actions_tests.rs"]
 pub(super) mod resource_actions_tests;
 

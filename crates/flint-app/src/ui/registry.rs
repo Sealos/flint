@@ -63,7 +63,7 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
+    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
     EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
     SaveSettings, ShowSettingsSection,
 };
@@ -1222,6 +1222,11 @@ impl fmt::Debug for ActionSpec {
 }
 
 impl ActionSpec {
+    /// A new action of this kind with no arguments, to bind a key to.
+    pub(super) fn new_action(&self) -> Box<dyn Action> {
+        (self.probe)()
+    }
+
     /// Whether the action needs arguments (a palette asks for them first).
     pub fn takes_args(&self) -> bool {
         !self.args.is_empty()
@@ -1389,7 +1394,7 @@ pub fn key_hint(keys: &str) -> String {
 }
 
 /// [`key_hint`] for `os`.
-fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
+pub(super) fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
     match Keystroke::parse_with_os(keys, os) {
         Ok(keystroke) => keystroke_hint(&keystroke.modifiers, &keystroke.key, os),
         Err(_) => keys.to_owned(),
@@ -1731,6 +1736,8 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // The optional terminal-style keys come last, so they are the latest bindings of their actions.
+    super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
     cx.bind_keys(bindings);
 }
@@ -2209,6 +2216,11 @@ const EDIT_APPEARANCE: &[Arg] = &[arg(
     "system, light or dark",
     ArgKind::Choice(&["system", "light", "dark"]),
 )];
+const EDIT_KEYMAP: &[Arg] = &[arg(
+    "keymap",
+    "default or terminal",
+    ArgKind::Choice(&["default", "terminal"]),
+)];
 const EDIT_NOTIFICATIONS: &[Arg] = &[arg("enabled", "true or false", ArgKind::Bool)];
 const EDIT_LOG_LINES: &[Arg] = &[arg("lines", "from 1000 to 1000000", ArgKind::Number)];
 const EDIT_LOG_MIB: &[Arg] = &[arg("mib", "from 8 to 1024", ArgKind::Number)];
@@ -2595,6 +2607,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit Appearance…",
             "Set the appearance in the Settings draft.",
             EDIT_APPEARANCE,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditKeymap>(
+            "Edit Keymap…",
+            "Set the keymap in the Settings draft: Flint's own keys, or with the terminal-style keys added.",
+            EDIT_KEYMAP,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditDesktopNotifications>(

@@ -172,6 +172,7 @@ impl Workspace {
                 Appearance::Light => "light",
                 Appearance::Dark => "dark",
             },
+            keymap: crate::ui::settings_view::keymap_name(model.settings.keymap),
             kubeconfig,
             clusters,
             banners,
