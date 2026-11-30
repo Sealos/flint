@@ -42,7 +42,7 @@ use crate::ClusterId;
 use crate::api_path::validate_names;
 use crate::handle::{AdmittedMember, CoreHandle};
 use crate::read::KindId;
-use crate::rollout::{RolloutWait, rollout_wait};
+use crate::rollout::{RolloutWait, Written, rollout_wait_after};
 use crate::write::{
     ResourceChange, ReviewedEdit, Stored, WriteAction, WriteError, WriteIntent, WriteProposal,
     WriteTarget, WriteWarning,
@@ -355,7 +355,7 @@ pub enum FleetSkip {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RolloutFailure {
-    /// The controller gave up (`ProgressDeadlineExceeded`), in its own words.
+    /// The rollout cannot finish automatically, or the controller gave up.
     #[error("the rollout failed: {0}")]
     Failed(String),
     #[error("the rollout did not finish within {}", wait_text(*.0))]
@@ -475,6 +475,7 @@ impl CoreHandle {
         let blocked = !preview.unresolved().is_empty();
         let waits = preview.action != FleetAction::Delete
             && crate::action_kinds::restarts(&preview.object.kind);
+        let restart = preview.action == FleetAction::RolloutRestart;
         let kind = preview.object.kind.clone();
         let timeout = preview.rollout_timeout;
         let steps = preview
@@ -498,16 +499,21 @@ impl CoreHandle {
                 let intent = reviewed.intent;
                 // Stamped before the write: a disconnect asked for from here on ends the wait.
                 let disconnects = bound.disconnects_of(&intent.target.cluster);
-                let written = bound.run_write(intent.clone()).await?;
+                let written = Written {
+                    restart,
+                    at: k8s_openapi::jiff::Timestamp::now(),
+                };
+                let outcome = bound.run_write(intent.clone()).await?;
                 if !waits {
                     return Ok(None);
                 }
                 let wait = Rollout {
                     core: bound,
-                    uid: written.uid.or_else(|| intent.target.uid.clone()),
-                    stored: written.stored,
+                    uid: outcome.uid.or_else(|| intent.target.uid.clone()),
+                    stored: outcome.stored,
                     intent,
                     kind,
+                    written,
                     disconnects,
                     cancel,
                     timeout,
@@ -539,6 +545,7 @@ struct Rollout {
     uid: Option<String>,
     stored: Stored,
     kind: KindId,
+    written: Written,
     /// [`CoreHandle::disconnects_of`] the member before the write.
     disconnects: u64,
     cancel: FleetCancel,
@@ -618,7 +625,7 @@ impl Rollout {
             if live != Some(generation) {
                 return failed(RolloutFailure::Superseded);
             }
-            match rollout_wait(&self.kind, &object) {
+            match rollout_wait_after(&self.kind, &object, self.written) {
                 None => return FleetStatus::Done,
                 Some(RolloutWait::Finished) => return FleetStatus::RolledOut,
                 Some(RolloutWait::Failed(why)) => return failed(RolloutFailure::Failed(why)),

@@ -135,6 +135,13 @@ pub(crate) fn review(
                 "this Deployment is paused: resume it before restarting it".to_owned(),
             ))
         }
+        // Accepted too, and its pods keep the old template until each is deleted.
+        WriteProposal::RolloutRestart if updates_on_delete(live) => {
+            Err(WriteError::Rejected(format!(
+                "this {} updates OnDelete: its pods change only when deleted",
+                resource.kind
+            )))
+        }
         WriteProposal::RolloutRestart => Ok(ResourceChange::RolloutRestart),
         WriteProposal::Cordon | WriteProposal::Uncordon | WriteProposal::Drain { .. }
             if !is_node(resource) =>
@@ -152,6 +159,13 @@ pub(crate) fn review(
         }),
         _ => refuse("changed this way"),
     }
+}
+
+/// Whether a StatefulSet or DaemonSet replaces its pods only when they are deleted.
+fn updates_on_delete(live: &Value) -> bool {
+    live.pointer("/spec/updateStrategy/type")
+        .and_then(Value::as_str)
+        == Some("OnDelete")
 }
 
 /// What a review saw, which the live objects must still say when the action runs.
@@ -295,7 +309,7 @@ struct Rechecked {
 }
 
 /// Reads the live object once. Another uid or GitOps manager than the review saw, or a Deployment
-/// paused for a restart, is a conflict, and a failed read refuses the action. Returns that read,
+/// paused or a workload updated `OnDelete` for a restart, is a conflict, and a failed read refuses the action. Returns that read,
 /// and what a review holding the object requires of the write that follows.
 async fn recheck(
     gate: &mut impl ActionGate,
@@ -317,7 +331,7 @@ async fn recheck(
         && version != target.resource_version.as_deref();
     if uid != target.uid.as_deref()
         || gitops::managed_by_live_object(&live) != reviewed.managed
-        || (paused && *change == ResourceChange::RolloutRestart)
+        || ((paused || updates_on_delete(&live)) && *change == ResourceChange::RolloutRestart)
         || (reviewed.hold_spec && ReviewedSpec::of(&live) != reviewed.spec)
         || reviewed
             .restarted_at
@@ -2523,6 +2537,23 @@ mod tests {
             review(&deployments, &paused, WriteProposal::RolloutRestart),
             Err(WriteError::Rejected(_))
         ));
+    }
+
+    // covers #892: a workload updated OnDelete would accept a restart and restart no pod.
+    #[test]
+    fn an_on_delete_workload_is_not_restarted() {
+        for (kind, plural) in [("StatefulSet", "statefulsets"), ("DaemonSet", "daemonsets")] {
+            let info = kind_info(resource("apps", "v1", kind, plural));
+            let on_delete = json!({"spec": {"updateStrategy": {"type": "OnDelete"}}});
+            let Err(WriteError::Rejected(why)) =
+                review(&info, &on_delete, WriteProposal::RolloutRestart)
+            else {
+                panic!("a {kind} updated OnDelete was reviewed for a restart");
+            };
+            assert!(why.contains("change only when deleted"), "{why}");
+            let rolling = json!({"spec": {"updateStrategy": {"type": "RollingUpdate"}}});
+            assert!(review(&info, &rolling, WriteProposal::RolloutRestart).is_ok());
+        }
     }
 
     // covers UP-52: a failed test names no field and is a conflict; a validation error names
