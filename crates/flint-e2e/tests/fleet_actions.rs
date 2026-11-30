@@ -2194,3 +2194,110 @@ async fn a_member_repointed_while_waiting_fails_its_wait() {
     );
     assert_eq!(real_writes(fleet.server("c")), 0);
 }
+
+/// Makes the next read of the object on `server` answer after `delay`.
+fn delay_read(server: &FakeApiServer, delay: Duration) {
+    server.inject(
+        Fault::delay(delay)
+            .on(&deployments())
+            .verb(Verb::Get)
+            .named(NAME)
+            .times(1),
+    );
+}
+
+/// The requests for the object that reached `server`.
+fn object_requests(server: &FakeApiServer) -> usize {
+    server
+        .arrivals()
+        .iter()
+        .filter(|r| r.path.ends_with(&format!("/deployments/{NAME}")))
+        .count()
+}
+
+// covers #882: members reviewed at once still come back in the set's order, the first one
+// answering last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_keeps_the_set_order_when_members_answer_out_of_order() {
+    for action in ACTIONS {
+        let fleet = Fleet::start(&[]).await;
+        delay_read(fleet.server("a"), Duration::from_millis(800));
+        delay_read(fleet.server("b"), Duration::from_millis(400));
+        let preview = fleet.preview(action.clone()).await;
+        let clusters: Vec<_> = preview.entries().iter().map(|e| e.cluster()).collect();
+        assert_eq!(clusters, NAMES, "{action:?}");
+        for entry in preview.entries() {
+            assert_eq!(entry.refusal(), None, "{}: {action:?}", entry.cluster());
+        }
+        for server in &fleet.servers {
+            assert_eq!(real_writes(server), 0, "{action:?}");
+        }
+    }
+}
+
+// covers #882: one slow member no longer delays the others: while its read is held, every other
+// member is reviewed and dry-run, and three slow members take about as long as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_member_does_not_delay_the_others() {
+    let fleet = Fleet::start(&[]).await;
+    let hold = hold_read(fleet.server("a"));
+    let plan = FleetPlan::new(ACTIONS[1].clone(), object(), fleet.members.clone()).unwrap();
+    let preview = tokio::spawn(fleet.core.handle.preview_fleet(plan));
+    tokio::time::timeout(WAIT, hold.reached()).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while all_writes(fleet.server("b")) == 0 || all_writes(fleet.server("c")) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("b and c are dry-run while a is held");
+    assert_eq!(all_writes(fleet.server("a")), 0, "a is still held");
+    hold.release();
+    let preview = tokio::time::timeout(WAIT, preview).await.unwrap().unwrap();
+    let clusters: Vec<_> = preview.entries().iter().map(|e| e.cluster()).collect();
+    assert_eq!(clusters, NAMES);
+    assert!(preview.entries().iter().all(|e| e.refusal().is_none()));
+
+    let slow = Duration::from_millis(1500);
+    for server in &fleet.servers {
+        delay_read(server, slow);
+    }
+    let started = tokio::time::Instant::now();
+    let preview = fleet.preview(ACTIONS[1].clone()).await;
+    let took = started.elapsed();
+    assert!(preview.entries().iter().all(|e| e.refusal().is_none()));
+    assert!(took >= slow, "each member waited for its read: {took:?}");
+    assert!(
+        took < slow * 2,
+        "the members were reviewed one after another: {took:?}"
+    );
+}
+
+// covers #882: dropping a preview while its members are being reviewed stops every review there:
+// no dry run, no write, and no further request for the object once the held reads are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_preview_sends_no_writes_and_stops_its_reviews() {
+    for action in ACTIONS {
+        let fleet = Fleet::start(&[]).await;
+        let holds: Vec<_> = fleet.servers.iter().map(hold_read).collect();
+        let plan = FleetPlan::new(action.clone(), object(), fleet.members.clone()).unwrap();
+        let preview = tokio::spawn(fleet.core.handle.preview_fleet(plan));
+        // Every member is being reviewed at once.
+        for hold in &holds {
+            tokio::time::timeout(WAIT, hold.reached()).await.unwrap();
+        }
+        preview.abort();
+        assert!(preview.await.unwrap_err().is_cancelled());
+        let before: Vec<_> = fleet.servers.iter().map(object_requests).collect();
+        for hold in &holds {
+            hold.release();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after: Vec<_> = fleet.servers.iter().map(object_requests).collect();
+        assert_eq!(after, before, "no request after the drop: {action:?}");
+        for server in &fleet.servers {
+            assert_eq!(all_writes(server), 0, "not even a dry run: {action:?}");
+            assert_eq!(replicas(server), 2, "{action:?}");
+        }
+    }
+}
