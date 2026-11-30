@@ -618,10 +618,7 @@ mod tests {
         );
         assert_eq!(provider(json!({})), None);
         assert_eq!(provider(json!({"provider": {}})), None);
-        assert_eq!(
-            provider(json!({"provider": {"aws": {}, "gcpsm": {}}})),
-            None
-        );
+        assert_eq!(provider(json!({"provider": {"aws": {}, "gcpsm": {}}})), None);
         assert_eq!(provider(json!({"provider": {"has space": {}}})), None);
     }
 

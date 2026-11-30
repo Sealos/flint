@@ -74,6 +74,8 @@ pub(super) struct YamlEdit {
     /// The connection the last review started on: its confirmation closes once that changes,
     /// even if the context came back to the same server meanwhile.
     reviewed_on: Option<ConnectionGuard>,
+    /// Inline validation of the text (UP-50): advisory, it never blocks Review.
+    pub(super) check: super::edit_check::EditCheck,
     _task: Task<()>,
 }
 
@@ -601,6 +603,12 @@ impl DetailView {
             state
         });
         editor.read(cx).focus_handle(cx).focus(window, cx);
+        let api_version = detail
+            .object
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let check = self.start_edit_check(&editor, api_version, window, cx);
         let baseline = editor.read(cx).value().to_string();
         let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
         self.tab = DetailTab::Yaml;
@@ -618,8 +626,10 @@ impl DetailView {
             latest: None,
             competing: Vec::new(),
             reviewed_on: None,
+            check,
             _task: Task::ready(()),
         });
+        self.recheck_edit(cx);
         cx.notify();
     }
 
@@ -893,6 +903,8 @@ impl DetailView {
             edit.target.resource_version = Some(version.to_owned());
         }
         edit.phase = Phase::Editing;
+        // Setting the text sends no change: check it here.
+        self.recheck_edit(cx);
         self.run_review(window, cx);
         // Not reviewed (the cluster was locked meanwhile): the editor is back on show.
         if matches!(self.edit.as_ref().map(|e| &e.phase), Some(Phase::Editing)) {
@@ -951,7 +963,7 @@ impl DetailView {
 impl DetailView {
     /// Replaces `from` with `to` in the text being edited.
     pub(in crate::ui) fn replace_in_edit(
-        &self,
+        &mut self,
         from: &str,
         to: &str,
         window: &mut Window,
@@ -961,6 +973,7 @@ impl DetailView {
         let text = edit.editor.read(cx).value().replace(from, to);
         edit.editor
             .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.recheck_edit(cx);
     }
 
     /// Puts the open edit in review, as a slow server would keep it.

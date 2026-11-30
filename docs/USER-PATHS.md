@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's seven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's eight kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -434,10 +434,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ## M3: Editing and actions
 
 ### UP-50 Edit with inline validation
-- **Status:** planned (#31, After 1.0), not built yet.
 - **When** I edit an object's YAML.
-- **Then** syntax errors are underlined as I type (tree-sitter), and so are schema errors from the cluster's OpenAPI
-  schema: unknown fields, wrong types, missing required fields.
+- **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
+  cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
+  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
+  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
+  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
+  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
+  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
+  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
+  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
+  cached per cluster stay in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
@@ -596,8 +603,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas. Clicking a count opens the list filtered to exactly those objects. Counts update
-  live.
+  and workloads short of replicas, and of HPAs with a problem when there are any (UP-133). Clicking a count opens the
+  list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -610,7 +617,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 
 ### UP-67 Set warning thresholds
 - **When** I open Settings > Thresholds and type a global value (CPU %, memory %, restarts or Warning events in the
-  last hour, seconds a pod may stay Pending), or open Settings > Cluster overrides, add an override for this cluster
+  last hour, seconds a pod may stay Pending, seconds an autoscaler may stay at its limit), or open Settings > Cluster
+  overrides, add an override for this cluster
   and set CPU warnings at 80% for it alone, then press Save.
 - **Then** this cluster's tiles warn from 80%, other clusters keep the global value, and `settings.toml` holds the
   typed values (`[thresholds]` and a `[[thresholds.clusters]]` entry pinned to the cluster's server). An empty field
@@ -790,7 +798,7 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads or nodes (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes or HPAs (or in a combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -913,8 +921,28 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-132 See what syncs a Secret
 
 - **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
-- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
-- Tests: unit, ui.
+- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux. The operator's owner reference decides, not its labels; a Secret with only the label shows nothing.
+- Tests: unit, ui, e2e (fake API).
+
+### UP-133 See HPAs that cannot scale or sit at their maximum
+- **When** a HorizontalPodAutoscaler on a watched cluster cannot read its metrics or change its target's scale
+  (`AbleToScale` or `ScalingActive` false) for over two minutes, or has wanted more than its maximum replicas for
+  longer than the at-limit wait (15 minutes, Settings > Thresholds "Autoscalers at limit", with per-cluster overrides).
+- **Then** the cluster dashboard and the set cards show an **HPA problems** count, hidden while it is zero; clicking it
+  opens Horizontal Pod Autoscalers filtered to those objects. The navigation entry shows the same count, the
+  Problems toggle keeps only those rows, the problem lists on Home and the set dashboard name them, and a desktop
+  alert follows the usual grouping, baseline, cooldown and "could not be checked" rules.
+- An HPA turned off by scaling its target to zero is no problem, and one whose minimum equals its maximum is never
+  at its maximum (it can still be unable to scale). An HPA that keeps failing to change its target's scale counts
+  from when Flint first saw the failure, and a failure counts as over only after two minutes without it. The at-limit
+  wait counts from when the HPA started wanting more than its maximum, not from an earlier stay at its minimum.
+- An HPA that cannot read its metrics while its target workload already has a problem (its pods unready or failing,
+  say) is not counted on its own: the workload's problem is. It is counted once the workload recovers, if the
+  metrics are still missing.
+- When Flint may not read HPAs, the count says it cannot be checked and is never zero. A user whose access does not
+  include HPAs therefore keeps a "cannot be checked" HPA count on that cluster for as long as the access stays so.
+- Tests: unit (`problems_tests.rs`, `telemetry/problems.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`,
+  `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
 ## M6: Install
 

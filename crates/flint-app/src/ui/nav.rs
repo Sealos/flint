@@ -299,6 +299,12 @@ impl NavPanel {
         }
     }
 
+    /// The problem count shown beside `kind`, if any.
+    #[cfg(test)]
+    pub(in crate::ui) fn problem_badge(&self, kind: &KindId) -> Option<&ProblemBadge> {
+        self.problems.get(kind)
+    }
+
     /// The open set's kinds, if a set is open.
     pub(in crate::ui) fn set_kinds(&self) -> Option<&SetKinds> {
         self.set.as_ref()

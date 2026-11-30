@@ -35,6 +35,7 @@ use crate::store::{Feed, KindSnapshot, SyncState};
 use crate::view::{self, ViewQuery};
 use crate::watch::HubRegistry;
 use crate::write::WriteError;
+use crate::yaml_schema::ObjectSchemas;
 
 /// What the core needs to start. Usually built from [`crate::bootstrap::Bootstrap`].
 #[derive(Debug, Clone)]
@@ -429,6 +430,14 @@ pub(crate) enum Request {
         /// Set for a row of a running set: checked before a client is taken.
         member: Option<AdmittedMember>,
         reply: oneshot::Sender<Result<Arc<ObjectDetail>, String>>,
+    },
+    /// The OpenAPI v3 schemas of `api_version`, for the editor's inline validation.
+    FetchSchemas {
+        cluster: ClusterId,
+        api_version: String,
+        /// Set for a row of a running set: checked before a client is taken.
+        member: Option<AdmittedMember>,
+        reply: oneshot::Sender<Result<Arc<ObjectSchemas>, String>>,
     },
     /// One object, no events, refused unless the context still matches `pin`.
     FetchPinnedObject {
@@ -913,7 +922,7 @@ impl CoreHandle {
         &self,
         cluster: &str,
         shown: u64,
-    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + 'static
+    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
     {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::OfferKeepWatching {
@@ -1234,6 +1243,41 @@ impl CoreHandle {
                     kind: kind.clone(),
                     namespace: namespace.map(str::to_owned),
                     name: name.to_owned(),
+                    member,
+                    reply,
+                })
+                .map_err(drop),
+            Err(_) => Err(()),
+        };
+        async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// Fetches the cluster's OpenAPI v3 schemas of `api_version` (`GET`s only), which the YAML
+    /// editor checks an edit against as it is typed (UP-50). Advisory: a review still asks the
+    /// server. The future works on any executor and fails if the cluster is not connected.
+    pub fn fetch_schemas(
+        &self,
+        cluster: &str,
+        api_version: &str,
+    ) -> impl Future<Output = Result<Arc<ObjectSchemas>, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let binding = self.read_binding(cluster);
+        let refused = binding.as_ref().err().cloned();
+        let sent = match binding {
+            Ok(member) => self
+                .requests
+                .push(Request::FetchSchemas {
+                    cluster: cluster.to_owned(),
+                    api_version: api_version.to_owned(),
                     member,
                     reply,
                 })

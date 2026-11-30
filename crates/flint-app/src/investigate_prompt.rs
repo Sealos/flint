@@ -98,6 +98,16 @@ impl<'a> Target<'a> {
                 kind: "Node",
                 name,
             },
+            AlertSubject::Scaler {
+                scaler,
+                namespace,
+                name,
+            } => Self {
+                namespace: Some(namespace.as_str()).filter(|namespace| !namespace.is_empty()),
+                group: scaler.group(),
+                kind: scaler.kind(),
+                name,
+            },
         }
     }
 
@@ -321,7 +331,10 @@ fn comes_from_pods(kind: ProblemKind) -> bool {
         | ProblemKind::OomKilled
         | ProblemKind::ImagePull
         | ProblemKind::PodPending => true,
-        ProblemKind::NodeNotReady | ProblemKind::JobFailed | ProblemKind::WorkloadShort => false,
+        ProblemKind::NodeNotReady
+        | ProblemKind::JobFailed
+        | ProblemKind::WorkloadShort
+        | ProblemKind::Scaling(..) => false,
     }
 }
 

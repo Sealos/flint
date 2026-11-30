@@ -730,6 +730,21 @@ pub struct DetailState {
     pub edit_error: Option<String>,
     /// Why Edit, Review or Apply cannot run now.
     pub edit_blocked: Option<String>,
+    /// What inline validation underlines in the edit's text (UP-50), in order. They name fields
+    /// and types, never a value.
+    pub edit_problems: Vec<EditProblem>,
+}
+
+/// One problem inline validation found in the YAML being edited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EditProblem {
+    /// From 1.
+    pub line: u32,
+    /// From 1, in characters.
+    pub column: u32,
+    /// `error` (the syntax) or `warning` (the schema; the server decides).
+    pub severity: &'static str,
+    pub message: String,
 }
 
 /// Whether an action can run now, and if not, why.

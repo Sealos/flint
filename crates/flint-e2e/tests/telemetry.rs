@@ -81,7 +81,7 @@ fn checked(snapshot: &TelemetrySnapshot) -> bool {
     snapshot.availability == Availability::Checked
 }
 
-fn watched_gvrs() -> [Gvr; 7] {
+fn watched_gvrs() -> [Gvr; 8] {
     [
         Gvr::core("pods"),
         Gvr::core("nodes"),
@@ -90,6 +90,7 @@ fn watched_gvrs() -> [Gvr; 7] {
         Gvr::new("apps", "v1", "statefulsets"),
         Gvr::new("apps", "v1", "daemonsets"),
         Gvr::new("apps", "v1", "replicasets"),
+        Gvr::new("autoscaling", "v2", "horizontalpodautoscalers"),
     ]
 }
 
@@ -266,6 +267,42 @@ async fn an_expired_login_is_reported_and_recovers() {
 
     server.clear_faults();
     until(&mut feed, "the recovery", checked).await;
+    feed.stop().await;
+}
+
+// covers UP-133: HPAs it may not read are "cannot be checked", never a healthy zero.
+#[tokio::test]
+async fn hpas_it_may_not_read_are_unknown_never_zero() {
+    let server = FakeApiServer::start().await.unwrap();
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    server.inject(Fault::forbidden().on(&hpas).verb(Verb::List));
+    let store = trends();
+    let mut feed = start(&server, &store).await;
+
+    // Every other kind read, so only the autoscaler kinds can be unchecked.
+    let partial = until(&mut feed, "the partial read", |s| {
+        s.availability == Availability::Partial
+            && matches!(
+                s.kind(WatchedKind::HorizontalPodAutoscalers),
+                KindCheck::Failed(_)
+            )
+            && s.kinds.iter().all(|(kind, check)| {
+                *kind == WatchedKind::HorizontalPodAutoscalers || *check == KindCheck::Current
+            })
+    })
+    .await;
+    let KindCheck::Failed(failure) = partial.kind(WatchedKind::HorizontalPodAutoscalers) else {
+        unreachable!();
+    };
+    assert_eq!(failure.cause, FailureCause::Forbidden);
+    assert_eq!(partial.counts.get(ProblemCategory::Hpas), None);
+    assert!(
+        partial
+            .unchecked
+            .iter()
+            .all(|kind| matches!(kind, ProblemKind::Scaling(..)))
+    );
+    assert_eq!(partial.unchecked.len(), 2);
     feed.stop().await;
 }
 

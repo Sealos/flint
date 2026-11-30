@@ -5,7 +5,7 @@
 //! and every kind stays unchecked. Each round asks only whether the resources problems are read
 //! from are served, and what it found is kept as a [`KeptCoverage`] of fixed size.
 //!
-//! A round sends at most five requests, one at a time, and every feed takes
+//! A round sends at most six requests, one at a time, and every feed takes
 //! its turns from one [`DiscoveryPace`]. Every request and every publication asks the connection's
 //! grant first, so ending the grant stops discovery without waiting for the manager.
 
@@ -23,7 +23,7 @@ use super::RequestGate;
 use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
 use crate::connection::policy::{CredentialGrant, CredentialLease};
-use crate::problems::ProblemKind;
+use crate::problems::{ProblemKind, Scaler};
 use crate::read::DISCOVERY_REQUEST_TIMEOUT;
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
@@ -40,27 +40,31 @@ const REQUEST_GAP: Duration = Duration::from_millis(50);
 #[cfg(test)]
 const MAX_REQUESTS_PER_ROUND: usize = 2 + GROUPS.len();
 
-const PODS: u8 = 1 << 0;
-const NODES: u8 = 1 << 1;
-const REPLICA_SETS: u8 = 1 << 2;
-const DEPLOYMENTS: u8 = 1 << 3;
-const STATEFUL_SETS: u8 = 1 << 4;
-const DAEMON_SETS: u8 = 1 << 5;
-const JOBS: u8 = 1 << 6;
+const PODS: u16 = 1 << 0;
+const NODES: u16 = 1 << 1;
+const REPLICA_SETS: u16 = 1 << 2;
+const DEPLOYMENTS: u16 = 1 << 3;
+const STATEFUL_SETS: u16 = 1 << 4;
+const DAEMON_SETS: u16 = 1 << 5;
+const JOBS: u16 = 1 << 6;
+const HPAS: u16 = 1 << 7;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 struct Group {
     name: &'static str,
-    resources: &'static [(&'static str, u8)],
+    version: &'static str,
+    resources: &'static [(&'static str, u16)],
 }
 
-const GROUPS: [Group; 3] = [
+const GROUPS: [Group; 4] = [
     Group {
         name: "",
+        version: "v1",
         resources: &[("pods", PODS), ("nodes", NODES)],
     },
     Group {
         name: "apps",
+        version: "v1",
         resources: &[
             ("replicasets", REPLICA_SETS),
             ("deployments", DEPLOYMENTS),
@@ -70,15 +74,18 @@ const GROUPS: [Group; 3] = [
     },
     Group {
         name: "batch",
+        version: "v1",
         resources: &[("jobs", JOBS)],
+    },
+    Group {
+        name: "autoscaling",
+        version: "v2",
+        resources: &[("horizontalpodautoscalers", HPAS)],
     },
 ];
 
-/// The version of every group in [`GROUPS`] that the feed reads.
-const VERSION: &str = "v1";
-
 /// The resources `kind` is read from. A pod's owner is read through its ReplicaSet.
-const fn needs(kind: ProblemKind) -> u8 {
+const fn needs(kind: ProblemKind) -> u16 {
     match kind {
         ProblemKind::CrashLoop
         | ProblemKind::OomKilled
@@ -87,13 +94,14 @@ const fn needs(kind: ProblemKind) -> u8 {
         ProblemKind::NodeNotReady => NODES,
         ProblemKind::JobFailed => JOBS,
         ProblemKind::WorkloadShort => DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS,
+        ProblemKind::Scaling(Scaler::Hpa, _) => HPAS,
     }
 }
 
 /// Which resources a kept connection last confirmed, and until when that counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptCoverage {
-    served: u8,
+    served: u16,
     until: Option<Instant>,
 }
 
@@ -118,7 +126,7 @@ impl KeptCoverage {
             .collect()
     }
 
-    fn complete(served: u8) -> bool {
+    fn complete(served: u16) -> bool {
         ProblemKind::ALL
             .iter()
             .all(|kind| served & needs(*kind) == needs(*kind))
@@ -163,7 +171,7 @@ struct DiscoveryCache {
 }
 
 #[derive(Default)]
-struct CachedDiscovery(Option<(Digest, Option<u8>)>);
+struct CachedDiscovery(Option<(Digest, Option<u16>)>);
 
 enum AggregatedError {
     Unsupported,
@@ -175,8 +183,8 @@ impl CachedDiscovery {
     fn read(
         &mut self,
         body: &str,
-        decode: impl FnOnce(&str) -> Result<Option<u8>, serde_json::Error>,
-    ) -> Result<(Option<u8>, bool), serde_json::Error> {
+        decode: impl FnOnce(&str) -> Result<Option<u16>, serde_json::Error>,
+    ) -> Result<(Option<u16>, bool), serde_json::Error> {
         let fingerprint = digest::digest(&digest::SHA256, body.as_bytes());
         if let Some((last, served)) = &self.0
             && last.as_ref() == fingerprint.as_ref()
@@ -225,12 +233,21 @@ impl KeptDiscovery {
                 cluster::reusing_held_token(self.client.clone(), held.clone()),
                 &lease,
             );
-            let served = tokio::select! {
+            // What the round confirmed so far, so one slow group leaves only its own kinds
+            // unchecked when the round runs out of time.
+            let mut so_far = 0;
+            let round = tokio::select! {
                 biased;
                 () = lease.revoked() => None,
-                served = tokio::time::timeout(ROUND_TIMEOUT, self.served(&client, &mut cache)) => {
-                    served.ok().flatten()
-                }
+                served = tokio::time::timeout(
+                    ROUND_TIMEOUT,
+                    self.served(&client, &mut cache, &mut so_far),
+                ) => Some(served),
+            };
+            let served = match round {
+                Some(Ok(served)) => served,
+                Some(Err(_)) => Some((so_far, false)),
+                None => None,
             };
             let served = served.filter(|_| lease.holds());
             let expires = held.expires_at();
@@ -284,16 +301,20 @@ impl KeptDiscovery {
     }
 
     /// The resources served now and whether both aggregated responses were unchanged.
+    ///
+    /// `so_far` gathers each answer as it arrives, for a round that runs out of time.
     async fn served(
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-    ) -> Option<(u8, bool)> {
-        match self.served_aggregated(client, cache).await {
+        so_far: &mut u16,
+    ) -> Option<(u16, bool)> {
+        match self.served_aggregated(client, cache, so_far).await {
             Ok(coverage) => Some(coverage),
             Err(AggregatedError::Unsupported) => {
                 cache.apis = CachedDiscovery::default();
-                Some((self.served_by_group(client).await, false))
+                *so_far = 0;
+                Some((self.served_by_group(client, so_far).await, false))
             }
             Err(AggregatedError::Unavailable) => None,
         }
@@ -304,10 +325,12 @@ impl KeptDiscovery {
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-    ) -> Result<(u8, bool), AggregatedError> {
+        so_far: &mut u16,
+    ) -> Result<(u16, bool), AggregatedError> {
         let (core, core_unchanged) = self
             .aggregated(client, "/api", &mut cache.core, served_in_core)
             .await?;
+        *so_far = core;
         let (apis, apis_unchanged) = self
             .aggregated(client, "/apis", &mut cache.apis, |list| {
                 Some(served_in_apis(list))
@@ -321,8 +344,8 @@ impl KeptDiscovery {
         client: &kube::Client,
         path: &str,
         cache: &mut CachedDiscovery,
-        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u8>,
-    ) -> Result<(u8, bool), AggregatedError> {
+        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u16>,
+    ) -> Result<(u16, bool), AggregatedError> {
         let request = http::Request::get(path)
             .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
             .body(Vec::new())
@@ -347,24 +370,24 @@ impl KeptDiscovery {
 
     /// For a server without aggregated discovery: one request per group problems are read from,
     /// however many groups it has. A group that cannot be read vouches for none of its resources.
-    async fn served_by_group(&self, client: &kube::Client) -> u8 {
-        let mut served = 0;
+    async fn served_by_group(&self, client: &kube::Client, served: &mut u16) -> u16 {
         for group in &GROUPS {
             let answer = if group.name.is_empty() {
-                self.ask(client.list_core_api_resources(VERSION)).await
+                self.ask(client.list_core_api_resources(group.version))
+                    .await
             } else {
-                let version = format!("{}/{VERSION}", group.name);
+                let version = format!("{}/{}", group.name, group.version);
                 self.ask(client.list_api_group_resources(&version)).await
             };
             if let Some(Ok(list)) = answer {
                 for (name, bit) in group.resources {
                     if list.resources.iter().any(|found| found.name == *name) {
-                        served |= bit;
+                        *served |= bit;
                     }
                 }
             }
         }
-        served
+        *served
     }
 }
 
@@ -397,13 +420,13 @@ fn not_aggregated(error: &kube::Error) -> bool {
     }
 }
 
-fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u8> {
+fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u16> {
     core.items
         .first()
         .map(|listed| served_of(listed, &GROUPS[0]))
 }
 
-fn served_in_apis(apis: &APIGroupDiscoveryList) -> u8 {
+fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
     let mut served = 0;
     for group in &GROUPS[1..] {
         if let Some(listed) = apis.items.iter().find(|listed| {
@@ -415,11 +438,11 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u8 {
     served
 }
 
-fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u8 {
+fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u16 {
     let Some(version) = listed
         .versions
         .iter()
-        .find(|version| version.version.as_deref() == Some(VERSION))
+        .find(|version| version.version.as_deref() == Some(group.version))
         .filter(|version| version.freshness.as_deref().is_none_or(|f| f == "Current"))
     else {
         return 0;
@@ -451,9 +474,13 @@ mod tests {
     const AGGREGATED: &str = "as=APIGroupDiscoveryList";
 
     fn group(name: &str, resources: &[&str]) -> Value {
+        group_at(name, "v1", resources)
+    }
+
+    fn group_at(name: &str, version: &str, resources: &[&str]) -> Value {
         let resources: Vec<Value> = resources.iter().map(|r| json!({"resource": r})).collect();
         json!({"metadata": {"name": name},
-               "versions": [{"version": "v1", "resources": resources, "freshness": "Current"}]})
+               "versions": [{"version": version, "resources": resources, "freshness": "Current"}]})
     }
 
     fn core() -> Value {
@@ -464,6 +491,7 @@ mod tests {
         json!({"items": [
             group("apps", &["replicasets", "deployments", "statefulsets", "daemonsets"]),
             group("batch", batch),
+            group_at("autoscaling", "v2", &["horizontalpodautoscalers"]),
         ]})
     }
 
@@ -477,6 +505,8 @@ mod tests {
         answers: Arc<StdMutex<std::collections::HashMap<String, (u16, Value)>>>,
         /// Holds answers to this path until told to go on.
         hold: Arc<StdMutex<Option<Held>>>,
+        /// How long answers to each path take.
+        slow: Arc<StdMutex<std::collections::HashMap<String, Duration>>>,
     }
 
     impl Fake {
@@ -522,6 +552,10 @@ mod tests {
                     let held = fake.hold.lock().unwrap().clone();
                     if let Some((_, go)) = held.filter(|(at, _)| *at == path) {
                         go.notified().await;
+                    }
+                    let slow = fake.slow.lock().unwrap().get(&path).copied();
+                    if let Some(slow) = slow {
+                        tokio::time::sleep(slow).await;
                     }
                     let found = fake.answers.lock().unwrap().get(&path).cloned();
                     let plain =
@@ -645,7 +679,7 @@ mod tests {
             |body: &str| serde_json::from_str(body).map(|list| Some(served_in_apis(&list)));
         let original = apis(&["jobs"]).to_string();
         let changed = apis(&["cronjobs"]).to_string();
-        let expected = REPLICA_SETS | DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS;
+        let expected = REPLICA_SETS | DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS | HPAS;
         assert_eq!(
             cache.read(&original, decode).unwrap(),
             (Some(expected | JOBS), false)
@@ -771,6 +805,69 @@ mod tests {
         assert!(fake.paths().iter().all(|path| !path.contains("example")));
     }
 
+    // Each request stays within its own limit, yet together they outlast the round.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_out_of_time_keeps_the_groups_it_finished() {
+        let fake = Fake::default();
+        let resources = |group_version: &str, names: &[(&str, &str)]| {
+            let resources: Vec<Value> = names
+                .iter()
+                .map(|(name, kind)| {
+                    json!({"name": name, "singularName": "", "namespaced": true,
+                                           "kind": kind, "verbs": []})
+                })
+                .collect();
+            json!({"groupVersion": group_version, "resources": resources})
+        };
+        fake.answer(
+            "/api/v1",
+            200,
+            resources("v1", &[("pods", "Pod"), ("nodes", "Node")]),
+        );
+        fake.answer(
+            "/apis/apps/v1",
+            200,
+            resources(
+                "apps/v1",
+                &[
+                    ("replicasets", "ReplicaSet"),
+                    ("deployments", "Deployment"),
+                    ("statefulsets", "StatefulSet"),
+                    ("daemonsets", "DaemonSet"),
+                ],
+            ),
+        );
+        fake.answer(
+            "/apis/batch/v1",
+            200,
+            resources("batch/v1", &[("jobs", "Job")]),
+        );
+        fake.answer(
+            "/apis/autoscaling/v2",
+            200,
+            resources(
+                "autoscaling/v2",
+                &[("horizontalpodautoscalers", "HorizontalPodAutoscaler")],
+            ),
+        );
+        let slow = DISCOVERY_REQUEST_TIMEOUT - Duration::from_secs(1);
+        for path in ["/api/v1", "/apis/apps/v1", "/apis/autoscaling/v2"] {
+            fake.slow.lock().unwrap().insert(path.to_owned(), slow);
+        }
+        assert!(slow * 3 > ROUND_TIMEOUT);
+        let running = follow(&fake, &access(), &Arc::default());
+        until(&running.found, |c| c.vouches_for(ProblemKind::JobFailed)).await;
+        let found = *running.found.borrow();
+        assert_eq!(
+            found.unchecked(),
+            [
+                ProblemKind::Scaling(Scaler::Hpa, crate::problems::ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Hpa, crate::problems::ScalingIssue::AtMaximum),
+            ],
+            "only the group that ran out of time is unchecked"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn requests_of_every_feed_are_spaced() {
         let pace = Arc::new(DiscoveryPace::default());
@@ -821,7 +918,8 @@ mod tests {
     // However many groups a server reports, only those problems are read from count.
     #[test]
     fn only_the_groups_problems_are_read_from_count() {
-        let all = PODS | NODES | REPLICA_SETS | DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS | JOBS;
+        let all =
+            PODS | NODES | REPLICA_SETS | DEPLOYMENTS | STATEFUL_SETS | DAEMON_SETS | JOBS | HPAS;
         let core = served_in_core(&list(core())).unwrap();
         let mut reported = apis(&["jobs"]);
         let items = reported["items"].as_array_mut().unwrap();
@@ -842,11 +940,15 @@ mod tests {
 
         let renamed = json!({"items": [group("APPS", &["deployments"])]});
         assert_eq!(served_in_apis(&list(renamed)) & DEPLOYMENTS, 0);
+
+        // Autoscalers are read at v2, so a server serving only v1 vouches for none.
+        let old = json!({"items": [group("autoscaling", &["horizontalpodautoscalers"])]});
+        assert_eq!(served_in_apis(&list(old)) & HPAS, 0);
     }
 
     #[test]
     fn coverage_is_a_small_fixed_size_value() {
         assert!(size_of::<KeptCoverage>() <= 32);
-        assert_eq!(MAX_REQUESTS_PER_ROUND, 5);
+        assert_eq!(MAX_REQUESTS_PER_ROUND, 6);
     }
 }
