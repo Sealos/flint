@@ -240,12 +240,15 @@ async fn no_contexts_explains_where_flint_looked(cx: &mut TestAppContext) {
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("main-no-contexts").is_some());
-            // One line per path, however long: cut, not wrapped mid-name.
+            // The whole path, wrapped inside the sidebar rather than cut.
             let path = window.find(("searched-path", 0usize)).bounds();
+            let side = window.find("kubeconfig-empty").bounds();
             assert!(
-                f32::from(path.size.height) < 20.,
-                "the searched path wraps: {path:?}"
+                path.right() <= side.right(),
+                "the searched path overflows its column: {path:?} in {side:?}"
             );
+            assert!(window.try_find("kubeconfig-open-settings").is_some());
+            assert!(window.try_find(("copy-searched-path", 0usize)).is_some());
             let env = window.find("kubeconfig-env").bounds();
             assert!(
                 f32::from(env.size.height) < 24.,

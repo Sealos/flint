@@ -24,10 +24,10 @@ use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Guards};
 use super::super::settings_draft::Change;
 use super::super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, EditHelmPath, EditLogBufferLines, EditLogBufferMib,
-    EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, Inputs, RemoveKubeconfigPath,
-    TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT, UNPROTECT_TITLE, content_row,
-    with_kubeconfig,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, Inputs,
+    RemoveKubeconfigPath, TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT,
+    UNPROTECT_TITLE, content_row, with_kubeconfig,
 };
 use super::super::settings_view::{self, Section, Stop, Then};
 use super::Workspace;
@@ -87,6 +87,9 @@ impl Workspace {
         })
         .bind::<AddKubeconfigPath>(|ws, action, _, cx| {
             ws.add_kubeconfig_paths(vec![PathBuf::from(&action.path)], cx)
+        })
+        .bind::<CopyKubeconfigPath>(|_, action, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(action.path.clone()));
         })
         .bind::<RemoveKubeconfigPath>(|ws, action, _, cx| {
             ws.remove_kubeconfig_path(&PathBuf::from(&action.path), action.index, cx)

@@ -119,6 +119,24 @@ async fn the_sidebar_lists_every_context_once_without_connecting(cx: &mut TestAp
     assert!(t.find(cx, "nav-edge").is_some());
 }
 
+// A searched file's path is copied from the sidebar.
+#[gpui_kit::test]
+async fn a_searched_path_is_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("a-long-directory-name/nested/missing.yaml");
+    let want = missing.display().to_string();
+    let base = vec![missing];
+    let t = open_workspace_with(cx, dir.path(), move |_, _| base).await;
+    assert!(t.find(cx, ("copy-searched-path", 0usize)).is_some());
+    assert!(t.find(cx, "kubeconfig-open-settings").is_some());
+    t.dispatch(cx, "settings::CopyKubeconfigPath", json!({"path": want}))
+        .unwrap();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(want)
+    );
+}
+
 // covers UP-02: no usable kubeconfig. The sidebar's empty state names the paths searched (and
 // which are missing) and `KUBECONFIG`; a broken file is reported by name, with the path and the
 // error's first line in its tooltip, next to the contexts of the valid ones. Nothing crashes.
@@ -152,7 +170,7 @@ async fn no_usable_kubeconfig_shows_what_was_searched(cx: &mut TestAppContext) {
     );
     assert_eq!(
         t.label(cx, ("searched-path", 0usize)),
-        Some(format!("{} (missing)", missing_path.display()))
+        Some(format!("{} (not found)", missing_path.display()))
     );
     assert!(matches!(
         t.dispatch(

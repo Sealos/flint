@@ -51,12 +51,12 @@ use super::nav::{NavEvent, NavPanel};
 use super::notice::{ServerMove, ServerMoves, notice};
 use super::palette::CommandPalette;
 use super::registry::{
-    self, AddNamespace, BackToList, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly,
-    DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi, LockCluster, OnView,
-    OpenClusterOverview, OpenObject, OpenView, RenameCluster, RetryConnection, SelectCluster,
-    SelectRow, ShowAgentActivity, ShowAllNamespaces, ShowHelmReleases, ToggleKeepWatching,
-    ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
+    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
+    LockCluster, OnView, OpenClusterOverview, OpenObject, OpenSettings, OpenView, RenameCluster,
+    RetryConnection, SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces,
+    ShowHelmReleases, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
+    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::resource_actions;
 use super::row_menu;
@@ -3864,30 +3864,56 @@ fn empty_state(model: &ClustersModel, theme: &Theme) -> AnyElement {
                 .kubeconfig_paths
                 .iter()
                 .enumerate()
-                .map(|(i, (path, exists))| {
-                    let line = format!(
-                        "{}{}",
-                        path.display(),
-                        if *exists { "" } else { " (missing)" }
-                    );
-                    let tip = line.clone();
-                    // One line per path, cut at the end with the whole path on hover, instead
-                    // of wrapping mid-name.
-                    div()
-                        .id(("searched-path", i))
-                        .aria_label(line.clone())
-                        .text_xs()
-                        .pl_2()
-                        .truncate()
-                        .child(line)
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .test_support()
-                }),
+                .map(|(i, (path, exists))| searched_path_row(i, path, *exists, theme)),
         )
         .when(model.kubeconfig_paths.is_empty(), |el| {
             el.child(div().text_xs().pl_2().child("(no paths: HOME is not set)"))
         })
+        .child(
+            Button::new("kubeconfig-open-settings")
+                .xsmall()
+                .ghost()
+                .label("Open Settings")
+                .tooltip("Add or change the kubeconfig files Flint reads")
+                .on_click(registry::on_click(OpenSettings)),
+        )
         .into_any_element()
+}
+
+/// One searched kubeconfig file: its whole path, wrapped rather than cut, a note when the file
+/// is not there, and a button that copies the path.
+fn searched_path_row(i: usize, path: &std::path::Path, exists: bool, theme: &Theme) -> AnyElement {
+    let text = searched_path_text(path, exists);
+    let copy = path.display().to_string();
+    v_flex()
+        .pl_2()
+        .gap_0p5()
+        .child(
+            div()
+                .id(("searched-path", i))
+                .aria_label(text.clone())
+                .text_xs()
+                .when(!exists, |el| el.text_color(theme.danger))
+                .child(text)
+                .test_support(),
+        )
+        .child(
+            Button::new(("copy-searched-path", i))
+                .xsmall()
+                .ghost()
+                .label("Copy Path")
+                .on_click(registry::on_click(CopyKubeconfigPath { path: copy })),
+        )
+        .into_any_element()
+}
+
+/// How the sidebar names a searched file: the path, and "(not found)" when it does not exist.
+fn searched_path_text(path: &std::path::Path, exists: bool) -> String {
+    format!(
+        "{}{}",
+        path.display(),
+        if exists { "" } else { " (not found)" }
+    )
 }
 
 /// What the main area says when no kubeconfig file had a context.
