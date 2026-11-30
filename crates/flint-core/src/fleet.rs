@@ -565,9 +565,14 @@ impl Rollout {
         if self.cancel.is_cancelled() {
             return FleetStatus::RolloutNotAwaited;
         }
-        let (uid, generation) = match written(self.uid.as_deref(), &self.stored) {
-            Ok(written) => written,
-            Err(failure) => return failed(failure),
+        // A scale's generation comes from the first read, which is this wait's: bounded by its
+        // deadline and ended by a cancel.
+        let (uid, mut known) = match (&self.stored, self.uid.as_deref()) {
+            (Stored::Unread(_), Some(uid)) => (uid, None),
+            (stored, uid) => match written(uid, stored) {
+                Ok((uid, generation)) => (uid, Some(generation)),
+                Err(failure) => return failed(failure),
+            },
         };
         loop {
             if self.cancel.is_cancelled() {
@@ -591,6 +596,17 @@ impl Rollout {
             if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
                 return failed(RolloutFailure::Unread(WriteError::Replaced));
             }
+            let generation = match (known, &self.stored) {
+                (Some(generation), _) => generation,
+                (None, Stored::Unread(scale)) => match written(Some(uid), &scale.stored(&object)) {
+                    Ok((_, generation)) => *known.insert(generation),
+                    Err(failure) => return failed(failure),
+                },
+                (None, stored) => match written(Some(uid), stored) {
+                    Ok((_, generation)) => *known.insert(generation),
+                    Err(failure) => return failed(failure),
+                },
+            };
             // This change's spec, not one written since, from the first read on.
             let live = object
                 .pointer("/metadata/generation")

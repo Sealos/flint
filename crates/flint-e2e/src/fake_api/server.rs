@@ -89,6 +89,9 @@ pub struct Options {
     /// pod template of every `PATCH` of a Deployment, StatefulSet or DaemonSet, dry runs
     /// included, and an annotation map it leaves empty with it. Off by default.
     pub restart_webhook: bool,
+    /// A mutating admission webhook that puts back the stored `spec` of every `PUT` of a
+    /// Deployment, StatefulSet or DaemonSet, dry runs included. Off by default.
+    pub revert_webhook: bool,
 }
 
 impl Default for Options {
@@ -107,6 +110,7 @@ impl Default for Options {
             rollouts: Rollouts::Untouched,
             scale_webhook: None,
             restart_webhook: false,
+            revert_webhook: false,
         }
     }
 }
@@ -1093,6 +1097,9 @@ fn put_object(
             "BadRequest",
             "the namespace does not match",
         ));
+    }
+    if inner.options.revert_webhook && rollouts::is_workload(gvr) {
+        object["spec"] = current["spec"].clone();
     }
     keep_server_metadata(&mut object, &current, ns);
     rollouts::after_write(inner.options.rollouts, gvr, Some(&current), &mut object);

@@ -113,6 +113,7 @@ fn reviewed() -> ReviewedEdit {
         body: json!({"data": {"password": "aHVudGVyMg=="}}),
         secret: true,
         creates: false,
+        spec_from: None,
         before: String::new(),
         after: String::new(),
     }
@@ -453,4 +454,21 @@ fn only_a_manifest_for_an_unshown_object_creates() {
     };
     assert!(!creates_when_absent(&unshown, &edit));
     assert!(!creates_when_absent(&unshown, &WriteProposal::Delete));
+}
+
+// covers #879: an apply must move the generation only if it sets a spec field to another value;
+// fields a manifest leaves out for the cluster to default do not count.
+#[test]
+fn an_apply_changes_the_spec_only_where_it_sets_another_value() {
+    let live = json!({"replicas": 2, "template": {"spec": {"containers": [
+        {"name": "app", "image": "old", "imagePullPolicy": "IfNotPresent"}]}}});
+    let same = json!({"replicas": 2, "template": {"spec": {"containers": [
+        {"name": "app", "image": "old"}]}}});
+    let image = json!({"template": {"spec": {"containers": [{"name": "app", "image": "new"}]}}});
+    let added = json!({"paused": true});
+    assert!(!sets_other(Some(&same), Some(&live)));
+    assert!(!sets_other(None, Some(&live)));
+    assert!(sets_other(Some(&image), Some(&live)));
+    assert!(sets_other(Some(&added), Some(&live)));
+    assert!(sets_other(Some(&same), None));
 }

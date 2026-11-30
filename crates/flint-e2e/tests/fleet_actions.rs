@@ -1436,13 +1436,19 @@ async fn changed_after_the_write_with(
     changed["metadata"]["generation"] = json!(generation + 1);
     changed["metadata"]["resourceVersion"] = json!("101");
     a.set_object(&deployments(), changed);
-    if cancels {
-        cancel.cancel();
-    }
     a.finish_rollout(&deployments(), Some("demo"), NAME);
-    read.release();
-
-    let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
+    let report = if cancels {
+        // The cancel ends the run while the read is still held.
+        cancel.cancel();
+        let report = tokio::time::timeout(WAIT, run).await;
+        read.release();
+        report
+            .expect("a cancel does not wait for the held read")
+            .unwrap()
+    } else {
+        read.release();
+        tokio::time::timeout(WAIT, run).await.unwrap().unwrap()
+    };
     assert_eq!(real_writes(fleet.server("b")), 0, "{action:?}");
     ends(&report)
 }
@@ -1550,6 +1556,69 @@ async fn a_cancel_while_a_scale_reads_its_generation_is_a_cancel() {
             FleetStatus::Skipped(FleetSkip::Cancelled),
         ]
     );
+}
+
+// covers #879: a scale's own read of the generation it stored is the wait's, so it ends at the
+// plan's rollout timeout, while the read is still held, not at the request's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_read_after_a_scale_ends_at_the_rollout_timeout() {
+    let fleet = Fleet::start_rolling().await;
+    let timeout = Duration::from_millis(1500);
+    let action = FleetAction::Scale { to: 5 };
+    let preview = fleet.preview_waiting(action.clone(), timeout).await;
+    let a = fleet.server("a");
+    let write = hold_patch(a, &action);
+    let (run, _heard) = fleet.start_run(preview, FleetCancel::new());
+    tokio::time::timeout(WAIT, write.reached()).await.unwrap();
+    let read = hold_read(a);
+    write.release();
+    tokio::time::timeout(WAIT, read.reached()).await.unwrap();
+
+    let report = tokio::time::timeout(Duration::from_secs(10), run).await;
+    read.release();
+    let report = report.expect("the wait ends at its timeout").unwrap();
+    assert_eq!(
+        ends(&report),
+        [
+            FleetStatus::RolloutFailed(RolloutFailure::TimedOut(timeout)),
+            AFTER_FAILURE,
+            AFTER_FAILURE,
+        ]
+    );
+}
+
+// covers #879: an apply whose change a mutating admission webhook puts back leaves the old
+// generation, whose pods are not this change's: the member fails, saying the cluster changed it,
+// and the run stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_the_cluster_reverts_stops_the_run() {
+    let options = Options {
+        rollouts: Rollouts::Finished,
+        revert_webhook: true,
+        ..Options::default()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let a = fleet.server("a");
+    let preview = fleet.preview(manifest(4)).await;
+
+    let report = tokio::time::timeout(WAIT, fleet.run(preview))
+        .await
+        .unwrap();
+    assert_eq!(
+        ends(&report),
+        [
+            FleetStatus::RolloutFailed(RolloutFailure::Unread(WriteError::Failed(
+                "the cluster did not keep the change to the spec (the generation did not move)"
+                    .to_owned()
+            ))),
+            AFTER_FAILURE,
+            AFTER_FAILURE,
+        ]
+    );
+    assert_eq!(stored_writes(a), 1);
+    assert_eq!(replicas(a), 2, "the webhook put the count back");
+    assert_eq!(live(a)["metadata"]["generation"], 1);
+    assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
 // covers #879: a restart whose `restartedAt` a mutating admission webhook strips leaves the old

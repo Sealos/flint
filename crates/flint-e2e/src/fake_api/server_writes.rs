@@ -423,11 +423,12 @@ fn patch_scale(
     super::rollouts::after_write(inner.options.rollouts, gvr, Some(&before), &mut object);
     let version = state.bump();
     object["metadata"]["resourceVersion"] = version.to_string().into();
-    scale["metadata"]["resourceVersion"] = version.to_string().into();
     let row = state
         .row_for_object(gvr, &mut object, &[])
         .map_err(|e| ApiError::new(400, "BadRequest", e))?;
     let change = state.apply_object(gvr, "MODIFIED", object, row);
+    // As on the API server, the answer is the object as stored: a later read has its version.
+    scale["metadata"]["resourceVersion"] = change.object["metadata"]["resourceVersion"].clone();
     tell_watches(inner, gvr, change);
     drop(state);
     Ok(rebased(inner, scale))

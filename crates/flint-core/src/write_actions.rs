@@ -412,7 +412,7 @@ pub(crate) async fn run(
         ResourceChange::Scale { from, to } => {
             let paths = reviewed.scale.as_ref();
             let answer = send_scale(gate, kind, &object, paths, *from, *to, mode).await?;
-            stored = scale_stored(gate, kind, target, paths, &answer, &checked, *from, *to).await;
+            stored = scale_stored(kind, paths, &answer, &checked.live, *from, *to);
         }
         ResourceChange::RolloutRestart => {
             let (answer, sent) = send_restart(gate, &object, &checked.live, mode).await?;
@@ -473,21 +473,15 @@ fn generation_of(object: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-/// What a scale to `to` stored, `answer` being the PATCH's answer. A custom resource's answer is
-/// the object itself. A built-in kind's is its `Scale`, which has no generation, so the object is
-/// read right after: its generation is taken only if it still has the count sent, and if it is
-/// the version the write answered with, or, for a held write, one change on from the version it
-/// held. A count other than the one sent in the answer is the cluster's change to this write; in
-/// the read, once the answer showed the count sent, it is a later change (an autoscaler, say),
-/// which supersedes this one.
-#[allow(clippy::too_many_arguments)]
-async fn scale_stored(
-    gate: &mut impl ActionGate,
+/// What a scale to `to` stored, `answer` being the PATCH's answer and `before` the object read
+/// before it. A custom resource's answer is the object itself. A built-in kind's is its `Scale`,
+/// which has no generation: the object read next tells it ([`ScaleWritten::stored`]). A count
+/// other than the one sent in the answer is the cluster's change to this write.
+fn scale_stored(
     kind: &KindInfo,
-    target: &WriteTarget,
     paths: Option<&ScalePaths>,
     answer: &Value,
-    read: &Rechecked,
+    before: &Value,
     from: u32,
     to: u32,
 ) -> Stored {
@@ -497,49 +491,63 @@ async fn scale_stored(
         (false, Some(paths)) => paths.spec_pointer(),
         (false, None) => return Stored::Unknown,
     };
-    // A `Scale` leaves `replicas` out at zero.
-    let sent = |object: &Value, pointer: &str| {
-        let count = object.pointer(pointer).and_then(Value::as_u64);
-        count.unwrap_or(0) == u64::from(to) && (count.is_some() || built_in)
-    };
-    let altered = || {
-        Stored::Altered(format!(
+    if !has_count(answer, pointer, to, built_in) {
+        return Stored::Altered(format!(
             "the cluster did not keep the {to} replicas asked for"
-        ))
-    };
-    if !sent(answer, pointer) {
-        return altered();
+        ));
     }
     if !built_in {
         return generation_of(answer).map_or(Stored::Unknown, Stored::Generation);
     }
-    let Ok(client) = gate.client().await else {
-        return Stored::Unknown;
-    };
-    // Bounded like every request of the write; a run cancelled meanwhile reports the cancel.
-    let Ok(object) = read_live(&client, kind, target).await else {
-        return Stored::Unknown;
-    };
-    if object.pointer("/metadata/uid") != answer.pointer("/metadata/uid") {
-        return Stored::Unknown;
-    }
-    if !sent(&object, pointer) {
-        return Stored::Superseded;
-    }
-    let Some(generation) = generation_of(&object) else {
-        return Stored::Unknown;
-    };
-    let version = |v: &Value| v.pointer("/metadata/resourceVersion").cloned();
-    let as_answered = version(&object).is_some() && version(&object) == version(answer);
-    // Held: the write applied to the version read before it, whose spec it changed if the count
-    // did; a generation further on is a later change's.
-    let one_change_on = read.held.is_some()
-        && generation_of(&read.live).map(|before| before + i64::from(from != to))
-            == Some(generation);
-    if as_answered || one_change_on {
-        Stored::Generation(generation)
-    } else {
-        Stored::Unknown
+    Stored::Unread(ScaleWritten {
+        to,
+        uid: answer.pointer("/metadata/uid").cloned(),
+        version: answer.pointer("/metadata/resourceVersion").cloned(),
+        one_change_on: generation_of(before).map(|generation| generation + i64::from(from != to)),
+    })
+}
+
+/// Whether `object` has `to` at `pointer`. A `Scale` leaves `replicas` out at zero.
+fn has_count(object: &Value, pointer: &str, to: u32, built_in: bool) -> bool {
+    let count = object.pointer(pointer).and_then(Value::as_u64);
+    count.unwrap_or(0) == u64::from(to) && (count.is_some() || built_in)
+}
+
+/// A built-in kind's scale, stored, whose generation a read of the object after it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaleWritten {
+    to: u32,
+    /// The `Scale` answer's uid and `resourceVersion`.
+    uid: Option<Value>,
+    version: Option<Value>,
+    /// The generation read before the write, one on if the count changed: the spec this write
+    /// made, if nothing else changed it in between.
+    one_change_on: Option<i64>,
+}
+
+impl ScaleWritten {
+    /// What `object`, read after the write, says it stored. Its generation is taken only if it
+    /// still has the count sent, and it is the version the write answered with, or one change on
+    /// from the version read before the write: a status update moves the version, not the
+    /// generation. A count other than the one sent, which the answer did show, is a later
+    /// change (an autoscaler, say), which supersedes this one.
+    pub fn stored(&self, object: &Value) -> Stored {
+        if object.pointer("/metadata/uid") != self.uid.as_ref() {
+            return Stored::Unknown;
+        }
+        if !has_count(object, "/spec/replicas", self.to, true) {
+            return Stored::Superseded;
+        }
+        let Some(generation) = generation_of(object) else {
+            return Stored::Unknown;
+        };
+        let version = object.pointer("/metadata/resourceVersion");
+        let as_answered = version.is_some() && version == self.version.as_ref();
+        if as_answered || self.one_change_on == Some(generation) {
+            Stored::Generation(generation)
+        } else {
+            Stored::Unknown
+        }
     }
 }
 
