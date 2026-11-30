@@ -42,7 +42,7 @@ use super::detail::{
     DetailEvent, DetailTab, DetailView, ObjectRef, Opening, TakeFocus, protected_reason, refused,
 };
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
-use super::dock_model::{LiveSessions, TabCluster, confirmed_servers};
+use super::dock_model::{LiveBadge, LiveSessions, TabCluster, confirmed_servers};
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
@@ -572,6 +572,16 @@ impl Workspace {
                 }));
         }
         this
+    }
+
+    /// The badge of a sidebar cluster for the shells, log streams and port forwards open on
+    /// it: its text and tooltip ([`dock_model::live_badge`]).
+    fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
+        let dock = self.dock.read(cx);
+        super::dock_model::live_badge(
+            dock.open_sessions_on(cluster, cx),
+            dock.live_forwards_on(cluster, cx),
+        )
     }
 
     /// The sessions closing this window would end: the dock's shells and following log tabs.
@@ -1976,6 +1986,7 @@ impl Workspace {
                     set_member,
                     presence,
                     cluster_details(model, cluster, states),
+                    self.live_badge(&cluster.info.name, cx),
                 ),
                 exposure,
                 protection,
@@ -2074,7 +2085,14 @@ impl Workspace {
     fn render_cluster_row(
         &self,
         cluster: &ClusterSummary,
-        (is_active, ring, set_member, presence, tooltip): (bool, bool, bool, Presence<'_>, String),
+        (is_active, ring, set_member, presence, tooltip, live): (
+            bool,
+            bool,
+            bool,
+            Presence<'_>,
+            String,
+            Option<LiveBadge>,
+        ),
         (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
         (
@@ -2220,6 +2238,21 @@ impl Workspace {
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(keep_watching::toggle_tip(keep, keep_browser))
                                         .build(window, cx)
+                                })
+                                .test_support(),
+                        )
+                    })
+                    // The sessions open on this cluster: what disconnecting it would end.
+                    .when_some(live, |col, LiveBadge { label, tip }| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("cluster-live-{name}")))
+                                .aria_label(format!("{label}: {tip}"))
+                                .pt_0p5()
+                                .flex()
+                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .test_support(),
                         )
@@ -3315,13 +3348,9 @@ impl Workspace {
                         theme,
                     ))
                     .child(
-                        div().pt_2().child(
-                            Button::new("connection-retry")
-                                .small()
-                                .outline()
-                                .label("Retry")
-                                .on_click(registry::on_click(RetryConnection)),
-                        ),
+                        div()
+                            .pt_2()
+                            .child(theme::retry_button("connection-retry", RetryConnection)),
                     ),
             ),
             _ => centered(connection_progress::connecting(

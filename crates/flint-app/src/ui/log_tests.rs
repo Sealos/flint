@@ -3476,3 +3476,95 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+/// The texts a window drew, for the headline checks below.
+fn drawn_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(window, |_, window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_owned())
+            .collect()
+    })
+    .unwrap()
+}
+
+// covers UP-41, UP-40: every way a log session fails is said in plain words, in the empty tab
+// and over the lines a tab already read; the server's own text stays under it in full, and a
+// failed tab offers to copy it (Copy error).
+#[gpui_kit::test]
+async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestAppContext) {
+    use flint_core::logs::FailedHop;
+    let previous = format!(
+        "{}: unable to retrieve container logs for containerd://c54f",
+        flint_core::logs::PREVIOUS_NOT_AVAILABLE
+    );
+    let cases: [(&str, FailedHop, &str); 7] = [
+        (
+            "Forbidden: pods \"web-1\" is forbidden: User \"viewer\" cannot get resource \
+             \"pods/log\"",
+            FailedHop::Unknown,
+            "You don't have permission to read this pod's logs.",
+        ),
+        (
+            "Unauthorized: the server has asked for the client to provide credentials",
+            FailedHop::Unknown,
+            "The API server rejected your credentials.",
+        ),
+        (
+            "error trying to connect: dial tcp 10.0.0.1:443: connection refused",
+            FailedHop::Unknown,
+            "Can't reach the API server.",
+        ),
+        (
+            "Get \"https://10.0.0.7:10250/containerLogs/demo/web-1/app\": dial tcp: i/o timeout",
+            FailedHop::Node,
+            "Can't reach the node running this pod.",
+        ),
+        (
+            "NotFound: pods \"web-1\" not found",
+            FailedHop::Unknown,
+            "The pod or container was not found.",
+        ),
+        (
+            "something nobody has seen before",
+            FailedHop::Unknown,
+            "Couldn't read the logs.",
+        ),
+        (
+            &previous,
+            FailedHop::Unknown,
+            crate::ui::log_model::PREVIOUS_NOT_AVAILABLE,
+        ),
+    ];
+    let (core, _dir) = core();
+    for (error, hop, headline) in cases {
+        for with_lines in [false, true] {
+            let (window, view) = open_sized(cx, core.clone(), request(), 900.);
+            let mut lines = Feed::new(100);
+            let ended = LogState::Ended {
+                hop,
+                error: Some(error.to_owned()),
+                pod_deleted: false,
+            };
+            let snapshot = if with_lines {
+                lines.push(0, 5).snapshot(ended, false, 0)
+            } else {
+                lines.snapshot(ended, false, 0)
+            };
+            feed(cx, &view, snapshot);
+            cx.wait_for(window, WAIT, |window, _| {
+                window.try_find("log-copy-error").is_some()
+            })
+            .await;
+            let texts = drawn_texts(cx, window);
+            assert!(
+                texts.iter().any(|t| t.contains(headline)),
+                "{error:?} (lines: {with_lines}) should say {headline:?}: {texts:?}"
+            );
+            assert_eq!(
+                view.read_with(cx, |v, _| v.error_text()).as_deref(),
+                Some(error)
+            );
+        }
+    }
+}
