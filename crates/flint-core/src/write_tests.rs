@@ -315,7 +315,7 @@ fn the_external_secret_warning_comes_from_the_live_object() {
     let live = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {
         "name": "db", "namespace": "demo",
         "ownerReferences": [{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-                             "name": "db-creds", "uid": "u"}],
+                             "name": "db-creds", "uid": "u", "controller": true}],
     }, "data": {"password": "aHVudGVyMg=="}});
     let warnings = warnings_for(&live);
     assert!(
