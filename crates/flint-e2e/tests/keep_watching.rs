@@ -585,6 +585,19 @@ fn discovery_requests(server: &FakeApiServer) -> usize {
         .count()
 }
 
+/// The number of discovery requests once it has not changed for a second.
+async fn discovery_settled(server: &FakeApiServer) -> usize {
+    let mut seen = discovery_requests(server);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = discovery_requests(server);
+        if now == seen {
+            return seen;
+        }
+        seen = now;
+    }
+}
+
 // covers #210
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_connection_discovers_on_the_token_it_holds() {
@@ -619,22 +632,35 @@ async fn up_141_a_due_token_is_not_refreshed_for_kept_discovery() {
     })
     .await
     .unwrap();
-    // The feed's optional-kind checks ask /apis during startup, on a new token like its
-    // other first reads. Kept coverage starts with /api and needs a token already held.
+    // Each add-on feed (KEDA, Karpenter, ...) asks discovery whether the cluster serves its kinds,
+    // on a new token like its other first reads; none is served, so each asks again only ten
+    // minutes later. How many ask is not this test's business: that each carried a token is.
     f.b.wait_for_request(WAIT, |request| request.path == "/apis")
         .await
         .unwrap();
     let runs = runs_once_settled(&f).await;
-    let startup_discovery = discovery_requests(&f.b);
-    // Past discovery's first retries: each would need a new token.
+    let asked = discovery_settled(&f.b).await;
+    // Past kept discovery's first retries: each would need a new token, so none is sent.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        startup_discovery,
-        "nothing was sent without a token after the feed's own questions"
+        asked,
+        "kept discovery sent a request"
     );
-    assert!(f.b.requests().iter().all(|request| request.path != "/api"));
+    let tokenless: Vec<_> =
+        f.b.requests()
+            .into_iter()
+            .filter(|request| matches!(request.path.as_str(), "/api" | "/apis"))
+            .filter(|request| {
+                !request
+                    .authorization
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("Bearer ") && value.len() > 7)
+            })
+            .map(|request| request.path)
+            .collect();
+    assert!(tokenless.is_empty(), "sent without a token: {tokenless:?}");
     assert!(vouches_for_none(&f));
     assert_eq!(
         f.status().await,
