@@ -223,7 +223,9 @@ Flint is in early development.
 - Fleet actions on a cluster set: **Rollout Restart Across Set…** and **Scale Across Set…** from a Deployment,
   StatefulSet or DaemonSet row, and **Apply YAML Across Set…** and **Delete Across Set…**. Flint dry-runs every
   member, shows one confirmation that lists each member's change or why it is left out, then runs one member at a
-  time and stops at the first failure. It does not wait for a cluster's rollout before it moves to the next member.
+  time and stops at the first failure. Restart, scale and Apply YAML wait for each member's rollout to finish before the
+  next member is written; a rollout that fails or does not finish within 10 minutes counts as that member's failure and
+  stops the run. Delete does not wait.
   Protected, paused and disconnected members are left out, and nothing here unlocks a cluster.
 - A set member that needs a sign-in can be signed in from the set view.
 - A cluster overview's Recent activity lists Deployment rollouts (started, progressing, complete, stalled) next to
