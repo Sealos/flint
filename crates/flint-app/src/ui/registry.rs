@@ -53,8 +53,9 @@ use super::list::combined::{
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, EditHelmPath, EditLogBufferLines, EditLogBufferMib,
-    EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, RemoveKubeconfigPath,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
+    RemoveKubeconfigPath,
 };
 pub use super::settings_network::{ApplyProxy, EditNoProxy, EditProxyUrl};
 pub use super::settings_thresholds::{
@@ -2539,6 +2540,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<AddKubeconfigPath>(
             "Add Kubeconfig Path…",
             "Add a kubeconfig file to the list in the Settings draft.",
+            KUBECONFIG_PATH,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<CopyKubeconfigPath>(
+            "Copy Kubeconfig Path…",
+            "Copy a kubeconfig file's path to the clipboard.",
             KUBECONFIG_PATH,
         )
         .of(C::Flint, S::Settings),

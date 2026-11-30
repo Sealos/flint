@@ -24,10 +24,10 @@ use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Guards};
 use super::super::settings_draft::Change;
 use super::super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, EditHelmPath, EditLogBufferLines, EditLogBufferMib,
-    EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, Inputs, RemoveKubeconfigPath,
-    TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT, UNPROTECT_TITLE, content_row,
-    with_kubeconfig,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, Inputs,
+    RemoveKubeconfigPath, TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT,
+    UNPROTECT_TITLE, content_row, with_kubeconfig,
 };
 use super::super::settings_view::{self, Section, Stop, Then};
 use super::Workspace;
@@ -45,6 +45,9 @@ fn protect(on: bool) -> Change {
 fn home() -> Option<PathBuf> {
     std::env::home_dir()
 }
+
+/// How long a Copy Path button says "Copied".
+const COPIED_SHOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Workspace {
     pub(super) fn logs_paths_guards(guards: Guards<Self>) -> Guards<Self> {
@@ -88,6 +91,7 @@ impl Workspace {
         .bind::<AddKubeconfigPath>(|ws, action, _, cx| {
             ws.add_kubeconfig_paths(vec![PathBuf::from(&action.path)], cx)
         })
+        .bind::<CopyKubeconfigPath>(|ws, action, _, cx| ws.copy_kubeconfig_path(&action.path, cx))
         .bind::<RemoveKubeconfigPath>(|ws, action, _, cx| {
             ws.remove_kubeconfig_path(&PathBuf::from(&action.path), action.index, cx)
         })
@@ -342,6 +346,22 @@ impl Workspace {
 
     /// Adds `paths` to the kubeconfig list in the draft, each that can be: one already listed,
     /// or not a file, is left out and the list says why.
+    /// Puts a searched kubeconfig file's path on the clipboard and marks its button "Copied" for
+    /// a moment.
+    fn copy_kubeconfig_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
+        self.copied_path = Some(PathBuf::from(path));
+        let shown = cx.background_executor().timer(COPIED_SHOWN);
+        self._copied_path = cx.spawn(async move |this, cx| {
+            shown.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.copied_path = None;
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
     fn add_kubeconfig_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if !self.settings_page.open {
             return;
