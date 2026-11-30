@@ -173,6 +173,7 @@ fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
     assert_eq!(window_moves(&app)?, before + 1);
 
     // Home shown over a running set draws no set header: the bare strip still moves the window.
+    app.mark_selected(A);
     app.click_with(&format!("cluster-{A}"), &[])?;
     app.mark_selected(B);
     app.click_with(&format!("cluster-{B}"), &["secondary"])?;
