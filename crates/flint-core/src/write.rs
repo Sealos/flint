@@ -884,7 +884,7 @@ async fn prepare(
             };
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
-                write_actions::reviewed(gate, &target.name, live, &change, scale).await?;
+                write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
             // The server checks a pause before it is offered: RBAC or a webhook refusing it
             // shows at review, and nothing is stored.
             if matches!(change, ResourceChange::Autoscaler { .. }) {
