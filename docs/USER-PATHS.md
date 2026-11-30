@@ -875,6 +875,21 @@ Deferred until cluster sets are scheduled (#199).
   owner. A problem disappears when it clears.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
+### UP-129 Pause, hold or resume a KEDA scaler
+- **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
+- **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
+  any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
+  stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
+  workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
+  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  refusing it shows before the confirmation. A pause or a hold whose scaler was paused another way since its review is
+  refused, and nothing is written; a protected cluster, a kubeconfig that can't be read or a refused permission
+  disables or refuses each action as for UP-53 and UP-54. Pause is disabled on a paused scaler and Resume on one that
+  is not paused. The actions are for one object on one cluster: none runs across a cluster set. A paused scaler is
+  not a problem.
+- Tests: unit (`autoscaler_hold.rs`, `write_actions.rs`), ui (`resource_actions.rs`, `write_confirm.rs`), e2e
+  (`flint-e2e/tests/autoscaler_hold.rs`).
+
 ## M6: Install
 
 ### UP-80 Install from the DMG

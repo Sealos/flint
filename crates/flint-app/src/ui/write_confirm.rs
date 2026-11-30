@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use flint_core::CoreHandle;
+use flint_core::autoscaler_hold::{HoldChange, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::write::{
     DrainProgress, ResourceChange, WriteAction, WriteError, WriteOutcome, WriteReview, WriteTarget,
@@ -17,6 +18,7 @@ use gpui_kit::*;
 
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
+use super::resource_actions::hold_state_text;
 use super::write_binding::ConnectionGuard;
 
 /// How a confirmation words its action, and whether only its button may confirm it.
@@ -62,6 +64,11 @@ fn change_wording(change: &ResourceChange) -> Wording {
         ResourceChange::Cordon => ("Cordon", "Cordon", false),
         ResourceChange::Uncordon => ("Uncordon", "Uncordon", false),
         ResourceChange::Drain { .. } => ("Drain", "Drain", true),
+        ResourceChange::Autoscaler { change, .. } => match change {
+            HoldChange::Pause => ("Pause", "Pause", false),
+            HoldChange::Hold { .. } => ("Hold", "Hold", false),
+            HoldChange::Resume => ("Resume", "Resume", false),
+        },
         _ => return CAREFUL,
     };
     Wording {
@@ -110,7 +117,39 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             });
             lines
         }
+        ResourceChange::Autoscaler { change, from } => {
+            let mut lines = vec![format!("Now: {}.", hold_state_text(*from))];
+            lines.extend(hold_lines(*change));
+            lines
+        }
         _ => Vec::new(),
+    }
+}
+
+/// What an autoscaler's pause, hold or resume does, and the annotations it writes.
+fn hold_lines(change: HoldChange) -> Vec<String> {
+    match change {
+        HoldChange::Pause => vec![
+            "KEDA stops scaling it and keeps its workload's replicas as they are.".to_owned(),
+            format!("Sets {KEDA_PAUSED}: \"true\" and removes {KEDA_PAUSED_REPLICAS}."),
+        ],
+        HoldChange::Hold { replicas } => {
+            let mut lines = vec![
+                format!("KEDA scales its workload to {replicas} replicas and stops scaling it."),
+                format!("Sets {KEDA_PAUSED_REPLICAS}: \"{replicas}\" and removes {KEDA_PAUSED}."),
+            ];
+            if replicas == 0 {
+                lines.push("Every pod of its workload stops.".to_owned());
+            }
+            lines
+        }
+        HoldChange::Resume => vec![
+            "KEDA scales it again by its triggers.".to_owned(),
+            format!(
+                "Removes {KEDA_PAUSED} and {KEDA_PAUSED_REPLICAS}; anything else changed during \
+                 the hold is kept."
+            ),
+        ],
     }
 }
 
@@ -368,6 +407,11 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
         ResourceChange::Cordon => format!("Cordoned {name}."),
         ResourceChange::Uncordon => format!("Uncordoned {name}."),
         ResourceChange::Drain { .. } => format!("Drained {name}."),
+        ResourceChange::Autoscaler { change, .. } => match change {
+            HoldChange::Pause => format!("Paused {name}."),
+            HoldChange::Hold { replicas } => format!("Held {name} at {replicas} replicas."),
+            HoldChange::Resume => format!("Resumed {name}."),
+        },
         _ => format!("Changed {name}."),
     }
 }
@@ -802,6 +846,66 @@ mod tests {
         assert_eq!(
             change_lines(&ResourceChange::Scale { from: 3, to: 0 }),
             ["Replicas: 3 to 0.", "Every pod of this workload stops."]
+        );
+    }
+
+    // covers UP-129: a pause, hold or resume says the state it starts from, what KEDA will do
+    // and the annotations it writes; none of them takes the button, and each says what it did.
+    #[test]
+    fn an_autoscalers_pause_is_worded_with_its_state_and_annotations() {
+        use flint_core::autoscaler_hold::{HoldChange, HoldState};
+
+        use super::change_done;
+        let change = |change, from| ResourceChange::Autoscaler { change, from };
+        for (change, ok) in [
+            (change(HoldChange::Pause, HoldState::Scaling), "Pause"),
+            (
+                change(HoldChange::Hold { replicas: 3 }, HoldState::Paused),
+                "Hold",
+            ),
+            (change(HoldChange::Resume, HoldState::Held(3)), "Resume"),
+        ] {
+            let wording = change_wording(&change);
+            assert_eq!((wording.ok, wording.deliberate), (ok, false));
+            let text = dialog_text_saying(&target(), wording, &[], &change_lines(&change), "prod");
+            assert_eq!(text.title, format!("{ok} web on prod?"));
+        }
+        assert_eq!(
+            change_lines(&change(
+                HoldChange::Hold { replicas: 0 },
+                HoldState::Scaling
+            )),
+            [
+                "Now: scaling by its triggers.",
+                "KEDA scales its workload to 0 replicas and stops scaling it.",
+                "Sets autoscaling.keda.sh/paused-replicas: \"0\" and removes \
+                 autoscaling.keda.sh/paused.",
+                "Every pod of its workload stops.",
+            ]
+        );
+        let resume = change_lines(&change(HoldChange::Resume, HoldState::Held(3))).join("\n");
+        assert!(resume.starts_with("Now: held at 3 replicas."), "{resume}");
+        assert!(
+            resume.contains("anything else changed during the hold is kept"),
+            "{resume}"
+        );
+        let pause = change_lines(&change(HoldChange::Pause, HoldState::Held(2))).join("\n");
+        assert!(
+            pause.contains("Sets autoscaling.keda.sh/paused: \"true\""),
+            "{pause}"
+        );
+        let say = |c| change_done(&c, "web");
+        assert_eq!(
+            say(change(HoldChange::Pause, HoldState::Scaling)),
+            "Paused web."
+        );
+        assert_eq!(
+            say(change(HoldChange::Hold { replicas: 2 }, HoldState::Scaling)),
+            "Held web at 2 replicas."
+        );
+        assert_eq!(
+            say(change(HoldChange::Resume, HoldState::Paused)),
+            "Resumed web."
         );
     }
 
