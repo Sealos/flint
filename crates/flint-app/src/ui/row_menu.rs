@@ -1,5 +1,6 @@
-//! The context menu of a row: Logs, Previous Logs and Shell on a pod or workload (UP-47), and the
-//! resource actions its kind has (UP-53, [`resource_actions`]).
+//! The context menu of a row: Logs, Previous Logs and Shell on a pod or workload (UP-47), Show Pods
+//! on a workload, Logs on a CronJob (of its latest Job), Copy Name, and the resource actions its kind
+//! has (UP-53, [`resource_actions`]).
 //!
 //! On a pod with several containers each entry is a container picker, the default container
 //! marked; the keys (⌘L, ⇧⌘L, ⇧⌘E) open the default container at once (see "From rows" in
@@ -46,8 +47,9 @@ use super::menu_fit::{
 };
 use super::object::PodContainer;
 use super::registry::{
-    self, CompareObject, ForwardPort, OpenCompare, OpenContainerLogs, OpenContainerShell, OpenLogs,
-    OpenPreviousLogs, OpenShell, UnlockCluster,
+    self, CompareObject, CopyRowName, ForwardPort, OpenCompare, OpenContainerLogs,
+    OpenContainerShell, OpenJobLogs, OpenLogs, OpenPreviousLogs, OpenShell, ShowPods,
+    UnlockCluster,
 };
 use super::resource_actions::{self, ResourceAction, has_sessions};
 use super::row_menu_cursor::{CursorEntry, MenuCursor};
@@ -190,12 +192,13 @@ const MAX_REASON: usize = 200;
 /// The most of a pod's name the Shell entry shows, with its key, inside the menu's width.
 const SHELL_POD_NAME: usize = 28;
 
-/// Whether rows of `kind` get the menu: pods, workloads, services (Forward Port), and kinds with
+/// Whether rows of `kind` get the menu: pods, workloads, CronJobs (Logs), services (Forward Port), and kinds with
 /// a resource action (`deletable`: discovery lists the `delete` verb; `scalable`: the kind has
 /// Scale on its cluster).
 pub fn has_row_actions(kind: &KindId, scalable: bool, deletable: bool) -> bool {
     Subject::of(kind) != Subject::Other
         || *kind == KindId::new("", "services")
+        || *kind == KindId::new("batch", "cronjobs")
         || resource_actions::kind_has_actions(kind, scalable, deletable)
 }
 
@@ -240,6 +243,27 @@ pub struct RowActions {
     pub forward: Option<Availability>,
     /// Forward Port is refused because the cluster is protected.
     pub forward_protected: bool,
+    /// Show Pods, on a workload.
+    pub show_pods: Option<ShowPodsEntry>,
+    /// Logs of a CronJob's latest Job, on a CronJob.
+    pub cron_logs: Option<CronLogsEntry>,
+    /// Copy Name: the row's own name.
+    pub copy_name: CopyRowName,
+}
+
+/// The Show Pods entry of a workload's menu: the exact workload it lists the pods of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowPodsEntry {
+    pub action: ShowPods,
+    pub can: Availability,
+}
+
+/// The Logs entry of a CronJob's menu: the logs of its latest Job's pods. The Job the menu was
+/// drawn with is the one the entry opens; without one the entry cannot run, and `can` says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronLogsEntry {
+    pub action: OpenJobLogs,
+    pub can: Availability,
 }
 
 /// A resource action's entry in a row's menu.
@@ -347,12 +371,50 @@ pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
         Some(why) => Err(why.clone()),
         None => checked.map_err(|e| first_line(&reason(&e), MAX_REASON)),
     };
+    let namespace = object.namespace.clone().unwrap_or_default();
+    // Reads of the row's own cluster, not the selected one: each action names it.
+    let show_pods = detail.show_pods_check().map(|can| ShowPodsEntry {
+        can: match ws.show_pods_blocked(&object.cluster, cx) {
+            Some(why) => Err(first_line(&why, MAX_REASON)),
+            None => can.map_err(|why| first_line(&why, MAX_REASON)),
+        },
+        action: ShowPods {
+            cluster: object.cluster.clone(),
+            kind: object.kind.as_str().to_owned(),
+            namespace: namespace.clone(),
+            name: object.name.clone(),
+        },
+    });
+    let cron_logs = detail.cron_logs().map(|latest| {
+        let (job, can) = match latest {
+            Ok(job) => (job, Ok(())),
+            Err(why) => (String::new(), Err(why)),
+        };
+        CronLogsEntry {
+            can: match &blocked {
+                Some(why) => Err(why.clone()),
+                None => can.map_err(|why| first_line(&why, MAX_REASON)),
+            },
+            action: OpenJobLogs {
+                cluster: object.cluster.clone(),
+                namespace: namespace.clone(),
+                job,
+            },
+        }
+    });
+    let copy_name = CopyRowName {
+        namespace: object.namespace.clone(),
+        name: object.name.clone(),
+    };
     Some(RowActions {
         logs: gate(detail.log_plan::<OpenLogs>(None, false).map(drop)),
         previous: (subject == Subject::Pod)
             .then(|| gate(detail.log_plan::<OpenPreviousLogs>(None, true).map(drop))),
         shell: gate(detail.shell_check::<OpenShell>(None, None)),
         shell_protected: blocked.is_none() && detail.shell_protected(),
+        show_pods,
+        cron_logs,
+        copy_name,
         forward: forwards.then(|| gate(detail.forward_check::<ForwardPort>())),
         forward_protected: blocked.is_none() && detail.forward_protected(),
         shell_pod: detail.shell_pod(),
@@ -430,7 +492,10 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
             return menu;
         };
         // The pod a workload's shell opens in, for the Shell entry.
-        detail.update(cx, |detail, cx| detail.ensure_pods_listed(cx));
+        detail.update(cx, |detail, cx| {
+            detail.ensure_pods_listed(cx);
+            detail.ensure_latest_job(cx);
+        });
         // What this menu compares, whichever row gets selected while it is open.
         let bound = compare_object(detail.read(cx).object());
         let shown = Rc::new(RefCell::new(row_actions_on(ws.read(cx), &bound, cx)));
@@ -540,6 +605,26 @@ fn fill(
     if has_sessions(a.subject) {
         menu = session_entries(menu, &a, once, &workspace, window, cx);
     }
+    if let Some(cron) = &a.cron_logs {
+        menu = entry(
+            menu,
+            "Logs".into(),
+            Box::new(cron.action.clone()),
+            &cron.can,
+            says_why,
+            &workspace,
+        );
+    }
+    if let Some(pods) = &a.show_pods {
+        menu = entry(
+            menu,
+            "Show Pods".into(),
+            Box::new(pods.action.clone()),
+            &pods.can,
+            says_why,
+            &workspace,
+        );
+    }
     if let Some(can) = forward_in_menu(&a) {
         let says = says_why && !(once && says_protected(&can));
         menu = entry(
@@ -552,7 +637,7 @@ fn fill(
         );
     }
     if let Some(compare) = &a.compare {
-        if has_sessions(a.subject) || a.forward.is_some() {
+        if reads_first(&a) || a.forward.is_some() {
             menu = menu.separator();
         }
         menu = entry(
@@ -564,10 +649,19 @@ fn fill(
             &workspace,
         );
     }
+    if reads_first(&a) || a.forward.is_some() || a.compare.is_some() {
+        menu = menu.separator();
+    }
+    menu = entry(
+        menu,
+        COPY_NAME.into(),
+        Box::new(a.copy_name.clone()),
+        &Ok(()),
+        says_why,
+        &workspace,
+    );
     if !a.writes.is_empty() {
-        if has_sessions(a.subject) || a.forward.is_some() || a.compare.is_some() {
-            menu = menu.separator();
-        }
+        menu = menu.separator();
         for write in &a.writes {
             let can = write_in_menu(&a, write);
             // The protected note is said once, above Unlock.
@@ -620,6 +714,28 @@ fn fill(
         }
         None => menu,
     }
+}
+
+/// What Copy Name puts on the clipboard: `namespace/name`, or `name` when cluster-scoped.
+pub(in crate::ui) fn row_name_text(namespace: Option<&str>, name: &str) -> String {
+    match namespace {
+        Some(namespace) => format!("{namespace}/{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Why Show Pods did not open, as one sentence.
+pub(in crate::ui) fn show_pods_refused(why: &str) -> String {
+    format!("Can't show the pods: {why}.")
+}
+
+/// The label of the Copy Name entry.
+const COPY_NAME: &str = "Copy Name";
+
+/// Whether the menu opens with entries that read the row's logs or pods, which the entries after
+/// them are set apart from.
+fn reads_first(a: &RowActions) -> bool {
+    has_sessions(a.subject) || a.cron_logs.is_some() || a.show_pods.is_some()
 }
 
 /// Logs, Previous Logs and Shell. With `once`, Shell's protected note waits for the one above
@@ -900,6 +1016,24 @@ pub(in crate::ui) fn refusal(
     if action.as_any().is::<CompareObject>() {
         return compare::refused(&reason(error));
     }
+    if action.as_any().is::<ShowPods>() {
+        let why = match error {
+            registry::ActionError::NotAvailable(_) => {
+                row_actions(ws, cx).and_then(|a| a.show_pods?.can.err())
+            }
+            other => Some(reason(other)),
+        };
+        return show_pods_refused(why.as_deref().unwrap_or("it cannot run now"));
+    }
+    if action.as_any().is::<OpenJobLogs>() {
+        let why = match error {
+            registry::ActionError::NotAvailable(_) => {
+                row_actions(ws, cx).and_then(|a| a.cron_logs?.can.err())
+            }
+            other => Some(reason(other)),
+        };
+        return refused(Opening::Logs, why.as_deref().unwrap_or("it cannot run now"));
+    }
     if action.as_any().is::<OpenCompare>() {
         let why = match error {
             registry::ActionError::NotAvailable(_) => ws.compare_check(cx).err(),
@@ -1022,6 +1156,12 @@ fn listed(a: &RowActions) -> Vec<Listed> {
         shell.key = Some("Shell");
         entries.push(shell);
     }
+    if let Some(cron) = &a.cron_logs {
+        entries.push(entry("Logs".to_owned(), &cron.can));
+    }
+    if let Some(pods) = &a.show_pods {
+        entries.push(entry("Show Pods".to_owned(), &pods.can));
+    }
     if let Some(can) = forward_in_menu(a) {
         entries.push(entry(registry::label::<ForwardPort>().to_owned(), &can));
     }
@@ -1031,6 +1171,7 @@ fn listed(a: &RowActions) -> Vec<Listed> {
             &compare.can,
         ));
     }
+    entries.push(entry(COPY_NAME.to_owned(), &Ok(())));
     for write in &a.writes {
         entries.push(entry(
             write.action.label().to_owned(),
@@ -1126,6 +1267,12 @@ pub(in crate::ui) mod tests {
             fleet: Vec::new(),
             forward: None,
             forward_protected: false,
+            show_pods: None,
+            cron_logs: None,
+            copy_name: super::CopyRowName {
+                namespace: Some("ns".into()),
+                name: "app".into(),
+            },
         }
     }
 
@@ -1185,6 +1332,8 @@ pub(in crate::ui) mod tests {
                 {"label": "Previous Logs", "enabled": false,
                  "reason": "No container has restarted.", "checked": null, "submenu": []},
                 {"label": "Shell", "enabled": true, "reason": null, "checked": null, "submenu": []},
+                {"label": "Copy Name", "enabled": true, "reason": null, "checked": null,
+                 "submenu": []},
             ]})
         );
 
@@ -1217,6 +1366,8 @@ pub(in crate::ui) mod tests {
                     {"label": "app (default)", "enabled": true},
                     {"label": "sidecar (not running)", "enabled": false},
                 ]},
+                {"label": "Copy Name", "enabled": true, "reason": null, "checked": null,
+                 "submenu": []},
             ])
         );
 
@@ -1240,6 +1391,7 @@ pub(in crate::ui) mod tests {
             json!({"note": why, "entries": [
                 {"label": "Logs", "enabled": false, "reason": why, "checked": null, "submenu": []},
                 {"label": "Shell in web-1", "enabled": false, "reason": why, "checked": null, "submenu": []},
+                {"label": "Copy Name", "enabled": true, "reason": null, "checked": null, "submenu": []},
             ]})
         );
 
@@ -1260,6 +1412,7 @@ pub(in crate::ui) mod tests {
             state(&protected)["entries"].as_array().unwrap()[2..],
             [
                 json!({"label": "Shell", "enabled": false, "reason": why, "checked": null, "submenu": []}),
+                json!({"label": "Copy Name", "enabled": true, "reason": null, "checked": null, "submenu": []}),
                 json!({"label": "Unlock alpha…", "enabled": true, "reason": null, "checked": null, "submenu": []}),
             ]
         );
@@ -1285,7 +1438,11 @@ pub(in crate::ui) mod tests {
             compare: Some(compare_on(Ok(()))),
             ..pod_actions()
         };
-        assert_eq!(labels(&offered).last().map(String::as_str), Some(label));
+        assert_eq!(
+            labels(&offered).iter().rev().nth(1).map(String::as_str),
+            Some(label),
+            "Copy Name follows it"
+        );
 
         let why = "alpha is not connected.".to_owned();
         let blocked = RowActions {
@@ -1392,6 +1549,7 @@ pub(in crate::ui) mod tests {
             state(&protected)["entries"].as_array().unwrap()[1..],
             [
                 json!({"label": "Shell", "enabled": false, "reason": note, "checked": null, "submenu": []}),
+                json!({"label": "Copy Name", "enabled": true, "reason": null, "checked": null, "submenu": []}),
                 json!({"label": "Scale…", "enabled": false, "reason": note, "checked": null, "submenu": []}),
                 json!({"label": "Delete…", "enabled": false, "reason": note, "checked": null, "submenu": []}),
                 json!({"label": "Unlock alpha…", "enabled": true, "reason": null, "checked": null, "submenu": []}),

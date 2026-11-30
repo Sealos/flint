@@ -107,9 +107,15 @@ async fn a_nodes_menu_follows_whether_it_is_cordoned(cx: &mut TestAppContext) {
     open_nodes(cx, &t).await;
     right_click(cx, &t, "node-1").await;
     show_fetched(cx, &t, node("node-1", false));
-    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
     show_fetched(cx, &t, node("node-1", true));
-    assert_eq!(menu(cx, &t), ["Uncordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Uncordon…", "Drain…", "Delete…"]
+    );
     assert!(
         t.dispatch(cx, "workspace::CordonNode", Value::Null)
             .is_err()
@@ -299,6 +305,8 @@ async fn a_deletable_kind_has_a_menu_with_delete(cx: &mut TestAppContext) {
         [
             "Forward Port",
             "api could not be fetched: \"kind-alpha\" is not connected",
+            "",
+            "Copy Name",
             "",
             "Delete…"
         ]

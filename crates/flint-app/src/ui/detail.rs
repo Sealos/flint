@@ -253,6 +253,8 @@ pub struct DetailView {
     /// kind, so this subscription starts no watch of its own.
     _sync: Task<()>,
     _show_pods: Task<()>,
+    /// A CronJob's latest Job, for its row menu's Logs.
+    latest_job: cronjob::LatestJob,
     _yaml: Task<()>,
     /// A pod's or node's use against its budget, from the cluster feed's metrics poll.
     usage: usage::DetailUsage,
@@ -382,6 +384,7 @@ impl DetailView {
             _fetch: Task::ready(()),
             _sync: follow_sync,
             _show_pods: Task::ready(()),
+            latest_job: Default::default(),
             _yaml: Task::ready(()),
             usage: usage::DetailUsage::default(),
             _usage: follow_usage,
@@ -2150,6 +2153,9 @@ pub(in crate::ui) mod access;
 #[path = "detail_actions.rs"]
 mod actions;
 
+#[path = "detail_cronjob.rs"]
+mod cronjob;
+
 #[path = "detail_edit.rs"]
 mod edit;
 
@@ -2168,6 +2174,8 @@ mod ring;
 pub(in crate::ui) use actions::{
     Opening, PROTECTED_NOTE, ShellPod, protected_reason, reason, refused,
 };
+#[cfg(test)]
+pub(in crate::ui) use cronjob::TestJobLister;
 pub(in crate::ui) use pods::Pods;
 #[cfg(test)]
 pub(in crate::ui) use pods::RELIST_DELAY;

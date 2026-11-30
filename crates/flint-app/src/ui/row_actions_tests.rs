@@ -487,7 +487,9 @@ async fn a_pod_rows_menu_opens_logs_previous_logs_and_a_shell(cx: &mut TestAppCo
             "Previous Logs",
             "Shell",
             "Forward Port",
-            "web is still loading"
+            "web is still loading",
+            "",
+            "Copy Name"
         ]
     );
     click_entry(cx, &t, 0);
@@ -504,7 +506,14 @@ async fn a_pod_rows_menu_opens_logs_previous_logs_and_a_shell(cx: &mut TestAppCo
     right_click(cx, &t, "web").await;
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Previous Logs", "Shell", "Forward Port"]
+        [
+            "Logs",
+            "Previous Logs",
+            "Shell",
+            "Forward Port",
+            "",
+            "Copy Name"
+        ]
     );
     click_entry(cx, &t, 1);
     assert_eq!(submenu(cx, &t), ["app (default)"]);
@@ -635,7 +644,9 @@ async fn keys_act_on_the_selected_pod_row(cx: &mut TestAppContext) {
             "Previous Logs".to_owned(),
             why.to_owned(),
             "Shell".to_owned(),
-            "Forward Port".to_owned()
+            "Forward Port".to_owned(),
+            String::new(),
+            "Copy Name".to_owned()
         ]
     );
     assert_eq!(
@@ -690,7 +701,17 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
     // One wording for Logs, on pods and workloads alike: the menu, the pane and the palette.
     assert_eq!(
         open_menu(cx, &t, "web").await,
-        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
+        [
+            "Logs",
+            "Shell",
+            "Show Pods",
+            "listing its pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ]
     );
     assert_eq!(registry::label::<registry::OpenLogs>(), "Open Logs");
     click_entry(cx, &t, 0);
@@ -803,7 +824,17 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
     assert_eq!(shell_button_disabled(cx, &t), Some(true));
     assert_eq!(
         open_menu(cx, &t, "web").await,
-        ["Logs", "Shell", why, "", "Scale…", "Rollout Restart…"]
+        [
+            "Logs",
+            "Shell",
+            why,
+            "Show Pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ]
     );
     assert_eq!(pods.asked(), 1, "the pods listed still hold");
     click_entry(cx, &t, 1);
@@ -825,7 +856,16 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
     );
     assert_eq!(
         open_menu(cx, &t, "web").await,
-        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
+        [
+            "Logs",
+            "Shell",
+            "Show Pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ]
     );
     assert_eq!(pods.waiting(), [Freshness::Cached]);
     pods.answer(
@@ -840,7 +880,16 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
     // Two ready pods: Shell is a pod picker, which names none.
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"]
+        [
+            "Logs",
+            "Shell",
+            "Show Pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
     press(cx, &t, "escape");
@@ -1207,7 +1256,14 @@ async fn an_open_menu_follows_its_row(cx: &mut TestAppContext) {
     show_fetched(cx, &t, pod_detail("web"));
     assert_eq!(
         open_menu(cx, &t, "web").await,
-        ["Logs", "Previous Logs", "Shell", "Forward Port"]
+        [
+            "Logs",
+            "Previous Logs",
+            "Shell",
+            "Forward Port",
+            "",
+            "Copy Name"
+        ]
     );
     // The pod finished while the menu was open.
     let mut finished = pod_detail("web");
@@ -1221,7 +1277,9 @@ async fn an_open_menu_follows_its_row(cx: &mut TestAppContext) {
             "Shell",
             "pod web has finished (Succeeded)",
             "Forward Port",
-            "pod web has finished (Succeeded)"
+            "pod web has finished (Succeeded)",
+            "",
+            "Copy Name"
         ]
     );
 }
@@ -1321,7 +1379,9 @@ async fn a_rebuilt_row_menu_keeps_its_highlighted_entry(cx: &mut TestAppContext)
             "Previous Logs",
             "Shell",
             "Forward Port",
-            "web is still loading"
+            "web is still loading",
+            "",
+            "Copy Name"
         ]
     );
     // Logs, Previous Logs, Shell.
@@ -2096,7 +2156,16 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));
     assert_eq!(
         open_menu(cx, &t, "web").await,
-        ["Logs", "Shell in web-a", "", "Scale…", "Rollout Restart…"]
+        [
+            "Logs",
+            "Shell in web-a",
+            "Show Pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ]
     );
     press(cx, &t, "escape");
 
@@ -2561,7 +2630,16 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
     right_click(cx, &t, "web").await;
     assert_eq!(
         menu(cx, &t),
-        ["Logs", "Shell", "", "Scale…", "Rollout Restart…"],
+        [
+            "Logs",
+            "Shell",
+            "Show Pods",
+            "",
+            "Copy Name",
+            "",
+            "Scale…",
+            "Rollout Restart…"
+        ],
         "several pods: no pod is named in the entry"
     );
     click_entry(cx, &t, 1);
@@ -2911,4 +2989,295 @@ async fn a_log_range_is_checked_before_it_runs(cx: &mut TestAppContext) {
         workload.read_with(cx, |v, _| v.range_text()),
         "Newest 100 lines per container"
     );
+}
+
+fn cronjobs_entry() -> NavEntry {
+    NavEntry {
+        id: KindId::new("batch", "cronjobs"),
+        label: "CronJobs".into(),
+        kind: "CronJob".into(),
+        api_version: "batch/v1".into(),
+        namespaced: true,
+        listable: true,
+        watchable: true,
+    }
+}
+
+/// A CronJobs list of `names` in `demo`, synced.
+fn cronjobs(names: &[&str]) -> Arc<KindSnapshot> {
+    Arc::new(KindSnapshot {
+        kind: KindId::new("batch", "cronjobs"),
+        ..(*deployments(names)).clone()
+    })
+}
+
+/// Answers a CronJob's latest-job lookup by the CronJob's name.
+fn serve_jobs(cx: &mut TestAppContext, answers: &[(&str, Result<Option<String>, String>)]) {
+    let answers: Vec<(String, Result<Option<String>, String>)> = answers
+        .iter()
+        .map(|(name, found)| ((*name).to_owned(), found.clone()))
+        .collect();
+    cx.update(|cx| {
+        cx.set_global(crate::ui::detail::TestJobLister(Rc::new(
+            move |_, _, name| {
+                let found = answers
+                    .iter()
+                    .find(|(asked, _)| asked == name)
+                    .map_or(Ok(None), |(_, found)| found.clone());
+                Box::pin(async move { found })
+            },
+        )))
+    });
+}
+
+/// The open row menu's entries as the state reports them: label, enabled and why not.
+fn menu_entries(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<(String, bool, Option<String>)> {
+    app_state(cx, t)
+        .menu
+        .expect("a menu is open")
+        .entries
+        .into_iter()
+        .map(|e| (e.label, e.enabled, e.reason))
+        .collect()
+}
+
+/// Clicks the open menu's entry labelled `label`.
+fn click_labelled(cx: &mut TestAppContext, t: &TestWorkspace, label: &str) {
+    let ix = menu(cx, t)
+        .iter()
+        .position(|row| row == label)
+        .unwrap_or_else(|| panic!("no entry {label}"));
+    click_entry(cx, t, ix);
+}
+
+// covers #251: Copy Name puts `namespace/name` (or the bare name of a cluster-scoped object) on
+// the clipboard and says "Copied" for a moment.
+#[gpui_kit::test]
+async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let _pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    right_click(cx, &t, "web").await;
+    click_labelled(cx, &t, "Copy Name");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("demo/web")
+    );
+    let copied = |cx: &mut TestAppContext| {
+        app_state(cx, &t)
+            .banners
+            .into_iter()
+            .find(|b| b.id == "copied-name")
+            .map(|b| b.text)
+    };
+    assert_eq!(copied(cx).as_deref(), Some("Copied demo/web"));
+    cx.executor()
+        .advance_clock(crate::ui::workspace::row_actions::COPIED_NAME_SHOWN);
+    draw(cx, &t);
+    assert_eq!(copied(cx), None, "the confirmation goes");
+
+    dispatch(cx, &t, "row::CopyRowName", json!({"name": "node-1"})).unwrap();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("node-1")
+    );
+    assert!(dispatch(cx, &t, "row::CopyRowName", json!({"name": " "})).is_err());
+}
+
+// covers #251: Show Pods on a workload row lists its pods (a current read) and opens the Pods
+// list narrowed to them; its entry waits, disabled, until the pods are known and says why when
+// there are none; the action stays on the row's cluster and on workloads.
+#[gpui_kit::test]
+async fn show_pods_opens_the_pods_of_a_workload(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    crate::ui::support_tests::serve_pods(cx, &t);
+    open_list(
+        cx,
+        &t,
+        deployments_entry(),
+        // In name order, as the list is.
+        deployments(&["empty", "web"]),
+        "empty",
+    )
+    .await;
+    let entry = |cx: &mut TestAppContext| {
+        menu_entries(cx, &t)
+            .into_iter()
+            .find(|e| e.0 == "Show Pods")
+            .expect("a Show Pods entry")
+    };
+    let listed = || {
+        Ok(vec![
+            workload_pod("web-a", true, &["app"]),
+            workload_pod("web-b", false, &["app"]),
+        ])
+    };
+    right_click(cx, &t, "web").await;
+    assert_eq!(
+        entry(cx),
+        ("Show Pods".into(), false, Some("listing its pods".into()))
+    );
+    pods.answer(cx, &t, listed());
+    assert_eq!(entry(cx), ("Show Pods".into(), true, None));
+
+    right_click(cx, &t, "empty").await;
+    pods.answer(cx, &t, Ok(Vec::new()));
+    assert_eq!(
+        entry(cx),
+        ("Show Pods".into(), false, Some("it has no pods".into()))
+    );
+
+    right_click(cx, &t, "web").await;
+    pods.answer(cx, &t, listed());
+    click_labelled(cx, &t, "Show Pods");
+    assert_eq!(pods.waiting(), [Freshness::Current]);
+    assert_eq!(
+        pods.last_pods(),
+        PodSet::Workload {
+            kind: flint_core::WorkloadKind::Deployment,
+            name: "web".into()
+        }
+    );
+    pods.answer(cx, &t, listed());
+    let (kind, only) = t.workspace.read_with(cx, |ws, cx| {
+        let list = ws.list.as_ref().unwrap().read(cx);
+        (list.kind().clone(), list.only().cloned())
+    });
+    assert_eq!(kind, KindId::pods());
+    let only = only.expect("the list is narrowed");
+    assert_eq!(only.label, "pods");
+    assert_eq!(
+        only.found_by,
+        crate::ui::list::FoundBy::Workload("web".into())
+    );
+    assert_eq!(only.objects.len(), 2, "every pod of the workload");
+
+    // A workload that has no pods when they are read opens nothing and says so.
+    let ask = json!({"cluster": "kind-alpha", "kind": "deployments.apps",
+        "namespace": "demo", "name": "web"});
+    dispatch(cx, &t, "row::ShowPods", ask.clone()).unwrap();
+    pods.answer(cx, &t, Ok(Vec::new()));
+    assert_eq!(
+        refusal(cx, &t).as_deref(),
+        Some("Can't show the pods: web has no pods.")
+    );
+
+    // The row's cluster, not another: nothing is asked for a cluster that is not the open one.
+    let asked = pods.asked();
+    let mut other = ask;
+    other["cluster"] = json!("kind-beta");
+    assert!(dispatch(cx, &t, "row::ShowPods", other).is_err());
+    let config_map = json!({"cluster": "kind-alpha", "kind": "configmaps",
+        "namespace": "demo", "name": "web"});
+    assert!(dispatch(cx, &t, "row::ShowPods", config_map).is_err());
+    assert_eq!(pods.asked(), asked);
+}
+
+// covers #251: a CronJob row's Logs open the logs of its latest Job's pods, on the row's cluster;
+// disabled, saying why, while it has no Job or the Jobs could not be listed.
+#[gpui_kit::test]
+async fn a_cronjob_rows_logs_open_its_latest_jobs_pods(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    serve_jobs(
+        cx,
+        &[
+            ("broken", Err("forbidden".into())),
+            ("nightly", Ok(Some("nightly-2882".into()))),
+        ],
+    );
+    activate(cx, &t, "kind-alpha").await;
+    open_list(
+        cx,
+        &t,
+        cronjobs_entry(),
+        cronjobs(&["broken", "idle", "nightly"]),
+        "broken",
+    )
+    .await;
+    let logs = |cx: &mut TestAppContext| menu_entries(cx, &t).into_iter().next().unwrap();
+    right_click(cx, &t, "idle").await;
+    cx.run_until_parked();
+    assert_eq!(
+        logs(cx),
+        (
+            "Logs".into(),
+            false,
+            Some("it has created no job yet".into())
+        )
+    );
+    click_entry(cx, &t, 0);
+    assert_eq!(dock_tab_count(cx, &t), 0, "a disabled entry opens nothing");
+
+    // A lookup that failed says so.
+    right_click(cx, &t, "broken").await;
+    cx.run_until_parked();
+    assert_eq!(
+        logs(cx),
+        (
+            "Logs".into(),
+            false,
+            Some("its jobs could not be listed: forbidden".into())
+        )
+    );
+
+    // A Job was created: the menu finds it.
+    right_click(cx, &t, "nightly").await;
+    cx.run_until_parked();
+    assert_eq!(logs(cx), ("Logs".into(), true, None));
+    click_entry(cx, &t, 0);
+    assert_eq!(dock_tab_count(cx, &t), 1);
+    let request = t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        match dock
+            .tab(dock.active_id().unwrap())
+            .unwrap()
+            .item(cx)
+            .tab_key()
+        {
+            TabKey::Logs(request) => request,
+            _ => panic!("not a log tab"),
+        }
+    });
+    assert_eq!(request.cluster, "kind-alpha");
+    assert!(!request.previous);
+    let flint_core::LogSubject::Workload(target) = request.subject else {
+        panic!("a workload tab");
+    };
+    assert_eq!(target.namespace, "demo");
+    assert_eq!(
+        target.pods,
+        PodSet::Selector("job-name=nightly-2882".into())
+    );
+}
+
+// covers #251: the Job's logs go to the cluster the action names, and a name that is not a Job's
+// is refused before it reaches a selector.
+#[gpui_kit::test]
+async fn job_logs_stay_on_their_cluster_and_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    activate(cx, &t, "kind-alpha").await;
+    for job in ["", "a,b", "a=b", "A", "a b"] {
+        let bad = json!({"cluster": "kind-alpha", "namespace": "demo", "job": job});
+        assert!(
+            dispatch(cx, &t, "row::OpenJobLogs", bad).is_err(),
+            "{job:?}"
+        );
+    }
+    // A cluster that is not connected: nothing opens, and the refusal says so.
+    dispatch(
+        cx,
+        &t,
+        "row::OpenJobLogs",
+        json!({"cluster": "kind-beta", "namespace": "demo", "job": "nightly-1"}),
+    )
+    .unwrap();
+    assert_eq!(dock_tab_count(cx, &t), 0);
+    assert!(refusal(cx, &t).is_some());
 }

@@ -111,6 +111,8 @@ struct Query {
 pub struct ObjectFilter {
     /// What the objects are, for the notice: `failing pods`.
     pub label: String,
+    /// Who narrowed the list, for the notice.
+    pub found_by: FoundBy,
     pub objects: Arc<CountedObjects>,
 }
 
@@ -118,6 +120,16 @@ pub struct ObjectFilter {
 thread_local! {
     /// How many times this thread sorted a [`CountedObjects`]' namespaces.
     static NAMESPACE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Who narrowed a list to a fixed set of objects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FoundBy {
+    /// A problem tile of the overview.
+    #[default]
+    Overview,
+    /// The Show Pods entry of a workload's row: the workload's name.
+    Workload(String),
 }
 
 /// The objects a count was made of. An object is matched by UID, so one replaced under the same
@@ -2018,10 +2030,16 @@ impl ResourceList {
             } else {
                 ", in any namespace"
             };
-            let text = format!(
-                "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
-                only.label, self.label
-            );
+            let text = match &only.found_by {
+                FoundBy::Overview => format!(
+                    "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+                FoundBy::Workload(name) => format!(
+                    "Showing the {} of {name}{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+            };
             banners.push(
                 notice("list-problem-filter", text.clone(), theme.info)
                     .aria_label(text)

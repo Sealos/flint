@@ -122,6 +122,20 @@ impl DetailView {
         }
     }
 
+    /// Whether Show Pods can run on this workload, from its pods as last listed: `Err` says why
+    /// not. `None` for any other kind.
+    pub(in crate::ui) fn show_pods_check(&self) -> Option<Result<(), String>> {
+        if !matches!(self.subject, Subject::Workload(_)) {
+            return None;
+        }
+        Some(match &self.pods {
+            Pods::NotListed => Err("listing its pods".to_owned()),
+            Pods::Failed(e) => Err(format!("its pods could not be listed: {e}")),
+            Pods::Listed(pods) if pods.is_empty() => Err("it has no pods".to_owned()),
+            Pods::Listed(_) => Ok(()),
+        })
+    }
+
     /// Lists the workload's pods, unless a list that will do runs already.
     pub(super) fn list_pods(&mut self, freshness: Freshness, cx: &mut Context<Self>) {
         let Subject::Workload(kind) = self.subject else {

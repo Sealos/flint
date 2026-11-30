@@ -1877,6 +1877,41 @@ impl CoreHandle {
         }
     }
 
+    /// The newest Job of CronJob `cronjob` in `namespace` on a connected cluster, read once: its
+    /// name, or `None` when it has created none (or they are gone). `uid` (the CronJob's own, when
+    /// known) leaves out Jobs of an earlier CronJob of the same name. Never blocks; the future
+    /// works on any executor, fails if the cluster is not connected or the list is refused, and
+    /// stops the request when dropped.
+    pub fn latest_cronjob_job(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        cronjob: &str,
+        uid: Option<&str>,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send + 'static {
+        let client = self.read_client(cluster);
+        let namespace = namespace.to_owned();
+        let cronjob = cronjob.to_owned();
+        let uid = uid.map(str::to_owned);
+        let found = spawn_aborting(&self.runtime, async move {
+            crate::logs::latest_cronjob_job(
+                client.await?,
+                &namespace,
+                &cronjob,
+                uid.as_deref(),
+                freshness,
+            )
+            .await
+            .map_err(|e| e.message)
+        });
+        async move {
+            found
+                .await
+                .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
     /// The client for a one-off read of `cluster`, through the member this handle is bound to.
     fn read_client(
         &self,

@@ -442,6 +442,44 @@ pub(crate) async fn list_workload_pods(
     Ok(pods)
 }
 
+/// The newest Job a CronJob created in `namespace` (by creation time, then name), if any. A Job
+/// counts when a controller reference names the CronJob, and its UID when it is given.
+pub(crate) async fn latest_cronjob_job(
+    client: kube::Client,
+    namespace: &str,
+    cronjob: &str,
+    uid: Option<&str>,
+    freshness: Freshness,
+) -> Result<Option<String>, LogError> {
+    api_path::validate_names(Some(namespace), Some(cronjob))?;
+    let api: Api<Job> = Api::namespaced(client, namespace);
+    let params = kube::api::ListParams::default();
+    let params = match freshness {
+        Freshness::Cached => params.match_any(),
+        Freshness::Current => params,
+    };
+    let list = api.list(&params).await.map_err(LogError::from_kube)?;
+    Ok(newest_job_of(&list.items, cronjob, uid))
+}
+
+/// The name of the newest of `jobs` that `cronjob` owns.
+fn newest_job_of(jobs: &[Job], cronjob: &str, uid: Option<&str>) -> Option<String> {
+    jobs.iter()
+        .filter(|job| {
+            job.metadata.owner_references.iter().flatten().any(|owner| {
+                owner.kind == "CronJob"
+                    && owner.name == cronjob
+                    && uid.is_none_or(|uid| owner.uid == uid)
+            })
+        })
+        .filter_map(|job| {
+            let name = job.metadata.name.as_deref()?;
+            Some((job.metadata.creation_timestamp.as_ref().map(|t| t.0), name))
+        })
+        .max()
+        .map(|(_, name)| name.to_owned())
+}
+
 fn pod_event(event: watcher::Event<Pod>) -> PodEvent {
     match event {
         watcher::Event::Init => PodEvent::Init,
@@ -626,6 +664,33 @@ mod tests {
             "spec": spec
         })));
         assert_eq!(annotated.default_container.as_deref(), Some("mesh"));
+    }
+
+    // covers #251: a CronJob's latest job is the newest one it owns, not another CronJob's.
+    #[test]
+    fn a_cronjobs_latest_job_is_the_newest_it_owns() {
+        let job = |name: &str, owner: &str, uid: &str, at: &str| -> Job {
+            serde_json::from_value(json!({
+                "metadata": {"name": name, "creationTimestamp": at, "ownerReferences": [
+                    {"apiVersion": "batch/v1", "kind": "CronJob", "name": owner, "uid": uid}]}
+            }))
+            .unwrap()
+        };
+        let jobs = [
+            job("nightly-1", "nightly", "u1", "2026-11-28T00:00:00Z"),
+            job("nightly-3", "nightly", "u1", "2026-11-30T00:00:00Z"),
+            job("other-9", "other", "u2", "2026-12-01T00:00:00Z"),
+            job("nightly-2", "nightly", "old", "2026-12-02T00:00:00Z"),
+        ];
+        assert_eq!(
+            newest_job_of(&jobs, "nightly", None).as_deref(),
+            Some("nightly-2")
+        );
+        assert_eq!(
+            newest_job_of(&jobs, "nightly", Some("u1")).as_deref(),
+            Some("nightly-3")
+        );
+        assert_eq!(newest_job_of(&jobs, "missing", None), None);
     }
 
     // covers UP-47: an empty selector would list every pod in the namespace, so it is refused

@@ -576,7 +576,11 @@ the default container at once, never a picker. The default is the one `kubectl` 
 `kubectl logs` and `kubectl exec` do without `-c`, the same way every time and from the palette too, where no menu is
 open; the picker is one right-click or button away, and the buttons' tooltips say which container the key opens. For a
 Deployment, StatefulSet, DaemonSet, ReplicaSet or Job, Logs opens the workload session (all pods, prefixed) and Shell
-opens in its first ready pod by name.
+opens in its first ready pod by name. The menu also offers, on the row it was opened on and whatever gets selected while it is open: Copy Name
+(`row::CopyRowName`: `namespace/name`, or `name` when cluster-scoped, then "Copied" over the dock for a moment); on a
+workload, Show Pods (`row::ShowPods`: a current read of its pods, then the Pods list narrowed to them, only on the open
+cluster); and on a CronJob, Logs of its latest Job's pods (`row::OpenJobLogs`, the Job found when the menu opened, on
+the row's cluster, disabled with a reason while it has none).
 
 - **Workload pods** (`ui/detail_pods.rs`, `CoreHandle::workload_pods`): never listed on each update of the workload.
   A cached list (`resourceVersion=0`) shows which pod a shell would open in: a moment after the row is selected (so

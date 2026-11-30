@@ -397,6 +397,7 @@ fn failing_lists(uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind: "pods",
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: "failing pods".to_owned(),
                 objects: Arc::new(counted),
             },
@@ -676,6 +677,7 @@ fn short_lists(kind: &'static str, uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind,
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: format!("short {kind}"),
                 objects: Arc::new(counted),
             },

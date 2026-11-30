@@ -42,7 +42,7 @@ pub use session::{
 };
 pub use workload::{PodSetStatus, StreamStatus};
 
-pub(crate) use pods::{KubePodSource, list_workload_pods};
+pub(crate) use pods::{KubePodSource, latest_cronjob_job, list_workload_pods};
 pub(crate) use session::{Budgeted, SessionConfig, feed, run};
 pub(crate) use source::{ClientLookup, KubeLogSource, LogError};
 pub(crate) use stop::until_stopped;

@@ -359,6 +359,11 @@ pub struct Workspace {
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
     pub(super) _copied_path: Task<()>,
+    /// The name last copied from a row's menu, shown as "Copied" for a moment.
+    pub(super) copied_name: Option<String>,
+    pub(super) _copied_name: Task<()>,
+    /// Lists the pods Show Pods opens a list of.
+    pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
@@ -539,6 +544,9 @@ impl Workspace {
             _action_error: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
+            copied_name: None,
+            _copied_name: Task::ready(()),
+            _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             startup_view,
             saving: None,
@@ -4452,6 +4460,9 @@ impl Render for Workspace {
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
+                    .when_some(self.copied_name.clone(), |el, name| {
+                        el.child(copied_strip(&name, theme))
+                    })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(
                             div()
@@ -4500,6 +4511,37 @@ impl Render for Workspace {
                 )
             })
     }
+}
+
+/// What a row's Copy Name copied: a row of its own, as the reason a Logs or Shell did not open is,
+/// saying "Copied" with the name.
+fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
+    h_flex()
+        .id("copied-name")
+        .flex_none()
+        .w_full()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .bg(theme.info.opacity(0.1))
+        .border_t_1()
+        .border_color(theme.border)
+        .child(
+            Icon::new(IconName::Check)
+                .xsmall()
+                .flex_none()
+                .text_color(theme.info),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.foreground)
+                .child(format!("Copied {name}")),
+        )
+        .test_support()
 }
 
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
@@ -4578,6 +4620,9 @@ mod settings_logs_paths;
 
 #[path = "workspace_settings_network.rs"]
 mod settings_network;
+
+#[path = "workspace_row_actions.rs"]
+mod row_actions;
 
 #[path = "workspace_sets.rs"]
 mod sets;

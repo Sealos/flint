@@ -645,7 +645,7 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
             .map_while(|ix| menu.try_find(ix))
             .map(|item| item.label().unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(labels, ["Compare Across Clusters"]);
+        assert_eq!(labels, ["Compare Across Clusters", "", "Copy Name"]);
         menu.click(0usize, cx);
     })
     .unwrap();

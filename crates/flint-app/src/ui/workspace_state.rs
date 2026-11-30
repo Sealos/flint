@@ -97,6 +97,13 @@ impl Workspace {
                 error_text(error),
             ));
         }
+        if let Some(name) = &self.copied_name {
+            banners.push(Banner::new(
+                "copied-name",
+                Level::Info,
+                format!("Copied {name}"),
+            ));
+        }
 
         // Home covers the header, the list and the detail.
         let covered = self.home.open && self.home_shown(cx);

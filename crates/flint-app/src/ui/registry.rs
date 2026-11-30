@@ -866,6 +866,41 @@ pub struct OpenSelectorLogs {
     pub selector: String,
 }
 
+/// Put a row's name on the clipboard: `namespace/name`, or `name` when cluster-scoped. A row's
+/// menu opens it, so it copies the row's own name whatever gets selected while the menu is open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRowName {
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+/// Open the pods of one workload as a list, narrowed to them. Read-only. A row's menu opens it,
+/// so it stays on the row's cluster and workload whatever gets selected while the menu is open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPods {
+    pub cluster: String,
+    /// `plural`, or `plural.group`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// Open the merged logs of the pods of one Job, on its cluster: what a CronJob row's Logs opens,
+/// the Job being the CronJob's latest. Read-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenJobLogs {
+    pub cluster: String,
+    pub namespace: String,
+    pub job: String,
+}
+
 /// Select the text of a shell tab's screen from one cell to another (inclusive), as dragging
 /// over them does. Rows and columns count from the top-left cell, 0 and up.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -2449,6 +2484,30 @@ const SELECTOR: &[Arg] = &[
         ArgKind::Text,
     ),
 ];
+const COPY_ROW_NAME: &[Arg] = &[
+    Arg {
+        name: "namespace",
+        description: "the object's namespace; left out for a cluster-scoped object",
+        required: false,
+        kind: ArgKind::Namespace,
+    },
+    arg("name", "the object's name", ArgKind::Text),
+];
+const SHOW_PODS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "kind",
+        "the workload's kind, as plural or plural.group",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's name", ArgKind::Text),
+];
+const JOB_LOGS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("job", "the Job's name", ArgKind::Text),
+];
 const SHELL_CONTAINER: &[Arg] = &[
     arg("container", "container name", ArgKind::Container),
     Arg {
@@ -3648,6 +3707,27 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SELECTOR,
         )
         .of(C::Logs, S::Workspace),
+        Spec::with_args::<CopyRowName>(
+            "Copy Name…",
+            "Copy a row's name, with its namespace when it has one, to the clipboard.",
+            COPY_ROW_NAME,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowPods>(
+            "Show Pods…",
+            "Open the pods list narrowed to the pods of one workload. Read-only.",
+            SHOW_PODS,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenJobLogs>(
+            "Open Job Logs…",
+            "Open the merged logs of the pods of one Job, in the dock. Read-only.",
+            JOB_LOGS,
+        )
+        .of(C::Logs, S::Workspace)
+        .hidden(),
         // The dock.
         Spec::unit::<ToggleDock>("Toggle Dock", "Show or hide the bottom dock.")
             .of(C::View, S::Dock)
