@@ -33,14 +33,14 @@ use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::activity_view::ActivityView;
 use super::compare::CompareView;
 pub use super::dock_model::TabStatus;
-use super::dock_model::{self, LiveSessions, TabCluster, chip_labels, chip_tooltip};
+use super::dock_model::{self, LiveSessions, StripFit, TabCluster, chip_labels, chip_tooltip};
 use super::focus::release_unfocused_input;
 use super::helm_view::HelmView;
 use super::log_view::{LogRequest, LogView};
@@ -48,8 +48,8 @@ use super::menu_fit;
 use super::menu_record;
 use super::port_forward_view::PortForwardsView;
 use super::registry::{
-    self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, NextTab, OnView, PrevTab,
-    ReconnectLogs, RestartShell, ShowTabList, ToggleDock,
+    self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
+    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock,
 };
 use super::terminal_model::ShellRequest;
 use super::terminal_view::TerminalView;
@@ -225,11 +225,18 @@ pub struct Dock {
     shown_log: Option<u64>,
     next_id: u64,
     focus: FocusHandle,
-    /// The tab strip's scroll position: the active tab is scrolled into view.
+    /// The tab strip's layout, read for each tab's width and moved to the first tab shown.
     strip: ScrollHandle,
-    /// The tab bar's width when last painted, and whether it changed since: the next frame
-    /// scrolls the active tab into view again.
-    strip_width: Rc<(Cell<f32>, Cell<bool>)>,
+    /// Which tabs the strip shows, and the tab it is to bring into view ([`Strip`]).
+    strip_state: Rc<Cell<Strip>>,
+    /// Wheel travel not yet enough to move the strip by a tab.
+    strip_wheel: Cell<f32>,
+    /// The tab bar's width when last painted: when it changes, the active tab is brought into
+    /// view again.
+    strip_width: Rc<Cell<f32>>,
+    /// The width of the buttons that end the tab bar, as last painted: the strip leaves room for
+    /// them. 0 until painted.
+    bar_buttons: Rc<Cell<f32>>,
     /// The tab bar's bounds when last painted: where the tab list opens.
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// The open tab list, until it is dismissed.
@@ -238,6 +245,24 @@ pub struct Dock {
     /// `None` until kubeconfig has been read.
     contexts: Option<Vec<String>>,
     labels: HashMap<String, String>,
+}
+
+/// What the tab strip shows, kept between frames: the strip is laid out and measured while
+/// painting, so its tabs are fitted then and drawn the next frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Strip {
+    /// The first tab shown, as last asked for (the fit may move it back).
+    first: usize,
+    /// The active tab, as of the last render.
+    active: Option<usize>,
+    /// A tab to bring into view once the tabs are measured.
+    reveal: Option<usize>,
+    /// How many tabs there are, as of the last render.
+    tabs: usize,
+    /// The tabs' widths together, as last measured: when they change (a chip grew) the active
+    /// tab is brought into view again.
+    widths: f32,
+    fit: StripFit,
 }
 
 impl Dock {
@@ -250,7 +275,10 @@ impl Dock {
             next_id: 1,
             focus: cx.focus_handle(),
             strip: ScrollHandle::new(),
+            strip_state: Rc::default(),
+            strip_wheel: Cell::new(0.),
             strip_width: Rc::default(),
+            bar_buttons: Rc::default(),
             bar: Rc::default(),
             tab_menu: None,
             contexts: None,
@@ -291,7 +319,38 @@ impl Dock {
             .active
             .and_then(|id| self.tabs.iter().position(|t| t.id == id))
         {
-            self.strip.scroll_to_item(ix);
+            let mut strip = self.strip_state.get();
+            strip.reveal = Some(ix);
+            self.strip_state.set(strip);
+        }
+    }
+
+    /// The tabs the strip shows, and how many are scrolled out of it.
+    #[cfg(test)]
+    pub(in crate::ui) fn strip_fit(&self) -> StripFit {
+        self.strip_state.get().fit
+    }
+
+    /// Moves the strip by a tab for each [`dock_model::STRIP_STEP`] the wheel or trackpad travels.
+    fn scroll_strip(&self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        let travel = if delta.x.is_zero() { delta.y } else { delta.x };
+        let mut wheel = self.strip_wheel.get() + f32::from(travel);
+        let mut strip = self.strip_state.get();
+        let before = strip.first;
+        // Travelling left (negative) shows the tabs further right, as scrolling does.
+        while wheel <= -dock_model::STRIP_STEP {
+            strip.first = (strip.first + 1).min(strip.tabs.saturating_sub(1));
+            wheel += dock_model::STRIP_STEP;
+        }
+        while wheel >= dock_model::STRIP_STEP {
+            strip.first = strip.first.saturating_sub(1);
+            wheel -= dock_model::STRIP_STEP;
+        }
+        self.strip_wheel.set(wheel);
+        if strip.first != before {
+            self.strip_state.set(strip);
+            cx.notify();
         }
     }
 
@@ -362,12 +421,27 @@ impl Dock {
     /// The sessions closing the dock would end: its shells and following log tabs still at
     /// work, shown or not ([`dock_model::ends_a_session`]).
     pub fn live_sessions(&self, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|_| true, cx)
+        self.live_sessions_where(|_| true, false, cx)
     }
 
     /// [`Self::live_sessions`] of the tabs on `context`.
     pub fn live_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|tab| tab.cluster.context == context, cx)
+        self.live_sessions_where(|tab| tab.cluster.context == context, false, cx)
+    }
+
+    /// [`Self::live_sessions_on`] and the Previous Logs still loading from `context`: all that
+    /// a disconnect would cut off, which is what the sidebar's badge counts.
+    pub fn open_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
+        self.live_sessions_where(|tab| tab.cluster.context == context, true, cx)
+    }
+
+    /// How many port forwards on `context` have not ended.
+    pub fn live_forwards_on(&self, context: &str, cx: &App) -> usize {
+        self.forward_views()
+            .map(|view| view.read(cx))
+            .filter(|view| view.tab_cluster().as_str() == context)
+            .map(PortForwardsView::running)
+            .sum()
     }
 
     /// Ends the shells on `context`, saying why in each. Their output stays in the tab.
@@ -382,7 +456,14 @@ impl Dock {
         cx.notify();
     }
 
-    fn live_sessions_where(&self, of: impl Fn(&Tab) -> bool, cx: &App) -> LiveSessions {
+    /// `loading_previous` counts a Previous Logs tab that has not finished reading: it ends on
+    /// its own, so closing a window over it asks nothing, but a disconnect cuts it off.
+    fn live_sessions_where(
+        &self,
+        of: impl Fn(&Tab) -> bool,
+        loading_previous: bool,
+        cx: &App,
+    ) -> LiveSessions {
         let mut live = LiveSessions::default();
         for t in self.tabs.iter().filter(|t| of(t)) {
             let item = t.tab.item(cx);
@@ -395,7 +476,7 @@ impl Dock {
                 | TabKey::Forwards(_)
                 | TabKey::Helm(_) => continue,
             };
-            if dock_model::ends_a_session(item.tab_status(), reads_to_end) {
+            if dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous) {
                 *count += 1;
             }
         }
@@ -427,6 +508,24 @@ impl Dock {
             (DockTab::Logs(_), true) | (DockTab::Shell(_), false)
         );
         (kind && tab.item(cx).can_restart()).then_some(id)
+    }
+
+    /// The full error text of the tab shown, if it is a shell or log tab that failed.
+    pub fn shown_error(&self, cx: &App) -> Option<String> {
+        match self.active_tab().filter(|_| self.visible)? {
+            DockTab::Shell(view) => view.read(cx).error_text(),
+            DockTab::Logs(view) => view.read(cx).error_text(),
+            _ => None,
+        }
+    }
+
+    /// Puts the shown tab's error on the clipboard, saying so in the tab.
+    fn copy_error(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab().filter(|_| self.visible).cloned() {
+            Some(DockTab::Shell(view)) => view.update(cx, |view, cx| view.copy_error(cx)),
+            Some(DockTab::Logs(view)) => view.update(cx, |view, cx| view.copy_error(cx)),
+            _ => {}
+        }
     }
 
     /// The copy number of a new tab for `key`: one more than the highest copy of the same
@@ -927,6 +1026,7 @@ impl Dock {
                 Some(id) => cx.emit(DockEvent::Restart(id)),
                 None => cx.propagate(),
             })
+            .bind::<CopyTabError>(|dock, _, _, cx| dock.copy_error(cx))
             .bind::<CloseTab>(|dock, action, window, cx| {
                 match dock.check_tab::<CloseTab>(action.tab) {
                     Ok(()) => dock.close(action.tab, window, cx),
@@ -1075,6 +1175,37 @@ impl Dock {
             .on_click(registry::on_click(ShowTabList))
     }
 
+    /// A chevron at one end of the strip, shown while tabs are out of view: bright when some are
+    /// on that side.
+    fn render_hidden_edge(&self, icon: IconName, hidden: usize, theme: &Theme) -> impl IntoElement {
+        div()
+            .flex_none()
+            .w(px(dock_model::STRIP_EDGE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if hidden > 0 {
+                theme.foreground
+            } else {
+                theme.muted_foreground.opacity(0.4)
+            })
+            .child(Icon::new(icon).size_3())
+    }
+
+    /// How many tabs are out of the strip, as a button that lists every tab: how to reach them.
+    fn render_hidden_count(&self, fit: StripFit) -> impl IntoElement {
+        div().flex_none().w(px(dock_model::STRIP_COUNT)).child(
+            Button::new("dock-tabs-hidden")
+                .accessibility_label(format!("{} hidden tabs", fit.hidden()))
+                .label(format!("+{}", fit.hidden()))
+                .xsmall()
+                .ghost()
+                .tab_stop(false)
+                .tooltip(dock_model::hidden_tabs_tip(fit))
+                .on_click(registry::on_click(ShowTabList)),
+        )
+    }
+
     fn render_hide(&self) -> impl IntoElement {
         Button::new("dock-hide")
             .accessibility_label("Hide the dock")
@@ -1108,6 +1239,14 @@ impl Dock {
             )))
             .test_support()
             .into_any_element()
+    }
+}
+
+/// The room the buttons ending the tab bar take: as measured, else [`dock_model::BAR_BUTTONS`].
+fn trailing(measured: &Cell<f32>) -> f32 {
+    match measured.get() {
+        width if width > 0. => width,
+        _ => dock_model::BAR_BUTTONS,
     }
 }
 
@@ -1147,23 +1286,76 @@ impl Render for Dock {
             .iter()
             .map(|tab| self.render_tab(tab, &theme, cx))
             .collect();
-        // A strip that changes width (the window or a pane was resized) scrolls the active tab
-        // into view again. The width is known only once laid out, so it is checked while
-        // painting, and the next frame scrolls (with the strip's new bounds).
-        if self.strip_width.1.take() {
-            self.reveal_active();
-        }
+        let active_ix = self.tabs.iter().position(|t| Some(t.id) == self.active);
+        let fit = {
+            let mut strip = self.strip_state.get();
+            strip.tabs = self.tabs.len();
+            strip.active = active_ix;
+            self.strip_state.set(strip);
+            strip.fit
+        };
+        // The tabs are fitted while painting, when each one's width is known: only whole tabs
+        // from the first shown, with the active one in view after a resize or when asked for.
+        // The next frame draws the strip as wide as they are.
         let watch_width = {
             let watch = self.strip_width.clone();
+            let buttons = self.bar_buttons.clone();
             let bar = self.bar.clone();
+            let state = self.strip_state.clone();
+            let strip = self.strip.clone();
             let dock = cx.weak_entity();
+            // What this frame lays the strip out with: the offset set below matches it, so no
+            // tab is drawn cut for a frame while the new fit takes its width.
+            let drawn = fit;
             canvas(
                 move |bounds, _, cx| {
                     bar.set(bounds);
                     let now = f32::from(bounds.size.width);
-                    let before = watch.0.replace(now);
+                    let before = watch.replace(now);
+                    let mut now_state = state.get();
                     if before > 0. && (now - before).abs() > 0.5 {
-                        watch.1.set(true);
+                        now_state.reveal = now_state.active;
+                    }
+                    let widths: Vec<f32> = (0..now_state.tabs)
+                        .map_while(|ix| strip.bounds_for_item(ix))
+                        .map(|b| f32::from(b.size.width))
+                        .collect();
+                    // Not measured yet (a tab was just added): fitted when it is.
+                    let measured = widths.len() == now_state.tabs;
+                    if measured {
+                        let total: f32 = widths.iter().sum();
+                        if (total - now_state.widths).abs() > 0.5 {
+                            // The tabs grew or shrank: the active one may now lie out of view.
+                            now_state.reveal = now_state.reveal.or(now_state.active);
+                            now_state.widths = total;
+                        }
+                    }
+                    let mut redraw = now_state != state.get() || !measured;
+                    if measured {
+                        let fit = dock_model::strip_fit(
+                            &widths,
+                            now_state.first,
+                            now,
+                            trailing(&buttons),
+                            now_state.reveal,
+                        );
+                        // The request stays until the tab is wholly in view of this fit.
+                        let in_view = now_state.reveal.is_none_or(|tab| {
+                            fit.width.is_none() || (fit.first..fit.first + fit.shown).contains(&tab)
+                        });
+                        if in_view {
+                            now_state.reveal = None;
+                        }
+                        now_state.first = fit.first;
+                        redraw |= fit != state.get().fit;
+                        now_state.fit = fit;
+                        let left = |ix: usize| {
+                            strip.bounds_for_item(ix).map_or(Pixels::ZERO, |b| b.left())
+                        };
+                        strip.set_offset(point(left(0) - left(drawn.first), Pixels::ZERO));
+                    }
+                    state.set(now_state);
+                    if redraw {
                         // Not while drawing (a refresh then is ignored): the dock asks for the
                         // next frame once this one is done.
                         let dock = dock.clone();
@@ -1177,6 +1369,21 @@ impl Render for Dock {
             .absolute()
             .size_full()
         };
+        let hidden = fit.hidden();
+        let strip = h_flex()
+            .id("dock-tabs")
+            .h_full()
+            .overflow_hidden()
+            .track_scroll(&self.strip)
+            .on_scroll(cx.listener(|dock, event: &ScrollEvent, window, cx| {
+                dock.scroll_strip(event, window, cx)
+            }))
+            .children(tabs)
+            .test_support();
+        let strip = match fit.width {
+            Some(width) => strip.flex_none().w(px(width)),
+            None => strip.flex_1().min_w_0(),
+        };
         root.child(
             h_flex()
                 .h(px(TAB_BAR_HEIGHT))
@@ -1186,21 +1393,38 @@ impl Render for Dock {
                 .border_b_1()
                 .border_color(theme.border)
                 .child(watch_width)
-                .child(
-                    h_flex()
-                        .id("dock-tabs")
-                        .h_full()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.strip)
-                        .children(tabs)
-                        .test_support(),
-                )
+                .when(hidden > 0, |bar| {
+                    bar.child(self.render_hidden_edge(
+                        IconName::ChevronLeft,
+                        fit.hidden_before(),
+                        &theme,
+                    ))
+                })
+                .child(strip)
+                .when(hidden > 0, |bar| {
+                    bar.child(self.render_hidden_edge(
+                        IconName::ChevronRight,
+                        fit.hidden_after(),
+                        &theme,
+                    ))
+                    .child(self.render_hidden_count(fit))
+                    .child(div().flex_1())
+                })
                 .child(
                     h_flex()
                         .px_1()
                         .flex_none()
+                        .relative()
+                        // Measures the buttons, so the strip leaves them their real room.
+                        .child({
+                            let buttons = self.bar_buttons.clone();
+                            canvas(
+                                move |bounds, _, _| buttons.set(f32::from(bounds.size.width)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full()
+                        })
                         .child(self.render_tab_list())
                         .child(self.render_hide()),
                 ),

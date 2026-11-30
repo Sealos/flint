@@ -346,10 +346,24 @@ pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
     (headline, failure_detail(failure))
 }
 
+/// Whether starting the shell again would fail the same way: the server refused it for want of
+/// permission, which only a change on the cluster fixes.
+pub fn restart_is_pointless(failure: &ExecFailure) -> bool {
+    failure.kind == ExecFailureKind::Server
+        && failure_words(failure).0 == server_words("is forbidden")
+}
+
+/// What a failure said, in full, with credentials hidden: exec errors carry the server's own
+/// text and the connection's. What the tab shows and what Copy error copies both come from here.
+pub fn failure_said(failure: &ExecFailure) -> String {
+    flint_core::redact::hide_server_credentials(failure.message.trim())
+}
+
 /// What was said, without the core's own lead-in where the headline already says it: "The
 /// connection to the shell broke." over "the exec connection broke: reset" says "broke" once.
 fn failure_detail(failure: &ExecFailure) -> String {
-    let said = failure.message.trim();
+    let said = failure_said(failure);
+    let said = said.as_str();
     match failure.kind {
         ExecFailureKind::Connection => said
             .strip_prefix("the exec connection broke:")
@@ -803,6 +817,37 @@ mod tests {
             failure_words(&ExecFailure::new(ExecFailureKind::Server, " boom ")).1,
             "boom"
         );
+    }
+
+    // covers #271: what a failed shell shows and copies hides credentials, and keeps the rest.
+    #[test]
+    fn a_failed_shells_text_hides_credentials() {
+        let said = "Forbidden: pods \"web-1\" is forbidden: User \"viewer\" cannot create \
+                    resource \"pods/exec\"; Authorization: Bearer abcdefghijklmnop0123 via \
+                    https://10.0.0.1:6443/api?token=s3cr3tvalue99&watch=true";
+        for kind in [
+            ExecFailureKind::Server,
+            ExecFailureKind::Connection,
+            ExecFailureKind::Upgrade,
+        ] {
+            let failure = ExecFailure::new(kind, said);
+            for shown in [failure_said(&failure), failure_words(&failure).1] {
+                assert!(!shown.contains("abcdefghijklmnop0123"), "{shown}");
+                assert!(!shown.contains("s3cr3tvalue99"), "{shown}");
+                assert!(shown.contains("User \"viewer\" cannot create"), "{shown}");
+                assert!(
+                    shown.contains("https://10.0.0.1:6443/api?token="),
+                    "{shown}"
+                );
+            }
+        }
+        // Only a permission refusal makes starting again pointless.
+        let refused = ExecFailure::new(ExecFailureKind::Server, "Forbidden: pods is forbidden");
+        assert!(restart_is_pointless(&refused));
+        let broke = ExecFailure::new(ExecFailureKind::Connection, "pods is forbidden");
+        assert!(!restart_is_pointless(&broke));
+        let other = ExecFailure::new(ExecFailureKind::Server, "container not found");
+        assert!(!restart_is_pointless(&other));
     }
 
     fn blank(cell: &Cell, _: &u8) -> bool {
