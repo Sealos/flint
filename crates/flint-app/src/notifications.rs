@@ -125,6 +125,16 @@ fn subject_label(subject: &AlertSubject) -> String {
             format!("{}/{}", clean(namespace), clean(name))
         }
         AlertSubject::Node { name } => clean(name),
+        AlertSubject::Scaler {
+            scaler,
+            namespace,
+            name,
+        } if namespace.is_empty() => format!("{}/{}", scaler.kind(), clean(name)),
+        AlertSubject::Scaler {
+            scaler,
+            namespace,
+            name,
+        } => format!("{}/{}/{}", clean(namespace), scaler.kind(), clean(name)),
     }
 }
 

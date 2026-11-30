@@ -2,7 +2,6 @@
 //! summariser, on every change and on a timer as grace periods pass.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use jiff::Timestamp;
 use tokio::sync::watch;
@@ -16,19 +15,14 @@ use super::{
     TelemetryTiming, VersionCheck, WatchedKind,
 };
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
-use crate::problems::{Classifier, Problem, ProblemKind, ReplicaSetIndex, ReplicaSetRead};
+use crate::problems::{
+    Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
+    ScalerHistory,
+};
 use crate::rollout::rollouts_of;
 
 /// Every kind of problem.
-pub(super) const ALL_PROBLEM_KINDS: [ProblemKind; 7] = [
-    ProblemKind::CrashLoop,
-    ProblemKind::OomKilled,
-    ProblemKind::NodeNotReady,
-    ProblemKind::JobFailed,
-    ProblemKind::ImagePull,
-    ProblemKind::WorkloadShort,
-    ProblemKind::PodPending,
-];
+pub(super) const ALL_PROBLEM_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 
 /// Publishes a snapshot after each change, at most once per [`TelemetryTiming::evaluate_gap`].
 pub(super) async fn run(
@@ -37,7 +31,7 @@ pub(super) async fn run(
     sender: watch::Sender<Arc<TelemetrySnapshot>>,
     timing: TelemetryTiming,
 ) {
-    let mut summariser = ProblemSummariser::default();
+    let mut memory = PassMemory::default();
     let mut tick = tokio::time::interval(timing.evaluate_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -52,11 +46,11 @@ pub(super) async fn run(
             evaluate(
                 &cluster,
                 &stores,
-                &mut summariser,
+                &mut memory,
                 metrics,
                 version,
                 Timestamp::now(),
-                shared.pending_after.load(Ordering::Relaxed),
+                shared.waits(),
             )
         };
         // An unchanged pass keeps the published snapshot: no new `Arc`, and nothing to wake.
@@ -71,17 +65,24 @@ pub(super) async fn run(
     }
 }
 
+/// What a feed keeps from one pass to the next.
+#[derive(Default)]
+pub(super) struct PassMemory {
+    summariser: ProblemSummariser,
+    scalers: ScalerHistory,
+}
+
 /// One pass over the objects held.
 fn evaluate(
     cluster: &Arc<str>,
     stores: &Stores,
-    summariser: &mut ProblemSummariser,
+    memory: &mut PassMemory,
     metrics: MetricsCheck,
     version: VersionCheck,
     now: Timestamp,
-    pending_after: u32,
+    waits: ProblemWaits,
 ) -> TelemetrySnapshot {
-    let classifier = Classifier::new(Arc::clone(cluster), now).with_pending_after(pending_after);
+    let classifier = Classifier::new(Arc::clone(cluster), now).with_waits(waits);
     let read = stores
         .replica_sets
         .current()
@@ -105,6 +106,10 @@ fn evaluate(
     extend(&mut problems, stores.daemon_sets.current(), |d| {
         classifier.daemon_set(d)
     });
+    if let Some(hpas) = stores.hpas.current() {
+        let found = classifier.hpas(hpas, &problems, &mut memory.scalers);
+        problems.extend(found);
+    }
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
@@ -113,6 +118,7 @@ fn evaluate(
         .into_iter()
         .filter(|kind| unchecked_categories.contains(&ProblemCategory::of_kind(*kind)))
         .collect();
+    let summariser = &mut memory.summariser;
     let counts = summariser.summarise(
         &ProblemSnapshot {
             problems: &problems,
@@ -134,6 +140,7 @@ fn evaluate(
     checked.record(WatchedKind::Deployments, stores.deployments.current());
     checked.record(WatchedKind::StatefulSets, stores.stateful_sets.current());
     checked.record(WatchedKind::DaemonSets, stores.daemon_sets.current());
+    checked.record(WatchedKind::HorizontalPodAutoscalers, stores.hpas.current());
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -185,7 +192,20 @@ fn unchecked_categories(current: &dyn Fn(WatchedKind) -> bool) -> Vec<ProblemCat
         ),
     ];
     unchecked.extend(read.into_iter().filter(|(_, ok)| !ok).map(|(c, _)| c));
+    unchecked.extend(
+        Scaler::ALL
+            .into_iter()
+            .filter(|scaler| !current(scaler_kind(*scaler)))
+            .map(ProblemCategory::of_scaler),
+    );
     unchecked
+}
+
+/// The kind an autoscaler's problems are read from.
+const fn scaler_kind(scaler: Scaler) -> WatchedKind {
+    match scaler {
+        Scaler::Hpa => WatchedKind::HorizontalPodAutoscalers,
+    }
 }
 
 fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
@@ -215,7 +235,9 @@ mod tests {
 
     use super::*;
     use crate::cluster::SafeErrorText;
+    use crate::problems::ScalingIssue;
     use crate::telemetry::FailureCause;
+    use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 
     fn now() -> Timestamp {
         Timestamp::from_second(1_800_000_000).unwrap()
@@ -237,6 +259,7 @@ mod tests {
         stores.stateful_sets.check = KindCheck::Current;
         stores.daemon_sets.check = KindCheck::Current;
         stores.replica_sets.check = KindCheck::Current;
+        stores.hpas.check = KindCheck::Current;
         stores
     }
 
@@ -244,11 +267,14 @@ mod tests {
         evaluate(
             &Arc::from("one"),
             stores,
-            &mut ProblemSummariser::default(),
+            &mut PassMemory::default(),
             MetricsCheck::Waiting,
             VersionCheck::Waiting,
             now(),
-            60,
+            ProblemWaits {
+                pending_after: 60,
+                ..ProblemWaits::default()
+            },
         )
     }
 
@@ -273,13 +299,12 @@ mod tests {
     }
 
     fn shared_with(stores: Stores, pending_after: u32) -> Arc<Shared> {
-        Arc::new(Shared {
-            stores: std::sync::Mutex::new(stores),
-            metrics: std::sync::Mutex::default(),
-            version: std::sync::Mutex::default(),
-            dirty: tokio::sync::Notify::new(),
-            pending_after: std::sync::atomic::AtomicU32::new(pending_after),
-        })
+        let shared = Shared::new(ProblemWaits {
+            pending_after,
+            ..ProblemWaits::default()
+        });
+        *shared.stores() = stores;
+        Arc::new(shared)
     }
 
     async fn wait_for_pending(latest: &mut watch::Receiver<Arc<TelemetrySnapshot>>, wanted: bool) {
@@ -370,11 +395,15 @@ mod tests {
         wait_for_pending(&mut latest, false).await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        shared.pending_after.store(10, Ordering::Relaxed);
+        shared
+            .pending_after
+            .store(10, std::sync::atomic::Ordering::Relaxed);
         shared.dirty.notify_one();
         wait_for_pending(&mut latest, true).await;
 
-        shared.pending_after.store(120, Ordering::Relaxed);
+        shared
+            .pending_after
+            .store(120, std::sync::atomic::Ordering::Relaxed);
         shared.dirty.notify_one();
         wait_for_pending(&mut latest, false).await;
         task.abort();
@@ -429,6 +458,7 @@ mod tests {
             ProblemCategory::NotReadyNodes,
             ProblemCategory::FailedJobs,
             ProblemCategory::ShortWorkloads,
+            ProblemCategory::Hpas,
         ] {
             assert_eq!(snapshot.counts.get(category), Some(0), "{category:?}");
         }
@@ -459,6 +489,68 @@ mod tests {
     }
 
     #[test]
+    fn a_forbidden_hpa_read_is_not_checked_and_never_healthy() {
+        let mut stores = all_current();
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Partial);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), None);
+        assert_eq!(snapshot.counts.get(ProblemCategory::FailingPods), Some(0));
+        assert_eq!(
+            snapshot.unchecked,
+            [
+                ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+            ]
+        );
+    }
+
+    #[test]
+    fn hpas_that_cannot_scale_or_sit_at_their_maximum_are_counted() {
+        let hpa = |name: &str, condition: serde_json::Value| {
+            let hpa: HorizontalPodAutoscaler = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "namespace": "ns", "uid": format!("uid-{name}")},
+                "spec": {"minReplicas": 1, "maxReplicas": 4,
+                         "scaleTargetRef": {"kind": "Deployment", "name": name}},
+                "status": {"desiredReplicas": 4, "conditions": [condition]},
+            }))
+            .unwrap();
+            (hpa, ())
+        };
+        let since = (now() - jiff::SignedDuration::from_secs(3600)).to_string();
+        let condition = |type_: &str, status: &str, reason: &str| {
+            serde_json::json!({"type": type_, "status": status, "reason": reason,
+                               "lastTransitionTime": since})
+        };
+        let mut stores = all_current();
+        stores.hpas.replace(vec![
+            hpa(
+                "stuck",
+                condition("ScalingActive", "False", "FailedGetResourceMetric"),
+            ),
+            hpa(
+                "full",
+                condition("ScalingLimited", "True", "TooManyReplicas"),
+            ),
+            hpa(
+                "fine",
+                condition("ScalingActive", "True", "ValidMetricFound"),
+            ),
+        ]);
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(2));
+        assert_eq!(
+            snapshot.counts.get(ProblemCategory::ShortWorkloads),
+            Some(0)
+        );
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::HorizontalPodAutoscalers, "uid-fine")
+        );
+    }
+
+    #[test]
     fn replica_sets_failing_leaves_pod_counts_known() {
         let mut stores = all_current();
         stores
@@ -480,7 +572,8 @@ mod tests {
         stores.deployments.invalidate(login.clone());
         stores.stateful_sets.invalidate(login.clone());
         stores.daemon_sets.invalidate(login.clone());
-        stores.replica_sets.invalidate(login);
+        stores.replica_sets.invalidate(login.clone());
+        stores.hpas.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);
