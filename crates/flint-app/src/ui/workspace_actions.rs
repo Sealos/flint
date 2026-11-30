@@ -58,8 +58,8 @@ use super::super::registry::{
     ToggleClusterSidebar, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels, ToggleLogRegex,
     ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
     TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -75,8 +75,8 @@ use super::super::registry::{
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
-    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, RestartObject, ResumeAutoscaler,
-    ScaleObject, ShowDrainReport, UncordonNode,
+    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
+    ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
@@ -223,6 +223,12 @@ impl Workspace {
         })
         .bind::<ResumeAutoscaler>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Resume, window, cx)
+        })
+        .bind::<ProtectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Protect, window, cx)
+        })
+        .bind::<UnprotectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Unprotect, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -563,6 +569,12 @@ impl Workspace {
             .when::<ResumeAutoscaler>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Resume, cx).is_ok()
             })
+            .when::<ProtectNode>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Protect, cx).is_ok()
+            })
+            .when::<UnprotectNode>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Unprotect, cx).is_ok()
+            })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
             })
@@ -636,6 +648,7 @@ impl Workspace {
             })
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
             .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
+            .when::<ToggleTabErrorDetails>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ReconnectLogs>(|ws, cx| restartable_here(ws, true, cx))
             // Not on a protected cluster: the tab says why, with Unlock… beside it.
             .when::<RestartShell>(|ws, cx| {
@@ -1800,6 +1813,17 @@ impl Workspace {
             .and_then(|d| d.discovery.as_ref())
             .and_then(|d| d.kind(kind))
             .is_some_and(|k| k.supports("delete"))
+    }
+
+    /// Whether `cluster`'s discovery says it serves Karpenter v1's NodeClaims. Not known yet: no.
+    pub(in crate::ui) fn karpenter_served(&self, cluster: &str, cx: &App) -> bool {
+        use flint_core::karpenter_protect::{GROUP, NODE_CLAIMS};
+        let claims = flint_core::KindId::new(GROUP, NODE_CLAIMS);
+        self.model
+            .read(cx)
+            .discovered(cluster)
+            .and_then(|d| d.discovery.as_ref())
+            .is_some_and(|d| d.kind(&claims).is_some())
     }
 
     /// Where Scale reads and writes the replica count of `kind` on `cluster`, if it has Scale: a

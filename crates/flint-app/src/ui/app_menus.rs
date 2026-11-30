@@ -19,13 +19,13 @@ use super::registry::{
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
     DisconnectCluster, DrainNode, EditYaml, ForwardPort, HoldReplicas, LockCluster, MaximizeDock,
     OpenClusterOverview, OpenClusterSetDashboard, OpenLogs, OpenNamespaceFilter,
-    OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler, Refresh, RenameCluster,
-    RestartAcrossSet, RestartObject, ResumeAutoscaler, RetryConnection, SaveLogs,
+    OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler, ProtectNode, Refresh,
+    RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler, RetryConnection, SaveLogs,
     SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject, SelectCluster,
     SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces, ShowDrainReport,
     ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml, ToggleClusterPicking,
     ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation, UncordonNode,
-    UnlockCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -270,6 +270,9 @@ pub(super) fn resource_menu(enabled: Enabled) -> Menu {
         item(PauseAutoscaler, enabled),
         item(HoldReplicas, enabled),
         item(ResumeAutoscaler, enabled),
+        MenuItem::separator(),
+        item(ProtectNode, enabled),
+        item(UnprotectNode, enabled),
         MenuItem::separator(),
         MenuItem::submenu(Menu::new("Across Cluster Set").items([
             item(ScaleAcrossSet, enabled),
