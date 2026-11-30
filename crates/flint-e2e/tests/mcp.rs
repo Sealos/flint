@@ -236,6 +236,35 @@ fn up_10_a_custom_cluster_name_does_not_change_mcp_output() -> Result<()> {
     Ok(())
 }
 
+// covers UP-17: the cluster summary tool is not planned (ADR-0009), so an agent sees exactly the
+// six read-only tools and a call to `get_cluster_summary` is refused. When the tool is built,
+// this test becomes the UP-17 test: counts against the fixtures, scoped, redacted, logged.
+#[test]
+fn up_17_there_is_no_cluster_summary_tool() -> Result<()> {
+    let Some(on) = Inspected::start()? else {
+        return Ok(());
+    };
+    on.expose()?;
+    let mut mcp = on.mcp()?;
+    assert_eq!(
+        mcp.tools()?,
+        [
+            "get_events",
+            "get_pod_logs",
+            "get_resource",
+            "list_clusters",
+            "list_resource_kinds",
+            "list_resources",
+        ]
+    );
+    let args = json!({"cluster": on.context()});
+    match mcp.call("get_cluster_summary", args) {
+        Ok(result) => assert!(result.is_error, "{}", result.text),
+        Err(error) => assert!(error.to_string().contains("tool not found"), "{error}"),
+    }
+    Ok(())
+}
+
 // covers UP-10: an argument a tool does not have is refused, so a filter it cannot apply never
 // returns unfiltered data. Standard request metadata is not an argument and still works.
 #[test]

@@ -104,7 +104,7 @@ jobs:
         run: |
           leftovers="$(
             # gadgets.fixtures.flint.dev is a permanent fixture (scripts/cluster-fixtures.sh).
-            kubectl get ns,crd -o name | grep -E 'm1fix|flint' | grep -v 'gadgets.fixtures.flint.dev' || true
+            kubectl get ns,crd -o name | grep -E 'm1fix|flint|pf-test-' | grep -v 'gadgets.fixtures.flint.dev' || true
             kubectl -n demo get secret -o name | grep flint-test || true
           )"
           if [ -n "$leftovers" ]; then
