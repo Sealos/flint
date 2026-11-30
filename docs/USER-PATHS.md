@@ -603,7 +603,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-135). Clicking a count opens the
+  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -945,7 +945,30 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems_tests.rs`, `telemetry/problems.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
-### UP-135 See KEDA ScaledObjects that cannot scale or sit at their maximum
+### UP-134 Pause, hold or resume a KEDA scaler
+- **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
+- **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
+  any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
+  stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
+  workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
+  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
+  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
+  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
+  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
+  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
+  Resume on one that is not paused or held.
+- **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
+  it is a false. So any `paused` value but a false reads as paused, and a false, or a `paused-replicas` that is not a
+  count, reads as a pause whose effect is not known. On such a scaler Pause is disabled; Hold replaces it and Resume
+  removes it.
+- The actions are for one object on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
+
+### UP-136 See KEDA ScaledObjects that cannot scale or sit at their maximum
 - **When** a KEDA ScaledObject on a watched cluster is not ready (`Ready` false: an invalid spec or missing target,
   failing triggers, or a target it cannot read or scale) or holds its fallback replicas (`Fallback` true) for over two
   minutes, or the HPA it owns cannot scale or sits at its maximum by the rules of UP-133.

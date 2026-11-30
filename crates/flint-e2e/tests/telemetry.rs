@@ -310,7 +310,7 @@ async fn hpas_it_may_not_read_are_unknown_never_zero() {
     feed.stop().await;
 }
 
-// covers UP-135: ScaledObjects it may not read are "cannot be checked", never a healthy zero, on
+// covers UP-136: ScaledObjects it may not read are "cannot be checked", never a healthy zero, on
 // a cluster that serves KEDA.
 #[tokio::test]
 async fn scaled_objects_it_may_not_read_are_unknown_never_zero() {

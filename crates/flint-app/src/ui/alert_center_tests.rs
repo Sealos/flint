@@ -1083,7 +1083,7 @@ async fn an_hpa_that_cannot_scale_raises_an_alert(cx: &mut TestAppContext) {
     assert!(server.writes().is_empty(), "{:?}", server.writes());
 }
 
-// covers UP-135: a ScaledObject whose HPA sits at its maximum, on a cluster kept watching that
+// covers UP-136: a ScaledObject whose HPA sits at its maximum, on a cluster kept watching that
 // serves KEDA, raises one alert naming the ScaledObject, not its HPA.
 #[gpui_kit::test]
 async fn a_scaled_object_at_its_maximum_raises_one_alert(cx: &mut TestAppContext) {

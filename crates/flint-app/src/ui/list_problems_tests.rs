@@ -835,7 +835,7 @@ fn keda_objects(server: &FakeApiServer, name: &str) {
     server.set_object(&hpas, hpa);
 }
 
-// covers UP-135: on the fake API serving KEDA, a ScaledObject whose HPA sits at its maximum gets
+// covers UP-136: on the fake API serving KEDA, a ScaledObject whose HPA sits at its maximum gets
 // the ScaledObjects navigation badge, not the HPA one, the Problems toggle keeps only it, and the
 // overview counts it under KEDA.
 #[gpui_kit::test]

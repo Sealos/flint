@@ -373,7 +373,7 @@ fn keda_hpa(name: &str, owner: &str, condition: Value) -> Value {
     hpa
 }
 
-// covers UP-135: an HPA a ScaledObject owns gives one KEDA problem, matched by owner and not by
+// covers UP-136: an HPA a ScaledObject owns gives one KEDA problem, matched by owner and not by
 // name, a paused ScaledObject gives none, a cluster without KEDA has a hidden zero, and the
 // counts of HPAs and KEDA stay apart.
 #[tokio::test]

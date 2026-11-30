@@ -195,8 +195,14 @@ impl ObjectAccess {
                     ..on("", "pods", None, None, "list")
                 },
             ],
+            // An autoscaler's pause is a merge patch of its annotations.
             Gated::Write(
-                ResourceAction::RolloutRestart | ResourceAction::Cordon | ResourceAction::Uncordon,
+                ResourceAction::RolloutRestart
+                | ResourceAction::Cordon
+                | ResourceAction::Uncordon
+                | ResourceAction::Pause
+                | ResourceAction::HoldReplicas
+                | ResourceAction::Resume,
             ) => vec![object("patch")],
         }
     }

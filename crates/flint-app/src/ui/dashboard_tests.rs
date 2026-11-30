@@ -965,7 +965,7 @@ async fn the_hpa_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     );
 }
 
-// covers UP-135: the KEDA count is its own tile, drawn only when it is not zero, and when it
+// covers UP-136: the KEDA count is its own tile, drawn only when it is not zero, and when it
 // cannot be checked.
 #[gpui_kit::test]
 async fn the_keda_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
