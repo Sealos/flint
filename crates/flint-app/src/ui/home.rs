@@ -56,14 +56,19 @@ pub(super) fn status_word(status: KeepWatching) -> &'static str {
 }
 
 /// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
-pub(super) fn blocked_reason(status: KeepWatching) -> Option<String> {
+/// `may_need_browser`: its background sign-in ran out of time.
+pub(super) fn blocked_reason(status: KeepWatching, may_need_browser: bool) -> Option<String> {
     match status {
         KeepWatching::Watching | KeepWatching::Off => None,
+        KeepWatching::SignInNeeded if may_need_browser => Some(format!(
+            "Sign-in needed: {} Select the cluster to sign in.",
+            keep_watching::OUT_OF_TIME
+        )),
         KeepWatching::SignInNeeded => {
-            Some("Sign-in needed: its sign-in failed. Open the cluster to sign in.".to_owned())
+            Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
         }
         KeepWatching::NeedsConfirming => {
-            Some("Sign-in needed: open the cluster and allow its background sign-in.".to_owned())
+            Some("Sign-in needed: select the cluster and allow its background sign-in.".to_owned())
         }
         KeepWatching::Paused => {
             Some("Paused: a kubeconfig file defining it can't be read.".to_owned())
@@ -163,7 +168,7 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
     }
     KeepButton {
         enabled: true,
-        tip: keep_watching::toggle_tip(KeepWatching::Off).to_owned(),
+        tip: keep_watching::toggle_tip(KeepWatching::Off, false).to_owned(),
     }
 }
 
@@ -599,6 +604,7 @@ mod tests {
             shown_sign_in: None,
             definition,
             refusal: None,
+            may_need_browser: false,
         }
     }
 
@@ -637,13 +643,39 @@ mod tests {
         assert_eq!(status_word(KeepWatching::SignInNeeded), "sign-in needed");
         assert_eq!(status_word(KeepWatching::NeedsConfirming), "sign-in needed");
         assert_eq!(status_word(KeepWatching::Paused), "paused");
-        assert_eq!(blocked_reason(KeepWatching::Watching), None);
+        assert_eq!(blocked_reason(KeepWatching::Watching, false), None);
         for status in [
             KeepWatching::SignInNeeded,
             KeepWatching::NeedsConfirming,
             KeepWatching::Paused,
         ] {
-            assert!(blocked_reason(status).is_some(), "{status:?}");
+            assert!(blocked_reason(status, false).is_some(), "{status:?}");
+        }
+        let out_of_time = blocked_reason(KeepWatching::SignInNeeded, true).unwrap();
+        assert!(out_of_time.contains("may need a browser"), "{out_of_time}");
+    }
+
+    // The card says what the tooltip and the core say: select the cluster to sign in.
+    #[test]
+    fn the_card_names_the_same_step_as_the_tooltip() {
+        for (status, may_need_browser) in [
+            (KeepWatching::SignInNeeded, true),
+            (KeepWatching::SignInNeeded, false),
+            (KeepWatching::NeedsConfirming, false),
+        ] {
+            let reason = blocked_reason(status, may_need_browser).unwrap();
+            assert!(
+                reason.to_lowercase().contains("select the cluster"),
+                "{reason}"
+            );
+            assert!(
+                !reason.to_lowercase().contains("open the cluster"),
+                "{reason}"
+            );
+            let tip = super::keep_watching::toggle_tip(status, may_need_browser);
+            if status == KeepWatching::SignInNeeded {
+                assert!(tip.contains("Select the cluster to sign in"), "{tip}");
+            }
         }
     }
 
@@ -685,7 +717,7 @@ mod tests {
                     latest_alert: Some("Pod web failed".to_owned()),
                 },
                 HomeRead {
-                    read: read("eks", blocked_reason(KeepWatching::NeedsConfirming)),
+                    read: read("eks", blocked_reason(KeepWatching::NeedsConfirming, false)),
                     status: KeepWatching::NeedsConfirming,
                     latest_alert: None,
                 },
