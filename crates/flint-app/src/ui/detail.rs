@@ -897,11 +897,20 @@ impl DetailView {
         let Fetch::Loaded { overview, .. } = &self.fetch else {
             return None;
         };
-        let text = format!("managed by {}", overview.managed_by.as_ref()?);
+        let managed = overview.managed_by.as_ref()?;
+        let synced = managed.manager == flint_core::gitops::Manager::ExternalSecrets;
+        let text = format!(
+            "{} {managed}",
+            if synced { "Synced by" } else { "managed by" }
+        );
         let full: SharedString = text.clone().into();
         Some(
             div()
-                .id("detail-managed-by")
+                .id(if synced {
+                    "detail-synced-by"
+                } else {
+                    "detail-managed-by"
+                })
                 .px_3()
                 .pb_1()
                 .min_w_0()
@@ -2119,6 +2128,7 @@ impl Render for DetailView {
                 .min_h_0()
                 .child(self.render_yaml_bar(detail, &theme, cx))
                 .children(self.render_edit_message(&theme))
+                .children(self.render_edit_problems(&theme))
                 .child(div().flex_1().min_h_0().child(self.render_yaml_body()))
                 .into_any_element(),
         };
@@ -2152,6 +2162,9 @@ mod actions;
 
 #[path = "detail_edit.rs"]
 mod edit;
+
+#[path = "detail_edit_check.rs"]
+mod edit_check;
 
 #[path = "detail_pods.rs"]
 mod pods;
