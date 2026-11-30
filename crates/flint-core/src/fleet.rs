@@ -1,9 +1,8 @@
 //! Fleet actions: one change to the same object on several clusters of a set (#82, ADR-0015).
 //!
 //! A [`FleetPlan`] names the action, the object (by kind, namespace and name) and an explicit
-//! list of admitted members. [`CoreHandle::preview_fleet`] reviews and server-dry-runs it on every
-//! member at once and returns a [`FleetPreview`], in the set's order, from which a caller can drop
-//! clusters.
+//! list of admitted members. [`CoreHandle::preview_fleet`] reviews and server-dry-runs it on each
+//! member and returns a [`FleetPreview`], from which a caller can drop clusters.
 //! [`CoreHandle::run_fleet`] then runs it one cluster at a time and stops at the first failure.
 //!
 //! This module holds no client and decides nothing about access. Each request goes through
@@ -421,9 +420,8 @@ pub struct FleetReport {
 }
 
 impl CoreHandle {
-    /// Reviews and server-dry-runs `plan` on every member concurrently, and keeps the entries in
-    /// the plan's order. A refusal is recorded on that member and does not stop the others:
-    /// nothing here changes a cluster.
+    /// Reviews and server-dry-runs `plan` on each member, one at a time. A refusal is recorded
+    /// on that member and does not stop the others: nothing here changes a cluster.
     pub fn preview_fleet(
         &self,
         plan: FleetPlan,
@@ -437,24 +435,21 @@ impl CoreHandle {
                 shown,
                 rollout_timeout,
             } = plan;
-            // Nothing here changes a cluster, so one slow member does not hold up the others.
-            let (core, action_ref, object_ref) = (&core, &action, &object);
-            let reviews = each_at_once(members, |member| {
+            // One at a time: each member's write checks read the kubeconfig, and checks that
+            // overlap are refused.
+            let mut entries = Vec::with_capacity(members.len());
+            for member in members {
                 let uid = shown
                     .as_ref()
                     .filter(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
-                async move { review_member(core, &member, action_ref, object_ref, uid).await }
-            })
-            .await;
-            let entries = reviews
-                .into_iter()
-                .map(|(member, review)| FleetPreviewEntry {
+                let review = review_member(&core, &member, &action, &object, uid).await;
+                entries.push(FleetPreviewEntry {
                     member,
                     review,
                     dropped: false,
-                })
-                .collect();
+                });
+            }
             FleetPreview {
                 action,
                 object,
@@ -623,17 +618,6 @@ impl Rollout {
             tokio::time::sleep(CANCEL_TICK).await;
         }
     }
-}
-
-/// Runs `review` on every member at once, and pairs each member with its answer in the
-/// members' order, whatever order they answer in.
-async fn each_at_once<M, R, F>(members: Vec<M>, review: impl FnMut(M) -> F) -> Vec<(M, R)>
-where
-    M: Clone,
-    F: Future<Output = R>,
-{
-    let answers = futures::future::join_all(members.iter().cloned().map(review)).await;
-    members.into_iter().zip(answers).collect()
 }
 
 /// The object a member's write changed and the generation it changed it to, which its wait is
