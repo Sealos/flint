@@ -303,6 +303,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ---
 
+### UP-150 Controls take my mouse presses
+- **When** I press a row while the list is updating, a button or tab in the top bar, the top edge of a dock tab or the
+  edge of the navigation, or Cmd-click a cluster and press Open Together.
+- **Then** the thing I pressed acts: the row is the one I pressed even if it moved, a press on a control never drags
+  the window, and the edges of the resizable panes do not take presses meant for what is under them.
+- Tests: ui, e2e (real press and release events).
+
 ## M2: Logs and exec
 
 ### UP-40 Read pod logs
@@ -1098,6 +1105,30 @@ Deferred until cluster sets are scheduled (#199).
   it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
+
+### UP-140 Protect a node from Karpenter disruption
+- **When** I select a node Karpenter manages, on a cluster that serves Karpenter, and choose Protect from Disruption…
+  from its row menu, or Allow Disruption… on a protected one.
+- **Then** a confirmation names the cluster, server and node, after any GitOps warning, and says what protection does:
+  Karpenter stops consolidating the node and replacing it for drift, while expiry, interruption and deletion still
+  remove it. Protect sets `karpenter.sh/do-not-disrupt: "true"`; Allow Disruption removes it. Nothing else of the node
+  is written. The server dry-runs the change at review, so RBAC or a webhook refusing it shows before the
+  confirmation. The write is one merge patch bound to the node's uid and to the version read just before it: an
+  annotation other than the reviewed one (even two values that read alike), a node Karpenter no longer manages, or any
+  change between that read and the write, is a conflict that opens a new review, and nothing is overwritten or
+  retried. A cluster that does not keep the annotation as sent shows a warning, not "Protected". A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Already being replaced.** A node Karpenter has already chosen to disrupt carries its `karpenter.sh/disrupted`
+  NoSchedule taint. Protect is still offered, but its confirmation says first that Karpenter is already replacing the
+  node and that protecting it now may not stop that, and once written it shows a warning that the replacement may
+  still go ahead, not "Protected". This is read from the node the review reads; the NodeClaim is not read.
+- **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
+  and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
+  only for the value `"true"`: a node with another value offers Protect, which replaces it.
+- The actions are for one node on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/karpenter_protect.rs`).
 
 ## M6: Install
 
