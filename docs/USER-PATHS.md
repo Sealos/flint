@@ -966,10 +966,11 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-100 Restart or scale a workload on several clusters
 - **When** I select a Deployment, StatefulSet or DaemonSet in a cluster set's combined list and choose Rollout Restart
   Across Set… or Scale Across Set….
-- **Then** Flint dry-runs every member and shows one confirmation that lists each member's change or the reason it is
-  left out. Protected, paused and disconnected members are left out with that reason, and nothing here unlocks a
-  cluster. The run goes one member at a time, waits for each member's rollout to finish before the next, and stops at the
-  first failure or rollout that fails or times out, reporting which members were done and which were not.
+- **Then** Flint dry-runs every member, up to four at once, and shows one confirmation, in the set's order, that lists
+  each member's change or the reason it is left out. Protected, paused and disconnected members are left out with that
+  reason, and nothing here unlocks a cluster. The run goes one member at a time, waits for each member's rollout to
+  finish before the next, and stops at the first failure or rollout that fails or times out, reporting which members
+  were done and which were not.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`).
 
 ### UP-101 Apply one manifest to several clusters
