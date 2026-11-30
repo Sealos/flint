@@ -87,6 +87,25 @@ async fn admin(path: &PathBuf, within: Duration) -> Client {
     }
 }
 
+/// Deletes the test namespace and waits until it is gone. API errors (a control plane still
+/// coming back after a restart) count as "not yet" and are retried within `within`.
+async fn remove_namespace(namespaces: &Api<Namespace>, within: Duration) {
+    tokio::time::timeout(within, async {
+        loop {
+            match namespaces.get_opt(NAMESPACE).await {
+                Ok(None) => return,
+                Ok(Some(found)) if found.metadata.deletion_timestamp.is_none() => {
+                    let _ = namespaces.delete(NAMESPACE, &DeleteParams::default()).await;
+                }
+                Ok(Some(_)) | Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the m1fix-recovery namespace finished deleting");
+}
+
 // covers UP-27
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "slow: stops the kind control plane; needs FLINT_TEST_KUBECONFIG and FLINT_TEST_SLOW=1"]
@@ -105,23 +124,7 @@ async fn lists_recover_after_the_api_server_restarts() {
         .unwrap_or_else(|_| "flint-dev-control-plane".to_owned());
     let kube = admin(&path, Duration::from_secs(10)).await;
     let namespaces: Api<Namespace> = Api::all(kube.clone());
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let Some(previous) = namespaces.get_opt(NAMESPACE).await.unwrap() else {
-            return;
-        };
-        if previous.metadata.deletion_timestamp.is_none() {
-            match namespaces.delete(NAMESPACE, &DeleteParams::default()).await {
-                Ok(_) => {}
-                Err(kube::Error::Api(error)) if error.code == 404 => return,
-                Err(error) => panic!("deleting the previous namespace {NAMESPACE}: {error}"),
-            }
-        }
-        while namespaces.get_opt(NAMESPACE).await.unwrap().is_some() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .expect("the previous m1fix-recovery namespace finished deleting");
+    remove_namespace(&namespaces, Duration::from_secs(60)).await;
     namespaces
         .create(
             &PostParams::default(),
@@ -247,5 +250,7 @@ async fn lists_recover_after_the_api_server_restarts() {
     drop(pods);
     drop(cms);
     let namespaces: Api<Namespace> = Api::all(kube);
-    let _ = namespaces.delete(NAMESPACE, &DeleteParams::default()).await;
+    // After the control-plane restart the namespace can stay Terminating for a while; leave
+    // nothing behind for the leftovers check.
+    remove_namespace(&namespaces, Duration::from_secs(120)).await;
 }

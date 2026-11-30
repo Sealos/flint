@@ -23,7 +23,7 @@ use flint_core::handle::ProxyReconnectReport;
 use flint_core::settings::ProxySetting;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, IndentInline, Input, InputState, OutdentInline};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,9 +31,8 @@ use serde::Deserialize;
 
 use super::dock_model::LiveSessions;
 use super::registry;
-use super::settings_view::{
-    NextSettingsControl, PreviousSettingsControl, SettingsPage, Stop, group, ring,
-};
+use super::settings_field::field_frame;
+use super::settings_view::{SettingsPage, Stop, group, ring};
 
 /// Set the proxy URL field in Settings' Network section. Applied only by `ApplyProxy`.
 #[derive(Clone, Default, PartialEq, Deserialize, Action)]
@@ -355,6 +354,8 @@ pub struct NetworkFields {
     pub progress: Option<Progress>,
     /// The setting applied, until the file holds it: then the fields show it, masked.
     pub applied: Option<ProxySetting>,
+    /// Quit or close goes on while an Apply is unanswered: the person chose to.
+    pub leave_anyway: bool,
     /// The Apply under way, or the wait for its report.
     pub task: Option<Task<()>>,
 }
@@ -380,6 +381,23 @@ impl NetworkFields {
     /// Whether a field was typed in since it last showed the file.
     pub fn is_typed(&self) -> bool {
         !self.typed.is_empty()
+    }
+
+    /// Whether the fields hold text no Apply has taken: what an Apply already confirmed is on its
+    /// way to the file, so only text typed after it counts.
+    pub fn is_unapplied(&self) -> bool {
+        self.is_typed() && (self.typed_while_applying || !self.apply_taken())
+    }
+
+    /// Whether an Apply was confirmed and the file does not hold its proxy yet.
+    fn apply_taken(&self) -> bool {
+        self.applying() || self.applied.is_some()
+    }
+
+    /// Whether leaving now may lose an Apply: the core has not answered, and the person has not
+    /// chosen to leave anyway.
+    pub fn leaving_loses_apply(&self) -> bool {
+        self.applying() && !self.leave_anyway
     }
 
     /// Whether an Apply waits for the core's answer.
@@ -467,64 +485,19 @@ fn field(
     theme: &Theme,
 ) -> Option<impl IntoElement + use<>> {
     let input = page.network.input(stop)?;
-    let on = page.cursor == Some(Stop::Network(stop));
-    let border = if error.is_some() {
-        theme.danger
-    } else if on {
-        theme.ring
-    } else {
-        theme.background
-    };
-    let view = page.focus.clone();
-    Some(
-        v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .w(px(420.))
-                    .rounded_md()
-                    .border_2()
-                    .border_color(border)
-                    .capture_action({
-                        let view = view.clone();
-                        move |_: &IndentInline, window, cx| {
-                            view.focus(window, cx);
-                            window.dispatch_action(NextSettingsControl.boxed_clone(), cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .capture_action({
-                        let view = view.clone();
-                        move |_: &OutdentInline, window, cx| {
-                            view.focus(window, cx);
-                            window.dispatch_action(PreviousSettingsControl.boxed_clone(), cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .capture_action(move |_: &Escape, window, cx| {
-                        view.focus(window, cx);
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        Input::new(input)
-                            .id(stop.id())
-                            .small()
-                            // A URL holding a password is masked; the eye shows it on request.
-                            .when(stop == NetworkStop::Url, |input| input.mask_toggle()),
-                    ),
-            )
-            .when_some(error, |el, error| {
-                el.child(
-                    div()
-                        .id("settings-proxy-error")
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .aria_label(error.clone())
-                        .child(error)
-                        .test_support(),
-                )
-            }),
-    )
+    Some(field_frame(
+        &page.focus,
+        px(420.),
+        page.cursor == Some(Stop::Network(stop)),
+        error,
+        "settings-proxy-error",
+        Input::new(input)
+            .id(stop.id())
+            .small()
+            // A URL holding a password is masked; the eye shows it on request.
+            .when(stop == NetworkStop::Url, |input| input.mask_toggle()),
+        theme,
+    ))
 }
 
 /// The Apply button, what is in use, and the last Apply's report.

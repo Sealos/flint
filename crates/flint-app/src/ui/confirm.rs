@@ -133,6 +133,25 @@ impl ObjectGuard {
 struct Guards {
     connection: Option<ConnectionGuard>,
     object: Option<ObjectGuard>,
+    /// Told the moment the dialog is answered or dismissed, before any exit animation.
+    closed: Option<Rc<dyn Fn()>>,
+}
+
+/// [`open_with`] for a dialog whose content must stop at once when it is answered or dismissed
+/// (Close, Escape or Enter): `on_closed` runs synchronously, ahead of any exit animation that
+/// keeps the content alive.
+pub(in crate::ui) fn open_with_closing(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    content: Option<AnyView>,
+    on_closed: impl Fn() + 'static,
+) {
+    let guards = Guards {
+        closed: Some(Rc::new(on_closed)),
+        ..Guards::default()
+    };
+    open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
 }
 
 /// [`open_pinned`] for a write: it can be answered only while `guard` holds. Once it does not,
@@ -149,6 +168,7 @@ pub(in crate::ui) fn open_pinned_guarded(
     let guards = Guards {
         connection: Some(guard),
         object: None,
+        closed: None,
     };
     open_dialog(window, cx, dialog, pinned, content, None, guards, on_ok);
 }
@@ -167,6 +187,7 @@ pub(in crate::ui) fn open_pinned_watched(
     let guards = Guards {
         connection: Some(guard),
         object: Some(object),
+        closed: None,
     };
     open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
 }
@@ -240,6 +261,7 @@ pub(in crate::ui) fn open_gated_guarded(
         Guards {
             connection: Some(guard),
             object: None,
+            closed: None,
         },
         on_ok,
     );
@@ -275,9 +297,11 @@ fn open_dialog(
     let target_height = Rc::new(Cell::new(px(0.)));
     // What a gated footer's buttons answer from: opening the dialog does not focus it.
     let gate_focus = gate.as_ref().map(|_| cx.focus_handle());
+    let closed = guards.closed.clone();
     let live = LiveDialog::open(window, guards, cx);
     window.open_alert_dialog(cx, move |alert, window, cx| {
         let on_ok = on_ok.clone();
+        let (closed_ok, closed_cancel) = (closed.clone(), closed.clone());
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
         let gated = gate.as_ref().map(|gate| gate(cx));
@@ -364,7 +388,12 @@ fn open_dialog(
                 |this, (focus, state)| this.footer(gated_footer(&dialog, state, focus, cx)),
             )
             // A press drawn before this dialog was answered must not close the one under it.
-            .on_cancel(move |_, window, cx| live_cancel.retire(window, cx))
+            .on_cancel(move |_, window, cx| {
+                if let Some(closed) = &closed_cancel {
+                    closed();
+                }
+                live_cancel.retire(window, cx)
+            })
             .on_ok(move |_, window, cx| {
                 if !live_ok.is_newest(window, cx)
                     || gate.as_ref().is_some_and(|gate| gate(cx).blocked)
@@ -380,6 +409,9 @@ fn open_dialog(
                     return false;
                 }
                 if on_ok(window, cx) && live_ok.retire(window, cx) {
+                    if let Some(closed) = &closed_ok {
+                        closed();
+                    }
                     close_returning_focus(before, window, cx);
                 }
                 // Closed above, or kept open. Answering `true` would close it through the
@@ -574,7 +606,7 @@ pub fn close_newest(window: &mut Window, cx: &mut App) {
 }
 
 /// Whether a confirmation opened here is still unanswered in `window`. Unlike
-/// [`WindowExt::has_active_dialog`], the Settings modal does not count: a question asked from
+/// `WindowExt::has_active_dialog`, the Settings modal does not count: a question asked from
 /// inside it (or a quit over it) opens above it.
 pub fn any_open(window: &mut Window, cx: &mut App) -> bool {
     newest(window, cx).is_some()

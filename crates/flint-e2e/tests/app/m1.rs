@@ -44,6 +44,13 @@ fn up_20_browse_pods_with_live_updates() -> Result<()> {
     let (cluster, app) = fake_app(Options::default())?;
     let fake = cluster.fake_server().expect("a fake server");
     let pods = fake.gvr("pods");
+    // At the default width a narrow list drops Restarts and Age (rightmost first) to keep the
+    // fixture's long pod name readable, so give the window room for every fixed column.
+    let applied = app.request("resize_window", json!({"width": 1500.0, "height": 800}))?;
+    anyhow::ensure!(
+        applied["width"].as_f64() == Some(1500.0),
+        "the window did not become 1500 wide: {applied}"
+    );
     let state = open_live(&app, "pods", 17)?;
     // The CPU and Memory metrics columns arrive once metrics load, so they may
     // or may not be present yet; only the fixed columns are asserted.

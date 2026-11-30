@@ -54,5 +54,17 @@ async fn a_dry_run_the_server_never_answers_times_out() {
 
 #[tokio::test(start_paused = true)]
 async fn a_read_the_server_never_answers_times_out() {
-    assert_times_out(read_live(&silent_client(), &kind(), &target())).await;
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        PROMISED * 2,
+        read_live(&silent_client(), &kind(), &target()),
+    )
+    .await
+    .expect("the read is bounded by the write timeout")
+    .unwrap_err();
+    assert_eq!(started.elapsed(), PROMISED);
+    // A read changes nothing, so it never says the change may have applied.
+    let text = error.to_string();
+    assert!(text.contains("did not answer"), "{text}");
+    assert!(!text.contains("may or may not have applied"), "{text}");
 }
