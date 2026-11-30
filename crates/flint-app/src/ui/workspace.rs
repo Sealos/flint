@@ -2338,7 +2338,7 @@ impl Workspace {
                 }),
             ));
             let menu = menu.item(
-                PopupMenuItem::new(keep_watching::toggle_label(keep, keep_sign_in)).on_click(
+                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
                     registry::on_click(ToggleKeepWatching {
                         cluster: rename.clone(),
                     }),
@@ -2517,7 +2517,23 @@ impl Workspace {
                 .child(self.render_keep_watching(&name, None, cx).disabled(
                     !controls.keep_watching || self.model.read(cx).settings_error.is_some(),
                 ))
-                .child(self.render_keep_watching_caret(&name, controls.keep_watching, cx));
+                .child(self.render_keep_watching_caret(&name, controls.keep_watching, cx))
+                // What the session's choice makes of it, apart from what the button does.
+                .when_some(
+                    keep_watching::session_state(self.model.read(cx).keep_watching(&name)),
+                    |el, state| {
+                        el.child(
+                            div()
+                                .id("keep-watching-session-state")
+                                .aria_label(state.clone())
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(state)
+                                .test_support(),
+                        )
+                    },
+                );
         let watch_mode = self.render_watch_mode(&name, two_rows, controls.watch_mode, cx);
         let access_mode = self.render_access_mode(cluster, two_rows, theme, cx);
         header_shell(
@@ -2620,10 +2636,7 @@ impl Workspace {
         Button::new(member_id("keep-watching", member))
             .xsmall()
             .ghost()
-            .label(keep_watching::for_session(
-                keep_watching::toggle_label(status, sign_in),
-                view.and_then(|view| view.session),
-            ))
+            .label(keep_watching::button_label(view))
             .tooltip(keep_watching::view_tip(view, true))
             .disabled(!settings_ok)
             .on_click(registry::on_click(ToggleKeepWatching {

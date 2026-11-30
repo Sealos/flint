@@ -65,6 +65,43 @@ pub(super) fn saves_on(view: &KeepWatchView) -> bool {
     }
 }
 
+/// What a click on the background sign-in toggle approves (#962): the session's choice while
+/// keep watching is on for the session alone, which writes nothing; else the saved choice.
+pub(super) fn approval_origin(
+    view: Option<&KeepWatchView>,
+) -> flint_core::keep_watching::ApprovalOrigin {
+    use flint_core::keep_watching::ApprovalOrigin;
+    match view {
+        Some(view) if view.session == Some(true) && !view.saved => ApprovalOrigin::Session,
+        _ => ApprovalOrigin::Saved,
+    }
+}
+
+/// The keep-watching button's label for `view`: the action its click performs. While a choice
+/// for the session is set, that is saving watching on or off ([`saves_on`]), whatever the session
+/// shows now, which [`session_state`] says apart. "Stop Watching" never saves watching on.
+pub(super) fn button_label(view: Option<&KeepWatchView>) -> &'static str {
+    match view {
+        Some(view) if view.session.is_some() => {
+            if saves_on(view) {
+                "Keep Watching"
+            } else {
+                "Stop Watching"
+            }
+        }
+        Some(view) => toggle_label(view.status, view.sign_in),
+        None => toggle_label(KeepWatching::Off, BackgroundSignIn::NotNeeded),
+    }
+}
+
+/// What the session's choice makes of `view` now, shown beside the button, if one is set:
+/// "watching · this session" or "paused · this session".
+pub(super) fn session_state(view: Option<&KeepWatchView>) -> Option<String> {
+    let view = view?;
+    view.session?;
+    session_badge(view).or_else(|| Some(for_session("not watched", view.session)))
+}
+
 /// The keep-watching tooltip for `view`: [`toggle_tip`], or while a choice for the session is
 /// set, the state and what a restart goes back to. `click` adds what the button's click does.
 pub(super) fn view_tip(view: Option<&KeepWatchView>, click: bool) -> String {
@@ -482,6 +519,46 @@ mod tests {
         assert_eq!(thresholds.matches(".offer_settings_sign_in(").count(), 1);
         assert_eq!(thresholds.matches(".approve()").count(), 1);
         assert_eq!(thresholds.matches(".turn_background_sign_in(").count(), 0);
+    }
+
+    // covers UP-139: the button names what its click does. While the session decides, that is
+    // saving on or off, never "Stop Watching" for a click that saves watching on; the session's
+    // state shows apart.
+    #[test]
+    fn the_button_names_its_action_and_the_session_state_shows_apart() {
+        let on_for_session = view(KeepWatching::Watching, Some(true), false);
+        assert!(saves_on(&on_for_session));
+        assert_eq!(button_label(Some(&on_for_session)), "Keep Watching");
+        assert_eq!(
+            session_state(Some(&on_for_session)).as_deref(),
+            Some("watching · this session")
+        );
+        let paused = view(KeepWatching::Off, Some(false), true);
+        assert!(!saves_on(&paused));
+        assert_eq!(button_label(Some(&paused)), "Stop Watching");
+        assert_eq!(
+            session_state(Some(&paused)).as_deref(),
+            Some("paused · this session")
+        );
+        let both = view(KeepWatching::Watching, Some(true), true);
+        assert_eq!(button_label(Some(&both)), "Stop Watching");
+        for session in [Some(true), Some(false)] {
+            for saved in [true, false] {
+                for status in [
+                    KeepWatching::Watching,
+                    KeepWatching::Off,
+                    KeepWatching::Paused,
+                ] {
+                    let v = view(status, session, saved);
+                    if button_label(Some(&v)) == "Stop Watching" {
+                        assert!(!saves_on(&v), "{v:?}");
+                    }
+                }
+            }
+        }
+        let plain = view(KeepWatching::Watching, None, true);
+        assert_eq!(button_label(Some(&plain)), "Stop Watching");
+        assert_eq!(session_state(Some(&plain)), None);
     }
 
     // covers UP-139: a late answer to the background sign-in toggle counts only for the newest

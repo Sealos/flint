@@ -13,6 +13,7 @@ use flint_core::settings::ClusterTag;
 use flint_core::telemetry::VersionCheck;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -255,6 +256,20 @@ pub(super) struct HomeRow {
     pub label: String,
     pub tag: Option<ClusterTag>,
     pub keep: KeepButton,
+    /// Its state: "not watched", or "paused · this session" while the session turned it off.
+    pub state: String,
+    /// What a restart goes back to while a choice for the session is set.
+    pub state_tip: Option<&'static str>,
+}
+
+/// A row's state and its tooltip ([`HomeRow::state`]): a cluster turned off for the session alone
+/// says so, and what a restart goes back to.
+pub(super) fn row_state(view: Option<&KeepWatchView>) -> (String, Option<&'static str>) {
+    let tip = view.and_then(keep_watching::session_tip);
+    match view.and_then(|view| view.session) {
+        Some(false) => (keep_watching::for_session("paused", Some(false)), tip),
+        _ => ("not watched".to_owned(), tip),
+    }
 }
 
 /// A watched cluster on the home screen.
@@ -265,6 +280,8 @@ pub(super) struct WatchedCard<'a> {
     pub status: KeepWatching,
     /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
     pub session: Option<bool>,
+    /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
+    pub session_tip: Option<&'static str>,
     /// Its card once read; until then its name and state stand in.
     pub card: Option<&'a HomeCard>,
     /// Its Sign in, or why it is disabled.
@@ -362,6 +379,7 @@ fn render_watched(
         shown,
         status,
         session,
+        session_tip,
         card,
         sign_in,
         waiting_for,
@@ -432,6 +450,11 @@ fn render_watched(
                                 .aria_label(status_text.clone())
                                 .text_color(theme.muted_foreground)
                                 .child(status_text.clone())
+                                .when_some(*session_tip, |el, tip| {
+                                    el.tooltip(move |window, cx| {
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                })
                                 .test_support(),
                         ),
                 )
@@ -486,7 +509,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
     let cluster = &row.cluster;
     h_flex()
         .id(SharedString::from(format!("home-row-{cluster}")))
-        .aria_label(format!("{}: not watched", row.label))
+        .aria_label(format!("{}: {}", row.label, row.state))
         .w_full()
         .gap_2()
         .px_2()
@@ -504,10 +527,14 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
         )
         .child(
             div()
+                .id(SharedString::from(format!("home-row-state-{cluster}")))
                 .flex_none()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("not watched"),
+                .child(row.state.clone())
+                .when_some(row.state_tip, |el, tip| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                }),
         )
         .child(open_button(
             format!("home-open-{cluster}"),

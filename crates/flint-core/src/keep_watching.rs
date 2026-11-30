@@ -500,7 +500,6 @@ impl PluginOffer {
         PluginApproval {
             context: self.context,
             ticket: self.ticket,
-            revocations: None,
         }
     }
 }
@@ -511,9 +510,6 @@ impl PluginOffer {
 pub struct PluginApproval {
     pub(crate) context: String,
     pub(crate) ticket: OfferTicket,
-    /// How many times the cluster's grant was ended when the approval was sent
-    /// ([`crate::CoreHandle::send`]): one ended since is not brought back by it.
-    pub(crate) revocations: Option<u64>,
 }
 
 impl std::fmt::Debug for PluginApproval {
@@ -718,6 +714,19 @@ pub struct KeepWatchView {
     /// The route it is kept watching for, with its proxy ([`WatchedCluster::server`]): the
     /// session's choice's when one is on, else the saved entry's. `None` while it is not kept.
     pub route: Option<String>,
+}
+
+/// What an approval of the background sign-in toggle is for (#962), named when its offer is asked
+/// for ([`crate::CoreHandle::offer_keep_watching`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalOrigin {
+    /// The saved choice: approving writes the cluster's entry, as the toggle always did, even
+    /// while a choice for the session is set.
+    #[default]
+    Saved,
+    /// The choice for the running session: held until the app quits, never written. Refused
+    /// unless keep watching is on for the session.
+    Session,
 }
 
 /// A keep-watching choice for the running session only (#962), over the saved one. It is never

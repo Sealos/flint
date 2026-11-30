@@ -11,8 +11,8 @@ use crate::auth_plugin::tests::FakePlugin;
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::handle::ConnectionState;
 use crate::keep_watching::{
-    KeepWatching, KeepWatchingOn, MAX_WATCHED_CLUSTERS, PluginApproval, SessionKeepWatching,
-    too_many_watched,
+    ApprovalOrigin, KeepWatching, KeepWatchingOn, MAX_WATCHED_CLUSTERS, PluginApproval,
+    SessionKeepWatching, WatchedCluster, too_many_watched,
 };
 use crate::manager::ClusterManager;
 use crate::settings::{Settings, SettingsWrite};
@@ -183,12 +183,7 @@ async fn a_sign_in_command_needs_the_same_consent_for_the_session() {
     assert!(manager.keep.consents.is_empty(), "no consent is given");
     assert!(!manager.keep.feeds.contains_key("dev"), "nothing runs");
 
-    let shown = manager.keep_watching_views()["dev"]
-        .shown_sign_in
-        .expect("a plugin definition");
-    let offer = manager.offer_keep_watching("dev", shown).unwrap();
-    manager.approve_keep_watching(offer.approve()).await;
-    sync(&mut manager);
+    approve_dev(&mut manager).await;
     assert!(manager.keep.consents.contains_key("dev"));
     assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
     assert!(
@@ -359,15 +354,23 @@ async fn saving_off_keeps_a_session_choice_but_ends_its_consent() {
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
 }
 
-/// `dev`'s background sign-in toggle turned on, over the definition its view shows now: the
-/// approval, as the handle sends it, with the grant's revocations counted then.
-fn dev_approval(manager: &mut ClusterManager) -> PluginApproval {
+/// `dev`'s background sign-in toggle clicked for `origin`, over the definition its view shows
+/// now: the approval, its offer asked for with the grant's revocations counted then, as the
+/// handle asks.
+fn dev_approval_for(manager: &mut ClusterManager, origin: ApprovalOrigin) -> PluginApproval {
     let shown = manager.keep_watching_views()["dev"]
         .shown_sign_in
         .expect("a plugin definition");
-    let mut approval = manager.offer_keep_watching("dev", shown).unwrap().approve();
-    approval.revocations = Some(manager.kept_grants().revocations("dev"));
-    approval
+    let revocations = manager.kept_grants().revocations("dev");
+    manager
+        .offer_keep_watching_at("dev", shown, origin, revocations)
+        .unwrap()
+        .approve()
+}
+
+/// [`dev_approval_for`] the session's choice.
+fn dev_approval(manager: &mut ClusterManager) -> PluginApproval {
+    dev_approval_for(manager, ApprovalOrigin::Session)
 }
 
 async fn approve_dev(manager: &mut ClusterManager) {
@@ -376,10 +379,10 @@ async fn approve_dev(manager: &mut ClusterManager) {
     sync(manager);
 }
 
-// covers UP-139: an Off sent after the approval of a session's sign-in, still queued behind it,
-// wins: the grant ended since the approval was sent, so its consent is never held.
+// covers UP-139: an Off after the click, before its late approval is handled, wins: the grant
+// ended since the offer was asked for, so its consent is never held.
 #[tokio::test]
-async fn an_off_sent_after_a_session_approval_wins() {
+async fn an_off_after_the_click_refuses_its_late_approval() {
     let plugin = FakePlugin::new("exit 1\n");
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
@@ -506,4 +509,173 @@ async fn a_session_watch_ends_at_quit_and_is_never_saved() {
     let next = set_manager(&plugin, config.path().to_owned(), "other");
     assert_eq!(next.keep_status("dev"), KeepWatching::Off);
     assert_eq!(next.keep_watching_views()["dev"].session, None);
+}
+
+// covers UP-139: the exact interleaving of a Settings save Off with a pending overview sign-in:
+// the offer is asked for, the Save turning the cluster off is sent (the handle ends the grant),
+// the late approval is handled before the queued write, and nothing is held or runs.
+#[tokio::test]
+async fn a_settings_off_after_the_click_wins_over_its_late_approval() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    save(&mut manager, "dev", true).await;
+    let approval = dev_approval_for(&mut manager, ApprovalOrigin::Saved);
+    // `CoreHandle::write_settings` for a Save turning `dev` off, before it is queued.
+    let forwards = manager.forward_signals();
+    manager.kept_grants().saved_off(&forwards, "dev");
+
+    manager.approve_keep_watching(approval).await;
+    sync(&mut manager);
+    assert!(!manager.keep.consents.contains_key("dev"), "not held");
+    assert!(manager.keep.grants.live().consents.get("dev").is_none());
+    assert!(!manager.keep.feeds.contains_key("dev"), "nothing runs");
+    save_settings(&mut manager, vec![off("dev")]).await.unwrap();
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
+    assert!(manager.keep.consents.is_empty());
+}
+
+// covers UP-139: Use saved setting bringing back a saved on counts toward the cap of 32 over
+// what is kept watching now, a cluster on for the session alone included: refused, the
+// session's choice stays.
+#[tokio::test]
+async fn using_the_saved_choice_again_keeps_the_cap() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 1).await;
+    save(&mut manager, "dev", true).await;
+    assert_eq!(
+        manager.settings.watched_clusters.len(),
+        MAX_WATCHED_CLUSTERS
+    );
+    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_on(&mut manager, "other");
+    assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
+
+    session(&mut manager, "dev", SessionKeepWatching::UseSaved);
+    assert_eq!(manager.keep_watching_views()["dev"].session, Some(false));
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
+    assert_eq!(manager.kept_clusters().len(), MAX_WATCHED_CLUSTERS);
+
+    session(&mut manager, "other", SessionKeepWatching::UseSaved);
+    session(&mut manager, "dev", SessionKeepWatching::UseSaved);
+    assert_eq!(manager.keep_watching_views()["dev"].session, None);
+    assert_ne!(manager.keep_status("dev"), KeepWatching::Off);
+}
+
+// covers UP-139: an approval for the saved choice, while a choice for the session is set, is
+// saved with the cluster's entry; one for the session writes nothing.
+#[tokio::test]
+async fn a_saved_approval_under_a_session_choice_is_saved() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    session_on(&mut manager, "dev");
+    let approval = dev_approval_for(&mut manager, ApprovalOrigin::Saved);
+    manager.approve_keep_watching(approval).await;
+    sync(&mut manager);
+    assert!(manager.keep.consents.contains_key("dev"));
+    assert!(
+        on_disk(config.path()).watched_cluster("dev").is_some(),
+        "saved, not held for the session alone"
+    );
+    assert_eq!(manager.keep_watching_views()["dev"].saved, true);
+
+    // For the session it is refused once the session's choice is gone.
+    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session(&mut manager, "dev", SessionKeepWatching::UseSaved);
+    let approval = dev_approval_for(&mut manager, ApprovalOrigin::Session);
+    manager.approve_keep_watching(approval).await;
+    sync(&mut manager);
+    assert!(!manager.keep.consents.contains_key("dev"));
+}
+
+// covers UP-139: turning the saved choice off while the session keeps a cluster on ends its
+// sign-in at once but not its port-forwards, which go on as for a cluster kept watching;
+// without a choice for the session they end.
+#[tokio::test]
+async fn a_saved_off_under_a_session_on_keeps_its_forwards() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    manager.sync_forwards();
+    connect(&mut manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    save(&mut manager, "other", true).await;
+    session_on(&mut manager, "other");
+    let grant = manager.bound_forward_for_tests("other", 8080);
+    let revocations = manager.kept_grants().revocations("other");
+
+    let forwards = manager.forward_signals();
+    manager.kept_grants().saved_off(&forwards, "other");
+    assert_eq!(manager.kept_grants().revocations("other"), revocations + 1);
+    save(&mut manager, "other", false).await;
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept for the session");
+
+    session(&mut manager, "other", SessionKeepWatching::UseSaved);
+    manager.active = Some("other".to_owned());
+    manager.sync_roles();
+    let grant = manager.bound_forward_for_tests("other", 8081);
+    manager.kept_grants().saved_off(&forwards, "other");
+    assert!(grant.ended.borrow().is_some(), "no choice for the session");
+}
+
+// covers UP-139: a consent is never held for a cluster the session turned off, even for a
+// saved on written with it.
+#[tokio::test]
+async fn no_consent_is_held_for_a_cluster_off_for_the_session() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    session(&mut manager, "dev", SessionKeepWatching::Off);
+    let shown = manager.keep_watching_views()["dev"]
+        .shown_sign_in
+        .expect("a plugin definition");
+    let consent = manager.seal_shown_plugin("dev", shown).unwrap();
+    let server = manager.cluster("dev").unwrap().info.grant_server().unwrap();
+    let entry = WatchedCluster {
+        context: "dev".into(),
+        server,
+    };
+    let revocations = manager.kept_grants().revocations("dev");
+    manager
+        .save_watched("dev".into(), entry, Some((consent, revocations)))
+        .await;
+    sync(&mut manager);
+    assert!(manager.settings.watched_cluster("dev").is_some(), "saved");
+    assert!(!manager.keep.consents.contains_key("dev"));
+    assert!(manager.keep.grants.live().consents.is_empty());
+}
+
+// covers UP-139: a consent is used only on the route it was given on: a saved entry written
+// again for another route, before a sync voids it, does not carry it over.
+#[tokio::test]
+async fn a_consent_is_bound_to_the_route_it_was_given_on() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    assert!(manager.member_consent("dev").is_some());
+    let at = manager
+        .clusters
+        .iter()
+        .position(|slot| slot.info.name == "dev")
+        .unwrap();
+    manager.clusters[at].info.proxy_url = Some("http://proxy.example:3128".to_owned());
+    let definition = manager.cluster("dev").unwrap().fingerprint;
+    manager
+        .set_keep_watching("dev".to_owned(), definition)
+        .await;
+    assert!(manager.keep.consents.contains_key("dev"), "not voided yet");
+    assert!(manager.member_consent("dev").is_none(), "another route");
 }

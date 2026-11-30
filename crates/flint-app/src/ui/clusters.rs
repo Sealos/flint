@@ -403,6 +403,20 @@ impl ClustersModel {
         self.send(Command::DisconnectCluster(cluster));
     }
 
+    /// Saves `writes` from the Settings view ([`CoreHandle::write_settings`]). Keep watching
+    /// turned off drops that cluster's background sign-in click still awaiting its offer.
+    pub(in crate::ui) fn write_settings(
+        &mut self,
+        writes: Vec<flint_core::settings::SettingsWrite>,
+    ) -> impl std::future::Future<Output = Result<Arc<Settings>, String>> + Send + 'static {
+        for write in &writes {
+            if let flint_core::settings::SettingsWrite::KeepWatching { context, on: None } = write {
+                self.sign_in_asks.off(context);
+            }
+        }
+        self.core.write_settings(writes)
+    }
+
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
     /// definition `shown`, or off (`None`), which takes effect at once.
     pub fn turn_background_sign_in(
@@ -421,7 +435,8 @@ impl ClustersModel {
             return;
         }
         let ask = self.sign_in_asks.ask(&cluster);
-        let offer = self.core.offer_keep_watching(&cluster, shown);
+        let origin = super::keep_watching::approval_origin(self.keep_watching.get(&cluster));
+        let offer = self.core.offer_keep_watching_for(&cluster, shown, origin);
         cx.spawn(async move |this, cx| {
             let offer = offer.await;
             let _ = this.update(cx, |model, cx| {

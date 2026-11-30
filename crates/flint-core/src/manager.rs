@@ -903,9 +903,12 @@ impl ClusterManager {
             Request::OfferKeepWatching {
                 cluster,
                 shown,
+                origin,
+                revocations,
                 reply,
             } => {
-                let _ = reply.send(self.offer_keep_watching(&cluster, shown));
+                let offer = self.offer_keep_watching_at(&cluster, shown, origin, revocations);
+                let _ = reply.send(offer);
             }
             Request::OfferSettingsSignIn {
                 cluster,

@@ -439,7 +439,8 @@ impl Workspace {
         // gives with the write, so a Save answered late loses nothing.
         let sent =
             self.signed_keep_watching(SettingsDraft::confirmed(&writes, confirmed.as_ref()), cx);
-        let reply = self.model.read(cx).core().write_settings(sent);
+        // An Off drops a background sign-in click still awaiting its offer, as the toggle's does.
+        let reply = self.model.update(cx, |model, _| model.write_settings(sent));
         let written = writes.clone();
         let answer = cx.spawn_in(window, async move |this, cx| {
             let result = reply.await;
