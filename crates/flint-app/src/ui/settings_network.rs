@@ -355,6 +355,8 @@ pub struct NetworkFields {
     pub progress: Option<Progress>,
     /// The setting applied, until the file holds it: then the fields show it, masked.
     pub applied: Option<ProxySetting>,
+    /// Quit or close goes on while an Apply is unanswered: the person chose to.
+    pub leave_anyway: bool,
     /// The Apply under way, or the wait for its report.
     pub task: Option<Task<()>>,
 }
@@ -385,7 +387,18 @@ impl NetworkFields {
     /// Whether the fields hold text no Apply has taken: what an Apply already confirmed is on its
     /// way to the file, so only text typed after it counts.
     pub fn is_unapplied(&self) -> bool {
-        self.is_typed() && (!self.applying() || self.typed_while_applying)
+        self.is_typed() && (self.typed_while_applying || !self.apply_taken())
+    }
+
+    /// Whether an Apply was confirmed and the file does not hold its proxy yet.
+    fn apply_taken(&self) -> bool {
+        self.applying() || self.applied.is_some()
+    }
+
+    /// Whether leaving now may lose an Apply: the core has not answered, and the person has not
+    /// chosen to leave anyway.
+    pub fn leaving_loses_apply(&self) -> bool {
+        self.applying() && !self.leave_anyway
     }
 
     /// Whether an Apply waits for the core's answer.

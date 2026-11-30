@@ -133,8 +133,20 @@ impl Workspace {
 
     /// Marks an Apply as sent and not answered, as a slow core leaves it.
     #[cfg(test)]
-    pub(in crate::ui) fn set_network_applying(&mut self) {
-        self.settings_page.network.progress = Some(Progress::Applying);
+    pub(in crate::ui) fn set_network_applying(&mut self, cx: &App) {
+        let applied = self.proxy_to_apply(cx);
+        let network = &mut self.settings_page.network;
+        network.applied = applied;
+        network.progress = Some(Progress::Applying);
+    }
+
+    /// Marks the Apply as answered, saved and reconnecting, before the fields follow the file.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_network_reconnecting(&mut self) {
+        self.settings_page.network.progress = Some(Progress::Reconnecting {
+            waiting: Vec::new(),
+            forwards: 0,
+        });
     }
 
     /// Marks the fields as typed in after the Apply under way.
@@ -197,6 +209,8 @@ impl Workspace {
             network.focused(window, cx)
         };
         let typed = network.typed.clone();
+        // The proxy being applied is what the fields show until the file holds it.
+        let saved = network.applied.clone().unwrap_or(saved);
         let stale: Vec<_> = network
             .inputs
             .iter()
@@ -266,7 +280,14 @@ impl Workspace {
 
     pub(super) fn revert_network_fields(&mut self) {
         let network = &mut self.settings_page.network;
-        if !network.applying() {
+        if network.applying() {
+            // The Apply goes on: only what was typed after it is dropped, and the fields show
+            // the proxy being applied again.
+            if std::mem::take(&mut network.typed_while_applying) {
+                network.typed.clear();
+                network.resync = true;
+            }
+        } else {
             network.typed.clear();
             network.resync = true;
         }
@@ -324,6 +345,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let applying = setting.clone();
         let reply = self
             .model
             .read(cx)
@@ -340,6 +362,7 @@ impl Workspace {
                         let changed = why.contains(PROXY_CHANGED_SINCE_REVIEW);
                         let network = &mut ws.settings_page.network;
                         network.progress = Some(Progress::Failed(why));
+                        network.applied = None;
                         if changed && !std::mem::take(&mut network.typed_while_applying) {
                             ws.revert_network_fields();
                         }
@@ -376,6 +399,8 @@ impl Workspace {
         });
         let network = &mut self.settings_page.network;
         network.typed_while_applying = false;
+        network.applied = Some(applying);
+        network.leave_anyway = false;
         network.progress = Some(Progress::Applying);
         network.task = Some(task);
         cx.notify();

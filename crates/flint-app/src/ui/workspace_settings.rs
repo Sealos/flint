@@ -618,7 +618,9 @@ impl Workspace {
     /// Whether closing the app or window would lose something typed in Settings: the draft (see
     /// [`Self::has_settings_draft`]) or proxy text not applied.
     pub(in crate::ui) fn has_unsaved_settings(&self, cx: &App) -> bool {
-        self.has_settings_draft(cx) || self.settings_page.network.is_unapplied()
+        self.has_settings_draft(cx)
+            || self.settings_page.network.is_unapplied()
+            || self.settings_page.network.leaving_loses_apply()
     }
 
     /// Asks Save / Discard / Cancel about unsaved settings, if there are any; Save (once
@@ -658,6 +660,30 @@ impl Workspace {
         let invalid = self.settings_invalid(cx);
         let rejected = self.settings_page.draft.has_rejected();
         let workspace = cx.weak_entity();
+        if !self.has_settings_draft(cx) && !self.settings_page.network.is_unapplied() {
+            // Only an Apply in flight is left: the core writes settings.toml when it answers,
+            // and quitting first may end Flint before that.
+            let (leave, ok) = match ending {
+                "Quitting" => ("Quitting", "Quit Anyway"),
+                _ => ("Closing the window", "Close Anyway"),
+            };
+            let text = DialogText {
+                title: "Proxy still applying".into(),
+                text: format!("Flint is still applying the proxy. {leave} now may not save it."),
+                ok: ok.into(),
+                cancel: "Cancel".into(),
+                id: "settings-apply-description",
+                default_cancel: true,
+            };
+            confirm::open(window, cx, text, move |window, cx| {
+                let then = then.clone();
+                let _ = workspace.update(cx, |ws, _| {
+                    ws.settings_page.network.leave_anyway = true;
+                });
+                then(window, cx);
+            });
+            return true;
+        }
         if self.settings_page.network.is_unapplied() {
             // Save cannot apply a proxy (Apply asks first and reconnects the clusters), so the
             // question can only drop what was typed.
