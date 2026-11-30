@@ -1112,10 +1112,14 @@ const ENVIRONMENT_CHILD: &str = "FLINT_TEST_ENVIRONMENT_PROXY_CHILD";
 fn run_environment_child(child: &str, no_proxy: Option<&str>) -> Vec<String> {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (proxy, heads) = runtime.block_on(forwarding_proxy());
+    // Found (or built) here, before any proxy is set: a build in the child would send cargo's
+    // own traffic through the fixture proxy.
+    let mcp_bin = flint_e2e::binaries::mcp().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([child, "--exact", "--nocapture"])
         .env(ENVIRONMENT_CHILD, "1")
+        .env(flint_e2e::binaries::MCP_BIN_ENV, mcp_bin)
         .env("HTTPS_PROXY", &proxy)
         .env_remove("https_proxy")
         .env_remove("NO_PROXY")
@@ -1131,26 +1135,35 @@ fn run_environment_child(child: &str, no_proxy: Option<&str>) -> Vec<String> {
 /// Whether a `flint mcp` on `kubeconfig` that exposes context `fake` at `route` finds it
 /// reachable.
 fn mcp_reaches(kubeconfig: &std::path::Path, scratch: &Scratch, route: &str) -> bool {
+    let listed = mcp_listing(kubeconfig, scratch, route);
+    listed["clusters"][0]["reachable"] == serde_json::json!(true)
+}
+
+/// What `list_clusters` returns from a `flint mcp` on `kubeconfig` that exposes context `fake`
+/// at `route`.
+fn mcp_listing(kubeconfig: &std::path::Path, scratch: &Scratch, route: &str) -> serde_json::Value {
     std::fs::write(
         scratch.config_dir().join("settings.toml"),
         format!("[[ai_exposed_clusters]]\ncontext = \"fake\"\nserver = \"{route}\"\n"),
     )
     .unwrap();
     let mut mcp = Mcp::start(kubeconfig, &scratch.config_dir()).unwrap();
-    let listed = mcp
-        .call_json("list_clusters", serde_json::json!({}))
-        .unwrap();
-    listed["clusters"][0]["reachable"] == serde_json::json!(true)
+    mcp.call_json("list_clusters", serde_json::json!({}))
+        .unwrap()
 }
 
 /// Connects to `api` the way the core does, and reads its version.
 fn read_version(api: &FakeApiServer) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let kubeconfig = api.kubeconfig(None);
-        let context = kubeconfig.contexts[0].name.clone();
-        let client = cluster::connect(&kubeconfig, &context).await.unwrap();
-        cluster::server_version(&client).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let kubeconfig = api.kubeconfig(None);
+            let context = kubeconfig.contexts[0].name.clone();
+            let client = cluster::connect(&kubeconfig, &context).await.unwrap();
+            cluster::server_version(&client).await.unwrap();
+        })
+        .await
+        .expect("the version read stalled");
     });
     assert!(arrivals(api) > 0, "the request reached the server");
 }
@@ -1182,7 +1195,17 @@ fn environment_proxy_child() {
     let kubeconfig = scratch.path().join("kubeconfig");
     write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
     // The exposure holds only for the route through the proxy.
-    assert!(!mcp_reaches(&kubeconfig, &scratch, &api.url()));
+    let refused = mcp_listing(&kubeconfig, &scratch, &api.url());
+    assert_ne!(
+        refused["clusters"][0]["reachable"],
+        serde_json::json!(true),
+        "{refused}"
+    );
+    let shown = refused.to_string();
+    assert!(
+        !shown.contains("fake") && !shown.contains(&api.url()),
+        "the refused route revealed the cluster: {shown}"
+    );
     let route = format!("{} via {proxy}", api.url());
     assert!(mcp_reaches(&kubeconfig, &scratch, &route));
 }
@@ -1263,9 +1286,10 @@ async fn assert_refused_as_protected(core: &core_support::Core, api: &FakeApiSer
     assert_eq!(writes(api), 0, "a write request reached the server");
 }
 
-/// The requests other than reads the server received, dry runs included.
+/// The requests other than reads that reached the server, dry runs and requests it has not
+/// answered yet included.
 fn writes(api: &FakeApiServer) -> usize {
-    api.requests()
+    api.arrivals()
         .iter()
         .filter(|r| r.method != http::Method::GET)
         .count()
@@ -1295,10 +1319,36 @@ async fn a_loopback_server_behind_a_proxy_url_refuses_writes() {
     assert_refused_as_protected(&core, &api).await;
 }
 
+/// Set for the child process of the stale write test.
+const STALE_WRITE_CHILD: &str = "FLINT_TEST_STALE_WRITE_CHILD";
+
 // covers UP-54, UP-125: a write reviewed on one route is not run once the context's proxy
 // changed, even with the new route unlocked: another proxy is another definition.
+#[test]
+fn a_write_reviewed_before_a_proxy_change_is_refused() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["stale_write_child", "--exact", "--nocapture"])
+        .env(STALE_WRITE_CHILD, "1")
+        // No environment proxy: the only proxy is the one the kubeconfig names.
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("KUBECONFIG", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_reviewed_before_a_proxy_change_is_refused() {
+async fn stale_write_child() {
+    if std::env::var_os(STALE_WRITE_CHILD).is_none() {
+        return;
+    }
     let api = editable_server().await;
     let (proxy, _) = fake_proxy(api.addr()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1341,8 +1391,20 @@ async fn a_write_reviewed_before_a_proxy_change_is_refused() {
         }
     }
     let reviewed = writes(&api);
-    let result = core.handle.run_write(review.into_intent()).await;
+    // A panic in the write task is not a refusal: join it apart from the result.
+    let handle = core.handle.clone();
+    let result = tokio::spawn(async move { handle.run_write(review.into_intent()).await })
+        .await
+        .expect("the write task panicked");
 
-    assert!(matches!(result, Err(WriteError::Refused(_))), "{result:?}");
+    assert!(
+        matches!(
+            result,
+            Err(WriteError::Refused(
+                WriteRefusal::Stale { .. } | WriteRefusal::Moved { .. }
+            ))
+        ),
+        "{result:?}"
+    );
     assert_eq!(writes(&api), reviewed, "the write reached the server");
 }

@@ -820,6 +820,8 @@ Deferred until cluster sets are scheduled (#199).
 - A client through a proxy keeps the read-only rule and the write gate of every other client. Trust, unlocks and AI
   exposure hold for the route they were given on, so another proxy is another definition: a write reviewed before the
   proxy changed is refused.
+  A port forward on the same definition and server survives the change (`manager/forwards.rs`,
+  `same_definition_on_any_route`).
 - A `socks5://` proxy gets the server's address, a `socks5h://` proxy its name. Helm releases are not read through a
   SOCKS proxy.
 - With a `settings.toml` that can't be read, a cluster without its own `proxy-url` is refused, and the settings error
