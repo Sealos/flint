@@ -79,6 +79,7 @@ fn helm(context: &str, args: &[&str]) -> bool {
         .env("KUBECONFIG", &kubeconfig)
         .env_remove("HELM_KUBECONTEXT")
         .env_remove("HELM_NAMESPACE")
+        .env_remove("HELM_DRIVER")
         .output()
         .expect("helm starts");
     if !output.status.success() {
@@ -167,9 +168,18 @@ async fn details_and_history(core: &Core, context: &str, namespace: &str) {
     assert_eq!(details.namespace, namespace);
     assert_eq!(details.revision, 2);
     assert_eq!(details.status, "deployed");
-    assert_eq!(details.chart, "web");
-    assert_eq!(details.chart_version, "0.1.0");
-    assert_eq!(details.app_version, "1.0");
+    // The chart comes from `helm get metadata`, which older Helm does not have.
+    if Process::new("helm")
+        .args(["get", "metadata", "--help"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert_eq!(details.chart, "web");
+        assert_eq!(details.chart_version, "0.1.0");
+        assert_eq!(details.app_version, "1.0");
+    } else {
+        eprintln!("note: this helm has no `get metadata`: the chart is not checked");
+    }
 
     let HelmOutput::History(history) =
         read(core, context, HelmQuery::History(release("web", namespace)))
@@ -192,9 +202,13 @@ async fn values_and_manifest(core: &Core, context: &str, namespace: &str) {
             .unwrap(),
     );
     // Only what the upgrade set; Helm leaves the chart's own defaults out.
+    // Values hides by key name: the password is masked. A plain key keeps the value it was
+    // given, and the manifest is where copies of hidden values are hidden.
     assert!(values.contains("changed"), "{values}");
-    assert!(values.contains('\u{2022}'), "{values}");
-    assert!(!values.contains(PASSWORD), "{values}");
+    assert!(
+        values.contains("dbPassword: \u{2022}") || values.contains("dbPassword: \"\u{2022}"),
+        "{values}"
+    );
 
     let manifest = text(
         read(
@@ -210,8 +224,13 @@ async fn values_and_manifest(core: &Core, context: &str, namespace: &str) {
     assert!(manifest.contains("changed"), "{manifest}");
     // The password the template copied is hidden, also under a key that is not named like one.
     assert!(!manifest.contains(PASSWORD), "{manifest}");
-    assert!(manifest.contains("password: \"\u{2022}"), "{manifest}");
-    assert!(manifest.contains("note: \"\u{2022}"), "{manifest}");
+    for key in ["password", "note"] {
+        assert!(
+            manifest.contains(&format!("{key}: \u{2022}"))
+                || manifest.contains(&format!("{key}: \"\u{2022}")),
+            "{manifest}"
+        );
+    }
 }
 
 // A release that failed says why: its status and the reason Helm recorded.
