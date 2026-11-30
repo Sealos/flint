@@ -10,6 +10,7 @@ use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
+use super::closing::Quits;
 use super::settings_keep_watching::DECLINED;
 use super::support_tests::{
     Servers, TestWorkspace, WAIT, alpha_and_beta, kubeconfig_yaml, open_workspace_with,
@@ -115,7 +116,7 @@ fn alpha_watched(server: &str) -> String {
     format!("[[watched_clusters]]\ncontext = \"kind-alpha\"\nserver = \"{server}\"\n")
 }
 
-// covers UP-137: the column shows the saved value, an edit waits in the draft, and Save writes
+// covers UP-138: the column shows the saved value, an edit waits in the draft, and Save writes
 // it, per context and server; turning one off saves its removal.
 #[gpui_kit::test]
 async fn the_keep_watching_column_shows_edits_and_saves(cx: &mut TestAppContext) {
@@ -175,7 +176,7 @@ async fn the_keep_watching_column_shows_edits_and_saves(cx: &mut TestAppContext)
     assert!(t.settings_toml().contains("kind-beta"));
 }
 
-// covers UP-137: Revert drops a Keep watching edit, and Reset leaves Keep watching as it is.
+// covers UP-138: Revert drops a Keep watching edit, and Reset leaves Keep watching as it is.
 #[gpui_kit::test]
 async fn revert_drops_a_keep_watching_edit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -201,7 +202,7 @@ async fn revert_drops_a_keep_watching_edit(cx: &mut TestAppContext) {
     );
 }
 
-// covers UP-137: a Save that would pass the cap is refused whole, with the toggle's words, and
+// covers UP-138: a Save that would pass the cap is refused whole, with the toggle's words, and
 // the edit stays in the draft.
 #[gpui_kit::test]
 async fn a_save_past_the_cap_is_refused(cx: &mut TestAppContext) {
@@ -231,7 +232,7 @@ async fn a_save_past_the_cap_is_refused(cx: &mut TestAppContext) {
     assert_eq!(t.settings_toml(), before, "nothing of the save is written");
 }
 
-// covers UP-137: a cluster whose sign-in runs a command shows the background sign-in switch
+// covers UP-138: a cluster whose sign-in runs a command shows the background sign-in switch
 // when turned on, and a Save without it leaves the cluster off and says why. Nothing runs.
 #[gpui_kit::test]
 async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
@@ -279,28 +280,222 @@ async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
     assert!(!state(cx, &t).settings.dirty);
 }
 
-// covers UP-137: with its switch on, a Save keeps the cluster watched and hands the consent to
-// the core as the overview's switch does. Builds with the automation channel refuse that click.
-#[cfg(not(feature = "automation"))]
+/// Seeds `cluster`'s background sign-in switch with the core's offer over the definition its
+/// view shows, as its click would, and waits for it. Builds with the automation channel refuse
+/// that click, so this seeds it directly and the consent path runs in both.
+async fn switch_on(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+    let model = t.model.clone();
+    let shown = model.read_with(cx, |m, _| {
+        m.keep_watching(cluster).and_then(|view| view.shown_sign_in)
+    });
+    let shown = shown.expect("a sign-in command");
+    t.workspace.update(cx, |ws, cx| {
+        ws.seed_settings_sign_in(cluster, shown, cx);
+    });
+    let (workspace, name) = (t.workspace.clone(), cluster.to_owned());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.settings_sign_in_held(&name) || ws.settings_keep_watching_note(&name).is_some()
+    })
+    .await;
+    let workspace = t.workspace.clone();
+    let note = workspace.read_with(cx, |ws, _| ws.settings_keep_watching_note(cluster));
+    assert_eq!(note, None, "the core offered no sign-in");
+}
+
+/// Waits for `cluster`'s background sign-in, as the core reports it, to be `sign_in`.
+async fn wait_for_sign_in(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+    sign_in: BackgroundSignIn,
+) {
+    let (model, name) = (t.model.clone(), cluster.to_owned());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .keep_watching(&name)
+            .is_some_and(|view| view.sign_in == sign_in)
+    })
+    .await;
+}
+
+// covers UP-138: with its switch on, a Save keeps the cluster watched and the core gives the
+// consent with that write. Once given, the row asks no more, and a later Save keeps it.
 #[gpui_kit::test]
 async fn a_sign_in_command_with_consent_is_watched(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_overrides(cx, dir.path(), "", plugin_clusters).await;
     set(cx, &t, "kind-alpha", true);
-    t.click(cx, "settings-override-0-sign-in");
+    if cfg!(not(feature = "automation")) {
+        t.click(cx, "settings-override-0-sign-in");
+    }
+    switch_on(cx, &t, "kind-alpha").await;
     assert_eq!(
         row(cx, &t, "kind-alpha").unwrap().sign_in_consent,
         Some(true)
     );
     t.click(cx, "settings-save");
     wait_for_file(cx, &t, |s| s.watched_cluster("kind-alpha").is_some()).await;
+    wait_for_sign_in(cx, &t, "kind-alpha", BackgroundSignIn::On).await;
+    let alpha = row(cx, &t, "kind-alpha").unwrap();
+    assert_eq!(alpha.keep_watching_note, None);
+    assert!(alpha.keep_watching);
+
+    // Already consented: no switch, and a Save of something else leaves it as it is.
+    assert_eq!(alpha.sign_in_consent, None);
+    assert!(t.find(cx, "settings-override-0-sign-in").is_none());
+    t.dispatch(
+        cx,
+        "settings::EditDesktopNotifications",
+        json!({ "enabled": true }),
+    )
+    .unwrap();
+    t.click(cx, "settings-save");
+    wait_for_file(cx, &t, |s| s.desktop_notifications).await;
+    wait_for_sign_in(cx, &t, "kind-alpha", BackgroundSignIn::On).await;
+    assert!(row(cx, &t, "kind-alpha").unwrap().keep_watching);
+}
+
+// covers UP-138: turning several on in one draft counts them all against the cap: the Save is
+// refused whole.
+#[gpui_kit::test]
+async fn turning_several_on_in_one_draft_keeps_the_cap(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let full: String = (0..MAX_WATCHED_CLUSTERS - 1)
+        .map(|i| {
+            format!(
+                "[[watched_clusters]]\ncontext = \"gone-{i:02}\"\nserver = \"https://gone-{i:02}.example\"\n"
+            )
+        })
+        .collect();
+    let t = open_overrides(cx, dir.path(), &full, alpha_and_beta).await;
+    let before = t.settings_toml();
+    set(cx, &t, "kind-alpha", true);
+    set(cx, &t, "kind-beta", true);
+    t.click(cx, "settings-save");
+    wait_for_answer(cx, &t).await;
+    let s = state(cx, &t).settings;
+    let note = s.note.unwrap_or_default();
+    assert!(note.contains(&too_many_watched()), "{note}");
+    assert_eq!(t.settings_toml(), before);
+
+    // One of them alone fits.
+    set(cx, &t, "kind-beta", false);
+    t.click(cx, "settings-save");
+    wait_for_file(cx, &t, |s| s.watched_cluster("kind-alpha").is_some()).await;
+    assert!(!t.settings_toml().contains("kind-beta"));
+}
+
+// covers UP-138: turning one on for a cluster with no row gives it a row, as Add override does.
+#[gpui_kit::test]
+async fn turning_one_on_without_a_row_adds_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(cx, dir.path(), "", alpha_and_beta).await;
+    assert!(row(cx, &t, "kind-beta").is_none());
+    set(cx, &t, "kind-beta", true);
+    assert!(row(cx, &t, "kind-beta").unwrap().keep_watching);
+    t.click(cx, "settings-save");
+    wait_for_file(cx, &t, |s| s.watched_cluster("kind-beta").is_some()).await;
+    assert!(row(cx, &t, "kind-beta").unwrap().keep_watching);
+}
+
+// covers UP-138: an entry saved for the server a context pointed to before shows Off, and
+// turning it on binds it to the server it points to now.
+#[gpui_kit::test]
+async fn a_repointed_context_shows_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(
+        cx,
+        dir.path(),
+        &alpha_watched("https://elsewhere.example"),
+        alpha_and_beta,
+    )
+    .await;
+    let alpha = row(cx, &t, "kind-alpha").expect("its entry keeps a row");
+    assert!(!alpha.keep_watching);
+    assert_eq!(
+        t.label(cx, "settings-override-0-keep-watching").as_deref(),
+        Some("Keep watching kind-alpha: Off")
+    );
+    t.click(cx, "settings-override-0-keep-watching");
+    t.click(cx, "settings-save");
+    let silent = t.server.clone();
+    wait_for_file(cx, &t, move |s| {
+        s.watched_cluster("kind-alpha")
+            .is_some_and(|entry| entry.server == silent)
+    })
+    .await;
+}
+
+// covers UP-138: a cluster the core can't watch now (here disconnected) can't be turned on, by
+// a click, the keyboard or an action.
+#[gpui_kit::test]
+async fn a_cluster_that_cannot_be_watched_cannot_be_turned_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(cx, dir.path(), "", alpha_and_beta).await;
+    t.dispatch(
+        cx,
+        "settings::AddClusterOverride",
+        json!({ "cluster": "kind-alpha" }),
+    )
+    .unwrap();
+    t.model
+        .update(cx, |model, _| model.disconnect("kind-alpha".to_owned()));
     let model = t.model.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         model
             .read(cx)
             .keep_watching("kind-alpha")
-            .is_some_and(|view| view.sign_in == BackgroundSignIn::On)
+            .is_some_and(|view| view.refusal.is_some())
     })
     .await;
-    assert_eq!(row(cx, &t, "kind-alpha").unwrap().keep_watching_note, None);
+    assert!(
+        t.dispatch(
+            cx,
+            "settings::EditClusterKeepWatching",
+            json!({ "cluster": "kind-alpha", "enabled": true }),
+        )
+        .is_err()
+    );
+    t.click(cx, "settings-override-0-keep-watching");
+    assert!(!row(cx, &t, "kind-alpha").unwrap().keep_watching);
+    let keep = Some("settings-override-0-keep-watching");
+    for _ in 0..60 {
+        if state(cx, &t).settings.cursor.as_deref() == keep {
+            break;
+        }
+        t.press(cx, "tab");
+    }
+    assert_eq!(state(cx, &t).settings.cursor.as_deref(), keep);
+    t.press(cx, "enter");
+    assert!(!row(cx, &t, "kind-alpha").unwrap().keep_watching);
+    assert!(!state(cx, &t).settings.dirty);
+}
+
+// covers UP-138: quitting, Save with every cluster it turns on declined neither quits nor closes
+// Settings, so the row can say why.
+#[gpui_kit::test]
+async fn save_and_quit_with_all_declined_stays_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(cx, dir.path(), "", plugin_clusters).await;
+    set(cx, &t, "kind-alpha", true);
+    t.press_key_of(cx, "flint::Quit");
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        super::confirm::any_open(window, cx)
+    })
+    .await;
+    let dialog = state(cx, &t).dialog.expect("a dialog is open");
+    assert_eq!(dialog.title, "Save your settings?");
+    t.click(cx, "ok");
+    t.wait_for_no_confirmation(cx).await;
+    assert_eq!(
+        cx.update(|cx| cx.try_global::<Quits>().map_or(0, |q| q.0)),
+        0,
+        "not quit"
+    );
+    assert!(state(cx, &t).settings.open, "Settings stays open");
+    let alpha = row(cx, &t, "kind-alpha").unwrap();
+    assert_eq!(alpha.keep_watching_note.as_deref(), Some(DECLINED));
+    assert!(!t.settings_toml().contains("watched_clusters"));
 }

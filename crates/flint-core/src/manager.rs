@@ -897,6 +897,13 @@ impl ClusterManager {
             } => {
                 let _ = reply.send(self.offer_keep_watching(&cluster, shown));
             }
+            Request::OfferSettingsSignIn {
+                cluster,
+                shown,
+                reply,
+            } => {
+                let _ = reply.send(self.offer_settings_sign_in(&cluster, shown));
+            }
             // Requests are handled without waiting: the reload runs as an internal message.
             Request::ReloadKubeconfig { reply } => {
                 let _ = self.internal_tx.send(Internal::ReloadKubeconfig { reply });
@@ -1673,11 +1680,15 @@ impl ClusterManager {
                         settings::SettingsWrite::ProtectLocalClusters { on: false, .. }
                     )
                 });
-                // Keep watching turned on is checked as the overview's toggle checks it.
-                if let Err(why) = self.check_keep_watching_writes(&writes) {
-                    let _ = reply.send(Err(why));
-                    return;
-                }
+                // Keep watching turned on is checked as the overview's toggle checks it, and the
+                // consent a row's switch gave is checked again against what runs now.
+                let consents = match self.check_keep_watching_writes(&writes).await {
+                    Ok(consents) => consents,
+                    Err(why) => {
+                        let _ = reply.send(Err(why));
+                        return;
+                    }
+                };
                 self.writing_keep_watching(&writes);
                 let kept = writes.clone();
                 // One save for all of them: never some written without the others, and the
@@ -1687,7 +1698,7 @@ impl ClusterManager {
                         settings::SettingsWrite::write_all(dir, &writes)
                     })
                     .await;
-                self.wrote_keep_watching(&kept);
+                self.wrote_keep_watching(&kept, consents, result.is_ok());
                 // Turning protection off refused, perhaps over a file changed since it was
                 // confirmed: read it now, so the confirmation asked again is over the file as is.
                 if unprotect && result.is_err() {

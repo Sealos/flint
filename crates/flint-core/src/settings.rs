@@ -4181,7 +4181,7 @@ mod tests {
         );
     }
 
-    // covers UP-137: Settings saves keep watching per context and server, reloads it, and a
+    // covers UP-138: Settings saves keep watching per context and server, reloads it, and a
     // save past the cap is refused whole.
     #[test]
     fn keep_watching_is_saved_reloaded_and_capped() {
@@ -4191,6 +4191,7 @@ mod tests {
             on: Some(KeepWatchingOn {
                 server: format!("https://{context}.example"),
                 definition: 1,
+                sign_in: None,
             }),
         };
         let off = |context: &str| SettingsWrite::KeepWatching {
@@ -4227,6 +4228,7 @@ mod tests {
             on: Some(KeepWatchingOn {
                 server: "https://elsewhere.example".into(),
                 definition: 2,
+                sign_in: None,
             }),
         };
         assert!(!moved.holds_in(&reloaded));

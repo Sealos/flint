@@ -994,18 +994,25 @@ Deferred until cluster sets are scheduled (#199).
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
 
-### UP-137 Keep clusters watched from Settings
+### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.
 - **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
   cluster kept watched has a row. There is no global default: a cluster without a row is off. Changing it waits in
-  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is.
+  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is. A
+  context saved for a server it no longer points to shows Off until turned on again.
+- A cluster the overview's toggle could not turn on now (disconnected, an unreadable kubeconfig, no server) can't be
+  turned on here either, by click, keyboard or action; turning one off always can, and ends what runs under its
+  background sign-in at once, as the toggle does.
 - A Save that would keep more than 32 clusters watched is refused whole, with the same message as the toggle. A
-  cluster whose definition changed since it was turned on is refused too.
+  cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
+  the kubeconfig files at once.
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
-  naming the command. Only a click on it gives consent, which is never saved. Saving without it leaves the cluster
-  off and the row says why; with it, the cluster is saved on and the consent applies to the definition the switch
-  showed.
-- Tests: unit (`settings.rs`, `manager/keep_watching_settings_tests.rs`), ui (`ui/settings_keep_watching_tests.rs`).
+  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
+  entry, or not at all. A program replaced since refuses the Save. Saving without it leaves the cluster off, the row
+  says why, and Settings stays open, a Save and close or quit included.
+- Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
+  (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 
 ## M6: Install
 
