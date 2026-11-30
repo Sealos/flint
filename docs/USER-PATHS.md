@@ -952,10 +952,11 @@ Deferred until cluster sets are scheduled (#199).
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
   changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
-  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
-  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
-  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
+  conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
+  and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting
+  one back) shows a warning, not "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
   action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
   Resume on one that is not paused or held.
 - **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
@@ -975,16 +976,20 @@ Deferred until cluster sets are scheduled (#199).
   the range saved first. Resume's confirmation shows both the saved range and the current one. While the range is the
   one the hold set, Resume restores the saved range and removes the annotation; if `minReplicas` or `maxReplicas`
   changed during the hold, it keeps the current range and only removes the annotation. The server dry-runs the change
-  at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range
-  or saved hold changed since the review, or any change between that read and the write, is a conflict that opens a new
-  review, and nothing is overwritten or retried. A protected cluster, a kubeconfig that can't be read or a refused
-  permission disables or refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled
-  on an HPA that is not held. An HPA has no Pause.
+  at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range,
+  saved hold or `scaleTargetRef` other than the reviewed one (a saved hold removed since included), or any change
+  between that read and the write, is a conflict that opens a new review, and nothing is overwritten or retried. A
+  cluster that does not keep the range or the saved hold as sent shows a warning, not "Held". The confirmation says the
+  target moves to the count when the autoscaler next acts, and that a target scaled to 0 stays at 0, as Kubernetes keeps
+  the autoscaler off then. A protected cluster, a kubeconfig that can't be read or a refused permission disables or
+  refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled on an HPA that is not
+  held. An HPA has no Pause.
 - **Saved hold.** The annotation is read strictly, as server data: exactly a minimum, a maximum and the held count, each
-  a count Kubernetes keeps, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
-  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML.
-- **KEDA.** An HPA a KEDA ScaledObject owns, or names by KEDA's label, offers neither action: KEDA writes its range
-  back, so hold the ScaledObject instead (UP-134).
+  a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
+  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML. A
+  hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
+- **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
+  writes its range back, so hold the ScaledObject instead (UP-134).
 - A held HPA's minimum equals its maximum, so it is never reported as at its maximum (UP-133).
 - The actions are for one object on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,

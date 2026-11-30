@@ -149,9 +149,18 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
 /// annotation it writes. A resume says both the saved range and the current one, and which it
 /// keeps.
 fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold>) -> Vec<String> {
+    // The HPA moves its target to the count, unless the target is scaled to 0: Kubernetes keeps
+    // an HPA off while its target has no replicas, so the hold does not start it.
+    let target = |replicas: u32| {
+        format!(
+            "Its target moves to {replicas} replicas when the autoscaler next acts. A target \
+             scaled to 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up."
+        )
+    };
     match (change, saved) {
         (HoldChange::Hold { replicas }, None) => vec![
             format!("Sets minReplicas and maxReplicas to {replicas}, so it stops scaling."),
+            target(replicas),
             format!(
                 "Saves its range now, {}, in {HPA_HELD} for Resume.",
                 range_text(now)
@@ -159,6 +168,7 @@ fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold
         ],
         (HoldChange::Hold { replicas }, Some(saved)) => vec![
             format!("Sets minReplicas and maxReplicas to {replicas}, so it stays stopped."),
+            target(replicas),
             format!(
                 "Keeps the range saved by the first hold, {}, in {HPA_HELD} for Resume.",
                 range_text(saved.range)
@@ -992,29 +1002,31 @@ mod tests {
         assert_eq!(
             lines(hold, range(2, 10), None),
             [
-                "Now: scaling between 2 and 10 replicas.",
+                "Now: scaling from 2 to 10 replicas.",
                 "Sets minReplicas and maxReplicas to 3, so it stops scaling.",
-                "Saves its range now, 2 and 10 replicas, in flint.dev/held-replicas for Resume.",
+                "Its target moves to 3 replicas when the autoscaler next acts. A target scaled to \
+                 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up.",
+                "Saves its range now, 2 to 10 replicas, in flint.dev/held-replicas for Resume.",
             ]
         );
         let again = lines(HoldChange::Hold { replicas: 5 }, range(3, 3), saved).join("\n");
         assert!(
-            again.contains("Keeps the range saved by the first hold, 2 and 10 replicas"),
+            again.contains("Keeps the range saved by the first hold, 2 to 10 replicas"),
             "{again}"
         );
         assert_eq!(
             lines(HoldChange::Resume, range(3, 3), saved)[1..],
             [
-                "Saved before the hold: 2 and 10 replicas.",
-                "Current: 3 and 3 replicas.",
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 3 to 3 replicas.",
                 "Restores minReplicas 2 and maxReplicas 10, and removes flint.dev/held-replicas.",
             ]
         );
         assert_eq!(
             lines(HoldChange::Resume, range(1, 4), saved)[1..],
             [
-                "Saved before the hold: 2 and 10 replicas.",
-                "Current: 1 and 4 replicas.",
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 1 to 4 replicas.",
                 "Its range changed during the hold: keeps the current one and only removes \
                  flint.dev/held-replicas.",
             ]

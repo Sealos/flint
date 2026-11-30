@@ -628,7 +628,8 @@ async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
         (
             1,
             5,
-            json!({"labels": {"scaledobject.keda.sh/name": "web"}}),
+            json!({"ownerReferences": [{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                                        "name": "web", "uid": "uid-scaler"}]}),
             [false; 3],
         ),
     ] {

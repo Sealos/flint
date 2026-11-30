@@ -1161,7 +1161,7 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
                 .to_owned()
         }
         HoldState::Range { now, saved: None } => {
-            format!("scaling between {}", range_text(now))
+            format!("scaling from {}", range_text(now))
         }
         HoldState::Range {
             now,
@@ -1175,7 +1175,8 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             now,
             saved: Some(saved),
         } => format!(
-            "held at {} replicas, then set to {} during the hold; {} was saved before it",
+            "held at {} replicas, but its range was changed to {} during the hold; the range \
+             before the hold was {}",
             saved.held,
             range_text(now),
             range_text(saved.range)
@@ -1188,24 +1189,43 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
     }
 }
 
-/// An HPA's range in a dialog: "2 and 10 replicas", "3 and 3 replicas".
+/// An HPA's range in a dialog: "2 to 10 replicas", "3 to 3 replicas".
 pub(in crate::ui) fn range_text(range: ReplicaRange) -> String {
-    format!("{} and {} replicas", range.min, range.max)
+    format!("{} to {} replicas", range.min, range.max)
 }
 
-fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
-    let now = state.map_or("not known yet".to_owned(), hold_state_text);
-    let does = match state {
+/// What a Hold does, for its count dialog, from the state it starts from.
+fn hold_does(state: Option<HoldState>) -> &'static str {
+    match state {
+        Some(HoldState::Range {
+            now,
+            saved: Some(saved),
+        }) if !saved.restores(now) => {
+            "Its range changed during the hold, so Resume would now only remove the saved hold. \
+             Holding again sets its minimum and maximum replicas to this count, and Resume then \
+             restores the range saved by the first hold."
+        }
         Some(HoldState::Range { saved: Some(_), .. }) => {
             "Sets its minimum and maximum replicas to this count; Resume still restores the \
              range saved by the first hold."
         }
-        Some(HoldState::Range { .. }) => {
+        Some(HoldState::Range { saved: None, .. }) => {
             "Sets its minimum and maximum replicas to this count and saves the range it has \
              now, which Resume restores."
         }
-        _ => "KEDA scales its workload to this many replicas and stops scaling it until Resume.",
-    };
+        Some(
+            HoldState::Scaling | HoldState::Paused | HoldState::Held(_) | HoldState::Unreadable,
+        ) => "KEDA scales its workload to this many replicas and stops scaling it until Resume.",
+        // Refused before the dialog opens; said plainly if it opens anyway.
+        Some(HoldState::UnreadableRange | HoldState::ScaledByKeda) | None => {
+            "The next step reviews whether it can be held."
+        }
+    }
+}
+
+fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
+    let now = state.map_or("not known yet".to_owned(), hold_state_text);
+    let does = hold_does(state);
     DialogText {
         title: format!("Hold {}", pre_review_title_name(target)),
         text: format!(
@@ -1706,27 +1726,33 @@ mod tests {
                 now: range(2, 10),
                 saved: None
             }),
-            "scaling between 2 and 10 replicas"
+            "scaling from 2 to 10 replicas"
         );
         assert_eq!(
             hold_state_text(HoldState::Range {
                 now: range(3, 3),
                 saved
             }),
-            "held at 3 replicas; Resume restores 2 and 10 replicas"
+            "held at 3 replicas; Resume restores 2 to 10 replicas"
         );
+        let changed = HoldState::Range {
+            now: range(1, 4),
+            saved,
+        };
         assert_eq!(
-            hold_state_text(HoldState::Range {
-                now: range(1, 4),
-                saved
-            }),
-            "held at 3 replicas, then set to 1 and 4 replicas during the hold; 2 and 10 \
-             replicas was saved before it"
+            hold_state_text(changed),
+            "held at 3 replicas, but its range was changed to 1 to 4 replicas during the hold; \
+             the range before the hold was 2 to 10 replicas"
         );
         assert_eq!(
             hold_state_text(HoldState::ScaledByKeda),
             "run by a KEDA ScaledObject"
         );
+        // A Hold over a range changed during the hold says Resume would only remove the saved
+        // hold now, and that holding again makes it restore the first saved range.
+        let does = super::hold_does(Some(changed));
+        assert!(does.contains("Resume would now only remove"), "{does}");
+        assert!(super::hold_does(Some(HoldState::Scaling)).starts_with("KEDA scales"));
     }
 
     // covers UP-53: the replica count is a non-negative whole number the API can hold.

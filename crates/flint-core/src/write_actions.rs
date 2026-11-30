@@ -200,6 +200,9 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
+    /// For an autoscaler's pause, hold or resume: the fields it binds to, exactly as reviewed
+    /// ([`autoscaler_hold::binding`]). Any other value of them by the run is a conflict.
+    pub(crate) pause: Option<Value>,
 }
 
 /// The `restartedAt` annotation of a workload's pod template.
@@ -253,6 +256,7 @@ impl std::fmt::Debug for ReviewedSpec {
 /// the paths its count was read at, which its write uses.
 pub(crate) async fn reviewed(
     gate: &mut impl ActionGate,
+    kind: &KindInfo,
     name: &str,
     live: &Value,
     change: &ResourceChange,
@@ -270,6 +274,12 @@ pub(crate) async fn reviewed(
         hold_spec: false,
         scale,
         restarted_at: (*change == ResourceChange::RolloutRestart).then(|| restarted_at(live)),
+        pause: match change {
+            ResourceChange::Autoscaler { change, .. } => {
+                autoscaler_hold::binding(&kind.id(), *change, live)
+            }
+            _ => None,
+        },
     })
 }
 
@@ -356,7 +366,7 @@ async fn recheck(
             .as_ref()
             .is_some_and(|at| *at != restarted_at(&live))
         || changed_before_delete
-        || pause_moved(kind, change, &live)
+        || pause_moved(kind, change, reviewed, &live)
     {
         return Err(WriteError::Conflict);
     }
@@ -376,22 +386,31 @@ async fn recheck(
     Ok(Rechecked { live, held })
 }
 
-/// Whether `live` is no longer in the state a change that binds to it was reviewed from: a pause
-/// or a hold, or an HPA's resume ([`autoscaler_hold::binds_to_state`]). A resume that finds it
-/// resumed already is told apart ([`resumed_since`]).
-fn pause_moved(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
+/// Whether `live` no longer has what an autoscaler's change was reviewed from: its scale target,
+/// and for a change that binds to its state ([`autoscaler_hold::binds_to_state`]) the exact pause
+/// annotations, saved hold and range read ([`Reviewed::pause`]), or the state they read as. A
+/// review without that binding fails closed.
+fn pause_moved(
+    kind: &KindInfo,
+    change: &ResourceChange,
+    reviewed: &Reviewed,
+    live: &Value,
+) -> bool {
     match change {
         ResourceChange::Autoscaler { change: hold, from } => {
-            autoscaler_hold::binds_to_state(&kind.id(), *hold)
-                && autoscaler_hold::state(&kind.id(), live) != Some(*from)
-                && !resumed_since(kind, change, live)
+            let bound = autoscaler_hold::binding(&kind.id(), *hold, live);
+            bound.is_none()
+                || bound != reviewed.pause
+                || (autoscaler_hold::binds_to_state(&kind.id(), *hold)
+                    && autoscaler_hold::state(&kind.id(), live) != Some(*from))
         }
         _ => false,
     }
 }
 
-/// Whether a resume finds `live` scaling already, or an HPA no longer held: resumed another way
-/// since its review, so it has nothing to write.
+/// Whether a KEDA resume finds `live` scaling already: resumed another way since its review, so it
+/// has nothing to write. An HPA's resume is bound to the saved hold it read, so a resume elsewhere
+/// is a conflict there ([`pause_moved`]).
 fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
     matches!(
         change,
@@ -399,10 +418,7 @@ fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool
             change: HoldChange::Resume,
             ..
         }
-    ) && matches!(
-        autoscaler_hold::state(&kind.id(), live),
-        Some(HoldState::Scaling | HoldState::Range { saved: None, .. })
-    )
+    ) && autoscaler_hold::state(&kind.id(), live) == Some(HoldState::Scaling)
 }
 
 /// The object `target` names, by the uid its review read.
@@ -1962,7 +1978,8 @@ mod tests {
             })
         );
         let mut keda = scaling.clone();
-        keda["metadata"]["labels"] = json!({"scaledobject.keda.sh/name": "web"});
+        keda["metadata"]["ownerReferences"] =
+            json!([{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"}]);
         let bad = hpa(3, 3, json!({HPA_HELD: "{}"}));
         for (live, proposal, why) in [
             (

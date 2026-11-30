@@ -6,7 +6,7 @@ use flint_core::write::{
     ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
 };
 use flint_core::{KindId, Settings, WriteRefusal};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb};
 use serde_json::{Value, json};
 
 #[allow(dead_code, reason = "this binary uses only the started core")]
@@ -30,6 +30,12 @@ fn record(min: u32, max: u32, held: u32) -> String {
 /// A server with one HPA from `min` to `max`, with `metadata` merged into its own.
 async fn server_with(min: u32, max: u32, metadata: Value) -> FakeApiServer {
     let server = FakeApiServer::start().await.unwrap();
+    seed(&server, min, max, metadata);
+    server
+}
+
+/// Puts the HPA of [`server_with`] on `server`.
+fn seed(server: &FakeApiServer, min: u32, max: u32, metadata: Value) {
     let mut object = json!({
         "apiVersion": "autoscaling/v2",
         "kind": "HorizontalPodAutoscaler",
@@ -51,7 +57,6 @@ async fn server_with(min: u32, max: u32, metadata: Value) -> FakeApiServer {
         object["metadata"][key] = value.clone();
     }
     server.set_object(&hpas(), object);
-    server
 }
 
 async fn start(server: &FakeApiServer) -> Core {
@@ -432,5 +437,87 @@ async fn a_failed_patch_is_sent_once() {
     assert_eq!(
         stored(&server),
         (json!(2), json!(10), json!({"team": "web"}))
+    );
+}
+
+// covers UP-135: a hold or a resume is bound to the scale target its review read: an HPA pointed
+// at another workload since is a conflict, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retargeted_hpa_is_a_conflict() {
+    for (min, max, metadata, proposal) in [
+        (2, 10, json!({}), hold(3)),
+        (
+            3,
+            3,
+            json!({"annotations": {HPA_HELD: record(2, 10, 3)}}),
+            resume(),
+        ),
+    ] {
+        let server = server_with(min, max, metadata).await;
+        let core = start(&server).await;
+        let review = core
+            .handle
+            .review_write(target(&server), proposal.clone())
+            .await
+            .unwrap();
+        let mut moved = live(&server);
+        moved["spec"]["scaleTargetRef"]["name"] = json!("payments");
+        server.set_object(&hpas(), moved);
+        let before = server.writes().len();
+        let result = core.handle.run_write(review.into_intent()).await;
+        assert_eq!(result.unwrap_err(), WriteError::Conflict, "{proposal:?}");
+        assert!(patches(&server, before).is_empty(), "{proposal:?}");
+        let (now_min, now_max, _) = stored(&server);
+        assert_eq!((now_min, now_max), (json!(min), json!(max)), "{proposal:?}");
+    }
+}
+
+// covers UP-135: a resume is bound to the saved hold it read: the annotation removed since the
+// review is a conflict, not a resume done elsewhere, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_hold_removed_since_the_review_is_a_conflict() {
+    let server = server_with(3, 3, json!({"annotations": {HPA_HELD: record(2, 10, 3)}})).await;
+    let core = start(&server).await;
+    let review = core
+        .handle
+        .review_write(target(&server), resume())
+        .await
+        .unwrap();
+    let mut removed = live(&server);
+    removed["metadata"]["annotations"] = json!({});
+    server.set_object(&hpas(), removed);
+    let before = server.writes().len();
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert!(patches(&server, before).is_empty());
+    assert_eq!(stored(&server), (json!(3), json!(3), json!({})));
+}
+
+// covers UP-135: a cluster that does not keep the saved hold sent (a mutating webhook dropping
+// it) is told as altered, not as held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_saved_hold_is_an_altered_outcome() {
+    let server = FakeApiServer::start_with(Options {
+        dropped_annotation: Some(HPA_HELD),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    seed(&server, 2, 10, json!({}));
+    let core = start(&server).await;
+    let review = core
+        .handle
+        .review_write(target(&server), hold(3))
+        .await
+        .unwrap();
+    let outcome = core.handle.run_write(review.into_intent()).await.unwrap();
+    assert!(
+        matches!(&outcome.stored, Stored::Altered(why) if why.contains("did not keep")),
+        "{:?}",
+        outcome.stored
+    );
+    assert_eq!(
+        stored(&server),
+        (json!(3), json!(3), json!({"team": "web"}))
     );
 }
