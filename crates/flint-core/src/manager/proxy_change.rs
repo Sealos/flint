@@ -167,7 +167,7 @@ impl ClusterManager {
         let outcomes: Vec<(ClusterId, Outcome)> = pending
             .waiting
             .iter()
-            .filter_map(|id| Some((id.clone(), self.proxy_outcome(id)?)))
+            .filter_map(|id| Some((id.clone(), self.reported_outcome(id)?)))
             .collect();
         let Some(pending) = &mut self.proxy_change.pending else {
             return;
@@ -240,7 +240,16 @@ impl ClusterManager {
         let _ = pending.settled.send(pending.report);
     }
 
-    /// How `id` came back from a proxy change, or None while it still may.
+    /// How the report says `id` came back. A cluster kept watching whose slot connects for a
+    /// forward in the background came back once its kept feed did, whatever that slot does.
+    fn reported_outcome(&self, id: &str) -> Option<Outcome> {
+        if self.background_slot(id) && self.kept_read_client(id).is_some() {
+            return Some(Outcome::Reconnected);
+        }
+        self.proxy_outcome(id)
+    }
+
+    /// How `id`'s connection came back from a proxy change, or None while it still may.
     pub(super) fn proxy_outcome(&self, id: &str) -> Option<Outcome> {
         let Some(slot) = self.cluster(id) else {
             return Some(Outcome::Failed(

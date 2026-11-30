@@ -5,11 +5,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::{Pending, ProxyChange};
+use crate::auth_plugin::tests::FakePlugin;
+use crate::cluster::{GatedConnection, connect_gated_with_policy};
 use crate::cluster::{SafeErrorText, ServerVersion};
+use crate::connection::member::{Member, ServerIdentity};
+use crate::connection::policy::CredentialAccess;
 use crate::connection::proxy;
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::handle::{ConnectionState, CoreConfig, ForwardReconnect, ProxyReconnectReport};
 use crate::manager::ClusterManager;
+use crate::manager::Internal;
 use crate::port_forward::{DialError, ForwardGrant, ForwardState};
 use crate::protection::SessionUnlocks;
 use crate::recheck::Pinned;
@@ -49,8 +54,13 @@ const KUBECONFIG: &str = "apiVersion: v1\nkind: Config\nclusters:\n- name: d\n  
 
 /// A manager that has read [`KUBECONFIG`], with its settings in `dir`. Nothing connects.
 async fn manager_in(dir: &Path) -> ClusterManager {
+    manager_on(dir, KUBECONFIG).await
+}
+
+/// [`manager_in`] on the kubeconfig `yaml`, which defines `dev` and `own`.
+async fn manager_on(dir: &Path, yaml: &str) -> ClusterManager {
     let path = dir.join("kubeconfig");
-    std::fs::write(&path, KUBECONFIG).unwrap();
+    std::fs::write(&path, yaml).unwrap();
     let (events, _rx) = crate::events::channel();
     let config = CoreConfig {
         config_dir: dir.to_path_buf(),
@@ -466,7 +476,7 @@ async fn child_a_forward_whose_cluster_is_not_back_ends_saying_why() {
             failure.message
         );
     }
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 2, "{report:?}");
     assert!(
         report.forwards.iter().all(|f| f
@@ -554,7 +564,7 @@ async fn child_a_forward_reconnects_on_its_port_once_its_cluster_is_back() {
     assert!(binding.connection.is(&connection), "to the new connection");
     assert!(grant.ended.borrow().is_none());
     assert!(manager.check_forward(grant.id).is_ok());
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.reconnected, ["own"]);
     assert_eq!(
         report.forwards,
@@ -606,7 +616,7 @@ async fn child_a_forward_whose_definition_changed_ends_saying_why() {
         "{}",
         failure.message
     );
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 1, "{report:?}");
     assert_eq!(report.forwards[0].ended.as_ref(), Some(&failure.message));
 }
@@ -640,7 +650,7 @@ async fn child_a_forward_still_waiting_when_the_report_is_due_ends() {
         panic!("the forward did not end: {state:?}");
     };
     assert!(failure.message.contains("in time"), "{}", failure.message);
-    let report = applied.settled.await.unwrap();
+    let report = bounded(applied.settled).await.unwrap();
     assert_eq!(report.forwards.len(), 1, "{report:?}");
     assert!(report.forwards[0].ended.is_some(), "{report:?}");
 }
@@ -828,4 +838,585 @@ async fn child_a_newer_change_finishes_the_earlier_report_first() {
     );
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert!(report.failed[0].1.contains("newer"), "{report:?}");
+}
+
+/// The other context of [`KUBECONFIG`].
+fn other_than(id: &str) -> &'static str {
+    if id == "own" { "dev" } else { "own" }
+}
+
+/// Turns keep watching on for `id`, with background sign-in consent if it runs a plugin, then
+/// selects the other context: the forward on `id` goes on in the background.
+async fn keep_and_leave(manager: &mut ClusterManager, id: &str, grant: &ForwardGrant) {
+    let view = manager.keep_watching_views()[id].clone();
+    manager
+        .set_keep_watching(id.to_owned(), view.definition)
+        .await;
+    if let Some(shown) = view.shown_sign_in {
+        let offer = manager.offer_keep_watching(id, shown).unwrap();
+        manager.approve_keep_watching(offer.approve()).await;
+    }
+    assert!(manager.keep_watching(id));
+    manager.active = Some(other_than(id).to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept watching, it goes on");
+}
+
+/// A manager on `yaml` with `id` connected, unlocked and kept watching, a forward on it at port
+/// 8080, and the other context selected.
+async fn kept_forward_on(dir: &Path, yaml: &str, id: &str) -> (ClusterManager, ForwardGrant) {
+    let mut manager = manager_on(dir, yaml).await;
+    manager.active = Some(id.to_owned());
+    manager.sync_forwards();
+    connect(&mut manager, id);
+    let route = manager.cluster(id).unwrap().info.grant_server().unwrap();
+    manager.unlocks.unlock(id, &route);
+    let grant = manager.bound_forward_for_tests(id, 8080);
+    keep_and_leave(&mut manager, id, &grant).await;
+    (manager, grant)
+}
+
+/// Applies a proxy setting while one forward runs.
+async fn apply(manager: &mut ClusterManager) -> crate::handle::ProxyApplied {
+    let applied = manager
+        .apply_proxy(
+            setting("http://proxy.example:3128"),
+            ProxySetting::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.forwards, 1);
+    applied
+}
+
+/// Ends `id`'s connection attempt in flight, so a test lands it by hand.
+fn stop_attempt(manager: &mut ClusterManager, id: &str) {
+    let slot = manager.cluster_mut(id).unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Connecting),
+        "{:?}",
+        slot.state
+    );
+    if let Some(task) = slot.connect_task.take() {
+        task.abort();
+    }
+}
+
+/// Lands the selected `id` on the new setting, so the report waits only for the forward.
+fn settle(manager: &mut ClusterManager, id: &str) {
+    connect(manager, id);
+    manager.sync_proxy_report();
+}
+
+/// The forward's failure message, once it ended.
+fn failure_of(grant: &ForwardGrant) -> String {
+    let state = grant.ended.borrow().clone();
+    let Some(ForwardState::Failed(failure)) = state else {
+        panic!("the forward did not end: {state:?}");
+    };
+    failure.message
+}
+
+// covers UP-125: a forward on a cluster kept watching but not selected waits on its port through
+// a proxy change, its slot connects again in the background, and it goes on with that new
+// connection.
+#[test]
+fn a_kept_forward_reconnects_on_its_port_when_its_cluster_is_not_selected() {
+    in_child("child_a_kept_forward_reconnects_on_its_port_when_its_cluster_is_not_selected");
+}
+
+#[tokio::test]
+async fn child_a_kept_forward_reconnects_on_its_port_when_its_cluster_is_not_selected() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+
+    let applied = apply(&mut manager).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    assert!(
+        !manager.cluster("own").unwrap().access.unattended(),
+        "no sign-in program"
+    );
+    assert!(grant.ended.borrow().is_none());
+    assert!(grant.binding.borrow().rebinding, "it waits for the slot");
+
+    connect(&mut manager, "own");
+    manager.sync_forwards();
+    settle(&mut manager, "dev");
+
+    let binding = grant.binding.borrow().clone();
+    assert!(!binding.rebinding, "bound again");
+    let connection = manager
+        .cluster("own")
+        .unwrap()
+        .write_credential
+        .as_ref()
+        .unwrap()
+        .id();
+    assert!(binding.connection.is(&connection), "to the new connection");
+    assert!(manager.check_forward(grant.id).is_ok());
+    assert_eq!(manager.active.as_deref(), Some("dev"), "still not selected");
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(
+        report.forwards,
+        [ForwardReconnect {
+            cluster: "own".into(),
+            target: "pod/web port 80 in demo".into(),
+            local_port: Some(8080),
+            ended: None,
+        }]
+    );
+}
+
+// covers UP-125: a kept forward whose cluster's definition changed while it reconnected in the
+// background ends, saying why.
+#[test]
+fn a_kept_forward_whose_definition_changed_ends_saying_why() {
+    in_child("child_a_kept_forward_whose_definition_changed_ends_saying_why");
+}
+
+#[tokio::test]
+async fn child_a_kept_forward_whose_definition_changed_ends_saying_why() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+
+    let applied = apply(&mut manager).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    // Another user for both contexts, on the same servers.
+    let edited = KUBECONFIG.replace("user: {}", "user: {token: other}");
+    std::fs::write(dir.path().join("kubeconfig"), edited).unwrap();
+    manager.reload_kubeconfig().await;
+    manager.sync_forwards();
+    if matches!(
+        manager.cluster("own").unwrap().state,
+        ConnectionState::Connecting
+    ) {
+        stop_attempt(&mut manager, "own");
+    }
+    connect(&mut manager, "own");
+    manager.sync_forwards();
+    settle(&mut manager, "dev");
+
+    let message = failure_of(&grant);
+    assert!(message.contains("connection changed"), "{message}");
+    assert_no_connection(&manager, "own");
+    // No kept feed runs in this test, so the report waits for its timer.
+    manager.proxy_report_due(manager.proxy_change.seq);
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+// covers UP-125: once no forward waits for the slot's background attempt, the attempt ends.
+#[test]
+fn a_background_attempt_no_forward_waits_for_ends() {
+    in_child("child_a_background_attempt_no_forward_waits_for_ends");
+}
+
+#[tokio::test]
+async fn child_a_background_attempt_no_forward_waits_for_ends() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+
+    apply(&mut manager).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    let attempt = manager.cluster("own").unwrap().attempt;
+
+    // The only forward stops while the attempt is in flight: nothing tells the manager, and the
+    // next message it reads is the attempt's success.
+    drop(grant);
+    let result = Ok((bounded(built_connection(&manager, "own")).await, version()));
+    bounded(manager.handle_internal(Internal::Connected {
+        cluster: "own".into(),
+        attempt,
+        result,
+    }))
+    .await;
+
+    let slot = manager.cluster("own").unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Disconnected),
+        "{:?}",
+        slot.state
+    );
+    assert!(slot.client.is_none(), "no client kept");
+    assert!(slot.write_credential.is_none(), "no write credential kept");
+    assert!(!slot.discovering, "no discovery");
+    manager.sync_forwards();
+    assert!(
+        matches!(
+            manager.cluster("own").unwrap().state,
+            ConnectionState::Disconnected
+        ),
+        "nothing connects again"
+    );
+    assert!(manager.keep_watching("own"), "keep watching goes on");
+}
+
+/// `future`'s output, failing the test if it takes over five seconds.
+async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), future)
+        .await
+        .expect("timed out")
+}
+
+/// A connection for `id`, built without contacting anything.
+async fn built_connection(manager: &ClusterManager, id: &str) -> GatedConnection {
+    let access = CredentialAccess::always();
+    connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
+        .await
+        .unwrap_or_else(|_| panic!("building a client contacts nothing"))
+}
+
+// covers UP-125: a forward started from the running set keeps that admission for good, so once
+// its cluster left the set it is not bound to another route, which its listener would refuse:
+// it ends, saying why.
+#[test]
+fn a_set_forward_whose_cluster_left_the_set_ends_on_a_new_route() {
+    in_child("child_a_set_forward_whose_cluster_left_the_set_ends_on_a_new_route");
+}
+
+#[tokio::test]
+async fn child_a_set_forward_whose_cluster_left_the_set_ends_on_a_new_route() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = manager_in(dir.path()).await;
+    manager.active = Some("dev".to_owned());
+    manager.sync_forwards();
+    connect(&mut manager, "dev");
+    let route = manager.cluster("dev").unwrap().info.grant_server().unwrap();
+    manager.unlocks.unlock("dev", &route);
+    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
+    let (member, _) = Member::join(ServerIdentity::new(server), None, None);
+    manager.members.insert("dev".to_owned(), member);
+    let grant = manager.set_forward_for_tests("dev", 8080);
+    // It leaves the set and stays selected.
+    manager.members.remove("dev");
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "selected, it goes on");
+
+    // `dev` takes the proxy setting: it comes back on another route, unlocked there too.
+    let applied = apply(&mut manager).await;
+    let moved = manager.cluster("dev").unwrap().info.grant_server().unwrap();
+    assert_ne!(moved, route, "the route moved");
+    manager.unlocks.unlock("dev", &moved);
+    connect(&mut manager, "dev");
+    manager.sync_forwards();
+    manager.sync_proxy_report();
+
+    let message = failure_of(&grant);
+    assert!(message.contains("left the running set"), "{message}");
+    assert!(!message.contains("select it"), "it is selected: {message}");
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+/// Asserts `id`'s slot keeps no connection: no client, no write credential, no discovery.
+fn assert_no_connection(manager: &ClusterManager, id: &str) {
+    let slot = manager.cluster(id).unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Disconnected),
+        "{:?}",
+        slot.state
+    );
+    assert!(slot.client.is_none(), "no client kept");
+    assert!(slot.write_credential.is_none(), "no write credential kept");
+    assert!(!slot.discovering, "no discovery");
+}
+
+// covers UP-125: a forward started from the running set whose cluster left the set and is not
+// selected ends at once on a proxy change, and nothing connects its slot in the background.
+#[test]
+fn a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once() {
+    in_child("child_a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once");
+}
+
+#[tokio::test]
+async fn child_a_set_forward_on_a_kept_cluster_that_left_the_set_ends_at_once() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = manager_in(dir.path()).await;
+    manager.active = Some("own".to_owned());
+    manager.sync_forwards();
+    connect(&mut manager, "own");
+    let route = manager.cluster("own").unwrap().info.grant_server().unwrap();
+    manager.unlocks.unlock("own", &route);
+    let server = manager.cluster("own").unwrap().info.server.clone().unwrap();
+    let (member, _) = Member::join(ServerIdentity::new(server), None, None);
+    manager.members.insert("own".to_owned(), member);
+    let grant = manager.set_forward_for_tests("own", 8080);
+    manager.members.remove("own");
+    keep_and_leave(&mut manager, "own", &grant).await;
+
+    let applied = bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+
+    let message = failure_of(&grant);
+    assert!(message.contains("left the running set"), "{message}");
+    assert!(message.contains("select it"), "not selected: {message}");
+    assert_no_connection(&manager, "own");
+    settle(&mut manager, "dev");
+    manager.proxy_report_due(manager.proxy_change.seq);
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+// covers UP-125: keep watching turned off after the background slot connected for a held forward
+// ends the forward and drops that connection.
+#[test]
+fn keep_watching_off_drops_the_background_connection() {
+    in_child("child_keep_watching_off_drops_the_background_connection");
+}
+
+#[tokio::test]
+async fn child_keep_watching_off_drops_the_background_connection() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    let attempt = manager.cluster("own").unwrap().attempt;
+
+    // The connection lands while the forward still waits, before the queued command.
+    let result = Ok((bounded(built_connection(&manager, "own")).await, version()));
+    bounded(manager.handle_internal(Internal::Connected {
+        cluster: "own".into(),
+        attempt,
+        result,
+    }))
+    .await;
+    assert!(
+        manager.cluster("own").unwrap().write_credential.is_some(),
+        "the forward still waited"
+    );
+    manager.cluster_mut("own").unwrap().discovering = false;
+
+    bounded(manager.set_keep_watching("own".to_owned(), None)).await;
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+
+    assert!(
+        failure_of(&grant).contains("no longer"),
+        "{:?}",
+        grant.ended
+    );
+    assert_no_connection(&manager, "own");
+}
+
+// covers UP-125: a rebind refused after the background slot connected drops that connection.
+#[test]
+fn a_refused_rebind_drops_the_background_connection() {
+    in_child("child_a_refused_rebind_drops_the_background_connection");
+}
+
+#[tokio::test]
+async fn child_a_refused_rebind_drops_the_background_connection() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_forwards();
+    stop_attempt(&mut manager, "own");
+    // Locked meanwhile: the gate refuses the forward on the new connection.
+    manager.unlocks.lock("own");
+    connect(&mut manager, "own");
+    manager.sync_forwards();
+
+    let message = failure_of(&grant);
+    assert!(!message.is_empty());
+    assert_no_connection(&manager, "own");
+}
+
+// covers UP-125: the report says a kept cluster came back once its kept feed did, while its slot
+// still connects for a forward in the background.
+#[test]
+fn the_report_takes_a_kept_cluster_back_on_its_feed() {
+    in_child("child_the_report_takes_a_kept_cluster_back_on_its_feed");
+}
+
+#[tokio::test]
+async fn child_the_report_takes_a_kept_cluster_back_on_its_feed() {
+    if !is_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut manager, _grant) = kept_forward_on(dir.path(), KUBECONFIG, "own").await;
+    bounded(apply(&mut manager)).await;
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    assert!(matches!(
+        manager.cluster("own").unwrap().state,
+        ConnectionState::Connecting
+    ));
+    bounded(crate::manager::keep_watching::tests::land_kept(
+        &mut manager,
+        "own",
+    ))
+    .await;
+    manager.sync_proxy_report();
+
+    let pending = manager
+        .proxy_change
+        .pending
+        .as_ref()
+        .expect("still pending");
+    assert!(
+        pending.report.reconnected.iter().any(|id| id == "own"),
+        "{:?}",
+        pending.report
+    );
+    stop_attempt(&mut manager, "own");
+}
+
+/// [`KUBECONFIG`] with `id` signing in through `plugin`.
+fn plugin_kubeconfig(plugin: &FakePlugin, id: &str) -> String {
+    let from = format!("- name: {id}\n  context:\n    cluster: ");
+    let start = KUBECONFIG.find(&from).unwrap();
+    let user = start + KUBECONFIG[start..].find("user: u").unwrap();
+    let mut yaml = KUBECONFIG.to_owned();
+    yaml.replace_range(user..user + "user: u".len(), "user: p");
+    yaml.replace(
+        "users:\n",
+        &format!("users:\n- name: p\n  user:\n{}", plugin.user_yaml()),
+    )
+}
+
+/// A plugin that notes each start and fails.
+fn noting_plugin() -> FakePlugin {
+    FakePlugin::new("echo $$ >> \"$PLUGIN_DIR/starts\"\nexit 1\n")
+}
+
+/// Lets anything started run, then checks `plugin` never did.
+async fn assert_never_ran(plugin: &FakePlugin) {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(plugin.starts().is_empty(), "the plugin ran");
+}
+
+// covers UP-125: a kept cluster that signs in through a command, background sign-in consent
+// given, runs nothing for a forward when it is not selected: the forward ends, saying to select
+// it.
+#[test]
+fn a_kept_forward_with_consent_runs_no_plugin() {
+    in_child("child_a_kept_forward_with_consent_runs_no_plugin");
+}
+
+#[tokio::test]
+async fn child_a_kept_forward_with_consent_runs_no_plugin() {
+    if !is_child() {
+        return;
+    }
+    let plugin = noting_plugin();
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = plugin_kubeconfig(&plugin, "own");
+    let (mut manager, grant) = kept_forward_on(dir.path(), &yaml, "own").await;
+
+    let applied = apply(&mut manager).await;
+    assert!(manager.keep_watching("own"), "consent holds on its route");
+    manager.sync_forwards();
+    settle(&mut manager, "dev");
+
+    let slot = manager.cluster("own").unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Disconnected),
+        "nothing connects: {:?}",
+        slot.state
+    );
+    let message = failure_of(&grant);
+    assert!(message.contains("select it"), "{message}");
+    assert_never_ran(&plugin).await;
+    // No kept feed runs in this test, so the report waits for its timer.
+    manager.proxy_report_due(manager.proxy_change.seq);
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+// covers UP-125: without that consent, nothing runs either, and the forward ends saying why.
+#[test]
+fn a_kept_forward_without_consent_runs_no_plugin() {
+    in_child("child_a_kept_forward_without_consent_runs_no_plugin");
+}
+
+#[tokio::test]
+async fn child_a_kept_forward_without_consent_runs_no_plugin() {
+    if !is_child() {
+        return;
+    }
+    let plugin = noting_plugin();
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = plugin_kubeconfig(&plugin, "own");
+    let (mut manager, grant) = kept_forward_on(dir.path(), &yaml, "own").await;
+
+    let applied = apply(&mut manager).await;
+    manager.kept_grants().revoke("own");
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    settle(&mut manager, "dev");
+
+    let slot = manager.cluster("own").unwrap();
+    assert!(
+        matches!(slot.state, ConnectionState::Disconnected),
+        "nothing connects: {:?}",
+        slot.state
+    );
+    let message = failure_of(&grant);
+    assert!(message.contains("confirmed again"), "{message}");
+    assert_never_ran(&plugin).await;
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
+}
+
+// covers UP-125: a proxy change that moves a kept cluster's route needs keep watching confirmed
+// again: its forward ends, saying so, and its plugin never runs.
+#[test]
+fn a_kept_forward_whose_route_moved_ends_saying_why() {
+    in_child("child_a_kept_forward_whose_route_moved_ends_saying_why");
+}
+
+#[tokio::test]
+async fn child_a_kept_forward_whose_route_moved_ends_saying_why() {
+    if !is_child() {
+        return;
+    }
+    let plugin = noting_plugin();
+    let dir = tempfile::tempdir().unwrap();
+    // `dev` takes the proxy setting, so the change moves its route.
+    let yaml = plugin_kubeconfig(&plugin, "dev");
+    let (mut manager, grant) = kept_forward_on(dir.path(), &yaml, "dev").await;
+    let route = manager.cluster("dev").unwrap().info.grant_server();
+
+    let applied = apply(&mut manager).await;
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    settle(&mut manager, "own");
+
+    assert_ne!(
+        manager.cluster("dev").unwrap().info.grant_server(),
+        route,
+        "the route moved"
+    );
+    let message = failure_of(&grant);
+    assert!(message.contains("confirmed again"), "{message}");
+    assert_never_ran(&plugin).await;
+    let report = bounded(applied.settled).await.unwrap();
+    assert_eq!(report.forwards[0].ended.as_ref(), Some(&message));
 }
