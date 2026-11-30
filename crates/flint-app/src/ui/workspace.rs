@@ -1982,7 +1982,7 @@ impl Workspace {
             bool,
             &ClusterNames,
             Option<ClusterTag>,
-            (KeepWatching, BackgroundSignIn, bool),
+            KeepRowState,
             bool,
             usize,
         ),
@@ -4453,6 +4453,10 @@ mod state;
 
 #[path = "workspace_unapplied.rs"]
 mod unapplied;
+
+/// A sidebar row's keep-watching state: its status, its background sign-in, and whether its
+/// sign-in may need a browser ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
+type KeepRowState = (KeepWatching, BackgroundSignIn, bool);
 
 #[cfg(test)]
 #[path = "workspace_unapplied_tests.rs"]
