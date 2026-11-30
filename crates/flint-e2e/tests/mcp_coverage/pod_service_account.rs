@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::support::{NAMESPACE, POD};
 
 const CONTEXT: &str = "pod-api";
+const TOKEN: &str = "placeholder-service-account-token";
 const OTHER_NAMESPACE: &str = "kube-system";
 
 /// The ServiceAccount-shaped kubeconfig works: reads inside the scope succeed, a read outside
@@ -20,7 +21,7 @@ fn a_mounted_token_file_kubeconfig_reads_within_scope_and_cannot_write() -> Resu
     let api = FakeApiServer::start_blocking(Options::default())?;
     let scratch = Scratch::new()?;
     let (token, ca) = (scratch.path().join("token"), scratch.path().join("ca.crt"));
-    std::fs::write(&token, "placeholder-service-account-token")?;
+    std::fs::write(&token, TOKEN)?;
     std::fs::write(&ca, api.ca_pem())?;
     let server = api.url();
     let kubeconfig = scratch.path().join("kubeconfig");
@@ -82,15 +83,42 @@ fn a_mounted_token_file_kubeconfig_reads_within_scope_and_cannot_write() -> Resu
         outside.text
     );
 
-    let tools = mcp.tools()?;
-    let writes = [
-        "create", "delete", "apply", "patch", "scale", "restart", "exec", "write",
-    ];
-    for tool in &tools {
-        assert!(
-            !writes.iter().any(|verb| tool.contains(verb)),
-            "{tool} looks like a write tool: {tools:?}"
+    // `get_events` needs the kind of the object each event concerns, which the scope names.
+    let events = mcp.call(
+        "get_events",
+        json!({"cluster": CONTEXT, "namespace": NAMESPACE, "object_kind": "Pod"}),
+    )?;
+    assert!(!events.is_error, "{}", events.text);
+
+    // Every request carried the mounted token, and pods were only listed in the namespace.
+    let bearer = format!("Bearer {TOKEN}");
+    let arrived = api.arrivals();
+    assert!(!arrived.is_empty());
+    for request in &arrived {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some(bearer.as_str()),
+            "{request}"
         );
     }
+    let pods_path = format!("/api/v1/namespaces/{NAMESPACE}/pods");
+    assert!(arrived.iter().any(|r| r.path == pods_path), "{arrived:?}");
+    assert!(
+        arrived.iter().all(|r| r.path != "/api/v1/pods"),
+        "a cluster-wide pod request: {arrived:?}"
+    );
+
+    // Only the read tools exist.
+    assert_eq!(
+        mcp.tools()?,
+        [
+            "get_events",
+            "get_pod_logs",
+            "get_resource",
+            "list_clusters",
+            "list_resource_kinds",
+            "list_resources",
+        ]
+    );
     Ok(())
 }
