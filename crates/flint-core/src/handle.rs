@@ -913,7 +913,7 @@ impl CoreHandle {
         &self,
         cluster: &str,
         shown: u64,
-    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
+    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + 'static
     {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::OfferKeepWatching {
@@ -1883,6 +1883,28 @@ impl CoreHandle {
         async move {
             listed
                 .await
+                .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// Reads the External Secrets resources `kinds` names on a connected cluster, and whether
+    /// the target Secrets of those that should have one exist (names only, never values: see
+    /// [`external_secrets`](crate::external_secrets)). Never fails as a whole: a kind that
+    /// cannot be listed is reported as unreadable. The error is only that the cluster is not
+    /// connected or the core is not running. Works on any executor; dropping the future stops
+    /// the requests.
+    pub fn external_secrets(
+        &self,
+        cluster: &str,
+        kinds: crate::external_secrets::EsoKinds,
+    ) -> impl Future<Output = Result<crate::external_secrets::Inventory, String>> + Send + 'static
+    {
+        let client = self.read_client(cluster);
+        let read = spawn_aborting(&self.runtime, async move {
+            Ok(crate::external_secrets::read_inventory(&client.await?, &kinds).await)
+        });
+        async move {
+            read.await
                 .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
         }
     }

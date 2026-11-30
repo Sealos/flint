@@ -1,7 +1,10 @@
 //! The navigation's part of the visible view tree ([`crate::ui::view_state`]).
 
 use super::super::view_state::{NavEntryState, NavSectionState, NavState, error_text};
-use super::{Marker, NavPanel, NavRow, marker};
+use super::{
+    CONFIG_AND_STORAGE, EXTERNAL_SECRETS_ID, EXTERNAL_SECRETS_LABEL, Marker, NavPanel, NavRow,
+    marker,
+};
 
 impl NavPanel {
     /// The sections, and the entries of the open ones. `None` with no cluster active.
@@ -37,11 +40,25 @@ impl NavPanel {
                 NavSectionState {
                     title: section.title.clone(),
                     collapsed: is_collapsed,
-                    count: section.entries.len(),
+                    count: section.entries.len()
+                        + usize::from(
+                            section.title == CONFIG_AND_STORAGE && self.has_external_secrets(),
+                        ),
                     cursor: cursor == Some(NavRow::Section(section.title.clone())),
                     entries: if is_collapsed {
                         Vec::new()
                     } else {
+                        let external = (section.title == CONFIG_AND_STORAGE
+                            && self.has_external_secrets())
+                        .then(|| NavEntryState {
+                            kind: EXTERNAL_SECRETS_ID.to_owned(),
+                            label: EXTERNAL_SECRETS_LABEL.to_owned(),
+                            selected: self.external_secrets_open,
+                            cursor: cursor == Some(NavRow::ExternalSecrets),
+                            marker: None,
+                            badge: None,
+                            problems: None,
+                        });
                         section
                             .entries
                             .iter()
@@ -65,6 +82,7 @@ impl NavPanel {
                                     .get(&entry.id)
                                     .map(|badge| badge.text.clone()),
                             })
+                            .chain(external)
                             .collect()
                     },
                 }

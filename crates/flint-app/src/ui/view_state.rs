@@ -36,6 +36,8 @@ pub struct AppState {
     pub detail: Option<DetailState>,
     /// The cluster's own dashboard (the overview), while it is open.
     pub dashboard: Option<DashboardState>,
+    /// The External Secrets screen, while it is open.
+    pub external_secrets: Option<ExternalSecretsState>,
     /// The bottom dock and its tabs.
     pub dock: DockState,
     /// The open context menu, if any.
@@ -48,6 +50,63 @@ pub struct AppState {
     pub sets: ClusterSetsState,
     /// The Settings modal and its draft.
     pub settings: SettingsState,
+}
+
+/// What the External Secrets screen is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSecretsStatus {
+    Loading,
+    Disconnected,
+    Forbidden,
+    Unreadable,
+    Empty,
+    Ready,
+}
+
+/// The External Secrets screen (#941): counts, the needs-attention list and the stores. Never
+/// holds a Secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsState {
+    pub status: ExternalSecretsStatus,
+    /// Said when the lists may be out of date.
+    pub stale: Option<String>,
+    pub counts: Vec<ExternalSecretsCountState>,
+    pub attention: Vec<ExternalSecretsRowState>,
+    pub attention_more: usize,
+    pub stores: Vec<ExternalSecretsStoreState>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsCountState {
+    /// The resource name (`externalsecrets`).
+    pub kind: &'static str,
+    pub text: String,
+    pub failing: usize,
+}
+
+/// One failing resource. The element id is the button to click.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsRowState {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub failure: String,
+    pub message: String,
+    pub last_synced: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsStoreState {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub provider: String,
+    pub ready: &'static str,
+    pub readers: usize,
 }
 
 /// The open dashboard of one cluster.

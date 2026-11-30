@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flint_core::external_secrets::{self, Detection};
 use flint_core::{
     ClusterDiscovery, ClusterId, KindId, NavEntry, NavSection, SectionKind, SyncState,
 };
@@ -26,7 +27,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::list::problems::ProblemBadge;
-use super::registry::{self, OpenClusterOverview, OpenView, RetryConnection, ToggleNavSection};
+use super::registry::{
+    self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
+};
 use super::set_kinds::{MemberKinds, SetKinds};
 use super::theme::status_dot;
 use super::tooltip_text::beside_row;
@@ -47,6 +50,11 @@ impl Collapsed {
     pub fn toggle(&mut self, section: &NavSection) {
         let next = !self.is_collapsed(section);
         self.0.insert(section.title.clone(), next);
+    }
+
+    /// Opens the section titled `title`.
+    pub fn open_titled(&mut self, title: &str) {
+        self.0.insert(title.to_owned(), false);
     }
 
     /// Opens the section holding `kind`, so the open list is visible in the navigation.
@@ -122,7 +130,16 @@ const ROW_HEIGHT: f32 = 24.;
 pub enum NavRow {
     Section(String),
     Kind(KindId),
+    /// The External Secrets screen, last in Config & Storage.
+    ExternalSecrets,
 }
+
+/// The section the External Secrets entry is in.
+pub(in crate::ui) const CONFIG_AND_STORAGE: &str = "Config & Storage";
+
+/// What the entry is called, and its `kind` in the automation state.
+pub(in crate::ui) const EXTERNAL_SECRETS_LABEL: &str = "External Secrets";
+pub(in crate::ui) const EXTERNAL_SECRETS_ID: &str = "external-secrets";
 
 /// What the navigation asks of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +148,8 @@ pub enum NavEvent {
     Open(KindId),
     /// Open the cluster overview.
     OpenOverview,
+    /// Open the External Secrets screen.
+    OpenExternalSecrets,
 }
 
 pub struct NavPanel {
@@ -146,6 +165,10 @@ pub struct NavPanel {
     selected: Option<KindId>,
     /// The cluster overview is open in the main area.
     overview: bool,
+    /// The cluster serves the External Secrets operator's kinds, so the navigation has its entry.
+    external_secrets: bool,
+    /// The External Secrets screen is open in the main area.
+    external_secrets_open: bool,
     scroll: ScrollHandle,
     scroll_to_selected: bool,
     /// The cluster's connection failed, so no discovery is coming.
@@ -177,6 +200,8 @@ impl NavPanel {
             problems: HashMap::new(),
             selected: None,
             overview: false,
+            external_secrets: false,
+            external_secrets_open: false,
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
             connection_failed: false,
@@ -197,6 +222,7 @@ impl NavPanel {
             self.problems.clear();
             self.selected = None;
             self.overview = false;
+            self.external_secrets_open = false;
             self.cursor = None;
         }
         let changed = self.cluster != cluster
@@ -206,6 +232,13 @@ impl NavPanel {
         self.discovery = discovery;
         self.error = error;
         if changed {
+            self.external_secrets = self
+                .discovery
+                .as_deref()
+                .is_some_and(|d| matches!(external_secrets::detect(d), Detection::Served(_)));
+            if !self.external_secrets {
+                self.external_secrets_open = false;
+            }
             cx.notify();
         }
     }
@@ -318,6 +351,7 @@ impl NavPanel {
         if let Some(kind) = &kind {
             self.cursor = Some(NavRow::Kind(kind.clone()));
             self.overview = false;
+            self.external_secrets_open = false;
         }
         self.selected = kind;
         cx.notify();
@@ -331,8 +365,38 @@ impl NavPanel {
         self.overview = open;
         if open {
             self.selected = None;
+            self.external_secrets_open = false;
         }
         cx.notify();
+    }
+
+    /// Marks the External Secrets screen as open or closed in the main area.
+    pub fn set_external_secrets_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.external_secrets_open == open {
+            return;
+        }
+        self.external_secrets_open = open;
+        if open {
+            self.selected = None;
+            self.overview = false;
+            self.cursor = Some(NavRow::ExternalSecrets);
+            self.scroll_to_selected = true;
+            // Opened from elsewhere (an alert, the palette): its section shows it.
+            if let Some((cluster, _)) = self.tree() {
+                let cluster = cluster.clone();
+                self.collapsed
+                    .entry(cluster)
+                    .or_default()
+                    .open_titled(CONFIG_AND_STORAGE);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the navigation has the External Secrets entry: the active cluster serves the
+    /// operator's kinds. A cluster set has none.
+    pub fn has_external_secrets(&self) -> bool {
+        self.external_secrets && self.set.is_none() && self.cluster.is_some()
     }
 
     /// Whether the overview is marked as open.
@@ -364,6 +428,9 @@ impl NavPanel {
                         .filter(|e| e.listable)
                         .map(|e| NavRow::Kind(e.id.clone())),
                 );
+                if section.title == CONFIG_AND_STORAGE && self.has_external_secrets() {
+                    rows.push(NavRow::ExternalSecrets);
+                }
             }
         }
         rows
@@ -380,6 +447,9 @@ impl NavPanel {
                 self.selected
                     .clone()
                     .map(NavRow::Kind)
+                    .or(self
+                        .external_secrets_open
+                        .then_some(NavRow::ExternalSecrets))
                     .filter(|c| rows.contains(c))
             })
             .or_else(|| rows.first().cloned())
@@ -411,6 +481,45 @@ impl NavPanel {
             .on_click(registry::on_click(OpenClusterOverview))
             .child("Overview")
             .test_support()
+    }
+
+    /// The External Secrets entry, drawn like a kind's.
+    fn render_external_secrets(&self, theme: &Theme, cursor: bool) -> AnyElement {
+        let open = self.external_secrets_open;
+        h_flex()
+            .id("nav-external-secrets")
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(EXTERNAL_SECRETS_LABEL)
+            .pl_5()
+            .pr_2()
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .gap_1()
+            .rounded(theme.radius)
+            .text_sm()
+            .cursor_pointer()
+            .on_click(registry::on_click(OpenExternalSecrets))
+            .relative()
+            .when(open, |el| {
+                el.bg(theme.list_active).child(super::theme::selection_edge(
+                    theme.list_active_border,
+                    px(4.),
+                ))
+            })
+            .when(!open, |el| el.hover(|el| el.bg(theme.list_hover)))
+            .border_1()
+            .border_color(super::theme::cursor_ring(theme, cursor))
+            .child(
+                div()
+                    .id("nav-label-external-secrets")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(EXTERNAL_SECRETS_LABEL)
+                    .test_support(),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     fn render_entry(&self, entry: &NavEntry, theme: &Theme, cursor: bool) -> AnyElement {
@@ -732,6 +841,16 @@ impl Render for NavPanel {
                                 cursor_row = Some(rows.len());
                             }
                             rows.push(self.render_entry(entry, &theme, ring));
+                        }
+                        if section.title == CONFIG_AND_STORAGE && self.has_external_secrets() {
+                            let ring = cursor.as_ref() == Some(&NavRow::ExternalSecrets);
+                            if self.external_secrets_open {
+                                selected_row = Some(rows.len());
+                            }
+                            if ring {
+                                cursor_row = Some(rows.len());
+                            }
+                            rows.push(self.render_external_secrets(&theme, ring));
                         }
                     }
                 }
