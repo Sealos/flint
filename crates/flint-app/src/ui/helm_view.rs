@@ -264,6 +264,18 @@ impl HelmView {
         }
     }
 
+    /// What the list shows, one line each, as the window's state reports it: the reason helm
+    /// could not read, or the releases.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn row_labels(&self) -> Vec<String> {
+        match &self.releases {
+            Load::Loading => vec!["Loading…".to_owned()],
+            Load::Failed(error) => vec![error.to_string()],
+            Load::Ready(releases) if releases.is_empty() => vec![EMPTY.to_owned()],
+            Load::Ready(releases) => releases.iter().map(release_label).collect(),
+        }
+    }
+
     fn selected_release(&self) -> Option<&HelmRelease> {
         match &self.releases {
             Load::Ready(releases) => releases.get(self.selected?),

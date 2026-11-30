@@ -43,6 +43,10 @@ impl Dock {
                     DockTab::Forwards(view) => Some(ActivityTabState {
                         rows: view.read(cx).row_labels(),
                     }),
+                    // What the list shows: the releases, or why helm could not read them.
+                    DockTab::Helm(view) => Some(ActivityTabState {
+                        rows: view.read(cx).row_labels(),
+                    }),
                     _ => None,
                 };
                 let compare = match &tab.tab {

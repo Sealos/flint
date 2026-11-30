@@ -748,7 +748,7 @@ pub struct CompareSideState {
     pub status: String,
 }
 
-/// An agent activity tab (UP-16).
+/// An agent activity tab (UP-16), and the rows of the port-forward and Helm release tabs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActivityTabState {
     /// Each call in one line, newest first.
