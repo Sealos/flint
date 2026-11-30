@@ -434,8 +434,12 @@ impl ClustersModel {
             return;
         }
         let ask = self.sign_in_asks.ask(&cluster);
-        let origin = super::keep_watching::approval_origin(self.keep_watching.get(&cluster));
-        let offer = self.core.offer_keep_watching_for(&cluster, shown, origin);
+        let view = self.keep_watching.get(&cluster);
+        let origin = super::keep_watching::approval_origin(view);
+        let saved = view.map(|view| view.saved);
+        let offer = self
+            .core
+            .offer_keep_watching_for(&cluster, shown, origin, saved);
         cx.spawn(async move |this, cx| {
             let offer = offer.await;
             let _ = this.update(cx, |model, cx| {

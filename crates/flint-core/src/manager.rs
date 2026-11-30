@@ -905,9 +905,11 @@ impl ClusterManager {
                 shown,
                 origin,
                 revocations,
+                saved,
                 reply,
             } => {
-                let offer = self.offer_keep_watching_at(&cluster, shown, origin, revocations);
+                let offer =
+                    self.offer_keep_watching_at(&cluster, shown, (origin, saved), revocations);
                 let _ = reply.send(offer);
             }
             Request::OfferSettingsSignIn {

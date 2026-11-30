@@ -1112,8 +1112,11 @@ Deferred until cluster sets are scheduled (#199).
   whether it is watched, but its sign-in has to be turned on again, and its port-forwards go on), and the background
   sign-in switch. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
   click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
-  written nowhere; otherwise it is saved with the cluster's entry. A consent is used only on the route it was given
-  on. A context pointed at another server or proxy
+  written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
+  which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of
+  32 also stops a running background watch past it, after a reload. Turning the saved choice off for a cluster the
+  session keeps on leaves a port-forward on its own connection until a switch away. A home row off for the session
+  over a saved on offers **Stop Watching**, which saves it off. A context pointed at another server or proxy
   drops the choice. `flint mcp` sees only the saved choice, which is all that is written.
 - Tests: unit (`manager/keep_watching_session_tests.rs`, `ui/keep_watching.rs`, `ui/home.rs`), ui
   (`ui/header_tests.rs`).

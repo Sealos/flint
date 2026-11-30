@@ -150,14 +150,18 @@ pub(super) type OnSignIn = Rc<dyn Fn(CardSignIn, &mut App)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeepButton {
     pub enabled: bool,
+    /// What a click does ([`keep_watching::button_label`]).
+    pub label: &'static str,
     pub tip: String,
 }
 
 /// The Keep Watching button of a cluster not kept watching. Enabled only where the row menu's
 /// toggle would turn watching on: a sign-in command still needs its own consent after that.
 pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> KeepButton {
+    let label = keep_watching::button_label(view);
     let disabled = |tip: &str| KeepButton {
         enabled: false,
+        label,
         tip: tip.to_owned(),
     };
     if !settings_ok {
@@ -166,14 +170,31 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
     let Some(view) = view else {
         return disabled("Flint is still reading this cluster's sign-in.");
     };
+    // Off for the session over a saved on (#962): the click saves off, as its label says. One that
+    // saves on is checked as the toggle's turn on is.
+    if view.session.is_some() && !keep_watching::saves_on(view) {
+        return KeepButton {
+            enabled: true,
+            label,
+            tip: keep_watching::view_tip(Some(view), true),
+        };
+    }
     if let Some(why) = &view.refusal {
         return disabled(why);
+    }
+    if view.session.is_some() && view.definition.is_some() {
+        return KeepButton {
+            enabled: true,
+            label,
+            tip: keep_watching::view_tip(Some(view), true),
+        };
     }
     if view.status != KeepWatching::Off || view.definition.is_none() {
         return disabled("This cluster can't be kept watching now.");
     }
     KeepButton {
         enabled: true,
+        label,
         tip: keep_watching::toggle_tip(KeepWatching::Off, false).to_owned(),
     }
 }
@@ -386,7 +407,7 @@ fn render_watched(
         cancel,
     } = watched;
     let status_text = SharedString::from(match waiting_for {
-        Some(wait) => wait.clone(),
+        Some(wait) => keep_watching::for_session(wait, *session),
         None => card_status(*status, *session),
     });
     let status_color = match status {
@@ -545,10 +566,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
             Button::new(SharedString::from(format!("home-keep-{cluster}")))
                 .xsmall()
                 .ghost()
-                .label(keep_watching::toggle_label(
-                    KeepWatching::Off,
-                    flint_core::keep_watching::BackgroundSignIn::NotNeeded,
-                ))
+                .label(row.keep.label)
                 .disabled(!row.keep.enabled)
                 .tooltip(row.keep.tip.clone())
                 .on_click(registry::on_click(ToggleKeepWatching {
@@ -773,6 +791,27 @@ mod tests {
         assert!(!button.enabled);
         assert_eq!(button.tip, "Five clusters are kept watching already.");
         assert!(!keep_button(Some(&view(KeepWatching::Off, Some(7))), false).enabled);
+    }
+
+    // covers UP-139: a row off for the session over a saved on offers what its click does, saving
+    // off, never a "Keep Watching" that would delete the saved entry; one saved off offers saving on.
+    #[test]
+    fn a_row_off_for_the_session_names_what_its_click_saves() {
+        let mut paused = view(KeepWatching::Off, Some(7));
+        paused.session = Some(false);
+        paused.saved = true;
+        let button = keep_button(Some(&paused), true);
+        assert!(button.enabled);
+        assert_eq!(button.label, "Stop Watching");
+        assert!(button.tip.contains("After a restart"), "{}", button.tip);
+        paused.saved = false;
+        let button = keep_button(Some(&paused), true);
+        assert!(button.enabled);
+        assert_eq!(button.label, "Keep Watching");
+        assert_eq!(
+            keep_button(Some(&view(KeepWatching::Off, Some(7))), true).label,
+            "Keep Watching"
+        );
     }
 
     fn read(cluster: &str, blocked: Option<String>) -> ClusterRead {

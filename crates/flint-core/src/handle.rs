@@ -339,6 +339,8 @@ pub(crate) enum Request {
         /// How many times the cluster's grant was ended when the offer was asked for: an Off
         /// after the click refuses its approval.
         revocations: u64,
+        /// Whether the view clicked showed the choice saved on, if known.
+        saved: Option<bool>,
         reply: oneshot::Sender<Result<crate::keep_watching::PluginOffer, String>>,
     },
     /// An offer to turn on `cluster`'s background sign-in from a Settings row, for the
@@ -966,15 +968,24 @@ impl CoreHandle {
         shown: u64,
     ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
     {
-        self.offer_keep_watching_for(cluster, shown, crate::keep_watching::ApprovalOrigin::Saved)
+        self.offer_keep_watching_for(
+            cluster,
+            shown,
+            crate::keep_watching::ApprovalOrigin::Saved,
+            None,
+        )
     }
 
     /// [`Self::offer_keep_watching`], approving `origin`: the saved choice or the session's.
+    /// `saved` is whether the view clicked showed the choice saved on
+    /// ([`KeepWatchView::saved`](crate::keep_watching::KeepWatchView::saved)): an approval for the
+    /// saved choice is refused, writing nothing, once the saved choice is no longer that.
     pub fn offer_keep_watching_for(
         &self,
         cluster: &str,
         shown: u64,
         origin: crate::keep_watching::ApprovalOrigin,
+        saved: Option<bool>,
     ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
     {
         let (reply, rx) = oneshot::channel();
@@ -983,6 +994,7 @@ impl CoreHandle {
             shown,
             origin,
             revocations: self.kept.revocations(cluster),
+            saved,
             reply,
         });
         async move {
