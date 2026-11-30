@@ -166,4 +166,7 @@ Call `list_resource_kinds` with `cluster: "pod-api"` to see the scoped kinds. Us
 pod, `get_pod_logs` for its logs, and `get_events` with `object_kind: "Pod"` for pod events. A pod read in a
 different namespace should return an out-of-scope error.
 
-This setup has not yet been tested in a running pod.
+An end-to-end test (`crates/flint-e2e/tests/mcp_coverage/pod_service_account.rs`) runs `flint-mcp` against a fake
+API server with a kubeconfig of this exact shape (`tokenFile` and `certificate-authority`, pinned by
+`settings.toml`). It checks that in-scope reads work, an out-of-scope read is refused, and no write tool is
+offered. The recipe has not been run in a real pod.
