@@ -154,7 +154,10 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     open_nodes(cx, &t).await;
     right_click(cx, &t, "node-1").await;
     show_fetched(cx, &t, karpenter_node(json!({})));
-    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
     assert_eq!(offered(cx), [false, false]);
     t.press(cx, "escape");
 
@@ -192,7 +195,13 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     right_click(cx, &t, "node-1").await;
     assert_eq!(
         menu(cx, &t),
-        ["Cordon…", "Drain…", "Protect from Disruption…"]
+        [
+            "Copy Name",
+            "",
+            "Cordon…",
+            "Drain…",
+            "Protect from Disruption…"
+        ]
     );
     t.press(cx, "escape");
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "true"})));
