@@ -2452,7 +2452,7 @@ impl Workspace {
         }
     }
 
-    fn render_nav_column(&self, width: f32, theme: &Theme) -> impl IntoElement {
+    fn render_nav_column(&self, width: f32, theme: &Theme, cx: &App) -> impl IntoElement {
         v_flex()
             .w(px(width))
             .h_full()
@@ -2464,7 +2464,14 @@ impl Workspace {
             .border_color(theme.sidebar_border)
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("RESOURCES", px(0.), theme))
-            .child(div().flex_1().min_h_0().child(self.nav.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.nav.clone())
+                    .child(self.nav.read(cx).scrollbar()),
+            )
             .child(pane_handle(
                 "nav-edge",
                 Pane::Navigation,
@@ -4468,7 +4475,7 @@ impl Render for Workspace {
                 cx,
             ))
             .when(self.nav_shown(cx), |el| {
-                el.child(self.render_nav_column(widths.navigation, theme))
+                el.child(self.render_nav_column(widths.navigation, theme, cx))
             })
             .child(
                 // The main area over the dock, which spans it whichever cluster is active.

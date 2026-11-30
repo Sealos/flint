@@ -180,6 +180,9 @@ impl Workspace {
             main,
             header,
             nav: self.nav.read(cx).view_state(),
+            nav_width: self
+                .layout(f32::from(window.viewport_size().width), cx)
+                .navigation,
             list: list.map(|l| l.view_state()),
             detail: detail.map(|d| {
                 let mut state = d.view_state();

@@ -212,8 +212,8 @@ fn up_150_the_top_edge_of_a_dock_tab_takes_the_press() -> Result<()> {
 }
 
 // covers UP-150: a kind in the navigation takes a press at its right edge. This does not reach
-// the pane's resize handle band (the rows are inset wider than it) or the scrollbar: a drag of
-// the scrollbar thumb needs a pointer-move command and the scroll offset in the state.
+// the pane's resize handle band: the rows are inset wider than it. The scrollbar thumb is
+// dragged in the next test.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_150_the_navigation_edge_takes_a_press_on_a_kind() -> Result<()> {
@@ -224,6 +224,44 @@ fn up_150_the_navigation_edge_takes_a_press_on_a_kind() -> Result<()> {
     let at = app.mouse_down("nav-pods", Some((-2., 4.)), &[])?;
     app.mouse_up(at, &[])?;
     app.wait_for("/list/kind", Equals("pods".into()))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-150: dragging the navigation's scrollbar thumb scrolls the list and leaves the pane
+// as wide as it was: the scrollbar sits clear of the pane's resize handle.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_150_dragging_the_navigation_scrollbar_scrolls_without_resizing_the_pane() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = launch(&two)?;
+    connect(&app, A)?;
+    // A short window, so the kinds overflow the navigation and it has a thumb to drag.
+    app.request("resize_window", json!({"width": 1200, "height": 400}))?;
+    let [x, y, width, height] = app.wait_for_stable_bounds("nav")?;
+    let state = app.state()?;
+    let pane_width = state["nav_width"].as_f64().context("no nav_width")?;
+    ensure!(pane_width > 0., "the navigation is hidden");
+    assert_eq!(state["nav"]["scroll_offset"].as_f64(), Some(0.));
+
+    // The thumb starts at the top of the track, against the right edge of the list (the pane's
+    // resize band is beyond it) and is at least 48 points long.
+    let thumb = (x + width - 8., y + 24.);
+    let bottom = y + height - 2.;
+    app.mouse_move_at(thumb, false, &[])?;
+    app.mouse_down_at(thumb, &[])?;
+    for step in 1..=6 {
+        let to = (thumb.0, (thumb.1 + 10. * step as f32).min(bottom));
+        app.mouse_move_at(to, true, &[])?;
+    }
+    app.mouse_up((thumb.0, (thumb.1 + 60.).min(bottom)), &[])?;
+
+    let state = app.wait_for("/nav/scroll_offset", Test::at_least(1))?;
+    assert_eq!(
+        state["nav_width"].as_f64(),
+        Some(pane_width),
+        "the drag resized the pane"
+    );
     app.quit()?;
     Ok(())
 }
