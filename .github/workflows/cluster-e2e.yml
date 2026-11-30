@@ -115,6 +115,65 @@ jobs:
           cargo test -p flint-e2e --test mcp --locked --no-fail-fast --
           --exact up_09_agent_lists_only_exposed_clusters up_10_agent_inspects_a_cluster
           up_10_unsupported_arguments_are_refused
+      # UP-26, the core under load (crates/flint-core/tests/watch_load.rs): a namespace of its own
+      # with 3,000 ConfigMaps and a Deployment of 200 pods (about 100 stay Pending on kind's
+      # 110-pod node), so the lists are big. Not part of the earlier steps: the other tests count
+      # objects across the cluster. The test scales the Deployment to 0; the last step here
+      # deletes the namespace.
+      - name: Load namespace (UP-26)
+        id: load-namespace
+        if: ${{ !cancelled() && steps.kind.outcome == 'success' }}
+        run: |
+          kubectl create namespace m1fix-load
+          {
+            for i in $(seq 1 3000); do
+              printf -- '---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: load-%04d\n  namespace: m1fix-load\n  labels:\n    app: load\n    group: g%d\ndata:\n  a: "x"\n  b: "y"\n' "$i" "$((i % 10))"
+            done
+          } | kubectl apply --server-side -f -
+          # One Deployment with the grace period in its spec from the start, so there is no second
+          # ReplicaSet and no old pods. The pods need not become Ready (about 100 stay Pending).
+          kubectl -n m1fix-load apply -f - <<'YAML'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: load
+            namespace: m1fix-load
+          spec:
+            replicas: 200
+            selector:
+              matchLabels:
+                app: load
+            template:
+              metadata:
+                labels:
+                  app: load
+              spec:
+                terminationGracePeriodSeconds: 0
+                containers:
+                  - name: pause
+                    image: registry.k8s.io/pause:3.10
+          YAML
+          # The test wants all 200 pod objects to exist: wait for the Deployment controller to
+          # create them (its rollout never completes while pods are Pending), then count them.
+          pods=0
+          for _ in $(seq 1 60); do
+            pods="$(kubectl -n m1fix-load get pods -l app=load -o name | wc -l)"
+            [ "$pods" -ge 200 ] && break
+            sleep 2
+          done
+          echo "pods: $pods"
+          [ "$pods" -eq 200 ]
+          kubectl -n m1fix-load get replicasets -o name | wc -l | grep -qx 1
+      - name: flint-core load measurement (UP-26)
+        if: ${{ !cancelled() && steps.load-namespace.outcome == 'success' }}
+        env:
+          FLINT_LOAD_NAMESPACE: m1fix-load
+        run: >-
+          cargo test -p flint-core --test watch_load --locked --
+          --ignored --exact measure_all_mode_during_scale_down --nocapture
+      - name: Remove the load namespace
+        if: ${{ always() && steps.kind.outcome == 'success' }}
+        run: kubectl delete namespace m1fix-load --ignore-not-found --wait=true --timeout=180s
       # Tests create their objects in namespaces and a CRD group of their own and delete them.
       - name: Nothing left behind
         if: ${{ !cancelled() && steps.kind.outcome == 'success' }}
