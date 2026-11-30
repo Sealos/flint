@@ -83,6 +83,19 @@ jobs:
           wait: 120s
       - name: Install fixtures
         run: scripts/cluster-fixtures.sh
+      # The Helm tests (UP-71, UP-72) read releases the real `helm` made. Pinned, and checked
+      # against the checksum Helm publishes for it.
+      - name: Install helm
+        env:
+          HELM_VERSION: v4.3.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
+          sha256sum --check "helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
+          tar -xzf "helm-${HELM_VERSION}-linux-amd64.tar.gz" linux-amd64/helm
+          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+          helm version
       - name: flint-core tests
         run: cargo test -p flint-core --locked --no-fail-fast -- --include-ignored
       - name: flint-mcp e2e
