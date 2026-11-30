@@ -250,3 +250,34 @@ async fn switching_clusters_closes_views_and_reopens_the_last_kind(cx: &mut Test
     assert_eq!(t.selected(cx), None);
     assert!(t.find(cx, "row-uid-api").is_none(), "no stale rows");
 }
+
+// The open sections remembered for a context go when the context leaves the kubeconfig, so
+// contexts that come and go do not pile up navigation prefs (#143).
+#[gpui_kit::test]
+async fn stale_nav_prefs_go_with_their_context(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.activate(cx, "kind-alpha").await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.click(cx, ("nav-section", 1usize));
+    assert_eq!(collapsed(cx, &t, "Network"), Some(false));
+    let remembered =
+        |cx: &mut TestAppContext| nav(cx, &t).read_with(cx, |n, _| n.remembered_clusters());
+    assert_eq!(remembered(cx), 1);
+
+    let snapshot = t.model.read_with(cx, |m, _| flint_core::ClustersSnapshot {
+        clusters: m
+            .clusters
+            .iter()
+            .filter(|c| c.info.name != "kind-alpha")
+            .cloned()
+            .collect(),
+        ..Default::default()
+    });
+    t.feed(cx, Event::ClustersChanged(std::sync::Arc::new(snapshot)));
+    assert_eq!(
+        remembered(cx),
+        0,
+        "the removed context's sections are forgotten"
+    );
+}

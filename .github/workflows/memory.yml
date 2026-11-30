@@ -83,3 +83,41 @@ jobs:
           path: ${{ runner.temp }}/up-26-load.json
           if-no-files-found: warn
           retention-days: 30
+
+  # The memory soak (#126): the app on the fake API server for 30 minutes with a churning Pods
+  # list, a chatty log tab and a shell tab. Fails on a sustained RSS climb after warm-up; the
+  # samples are an artifact. Not on PRs, for the cost reasons above.
+  macos-soak:
+    name: macos-soak (memory)
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: macos-latest
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: -D warnings
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-tests
+          save-if: false
+      - name: Build the app with the automation channel
+        run: cargo build -p flint-app --features automation --bin flint --locked
+      - name: Memory soak
+        timeout-minutes: 45
+        env:
+          FLINT_E2E_APP_BIN: ${{ github.workspace }}/target/debug/flint
+          FLINT_E2E_SOAK_SECS: "1800"
+          FLINT_E2E_SOAK_REPORT: ${{ runner.temp }}/memory-soak.json
+        run: >
+          cargo test -p flint-e2e --test app --locked --
+          --ignored --exact soak::memory_stays_flat_under_churn_logs_and_a_shell --nocapture
+      - name: Upload the soak samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-soak-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/memory-soak.json
+          if-no-files-found: warn
+          retention-days: 30

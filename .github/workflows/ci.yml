@@ -443,10 +443,11 @@ jobs:
           FLINT_E2E_APP_BIN: ${{ github.workspace }}/target/debug/flint
           FLINT_AUTOMATION_SCREENSHOTS: ${{ runner.temp }}/e2e-shots
         # The kind test returns early without FLINT_TEST_KUBECONFIG; skip it so it never shows as passed.
-        # The UP-26 load test runs nightly (`macos-load` in memory.yml).
+        # The UP-26 load test and the memory soak run nightly (`macos-load`, `macos-soak` in memory.yml).
         run: >
           cargo test -p flint-e2e --test app --locked -- --ignored
           --skip up_41_shell_on_kind --skip up_26_large_list_stays_responsive
+          --skip memory_stays_flat_under_churn_logs_and_a_shell
       - name: Upload app e2e screenshots
         id: screenshots
         if: always() && steps.e2e.outcome != 'skipped'

@@ -2037,11 +2037,13 @@ impl ResourceList {
                     .into_any_element(),
             );
         }
-        if let Some(limit) = &snapshot.limited_to
-            && !limit.listed.is_empty()
+        if let Some(text) = snapshot
+            .limited_to
+            .as_ref()
+            .and_then(|limit| limited_banner(&self.label, limit))
         {
             banners.push(
-                notice("list-limited", limited_text(&self.label, limit), theme.info)
+                notice("list-limited", text, theme.info)
                     .test_support()
                     .into_any_element(),
             );
@@ -2133,24 +2135,71 @@ fn rows_revision(snapshot: &KindSnapshot, namespace: Option<&str>) -> Option<u64
     (revision > 0).then_some(revision)
 }
 
+/// Where the namespaces a list left out past its cap are picked: a cluster's own namespace
+/// filter, which a cluster set's list does not offer, so a set member's text says to select
+/// that cluster first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespacePick {
+    /// The list's own namespace filter.
+    Filter,
+    /// The namespace filter of the member's cluster, once selected.
+    SelectCluster,
+}
+
 /// "Showing Pods in 2 namespaces only (demo, team-a): you may not list Pods in all namespaces."
-pub fn limited_text(label: &str, limit: &flint_core::NamespaceLimit) -> String {
-    let names = limit.listed.join(", ");
-    let count = match limit.listed.len() {
-        1 => "1 namespace".to_owned(),
-        n => format!("{n} namespaces"),
-    };
-    let mut text = format!(
-        "Showing {label} in {count} only ({names}): you may not list {label} in all namespaces."
-    );
+/// Then the namespaces whose lists failed, and how many were left out, if any. A list that
+/// listed no namespace leaves the first sentence out: its state says why.
+pub fn limited_text(
+    label: &str,
+    limit: &flint_core::NamespaceLimit,
+    pick: NamespacePick,
+) -> String {
+    let mut sentences = Vec::new();
+    if !limit.listed.is_empty() {
+        let names = limit.listed.join(", ");
+        let count = match limit.listed.len() {
+            1 => "1 namespace".to_owned(),
+            n => format!("{n} namespaces"),
+        };
+        sentences.push(format!(
+            "Showing {label} in {count} only ({names}): you may not list {label} in all namespaces."
+        ));
+    }
     // A lane fails on a 403 or a 404, and the limit does not say which: claim neither.
     if !limit.denied.is_empty() {
-        text.push_str(&format!(
-            " Could not list {label} in: {}.",
+        sentences.push(format!(
+            "Could not list {label} in: {}.",
             limit.denied.join(", ")
         ));
     }
-    text
+    sentences.extend(unlisted_text(limit, pick));
+    sentences.join(" ")
+}
+
+/// The banner of a namespace-limited list: [`limited_text`], when it lists some namespaces or
+/// left some out. One that listed none and left none out has its state say why.
+pub fn limited_banner(label: &str, limit: &flint_core::NamespaceLimit) -> Option<String> {
+    (!limit.listed.is_empty() || limit.unlisted > 0)
+        .then(|| limited_text(label, limit, NamespacePick::Filter))
+}
+
+/// "3 more namespaces were not listed: ...", for a list that left namespaces out past its cap.
+pub fn unlisted_text(limit: &flint_core::NamespaceLimit, pick: NamespacePick) -> Option<String> {
+    let (it, them) = match pick {
+        NamespacePick::Filter => (
+            "pick it in the namespace filter",
+            "pick the ones you need in the namespace filter",
+        ),
+        NamespacePick::SelectCluster => (
+            "select this cluster to pick it in its namespace filter",
+            "select this cluster to pick the ones you need in its namespace filter",
+        ),
+    };
+    match limit.unlisted {
+        0 => None,
+        1 => Some(format!("1 more namespace was not listed: {it}.")),
+        n => Some(format!("{n} more namespaces were not listed: {them}.")),
+    }
 }
 
 impl list_model::CellText for SharedString {
