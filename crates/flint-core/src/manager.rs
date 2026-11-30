@@ -422,6 +422,11 @@ enum Internal {
     },
     /// Time to look again at files that were found emptied.
     SettleEmptied,
+    /// Every write check of a read had stopped waiting when its turn came, so it did not start.
+    WriteReadUnwanted {
+        /// Counts those checks as still to report ([`ClusterManager::write_checks`]).
+        check: Arc<()>,
+    },
     /// Time to read again files that were still changing when a read gave up.
     ReadAgain,
     /// The read of the kubeconfig files made for the write checks in `checks`, started after each
@@ -1710,6 +1715,12 @@ impl ClusterManager {
                     self.publish_holds();
                 }
             }
+            Internal::WriteReadUnwanted { check } => {
+                drop(check);
+                self.write_read_running = false;
+                self.refresh_if_idle().await;
+                self.start_write_read();
+            }
             Internal::SettleEmptied => {
                 self.settle_armed = false;
                 self.reload_kubeconfig().await;
@@ -2411,7 +2422,8 @@ impl ClusterManager {
     /// Answers whether a write may go out on `pin`, from a read of the files that starts after
     /// this call. The read runs off this loop, which goes on meanwhile. A check asked while a read
     /// for other checks runs waits for the next read, shared with every check asked by the time it
-    /// starts: never one that started before it.
+    /// starts: never one that started before it. A check queued behind a read that stalls can
+    /// take up to two read deadlines to be answered, refused: that one's and its own.
     fn check_write_pin(
         &mut self,
         cluster: ClusterId,
@@ -2458,7 +2470,14 @@ impl ClusterManager {
         let deadline = reader.deadline();
         let check = self.write_checks.clone();
         tokio::spawn(async move {
-            let read = reader.read_fresh(&paths, on_late).await.map(Box::new);
+            let wanted = || checks.iter().any(|c| !c.reply.is_closed());
+            let read = match reader.read_fresh(&paths, wanted, on_late).await {
+                Ok(read) => read.map(Box::new),
+                Err(kubeconfig::ReadUnwanted) => {
+                    let _ = internal.send(Internal::WriteReadUnwanted { check });
+                    return;
+                }
+            };
             let _ = internal.send(Internal::WriteRead {
                 checks,
                 paths,
@@ -4451,6 +4470,29 @@ mod tests {
         assert!(manager.next_write_checks.is_empty());
         let internal = manager.internal_rx.as_mut().unwrap();
         assert!(internal.try_recv().is_err());
+    }
+
+    // covers UP-54, UP-100: a check dropped while its read waits for its turn does not start
+    // that read once the turn comes.
+    #[tokio::test]
+    async fn a_check_dropped_while_its_read_waits_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://dev")).await;
+        manager.unlocks.unlock("dev", "https://dev");
+        let pin = manager.contexts.pin_confirmed("dev");
+        let hold = ReadHold::on(&dir.path().join("kubeconfig"));
+        manager.reader = KubeconfigReader::new(held_read, Duration::from_secs(5));
+        let (reader, paths) = (manager.reader.clone(), manager.kubeconfig_paths.clone());
+        let running = tokio::spawn(async move { reader.read(&paths, |_| {}).await });
+        hold.until_holding().await;
+
+        drop(ask_write(&mut manager, &pin));
+        drop(hold);
+        running.await.unwrap().expect("the other read finished");
+        let message = next_internal(&mut manager).await;
+        assert!(matches!(message, Internal::WriteReadUnwanted { .. }));
+        manager.handle_internal(message).await;
+        assert!(!manager.write_read_running);
     }
 
     /// Parses the files, then waits on a FIFO named `gate` beside them if there is one, so what

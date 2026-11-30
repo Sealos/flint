@@ -2223,27 +2223,19 @@ async fn a_preview_keeps_the_set_order_when_members_answer_out_of_order() {
         let fleet = Fleet::start(&[]).await;
         delay_read(fleet.server("a"), Duration::from_millis(800));
         delay_read(fleet.server("b"), Duration::from_millis(400));
-        let plan = FleetPlan::new(action.clone(), object(), fleet.members.clone()).unwrap();
-        let preview = tokio::spawn(fleet.core.handle.preview_fleet(plan));
-        let mut finished = Vec::new();
-        tokio::time::timeout(WAIT, async {
-            while finished.len() < NAMES.len() {
-                for name in NAMES {
-                    if !finished.contains(&name) && all_writes(fleet.server(name)) > 0 {
-                        finished.push(name);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("every member is dry-run");
+        let preview = fleet.preview(action.clone()).await;
+        // The order the members' dry runs reached their servers.
+        let mut finished = NAMES.map(|name| {
+            let first = fleet.server(name).writes().first().map(|w| w.arrived);
+            (first.expect("every member is dry-run"), name)
+        });
+        finished.sort();
+        let finished = finished.map(|(_, name)| name);
         assert_eq!(
             finished,
             ["c", "b", "a"],
             "finished out of order: {action:?}"
         );
-        let preview = tokio::time::timeout(WAIT, preview).await.unwrap().unwrap();
         let clusters: Vec<_> = preview.entries().iter().map(|e| e.cluster()).collect();
         assert_eq!(clusters, NAMES, "{action:?}");
         for entry in preview.entries() {
