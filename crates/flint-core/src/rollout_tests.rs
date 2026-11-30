@@ -208,6 +208,31 @@ fn wait_of(plural: &str, object: Value) -> Option<RolloutWait> {
     rollout_wait(&KindId::new("apps", plural), &object)
 }
 
+// A Deployment paused between a restart and its first read keeps its old pods, which must not
+// pass for restarted ones.
+#[test]
+fn a_restart_of_a_deployment_paused_since_fails_its_wait() {
+    let paused = deployment(
+        json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3}),
+        json!({"paused": true}),
+    );
+    let paused = serde_json::to_value(paused).unwrap();
+    assert_eq!(
+        restart_wait("deployments", &paused),
+        Some(RolloutWait::Failed(PAUSED_RESTART.to_owned()))
+    );
+    assert_eq!(wait_of("deployments", paused), Some(RolloutWait::Finished));
+}
+
+/// [`rollout_wait_after`] a rollout restart.
+fn restart_wait(plural: &str, object: &Value) -> Option<RolloutWait> {
+    let written = Written {
+        restart: true,
+        at: now(),
+    };
+    rollout_wait_after(&KindId::new("apps", plural), object, written)
+}
+
 fn deployment_value(status: Value) -> Value {
     serde_json::to_value(deployment(status, json!({}))).unwrap()
 }
@@ -253,6 +278,64 @@ fn a_deployment_past_its_progress_deadline_fails_the_wait() {
     );
 }
 
+/// [`rollout_wait_after`] a write sent `minutes_ago`.
+fn wait_after(object: &Deployment, minutes_ago: i64) -> Option<RolloutWait> {
+    let written = Written {
+        restart: false,
+        at: now() - SignedDuration::from_mins(minutes_ago),
+    };
+    let object = serde_json::to_value(object).unwrap();
+    rollout_wait_after(&KindId::new("apps", "deployments"), &object, written)
+}
+
+// covers #892: Kubernetes keeps a deadline condition through a scale, with the new
+// observedGeneration; the write's wait counts only one set after it was sent.
+#[test]
+fn a_deadline_condition_older_than_the_write_does_not_fail_its_wait() {
+    let mut scaled = deployment(
+        json!({"replicas": 3, "updatedReplicas": 1, "availableReplicas": 2,
+            "conditions": [condition("False", "ProgressDeadlineExceeded", 30)]}),
+        json!({"replicas": 0}),
+    );
+    assert!(matches!(
+        wait_after(&scaled, 1),
+        Some(RolloutWait::Waiting(_))
+    ));
+    // The same condition is the write's once it is dated after it.
+    assert!(matches!(
+        wait_after(&scaled, 31),
+        Some(RolloutWait::Failed(_))
+    ));
+    let status = scaled.status.as_mut().unwrap();
+    status.replicas = Some(0);
+    status.updated_replicas = Some(0);
+    status.available_replicas = Some(0);
+    assert_eq!(wait_after(&scaled, 1), Some(RolloutWait::Finished));
+}
+
+// covers #892: a paused Deployment rolls nothing out and keeps its old deadline condition, so a
+// write to it waits for its replica counts only.
+#[test]
+fn a_paused_deployment_wait_follows_its_replica_counts() {
+    let mut paused = deployment(
+        json!({"replicas": 3, "updatedReplicas": 1, "availableReplicas": 3,
+            "conditions": [condition("False", "ProgressDeadlineExceeded", 30)]}),
+        json!({"paused": true, "replicas": 5}),
+    );
+    // The dashboard still shows the stalled rollout.
+    let shown = rollout_of(&paused, now()).map(|r| r.state);
+    assert_eq!(shown, Some(RolloutState::Stalled));
+    assert!(matches!(
+        wait_after(&paused, 1),
+        Some(RolloutWait::Waiting(_))
+    ));
+    let status = paused.status.as_mut().unwrap();
+    status.replicas = Some(5);
+    status.available_replicas = Some(5);
+    // updatedReplicas stays below 5 until it is resumed.
+    assert_eq!(wait_after(&paused, 1), Some(RolloutWait::Finished));
+}
+
 #[test]
 fn a_stateful_set_wait_follows_ready_replicas_revisions_and_partition() {
     let set = |status: Value, strategy: Value| {
@@ -286,9 +369,14 @@ fn a_stateful_set_wait_follows_ready_replicas_revisions_and_partition() {
     let old_revision = json!({"observedGeneration": 2, "replicas": 3, "readyReplicas": 3,
         "availableReplicas": 3, "updatedReplicas": 0, "currentRevision": "r1",
         "updateRevision": "r2"});
+    let ready = set(old_revision, on_delete.clone());
     assert_eq!(
-        wait_of("statefulsets", set(old_revision, on_delete.clone())),
+        wait_of("statefulsets", ready.clone()),
         Some(RolloutWait::Finished)
+    );
+    assert_eq!(
+        restart_wait("statefulsets", &ready),
+        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
     );
     let starting = json!({"observedGeneration": 2, "replicas": 3, "readyReplicas": 1});
     assert!(matches!(
@@ -364,6 +452,16 @@ fn a_daemon_set_wait_follows_updated_and_available_pods() {
         wait_of("daemonsets", set(1, 2)),
         Some(RolloutWait::Waiting(_))
     ));
+    let mut on_delete = set(0, 2);
+    on_delete["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
+    assert_eq!(
+        restart_wait("daemonsets", &on_delete),
+        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
+    );
+    assert_eq!(
+        wait_of("daemonsets", on_delete),
+        Some(RolloutWait::Finished)
+    );
 }
 
 #[test]
