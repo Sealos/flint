@@ -1163,6 +1163,39 @@ impl ClusterManager {
                     }
                 });
             }
+            Request::FetchSchemas {
+                cluster,
+                api_version,
+                member,
+                reply,
+            } => {
+                // Before any client is taken: a row's read never reaches a replacement server.
+                if let Some(why) = member.as_ref().and_then(|m| self.member_changed(m)) {
+                    let _ = reply.send(Err(why));
+                    return;
+                }
+                let Some(client) = self.client(&cluster) else {
+                    let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
+                    return;
+                };
+                let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
+                tokio::spawn(async move {
+                    let mut reply = reply;
+                    let read =
+                        crate::yaml_schema::fetch(&client, &api_version, read::DETAIL_TIMEOUT);
+                    // A closed editor drops the receiver: stop the read.
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => {}
+                        result = read => {
+                            let result = result
+                                .map(Arc::new)
+                                .map_err(|e| e.for_target(&target).summary().to_string());
+                            let _ = reply.send(result);
+                        }
+                    }
+                });
+            }
             Request::FetchPinnedObject {
                 cluster,
                 pin,
@@ -1762,6 +1795,9 @@ impl ClusterManager {
                 // Made under consent in the background: like a kept feed, its first failure
                 // waits for a sign-in, with no retry.
                 let unattended = slot.access.unattended() && !active;
+                // Unless its sign-in only waited behind others, which ran nothing: that is
+                // tried again like a network failure.
+                let waited_out = unattended && slot.access.waited_out();
                 // Made by one sign-in from the set view: an ended lease means it was used up, or
                 // a file change stopped it, and the member waits for a sign-in, with no retry.
                 let once = slot.access.signed_in_once_access() && !active;
@@ -1811,7 +1847,7 @@ impl ClusterManager {
                 let connected = result.is_ok();
                 let outcome = match &result {
                     Ok(_) => AttemptOutcome::Connected,
-                    Err(error) if rejected || unattended || once => {
+                    Err(error) if (rejected || unattended || once) && !waited_out => {
                         AttemptOutcome::AuthRejected(error.clone())
                     }
                     Err(error) => AttemptOutcome::Failed(error.clone()),
@@ -1845,7 +1881,7 @@ impl ClusterManager {
                 }
                 // A background attempt under consent fails once, and keep watching with it. One
                 // ended by a file change is no failure: the reload decides.
-                if unattended && !connected && self.definitions_settled() {
+                if unattended && !connected && !waited_out && self.definitions_settled() {
                     self.member_signed_out(&cluster);
                 }
                 if connected {

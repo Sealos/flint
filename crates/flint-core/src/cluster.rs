@@ -131,6 +131,14 @@ fn exec_not_found_message(command: Option<&str>) -> String {
 pub enum PluginProblem {
     /// A token refresh did not finish within [`CONNECT_TIMEOUT`]: it may wait for a login.
     TimedOut,
+    /// A run nobody watches (under keep-watching consent) was still running at
+    /// [`crate::keep_watching::BACKGROUND_SIGN_IN_DEADLINE`], its time queued included: it may
+    /// wait for a browser sign-in nobody sees.
+    TimedOutUnattended,
+    /// A run nobody watches was still waiting for its turn behind other sign-ins at
+    /// [`crate::keep_watching::BACKGROUND_SIGN_IN_DEADLINE`], so it never started. It is tried
+    /// again.
+    WaitedBehindOthers,
     /// It timed out before and may prompt, so it is not run again until `until` (local
     /// `HH:MM`), unless the cluster is selected or retried.
     Resting { until: String },
@@ -153,6 +161,15 @@ fn plugin_problem_message(command: Option<&str>, problem: &PluginProblem) -> Str
             "authentication failed: {plugin} did not finish within {}; it may be waiting for a \
              login. Run it in a terminal (for example, log in again) and retry.",
             go_duration(CONNECT_TIMEOUT)
+        ),
+        PluginProblem::TimedOutUnattended => format!(
+            "authentication failed: {plugin} did not finish within {} in the background; the \
+             sign-in may need a browser. Select the cluster to sign in.",
+            go_duration(crate::auth_plugin::UNATTENDED_DEADLINE)
+        ),
+        PluginProblem::WaitedBehindOthers => format!(
+            "authentication failed: {plugin} waited too long behind other sign-ins in the \
+             background and did not start; it is tried again"
         ),
         PluginProblem::Resting { until } => format!(
             "authentication failed: {plugin} timed out, so it is not run again until {until}; \

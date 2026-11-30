@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kube::config::{AuthInfo, Kubeconfig};
+use kube::config::{AuthInfo, ExecConfig, Kubeconfig};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
@@ -606,7 +606,17 @@ fn shown_command(auth: &AuthInfo) -> Option<String> {
 
 /// The program as the plugin is started with it, and the `PATH` its `env` sets, if it does.
 fn plugin_program(auth: &AuthInfo) -> Option<PluginProgram> {
-    let exec = auth.exec.as_ref()?;
+    exec_program(auth.exec.as_ref()?)
+}
+
+/// The absolute path of the file `exec`'s command runs, found as the consent finds it
+/// ([`PluginProgram::resolve`]), if it can be.
+pub(crate) fn resolved_program(exec: &ExecConfig) -> Option<PathBuf> {
+    exec_program(exec)?.resolve(std::env::var_os("PATH").as_deref())
+}
+
+/// [`plugin_program`] of `exec`.
+fn exec_program(exec: &ExecConfig) -> Option<PluginProgram> {
     let path_var = exec.env.iter().flatten().rev().find_map(|item| {
         (item.get("name").map(String::as_str) == Some("PATH"))
             .then(|| item.get("value").map(OsString::from))
@@ -626,6 +636,11 @@ fn secret_name(name: &str) -> bool {
         .iter()
         .any(|word| name.contains(word))
 }
+
+/// How long a background sign-in may take, its wait for its turn included (ADR-0022). A
+/// command still running then most likely waits for a person, on a browser sign-in nobody sees:
+/// it is ended, and the cluster needs a sign-in.
+pub const BACKGROUND_SIGN_IN_DEADLINE: Duration = Duration::from_secs(20);
 
 /// What a cluster's toggle says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +671,9 @@ pub enum BackgroundSignIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepWatchView {
     pub status: KeepWatching,
+    /// It needs a sign-in because its background sign-in did not finish within
+    /// [`BACKGROUND_SIGN_IN_DEADLINE`]: the sign-in may need a browser.
+    pub may_need_browser: bool,
     pub sign_in: BackgroundSignIn,
     /// The command the background sign-in toggle names, when the credential is an exec plugin.
     pub command: Option<String>,
