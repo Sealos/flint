@@ -1,9 +1,10 @@
 //! Keep watching saved from the Settings view (#961): the save is checked as the overview's
 //! toggle is, the cap counts the whole save, and nothing of it lets a sign-in command run.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::tests::{allow, set_manager, sync};
+use super::tests::{allow, manager_on, set_manager, sync, watched_other};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::keep_watching::{
     BackgroundSignIn, KeepWatching, KeepWatchingOn, MAX_WATCHED_CLUSTERS, PluginApproval,
@@ -17,9 +18,23 @@ async fn save(
     manager: &mut ClusterManager,
     writes: Vec<SettingsWrite>,
 ) -> Result<Arc<Settings>, String> {
+    let revoked = manager.kept_grants().signed_revocations(&writes);
+    save_asked(manager, writes, revoked).await
+}
+
+/// [`save`], asked for when the grants had been ended `revoked` times, as the handle records.
+async fn save_asked(
+    manager: &mut ClusterManager,
+    writes: Vec<SettingsWrite>,
+    revoked: HashMap<String, u64>,
+) -> Result<Arc<Settings>, String> {
     let (reply, answer) = tokio::sync::oneshot::channel();
     manager
-        .handle_internal(Internal::WriteSettings { writes, reply })
+        .handle_internal(Internal::WriteSettings {
+            writes,
+            revoked,
+            reply,
+        })
         .await;
     sync(manager);
     answer.await.expect("an answer")
@@ -286,4 +301,109 @@ async fn a_settings_save_moving_the_kubeconfig_files_cannot_turn_watching_on() {
     .await
     .unwrap();
     assert_eq!(saved.kubeconfig_paths.len(), 1);
+}
+
+// An Off sent after a signed Save was asked for, while it waits or while its program is read,
+// wins: the Save is refused and no consent is given.
+#[tokio::test]
+async fn an_off_after_a_signed_save_was_asked_for_refuses_its_consent() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let approval = switch_on(&mut manager);
+    let writes = vec![on_signed(&manager, "dev", Some(approval))];
+    let asked = manager.kept_grants().signed_revocations(&writes);
+    // What the handle does for an Off, at once and outside the queue.
+    manager.kept_grants().revoke("dev");
+    let why = save_asked(&mut manager, writes, asked).await.unwrap_err();
+    assert!(why.contains("background sign-in"), "{why}");
+    assert!(manager.settings.watched_cluster("dev").is_none());
+    assert!(manager.keep.consents.is_empty());
+}
+
+// An Off that lands after the check but before the consent is held is not undone: the consent
+// is held only under the grants' lock, if no Off came since the Save was asked for.
+#[tokio::test]
+async fn an_off_after_the_check_is_not_undone_by_the_write() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let approval = switch_on(&mut manager);
+    let writes = vec![on_signed(&manager, "dev", Some(approval))];
+    let asked = manager.kept_grants().signed_revocations(&writes);
+    let consents = manager
+        .check_keep_watching_writes(&writes, &asked)
+        .await
+        .unwrap();
+    assert_eq!(consents.len(), 1);
+    manager.kept_grants().revoke("dev");
+    manager.writing_keep_watching(&writes);
+    let kept = writes.clone();
+    manager
+        .try_write_settings("the settings", move |dir| {
+            SettingsWrite::write_all(dir, &kept)
+        })
+        .await
+        .unwrap();
+    manager.wrote_keep_watching(&writes, consents, true);
+    assert!(manager.keep.consents.is_empty(), "no consent after the Off");
+}
+
+// At the cap, a Save that turns a running cluster off and two others on is refused, and the
+// cluster it turned off still stops: its feed ends and it shows Off, as after the toggle's Off.
+#[tokio::test]
+async fn a_refused_save_still_stops_what_it_turned_off() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let more = "- name: other\n  context:\n    cluster: c\n    user: s\n\
+                - name: third\n  context:\n    cluster: c\n    user: s\n";
+    let (mut manager, _) = manager_on(&plugin, config.path().to_owned(), more);
+    manager.active = Some("third".to_owned());
+    manager.sync_roles();
+    watched_other(&mut manager).await;
+    assert!(manager.keep.has_feed("other"));
+    let gone = (0..MAX_WATCHED_CLUSTERS - 1)
+        .map(|i| SettingsWrite::KeepWatching {
+            context: format!("gone-{i:02}"),
+            on: Some(KeepWatchingOn {
+                server: format!("https://gone-{i:02}.example"),
+                definition: 0,
+                sign_in: None,
+            }),
+        })
+        .collect::<Vec<_>>();
+    SettingsWrite::write_all(config.path(), &gone).unwrap();
+    manager.reload_settings().await;
+    sync(&mut manager);
+    assert_eq!(
+        manager.settings.watched_clusters.len(),
+        MAX_WATCHED_CLUSTERS
+    );
+    assert!(manager.keep.has_feed("other"));
+
+    let writes = vec![off("other"), on(&manager, "third"), on(&manager, "dev")];
+    let why = save(&mut manager, writes).await.unwrap_err();
+    assert_eq!(why, too_many_watched());
+    assert!(
+        manager.settings.watched_cluster("other").is_some(),
+        "not written"
+    );
+    assert!(!manager.keep.has_feed("other"), "its feed ended");
+    assert_eq!(manager.keep_status("other"), KeepWatching::Off);
+}
+
+// A signed Save asked again after it was written (a retry) gets the same answer, not a refusal
+// for an offer already used, and the consent stays.
+#[tokio::test]
+async fn a_signed_save_asked_again_gets_the_same_answer() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let approval = switch_on(&mut manager);
+    let write = on_signed(&manager, "dev", Some(approval));
+    save(&mut manager, vec![write.clone()]).await.unwrap();
+    assert!(manager.keep.consents.contains_key("dev"));
+    let again = save(&mut manager, vec![write]).await.unwrap();
+    assert!(again.watched_cluster("dev").is_some());
+    assert!(manager.keep.consents.contains_key("dev"));
 }

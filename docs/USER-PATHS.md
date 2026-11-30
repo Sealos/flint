@@ -1038,8 +1038,9 @@ Deferred until cluster sets are scheduled (#199).
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
   naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
-  entry, or not at all. A program replaced since refuses the Save. Saving without it leaves the cluster off, the row
-  says why, and Settings stays open, a Save and close or quit included.
+  entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
+  (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 

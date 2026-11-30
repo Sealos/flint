@@ -505,3 +505,49 @@ async fn save_and_quit_with_all_declined_stays_open(cx: &mut TestAppContext) {
     assert_eq!(alpha.keep_watching_note.as_deref(), Some(DECLINED));
     assert!(!t.settings_toml().contains("watched_clusters"));
 }
+
+// covers UP-138: a sign-in definition changed on disk after the switch was turned on refuses
+// the whole Save, the other edits included, and the switch is off until clicked again.
+#[gpui_kit::test]
+async fn a_definition_changed_after_the_switch_refuses_the_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(cx, dir.path(), "", plugin_clusters).await;
+    set(cx, &t, "kind-alpha", true);
+    switch_on(cx, &t, "kind-alpha", "settings-override-0-sign-in").await;
+    t.dispatch(
+        cx,
+        "settings::EditDesktopNotifications",
+        json!({ "enabled": true }),
+    )
+    .unwrap();
+    let model = t.model.clone();
+    let before = model.read_with(cx, |m, _| {
+        m.keep_watching("kind-alpha").and_then(|v| v.shown_sign_in)
+    });
+    let kubeconfig = dir.path().join("kubeconfig");
+    let changed = std::fs::read_to_string(&kubeconfig)
+        .unwrap()
+        .replace("/usr/bin/false", "/usr/bin/true");
+    std::fs::write(&kubeconfig, changed).unwrap();
+    let core = model.read_with(cx, |m, _| m.core().clone());
+    core.reload_kubeconfig().await.unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .keep_watching("kind-alpha")
+            .is_some_and(|v| v.shown_sign_in.is_some() && v.shown_sign_in != before)
+    })
+    .await;
+
+    t.click(cx, "settings-save");
+    let s = state(cx, &t).settings;
+    let note = s.note.unwrap_or_default();
+    assert!(note.contains("changed"), "{note}");
+    assert!(s.dirty, "nothing of the Save is dropped");
+    assert!(!s.saving);
+    assert!(t.settings_toml().is_empty(), "nothing is written");
+    assert_eq!(
+        row(cx, &t, "kind-alpha").unwrap().sign_in_consent,
+        Some(false)
+    );
+}

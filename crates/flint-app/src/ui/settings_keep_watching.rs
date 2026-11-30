@@ -88,13 +88,43 @@ pub struct KeepWatchingDraft {
     pub consents: BTreeMap<String, HeldSignIn>,
     /// Why a Save left a row's Keep watching off.
     pub notes: BTreeMap<String, String>,
+    /// The switch click each cluster's offer is awaited for, by its number: an answer to any
+    /// other, or after the draft was dropped, is dropped too.
+    asked: BTreeMap<String, u64>,
+    /// The number of the next click; never reused, Revert included.
+    next_ask: u64,
 }
 
 impl KeepWatchingDraft {
-    /// Drops what the draft held (Revert, Reload, Discard).
+    /// Drops what the draft held (Revert, Reload, Discard), offers still awaited included.
     pub fn clear(&mut self) {
         self.consents.clear();
         self.notes.clear();
+        self.asked.clear();
+    }
+
+    /// A click on `context`'s switch asks the core for an offer: the number its answer must
+    /// carry. It replaces any click before.
+    pub fn ask(&mut self, context: &str) -> u64 {
+        self.next_ask += 1;
+        self.asked.insert(context.to_owned(), self.next_ask);
+        self.next_ask
+    }
+
+    /// Whether the answer to click `ask` on `context`'s switch still counts: it is the newest,
+    /// and the switch was not turned off nor the draft dropped since. It counts once.
+    pub fn answered(&mut self, context: &str, ask: u64) -> bool {
+        if self.asked.get(context) != Some(&ask) {
+            return false;
+        }
+        self.asked.remove(context);
+        true
+    }
+
+    /// Turns `context`'s switch off, an offer still awaited included.
+    pub fn switch_off(&mut self, context: &str) {
+        self.consents.remove(context);
+        self.asked.remove(context);
     }
 
     /// The switch of `context`, if it is on for the definition `view` shows.
@@ -164,6 +194,25 @@ pub fn declined(
             views
                 .get(*context)
                 .is_some_and(|view| needs_consent(view) && !held.consented(context, view))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The clusters `draft` turns on whose switch was turned on for a definition the view no longer
+/// shows: the definition changed since the click, so Save refuses until it is clicked again.
+pub fn stale(
+    draft: &SettingsDraft,
+    views: &BTreeMap<ClusterId, KeepWatchView>,
+    held: &KeepWatchingDraft,
+) -> Vec<String> {
+    turned_on(draft)
+        .filter(|context| {
+            views.get(*context).is_some_and(|view| {
+                needs_consent(view)
+                    && held.consents.contains_key(*context)
+                    && !held.consented(context, view)
+            })
         })
         .map(str::to_owned)
         .collect()
@@ -385,6 +434,30 @@ mod tests {
         held.notes.insert("plugin".into(), "why".into());
         held.clear();
         assert!(held.consents.is_empty() && held.notes.is_empty());
+    }
+
+    // An offer answered after Revert, after the switch was turned off, or after a newer click is
+    // dropped: only the newest click of the draft as it is counts, and only once.
+    #[test]
+    fn only_the_newest_click_of_the_draft_is_answered() {
+        let mut held = KeepWatchingDraft::default();
+        let before_revert = held.ask("a");
+        held.clear();
+        assert!(!held.answered("a", before_revert), "Revert drops it");
+        let again = held.ask("a");
+        assert_ne!(again, before_revert, "numbers are never reused");
+        assert!(!held.answered("a", before_revert));
+
+        let older = held.ask("b");
+        let newer = held.ask("b");
+        assert!(!held.answered("b", older), "a newer click replaces it");
+        assert!(held.answered("b", newer));
+        assert!(!held.answered("b", newer), "it counts once");
+
+        let off = held.ask("c");
+        held.switch_off("c");
+        assert!(!held.answered("c", off), "turned off since");
+        assert!(held.answered("a", again));
     }
 
     // What refuses an edit: what the core says, but the cap, which Save counts over the draft.

@@ -461,7 +461,7 @@ impl Workspace {
         let held = &mut self.settings_page.thresholds.keep_watching;
         held.notes.remove(context);
         if !enabled {
-            held.consents.remove(context);
+            held.switch_off(context);
         }
         self.keep_row(context);
         let change = Change::KeepWatching {
@@ -486,7 +486,7 @@ impl Workspace {
         }
         let held = &mut self.settings_page.thresholds.keep_watching;
         let Some(shown) = shown else {
-            held.consents.remove(context);
+            held.switch_off(context);
             cx.notify();
             return;
         };
@@ -495,6 +495,14 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.ask_settings_offer(context, shown, cx);
+    }
+
+    /// Asks the core for the offer of `context`'s switch at `shown`, and holds it approved once
+    /// it comes, if it answers the newest click of the draft as it is then: one answered after
+    /// Revert, the switch turned off or a newer click is dropped.
+    fn ask_settings_offer(&mut self, context: &str, shown: u64, cx: &mut Context<Self>) {
+        let ask = self.settings_page.thresholds.keep_watching.ask(context);
         let offer = self
             .model
             .read(cx)
@@ -504,7 +512,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let offer = offer.await;
             let _ = this.update(cx, |ws, cx| {
+                let open = ws.settings_page.open;
                 let held = &mut ws.settings_page.thresholds.keep_watching;
+                if !open || !held.answered(&context, ask) {
+                    return;
+                }
                 match offer {
                     Ok(offer) => {
                         held.notes.remove(&context);
@@ -521,6 +533,30 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Before a Save: a cluster the draft turns on whose switch was turned on for a definition
+    /// it no longer has refuses the whole Save, and its switch is off. Whether any did.
+    pub(super) fn refuse_stale_keep_watching(&mut self, cx: &mut Context<Self>) -> bool {
+        let views = self.model.read(cx).keep_watching_views();
+        let stale = keep_watching::stale(
+            &self.settings_page.draft,
+            &views,
+            &self.settings_page.thresholds.keep_watching,
+        );
+        let Some(first) = stale.first() else {
+            return false;
+        };
+        self.settings_page.save_note = Some(format!(
+            "Not saved: \"{first}\" changed. Turn its background sign-in on again, then save."
+        ));
+        for context in &stale {
+            self.settings_page
+                .thresholds
+                .keep_watching
+                .switch_off(context);
+        }
+        true
     }
 
     /// Before a Save: a cluster the draft turns on whose sign-in runs a command, without its
@@ -910,30 +946,7 @@ impl Workspace {
         shown: u64,
         cx: &mut Context<Self>,
     ) {
-        let offer = self
-            .model
-            .read(cx)
-            .core()
-            .offer_settings_sign_in(context, shown);
-        let context = context.to_owned();
-        cx.spawn(async move |this, cx| {
-            let offer = offer.await;
-            let _ = this.update(cx, |ws, cx| {
-                let held = &mut ws.settings_page.thresholds.keep_watching;
-                match offer {
-                    Ok(offer) => {
-                        let approval = offer.approve();
-                        held.consents
-                            .insert(context, keep_watching::HeldSignIn { shown, approval });
-                    }
-                    Err(why) => {
-                        held.notes.insert(context, why);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.ask_settings_offer(context, shown, cx);
     }
 
     /// Why `context`'s row says its Keep watching stays off, if it does.

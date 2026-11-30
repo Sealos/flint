@@ -361,6 +361,7 @@ enum Internal {
     /// Write settings, then say how ([`crate::CoreHandle::write_settings`]).
     WriteSettings {
         writes: Vec<settings::SettingsWrite>,
+        revoked: HashMap<ClusterId, u64>,
         reply: tokio::sync::oneshot::Sender<Result<Arc<Settings>, String>>,
     },
     Connected {
@@ -908,10 +909,16 @@ impl ClusterManager {
             Request::ReloadKubeconfig { reply } => {
                 let _ = self.internal_tx.send(Internal::ReloadKubeconfig { reply });
             }
-            Request::WriteSettings { writes, reply } => {
-                let _ = self
-                    .internal_tx
-                    .send(Internal::WriteSettings { writes, reply });
+            Request::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
+                let _ = self.internal_tx.send(Internal::WriteSettings {
+                    writes,
+                    revoked,
+                    reply,
+                });
             }
             Request::ApplyProxy {
                 setting,
@@ -1673,7 +1680,11 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Internal::ProxyReportDue { change } => self.proxy_report_due(change),
-            Internal::WriteSettings { writes, reply } => {
+            Internal::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
                 let unprotect = writes.iter().any(|write| {
                     matches!(
                         write,
@@ -1682,9 +1693,11 @@ impl ClusterManager {
                 });
                 // Keep watching turned on is checked as the overview's toggle checks it, and the
                 // consent a row's switch gave is checked again against what runs now.
-                let consents = match self.check_keep_watching_writes(&writes).await {
+                let consents = match self.check_keep_watching_writes(&writes, &revoked).await {
                     Ok(consents) => consents,
                     Err(why) => {
+                        // What it turned off stays off, its grant already ended by the handle.
+                        self.refused_keep_watching(&writes);
                         let _ = reply.send(Err(why));
                         return;
                     }

@@ -417,6 +417,12 @@ impl Workspace {
         if !self.can_save_settings(cx) {
             return;
         }
+        // A switch turned on for a definition changed since refuses the whole Save: it was not
+        // agreed to what runs now.
+        if self.refuse_stale_keep_watching(cx) {
+            cx.notify();
+            return;
+        }
         // A cluster whose sign-in runs a command, turned on without its consent, stays off, and
         // Settings stays open (a Save and close or quit included) so its row can say why.
         let then = if self.decline_unconsented_keep_watching(cx) {

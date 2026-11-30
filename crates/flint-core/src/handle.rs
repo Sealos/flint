@@ -386,6 +386,8 @@ pub(crate) enum Request {
     /// Write these settings in order, and say how that went.
     WriteSettings {
         writes: Vec<crate::settings::SettingsWrite>,
+        /// How many times the grant of each cluster turned on with consent was ended, when asked.
+        revoked: std::collections::HashMap<ClusterId, u64>,
         reply: oneshot::Sender<Result<Arc<crate::Settings>, String>>,
     },
     /// Save this proxy setting, put it in use and connect everything again on it.
@@ -1420,8 +1422,14 @@ impl CoreHandle {
                 self.end_kept_grant(context);
             }
         }
+        // A consent a row's switch gave is refused if its grant is ended from now on.
+        let revoked = self.kept.signed_revocations(&writes);
         let (reply, rx) = oneshot::channel();
-        let sent = self.requests.push(Request::WriteSettings { writes, reply });
+        let sent = self.requests.push(Request::WriteSettings {
+            writes,
+            revoked,
+            reply,
+        });
         async move {
             if sent.is_err() {
                 return Err("the settings could not be sent to be written".to_owned());
