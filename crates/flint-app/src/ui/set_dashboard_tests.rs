@@ -320,8 +320,15 @@ fn every_problem_list_kind_has_an_entry() {
         "deployments",
         "statefulsets",
         "daemonsets",
+        "horizontalpodautoscalers",
+        "scaledobjects",
     ] {
         assert!(kind_entry(kind).is_some(), "{kind}");
+    }
+    // Every autoscaler's list, as its problems name it.
+    for scaler in flint_core::Scaler::ALL {
+        let (id, _) = kind_entry(scaler.resource()).expect("an entry");
+        assert_eq!(id, KindId::new(scaler.group(), scaler.resource()));
     }
     assert!(kind_entry("configmaps").is_none());
 }
@@ -498,6 +505,40 @@ async fn a_count_opens_the_combined_list_of_exactly_what_it_counted(cx: &mut Tes
     assert!(!dashboard_open(cx, &t));
     assert!(shown_label(cx, &t).unwrap().contains("kind-beta"));
     assert_eq!(matched(cx, &t), 1);
+}
+
+// covers UP-136: a member's KEDA count opens ScaledObjects filtered to what it counted.
+#[gpui_kit::test]
+async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    view.update(cx, |view, _| {
+        let mut counted = CountedObjects::default();
+        counted.insert(Some("default"), "web", Some("uid-web"));
+        let lists = ProblemLists::from([(
+            ProblemCategory::Keda,
+            vec![ProblemList {
+                kind: "scaledobjects",
+                filter: ObjectFilter {
+                    label: "ScaledObjects that cannot scale or sit at their maximum".to_owned(),
+                    objects: Arc::new(counted),
+                },
+            }],
+        )]);
+        let test = view.test_feeds.as_mut().unwrap();
+        test.lists.insert("kind-beta".to_owned(), lists);
+    });
+    t.dispatch(
+        cx,
+        OPEN_PROBLEM,
+        json!({ "category": "keda", "cluster": "kind-beta" }),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t), "the KEDA link opened nothing");
+    let label = shown_label(cx, &t).expect("a filtered list");
+    assert!(label.contains("ScaledObjects"), "{label}");
+    assert!(label.contains("kind-beta"), "{label}");
 }
 
 #[gpui_kit::test]

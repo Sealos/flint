@@ -284,6 +284,78 @@ pub fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// KEDA's `scaledobjects`, which the recorded cluster does not serve.
+pub fn scaled_objects() -> Gvr {
+    Gvr::new("keda.sh", "v1alpha1", "scaledobjects")
+}
+
+/// Copies the fixtures in `from` to `to`, adding KEDA's `scaledobjects` with none of them yet,
+/// for a server that serves KEDA.
+pub fn copy_with_keda(from: &Path, to: &Path) -> Result<()> {
+    copy_tree(from, to)?;
+    let layout = Layout::new(to);
+    let discovery = layout.discovery_groups();
+    let mut groups = read_json(&discovery)?;
+    let Some(items) = groups["items"].as_array_mut() else {
+        bail!("{} has no items", discovery.display());
+    };
+    items.push(serde_json::json!({
+        "metadata": {"name": "keda.sh"},
+        "versions": [{
+            "freshness": "Current",
+            "version": "v1alpha1",
+            "resources": [{
+                "resource": "scaledobjects",
+                "responseKind": {"group": "keda.sh", "kind": "ScaledObject", "version": "v1alpha1"},
+                "scope": "Namespaced",
+                "shortNames": ["so"],
+                "singularResource": "scaledobject",
+                "verbs": ["delete", "deletecollection", "get", "list", "patch", "create", "update",
+                          "watch"],
+            }],
+        }],
+    }));
+    write_json(&discovery, &groups)?;
+    let gvr = scaled_objects();
+    write_json(
+        &layout.table(&gvr),
+        &serde_json::json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "Table",
+            "metadata": {"resourceVersion": "1"},
+            "columnDefinitions": [
+                {"name": "Name", "type": "string", "format": "name", "priority": 0},
+                {"name": "Age", "type": "date", "format": "", "priority": 0},
+            ],
+            "rows": [],
+        }),
+    )?;
+    write_json(
+        &layout.objects(&gvr),
+        &serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObjectList",
+            "metadata": {"resourceVersion": "1"},
+            "items": [],
+        }),
+    )
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("listing {}", from.display()))? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying to {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn load_by_gvr(dir: &Path) -> Result<BTreeMap<Gvr, Value>> {
     let mut map = BTreeMap::new();
     for file in json_files(dir)? {
@@ -300,6 +372,15 @@ fn load_by_gvr(dir: &Path) -> Result<BTreeMap<Gvr, Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_copy_with_keda_serves_scaled_objects_and_keeps_the_rest() {
+        let to = tempfile::tempdir().unwrap();
+        copy_with_keda(Path::new(FIXTURES_DIR), to.path()).unwrap();
+        let fixtures = Fixtures::load(&Layout::new(to.path())).unwrap();
+        assert!(fixtures.resources.get(&scaled_objects()).is_some());
+        assert!(fixtures.resources.get(&Gvr::core("pods")).is_some());
+    }
 
     #[test]
     fn paths_round_trip_and_name_the_core_group() {

@@ -7,6 +7,7 @@
 //! of UP-62 to UP-64 and the cluster summary tool of UP-17 (not built, see docs/USER-PATHS.md).
 //! A short StatefulSet is left out too: it counts only after a hold-down that lasts a minute.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use flint_core::telemetry::{
 };
 use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
 use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr};
+use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr, Options};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -346,5 +348,77 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     let (snapshot, watched, polled) = dashboard(&server).await;
     assert_eq!(watched, base, "{snapshot:#?}");
     assert_eq!(polled, polled_base);
+    assert!(server.writes().is_empty());
+}
+
+/// A ScaledObject whose conditions are `conditions`.
+fn scaled_object(name: &str, conditions: Value) -> Value {
+    object(
+        "keda.sh/v1alpha1",
+        "ScaledObject",
+        Some("demo"),
+        name,
+        json!({"spec": {"scaleTargetRef": {"name": name}, "minReplicaCount": 1,
+                        "maxReplicaCount": 5},
+               "status": {"conditions": conditions}}),
+    )
+}
+
+/// An HPA as [`hpa`] makes, owned by the ScaledObject `owner` as KEDA owns the HPAs it makes.
+fn keda_hpa(name: &str, owner: &str, condition: Value) -> Value {
+    let mut hpa = hpa(name, 1, condition);
+    hpa["metadata"]["ownerReferences"] = json!([{
+        "apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": owner,
+        "uid": format!("uid-{owner}"), "controller": true, "blockOwnerDeletion": true}]);
+    hpa
+}
+
+// covers UP-136: an HPA a ScaledObject owns gives one KEDA problem, matched by owner and not by
+// name, a paused ScaledObject gives none, a cluster without KEDA has a hidden zero, and the
+// counts of HPAs and KEDA stay apart.
+#[tokio::test]
+async fn up_136_keda_problems_are_counted_apart_from_hpas() {
+    // No KEDA in the recorded cluster: a known zero, and the cluster fully checked.
+    let plain = FakeApiServer::start().await.unwrap();
+    let (snapshot, _, _) = dashboard(&plain).await;
+    assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+    assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let (_, base, _) = dashboard(&server).await;
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    let ready = || json!([condition("Ready", "True", "ScaledObjectReady")]);
+    let at_max = || condition("ScalingLimited", "True", "TooManyReplicas");
+
+    server.set_object(&scaled_objects(), scaled_object("busy", ready()));
+    server.set_object(&hpas, keda_hpa("keda-hpa-busy", "busy", at_max()));
+    let paused = json!([
+        condition("Ready", "True", "ScaledObjectReady"),
+        condition("Paused", "True", "ScaledObjectPaused")
+    ]);
+    server.set_object(&scaled_objects(), scaled_object("resting", paused));
+    server.set_object(&hpas, keda_hpa("keda-hpa-resting", "resting", at_max()));
+    // Named like a ScaledObject's HPA, but not owned by one.
+    server.set_object(&hpas, hpa("keda-hpa-lookalike", 1, at_max()));
+    // Failing for less than the grace.
+    let failing = json!([condition("Ready", "False", "TriggerError")]);
+    server.set_object(&scaled_objects(), scaled_object("new-failure", failing));
+
+    let (snapshot, watched, _) = dashboard(&server).await;
+    assert_eq!(watched, plus(base, [0, 0, 0, 0, 1]), "{snapshot:#?}");
+    assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(1));
+    let keda_at_max = ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum);
+    assert_eq!(named(&snapshot, keda_at_max), ["scaler/busy"]);
+    let hpa_at_max = ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum);
+    assert_eq!(named(&snapshot, hpa_at_max), ["scaler/keda-hpa-lookalike"]);
+    let keda_cannot = ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale);
+    assert!(named(&snapshot, keda_cannot).is_empty());
     assert!(server.writes().is_empty());
 }

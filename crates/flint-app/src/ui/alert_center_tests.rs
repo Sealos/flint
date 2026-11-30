@@ -1082,3 +1082,89 @@ async fn an_hpa_that_cannot_scale_raises_an_alert(cx: &mut TestAppContext) {
     });
     assert!(server.writes().is_empty(), "{:?}", server.writes());
 }
+
+// covers UP-136: a ScaledObject whose HPA sits at its maximum, on a cluster kept watching that
+// serves KEDA, raises one alert naming the ScaledObject, not its HPA.
+#[gpui_kit::test]
+async fn a_scaled_object_at_its_maximum_raises_one_alert(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(std::path::Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&server, "b", Some("demo"))]).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\n\
+             server = \"{}\"\n",
+            server.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let notifier = Arc::clone(&sender);
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
+    pass_until(cx, &center, "b is checked", |center| {
+        center.tracker.checked.contains("b")
+    });
+
+    server.set_object(
+        &scaled_objects(),
+        serde_json::json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "busy-scaler", "namespace": "demo", "uid": "so-1",
+                         "resourceVersion": "1"},
+            "spec": {"scaleTargetRef": {"name": "web"}},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True", "reason": "ScaledObjectReady"}]},
+        }),
+    );
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    server.set_object(
+        &hpas,
+        serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "keda-hpa-busy-scaler", "namespace": "demo", "uid": "hpa-1",
+                         "resourceVersion": "1",
+                         "ownerReferences": [{"apiVersion": "keda.sh/v1alpha1",
+                                              "kind": "ScaledObject", "name": "busy-scaler",
+                                              "uid": "so-1", "controller": true}]},
+            "spec": {"minReplicas": 1, "maxReplicas": 5,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+            "status": {"desiredReplicas": 5, "conditions": [{
+                "type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas",
+                "lastTransitionTime": "2020-01-01T00:00:00Z"}]},
+        }),
+    );
+    server.send_watch(&scaled_objects(), WatchStep::Expired);
+    server.send_watch(&hpas, WatchStep::Expired);
+    pass_until(cx, &center, "b raises an alert", |center| {
+        center
+            .tracker
+            .recent()
+            .any(|r| &*r.notification.cluster == "b" && r.notification.body.contains("busy-scaler"))
+    });
+    let about_b = center.read_with(cx, |center, _| {
+        center
+            .tracker
+            .recent()
+            .filter(|r| &*r.notification.cluster == "b")
+            .map(|r| r.notification.body.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(about_b.len(), 1, "{about_b:?}");
+    assert!(about_b[0].contains("ScaledObject"), "{about_b:?}");
+    assert!(!about_b[0].contains("keda-hpa"), "{about_b:?}");
+    assert!(server.writes().is_empty(), "{:?}", server.writes());
+}
