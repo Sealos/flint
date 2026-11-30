@@ -546,11 +546,15 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
   refusal's sentence ("Can't restart the shell: alpha is not connected.", "Can't reconnect the logs: …";
   `detail::refused`). On a tab whose session runs, Cmd-R falls through to Refresh. The ended and failed banners of
-  log and shell tabs carry Reconnect and Restart shell buttons.
-- **Many tabs.** The strip scrolls the active tab into view whenever a tab opens, is shown or closes, and on the
-  frame after the tab bar changes width (the window or a pane was resized) or a kubeconfig reload changes chips. Show Dock Tabs (`dock::ShowTabList`,
-  Shift-Cmd-J, or the button at the strip's end) lists every tab with its cluster and status and shows the one
-  picked (`dock::ActivateTab`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  log and shell tabs carry Reconnect and Restart shell buttons, and a Copy error button (`dock::CopyTabError`) that
+  copies the failure's full text as the tab has it.
+- **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
+  fitted from the first one shown, the wheel moves it a tab at a time, and chevrons at its ends with a `+N` count
+  button say how many are out of view. It brings the active tab into view whenever a tab opens, is shown or closes,
+  and when the tab bar changes width (the window or a pane was resized) or a kubeconfig reload changes chips. The
+  count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the strip's end) lists every tab
+  with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar cluster with shells, log
+  streams or port forwards open on it carries a `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's

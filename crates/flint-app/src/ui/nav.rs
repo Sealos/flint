@@ -17,7 +17,6 @@ use flint_core::{
     ClusterDiscovery, ClusterId, KindId, NavEntry, NavSection, SectionKind, SyncState,
 };
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
@@ -601,13 +600,7 @@ impl Render for NavPanel {
                             "Discovering resources…"
                         })
                         .when(retry, |el| {
-                            el.child(
-                                Button::new("nav-retry")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Retry")
-                                    .on_click(registry::on_click(RetryConnection)),
-                            )
+                            el.child(super::theme::retry_button("nav-retry", RetryConnection))
                         }))
                     .into_any_element(),
                 );

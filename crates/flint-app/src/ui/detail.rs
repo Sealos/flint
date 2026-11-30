@@ -648,11 +648,7 @@ impl DetailView {
 
     /// Fetches the object again, from an error.
     fn render_retry(&self) -> Button {
-        Button::new("detail-retry")
-            .label("Retry")
-            .xsmall()
-            .disabled(self.fetching || self.gone)
-            .on_click(registry::on_click(Refresh))
+        super::theme::retry_button("detail-retry", Refresh).disabled(self.fetching || self.gone)
     }
 
     /// The name now belongs to another object, so the one this pane is for was deleted. Its copy

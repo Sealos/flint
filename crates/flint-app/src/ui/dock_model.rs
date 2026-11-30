@@ -62,6 +62,109 @@ pub fn ends_a_session(status: TabStatus, reads_to_end: bool) -> bool {
         )
 }
 
+/// The width the tab strip leaves for its hidden-tabs count when some tabs do not fit.
+pub const STRIP_CONTROLS: f32 = 2. * STRIP_EDGE + STRIP_COUNT;
+/// The width of the chevron at each end of the strip.
+pub const STRIP_EDGE: f32 = 16.;
+/// The width of the hidden-tabs button.
+pub const STRIP_COUNT: f32 = 52.;
+/// The width of the buttons that end the tab bar (the tab list and hide).
+pub const BAR_BUTTONS: f32 = 64.;
+/// Pixels of wheel or trackpad travel that move the strip by one tab.
+pub const STRIP_STEP: f32 = 24.;
+
+/// Which tabs the strip shows: whole tabs from `first`, never half of one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StripFit {
+    /// The first tab shown.
+    pub first: usize,
+    /// How many tabs are shown.
+    pub shown: usize,
+    /// How many tabs there are.
+    pub total: usize,
+    /// The strip's width: the shown tabs together. `None` while every tab fits, where the strip
+    /// is as wide as its tabs.
+    pub width: Option<f32>,
+}
+
+impl StripFit {
+    pub fn hidden_before(self) -> usize {
+        self.first
+    }
+
+    pub fn hidden_after(self) -> usize {
+        self.total.saturating_sub(self.first + self.shown)
+    }
+
+    pub fn hidden(self) -> usize {
+        self.hidden_before() + self.hidden_after()
+    }
+}
+
+/// Fits the tabs, whose widths are `widths`, in a bar `bar` wide: all of them when they fit,
+/// else whole tabs from `first` in what the bar leaves beside its buttons and the hidden-tabs
+/// count. `reveal` is a tab to bring into view. The first tab moves back so that no room at the
+/// end stays empty while tabs are hidden before.
+pub fn strip_fit(widths: &[f32], first: usize, bar: f32, reveal: Option<usize>) -> StripFit {
+    const SLACK: f32 = 0.5;
+    let total = widths.len();
+    if total == 0 {
+        return StripFit::default();
+    }
+    let span = |from: usize, to: usize| widths[from..to].iter().sum::<f32>();
+    let room = (bar - BAR_BUTTONS).max(0.);
+    if span(0, total) <= room + SLACK {
+        return StripFit {
+            first: 0,
+            shown: total,
+            total,
+            width: None,
+        };
+    }
+    let avail = (room - STRIP_CONTROLS).max(0.);
+    let mut first = first.min(total - 1);
+    if let Some(tab) = reveal.map(|tab| tab.min(total - 1)) {
+        first = first.min(tab);
+        while first < tab && span(first, tab + 1) > avail + SLACK {
+            first += 1;
+        }
+    }
+    while first > 0 && span(first - 1, total) <= avail + SLACK {
+        first -= 1;
+    }
+    let mut shown = 0;
+    while first + shown < total && span(first, first + shown + 1) <= avail + SLACK {
+        shown += 1;
+    }
+    // A tab wider than the strip is shown alone, cut at its end.
+    let shown = shown.max(1);
+    StripFit {
+        first,
+        shown,
+        total,
+        width: Some(span(first, first + shown).min(avail)),
+    }
+}
+
+/// The tooltip of the strip's hidden-tabs button.
+pub fn hidden_tabs_tip(fit: StripFit) -> String {
+    let (before, after) = (fit.hidden_before(), fit.hidden_after());
+    let noun = if fit.hidden() == 1 {
+        "tab is"
+    } else {
+        "tabs are"
+    };
+    let place = match (before, after) {
+        (0, a) => format!("{a} after the last one shown"),
+        (b, 0) => format!("{b} before the first one shown"),
+        (b, a) => format!("{b} before the first one shown, {a} after the last"),
+    };
+    format!(
+        "{} {noun} out of view ({place}). Show all tabs.",
+        fit.hidden()
+    )
+}
+
 /// The sessions closing the window or quitting would end ([`ends_a_session`]), by kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveSessions {
@@ -92,6 +195,36 @@ impl LiveSessions {
             _ => format!("{shells} and {logs}"),
         }
     }
+}
+
+/// What a sidebar cluster's badge says of the sessions open on it: the count, and the tooltip
+/// that names them ("1 shell and 2 log streams, 1 port forward"). `None` with nothing open.
+pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
+    let total = live.total() + forwards;
+    if total == 0 {
+        return None;
+    }
+    let forwards = match forwards {
+        0 => None,
+        1 => Some("1 port forward".to_owned()),
+        n => Some(format!("{n} port forwards")),
+    };
+    let named = match (live.is_empty(), forwards) {
+        (true, Some(forwards)) => forwards,
+        (false, Some(forwards)) => format!("{}, {forwards}", live.described()),
+        (_, None) => live.described(),
+    };
+    Some(LiveBadge {
+        label: format!("{total} live"),
+        tip: format!("{named} open on this cluster. Disconnecting ends them."),
+    })
+}
+
+/// A sidebar cluster's badge for the sessions open on it ([`live_badge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBadge {
+    pub label: String,
+    pub tip: String,
 }
 
 impl std::ops::AddAssign for LiveSessions {
@@ -570,5 +703,78 @@ mod tests {
             )),
             "Context prod\nAPI server https://10.0.0.1:6443"
         );
+    }
+
+    // covers #270: the strip shows whole tabs from the first shown, fills what room it has, and
+    // brings a tab into view on request.
+    #[test]
+    fn the_strip_fits_whole_tabs() {
+        use super::{BAR_BUTTONS, STRIP_CONTROLS, strip_fit};
+        let widths = [100.; 8];
+        // Everything fits: no controls, no width.
+        let all = strip_fit(&widths, 0, 800. + BAR_BUTTONS, None);
+        assert_eq!(
+            (all.first, all.shown, all.width, all.hidden()),
+            (0, 8, None, 0)
+        );
+        // 450 left for tabs after the controls: four whole tabs, never a fifth cut.
+        let bar = 450. + STRIP_CONTROLS + BAR_BUTTONS;
+        let fit = strip_fit(&widths, 0, bar, None);
+        assert_eq!((fit.first, fit.shown, fit.width), (0, 4, Some(400.)));
+        assert_eq!((fit.hidden_before(), fit.hidden_after()), (0, 4));
+        // Scrolled by two tabs.
+        let fit = strip_fit(&widths, 2, bar, None);
+        assert_eq!((fit.first, fit.shown), (2, 4));
+        assert_eq!((fit.hidden_before(), fit.hidden_after()), (2, 2));
+        // Scrolled past the end, it stops where the last tab ends the strip.
+        let fit = strip_fit(&widths, 7, bar, None);
+        assert_eq!((fit.first, fit.shown, fit.hidden_after()), (4, 4, 0));
+        // A tab to reveal: before the first shown, and past the last.
+        assert_eq!(strip_fit(&widths, 3, bar, Some(1)).first, 1);
+        assert_eq!(strip_fit(&widths, 0, bar, Some(5)).first, 2);
+        assert_eq!(strip_fit(&widths, 0, bar, Some(2)).first, 0);
+        // Tabs of different widths: whole ones only.
+        let mixed = [150., 90., 210., 120., 80.];
+        let fit = strip_fit(&mixed, 0, 400. + STRIP_CONTROLS + BAR_BUTTONS, None);
+        assert_eq!((fit.shown, fit.width), (2, Some(240.)));
+        // A tab wider than the strip is shown alone.
+        let fit = strip_fit(&[900., 100.], 0, 300. + STRIP_CONTROLS + BAR_BUTTONS, None);
+        assert_eq!((fit.first, fit.shown, fit.width), (0, 1, Some(300.)));
+        // No tabs, no fit.
+        assert_eq!(strip_fit(&[], 3, 500., Some(1)).shown, 0);
+    }
+
+    // covers #270: the hidden-tabs tip says how many and on which side.
+    #[test]
+    fn the_hidden_tabs_tip_names_the_sides() {
+        use super::{StripFit, hidden_tabs_tip};
+        let fit = |first, shown, total| StripFit {
+            first,
+            shown,
+            total,
+            width: Some(0.),
+        };
+        assert_eq!(
+            hidden_tabs_tip(fit(0, 4, 5)),
+            "1 tab is out of view (1 after the last one shown). Show all tabs."
+        );
+        assert!(hidden_tabs_tip(fit(3, 2, 5)).contains("3 before the first one shown"));
+        assert!(hidden_tabs_tip(fit(1, 2, 6)).contains("1 before the first one shown, 3 after"));
+    }
+
+    // covers #270: a cluster's badge counts the sessions open on it and names them.
+    #[test]
+    fn a_cluster_badge_counts_its_sessions() {
+        use super::{LiveBadge, live_badge};
+        assert_eq!(live_badge(LiveSessions::default(), 0), None);
+        let LiveBadge { label, tip } = live_badge(LiveSessions { shells: 1, logs: 2 }, 1).unwrap();
+        assert_eq!(label, "4 live");
+        assert!(
+            tip.starts_with("1 shell and 2 log streams, 1 port forward open"),
+            "{tip}"
+        );
+        let LiveBadge { label, tip } = live_badge(LiveSessions::default(), 3).unwrap();
+        assert_eq!(label, "3 live");
+        assert!(tip.starts_with("3 port forwards open"), "{tip}");
     }
 }

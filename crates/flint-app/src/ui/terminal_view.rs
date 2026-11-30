@@ -698,6 +698,24 @@ impl TerminalView {
         }
     }
 
+    /// What a failed shell said, in full: the core's own text, which the tab shows in pieces.
+    pub(super) fn error_text(&self) -> Option<String> {
+        match &self.snapshot.state {
+            flint_core::ExecState::Failed(failure) => Some(failure.message.trim().to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.error_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_note(Tone::Muted, "Copied the error.".to_owned());
+        cx.notify();
+    }
+
     /// Why Restart Shell cannot run now.
     pub(super) fn restart_blocked(&self) -> Option<&RestartBlocked> {
         self.protected.as_ref()
@@ -771,7 +789,10 @@ impl TerminalView {
                         format!("Details: {detail}"),
                         theme.danger,
                         theme.muted_foreground,
-                        restart(),
+                        h_flex()
+                            .gap_1()
+                            .child(super::theme::copy_error_button("terminal-copy-error"))
+                            .child(restart()),
                     )
                     .test_support()
                     .into_any_element(),

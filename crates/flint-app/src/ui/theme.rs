@@ -10,13 +10,17 @@ use std::rc::Rc;
 use flint_core::Appearance;
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TooltipDefaults;
-use gpui_kit::component::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode, ThemeSet};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{
+    Sizable as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, ThemeSet,
+};
 use gpui_kit::{
-    App, Div, Hsla, InteractiveElement, MouseButton, Pixels, SharedString, Styled as _, Window,
-    WindowAppearance, div, px,
+    Action, App, Div, ElementId, Hsla, InteractiveElement, MouseButton, Pixels, SharedString,
+    Styled as _, Window, WindowAppearance, div, px,
 };
 
 use super::accent::{ACCENT, Accent, Shades};
+use super::registry;
 
 /// The width of the macOS traffic lights and the space around them.
 const MAC_TRAFFIC_LIGHTS_WIDTH: f32 = 76.;
@@ -138,6 +142,27 @@ pub fn pane_focus_ring(theme: &Theme) -> Div {
         .inset_0()
         .border_1()
         .border_color(cursor_ring(theme, true))
+}
+
+/// The Retry button of a failed connection, discovery or fetch: one style wherever it is offered.
+/// A caller that must disable it adds `.disabled(..)`.
+pub fn retry_button<A: Action>(id: impl Into<ElementId>, action: A) -> Button {
+    Button::new(id)
+        .label("Retry")
+        .xsmall()
+        .outline()
+        .on_click(registry::on_click(action))
+}
+
+/// Copy error, on a failed shell or log tab: copies the tab's full error text.
+pub fn copy_error_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .label("Copy error")
+        .xsmall()
+        .ghost()
+        .tab_stop(false)
+        .tooltip("Copy the full error text")
+        .on_click(registry::on_click(registry::CopyTabError))
 }
 
 /// The accent edge that marks a selected row or item, drawn beside its tint: the tint alone is too

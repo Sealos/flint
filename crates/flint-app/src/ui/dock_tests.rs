@@ -1064,3 +1064,214 @@ async fn the_dock_icon_buttons_report_their_names(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// Where tab `id` lies against the strip, as drawn: wholly inside, wholly outside, or cut.
+fn tab_place(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) -> &'static str {
+    cx.update_window(window, |_, window, _| {
+        let strip = window.find("dock-tabs").bounds();
+        let tab = window.find(("dock-tab", id as usize)).bounds();
+        let (left, right) = (tab.origin.x, tab.origin.x + tab.size.width);
+        let (from, to) = (strip.origin.x, strip.origin.x + strip.size.width);
+        let slack = px(0.5);
+        if left >= from - slack && right <= to + slack {
+            "in"
+        } else if right <= from + slack || left >= to - slack {
+            "out"
+        } else {
+            "cut"
+        }
+    })
+    .unwrap()
+}
+
+// covers #270: the tab strip never shows half a tab: each tab is wholly in view or wholly out,
+// however the window is sized and wherever the strip is scrolled to.
+#[gpui_kit::test]
+async fn the_tab_strip_never_shows_half_a_tab(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let mut tabs = Vec::new();
+    let mut fakes = Vec::new();
+    for n in 1..=9 {
+        let (id, fake) = open_shell_in(cx, window, &dock, &format!("web-{n}"));
+        draw(cx, window);
+        tabs.push(id);
+        fakes.push(fake);
+    }
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    let check = |cx: &mut TestAppContext, what: &str| {
+        draw(cx, window);
+        draw(cx, window);
+        for &id in &tabs {
+            assert_ne!(tab_place(cx, window, id), "cut", "{what}: tab {id}");
+        }
+    };
+    check(cx, "after opening");
+    for width in [900., 760., 640., 1100.] {
+        cx.simulate_window_resize(window, size(px(width), px(400.)));
+        check(cx, &format!("at {width} wide"));
+    }
+    // Scrolling the strip moves it a whole tab at a time.
+    cx.simulate_window_resize(window, size(px(700.), px(400.)));
+    check(cx, "narrow");
+    for step in [200., -100., 1000., -2000.] {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "dock-tabs",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-step), px(0.))),
+                cx,
+            )
+        })
+        .unwrap();
+        check(cx, &format!("scrolled by {step}"));
+        if step == 200. {
+            assert!(dock.read_with(cx, |d, _| d.strip_fit().first) > 0, "moved");
+        }
+    }
+    let fit = dock.read_with(cx, |d, _| d.strip_fit());
+    assert_eq!(fit.first, 0, "scrolled back to the start");
+}
+
+// covers #270: tabs out of the strip are counted in a button beside it, which lists every tab;
+// with every tab in view there is no count.
+#[gpui_kit::test]
+async fn hidden_tabs_are_counted_and_reachable(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (first, _fake) = open_shell_in(cx, window, &dock, "web-1");
+    draw(cx, window);
+    draw(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("dock-tabs-hidden").is_none(), "all fit");
+    })
+    .unwrap();
+    let mut tabs = vec![first];
+    let mut fakes = Vec::new();
+    for n in 2..=9 {
+        let (id, fake) = open_shell_in(cx, window, &dock, &format!("web-{n}"));
+        tabs.push(id);
+        fakes.push(fake);
+    }
+    draw(cx, window);
+    draw(cx, window);
+    let mut hidden = 0;
+    for &id in &tabs {
+        if tab_place(cx, window, id) == "out" {
+            hidden += 1;
+        }
+    }
+    assert!(hidden > 0, "more tabs than fit");
+    let fit = dock.read_with(cx, |d, _| d.strip_fit());
+    assert_eq!(fit.hidden(), hidden);
+    let label = cx
+        .update_window(window, |_, window, _| {
+            window.find("dock-tabs-hidden").label().map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(
+        label.as_deref(),
+        Some(format!("{hidden} hidden tabs").as_str())
+    );
+    // The count opens the tab list, and a tab picked there is brought into view.
+    cx.update_window(window, |_, window, cx| window.click("dock-tabs-hidden", cx))
+        .unwrap();
+    draw(cx, window);
+    let rows = cx
+        .update_window(window, |_, window, _| {
+            let menu = window.within("popup-menu");
+            (0usize..).map_while(|ix| menu.try_find(ix)).count()
+        })
+        .unwrap();
+    assert_eq!(rows, tabs.len());
+    cx.update_window(window, |_, window, cx| {
+        window.within("popup-menu").click(0usize, cx)
+    })
+    .unwrap();
+    draw(cx, window);
+    draw(cx, window);
+    assert_eq!(tab_place(cx, window, first), "in");
+}
+
+// covers #271: a failed shell offers Copy error, which copies what the core said in full.
+#[gpui_kit::test]
+async fn a_failed_shell_copies_its_error(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (id, mut fake) = open_shell(cx, window, &dock);
+    assert_eq!(dock.read_with(cx, |d, cx| d.shown_error(cx)), None);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("terminal-copy-error").is_none(), "it runs");
+    })
+    .unwrap();
+    let said = "Forbidden: pods \"web-1\" is forbidden: User \"viewer\" cannot create resource \
+                \"pods/exec\" in the namespace \"demo\"";
+    fake.set_state(ExecState::Failed(flint_core::ExecFailure::new(
+        flint_core::ExecFailureKind::Server,
+        said,
+    )));
+    draw(cx, window);
+    draw(cx, window);
+    assert_eq!(dock.read_with(cx, |d, _| d.active_id()), Some(id));
+    assert_eq!(
+        dock.read_with(cx, |d, cx| d.shown_error(cx)).as_deref(),
+        Some(said)
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.click("terminal-copy-error", cx)
+    })
+    .unwrap();
+    draw(cx, window);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+        Some(said)
+    );
+}
+
+// covers #271: a failed log tab offers Copy error, which copies the error as it ended with,
+// in the empty tab and over lines it read; an ended tab with no error offers none.
+#[gpui_kit::test]
+async fn a_failed_log_tab_copies_its_error(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, dock) = open_dock(cx);
+    let id = open_logs(cx, window, &dock, &core);
+    let DockTab::Logs(view) = dock.read_with(cx, |d, _| d.tab(id).cloned()).unwrap() else {
+        panic!("a log tab")
+    };
+    let said = "Forbidden: pods \"web-1\" is forbidden: User \"viewer\" cannot get resource \
+                \"pods/log\" in the namespace \"demo\"";
+    let end = |error: Option<&str>, cx: &mut TestAppContext| {
+        view.update(cx, |view, cx| {
+            view.stop_streaming();
+            let snapshot = flint_core::LogSnapshot {
+                state: flint_core::LogState::Ended {
+                    hop: Default::default(),
+                    error: error.map(str::to_owned),
+                    pod_deleted: false,
+                },
+                ..(**view.snapshot()).clone()
+            };
+            view.set_snapshot(std::sync::Arc::new(snapshot), cx);
+        });
+        draw(cx, window);
+        draw(cx, window);
+    };
+    end(None, cx);
+    assert_eq!(dock.read_with(cx, |d, cx| d.shown_error(cx)), None);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("log-copy-error").is_none());
+    })
+    .unwrap();
+    end(Some(said), cx);
+    cx.update_window(window, |_, window, cx| window.click("log-copy-error", cx))
+        .unwrap();
+    draw(cx, window);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+        Some(said)
+    );
+    // By its action too, as the palette runs it.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+    dispatch(cx, window, "dock::CopyTabError");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+        Some(said)
+    );
+}
