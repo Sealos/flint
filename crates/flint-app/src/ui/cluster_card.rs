@@ -16,9 +16,9 @@ use std::sync::Arc;
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
 use flint_core::metrics_trend::{TrendResource, TrendScope};
-use flint_core::problems::{Problem, ProblemKind};
+use flint_core::problems::Problem;
 use flint_core::settings::ClusterTag;
-use flint_core::telemetry::{Availability, ClusterTelemetry, MetricsCheck};
+use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, MetricsCheck, WatchedKind};
 use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -349,8 +349,11 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         feed: usable.map(FeedId::of),
         problems: usable
             .map(|telemetry| &telemetry.snapshot)
+            // Covered when a kind that can hold a problem was read, whether or not one was found.
             .filter(|snapshot| {
-                !snapshot.problems.is_empty() || snapshot.unchecked.len() < ProblemKind::ALL.len()
+                snapshot.kinds.iter().any(|(kind, check)| {
+                    *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current
+                })
             })
             .map(|snapshot| {
                 if snapshot.settling.is_empty() {

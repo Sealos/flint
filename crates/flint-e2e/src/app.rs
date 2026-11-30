@@ -143,6 +143,7 @@ pub struct AppOptions {
     env: Vec<(String, String)>,
     scratch: Option<Scratch>,
     cluster_at_startup: Option<String>,
+    kept_watching: Vec<String>,
 }
 
 impl AppOptions {
@@ -159,6 +160,7 @@ impl AppOptions {
             env: Vec::new(),
             scratch: None,
             cluster_at_startup: None,
+            kept_watching: Vec::new(),
         }
     }
 
@@ -171,6 +173,7 @@ impl AppOptions {
             env: Vec::new(),
             scratch: None,
             cluster_at_startup: None,
+            kept_watching: Vec::new(),
         }
     }
 
@@ -192,6 +195,14 @@ impl AppOptions {
     /// teardown treats it as selected from the launch.
     pub fn cluster_at_startup(mut self, cluster: &str) -> Self {
         self.cluster_at_startup = Some(cluster.to_owned());
+        self
+    }
+
+    /// `cluster` is kept watching in the settings given: the app reads it in the background from
+    /// the launch, without a selection, so the teardown treats it as selected from then on
+    /// (UP-91). Any other cluster stays unselected.
+    pub fn kept_watching(mut self, cluster: &str) -> Self {
+        self.kept_watching.push(cluster.to_owned());
         self
     }
 
@@ -367,6 +378,9 @@ impl App {
         let mut teardown =
             Teardown::at_launch(kubeconfig_files(options.kubeconfig.clone(), &scratch));
         if let Some(cluster) = &options.cluster_at_startup {
+            teardown.selecting(cluster);
+        }
+        for cluster in &options.kept_watching {
             teardown.selecting(cluster);
         }
         let mut command = Command::new(&binary);

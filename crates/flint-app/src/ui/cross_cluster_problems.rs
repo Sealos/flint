@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use flint_core::problem_list::{self, ClusterInput};
-use flint_core::problems::{ProblemReason, ProblemSeverity};
+use flint_core::problems::{ProblemKind, ProblemReason, ProblemSeverity};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Theme, h_flex, v_flex};
@@ -33,6 +33,7 @@ struct Row {
     feed: Option<FeedId>,
     cluster: String,
     object: String,
+    kind: ProblemKind,
     severity: ProblemSeverity,
     summary: &'static str,
     reason: Option<&'static str>,
@@ -69,6 +70,7 @@ impl Row {
             cluster: cleaned(&card.shown),
             object,
             open,
+            kind: row.kind,
             feed: card.feed.clone(),
             severity: row.severity,
             summary: row.summary,
@@ -136,6 +138,12 @@ impl CrossClusterProblems {
         }
     }
 
+    /// The element id of the `index`th row, for tests.
+    #[cfg(test)]
+    fn row_id(&self, index: usize) -> String {
+        self.rows[index].id()
+    }
+
     pub fn contains(&self, action: &OpenCrossClusterProblem) -> bool {
         self.rows.iter().any(|row| {
             row.open == action.object
@@ -198,12 +206,7 @@ impl CrossClusterProblems {
                     theme.warning,
                 ))
             })
-            .children(
-                self.rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| row.render(index, focus, theme)),
-            )
+            .children(self.rows.iter().map(|row| row.render(focus, theme)))
             .test_support()
     }
 }
@@ -218,18 +221,30 @@ fn note(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
         .test_support()
 }
 
-fn row_id(index: usize) -> String {
-    format!("cross-cluster-problem-{index}")
+impl Row {
+    /// The element id, from what the row is about and not its rank, so keyboard focus stays
+    /// with the same problem when the list refreshes and never passes to the next one.
+    fn id(&self) -> String {
+        let open = &self.open;
+        format!(
+            "cross-cluster-problem-{}-{:?}-{}-{}-{}",
+            open.cluster.as_deref().unwrap_or_default(),
+            self.kind,
+            open.kind,
+            open.namespace.as_deref().unwrap_or_default(),
+            open.name,
+        )
+    }
 }
 
 impl Row {
-    fn render(&self, index: usize, focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
+    fn render(&self, focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
         let details = self.details();
         let color = match self.severity {
             ProblemSeverity::Critical => theme.danger,
             ProblemSeverity::Warning => theme.warning,
         };
-        Button::new(row_id(index))
+        Button::new(self.id())
             .accessibility_label(format!(
                 "Open {} on {}. {details}",
                 self.object, self.cluster
@@ -273,9 +288,8 @@ impl CrossClusterProblems {
             rows: self
                 .rows
                 .iter()
-                .enumerate()
-                .map(|(index, row)| CrossClusterProblemState {
-                    id: row_id(index),
+                .map(|row| CrossClusterProblemState {
+                    id: row.id(),
                     cluster: row
                         .open
                         .cluster

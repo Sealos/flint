@@ -876,8 +876,12 @@ fn up_128_problems_on_home_and_the_set_dashboard() -> Result<()> {
         "[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{}\"\n",
         two.a.url()
     );
-    let app = App::launch(AppOptions::new(two.kubeconfig()).settings(&settings))?;
-    app.mark_selected(A);
+    // A is kept watching, so the app reads it in the background from the launch.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&settings)
+            .kept_watching(A),
+    )?;
     let state = app.wait_for("/main/problems/rows", Any(json!({
         "cluster": A, "object": "Pod demo/home-crash (app)", "reason": "CrashLoopBackOff", "count": 1
     })))?;

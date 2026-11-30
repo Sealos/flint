@@ -6,7 +6,7 @@ use flint_core::problem_list::MAX_PROBLEM_ROWS;
 use flint_core::problems::{
     Problem, ProblemId, ProblemKind, ProblemOwner, ProblemReason, ProblemSubject, WorkloadKind,
 };
-use flint_core::telemetry::{Availability, ClusterTelemetry};
+use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -17,7 +17,7 @@ use jiff::Timestamp;
 
 use super::super::super::focus::link_focus;
 use super::super::cluster_card::{self, ClusterCard, ClusterRead};
-use super::{CrossClusterProblems, OpenCrossClusterProblem, OpenObject, registry, row_id};
+use super::{CrossClusterProblems, OpenCrossClusterProblem, OpenObject, registry};
 
 fn at(seconds: i64) -> Timestamp {
     Timestamp::from_second(seconds).unwrap()
@@ -50,6 +50,9 @@ fn card(cluster: &str, problems: Vec<Problem>, settling: Vec<ProblemId>) -> Clus
     snapshot.problems = problems.into();
     snapshot.settling = settling;
     snapshot.unchecked.clear();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
     cluster_card::card(
         ClusterRead {
             cluster: cluster.into(),
@@ -121,10 +124,13 @@ fn example() -> CrossClusterProblems {
 fn renders_the_cluster_object_summary_reason_age_and_group_count(cx: &mut TestAppContext) {
     let problems = example();
     let state = problems.view_state();
+    let (first, second) = (problems.row_id(0), problems.row_id(1));
     let (window, _) = open(cx, problems);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let row = window.try_find(row_id(0)).expect("first problem is drawn");
+        let row = window
+            .try_find(first.clone())
+            .expect("first problem is drawn");
         let label = row.label().expect("the row has an accessible label");
         for text in [
             "east",
@@ -136,7 +142,7 @@ fn renders_the_cluster_object_summary_reason_age_and_group_count(cx: &mut TestAp
         ] {
             assert!(label.contains(text), "{label}");
         }
-        assert!(window.try_find(row_id(1)).is_some());
+        assert!(window.try_find(second.clone()).is_some());
     })
     .unwrap();
 }
@@ -197,11 +203,13 @@ fn names_uncovered_clusters_and_qualifies_an_empty_list(cx: &mut TestAppContext)
 // covers UP-128
 #[gpui_kit::test]
 fn clicks_open_the_object_and_the_group_owner_on_their_pinned_servers(cx: &mut TestAppContext) {
-    let (window, view) = open(cx, example());
+    let problems = example();
+    let (first, second) = (problems.row_id(0), problems.row_id(1));
+    let (window, view) = open(cx, problems);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(row_id(1), cx);
-        window.click(row_id(0), cx);
+        window.click(second, cx);
+        window.click(first, cx);
     })
     .unwrap();
     view.read_with(cx, |view, _| {
@@ -248,4 +256,78 @@ fn down_and_up_move_between_problem_rows_and_enter_opens(cx: &mut TestAppContext
             ["solo", "web"]
         );
     });
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn focus_stays_with_its_problem_when_the_list_refreshes(cx: &mut TestAppContext) {
+    let (window, view) = open(cx, example());
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in ["down", "down"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    // The focused problem clears and another takes its rank.
+    let west = card("west", vec![crash("west", "other", 60, None)], vec![]);
+    let east = card(
+        "east",
+        vec![
+            crash("east", "web-1", 100, Some("web")),
+            crash("east", "web-2", 120, Some("web")),
+        ],
+        vec![],
+    );
+    view.update(cx, |view, cx| {
+        view.problems =
+            CrossClusterProblems::build([("west", Some(&west)), ("east", Some(&east))], at(180));
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    view.read_with(cx, |view, _| {
+        assert!(view.opened.is_empty(), "{:?}", view.opened)
+    });
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn a_cluster_stays_covered_when_its_last_problem_clears() {
+    let only_deployments = |problems| {
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Partial, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        snapshot.problems = problems;
+        for (kind, check) in &mut snapshot.kinds {
+            *check = if *kind == WatchedKind::Deployments {
+                KindCheck::Current
+            } else {
+                KindCheck::Starting
+            };
+        }
+        cluster_card::card(
+            ClusterRead {
+                cluster: "east".into(),
+                shown: "east".into(),
+                tag: None,
+                blocked: None,
+                telemetry: Some(telemetry),
+                server: "https://east".into(),
+                thresholds: Default::default(),
+            },
+            at(180),
+        )
+    };
+    let cleared = only_deployments(Vec::new().into());
+    let list = CrossClusterProblems::build([("east", Some(&cleared))], at(180));
+    assert!(list.view_state().not_covered.is_empty());
+    assert_eq!(
+        list.view_state().status,
+        "No problems found in available data."
+    );
 }

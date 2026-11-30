@@ -64,8 +64,39 @@ pub(in crate::ui) struct HomePage {
     pub(in crate::ui) sign_in_error: Option<String>,
     _read: Option<Task<()>>,
     _watch: Vec<Task<()>>,
-    pub(super) opening_problem: Option<(OpenObject, SlotBinding)>,
-    _activate_problem: Option<Task<()>>,
+    /// The problem a click is waiting to open, until its cluster is active and discovered.
+    pub(super) opening_problem: Option<PendingProblem>,
+    /// Counts the clicks, so an answer for an earlier one cannot refuse a later one.
+    pub(in crate::ui) problem_clicks: u64,
+    /// Pinned activations asked for and not answered yet. The core reads them apart from the
+    /// commands, so while any is out, a later selection may be undone by its arrival.
+    pub(in crate::ui) activations_out: usize,
+    /// The cluster picked in the sidebar while an activation was out: asked for again once the
+    /// last answer is in, so the later choice wins.
+    pub(in crate::ui) reselect: Option<String>,
+    _activate_problem: Vec<Task<()>>,
+}
+
+/// A problem click waiting for its cluster.
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct PendingProblem {
+    pub(in crate::ui) object: OpenObject,
+    pub(in crate::ui) slot: SlotBinding,
+    pub(in crate::ui) click: u64,
+    /// The running set at the click. A different one opened since is not this click's.
+    pub(in crate::ui) set: Option<EntityId>,
+}
+
+impl HomePage {
+    /// A pick in the sidebar ends any waiting problem click.
+    pub(super) fn picked(&mut self) {
+        self.opening_problem = None;
+    }
+
+    /// The pick is about to be activated: asked again after the activations still out.
+    pub(super) fn activating(&mut self, cluster: &str) {
+        self.reselect = (self.activations_out > 0).then(|| cluster.to_owned());
+    }
 }
 
 impl Workspace {
@@ -395,26 +426,51 @@ impl Workspace {
         }
         let object = action.object.clone();
         let cluster = object.cluster.clone().expect("checked above");
-        self.home.opening_problem = Some((object, slot));
+        self.home.problem_clicks += 1;
+        let click = self.home.problem_clicks;
+        self.home.reselect = None;
+        self.home.opening_problem = Some(PendingProblem {
+            object,
+            slot,
+            click,
+            set: self.sets.running.as_ref().map(|r| r.list.entity_id()),
+        });
         if self.finish_cross_cluster_problem(false, window, cx) {
             return;
         }
         let answer = self.model.update(cx, |model, _| {
             model.activate_pinned(&cluster, pin, slot.generation)
         });
-        self.home._activate_problem = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = answer.await {
-                let _ = this.update_in(cx, |ws, _, cx| {
-                    if ws.home.opening_problem.take().is_some() {
-                        tracing::warn!(?error, "problem's cluster could not be selected");
-                        ws.refuse(
-                            "The problem's cluster could not be selected.".to_owned(),
-                            cx,
-                        );
-                    }
-                });
-            }
-        }));
+        if self.home.activations_out == 0 {
+            self.home._activate_problem.clear();
+        }
+        self.home.activations_out += 1;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |ws, _, cx| {
+                ws.home.activations_out -= 1;
+                if let Err(error) = answer
+                    && ws
+                        .home
+                        .opening_problem
+                        .as_ref()
+                        .is_some_and(|pending| pending.click == click)
+                {
+                    ws.home.opening_problem = None;
+                    tracing::warn!(?error, "problem's cluster could not be selected");
+                    ws.refuse(
+                        "The problem's cluster could not be selected.".to_owned(),
+                        cx,
+                    );
+                }
+                if ws.home.activations_out == 0
+                    && let Some(cluster) = ws.home.reselect.take()
+                {
+                    ws.model.update(cx, |model, _| model.activate(cluster));
+                }
+            });
+        });
+        self.home._activate_problem.push(task);
     }
 
     /// Wait for the pinned activation and discovery, then use the single-cluster row handler.
@@ -424,7 +480,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((object, slot)) = self.home.opening_problem.as_ref() else {
+        let Some(PendingProblem {
+            object, slot, set, ..
+        }) = self.home.opening_problem.as_ref()
+        else {
             return false;
         };
         let cluster = object
@@ -437,7 +496,16 @@ impl Workspace {
                 && summary.info.server == object.server
         });
         let active = self.cluster.as_deref() == Some(cluster);
-        if !current || (moved && !active) {
+        // Another set opened since the click is not the click's to close.
+        let other_set = self
+            .sets
+            .running
+            .as_ref()
+            .is_some_and(|running| Some(running.list.entity_id()) != *set);
+        // The cluster moves to one that is not the click's while its own activation, or an
+        // earlier click's, is still out.
+        let moved_away = moved && !active && self.home.activations_out == 0;
+        if !current || other_set || moved_away {
             self.home.opening_problem = None;
             return false;
         }
@@ -450,7 +518,12 @@ impl Workspace {
         {
             return false;
         }
-        let (object, _) = self.home.opening_problem.take().expect("checked above");
+        let object = self
+            .home
+            .opening_problem
+            .take()
+            .expect("checked above")
+            .object;
         if let Err(error) = self.check_open_object(&object, cx) {
             self.refuse(error.for_person(), cx);
             return true;

@@ -1216,7 +1216,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home.opening_problem = None;
+        self.home.picked();
         match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
             Ok(()) => {
                 // Only a move that closes the pane: a set's member keeps it open.
@@ -1251,6 +1251,7 @@ impl Workspace {
                 // The sidebar's cursor follows the cluster picked, however it was picked.
                 self.sidebar_cursor = Some(cluster.clone());
                 let already_active = self.cluster.as_deref() == Some(cluster.as_str());
+                self.home.activating(&cluster);
                 self.model.update(cx, |m, _| m.activate(cluster));
                 if leaves_set && already_active {
                     // The core ignores activating the active cluster, so nothing else closes the
