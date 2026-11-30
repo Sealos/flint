@@ -2505,7 +2505,10 @@ mod tests {
         let instructions = server.get_info().instructions.unwrap_or_default();
         assert!(instructions.contains("[REDACTED:<kind>]"), "{instructions}");
         assert!(instructions.contains("`redacted` count"), "{instructions}");
-        assert!(instructions.contains("container args"), "{instructions}");
+        assert!(
+            instructions.contains("container environment values, args and commands"),
+            "{instructions}"
+        );
         let get = server
             .tool_router
             .list_all()

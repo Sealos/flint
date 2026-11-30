@@ -36,6 +36,16 @@ fn up_15_a_secret_in_scope_is_read_with_every_value_masked() -> Result<()> {
     let setup = Setup::exposed()?;
     plant_secret(&setup, NAMESPACE, "held");
     plant_secret(&setup, "kube-system", "held");
+    // A printer column that shows a value: the list must hide it, as the server would send it.
+    let secrets = setup.api.gvr("secrets");
+    setup.api.add_column(&secrets, "Value");
+    let row = setup.api.new_row(
+        &secrets,
+        Some(NAMESPACE),
+        "held",
+        &[("Value", SECRET_DATA), ("Data", "2")],
+    );
+    setup.api.set_row(&secrets, row);
     setup.expose(&[NAMESPACE], &["secrets"])?;
     let mut mcp = setup.mcp()?;
 
@@ -51,14 +61,29 @@ fn up_15_a_secret_in_scope_is_read_with_every_value_masked() -> Result<()> {
     assert!(got.text.contains("password: <redacted>"), "{}", got.text);
     assert!(got.text.contains("token: <redacted>"), "{}", got.text);
 
-    let listed = mcp.call(
+    let listed = mcp.call_json(
         "list_resources",
         json!({"cluster": EXPOSED, "kind": "secrets", "namespace": NAMESPACE}),
     )?;
-    assert!(!listed.is_error, "{}", listed.text);
+    let text = listed.to_string();
     for value in [SECRET_DATA, SECRET_TEXT] {
-        assert!(!listed.text.contains(value), "{}", listed.text);
+        assert!(!text.contains(value), "{text}");
     }
+    let rows = listed["rows"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{text}");
+    let columns = listed["columns"].as_array().unwrap();
+    let position = |name: &str| {
+        columns
+            .iter()
+            .position(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} column: {text}"))
+    };
+    let held = rows
+        .iter()
+        .find(|r| r["name"] == "held")
+        .expect("held is listed");
+    assert_eq!(held["cells"][position("Value")], "<redacted>", "{text}");
+    assert_eq!(held["cells"][position("Data")], "2", "{text}");
 
     let outside = mcp.call(
         "get_resource",
@@ -102,6 +127,8 @@ fn up_15_an_object_read_carries_exact_markers_and_the_count() -> Result<()> {
                     {"name": "DB_PASSWORD", "value": NAMED_VALUE},
                     {"name": "AWS_SECRET_ACCESS_KEY", "value": NAMED_VALUE},
                     {"name": "LOG_LEVEL", "value": "debug"},
+                    {"name": "PWD", "value": "/app"},
+                    {"name": "GOOGLE_APPLICATION_CREDENTIALS", "value": "/var/run/secrets/key.json"},
                     {"name": "FROM_SECRET", "valueFrom": {"secretKeyRef": {"name": "held", "key": "k"}}},
                 ],
             }]},
@@ -152,7 +179,17 @@ fn up_15_an_object_read_carries_exact_markers_and_the_count() -> Result<()> {
         "{}",
         got.text
     );
+    // Paths, not values.
+    assert!(got.text.contains(&variable("PWD", "/app")), "{}", got.text);
+    assert!(
+        got.text.contains(&variable(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "/var/run/secrets/key.json"
+        )),
+        "{}",
+        got.text
+    );
     assert!(got.text.contains("secretKeyRef"), "{}", got.text);
-    assert!(got.text.starts_with("# redacted=5\n"), "{}", got.text);
+    assert!(got.text.starts_with("# redacted=5:"), "{}", got.text);
     Ok(())
 }

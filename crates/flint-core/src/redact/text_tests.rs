@@ -1425,16 +1425,34 @@ fn long_lines_of_quoted_values_are_linear() {
 
 #[test]
 fn credential_names_give_the_kind_of_their_value() {
-    for (name, kind) in [
-        ("DB_PASSWORD", Some("password")),
-        ("API_TOKEN", Some("token")),
-        ("AWS_SECRET_ACCESS_KEY", Some("secret")),
-        ("API_KEY", Some("key")),
-        ("DB_PASS", Some("password")),
-        ("LOG_LEVEL", None),
-        ("PASSWORD_FILE", None),
-        ("PATH", None),
+    for (name, value, kind) in [
+        ("DB_PASSWORD", "hunter2", Some("password")),
+        ("API_TOKEN", "x", Some("token")),
+        ("AWS_SECRET_ACCESS_KEY", "x", Some("secret")),
+        ("API_KEY", "x", Some("key")),
+        ("DB_PASS", "x", Some("password")),
+        ("LOG_LEVEL", "debug", None),
+        ("PASSWORD_FILE", "x", None),
+        ("PATH", "/bin", None),
+        // Paths, not values.
+        ("PWD", "/app", None),
+        ("OLDPWD", "~/work", None),
+        (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "/var/run/secrets/key.json",
+            None,
+        ),
+        // Nothing to hide, or already hidden.
+        ("DB_PASSWORD", "", None),
+        ("DB_PASSWORD", "[REDACTED:password]", None),
+        // A credentials value that is not a path is still hidden.
+        (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "{\"a\":1}",
+            Some("secret"),
+        ),
+        ("PWD", "hunter2", Some("password")),
     ] {
-        assert_eq!(credential_name(name), kind, "{name}");
+        assert_eq!(credential_name(name, value), kind, "{name}={value}");
     }
 }

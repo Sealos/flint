@@ -766,10 +766,24 @@ static NAME_ONLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"(?i)^(?P<k>{KEYS})$")).expect("name rule builds"));
 
 /// When `name` is the name of a credential (an environment variable such as `DB_PASSWORD`,
-/// whatever its value looks like), the marker kind for its value. Uses the same key words as
-/// the `key=value` rule.
-pub fn credential_name(name: &str) -> Option<&'static str> {
-    NAME_ONLY.captures(name).map(|c| key_kind(&c))
+/// whatever its value looks like), the marker kind for its `value`. Uses the same key words as
+/// the `key=value` rule, and its exceptions: a working directory (`PWD=/app`) and a credentials
+/// file path (`GOOGLE_APPLICATION_CREDENTIALS=/path`) are paths, not values, and an empty value
+/// or one the workload already masked holds nothing to hide.
+pub fn credential_name(name: &str, value: &str) -> Option<&'static str> {
+    let caps = NAME_ONLY.captures(name)?;
+    let key = name.to_ascii_lowercase();
+    let path_key = key == "pwd"
+        || key == "oldpwd"
+        || key.ends_with("credential")
+        || key.ends_with("credentials");
+    if value.is_empty()
+        || value.starts_with("[REDACTED:")
+        || path_key && value.starts_with(['/', '~'])
+    {
+        return None;
+    }
+    Some(key_kind(&caps))
 }
 
 /// Runs the line rules over the lines of `text[range]` that hold a trigger word.
