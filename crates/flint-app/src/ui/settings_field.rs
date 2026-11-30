@@ -22,12 +22,10 @@ pub(super) fn field_frame(
     input: impl IntoElement,
     theme: &Theme,
 ) -> Div {
-    let border = if error.is_some() {
-        theme.danger
-    } else if on {
-        theme.ring
-    } else {
-        theme.background
+    let border = match border_for(error.is_some(), on) {
+        Border::Danger => theme.danger,
+        Border::Ring => theme.ring,
+        Border::Plain => theme.background,
     };
     let view = view.clone();
     v_flex()
@@ -72,4 +70,35 @@ pub(super) fn field_frame(
                     .test_support(),
             )
         })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Border {
+    Danger,
+    Ring,
+    Plain,
+}
+
+/// An error wins over the ring of the field under the cursor.
+fn border_for(errored: bool, on: bool) -> Border {
+    if errored {
+        Border::Danger
+    } else if on {
+        Border::Ring
+    } else {
+        Border::Plain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Border, border_for};
+
+    #[test]
+    fn an_error_wins_over_the_ring() {
+        assert_eq!(border_for(true, true), Border::Danger);
+        assert_eq!(border_for(true, false), Border::Danger);
+        assert_eq!(border_for(false, true), Border::Ring);
+        assert_eq!(border_for(false, false), Border::Plain);
+    }
 }
