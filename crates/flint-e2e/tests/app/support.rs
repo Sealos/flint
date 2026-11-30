@@ -300,10 +300,9 @@ pub fn saved_dock_height(app: &App) -> Result<Option<u32>> {
 
 /// Changes the dock's height and returns the new height, while `state.toml` does not hold it yet.
 ///
-/// The app saves a changed height after a short pause (400 ms) and again when it quits. Sending
-/// the quit right after this returns therefore shows the save on quit, as long as the file does
-/// not hold the height first: if the pause was over already (a very slow machine), this fails
-/// instead of passing for the wrong reason.
+/// The app saves a changed height after a pause and again when it quits. Launch it with
+/// `AppOptions::pane_save_delay` far longer than the test, so only the save on quit can write the
+/// height; the check below fails if the file holds it first.
 pub fn change_dock_height_unsaved(app: &App) -> Result<u32> {
     let height = |state: &Value| -> Result<u32> {
         let h = state["dock"]["height"]

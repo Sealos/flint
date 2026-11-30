@@ -98,9 +98,10 @@ fn up_42_close_window_from_the_list_closes_the_window() -> Result<()> {
 #[ignore = "opens a window: needs a macOS GUI session"]
 fn up_42_close_window_saves_state_before_the_app_exits() -> Result<()> {
     let two = TwoClusters::start()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    // A pause far longer than the test, so only the save on close can write the height.
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).pane_save_delay(Duration::from_secs(600)))?;
     connect(&app, TwoClusters::A)?;
-    app.wait_for("/focus", Equals("list".into()))?;
     let height = change_dock_height_unsaved(&app)?;
 
     assert_eq!(

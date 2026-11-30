@@ -118,6 +118,9 @@ const CLUSTER_ENV: &str = "FLINT_CLUSTER";
 /// Tells the app to quit when its stdin closes (`flint::ui::automation`).
 const EXIT_ON_STDIN_EOF_ENV: &str = "FLINT_AUTOMATION_EXIT_ON_STDIN_EOF";
 
+/// Overrides the app's pane save delay, in milliseconds (`flint::ui::automation`).
+const PANE_SAVE_DELAY_ENV: &str = "FLINT_AUTOMATION_PANE_SAVE_DELAY_MS";
+
 /// Variables the harness sets itself; [`AppOptions::env`] may not change them.
 const RESERVED_ENV: [&str; 4] = [
     "KUBECONFIG",
@@ -144,6 +147,7 @@ pub struct AppOptions {
     scratch: Option<Scratch>,
     cluster_at_startup: Option<String>,
     kept_watching: Vec<String>,
+    pane_save_delay: Option<Duration>,
 }
 
 impl AppOptions {
@@ -161,6 +165,7 @@ impl AppOptions {
             scratch: None,
             cluster_at_startup: None,
             kept_watching: Vec::new(),
+            pane_save_delay: None,
         }
     }
 
@@ -174,6 +179,7 @@ impl AppOptions {
             scratch: None,
             cluster_at_startup: None,
             kept_watching: Vec::new(),
+            pane_save_delay: None,
         }
     }
 
@@ -203,6 +209,13 @@ impl AppOptions {
     /// (UP-91). Any other cluster stays unselected.
     pub fn kept_watching(mut self, cluster: &str) -> Self {
         self.kept_watching.push(cluster.to_owned());
+        self
+    }
+
+    /// Delays the app's save of a changed pane size or dock height (400 ms by default), so a
+    /// test can tell a save on quit from the one after a pause.
+    pub fn pane_save_delay(mut self, delay: Duration) -> Self {
+        self.pane_save_delay = Some(delay);
         self
     }
 
@@ -401,6 +414,12 @@ impl App {
             .env("FLINT_LOG", "info")
             .env(EXIT_ON_STDIN_EOF_ENV, "1")
             .envs(options.env.iter().map(|(k, v)| (k, v)))
+            .envs(
+                options
+                    .pane_save_delay
+                    .iter()
+                    .map(|d| (PANE_SAVE_DELAY_ENV, d.as_millis().to_string())),
+            )
             .envs(options.cluster_at_startup.iter().map(|c| (CLUSTER_ENV, c)))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

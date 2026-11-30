@@ -1298,6 +1298,26 @@ async fn the_dock_toggles_and_remembers_its_height(cx: &mut TestAppContext) {
     assert_eq!(dock_tabs(cx, &t), (false, Vec::new()));
 }
 
+// covers UP-42: closing the window right after a change saves it, before the 400 ms pause ends.
+#[gpui_kit::test]
+async fn closing_the_window_saves_a_pending_dock_height(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "workspace::SetDockHeight", json!({"height": 333}))
+        .unwrap();
+    let path = dir.path().join(flint_core::settings::STATE_FILE);
+    assert!(!std::fs::read_to_string(&path).is_ok_and(|s| s.contains("dock = 333")));
+    cx.update_window(t.window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        crate::ui::ui_state::UiState::load(dir.path().to_owned())
+            .panes()
+            .dock,
+        Some(333)
+    );
+}
+
 // Keys meant for the list and the detail pane (Home, End, the arrows, Esc) do nothing while the
 // user types in a field: the list's filter or the namespace filter's. In the list's filter,
 // Down and Esc only move focus back to the rows (`keys_in_the_filter_return_to_the_rows`).

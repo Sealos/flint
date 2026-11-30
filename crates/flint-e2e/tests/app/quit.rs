@@ -69,7 +69,9 @@ fn up_42_quit_ends_the_app_with_stdin_open() -> Result<()> {
 #[ignore = "opens a window: needs a macOS GUI session"]
 fn up_42_quit_saves_state_before_the_app_exits() -> Result<()> {
     let two = TwoClusters::start()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    // A pause far longer than the test, so only the save on quit can write the height.
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).pane_save_delay(Duration::from_secs(600)))?;
     connect(&app, TwoClusters::A)?;
     let height = change_dock_height_unsaved(&app)?;
 

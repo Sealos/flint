@@ -54,9 +54,14 @@ fn has(snap: &KindSnapshot, namespace: &str, name: &str) -> bool {
 async fn config_map(kube: &Client, namespace: &str, name: &str) {
     let maps: Api<ConfigMap> = Api::namespaced(kube.clone(), namespace);
     let map = serde_json::from_value(json!({"metadata": {"name": name}, "data": {"k": "v"}}));
-    maps.create(&PostParams::default(), &map.unwrap())
-        .await
-        .unwrap();
+    // A hung request must fail the test, so the namespace is still deleted.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        maps.create(&PostParams::default(), &map.unwrap()),
+    )
+    .await
+    .expect("the ConfigMap request answered in time")
+    .unwrap();
 }
 
 // covers UP-82, UP-78
@@ -118,6 +123,12 @@ async fn two_clusters_in_a_set(kube: Client, ns: String) {
     // Selecting the other cluster keeps the first one warm: it still sees a change made after
     // the switch, with no new subscription.
     core.handle.send(Command::Activate(second.clone()));
+    // Only once the switch has happened: a change made before it would reach both feeds with the
+    // first one still active, so the test would pass if the activation were ignored.
+    core.wait_for(10, |e| {
+        matches!(&e, Event::ActiveChanged(Some(c)) if *c == second).then_some(())
+    })
+    .await;
     config_map(&kube, &ns, "three").await;
     until(&mut in_second, |s| has(s, &ns, "three")).await;
     until(&mut in_first, |s| has(s, &ns, "three")).await;
