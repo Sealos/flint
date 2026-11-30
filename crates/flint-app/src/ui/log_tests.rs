@@ -133,6 +133,16 @@ fn open_sized(
     request: LogRequest,
     width: f32,
 ) -> (AnyWindowHandle, Entity<LogView>) {
+    open_in(cx, core, request, width, 400.)
+}
+
+fn open_in(
+    cx: &mut TestAppContext,
+    core: CoreHandle,
+    request: LogRequest,
+    width: f32,
+    height: f32,
+) -> (AnyWindowHandle, Entity<LogView>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -143,7 +153,7 @@ fn open_sized(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(width), px(400.)),
+                    size: size(px(width), px(height)),
                 })),
                 ..Default::default()
             },
@@ -861,7 +871,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
     let (window, view) = open_request(cx, core, workload_request());
     assert_eq!(
         view.read_with(cx, |v, _| v.tab_title()),
-        "web (Deployment)".to_owned()
+        "Deployment/web".to_owned()
     );
     let mut buffer = LogBuffer::new(100);
     for (pod, text) in [
@@ -1265,15 +1275,69 @@ async fn an_ended_stream_has_no_pause(cx: &mut TestAppContext) {
     });
 }
 
-// covers UP-40: a 403 says so in plain words once, with the server's text under it, and the
-// status stays short; a previous instance whose log could not be read says that, with
-// Reconnect, instead of showing the kubelet's answer as a line.
+// covers #271: at the dock's least height, a log that failed before any line still lets the
+// expanded error be reached: the empty state scrolls.
 #[gpui_kit::test]
-async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) {
+async fn an_expanded_error_stays_reachable_at_the_least_dock_height(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_in(cx, core, request(), 470., 90.);
+    let mut lines = Feed::new(100);
+    let said = format!(
+        "Forbidden: pods is forbidden: User \"demo-viewer\" cannot get resource \"pods\" in API \
+         group \"\" in the namespace \"demo\"{}",
+        " and more words that make this message long".repeat(8)
+    );
+    feed(
+        cx,
+        &view,
+        lines.snapshot(
+            LogState::Ended {
+                hop: Default::default(),
+                error: Some(said.clone()),
+                pod_deleted: false,
+            },
+            false,
+            0,
+        ),
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-toggle-details").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.toggle_error_details(cx))
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "log-empty",
+            ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            cx,
+        )
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let pane = window.find("log-empty").bounds();
+        let detail = window.find("log-ended-detail").bounds();
+        assert!(
+            detail.bottom() <= pane.bottom() + px(1.),
+            "the end of the error is reachable: {detail:?} in {pane:?}"
+        );
+    })
+    .unwrap();
+    assert!(drawn_texts(cx, window).iter().any(|t| t.contains(&said)));
+}
+
+// covers UP-40 and #271: a 403 offers Copy error and expandable details. A previous
+// instance whose log could not be read can still be reconnected.
+#[gpui_kit::test]
+async fn errors_offer_reconnect_when_it_can_help(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, view) = open_sized(cx, core.clone(), request(), 470.);
     let mut lines = Feed::new(100);
-    let forbidden = "Forbidden: pods is forbidden: User \"flint-e2e\" cannot get resource \"pods\" \
+    let forbidden = "Forbidden: pods is forbidden: User \"demo-viewer\" cannot get resource \"pods\" \
                      in API group \"\" in the namespace \"demo\"";
     feed(
         cx,
@@ -1292,8 +1356,19 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         window.try_find("log-ended").is_some()
     })
     .await;
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("log-copy-error").is_some());
+        assert!(window.try_find("log-reconnect").is_none());
+        assert!(window.try_find("log-ended-detail").is_none());
+        assert_eq!(
+            window.find("log-toggle-details").label(),
+            Some("Show details")
+        );
+        view.update(cx, |v, cx| v.toggle_error_details(cx));
+    })
+    .unwrap();
+    draw(cx, window);
     cx.update_window(window, |_, window, _| {
-        // The server's text wraps in the banner rather than being cut.
         let detail = window.find("log-ended-detail").bounds();
         assert!(f32::from(detail.size.width) <= 470.);
         assert!(f32::from(detail.size.height) > 18., "wrapped: {detail:?}");
@@ -1303,13 +1378,7 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         crate::ui::log_model::state_text(&v.snapshot.state, true).text
     });
     assert_eq!(status, "Ended · no permission");
-    cx.update_window(window, |_, window, _| {
-        assert!(
-            window.try_find("log-reconnect").is_some(),
-            "a refused tab can be tried again"
-        );
-    })
-    .unwrap();
+    assert!(!view.read_with(cx, |v, _| v.can_restart()));
 
     let previous = LogRequest {
         previous: true,
@@ -1334,7 +1403,8 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         ),
     );
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("log-reconnect").is_some() && window.try_find("log-empty-detail").is_some()
+        window.try_find("log-reconnect").is_some()
+            && window.try_find("log-toggle-details").is_some()
     })
     .await;
     assert!(view.read_with(cx, |v, _| v.has_ended() && v.can_restart()));
@@ -1466,8 +1536,13 @@ async fn a_waiting_tab_says_why_and_the_list_says_the_same(cx: &mut TestAppConte
             assert_eq!(v.status_state().1, text);
             assert_eq!(v.tab_status(), status);
             assert_eq!(v.tab_status_text(), text);
-            let listed =
-                crate::ui::dock_model::list_label("Logs: web", 1, "dev", &v.tab_status_text());
+            let listed = crate::ui::dock_model::list_label(
+                Some("Logs"),
+                "web",
+                1,
+                "dev",
+                &v.tab_status_text(),
+            );
             assert_eq!(listed, format!("Logs: web — dev · {text}"));
         });
     }
@@ -3848,8 +3923,7 @@ fn drawn_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> 
 }
 
 // covers UP-41, UP-40: every way a log session fails is said in plain words, in the empty tab
-// and over the lines a tab already read; the server's own text stays under it in full, and a
-// failed tab offers to copy it (Copy error).
+// and over the lines a tab already read. Expanding the details shows the full redacted text once.
 #[gpui_kit::test]
 async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestAppContext) {
     use flint_core::logs::FailedHop;
@@ -3885,7 +3959,7 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
             "The pod or container was not found.",
         ),
         (
-            "something nobody has seen before",
+            "unexpected log response with Authorization: Bearer abcdefghijklmnop0123",
             FailedHop::Unknown,
             "Couldn't read the logs.",
         ),
@@ -3916,14 +3990,47 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
             })
             .await;
             let texts = drawn_texts(cx, window);
+            let detail = flint_core::redact::hide_server_credentials(error);
             assert!(
                 texts.iter().any(|t| t.contains(headline)),
                 "{error:?} (lines: {with_lines}) should say {headline:?}: {texts:?}"
             );
+            assert!(!texts.iter().any(|t| t.contains(&detail)), "{texts:?}");
             assert_eq!(
                 view.read_with(cx, |v, _| v.error_text()).as_deref(),
-                Some(error)
+                Some(detail.as_str())
             );
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(
+                    window.find("log-toggle-details").label(),
+                    Some("Show details")
+                );
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
+            })
+            .unwrap();
+            draw(cx, window);
+            let texts = drawn_texts(cx, window);
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|t| t.contains(&detail))
+                    .collect::<Vec<_>>(),
+                [&detail]
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("abcdefghijklmnop0123")),
+                "{texts:?}"
+            );
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(
+                    window.find("log-toggle-details").label(),
+                    Some("Hide details")
+                );
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
+            })
+            .unwrap();
+            draw(cx, window);
+            assert!(!drawn_texts(cx, window).iter().any(|t| t.contains(&detail)));
         }
     }
 }
