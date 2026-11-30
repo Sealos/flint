@@ -907,7 +907,7 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-132 See what syncs a Secret
 
 - **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
-- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
+- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux. The operator's owner reference decides, not its labels; a Secret with only the label shows nothing.
 - Tests: unit, ui, e2e (fake API).
 
 ## M6: Install

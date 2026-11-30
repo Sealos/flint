@@ -258,6 +258,11 @@ pub const ROW_MANAGER_KEY: &str = "flint:managed-by";
 /// count from its labels, and a name the credential redactor would touch is left out.
 pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
+    // The operator copies its ExternalSecret's labels, Flux's among them, onto the Secret, so
+    // its ownership is read before any label.
+    if let Some(synced) = synced_by_external_secret(metadata) {
+        return Some(synced);
+    }
     let tracked = metadata
         .get("annotations")
         .and_then(|annotations| annotations.get(ARGO_TRACKING_ID))
@@ -270,10 +275,7 @@ pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
             namespace: None,
         });
     }
-    let Some(manager) = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())
-    else {
-        return synced_by_external_secret(metadata);
-    };
+    let manager = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())?;
     (crate::redact::redact_credentials(&manager.to_string()).count == 0).then_some(manager)
 }
 
@@ -287,21 +289,20 @@ fn names_secret(id: &str, object: &Identity<'_>) -> bool {
         .is_some_and(is_plain_name)
 }
 
-/// [`managed_by_live`] for an object as JSON, then the `ExternalSecret` that syncs it.
+/// The `ExternalSecret` that syncs an object, else [`managed_by_live`] for it as JSON. The
+/// operator copies its ExternalSecret's labels onto the Secret, so its owner reference wins.
 pub(crate) fn managed_by_live_object(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
-    managed_by_live_metadata(&Identity::of(object), metadata)
-        .or_else(|| synced_by_external_secret(metadata))
+    synced_by_external_secret(metadata)
+        .or_else(|| managed_by_live_metadata(&Identity::of(object), metadata))
 }
 
 const ES_GROUP: &str = "external-secrets.io";
 const ES_KIND: &str = "ExternalSecret";
-/// The label the External Secrets Operator puts on what it manages, without naming the owner.
-const ES_MANAGED_LABEL: &str = "reconcile.external-secrets.io/managed";
-
-/// The `ExternalSecret` that syncs an object, from its own metadata only: the operator's owner
-/// reference names it, and its managed label alone says that one does. No other field is read,
-/// so no Secret value is. A name that is not a plain name counts as unknown.
+/// The `ExternalSecret` that syncs an object, from its own metadata only: the operator's
+/// controller owner reference names it. No other field is read, so no Secret value is. A label
+/// alone says nothing, as it stays after the ExternalSecret is gone. A name that is not a plain
+/// name counts as unknown.
 pub fn synced_by_external_secret(metadata: &Value) -> Option<ManagedBy> {
     let owner = metadata
         .get("ownerReferences")
@@ -311,20 +312,14 @@ pub fn synced_by_external_secret(metadata: &Value) -> Option<ManagedBy> {
         .find(|owner| {
             let text = |key| owner.get(key).and_then(Value::as_str);
             text("kind") == Some(ES_KIND)
+                && owner.get("controller").and_then(Value::as_bool) == Some(true)
                 && text("apiVersion")
                     .and_then(|version| version.split_once('/'))
                     .is_some_and(|(group, _)| group == ES_GROUP)
-        });
-    let labelled = metadata
-        .get("labels")
-        .and_then(|labels| labels.get(ES_MANAGED_LABEL))
-        .and_then(Value::as_str)
-        == Some("true");
-    if owner.is_none() && !labelled {
-        return None;
-    }
+        })?;
     let name = owner
-        .and_then(|owner| owner.get("name")?.as_str())
+        .get("name")
+        .and_then(Value::as_str)
         .filter(|name| is_plain_name(name))
         .filter(|name| crate::redact::redact_credentials(name).count == 0);
     Some(ManagedBy {
@@ -707,49 +702,63 @@ mod tests {
         }})
     }
 
-    // covers UP-132: the owner reference names the ExternalSecret; the managed label alone says
-    // an operator syncs it; anything else, and any annotation, says nothing.
+    const ES_MANAGED_LABEL: &str = "reconcile.external-secrets.io/managed";
+
+    fn es_owner(name: &str, controller: bool) -> Value {
+        json!({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+               "name": name, "uid": "u", "controller": controller})
+    }
+
+    // covers UP-132: the controller owner reference names the ExternalSecret; a label alone,
+    // another owner, or a non-controller reference says nothing; any annotation is never read.
     #[test]
-    fn an_external_secret_is_read_from_the_owner_reference_or_the_managed_label() {
-        let owned = synced(
-            json!([{"apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
-                    "name": "db-creds", "uid": "u", "controller": true}]),
-            json!({}),
-        );
+    fn an_external_secret_is_read_from_its_controller_owner_reference() {
+        let owned = synced(json!([es_owner("db-creds", true)]), json!({}));
         assert_eq!(
             shown_secret(&owned).as_deref(),
             Some("External Secrets: demo/db-creds")
         );
         let labelled = synced(json!([]), json!({ES_MANAGED_LABEL: "true"}));
-        assert_eq!(shown_secret(&labelled).as_deref(), Some("External Secrets"));
+        assert_eq!(shown_secret(&labelled), None);
+        assert_eq!(managed_by_live_object(&labelled), None);
         let other_owner = synced(
-            json!([{"apiVersion": "example.com/v1", "kind": "ExternalSecret", "name": "x"},
+            json!([{"apiVersion": "example.com/v1", "kind": "ExternalSecret", "name": "x",
+                    "controller": true},
                    {"apiVersion": "apps/v1", "kind": "Deployment", "name": "y"}]),
             json!({ES_MANAGED_LABEL: "false"}),
         );
         assert_eq!(shown_secret(&other_owner), None);
         assert_eq!(shown_secret(&synced(json!([]), json!({}))), None);
-        let unreadable = synced(
-            json!([{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-                    "name": "a\n# injected"}]),
+        let second = synced(
+            json!([es_owner("other", false), es_owner("db-creds", true)]),
             json!({}),
         );
+        assert_eq!(
+            shown_secret(&second).as_deref(),
+            Some("External Secrets: demo/db-creds")
+        );
+        let unreadable = synced(json!([es_owner("a\n# injected", true)]), json!({}));
         assert_eq!(
             shown_secret(&unreadable).as_deref(),
             Some("External Secrets")
         );
     }
 
-    // covers UP-132: the warning's manager comes from the live object, after GitOps markers.
+    // covers UP-132: the operator copies Flux's labels onto the Secret, so its ownership wins
+    // over them in the detail line and in the warning.
     #[test]
-    fn the_live_object_names_an_external_secret_after_gitops_markers() {
-        let owners = json!([{"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-                             "name": "db-creds"}]);
-        let live = managed_by_live_object(&synced(owners.clone(), json!({}))).unwrap();
-        assert_eq!(live.to_string(), "External Secrets: demo/db-creds");
-        let both = synced(owners, json!({FLUX_KUSTOMIZE.0: "apps"}));
+    fn an_external_secret_owner_wins_over_gitops_labels() {
+        let owners = json!([es_owner("db-creds", true)]);
+        let both = synced(
+            owners,
+            json!({FLUX_KUSTOMIZE.0: "apps", ARGO_INSTANCE: "shop"}),
+        );
+        let expected = "External Secrets: demo/db-creds";
+        assert_eq!(managed_by_live_object(&both).unwrap().to_string(), expected);
+        assert_eq!(shown_secret(&both).as_deref(), Some(expected));
+        let flux_only = synced(json!([]), json!({FLUX_KUSTOMIZE.0: "apps"}));
         assert_eq!(
-            managed_by_live_object(&both).unwrap().to_string(),
+            managed_by_live_object(&flux_only).unwrap().to_string(),
             "Flux: apps"
         );
     }
