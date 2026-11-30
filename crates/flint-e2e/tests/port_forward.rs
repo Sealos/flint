@@ -331,3 +331,117 @@ async fn a_missing_pod_ends_the_forward_on_its_first_connection() {
         "{shown:?}"
     );
 }
+
+/// Waits until the server has stopped receiving requests, then returns how many it has seen.
+async fn settled(server: &FakeApiServer) -> usize {
+    let mut seen = server.requests().len();
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = server.requests().len();
+        if now == seen {
+            return now;
+        }
+        seen = now;
+    }
+}
+
+// covers UP-70, UP-73: a local port already in use, by a loopback or a wildcard listener, is
+// refused before any request reaches the cluster, for a pod and for a Service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_in_use_is_refused_before_anything_reaches_the_cluster() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let loopback = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let before = settled(&server).await;
+    for taken in [
+        loopback.local_addr().unwrap().port(),
+        wildcard.local_addr().unwrap().port(),
+    ] {
+        for target in [
+            ForwardTarget::Pod(WEB.into()),
+            ForwardTarget::Service("web".into()),
+        ] {
+            let mut asked = request(target, 8080);
+            asked.local_port = Some(taken);
+            let forward = core.handle.port_forward(asked);
+            let shown = until(&forward, |s| s.state.is_finished()).await;
+            assert!(
+                matches!(&shown.state, ForwardState::Failed(f) if f.kind == ForwardFailureKind::PortInUse),
+                "{shown:?}"
+            );
+            assert_eq!(shown.local_port, None);
+        }
+    }
+    let after = server.requests();
+    assert_eq!(
+        after.len(),
+        before,
+        "requests after the refusals: {:?}",
+        &after[before.min(after.len())..]
+    );
+}
+
+/// The remote ports the server was asked to forward, in order.
+fn forwarded_ports(server: &FakeApiServer) -> Vec<String> {
+    server
+        .forward_requests()
+        .into_iter()
+        .filter_map(|r| {
+            r.query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("ports=").map(str::to_owned))
+        })
+        .collect()
+}
+
+// covers UP-70, UP-73: a chosen port is the one that listens, and two ports of one pod are
+// forwarded at once, each asking the cluster for its own remote port, the first connection
+// staying alive after the second tunnel is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_port_listens_and_two_ports_of_one_pod_work_together() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    // A probed port can be taken before the forward binds it, so a refusal tries a new one.
+    let mut chosen = None;
+    let mut first = None;
+    for _ in 0..5 {
+        let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut asked = request(ForwardTarget::Pod(WEB.into()), 8080);
+        asked.local_port = Some(port);
+        let forward = core.handle.port_forward(asked);
+        let shown = until(&forward, |s| s.state != ForwardState::Starting).await;
+        if shown.state == ForwardState::Listening {
+            assert_eq!(shown.local_port, Some(port));
+            chosen = Some(port);
+            first = Some(forward);
+            break;
+        }
+        assert!(
+            matches!(&shown.state, ForwardState::Failed(f) if f.kind == ForwardFailureKind::PortInUse),
+            "{shown:?}"
+        );
+    }
+    let (chosen, first) = (chosen.expect("a free port"), first.unwrap());
+    let mut a = echoes(chosen).await;
+    let second = core
+        .handle
+        .port_forward(request(ForwardTarget::Pod(WEB.into()), 9090));
+    let other = listening(&second).await;
+    assert_ne!(other, chosen);
+    let mut b = echoes(other).await;
+    assert_eq!(forwarded_ports(&server), ["8080", "9090"]);
+    for stream in [&mut a, &mut b] {
+        stream.write_all(b"pong").await.unwrap();
+        let mut back = [0; 4];
+        tokio::time::timeout(WAIT, stream.read_exact(&mut back))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert_eq!(&back, b"pong");
+    }
+    first.stop();
+    second.stop();
+}

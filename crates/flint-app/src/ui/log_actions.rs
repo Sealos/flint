@@ -13,8 +13,8 @@ use super::super::registry::{
     ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
     NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
-    ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
+    ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -108,6 +108,11 @@ impl LogView {
             })
             .bind::<SetLogRange>(|view, action, _, cx| {
                 if let Ok(range) = Self::check_range(action) {
+                    view.set_range(range, cx);
+                }
+            })
+            .bind::<SetLogSince>(|view, action, _, cx| {
+                if let Ok(range) = Self::check_since(action) {
                     view.set_range(range, cx);
                 }
             })
@@ -381,6 +386,23 @@ impl LogView {
         } else {
             reject("tail and last_seconds are above zero")
         }
+    }
+
+    /// [`SetLogSince`] takes an RFC 3339 time that has passed, such as `2024-05-01T12:00:00Z`:
+    /// from a time to come there would be nothing to read yet.
+    pub(in crate::ui) fn check_since(action: &SetLogSince) -> Result<LogRange, ActionError> {
+        let at: jiff::Timestamp = action.since.trim().parse().map_err(|_| {
+            ActionError::rejected::<SetLogSince>(
+                "since is an RFC 3339 time: a date, a time and a zone, as 2024-05-01T12:00:00Z \
+                 (UTC) or 2024-05-01T14:00:00+02:00",
+            )
+        })?;
+        if at > jiff::Timestamp::now() {
+            return Err(ActionError::rejected::<SetLogSince>(
+                "since is in the future: give a time that has passed, as 2024-05-01T12:00:00Z",
+            ));
+        }
+        Ok(LogRange::Since(at))
     }
 
     /// [`ChooseLogRange`] names one of the range menu's choices.
