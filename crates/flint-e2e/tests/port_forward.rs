@@ -331,3 +331,70 @@ async fn a_missing_pod_ends_the_forward_on_its_first_connection() {
         "{shown:?}"
     );
 }
+
+/// Requests that look a forward's target up or open its tunnel.
+fn target_requests(server: &FakeApiServer) -> Vec<String> {
+    server
+        .requests()
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p.contains(WEB) || p.contains("/services/web") || p.contains("/endpoints/web"))
+        .collect()
+}
+
+// covers UP-70, UP-73: a local port already in use, by a loopback or a wildcard listener, is
+// refused before the cluster is asked anything about the target, for a pod and for a Service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_in_use_is_refused_before_anything_reaches_the_cluster() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let loopback = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let before = target_requests(&server);
+    for taken in [
+        loopback.local_addr().unwrap().port(),
+        wildcard.local_addr().unwrap().port(),
+    ] {
+        for target in [
+            ForwardTarget::Pod(WEB.into()),
+            ForwardTarget::Service("web".into()),
+        ] {
+            let mut asked = request(target, 8080);
+            asked.local_port = Some(taken);
+            let forward = core.handle.port_forward(asked);
+            let shown = until(&forward, |s| s.state.is_finished()).await;
+            assert!(
+                matches!(&shown.state, ForwardState::Failed(f) if f.kind == ForwardFailureKind::PortInUse),
+                "{shown:?}"
+            );
+            assert_eq!(shown.local_port, None);
+        }
+    }
+    assert_eq!(target_requests(&server), before);
+    assert!(server.forward_requests().is_empty());
+}
+
+// covers UP-70, UP-73: a chosen port is the one that listens, and two ports of one pod are
+// forwarded at once, each answering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_port_listens_and_two_ports_of_one_pod_work_together() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let chosen = {
+        let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let mut asked = request(ForwardTarget::Pod(WEB.into()), 8080);
+    asked.local_port = Some(chosen);
+    let first = core.handle.port_forward(asked);
+    assert_eq!(listening(&first).await, chosen);
+    let second = core
+        .handle
+        .port_forward(request(ForwardTarget::Pod(WEB.into()), 9090));
+    let other = listening(&second).await;
+    assert_ne!(other, chosen);
+    let _a = echoes(chosen).await;
+    let _b = echoes(other).await;
+    first.stop();
+    second.stop();
+}
