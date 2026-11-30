@@ -47,6 +47,13 @@ pub enum Command {
     RightClick {
         id: String,
     },
+    /// Press the left button down, after moving the pointer there: at the drawn element `id`
+    /// (its center, or `dx`, `dy` from its top-left corner, or from the far edge when negative) or at window point `x`, `y`.
+    /// Answers with the window point pressed. A later `MouseUp` ends the click, so a test can
+    /// change the screen in between.
+    MouseDown(Pointer),
+    /// Release the left button at the point `Pointer` names, then let go of the modifiers.
+    MouseUp(Pointer),
     /// Resize the window to `width` by `height` points, to check narrow and short layouts.
     ResizeWindow {
         width: f32,
@@ -70,6 +77,34 @@ pub enum Command {
     /// Quit, unless a dialog is open: answers with the open dialog's title (`null` when none),
     /// read in the same step that quits, so no dialog can close unseen between the two.
     QuitUnlessDialog,
+}
+
+/// Where a pointer command acts, and which modifier keys are held for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pointer {
+    pub at: PointerAt,
+    pub modifiers: Vec<ModifierKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointerAt {
+    /// The drawn element `id`: its center, or this far from its top-left corner.
+    Element {
+        id: String,
+        offset: Option<(f32, f32)>,
+    },
+    /// A point in window coordinates.
+    Window { x: f32, y: f32 },
+}
+
+/// A modifier key a pointer command holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierKey {
+    Shift,
+    Control,
+    Alt,
+    /// Command on macOS, Control elsewhere.
+    Secondary,
 }
 
 /// How long `wait_for` waits by default, and at most.
@@ -135,6 +170,53 @@ struct TextArgs {
 #[serde(deny_unknown_fields)]
 struct KeyArgs {
     key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerArgs {
+    id: Option<String>,
+    dx: Option<f32>,
+    dy: Option<f32>,
+    x: Option<f32>,
+    y: Option<f32>,
+    #[serde(default)]
+    modifiers: Vec<String>,
+}
+
+/// Reads a `mouse_down` or `mouse_up` request.
+fn pointer_of(cmd: &str, args: Value) -> Result<Pointer, Error> {
+    let a: PointerArgs = args_of(cmd, args)?;
+    let invalid = |why: &str| Error::new(ErrorCode::InvalidArgs, format!("{cmd}: {why}"));
+    let at = match (a.id, a.x, a.y) {
+        (Some(id), None, None) => PointerAt::Element {
+            id,
+            offset: match (a.dx, a.dy) {
+                (None, None) => None,
+                (dx, dy) => Some((dx.unwrap_or(0.), dy.unwrap_or(0.))),
+            },
+        },
+        (None, Some(x), Some(y)) if a.dx.is_none() && a.dy.is_none() => PointerAt::Window { x, y },
+        _ => {
+            return Err(invalid(
+                "takes an `id` (with `dx` and `dy` maybe), or `x` and `y`",
+            ));
+        }
+    };
+    let modifiers = a
+        .modifiers
+        .iter()
+        .map(|name| match name.as_str() {
+            "shift" => Ok(ModifierKey::Shift),
+            "control" => Ok(ModifierKey::Control),
+            "alt" => Ok(ModifierKey::Alt),
+            "secondary" => Ok(ModifierKey::Secondary),
+            other => Err(invalid(&format!(
+                "unknown modifier {other:?} (shift, control, alt, secondary)"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Pointer { at, modifiers })
 }
 
 #[derive(Deserialize)]
@@ -291,6 +373,8 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
             let a: ElementArgs = args_of(cmd, args)?;
             Command::RightClick { id: a.id }
         }
+        "mouse_down" => Command::MouseDown(pointer_of(cmd, args)?),
+        "mouse_up" => Command::MouseUp(pointer_of(cmd, args)?),
         "resize_window" => {
             let a: SizeArgs = args_of(cmd, args)?;
             let sizes = MIN_WINDOW..=MAX_WINDOW;
@@ -447,6 +531,23 @@ mod tests {
             Command::RightClick {
                 id: "row-uid-web".into()
             }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_down","args":{"id":"tab","dy":2,"modifiers":["secondary"]}}"#),
+            Command::MouseDown(Pointer {
+                at: PointerAt::Element {
+                    id: "tab".into(),
+                    offset: Some((0., 2.))
+                },
+                modifiers: vec![ModifierKey::Secondary]
+            })
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_up","args":{"x":10,"y":20.5}}"#),
+            Command::MouseUp(Pointer {
+                at: PointerAt::Window { x: 10., y: 20.5 },
+                modifiers: vec![]
+            })
         );
         assert_eq!(
             ok(r#"{"cmd":"resize_window","args":{"width":420,"height":320}}"#),

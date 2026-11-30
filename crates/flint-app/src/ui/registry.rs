@@ -1645,14 +1645,15 @@ pub fn on_click_or<E: ?Sized>(
 }
 
 /// [`on_click`] for a control inside another clickable element (a button on a row): the click
-/// stops there.
+/// stops there. It stops after the action ran: dispatching an action resets GPUI's
+/// propagation flag, which would undo a stop made before it.
 pub fn on_click_contained<E: ?Sized, A: Action>(
     action: A,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     let perform = on_click(action);
     move |event, window, cx| {
-        cx.stop_propagation();
         perform(event, window, cx);
+        cx.stop_propagation();
     }
 }
 

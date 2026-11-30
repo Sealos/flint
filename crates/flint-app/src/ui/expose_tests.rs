@@ -112,6 +112,28 @@ fn named(cx: &mut TestAppContext, t: &TestWorkspace, id: &'static str, label: &s
     .unwrap()
 }
 
+// A click on a control inside a row stops there after its action ran (`on_click_contained`):
+// dispatching the action must not hand the click on to the row, which would select the cluster.
+// Hiding runs at once, so the whole click ends with the action.
+#[gpui_kit::test]
+async fn a_contained_click_does_not_reach_the_row_after_its_action_ran(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.click(cx, "expose-kind-alpha");
+    wait_for_dialog(cx, &t, true).await;
+    t.click(cx, "ok");
+    wait_for_exposure(cx, &t, "kind-alpha", AiExposureState::Exposed).await;
+    wait_for_dialog(cx, &t, false).await;
+
+    t.click(cx, "expose-kind-alpha");
+    wait_for_exposure(cx, &t, "kind-alpha", AiExposureState::Hidden).await;
+    assert_eq!(
+        t.model.read_with(cx, |m, _| m.active.clone()),
+        None,
+        "the click on the toggle selected the cluster row behind it"
+    );
+}
+
 // The toggle's accessible name follows the real exposure, and clicking it still does what it did.
 #[gpui_kit::test]
 async fn the_toggles_name_says_the_exposure(cx: &mut TestAppContext) {

@@ -303,6 +303,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ---
 
+### UP-150 Controls take my mouse presses
+- **When** I press a row while the list is updating, a button or tab in the top bar, the top edge of a dock tab or the
+  edge of the navigation, or Cmd-click a cluster and press Open Together.
+- **Then** the thing I pressed acts: the row is the one I pressed even if it moved, a press on a control never drags
+  the window, and the edges of the resizable panes do not take presses meant for what is under them.
+- Tests: ui, e2e (real press and release events).
+
 ## M2: Logs and exec
 
 ### UP-40 Read pod logs

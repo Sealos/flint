@@ -754,6 +754,65 @@ impl App {
         self.request("right_click", json!({ "id": id }))
     }
 
+    /// Presses the left button on the drawn element `id` (its center, or `offset` points from
+    /// its top-left corner) while holding `modifiers` (`shift`, `control`, `alt`, `secondary`),
+    /// without releasing it. Answers `[x, y]`, the window point pressed, for [`App::mouse_up`].
+    pub fn mouse_down(
+        &self,
+        id: &str,
+        offset: Option<(f32, f32)>,
+        modifiers: &[&str],
+    ) -> Result<(f32, f32), AppError> {
+        let mut args = json!({ "id": id, "modifiers": modifiers });
+        if let Some((dx, dy)) = offset {
+            args["dx"] = json!(dx);
+            args["dy"] = json!(dy);
+        }
+        self.pointer("mouse_down", args)
+    }
+
+    /// Presses the left button at window point `at` (points from the top-left corner).
+    pub fn mouse_down_at(
+        &self,
+        at: (f32, f32),
+        modifiers: &[&str],
+    ) -> Result<(f32, f32), AppError> {
+        self.pointer(
+            "mouse_down",
+            json!({ "x": at.0, "y": at.1, "modifiers": modifiers }),
+        )
+    }
+
+    /// Releases the left button at window point `at` (what [`App::mouse_down`] answered, or
+    /// another), holding `modifiers` for the release, then lets go of them.
+    pub fn mouse_up(&self, at: (f32, f32), modifiers: &[&str]) -> Result<(), AppError> {
+        self.pointer(
+            "mouse_up",
+            json!({ "x": at.0, "y": at.1, "modifiers": modifiers }),
+        )
+        .map(drop)
+    }
+
+    /// A left click with real press and release events on `id`, holding `modifiers`.
+    pub fn click_with(&self, id: &str, modifiers: &[&str]) -> Result<(), AppError> {
+        let at = self.mouse_down(id, None, modifiers)?;
+        self.mouse_up(at, modifiers)
+    }
+
+    fn pointer(&self, cmd: &str, args: Value) -> Result<(f32, f32), AppError> {
+        let answer = self.request(cmd, args)?;
+        let coordinate = |key: &str| answer[key].as_f64().map(|v| v as f32);
+        match (coordinate("x"), coordinate("y")) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(AppError {
+                code: "bad_answer".into(),
+                message: format!("{cmd} answered {answer}"),
+                data: None,
+                log_tail: String::new(),
+            }),
+        }
+    }
+
     /// The visible view tree.
     pub fn state(&self) -> Result<Value, AppError> {
         self.request("state", Value::Null)

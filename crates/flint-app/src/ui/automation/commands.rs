@@ -87,6 +87,8 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
         }
         Command::Click { id } => click(target, cx, &id).await,
         Command::RightClick { id } => right_click(target, cx, &id).await,
+        Command::MouseDown(pointer) => mouse_down(target, cx, &pointer).await,
+        Command::MouseUp(pointer) => mouse_up(target, cx, &pointer).await,
         Command::ResizeWindow { width, height } => {
             in_window(target, cx, |window, _| {
                 window.resize(size(px(width), px(height)));
@@ -192,6 +194,164 @@ async fn right_click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Val
     settle(target, cx).await;
     settle(target, cx).await;
     Ok(json!({"right_clicked": id}))
+}
+
+/// Moves the pointer to `pointer` and presses the left button there, holding its modifiers.
+/// The press is a real mouse-down: whatever is under the point (a control, a drag row, a
+/// resize handle) takes it as it would from a hand.
+async fn mouse_down(
+    target: &Target,
+    cx: &mut AsyncApp,
+    pointer: &protocol::Pointer,
+) -> Result<Value, Error> {
+    settle(target, cx).await;
+    let at = in_window(target, cx, |window, cx| {
+        let at = pointer_point(window, pointer, "mouse_down")?;
+        set_modifiers(window, &pointer.modifiers, cx);
+        let modifiers = window.modifiers();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        Ok::<_, Error>(at)
+    })??;
+    settle(target, cx).await;
+    Ok(json!({"x": f32::from(at.x), "y": f32::from(at.y)}))
+}
+
+/// Releases the left button at `pointer`, then lets go of the modifiers it held.
+async fn mouse_up(
+    target: &Target,
+    cx: &mut AsyncApp,
+    pointer: &protocol::Pointer,
+) -> Result<Value, Error> {
+    settle(target, cx).await;
+    let at = in_window(target, cx, |window, cx| {
+        let at = pointer_point(window, pointer, "mouse_up")?;
+        set_modifiers(window, &pointer.modifiers, cx);
+        let modifiers = window.modifiers();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: at,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        set_modifiers(window, &[], cx);
+        Ok::<_, Error>(at)
+    })??;
+    // A menu or a dialog opened by the click is built a frame later.
+    settle(target, cx).await;
+    settle(target, cx).await;
+    Ok(json!({"x": f32::from(at.x), "y": f32::from(at.y)}))
+}
+
+/// The window point `pointer` names: an element's center or offset point, refused unless exactly
+/// one such element is drawn in view and the offset is inside it.
+fn pointer_point(
+    window: &mut Window,
+    pointer: &protocol::Pointer,
+    command: &str,
+) -> Result<Point<Pixels>, Error> {
+    match &pointer.at {
+        protocol::PointerAt::Window { x, y } => Ok(point(px(*x), px(*y))),
+        protocol::PointerAt::Element { id, offset } => {
+            let element = pointer_element(id);
+            drawn_once(window, &element, command, id)?;
+            let found = window.find_all(element);
+            let bounds = found[0].bounds();
+            match offset {
+                None => Ok(bounds.center()),
+                Some((dx, dy)) => {
+                    // A negative offset counts from the far edge.
+                    let dx = if *dx < 0. {
+                        f32::from(bounds.size.width) + dx
+                    } else {
+                        *dx
+                    };
+                    let dy = if *dy < 0. {
+                        f32::from(bounds.size.height) + dy
+                    } else {
+                        *dy
+                    };
+                    let (dx, dy) = (&dx, &dy);
+                    let inside = (0. ..f32::from(bounds.size.width)).contains(dx)
+                        && (0. ..f32::from(bounds.size.height)).contains(dy);
+                    if !inside {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgs,
+                            format!("{command}: offset ({dx}, {dy}) is outside {id}"),
+                        ));
+                    }
+                    Ok(bounds.origin + point(px(*dx), px(*dy)))
+                }
+            }
+        }
+    }
+}
+
+/// The element a pointer command names: `dock-tab#3` is the element drawn with the name
+/// `dock-tab` and the number 3 (a tab's id), anything else a plain name.
+fn pointer_element(id: &str) -> ElementId {
+    let plain = || ElementId::Name(SharedString::from(id.to_owned()));
+    match id.rsplit_once('#') {
+        Some((name, number)) => match number.parse::<usize>() {
+            Ok(number) => ElementId::from((SharedString::from(name.to_owned()), number)),
+            Err(_) => plain(),
+        },
+        None => plain(),
+    }
+}
+
+/// Holds exactly `keys` as the window's modifiers, telling the app when that changes them.
+fn set_modifiers(window: &mut Window, keys: &[protocol::ModifierKey], cx: &mut App) {
+    use protocol::ModifierKey as K;
+    let has = |key| keys.contains(&key);
+    let modifiers = Modifiers {
+        shift: has(K::Shift),
+        control: has(K::Control) || (has(K::Secondary) && !cfg!(target_os = "macos")),
+        alt: has(K::Alt),
+        platform: has(K::Secondary) && cfg!(target_os = "macos"),
+        function: false,
+    };
+    if window.modifiers() != modifiers {
+        window.dispatch_event(
+            ModifiersChangedEvent {
+                modifiers,
+                capslock: window.capslock(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+    }
 }
 
 /// Refuses `command` unless exactly one element is drawn as `element`, in view.
