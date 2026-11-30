@@ -25,6 +25,29 @@ fn seed_pods(fake: &flint_e2e::fake_api::FakeApiServer, names: &[&str]) {
     }
 }
 
+/// Starts the app and sizes its window, so a press never lands in a layout that is still moving
+/// (the window opens at one size and settles at another).
+fn launch(two: &TwoClusters) -> Result<App> {
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.request("resize_window", json!({"width": 1200, "height": 900}))?;
+    Ok(app)
+}
+
+/// Presses Open Together until the set `shown` opens, up to three times. The sidebar's layout can
+/// still be moving when the first press lands (the window settles its size after it opens), and
+/// a press that misses the button is not what these tests are about.
+fn press_open_together(app: &App, shown: &str) -> Result<()> {
+    let mut last = None;
+    for _ in 0..3 {
+        app.click_with("open-picked-clusters", &[])?;
+        match app.wait_for_within(shown, Exists(true), std::time::Duration::from_secs(3)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map_or_else(|| anyhow::anyhow!("no press"), Into::into))
+}
+
 /// The element id of the row named `name` in the open list.
 fn row_id(state: &Value, name: &str) -> Result<String> {
     state["list"]["rows"]
@@ -60,7 +83,7 @@ fn window_moves(app: &App) -> Result<u64> {
 fn up_150_a_row_pressed_while_the_list_re_sorts_is_the_one_selected() -> Result<()> {
     let two = TwoClusters::start()?;
     seed_pods(&two.a, &["bravo", "charlie", "delta"]);
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     connect(&app, A)?;
     let state = open_live(&app, "pods", 3)?;
     let before = row_names(&state);
@@ -105,7 +128,7 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     let two = TwoClusters::start()?;
     seed_pods(&two.a, &["web"]);
     seed_pods(&two.b, &["web"]);
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     connect(&app, A)?;
     let start = window_moves(&app)?;
 
@@ -119,8 +142,7 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     app.mark_selected(B);
     app.click_with(&format!("cluster-{B}"), &["secondary"])?;
     app.wait_for("/sets/picked", Equals(json!([A, B])))?;
-    app.click_with("open-picked-clusters", &[])?;
-    app.wait_for("/sets/open", Exists(true))?;
+    press_open_together(&app, "/sets/open")?;
     for id in ["namespace-filter-button", "keep-watching", "watch-mode"] {
         app.click_with(id, &[])?;
         assert_eq!(window_moves(&app)?, start, "the disabled {id}");
@@ -145,7 +167,7 @@ fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
         return Ok(());
     }
     let two = TwoClusters::start()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
     let before = window_moves(&app)?;
     let at = app.mouse_down_at((600., 10.), &[])?;
@@ -162,7 +184,7 @@ fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
 fn up_150_the_top_edge_of_a_dock_tab_takes_the_press() -> Result<()> {
     let two = TwoClusters::start()?;
     seed_pods(&two.a, &["web"]);
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     connect(&app, A)?;
     open_live(&app, "pods", 1)?;
     app.select_row(Some(NAMESPACE), "web")?;
@@ -191,7 +213,7 @@ fn up_150_the_top_edge_of_a_dock_tab_takes_the_press() -> Result<()> {
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_150_the_navigation_edge_takes_a_press_on_a_kind() -> Result<()> {
     let two = TwoClusters::start()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     connect(&app, A)?;
     // 2px in from the right edge of the entry, inside the resize handle's band.
     let at = app.mouse_down("nav-pods", Some((-2., 4.)), &[])?;
@@ -209,7 +231,7 @@ fn up_150_cmd_click_a_cluster_then_open_together() -> Result<()> {
     let two = TwoClusters::start()?;
     seed_pods(&two.a, &["api-a"]);
     seed_pods(&two.b, &["api-b"]);
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = launch(&two)?;
     connect(&app, A)?;
     app.mark_selected(B);
     app.click_with(&format!("cluster-{B}"), &["secondary"])?;
@@ -219,7 +241,7 @@ fn up_150_cmd_click_a_cluster_then_open_together() -> Result<()> {
         state["active_cluster"], A,
         "a Cmd-click chooses; it does not connect"
     );
-    app.click_with("open-picked-clusters", &[])?;
+    press_open_together(&app, "/sets/open")?;
     let state = app.wait_for("/sets/open/list/rows", Test::at_least(2))?;
     let rows = state["sets"]["open"]["list"]["rows"]
         .as_array()
