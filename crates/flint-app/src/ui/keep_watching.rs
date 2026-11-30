@@ -213,8 +213,14 @@ mod tests {
                 assert!(!code.contains(grant), "{grant} is reachable");
             }
         }
+        // The one sign-in action withdraws a waiting Sign in and never lets a command run.
+        let withdraws = "workspace::CancelSignIn";
         for spec in super::super::registry::actions() {
-            assert!(!spec.name.contains("SignIn"), "{}", spec.name);
+            assert!(
+                spec.name == withdraws || !spec.name.contains("SignIn"),
+                "{}",
+                spec.name
+            );
         }
         let callers = include_str!("workspace.rs")
             .matches(".turn_background_sign_in(")
