@@ -87,6 +87,7 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
         }
         Command::Click { id } => click(target, cx, &id).await,
         Command::RightClick { id } => right_click(target, cx, &id).await,
+        Command::Bounds { id } => bounds(target, cx, &id).await,
         Command::MouseDown(pointer) => mouse_down(target, cx, &pointer).await,
         Command::MouseUp(pointer) => mouse_up(target, cx, &pointer).await,
         Command::ResizeWindow { width, height } => {
@@ -284,7 +285,7 @@ fn pointer_point(
     match &pointer.at {
         protocol::PointerAt::Window { x, y } => Ok(point(px(*x), px(*y))),
         protocol::PointerAt::Element { id, offset } => {
-            let element = pointer_element(id);
+            let element = pointer_element(window, id);
             drawn_once(window, &element, command, id)?;
             let found = window.find_all(element);
             let bounds = found[0].bounds();
@@ -318,17 +319,38 @@ fn pointer_point(
     }
 }
 
-/// The element a pointer command names: `dock-tab#3` is the element drawn with the name
-/// `dock-tab` and the number 3 (a tab's id), anything else a plain name.
-fn pointer_element(id: &str) -> ElementId {
-    let plain = || ElementId::Name(SharedString::from(id.to_owned()));
+/// The element a pointer command names: the element drawn with exactly this name if there is
+/// one (names may contain `#`), else `dock-tab#3`, the element named `dock-tab` with the number 3
+/// (a tab's id).
+fn pointer_element(window: &Window, id: &str) -> ElementId {
+    let plain = ElementId::Name(SharedString::from(id.to_owned()));
+    if !window.find_all(plain.clone()).is_empty() {
+        return plain;
+    }
     match id.rsplit_once('#') {
         Some((name, number)) => match number.parse::<usize>() {
             Ok(number) => ElementId::from((SharedString::from(name.to_owned()), number)),
-            Err(_) => plain(),
+            Err(_) => plain,
         },
-        None => plain(),
+        None => plain,
     }
+}
+
+/// Where the element `id` is drawn, in window points: for a test to wait until the layout holds
+/// still before it presses. Refused as [`mouse_down`] is.
+async fn bounds(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
+    settle(target, cx).await;
+    in_window(target, cx, |window, _| {
+        let element = pointer_element(window, id);
+        drawn_once(window, &element, "bounds", id)?;
+        let bounds = window.find_all(element)[0].bounds();
+        Ok(json!({
+            "x": f32::from(bounds.origin.x),
+            "y": f32::from(bounds.origin.y),
+            "width": f32::from(bounds.size.width),
+            "height": f32::from(bounds.size.height),
+        }))
+    })?
 }
 
 /// Holds exactly `keys` as the window's modifiers, telling the app when that changes them.

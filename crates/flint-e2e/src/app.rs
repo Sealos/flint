@@ -793,6 +793,36 @@ impl App {
         .map(drop)
     }
 
+    /// Where the drawn element `id` is: `[x, y, width, height]` in window points.
+    pub fn bounds(&self, id: &str) -> Result<[f32; 4], AppError> {
+        let answer = self.request("bounds", json!({ "id": id }))?;
+        let part = |key: &str| answer[key].as_f64().unwrap_or(f64::NAN) as f32;
+        Ok([part("x"), part("y"), part("width"), part("height")])
+    }
+
+    /// Waits until the drawn element `id` has had the same bounds on three reads 100 ms apart,
+    /// so a press does not land in a layout that is still moving.
+    pub fn wait_for_stable_bounds(&self, id: &str) -> Result<[f32; 4], AppError> {
+        let deadline = Instant::now() + WAIT;
+        let mut last = self.bounds(id)?;
+        let mut same = 0;
+        while same < 2 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = self.bounds(id)?;
+            same = if now == last { same + 1 } else { 0 };
+            last = now;
+            if Instant::now() > deadline {
+                return Err(AppError {
+                    code: "timeout".into(),
+                    message: format!("{id} kept moving: {last:?}"),
+                    data: None,
+                    log_tail: String::new(),
+                });
+            }
+        }
+        Ok(last)
+    }
+
     /// A left click with real press and release events on `id`, holding `modifiers`.
     pub fn click_with(&self, id: &str, modifiers: &[&str]) -> Result<(), AppError> {
         let at = self.mouse_down(id, None, modifiers)?;

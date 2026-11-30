@@ -252,7 +252,7 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
 
   It waits for the socket, and fails at once with the app's log if the channel refuses to start (exit code 3).
   Typed calls, one connection each: `select_cluster`, `open_view`, `select_row`, `dispatch` (an action by name),
-  `type_text`, `press_key`, `right_click`, `mouse_down`, `mouse_up`, `mouse_down_at`, `click_with`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
+  `type_text`, `press_key`, `right_click`, `mouse_down`, `mouse_up`, `mouse_down_at`, `click_with`, `bounds`, `wait_for_stable_bounds`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
   `screenshot(name)` and `screenshot_themes(name)` (light and dark, through the View > Appearance actions). A failed
   call's error shows the channel's message, the last state (trimmed) and the end of the app's log, so a test that
   fails through `?` explains itself.

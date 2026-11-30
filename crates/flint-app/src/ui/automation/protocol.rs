@@ -47,6 +47,10 @@ pub enum Command {
     RightClick {
         id: String,
     },
+    /// Where the drawn element `id` is, as `{x, y, width, height}` in window points.
+    Bounds {
+        id: String,
+    },
     /// Press the left button down, after moving the pointer there: at the drawn element `id`
     /// (its center, or `dx`, `dy` from its top-left corner, or from the far edge when negative) or at window point `x`, `y`.
     /// Answers with the window point pressed. A later `MouseUp` ends the click, so a test can
@@ -372,6 +376,10 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
         "right_click" => {
             let a: ElementArgs = args_of(cmd, args)?;
             Command::RightClick { id: a.id }
+        }
+        "bounds" => {
+            let a: ElementArgs = args_of(cmd, args)?;
+            Command::Bounds { id: a.id }
         }
         "mouse_down" => Command::MouseDown(pointer_of(cmd, args)?),
         "mouse_up" => Command::MouseUp(pointer_of(cmd, args)?),

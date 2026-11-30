@@ -33,19 +33,13 @@ fn launch(two: &TwoClusters) -> Result<App> {
     Ok(app)
 }
 
-/// Presses Open Together until the set `shown` opens, up to three times. The sidebar's layout can
-/// still be moving when the first press lands (the window settles its size after it opens), and
-/// a press that misses the button is not what these tests are about.
+/// Presses Open Together once its button and the window have stopped moving, and waits for the
+/// set to open.
 fn press_open_together(app: &App, shown: &str) -> Result<()> {
-    let mut last = None;
-    for _ in 0..3 {
-        app.click_with("open-picked-clusters", &[])?;
-        match app.wait_for_within(shown, Exists(true), std::time::Duration::from_secs(3)) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.map_or_else(|| anyhow::anyhow!("no press"), Into::into))
+    app.wait_for_stable_bounds("open-picked-clusters")?;
+    app.click_with("open-picked-clusters", &[])?;
+    app.wait_for(shown, Exists(true))?;
+    Ok(())
 }
 
 /// The element id of the row named `name` in the open list.
@@ -135,6 +129,8 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     // A control in a cluster view's header.
     open_live(&app, "pods", 1)?;
     app.click_with("namespace-filter-button", &[])?;
+    app.bounds("ns-all")
+        .context("the namespace picker did not open")?;
     assert_eq!(window_moves(&app)?, start, "an enabled header button");
     app.press_key("escape")?;
 
@@ -143,10 +139,19 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     app.click_with(&format!("cluster-{B}"), &["secondary"])?;
     app.wait_for("/sets/picked", Equals(json!([A, B])))?;
     press_open_together(&app, "/sets/open")?;
+    // Disabled: a press does nothing, and the picker stays shut.
+    let view = |state: &Value| json!([state["header"], state["menu"], state["dialog"]]);
+    let before = view(&app.state()?);
     for id in ["namespace-filter-button", "keep-watching", "watch-mode"] {
         app.click_with(id, &[])?;
         assert_eq!(window_moves(&app)?, start, "the disabled {id}");
+        assert!(app.bounds("ns-all").is_err(), "{id} opened the picker");
     }
+    assert_eq!(
+        view(&app.state()?),
+        before,
+        "a press on a disabled control changed the view"
+    );
     // The count works: a press on the bare header does ask for a window move.
     let at = app.mouse_down_at((600., 10.), &[])?;
     app.mouse_up(at, &[])?;
@@ -159,7 +164,7 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
 // there reaches the strip's handler but arrives already handled (a focusable view over the strip
 // takes it first), so the window never moves.
 #[test]
-#[ignore = "bug: no issue yet, Home's top strip does not move the window"]
+#[ignore = "#976"]
 fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
     // CI runs every ignored app test, so this one stays out of it until the bug is fixed.
     if std::env::var_os("FLINT_E2E_KNOWN_BUGS").is_none() {
@@ -206,9 +211,9 @@ fn up_150_the_top_edge_of_a_dock_tab_takes_the_press() -> Result<()> {
     Ok(())
 }
 
-// covers UP-150: the navigation's right edge, where its resize handle is, still takes a press
-// on a kind. (The scrollbar shares that band; a press on its track changes nothing the state
-// shows, so a kind row stands for it.)
+// covers UP-150: a kind in the navigation takes a press at its right edge. This does not reach
+// the pane's resize handle band (the rows are inset wider than it) or the scrollbar: a drag of
+// the scrollbar thumb needs a pointer-move command and the scroll offset in the state.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_150_the_navigation_edge_takes_a_press_on_a_kind() -> Result<()> {

@@ -37,9 +37,12 @@ pub fn traffic_light_inset(window: &Window) -> Pixels {
 
 /// How many presses asked the system to move or zoom the window, for the app e2e state to show
 /// that a press on a control did not.
+#[cfg(any(test, feature = "automation"))]
 static WINDOW_MOVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The presses so far that asked the system to move or zoom the window.
+/// The presses so far that asked the system to move or zoom the window. Counted only in test and
+/// automation builds.
+#[cfg(any(test, feature = "automation"))]
 pub fn window_move_requests() -> usize {
     WINDOW_MOVES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -56,6 +59,7 @@ pub fn moves_window<E: InteractiveElement>(element: E) -> E {
         if window.default_prevented() {
             return;
         }
+        #[cfg(any(test, feature = "automation"))]
         WINDOW_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if event.click_count == 2 {
             window.titlebar_double_click();
