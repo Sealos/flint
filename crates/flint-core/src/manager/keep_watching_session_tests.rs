@@ -528,7 +528,7 @@ async fn a_settings_off_after_the_click_wins_over_its_late_approval() {
     manager.approve_keep_watching(approval).await;
     sync(&mut manager);
     assert!(!manager.keep.consents.contains_key("dev"), "not held");
-    assert!(manager.keep.grants.live().consents.get("dev").is_none());
+    assert!(!manager.keep.grants.live().consents.contains_key("dev"));
     assert!(!manager.keep.feeds.contains_key("dev"), "nothing runs");
     save_settings(&mut manager, vec![off("dev")]).await.unwrap();
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
@@ -580,7 +580,7 @@ async fn a_saved_approval_under_a_session_choice_is_saved() {
         on_disk(config.path()).watched_cluster("dev").is_some(),
         "saved, not held for the session alone"
     );
-    assert_eq!(manager.keep_watching_views()["dev"].saved, true);
+    assert!(manager.keep_watching_views()["dev"].saved);
 
     // For the session it is refused once the session's choice is gone.
     session(&mut manager, "dev", SessionKeepWatching::Off);
