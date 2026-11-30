@@ -38,7 +38,8 @@ time.
 
 ## Amendment: keep watching a cluster (v0.6, #101)
 
-A cluster can be marked **keep watching**, from its sidebar menu or its overview. This is separate from the warm set
+A cluster can be marked **keep watching**, from its sidebar menu, its overview or Settings' Cluster overrides
+(#961), which saves it with the other overrides and asks for the same consent below. This is separate from the warm set
 above and replaces two of its rules for that cluster only: **No exec plugins in the background** and **Nothing on
 launch**.
 
