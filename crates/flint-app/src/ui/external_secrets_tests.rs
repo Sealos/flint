@@ -2,15 +2,18 @@
 //! navigation. Covers UP-129 (see the screen) and, for the grouping of failures under a broken
 //! store the screen shows, UP-130.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
+use std::time::Duration;
 
+use flint_core::SectionKind;
 use flint_core::external_secrets::{
     self, Detection, EsKind, ExternalSecret, GROUP, Inventory, KindRead, ReadGap, SecretPresence,
     SecretStore,
 };
-use flint_core::{CoreConfig, CoreHandle, SectionKind, Settings};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, Bounds, ElementId, Entity, Point, TestAppContext, WindowBounds, WindowOptions,
@@ -109,14 +112,27 @@ fn denied() -> Inventory {
 }
 
 fn build(loaded: Option<&Loaded>, read_error: Option<&str>, connected: bool) -> ScreenModel {
-    let scope = scope();
-    ScreenModel::build(&Input {
-        loaded,
-        read_error,
-        connected,
-        now: now(),
-        scope: &scope,
+    build_with(loaded, |input| {
+        input.read_error = read_error;
+        input.connected = connected;
     })
+}
+
+/// The model of `loaded`, connected and current unless `change` says otherwise.
+fn build_with<'a>(loaded: Option<&'a Loaded>, change: impl FnOnce(&mut Input<'a>)) -> ScreenModel {
+    static SCOPE: std::sync::LazyLock<OpenScope> = std::sync::LazyLock::new(scope);
+    let mut input = Input {
+        loaded,
+        read_error: None,
+        refused: None,
+        targets_pending: false,
+        targets_error: None,
+        connected: true,
+        now: now(),
+        scope: &SCOPE,
+    };
+    change(&mut input);
+    ScreenModel::build(&input)
 }
 
 fn read(inventory: Inventory) -> Loaded {
@@ -293,7 +309,7 @@ fn a_row_opens_its_object_in_the_detail_view() {
 fn stores_name_their_provider_and_how_many_resources_read_through_them() {
     let loaded = read(mixed());
     let model = build(Some(&loaded), None, true);
-    let rows: Vec<(&str, &str, usize, &str)> = model
+    let rows: Vec<(&str, &str, Option<usize>, &str)> = model
         .stores
         .iter()
         .map(|s| (s.name.as_str(), s.provider.as_str(), s.readers, s.ready))
@@ -301,9 +317,9 @@ fn stores_name_their_provider_and_how_many_resources_read_through_them() {
     assert_eq!(
         rows,
         [
-            ("bare", NO_VALUE, 0, "Ready"),
-            ("vault", "vault", 3, "Ready"),
-            ("broken", "aws", 1, "Not ready"),
+            ("bare", NO_VALUE, Some(0), "Ready"),
+            ("vault", "vault", Some(3), "Ready"),
+            ("broken", "aws", Some(1), "Not ready"),
         ]
     );
 }
@@ -435,22 +451,24 @@ fn kinds() -> external_secrets::EsoKinds {
 
 fn open(
     cx: &mut TestAppContext,
-    result: Option<Result<Inventory, String>>,
+    result: Option<Result<Inventory, PinnedReadError>>,
     connected: bool,
 ) -> (AnyWindowHandle, Entity<ExternalSecretsView>) {
-    cx.executor().allow_parking();
-    cx.update(gpui_kit::init);
-    let dir = tempfile::tempdir().unwrap();
-    let core = CoreHandle::start(CoreConfig {
-        config_dir: dir.path().to_owned(),
-        settings: Settings::default(),
-        settings_error: None,
-        kubeconfig_base: Vec::new(),
-        home: None,
-        watch_files: false,
-        watch_timing: Default::default(),
+    open_with(cx, None, |view, cx| {
+        if let Some(result) = result {
+            view.apply(result, now(), cx);
+        }
+        view.connected = connected;
     })
-    .unwrap();
+}
+
+/// The screen in a window, reading through `reads` (nothing when `None`), set up by `setup`.
+fn open_with(
+    cx: &mut TestAppContext,
+    reads: Option<Rc<dyn Reads>>,
+    setup: impl FnOnce(&mut ExternalSecretsView, &mut Context<ExternalSecretsView>),
+) -> (AnyWindowHandle, Entity<ExternalSecretsView>) {
+    cx.update(gpui_kit::init);
     let mut view = None;
     let window = cx
         .update(|cx| {
@@ -465,14 +483,15 @@ fn open(
                 cx,
                 |_, cx| {
                     let entity = cx.new(|cx| {
-                        let mut v = ExternalSecretsView::without_reads(
-                            core,
+                        let mut v = ExternalSecretsView::with_reads(
+                            reads,
                             "one".into(),
                             Some("https://one.example".into()),
                             kinds(),
+                            true,
                             cx,
                         );
-                        v.connected = connected;
+                        setup(&mut v, cx);
                         v
                     });
                     view = Some(entity.clone());
@@ -482,14 +501,8 @@ fn open(
         })
         .unwrap()
         .0;
-    let view = view.unwrap();
-    if let Some(result) = result {
-        view.update(cx, |view, cx| view.apply(result, now(), cx));
-    }
     cx.run_until_parked();
-    // The core's runtime stops with its handle, which the view keeps.
-    std::mem::forget(dir);
-    (window, view)
+    (window, view.unwrap())
 }
 
 fn label(
@@ -566,7 +579,7 @@ async fn draws_counts_the_needs_attention_list_and_the_stores(cx: &mut TestAppCo
     let db = label(
         cx,
         window,
-        "external-secrets-attention-externalsecrets-shop-db",
+        "external-secrets-attention-externalsecrets/shop/db",
     )
     .unwrap();
     assert!(
@@ -576,7 +589,7 @@ async fn draws_counts_the_needs_attention_list_and_the_stores(cx: &mut TestAppCo
     let store = label(
         cx,
         window,
-        "external-secrets-store-clustersecretstores-_-broken",
+        "external-secrets-store-clustersecretstores//broken",
     )
     .unwrap();
     assert_eq!(
@@ -604,7 +617,13 @@ async fn draws_nothing_to_attend_when_everything_is_healthy(cx: &mut TestAppCont
 async fn draws_stale_data_with_a_warning_after_a_failed_read(cx: &mut TestAppContext) {
     let (window, view) = open(cx, Some(Ok(mixed())), true);
     view.update(cx, |view, cx| {
-        view.apply(Err("the API server did not answer".into()), now(), cx)
+        view.apply(
+            Err(PinnedReadError::Failed(
+                "the API server did not answer".into(),
+            )),
+            now(),
+            cx,
+        )
     });
     cx.run_until_parked();
     let stale = label(cx, window, "external-secrets-stale").unwrap();
@@ -613,7 +632,7 @@ async fn draws_stale_data_with_a_warning_after_a_failed_read(cx: &mut TestAppCon
         label(
             cx,
             window,
-            "external-secrets-attention-externalsecrets-shop-db"
+            "external-secrets-attention-externalsecrets/shop/db"
         )
         .is_some(),
         "the rows stay"
@@ -624,14 +643,18 @@ async fn draws_stale_data_with_a_warning_after_a_failed_read(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn coming_back_online_clears_the_disconnected_warning(cx: &mut TestAppContext) {
     let (window, view) = open(cx, Some(Ok(mixed())), true);
-    view.update(cx, |view, cx| {
-        view.connected = false;
-        cx.notify();
-    });
+    view.update(cx, |view, cx| view.set_connected(false, cx));
     cx.run_until_parked();
     assert!(label(cx, window, "external-secrets-stale").is_some());
-    view.update(cx, |view, cx| view.apply(Ok(mixed()), now(), cx));
-    view.update(cx, |view, _| view.connected = true);
+    // Nothing lands while it is not connected.
+    let later = Timestamp::from_second(now().as_second() + 60).unwrap();
+    view.update(cx, |view, cx| view.apply(Ok(mixed()), later, cx));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.loaded.as_ref().unwrap().at),
+        now()
+    );
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    view.update(cx, |view, cx| view.apply(Ok(mixed()), later, cx));
     cx.run_until_parked();
     assert_eq!(label(cx, window, "external-secrets-stale"), None);
 }
@@ -825,4 +848,580 @@ async fn a_cluster_without_the_operator_has_no_screen(cx: &mut TestAppContext) {
     assert!(t.dispatch(cx, OPEN, Value::Null).is_err());
     assert!(!shown(cx, &t));
     assert!(!t.available(cx).contains(&OPEN));
+}
+
+// What a read keeps, and what it says
+
+// covers UP-129: a kind that cannot be listed any more keeps the rows read before, out of date.
+#[gpui_kit::test]
+async fn a_kind_that_turns_unreadable_keeps_its_last_rows_marked_out_of_date(
+    cx: &mut TestAppContext,
+) {
+    let (_, view) = open(cx, Some(Ok(mixed())), true);
+    let later = Timestamp::from_second(now().as_second() + 60).unwrap();
+    let mut denied_stores = mixed();
+    denied_stores.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    view.update(cx, |view, cx| view.apply(Ok(denied_stores), later, cx));
+    let model = view.read_with(cx, |view, _| view.model_at(later));
+    assert_eq!(model.status, Status::Ready);
+    assert!(
+        model.stores.iter().any(|s| s.name == "vault"),
+        "the store read before stays"
+    );
+    let stores = model
+        .counts
+        .iter()
+        .find(|c| c.kind == EsKind::SecretStore)
+        .unwrap();
+    assert_eq!(stores.text, "2 (out of date)");
+    assert_eq!(
+        model.stale.as_deref(),
+        Some(
+            "Secret Stores could not be read just now (no access); showing what was read 60s ago."
+        )
+    );
+
+    // Every list failing, through the same Ok path: still the last good rows, not "no access".
+    let even_later = Timestamp::from_second(now().as_second() + 120).unwrap();
+    view.update(cx, |view, cx| view.apply(Ok(denied()), even_later, cx));
+    let model = view.read_with(cx, |view, _| view.model_at(even_later));
+    assert_eq!(model.status, Status::Ready);
+    assert_eq!(model.attention.len(), 4);
+    assert_eq!(model.stores.len(), 3);
+    let stale = model.stale.unwrap();
+    assert!(
+        stale.ends_with("showing what was read 2m ago."),
+        "the oldest rows say how old they are: {stale}"
+    );
+    // A later good read clears it.
+    view.update(cx, |view, cx| view.apply(Ok(mixed()), even_later, cx));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.model_at(even_later).stale),
+        None
+    );
+}
+
+// covers UP-129
+#[test]
+fn read_by_is_unknown_when_the_external_secrets_cannot_be_listed() {
+    let mut inv = mixed();
+    inv.external_secrets = KindRead::Unreadable(ReadGap::Forbidden);
+    let model = build(Some(&read(inv)), None, true);
+    let vault = model.stores.iter().find(|s| s.name == "vault").unwrap();
+    assert_eq!(vault.readers, None);
+    assert_eq!(vault.readers_text(), UNKNOWN);
+    assert!(
+        vault
+            .description()
+            .ends_with("read by an unknown number of ExternalSecrets"),
+        "{}",
+        vault.description()
+    );
+    assert_eq!(model.view_state().stores[0].readers, None);
+}
+
+// covers UP-129
+#[test]
+fn row_ids_never_collide() {
+    assert_ne!(
+        row_id("p", EsKind::SecretStore, Some("a-b"), "c"),
+        row_id("p", EsKind::SecretStore, Some("a"), "b-c")
+    );
+    assert_ne!(
+        row_id("p", EsKind::ClusterSecretStore, None, "_-x"),
+        row_id("p", EsKind::ClusterSecretStore, Some("_"), "x")
+    );
+    assert_eq!(
+        row_id("p", EsKind::SecretStore, Some("shop"), "db"),
+        "p-secretstores/shop/db"
+    );
+}
+
+// covers UP-129: a store shares its name and namespace with an ExternalSecret, whose last sync
+// is not the store's.
+#[test]
+fn only_an_external_secret_shows_a_last_sync() {
+    let inv = inventory(
+        vec![es("db", json!({}), json!({}))],
+        vec![store("db", Some("shop"), false, Some("vault"))],
+    );
+    let model = build(Some(&read(inv)), None, true);
+    let store = model
+        .attention
+        .iter()
+        .find(|r| r.kind == EsKind::SecretStore)
+        .unwrap();
+    assert_eq!(store.last_synced, NO_VALUE);
+}
+
+// covers UP-129
+#[test]
+fn a_refused_read_says_the_cluster_changed() {
+    let loaded = read(mixed());
+    let changed = build_with(Some(&loaded), |input| {
+        input.refused = Some(Refused::Changed)
+    });
+    assert_eq!(changed.status, Status::Ready);
+    assert!(changed.stale.as_deref().unwrap().ends_with(CHANGED));
+    let before = build_with(None, |input| input.refused = Some(Refused::Paused));
+    assert_eq!(before.status, Status::Refused(Refused::Paused));
+    assert_eq!(before.view_state().status, ExternalSecretsStatus::Paused);
+    let pending = build_with(Some(&loaded), |input| input.targets_pending = true);
+    assert_eq!(pending.notes, [CHECKING_TARGETS]);
+}
+
+// Reading
+
+/// An answer a test gives by hand, and whether the read waiting for it was dropped.
+struct Slot<T>(Rc<RefCell<SlotState<T>>>);
+
+struct SlotState<T> {
+    value: Option<T>,
+    waker: Option<Waker>,
+    dropped: bool,
+}
+
+impl<T> Clone for Slot<T> {
+    fn clone(&self) -> Self {
+        Slot(self.0.clone())
+    }
+}
+
+impl<T: 'static> Slot<T> {
+    fn new() -> Self {
+        Slot(Rc::new(RefCell::new(SlotState {
+            value: None,
+            waker: None,
+            dropped: false,
+        })))
+    }
+
+    fn give(&self, value: T) {
+        let mut state = self.0.borrow_mut();
+        state.value = Some(value);
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn dropped(&self) -> bool {
+        self.0.borrow().dropped
+    }
+
+    fn future(&self) -> Waiting<T> {
+        Waiting(self.clone())
+    }
+}
+
+struct Waiting<T>(Slot<T>);
+
+impl<T> std::future::Future for Waiting<T> {
+    type Output = T;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<T> {
+        let mut state = (self.0).0.borrow_mut();
+        match state.value.take() {
+            Some(value) => Poll::Ready(value),
+            None => {
+                state.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T> Drop for Waiting<T> {
+    fn drop(&mut self) {
+        (self.0).0.borrow_mut().dropped = true;
+    }
+}
+
+/// Reads that answer from a queue; with the queue empty a read waits for [`Slot::give`].
+#[derive(Default)]
+struct FakeReads {
+    lists: RefCell<VecDeque<Result<Inventory, PinnedReadError>>>,
+    list_calls: Cell<usize>,
+    waiting_list: RefCell<Option<Slot<Result<Inventory, PinnedReadError>>>>,
+    target_calls: Cell<usize>,
+    waiting_targets: RefCell<Option<Slot<Result<SecretPresence, PinnedReadError>>>>,
+}
+
+impl FakeReads {
+    fn answering(lists: Vec<Result<Inventory, PinnedReadError>>) -> Rc<Self> {
+        let reads = Rc::new(FakeReads::default());
+        reads.lists.borrow_mut().extend(lists);
+        reads
+    }
+}
+
+impl Reads for FakeReads {
+    fn kinds(&self, _: external_secrets::EsoKinds) -> Answer<Inventory> {
+        self.list_calls.set(self.list_calls.get() + 1);
+        match self.lists.borrow_mut().pop_front() {
+            Some(answer) => Box::pin(std::future::ready(answer)),
+            None => {
+                let slot = Slot::new();
+                *self.waiting_list.borrow_mut() = Some(slot.clone());
+                Box::pin(slot.future())
+            }
+        }
+    }
+
+    fn targets(&self, _: std::collections::BTreeSet<(String, String)>) -> Answer<SecretPresence> {
+        self.target_calls.set(self.target_calls.get() + 1);
+        let slot = Slot::new();
+        *self.waiting_targets.borrow_mut() = Some(slot.clone());
+        Box::pin(slot.future())
+    }
+}
+
+fn reading(
+    cx: &mut TestAppContext,
+    reads: &Rc<FakeReads>,
+) -> (AnyWindowHandle, Entity<ExternalSecretsView>) {
+    open_with(cx, Some(reads.clone()), |_, _| {})
+}
+
+/// Stores only: nothing to check after the lists.
+fn stores_only() -> Inventory {
+    inventory(
+        Vec::new(),
+        vec![store("vault", Some("shop"), true, Some("vault"))],
+    )
+}
+
+fn advance(cx: &mut TestAppContext, by: Duration) {
+    cx.executor().advance_clock(by);
+    cx.run_until_parked();
+}
+
+// covers UP-129: read on opening, every 30 s while shown, none while hidden, at once when shown
+// again.
+#[gpui_kit::test]
+async fn reads_every_30_seconds_only_while_shown(cx: &mut TestAppContext) {
+    let reads = FakeReads::answering((0..4).map(|_| Ok(stores_only())).collect());
+    let (_, view) = reading(cx, &reads);
+    assert_eq!(reads.list_calls.get(), 1, "read on opening");
+    advance(cx, READ_EVERY - Duration::from_secs(1));
+    assert_eq!(reads.list_calls.get(), 1);
+    advance(cx, Duration::from_secs(1));
+    assert_eq!(reads.list_calls.get(), 2, "again after 30 s");
+
+    view.update(cx, |view, cx| view.set_shown(false, cx));
+    advance(cx, READ_EVERY * 3);
+    assert_eq!(reads.list_calls.get(), 2, "nothing while hidden");
+    view.update(cx, |view, cx| view.set_shown(true, cx));
+    cx.run_until_parked();
+    assert_eq!(reads.list_calls.get(), 3, "at once when shown again");
+}
+
+// covers UP-129: a disconnect drops the read in flight, and what it would answer never lands; a
+// reconnect reads again at once.
+#[gpui_kit::test]
+async fn a_disconnect_stops_the_read_in_flight_and_a_reconnect_reads_again(
+    cx: &mut TestAppContext,
+) {
+    let reads = FakeReads::answering(Vec::new());
+    let (_, view) = reading(cx, &reads);
+    let first = reads.waiting_list.borrow().clone().expect("a read waits");
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    cx.run_until_parked();
+    assert!(first.dropped(), "the read in flight is stopped");
+    first.give(Ok(stores_only()));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.model_at(now()).status),
+        Status::Disconnected,
+        "nothing lands while disconnected"
+    );
+
+    reads.lists.borrow_mut().push_back(Ok(stores_only()));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    cx.run_until_parked();
+    assert_eq!(reads.list_calls.get(), 2, "reconnecting reads at once");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.model_at(now()).status),
+        Status::Ready
+    );
+}
+
+// covers UP-129: the lists show while their target Secrets are still being checked.
+#[gpui_kit::test]
+async fn the_lists_show_before_their_targets_are_checked(cx: &mut TestAppContext) {
+    let mut lists = inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    lists.secrets = SecretPresence::default();
+    let reads = FakeReads::answering(vec![Ok(lists)]);
+    let (window, view) = reading(cx, &reads);
+    assert_eq!(label(cx, window, "external-secrets-status"), None);
+    assert!(
+        label(
+            cx,
+            window,
+            ("external-secrets-count", EsKind::ExternalSecret as usize)
+        )
+        .is_some()
+    );
+    assert_eq!(
+        label(cx, window, ("external-secrets-note", 0usize)).as_deref(),
+        Some(CHECKING_TARGETS)
+    );
+    let targets = reads
+        .waiting_targets
+        .borrow()
+        .clone()
+        .expect("a check waits");
+    let mut found = SecretPresence::default();
+    found.set("shop", "db", true);
+    targets.give(Ok(found));
+    cx.run_until_parked();
+    assert_eq!(label(cx, window, ("external-secrets-note", 0usize)), None);
+    view.read_with(cx, |view, _| {
+        let loaded = view.loaded.as_ref().unwrap();
+        assert_eq!(loaded.inventory.secrets.exists("shop", "db"), Some(true));
+    });
+}
+
+// covers UP-129 (ADR-0023): once the context is repointed, the next read is refused before
+// anything is sent; the rows read before stay, marked out of date, and nothing more is read. A
+// paused context is read again once it is confirmed.
+#[gpui_kit::test]
+async fn a_repointed_cluster_refuses_reads_and_keeps_the_rows_out_of_date(cx: &mut TestAppContext) {
+    let reads = FakeReads::answering(vec![
+        Ok(stores_only()),
+        Err(PinnedReadError::Paused),
+        Ok(stores_only()),
+        Err(PinnedReadError::Changed),
+        Ok(inventory(
+            Vec::new(),
+            vec![store("elsewhere", Some("other"), true, None)],
+        )),
+    ]);
+    let (window, view) = reading(cx, &reads);
+    advance(cx, READ_EVERY);
+    assert!(
+        label(cx, window, "external-secrets-stale")
+            .unwrap()
+            .ends_with(PAUSED)
+    );
+    advance(cx, READ_EVERY);
+    assert_eq!(label(cx, window, "external-secrets-stale"), None);
+
+    advance(cx, READ_EVERY);
+    assert_eq!(reads.list_calls.get(), 4);
+    let stale = label(cx, window, "external-secrets-stale").unwrap();
+    assert!(stale.ends_with(CHANGED), "{stale}");
+    assert!(
+        label(cx, window, "external-secrets-store-secretstores/shop/vault").is_some(),
+        "the rows read before stay"
+    );
+    advance(cx, READ_EVERY * 3);
+    assert_eq!(reads.list_calls.get(), 4, "nothing more is read");
+    assert_eq!(
+        label(
+            cx,
+            window,
+            "external-secrets-store-secretstores/other/elsewhere"
+        ),
+        None
+    );
+    let state = view.read_with(cx, |view, _| view.view_state());
+    assert_eq!(state.status, ExternalSecretsStatus::Ready);
+    assert!(state.stale.unwrap().ends_with(CHANGED));
+}
+
+// covers UP-129: the ages shown keep up while nothing is read.
+#[gpui_kit::test]
+async fn the_screen_draws_again_as_its_ages_grow(cx: &mut TestAppContext) {
+    let (_, view) = open(cx, Some(Ok(mixed())), false);
+    let draws = Rc::new(Cell::new(0));
+    let counted = draws.clone();
+    let _observe = cx.update(|cx| cx.observe(&view, move |_, _| counted.set(counted.get() + 1)));
+    advance(cx, AGE_EVERY);
+    assert!(draws.get() >= 1, "it asks to be drawn again");
+}
+
+// The screen in the workspace, continued
+
+// covers UP-129: the screen goes, on to the overview, when the cluster stops serving the kinds;
+// a discovery that cannot vouch for their group leaves it open.
+#[gpui_kit::test]
+async fn the_screen_closes_when_the_kinds_go_away(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    assert!(shown(cx, &t));
+
+    let mut unsure = discovery(crate::ui::support_tests::standard_sections());
+    unsure.incomplete_groups = vec![GROUP.into()];
+    t.feed(
+        cx,
+        flint_core::Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: crate::ui::support_tests::CURRENT_GENERATION,
+            discovery: Some(Arc::new(unsure)),
+            error: None,
+        },
+    );
+    assert!(shown(cx, &t), "not known yet is not gone");
+
+    t.feed(
+        cx,
+        flint_core::Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: crate::ui::support_tests::CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(
+                crate::ui::support_tests::standard_sections(),
+            ))),
+            error: None,
+        },
+    );
+    assert!(!shown(cx, &t), "the kinds are gone");
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.dashboard_view().is_some()),
+        "the overview takes its place"
+    );
+}
+
+// covers UP-129: a new discovery's version of the kinds is what the next read asks for.
+#[gpui_kit::test]
+async fn the_screen_reads_the_kinds_at_the_version_discovery_serves_now(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let mut sections = sections_with_operator();
+    for entry in sections.iter_mut().flat_map(|s| s.entries.iter_mut()) {
+        if entry.id.group() == GROUP {
+            entry.api_version = format!("{GROUP}/v1beta1");
+        }
+    }
+    t.feed(
+        cx,
+        flint_core::Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: crate::ui::support_tests::CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    let version = view.read_with(cx, |view, _| {
+        view.kinds
+            .get(EsKind::ExternalSecret)
+            .map(|k| k.resource.version.clone())
+    });
+    assert_eq!(version.as_deref(), Some("v1beta1"));
+}
+
+// covers UP-129: opening the screen is a step Go Back undoes and Go Forward repeats.
+#[gpui_kit::test]
+async fn go_back_leaves_the_screen_and_go_forward_returns(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.open_kind(
+        cx,
+        "pods",
+        crate::ui::support_tests::pods(&[("demo", "web", 0)]),
+    )
+    .await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    assert!(shown(cx, &t));
+    t.dispatch(cx, "workspace::GoBack", Value::Null).unwrap();
+    assert!(!shown(cx, &t));
+    let list = t.list(cx).expect("the list shown before");
+    assert_eq!(
+        list.read_with(cx, |l, _| l.kind().clone()),
+        flint_core::KindId::pods()
+    );
+    t.dispatch(cx, "workspace::GoForward", Value::Null).unwrap();
+    assert!(shown(cx, &t), "Go Forward opens it again");
+}
+
+/// Whether the open screen reads: shown in the main area and connected.
+fn screen_reads(cx: &mut TestAppContext, t: &crate::ui::support_tests::TestWorkspace) -> bool {
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    view.read_with(cx, |view, _| view.shown && view.connected)
+}
+
+fn draw(cx: &mut TestAppContext, t: &crate::ui::support_tests::TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+// covers UP-129: under Home the screen reads nothing; back in front it reads again. A
+// disconnect stops it too, and a reconnect restarts it.
+#[gpui_kit::test]
+async fn the_screen_reads_only_while_shown_and_connected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    draw(cx, &t);
+    assert!(screen_reads(cx, &t));
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    draw(cx, &t);
+    assert!(!screen_reads(cx, &t), "hidden under Home");
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    draw(cx, &t);
+    assert!(screen_reads(cx, &t), "in front again");
+
+    let state = |state| flint_core::Event::ConnectionChanged {
+        cluster: "kind-alpha".into(),
+        state,
+    };
+    t.feed(cx, state(flint_core::ConnectionState::Disconnected));
+    assert!(!screen_reads(cx, &t), "disconnected");
+    t.feed(
+        cx,
+        state(flint_core::ConnectionState::Connected(
+            flint_core::ServerVersion {
+                git_version: "v1.33.1".into(),
+                platform: "linux/arm64".into(),
+            },
+        )),
+    );
+    assert!(screen_reads(cx, &t), "reconnected");
+}
+
+// covers UP-129: in a window at the minimum width, the stores table keeps Status and Read by in
+// view.
+#[gpui_kit::test]
+async fn the_stores_table_fits_the_minimum_window_width(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    view.update(cx, |view, cx| view.apply(Ok(mixed()), now(), cx));
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(size(px(760.), px(600.)));
+    draw(cx, &t);
+    draw(cx, &t);
+    for cell in ["status", "read-by"] {
+        let id = format!("external-secrets-store-clustersecretstores//broken/{cell}");
+        let at = cx
+            .update_window(t.window, |_, window, _| {
+                window.find(ElementId::Name(id.clone().into())).bounds()
+            })
+            .unwrap();
+        assert!(
+            at.origin.x >= px(0.) && at.right() <= px(760.),
+            "{id} is in the window: {at:?}"
+        );
+        assert!(at.size.width >= px(40.), "{id} is readable: {at:?}");
+    }
 }

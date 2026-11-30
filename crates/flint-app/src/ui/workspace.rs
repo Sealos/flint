@@ -4387,6 +4387,7 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        self.external_secrets_follow_main(cx);
         self.follow_threshold_rows(cx);
         self.close_orphaned_threshold_entry(window, cx);
         self.sync_settings_fields(window, cx);

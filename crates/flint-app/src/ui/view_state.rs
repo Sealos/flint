@@ -58,6 +58,10 @@ pub struct AppState {
 pub enum ExternalSecretsStatus {
     Loading,
     Disconnected,
+    /// The cluster's kubeconfig entry changed since the screen opened: nothing more is read.
+    Changed,
+    /// The cluster's kubeconfig entry is paused until it is confirmed.
+    Paused,
     Forbidden,
     Unreadable,
     Empty,
@@ -106,7 +110,8 @@ pub struct ExternalSecretsStoreState {
     pub namespace: Option<String>,
     pub provider: String,
     pub ready: &'static str,
-    pub readers: usize,
+    /// `None` when the `ExternalSecret`s could not be listed.
+    pub readers: Option<usize>,
 }
 
 /// The open dashboard of one cluster.

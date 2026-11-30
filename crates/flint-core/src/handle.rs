@@ -439,6 +439,13 @@ pub(crate) enum Request {
         member: Option<AdmittedMember>,
         reply: oneshot::Sender<Result<Arc<ObjectSchemas>, String>>,
     },
+    /// The cluster's read client, refused unless the context still matches `pin` and is not
+    /// paused.
+    PinnedClient {
+        cluster: ClusterId,
+        pin: ReadPin,
+        reply: oneshot::Sender<Result<kube::Client, PinnedReadError>>,
+    },
     /// One object, no events, refused unless the context still matches `pin`.
     FetchPinnedObject {
         cluster: ClusterId,
@@ -651,6 +658,36 @@ pub struct SlotBinding {
 pub struct ReadPin {
     pub definition: u64,
     pub server: Option<String>,
+}
+
+/// Why a read pinned to a context's identity ([`ReadPin`]) was not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedReadError {
+    /// The context is gone, or is no longer the definition or server the pin was taken from.
+    /// Nothing was sent, and nothing will be on this pin.
+    Changed,
+    /// The context is paused until its kubeconfig is confirmed. Nothing was sent.
+    Paused,
+    /// Anything else (not connected, the core stopped), worded for showing.
+    Failed(String),
+}
+
+impl PinnedReadError {
+    fn stopped() -> Self {
+        PinnedReadError::Failed("the core stopped before answering".to_owned())
+    }
+}
+
+impl std::fmt::Display for PinnedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PinnedReadError::Changed => f.write_str("the context changed since this view opened"),
+            PinnedReadError::Paused => {
+                f.write_str("the context is paused until its kubeconfig is confirmed")
+            }
+            PinnedReadError::Failed(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Why a pinned activation did not happen. The active cluster is unchanged.
@@ -1931,25 +1968,86 @@ impl CoreHandle {
         }
     }
 
-    /// Reads the External Secrets resources `kinds` names on a connected cluster, and whether
-    /// the target Secrets of those that should have one exist (names only, never values: see
-    /// [`external_secrets`](crate::external_secrets)). Never fails as a whole: a kind that
-    /// cannot be listed is reported as unreadable. The error is only that the cluster is not
-    /// connected or the core is not running. Works on any executor; dropping the future stops
-    /// the requests.
+    /// Lists the External Secrets resources `kinds` names on a connected cluster, only while it
+    /// is not paused and is still the definition `pin` was taken from: the core checks that as
+    /// it hands out the client, so a refused read sends no request. No target Secret is
+    /// checked ([`Self::external_secret_targets`] does that). Never fails as a whole: a kind
+    /// that cannot be listed is reported as unreadable. Works on any executor; dropping the
+    /// future stops the requests.
     pub fn external_secrets(
         &self,
         cluster: &str,
+        pin: &ReadPin,
         kinds: crate::external_secrets::EsoKinds,
-    ) -> impl Future<Output = Result<crate::external_secrets::Inventory, String>> + Send + 'static
+    ) -> impl Future<Output = Result<crate::external_secrets::Inventory, PinnedReadError>> + Send + 'static
     {
-        let client = self.read_client(cluster);
+        let client = self.pinned_read_client(cluster, pin);
         let read = spawn_aborting(&self.runtime, async move {
-            Ok(crate::external_secrets::read_inventory(&client.await?, &kinds).await)
+            let client = client.await?;
+            Ok(crate::external_secrets::read_kinds_within(
+                &client,
+                &kinds,
+                crate::external_secrets::READ_DEADLINE,
+            )
+            .await)
         });
         async move {
             read.await
-                .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
+                .unwrap_or_else(|| Err(PinnedReadError::stopped()))
+        }
+    }
+
+    /// Whether each of `targets` (namespace and name) exists, names only and never values (see
+    /// [`external_secrets`](crate::external_secrets)), on the terms of
+    /// [`Self::external_secrets`]. A target not checked within
+    /// [`TARGET_CHECKS_DEADLINE`](crate::external_secrets::TARGET_CHECKS_DEADLINE) is unknown.
+    pub fn external_secret_targets(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        targets: std::collections::BTreeSet<(String, String)>,
+    ) -> impl Future<Output = Result<crate::external_secrets::SecretPresence, PinnedReadError>>
+    + Send
+    + 'static {
+        let client = self.pinned_read_client(cluster, pin);
+        let read = spawn_aborting(&self.runtime, async move {
+            let client = client.await?;
+            Ok(crate::external_secrets::check_targets_within(
+                &client,
+                targets,
+                crate::external_secrets::READ_DEADLINE,
+                crate::external_secrets::TARGET_CHECKS_DEADLINE,
+            )
+            .await)
+        });
+        async move {
+            read.await
+                .unwrap_or_else(|| Err(PinnedReadError::stopped()))
+        }
+    }
+
+    /// The cluster's read client, only while it is not paused and is still the definition
+    /// `pin` was taken from, checked in the same step as the client is taken.
+    fn pinned_read_client(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+    ) -> impl Future<Output = Result<kube::Client, PinnedReadError>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = match self.read_binding(cluster) {
+            Err(why) => Err(why),
+            Ok(_) => self
+                .requests
+                .push(Request::PinnedClient {
+                    cluster: cluster.to_owned(),
+                    pin: pin.clone(),
+                    reply,
+                })
+                .map_err(|_| "the core is not running".to_owned()),
+        };
+        async move {
+            sent.map_err(PinnedReadError::Failed)?;
+            rx.await.unwrap_or_else(|_| Err(PinnedReadError::stopped()))
         }
     }
 

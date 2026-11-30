@@ -222,6 +222,7 @@ impl NavPanel {
             self.problems.clear();
             self.selected = None;
             self.overview = false;
+            self.external_secrets = false;
             self.external_secrets_open = false;
             self.cursor = None;
         }
@@ -232,10 +233,12 @@ impl NavPanel {
         self.discovery = discovery;
         self.error = error;
         if changed {
-            self.external_secrets = self
-                .discovery
-                .as_deref()
-                .is_some_and(|d| matches!(external_secrets::detect(d), Detection::Served(_)));
+            // A discovery that cannot vouch for the operator's group says nothing yet.
+            self.external_secrets = match self.discovery.as_deref().map(external_secrets::detect) {
+                Some(Detection::Served(_)) => true,
+                Some(Detection::Unknown) => self.external_secrets,
+                Some(Detection::NotServed) | None => false,
+            };
             if !self.external_secrets {
                 self.external_secrets_open = false;
             }

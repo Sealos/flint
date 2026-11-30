@@ -8,7 +8,7 @@ use super::super::view_state::{
     ExternalSecretsCountState, ExternalSecretsRowState, ExternalSecretsState,
     ExternalSecretsStatus, ExternalSecretsStoreState,
 };
-use super::{ExternalSecretsView, ScreenModel, Status};
+use super::{ExternalSecretsView, Refused, ScreenModel, Status};
 
 impl ScreenModel {
     pub(in crate::ui) fn view_state(&self) -> ExternalSecretsState {
@@ -16,6 +16,8 @@ impl ScreenModel {
             status: match &self.status {
                 Status::Loading => ExternalSecretsStatus::Loading,
                 Status::Disconnected => ExternalSecretsStatus::Disconnected,
+                Status::Refused(Refused::Changed) => ExternalSecretsStatus::Changed,
+                Status::Refused(Refused::Paused) => ExternalSecretsStatus::Paused,
                 Status::Forbidden => ExternalSecretsStatus::Forbidden,
                 Status::Unreadable(_) => ExternalSecretsStatus::Unreadable,
                 Status::Empty => ExternalSecretsStatus::Empty,

@@ -33,6 +33,9 @@ pub const READ_DEADLINE: Duration = Duration::from_secs(20);
 const TARGET_CHECK_CONCURRENCY: usize = 8;
 /// Target Secrets checked per inventory; the rest are unknown.
 const MAX_TARGET_CHECKS: usize = 2000;
+/// How long all the target checks of one inventory may take together; the targets not checked
+/// by then are unknown.
+pub const TARGET_CHECKS_DEADLINE: Duration = Duration::from_secs(60);
 /// Objects per page of a kind's list.
 const KIND_PAGE: u32 = 500;
 /// Pages read per kind before it counts as unreadable.
@@ -146,6 +149,12 @@ impl SecretPresence {
         }
     }
 
+    /// Whether the check of the Secret is recorded, whatever it found.
+    fn checked(&self, namespace: &str, name: &str) -> bool {
+        self.targets
+            .contains_key(&(namespace.to_owned(), name.to_owned()))
+    }
+
     /// Secrets that could not be checked, by namespace and name, and why.
     pub fn unknown(&self) -> impl Iterator<Item = (&str, &str, &ReadGap)> {
         self.targets.iter().filter_map(|((ns, name), p)| match p {
@@ -200,6 +209,16 @@ pub async fn read_inventory_within(
     kinds: &EsoKinds,
     deadline: Duration,
 ) -> Inventory {
+    let mut inventory = read_kinds_within(client, kinds, deadline).await;
+    let targets = targets_to_check(&inventory.external_secrets);
+    inventory.secrets =
+        check_targets_within(client, targets, deadline, TARGET_CHECKS_DEADLINE).await;
+    inventory
+}
+
+/// The first half of [`read_inventory_within`]: the served kinds' lists, with no target checked
+/// (`secrets` is empty), so they can be shown before the checks end.
+pub async fn read_kinds_within(client: &Client, kinds: &EsoKinds, deadline: Duration) -> Inventory {
     let (external_secrets, cluster_external_secrets, secret_stores, cluster_secret_stores) = futures::join!(
         list_kind(
             client,
@@ -223,14 +242,37 @@ pub async fn read_inventory_within(
             |o| { SecretStore::from_object(o, true) }
         ),
     );
-    let targets: BTreeSet<(String, String)> = external_secrets
+    Inventory {
+        external_secrets,
+        cluster_external_secrets,
+        secret_stores,
+        cluster_secret_stores,
+        secrets: SecretPresence::default(),
+    }
+}
+
+/// The target Secrets, by namespace and name, of the listed `ExternalSecret`s that should have
+/// one.
+pub fn targets_to_check(external_secrets: &KindRead<ExternalSecret>) -> BTreeSet<(String, String)> {
+    external_secrets
         .items()
         .iter()
         .filter(|es| es.checks_target())
         .map(|es| (es.namespace.clone(), es.target.clone()))
-        .collect();
+        .collect()
+}
+
+/// The second half of [`read_inventory_within`]: whether each of `targets` exists. Each check
+/// has `deadline`, and all of them together `total`: a target not checked by then is unknown.
+pub async fn check_targets_within(
+    client: &Client,
+    targets: BTreeSet<(String, String)>,
+    deadline: Duration,
+    total: Duration,
+) -> SecretPresence {
+    let end = tokio::time::Instant::now() + total;
     let mut secrets = SecretPresence::default();
-    let mut checks = futures::stream::iter(targets.into_iter().enumerate())
+    let mut checks = futures::stream::iter(targets.iter().cloned().enumerate())
         .map(|(i, (ns, name))| async move {
             let presence = if i < MAX_TARGET_CHECKS {
                 target_presence(client, &ns, &name, deadline).await
@@ -240,17 +282,16 @@ pub async fn read_inventory_within(
             (ns, name, presence)
         })
         .buffer_unordered(TARGET_CHECK_CONCURRENCY);
-    while let Some((ns, name, presence)) = checks.next().await {
+    while let Ok(Some((ns, name, presence))) = tokio::time::timeout_at(end, checks.next()).await {
         secrets.insert(ns, name, presence);
     }
     drop(checks);
-    Inventory {
-        external_secrets,
-        cluster_external_secrets,
-        secret_stores,
-        cluster_secret_stores,
-        secrets,
+    for (ns, name) in targets {
+        if !secrets.checked(&ns, &name) {
+            secrets.insert(ns, name, TargetPresence::Unknown(ReadGap::TimedOut));
+        }
     }
+    secrets
 }
 
 /// A list page. The item type decides what is parsed: a target check's items keep their name

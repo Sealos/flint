@@ -48,6 +48,19 @@ impl Place {
     fn is_overview(&self) -> bool {
         *self == Self::overview()
     }
+
+    /// The External Secrets screen: Go Back and Go Forward reach it like a list.
+    pub fn external_secrets() -> Self {
+        Place {
+            kind: KindId::new("flint.external-secrets", "external-secrets"),
+            object: None,
+            seen: None,
+        }
+    }
+
+    fn is_external_secrets(&self) -> bool {
+        *self == Self::external_secrets()
+    }
 }
 
 /// The same place whatever was known about its object.
@@ -324,6 +337,9 @@ impl Workspace {
     /// Where the main area is: the open kind and its selected object.
     fn place(&self, cx: &App) -> Option<Place> {
         let Some(list) = self.list.as_ref() else {
+            if self.external_secrets.is_some() {
+                return Some(Place::external_secrets());
+            }
             return self.dashboard.as_ref().map(|_| Place::overview());
         };
         let list = list.read(cx);
@@ -378,6 +394,9 @@ impl Workspace {
     fn place_served(&self, place: &Place, cx: &App) -> bool {
         if place.is_overview() {
             return self.cluster.is_some() && self.generation.is_some();
+        }
+        if place.is_external_secrets() {
+            return self.can_open_external_secrets(cx);
         }
         self.view_entry(place.kind.as_str(), cx).is_some()
     }
@@ -464,6 +483,10 @@ impl Workspace {
             }
             if place.is_overview() {
                 self.show_overview(false, window, cx);
+                return;
+            }
+            if place.is_external_secrets() {
+                self.show_external_secrets(false, window, cx);
                 return;
             }
             let Some(entry) = self.view_entry(place.kind.as_str(), cx) else {
