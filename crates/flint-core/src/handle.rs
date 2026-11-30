@@ -653,6 +653,8 @@ pub enum ActivationRefused {
     Changed,
     /// The context is paused until its kubeconfig is confirmed.
     Paused,
+    /// The cluster was disconnected, and only choosing it again lifts that.
+    Disconnected,
     /// The core stopped without answering.
     Stopped,
 }

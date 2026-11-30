@@ -796,6 +796,7 @@ fn up_85_set_dashboard() -> Result<()> {
     let last = &dashboard(&state)["cards"][2];
     assert_ne!(last["state"], "live", "{last}");
     assert_eq!(last["counts"][0]["count"], Value::Null, "{last}");
+    assert_eq!(dashboard(&state)["problems"]["not_covered"], json!([C]));
     assert_eq!(dashboard(&state)["cards"][1]["tag"], "blue");
     assert_eq!(dashboard(&state)["cards"][0]["tag"], Value::Null);
 
@@ -841,5 +842,95 @@ fn up_85_set_dashboard() -> Result<()> {
     app.quit()?;
     drain_after_quit();
     assert_no_writes(&[&two.a, &two.b, &c])?;
+    Ok(())
+}
+
+// covers UP-128
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_128_problems_on_home_and_the_set_dashboard() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_workloads(&two.a, &["home-crash"], &[]);
+    seed_workloads(&two.b, &[], &[]);
+    for name in ["db-0", "db-1"] {
+        two.b.add_pod(
+            FakePod::new("demo", name, &["app"])
+                .owner("StatefulSet", "db")
+                .restarted("app")
+                .restarted("app")
+                .restarted("app")
+                .restarted("app")
+                .waiting("app", "CrashLoopBackOff"),
+        );
+    }
+    two.b.set_object(
+        &Gvr::new("apps", "v1", "statefulsets"),
+        json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {"namespace": "demo", "name": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 2}
+        }),
+    );
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{}\"\n",
+        two.a.url()
+    );
+    // A is kept watching, so the app reads it in the background from the launch.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&settings)
+            .kept_watching(A),
+    )?;
+    let state = app.wait_for("/main/problems/rows", Any(json!({
+        "cluster": A, "object": "Pod demo/home-crash (app)", "reason": "CrashLoopBackOff", "count": 1
+    })))?;
+    let home = &state["main"]["problems"];
+    assert_eq!(home["total"], 1, "{home}");
+    assert_eq!(home["not_covered"], json!([]));
+    assert_eq!(state["active_cluster"], Value::Null);
+    assert!(two.b.arrivals().is_empty());
+
+    app.click(
+        home["rows"][0]["id"]
+            .as_str()
+            .context("the Home problem link")?,
+    )?;
+    app.wait_for("/active_cluster", Equals(A.into()))?;
+    app.wait_for("/detail/name", Equals("home-crash".into()))?;
+    two.a.replace_pod(
+        "demo",
+        "home-crash",
+        FakePod::new("demo", "home-crash", &["app"]),
+    );
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for(
+        "/main/problems/status",
+        Equals("No problems found in available data.".into()),
+    )?;
+    app.wait_for("/main/problems/total", Equals(0.into()))?;
+
+    pick(&app, &[A, B])?;
+    app.dispatch("cluster_sets::SaveClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/saved", Equals(json!(["regions"])))?;
+    app.dispatch("cluster_sets::OpenClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/open", Exists(true))?;
+    app.dispatch("cluster_sets::OpenClusterSetDashboard", Value::Null)?;
+    let state = app.wait_for(
+        "/sets/open/dashboard/problems/rows",
+        Any(json!({
+            "cluster": B, "object": "StatefulSet demo/db", "reason": "CrashLoopBackOff", "count": 2
+        })),
+    )?;
+    let group = &dashboard(&state)["problems"]["rows"][0];
+    assert_eq!(group["object"], "StatefulSet demo/db", "{group}");
+    app.click(group["id"].as_str().context("the set problem link")?)?;
+    app.wait_for("/active_cluster", Equals(B.into()))?;
+    let state = app.wait_for("/detail/name", Equals("db".into()))?;
+    assert_eq!(state["list"]["kind"], "statefulsets.apps");
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
     Ok(())
 }

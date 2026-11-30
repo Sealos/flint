@@ -90,6 +90,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.home.navigated();
         if !self.sets.is_open() {
             return;
         }
@@ -341,7 +342,12 @@ impl Workspace {
     }
 
     /// Whether `cluster`'s card still shows the feed running now.
-    fn card_is_current(&self, view: &Entity<SetDashboardView>, cluster: &str, cx: &App) -> bool {
+    pub(in crate::ui) fn card_is_current(
+        &self,
+        view: &Entity<SetDashboardView>,
+        cluster: &str,
+        cx: &App,
+    ) -> bool {
         view.read(cx).model.card(cluster).is_some_and(|card| {
             card.state.counts()
                 && card.feed.is_some()

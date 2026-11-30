@@ -1,21 +1,38 @@
 //! Focus housekeeping for views that close others.
 
+use std::rc::Rc;
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, FocusHandle, InteractiveElement, Window};
 
 use super::dashboard::{FocusNextLink, FocusPreviousLink};
 
+/// What runs after Up or Down moved focus.
+pub type AfterMove = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Makes `element` a "Dashboard" scope: Up and Down move focus between the links inside `scope`,
 /// as on the cluster overview. For the set dashboard and Home, whose cards are made of buttons.
 pub fn link_focus<E: InteractiveElement>(element: E, scope: &FocusHandle) -> E {
+    link_focus_then(element, scope, Rc::new(|_, _| {}))
+}
+
+/// [`link_focus`], and `then` runs after each move: to scroll what took focus into view.
+pub fn link_focus_then<E: InteractiveElement>(
+    element: E,
+    scope: &FocusHandle,
+    then: AfterMove,
+) -> E {
     let (next, previous) = (scope.clone(), scope.clone());
+    let after = then.clone();
     element
         .key_context("Dashboard")
         .on_action(move |_: &FocusNextLink, window, cx| {
             cycle_focus_within(&next, true, window, cx);
+            then(window, cx);
         })
         .on_action(move |_: &FocusPreviousLink, window, cx| {
             cycle_focus_within(&previous, false, window, cx);
+            after(window, cx);
         })
 }
 
