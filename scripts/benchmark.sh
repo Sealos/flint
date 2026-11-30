@@ -40,14 +40,33 @@ while [ $# -gt 0 ]; do
 done
 case $profile in debug | optimized) ;; *) echo "error: --profile is debug or optimized" >&2; exit 2 ;; esac
 
-# Fail before anything is built if KUBECONFIG could reach a real cluster.
-if [ -n "${KUBECONFIG:-}" ] && [ "$KUBECONFIG" != /dev/null ] && [ "${KUBECONFIG%/.dev/kubeconfig}" = "$KUBECONFIG" ]; then
-  echo "error: KUBECONFIG is $KUBECONFIG; it must be unset, /dev/null or the dev kind config (.dev/kubeconfig)." >&2
-  exit 1
+# Fail before anything is built if KUBECONFIG could reach a real cluster: it must be unset,
+# /dev/null or the dev kind config, named as one file (a relative path is the caller's).
+if [ -n "${KUBECONFIG:-}" ] && [ "$KUBECONFIG" != /dev/null ]; then
+  case $KUBECONFIG in
+    *:*) echo "error: KUBECONFIG is a list ($KUBECONFIG); it must be one file: unset, /dev/null or .dev/kubeconfig." >&2; exit 1 ;;
+  esac
+  case $KUBECONFIG in /*) kubeconfig_path=$KUBECONFIG ;; *) kubeconfig_path=$caller/$KUBECONFIG ;; esac
+  if [ ! -f "$kubeconfig_path" ] || [ "$(basename "$kubeconfig_path")" != kubeconfig ] ||
+    [ "$(basename "$(dirname "$kubeconfig_path")")" != .dev ]; then
+    echo "error: KUBECONFIG is $KUBECONFIG; it must be unset, /dev/null or the dev kind config (.dev/kubeconfig)." >&2
+    exit 1
+  fi
 fi
+# Base 10 always: a leading zero is not octal. The values are checked as numbers, not by length.
 case $soak_minutes in '' | *[!0-9]*) echo "error: --soak-minutes is a whole number" >&2; exit 2 ;; esac
+soak_minutes=$((10#$soak_minutes))
 case $pods in '' | *[!0-9,]* | ,* | *,, | *,) echo "error: --pods is a comma separated list of counts" >&2; exit 2 ;; esac
-case ,$pods, in *,[0-9],* | *,[0-9][0-9],* | *,[0-9][0-9][0-9],*) echo "error: each pod count must be 1000 or more" >&2; exit 2 ;; esac
+IFS=, read -r -a requested <<<"$pods"
+counts=()
+for n in "${requested[@]}"; do
+  n=$((10#$n))
+  if [ "$n" -lt 1000 ]; then
+    echo "error: each pod count must be 1000 or more (got $n)" >&2
+    exit 2
+  fi
+  counts+=("$n")
+done
 export KUBECONFIG=/dev/null
 if [ "$(uname -s)" != Darwin ]; then
   echo "error: the app test needs macOS and a GUI session" >&2
@@ -83,10 +102,38 @@ fi
 raw=$(mktemp)
 runs=$(mktemp)
 trap 'rm -f "$raw" "$runs"' EXIT
-# A failing load test still writes its report (with the failure in it); keep that report and
-# return the first failing status after everything is packaged.
+
+# Writes everything run so far, marking the first run that failed. Called after every run, so a
+# later failure never loses the completed runs.
+package() {
+  local result
+  result=$(jq -n --slurpfile loads "$runs" \
+    --arg commit "$commit" --argjson dirty "$dirty" --arg profile "$profile" \
+    --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg cpu "$(sysctl -n machdep.cpu.brand_string)" \
+    --argjson ram_bytes "$(sysctl -n hw.memsize)" \
+    --arg os "$(sw_vers -productName) $(sw_vers -productVersion)" \
+    --arg rustc "$(rustc --version)" \
+    --arg opt_level "${CARGO_PROFILE_DEV_OPT_LEVEL:-0}" \
+    --arg debug_info "${CARGO_PROFILE_DEV_DEBUG:-2}" \
+    --argjson planned "$(printf '%s\n' "${counts[@]}" | jq -sc .)" \
+    '{commit: $commit, dirty: $dirty, profile: $profile, date: $date, cpu: $cpu,
+      ram_bytes: $ram_bytes, os: $os, rustc: $rustc, backend: "fake API server",
+      cargo_profile: {name: "dev", opt_level: $opt_level, debug_info: $debug_info,
+                      debug_assertions: true, features: ["automation"]},
+      planned_pods: $planned,
+      failed_run: ([$loads[] | select(.exit_status != 0) | .pods_requested] | first),
+      complete: (($loads | length) == ($planned | length)),
+      runs: $loads}')
+  if [ -n "$out" ]; then
+    printf '%s\n' "$result" >"$out"
+  fi
+  printf '%s\n' "$result"
+}
+
+# A failing load test still writes its report (with the failure in it); every report is kept
+# with the pod count asked for and the test's exit status.
 status=0
-IFS=, read -r -a counts <<<"$pods"
 for count in "${counts[@]}"; do
   echo "benchmark: $count pods, soak $soak_minutes min" >&2
   : >"$raw"
@@ -95,25 +142,18 @@ for count in "${counts[@]}"; do
     FLINT_E2E_LOAD_SOAK_SECS=$((soak_minutes * 60)) \
     cargo test -p flint-e2e --test app --locked -- \
     --ignored --exact load::up_26_large_list_stays_responsive --nocapture || run_status=$?
-  if [ ! -s "$raw" ]; then
+  if [ -s "$raw" ]; then
+    jq -c --argjson n "$count" --argjson st "$run_status" '. + {pods_requested: $n, exit_status: $st}' "$raw" >>"$runs"
+  else
     echo "error: the load test wrote no report at $count pods (exit status $run_status)" >&2
-    exit $((run_status == 0 ? 1 : run_status))
+    [ "$run_status" -eq 0 ] && run_status=1
+    jq -nc --argjson n "$count" --argjson st "$run_status" \
+      '{pods_requested: $n, exit_status: $st, failure: "the load test wrote no report"}' >>"$runs"
+    package
+    exit "$run_status"
   fi
-  cat "$raw" >>"$runs"
   [ "$status" -eq 0 ] && status=$run_status
 done
 
-result=$(jq -n --slurpfile loads "$runs" \
-  --arg commit "$commit" --argjson dirty "$dirty" --arg profile "$profile" \
-  --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  --arg cpu "$(sysctl -n machdep.cpu.brand_string)" \
-  --argjson ram_bytes "$(sysctl -n hw.memsize)" \
-  --arg os "$(sw_vers -productName) $(sw_vers -productVersion)" \
-  --arg rustc "$(rustc --version)" \
-  '{commit: $commit, dirty: $dirty, profile: $profile, date: $date, cpu: $cpu,
-    ram_bytes: $ram_bytes, os: $os, rustc: $rustc, backend: "fake API server", runs: $loads}')
-if [ -n "$out" ]; then
-  printf '%s\n' "$result" >"$out"
-fi
-printf '%s\n' "$result"
+package
 exit "$status"

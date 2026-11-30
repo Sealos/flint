@@ -210,6 +210,16 @@ fn check_converged(state: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The number of the newest soak line the first dock tab shows.
+fn newest_soak_line(state: &Value) -> Result<u64> {
+    state["dock"]["tabs"][0]["logs"]["last_lines"]
+        .as_array()
+        .and_then(|lines| lines.iter().rev().find_map(|l| l["text"].as_str()))
+        .and_then(|text| text.strip_prefix("INFO soak line "))
+        .and_then(|n| n.parse().ok())
+        .context("a soak line among the log tab's newest lines")
+}
+
 /// Opens a log tab on a pod and follows it for `soak` while a line arrives every
 /// [`SOAK_LINE_EVERY`], reading the app's memory every [`SOAK_SAMPLE_EVERY`].
 fn soak_with_log_tab(
@@ -226,6 +236,9 @@ fn soak_with_log_tab(
     let log = ContainerLog::new(NAMESPACE, LOGGED_POD);
     let rss_start = rss_kib(pid)?;
     let (mut peak, mut written) = (rss_start, 0u64);
+    // The newest line number the tab showed at the last sample, and how many lines had been
+    // written then: the tab must have caught up with those by the next sample.
+    let mut written_at_sample = 0u64;
     let end = Instant::now() + soak;
     let mut next_sample = Instant::now() + SOAK_SAMPLE_EVERY;
     while Instant::now() < end {
@@ -233,10 +246,25 @@ fn soak_with_log_tab(
         written += 1;
         if Instant::now() >= next_sample {
             peak = peak.max(rss_kib(pid)?);
+            let shown = newest_soak_line(&app.state()?)?;
+            // A log that stopped (a reconnect that ended in an error, say) fails the soak
+            // instead of recording the memory of an idle tab.
+            ensure!(
+                shown + 1 >= written_at_sample,
+                "the log tab stopped receiving lines: it shows line {shown}, and {written_at_sample} \
+                 were written a sample ago"
+            );
+            written_at_sample = written;
             next_sample += SOAK_SAMPLE_EVERY;
         }
         std::thread::sleep(SOAK_LINE_EVERY);
     }
+    let shown = newest_soak_line(&app.state()?)?;
+    ensure!(
+        shown + 1 >= written_at_sample,
+        "the log tab stopped receiving lines: it shows line {shown}, and {written_at_sample} \
+         were written a sample ago"
+    );
     let rss_end = rss_kib(pid)?;
     Ok(json!({
         "rss_start_kib": rss_start,
@@ -265,8 +293,11 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     ensure!(before >= generated, "only {before} pods were served");
     let after = before - BURST;
 
-    let launching = Instant::now();
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    // From process spawn, not from the harness's own set-up. The launch ends when the app
+    // answers a request, not when its socket first accepts a connection.
+    let launching = app.spawned_at();
+    app.state()?;
     let launched_in = launching.elapsed();
     connect(&app, &cluster.context)?;
     let opening = Instant::now();
@@ -315,19 +346,8 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     round_trips.sort();
     let slowest = round_trips.last().copied();
     let bound = latency_bound();
-    // The soak only runs after a converged burst: its memory means nothing on a broken run.
-    let soaked = if outcome.is_ok() && !soak.is_zero() {
-        Some(soak_with_log_tab(&app, fake, pid, soak))
-    } else {
-        None
-    };
-    let soak_failure = soaked
-        .as_ref()
-        .and_then(|s| s.as_ref().err())
-        .map(|e| anyhow::anyhow!("{e:#}"));
-    let verdict = outcome
+    let burst_verdict = outcome
         .and_then(|state| check_converged(&state))
-        .and_then(|()| soak_failure.map_or(Ok(()), Err))
         .and_then(|()| {
             let slowest = slowest.context("a round-trip")?;
             ensure!(
@@ -336,6 +356,16 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
             );
             Ok(())
         });
+    // The soak only runs after a good burst: its memory means nothing on a broken run.
+    let soaked = if burst_verdict.is_ok() && !soak.is_zero() {
+        Some(soak_with_log_tab(&app, fake, pid, soak))
+    } else {
+        None
+    };
+    let verdict = burst_verdict.and_then(|()| match &soaked {
+        Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+        _ => Ok(()),
+    });
     // The first line only: an app error goes on with the whole state and log.
     let failure = verdict
         .as_ref()

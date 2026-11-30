@@ -40,10 +40,29 @@ limit (110) and would measure the node as much as Flint, so the pod-count runs u
 the nightly job, and every run's JSON says `"backend": "fake API server"`. The fake server is on the same machine, so
 network latency is zero and a real API server's paging and watch behaviour is not in the numbers.
 
+### What the numbers are, and are not
+
+- **One run per pod count.** There is no repetition, median or spread, so a single figure says nothing about
+  run-to-run noise. Repeat a size before quoting a difference.
+- **An automation build, not a shipped one.** The app is a dev-profile build with the `automation` feature and
+  debug assertions (opt-level 3 for `optimized`, 0 for `debug`), never `--release`. Memory and speed are
+  not those of the released binary. The report's `cargo_profile` records the profile, opt level and features.
+- **Cold start includes the harness.** `cold_start_ms` runs from process spawn until the harness has connected the
+  cluster, opened the Pods view and seen a live list of every pod, polling the automation channel. It includes
+  that polling and the automation channel's own start-up, and ends at a live list, not at the first frame.
+  `app_launch_ms` ends when the app answers its first `state` request.
+- **Coarse soak sampling.** RSS during the soak is read every 10 s, so a short spike between samples is missed
+  (the burst is sampled every 50 ms). The soak also fails if the log tab stops receiving lines.
+- **N plus 17 pods.** The fixtures carry 17 pods of their own, so a run for N generated pods lists N + 17 (the
+  report's `pods`; `pods_requested` is N).
+- **Partial results are kept.** The JSON is rewritten after every pod count; `failed_run` names the first count
+  whose test failed (its exit status is in that run's `exit_status`) and `complete` says whether every count ran.
+
 ### Isolation
 
-The script accepts `KUBECONFIG` unset, `/dev/null` or the dev kind config (`.dev/kubeconfig`), and fails at once
-for anything else (`~/.kube/config`, a list of files). It then sets `KUBECONFIG=/dev/null` itself, so even the kind
+The script accepts `KUBECONFIG` unset, `/dev/null` or the dev kind config as one file (`.dev/kubeconfig`, absolute
+or relative to where it is run), and fails at once for anything else (a real cluster's config, a colon-separated
+list). It then sets `KUBECONFIG=/dev/null` itself, so even the kind
 config is never read. The test makes its own config directory.
 
 ### Running it
@@ -109,6 +128,8 @@ others closed:
 6. List scroll frame time: scroll the list from top to bottom with a screen recording at 60 fps, and report the
    dropped frames. Flint has no probe for this yet, so for Flint it is the same recording.
 7. Publish the table with versions, machine, date and the raw numbers next to the Flint run of the same cluster
-   (Flint pointed at the same kind cluster, not the fake API, so the backend is the same for every client).
+   Flint must be pointed at that same kind cluster, by hand (`FLINT_CLUSTER=kind-flint-dev`, as in
+   `docs/TESTING.md`), so the backend is the same for every client. `scripts/benchmark.sh` always uses the fake API
+   server, so its figures are not comparable with the other clients' and are not the Flint row of this table.
 
 Related: #126, #133 (UP-26).
