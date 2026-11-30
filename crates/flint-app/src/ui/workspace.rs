@@ -2212,12 +2212,6 @@ impl Workspace {
         theme: &Theme,
     ) -> impl IntoElement {
         let tip = (name.to_owned(), self.model.clone(), self.nav.clone());
-        let choose = registry::on_click(registry::TogglePickedCluster {
-            cluster: name.to_owned(),
-        });
-        let select = registry::on_click(SelectCluster {
-            cluster: name.to_owned(),
-        });
         let picking = picked.is_some();
         div()
             .id(SharedString::from(format!("collapsed-cluster-dot-{name}")))
@@ -2241,11 +2235,19 @@ impl Workspace {
                 el.bg(theme.list_active)
             })
             .when(!active, |el| el.hover(|el| el.bg(theme.list_hover)))
-            .on_click(move |event: &ClickEvent, window, cx| {
-                if sets::click_chooses(picking, event.modifiers(), cx) {
-                    choose(event, window, cx);
-                } else {
-                    select(event, window, cx);
+            .on_click({
+                let choose = registry::on_click(registry::TogglePickedCluster {
+                    cluster: name.to_owned(),
+                });
+                let select = registry::on_click(SelectCluster {
+                    cluster: name.to_owned(),
+                });
+                move |event: &ClickEvent, window, cx| {
+                    if sets::click_chooses(picking, event.modifiers(), cx) {
+                        choose(event, window, cx);
+                    } else {
+                        select(event, window, cx);
+                    }
                 }
             })
             .child(presence.marker(theme))
