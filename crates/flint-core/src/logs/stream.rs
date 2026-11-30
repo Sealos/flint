@@ -273,6 +273,9 @@ pub(crate) struct Stream {
     deadline: Option<Pin<Box<Sleep>>>,
     /// The stream ended on an error about the cluster rather than this container.
     cluster_error: bool,
+    /// The next opens must confirm the pod's uid (see [`LogRequest::confirm_uid`]), until one
+    /// succeeds: set by a retry asked for from a list that may be behind.
+    confirm_uid: bool,
 }
 
 /// What a stream of a workload session knows about its pod.
@@ -318,6 +321,7 @@ impl Stream {
             starting: None,
             deadline: None,
             cluster_error: false,
+            confirm_uid: false,
         };
         let first = stream.first_request();
         stream.phase = Phase::Connect(stream.source.open(&first));
@@ -356,6 +360,7 @@ impl Stream {
         LogRequest {
             target: self.target.clone(),
             uid: self.member.as_ref().map(|m| m.uid.clone()),
+            confirm_uid: self.confirm_uid,
             follow: self.options.follow && !self.options.previous && !self.draining,
             tail_lines: Some(self.tail),
             since: self.options.since,
@@ -455,6 +460,7 @@ impl Stream {
             }
             Step::Opened(Ok(lines)) => {
                 self.opened = true;
+                self.confirm_uid = false;
                 self.fresh = true;
                 // A new read: an earlier read's "cannot read the log" no longer holds. If this
                 // one gets it again, it is set again.
@@ -556,6 +562,13 @@ impl Stream {
         if matches!(self.phase, Phase::Wait(_)) {
             self.phase = Phase::Wait(Box::pin(tokio::time::sleep(Duration::ZERO)));
         }
+    }
+
+    /// The opens until one succeeds must confirm the pod is still the one listed, refusing
+    /// rather than reading by name when that cannot be checked: for a retry the person asked for
+    /// from a list that may be behind (call before [`Stream::revive`]).
+    pub fn confirm_pod(&mut self) {
+        self.confirm_uid = true;
     }
 
     /// A stream that ended (on an error, or because its container finished) while its pod

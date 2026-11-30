@@ -23,6 +23,10 @@ pub(crate) struct LogRequest {
     /// The pod's uid, when the stream belongs to a pod set: opening checks the pod by that name
     /// is still the same pod, so a stream never reads a pod recreated under its name.
     pub uid: Option<String>,
+    /// The `uid` check must succeed: a pod lookup that is not allowed (403) refuses the open
+    /// instead of skipping the check. Set for a retry asked for from a list that may be behind,
+    /// where reading by name could read a pod recreated under it.
+    pub confirm_uid: bool,
     pub follow: bool,
     pub tail_lines: Option<i64>,
     pub since: Option<LogSince>,
@@ -269,7 +273,11 @@ impl LogSource for KubeLogSource {
             api_path::validate_names(Some(&request.target.namespace), Some(&request.target.pod))?;
             let api: Api<Pod> = Api::namespaced(client, &request.target.namespace);
             if let Some(uid) = &request.uid {
-                same_pod(api.get_opt(&request.target.pod).await, uid)?;
+                same_pod(
+                    api.get_opt(&request.target.pod).await,
+                    uid,
+                    request.confirm_uid,
+                )?;
             }
             let reader = api
                 .log_stream(&request.target.pod, &request.params())
@@ -301,11 +309,14 @@ impl LogSource for KubeLogSource {
 
 /// Whether the pod found by name is still the pod with `uid`, checked before its log is opened
 /// (the log endpoint takes only a name). A 403 means the user may read logs but not get pods:
-/// the check is skipped. The pod may still be replaced between this check and the open; that
-/// window is one round trip, against a reconnect that would otherwise read the new pod for good.
+/// the check is skipped, unless `confirm` asks for it to succeed (a retry), which then refuses
+/// the open rather than read by name. The pod may still be replaced between this check and the
+/// open; that window is one round trip, against a reconnect that would otherwise read the new pod
+/// for good.
 pub(crate) fn same_pod(
     lookup: Result<Option<Pod>, kube::Error>,
     uid: &str,
+    confirm: bool,
 ) -> Result<(), LogError> {
     match lookup {
         Ok(Some(pod)) if pod.metadata.uid.as_deref() == Some(uid) => Ok(()),
@@ -316,11 +327,20 @@ pub(crate) fn same_pod(
         Err(kube::Error::Api(status))
             if ApiErrorKind::from_code(status.code) == ApiErrorKind::Forbidden =>
         {
-            Ok(())
+            if confirm {
+                Err(LogError::fatal(RETRY_UNCONFIRMED))
+            } else {
+                Ok(())
+            }
         }
         Err(e) => Err(LogError::from_kube(e)),
     }
 }
+
+/// Why a retry did not read: the pod could not be checked to be the one listed.
+pub(crate) const RETRY_UNCONFIRMED: &str = "Retry refused: getting this pod is not allowed, so it \
+     could not be checked to be the pod listed, and reading by name could read a pod recreated \
+     under it. Reopen the logs to read it";
 
 /// [`fate`] from the pod lookup. A user may read `pods/log` without being allowed to get the
 /// pod: a 403 then means "unknown", and the stream is reopened with backoff. With `uid`, a pod
@@ -583,6 +603,7 @@ mod tests {
         let request = LogRequest {
             target: target(),
             uid: None,
+            confirm_uid: false,
             follow: true,
             tail_lines: Some(10),
             since: Some(LogSince::Time(since)),
@@ -939,20 +960,30 @@ mod tests {
         assert_eq!(fate_of(Ok(None), None, None), Ok(AfterEnd::Gone));
         // Before opening a pod set's stream, the pod by that name must still be the same pod.
         let named = |uid: &str| Ok(Some(pod(json!({"metadata": {"uid": uid}}))));
-        assert_eq!(same_pod(named("u1"), "u1"), Ok(()));
-        let replaced = same_pod(named("u2"), "u1").unwrap_err();
+        assert_eq!(same_pod(named("u1"), "u1", false), Ok(()));
+        let replaced = same_pod(named("u2"), "u1", false).unwrap_err();
         assert_eq!(replaced.kind, ErrorKind::PodGone);
         assert!(replaced.is_fatal());
         assert_eq!(
-            same_pod(Ok(None), "u1").unwrap_err().kind,
+            same_pod(Ok(None), "u1", false).unwrap_err().kind,
             ErrorKind::PodGone
         );
-        assert_eq!(same_pod(Err(api_error(403, "forbidden")), "u1"), Ok(()));
+        assert_eq!(
+            same_pod(Err(api_error(403, "forbidden")), "u1", false),
+            Ok(())
+        );
         assert!(
-            !same_pod(Err(api_error(500, "boom")), "u1")
+            !same_pod(Err(api_error(500, "boom")), "u1", false)
                 .unwrap_err()
                 .is_fatal()
         );
+        // A retry must confirm the pod: a lookup it may not make refuses it, and never falls
+        // back to reading by name.
+        let refused = same_pod(Err(api_error(403, "forbidden")), "u1", true).unwrap_err();
+        assert!(refused.is_fatal());
+        assert_eq!(refused.message, RETRY_UNCONFIRMED);
+        assert_eq!(same_pod(named("u1"), "u1", true), Ok(()));
+        assert!(same_pod(Err(api_error(500, "boom")), "u1", true).is_err());
         // A pod recreated under the same name is another pod.
         let running = || Ok(Some(pod(json!({"metadata": {"uid": "new"}}))));
         assert_eq!(fate_of(running(), None, Some("old")), Ok(AfterEnd::Gone));
