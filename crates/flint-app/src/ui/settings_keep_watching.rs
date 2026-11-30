@@ -52,6 +52,10 @@ pub const DECLINED: &str = "Keep watching stays off: its sign-in command was not
 const TIP: &str = "Gather overview data and alerts while this cluster is not selected. There is \
                    no global default.";
 
+/// The background sign-in switch's handler: a cluster and the definition its switch showed, or
+/// `None` to drop the consent.
+pub type OnConsent = Rc<dyn Fn(&str, Option<u64>, &mut App)>;
+
 /// What the column needs besides the page: each cluster's keep-watching state as the core
 /// reports it, and the background sign-in switch's handler.
 #[derive(Clone)]
@@ -59,7 +63,7 @@ pub struct KeepWatchingColumn {
     pub views: Arc<BTreeMap<ClusterId, KeepWatchView>>,
     /// For the background sign-in switch alone: records consent for the cluster at the
     /// definition the switch showed (`Some`), or drops it (`None`).
-    pub on_consent: Rc<dyn Fn(&str, Option<u64>, &mut App)>,
+    pub on_consent: OnConsent,
 }
 
 /// The consent the draft holds besides its edits: what the background sign-in switches of
