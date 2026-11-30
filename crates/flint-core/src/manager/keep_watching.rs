@@ -24,11 +24,12 @@ use crate::connection::policy::{CredentialAccess, PluginRuns, Role};
 use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
-    BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, OfferTicket,
-    PluginApproval, PluginConsent, PluginOffer, SignIn, ViewKey, WatchedCluster, sign_in_of,
-    too_many_watched,
+    BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn, MAX_WATCHED_CLUSTERS,
+    OfferTicket, PluginApproval, PluginConsent, PluginOffer, SignIn, ViewKey, WatchedCluster,
+    sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
+use crate::settings::SettingsWrite;
 use crate::telemetry::{DiscoveryPace, KeptDiscovery, Telemetry};
 
 /// How long a connection that failed for a reason worth retrying waits before the next.
@@ -44,6 +45,25 @@ struct PendingOffer {
     consent: PluginConsent,
     fingerprint: Option<u64>,
     server: String,
+}
+
+/// The consent a Settings save carries for a cluster it turns on, checked and sealed, to give
+/// once the save writes its entry.
+pub(super) struct SettingsConsent {
+    entry: WatchedCluster,
+    consent: PluginConsent,
+    /// The switch's offer it came from.
+    ticket: OfferTicket,
+    /// [`KeptGrants::revocations`] when the save was asked for: a grant ended since, before the
+    /// check or during it, is not brought back.
+    revocations: u64,
+    /// The kubeconfig files it was checked against.
+    paths: Vec<PathBuf>,
+}
+
+/// Why a Settings row's background sign-in switch no longer counts.
+fn sign_in_again(id: &str) -> String {
+    format!("\"{id}\" changed. Turn its background sign-in on again, then save.")
 }
 
 /// The grants in force, shared with [`crate::CoreHandle`] so that ending one never waits for the
@@ -162,6 +182,40 @@ impl KeptGrants {
             consent.void();
         }
         live.consents.insert(id.to_owned(), Arc::clone(consent));
+    }
+
+    /// Holds `consent` for `id` only if its grant was ended exactly `revocations` times so far,
+    /// checked and held under one lock: an end that comes after finds it held. Whether it did.
+    fn hold_if_current(&self, id: &str, consent: &Arc<PluginConsent>, revocations: u64) -> bool {
+        let mut live = self.live();
+        if live.quitting || live.revocations.get(id).copied().unwrap_or_default() != revocations {
+            return false;
+        }
+        live.consents.insert(id.to_owned(), Arc::clone(consent));
+        true
+    }
+
+    /// Each cluster `writes` turn on with a Settings row's sign-in switch, and how many times its
+    /// grant was ended so far: taken when the save is asked for, so an Off sent after it, while
+    /// it waits or is checked, refuses that consent.
+    pub(crate) fn signed_revocations(&self, writes: &[SettingsWrite]) -> HashMap<ClusterId, u64> {
+        let live = self.live();
+        writes
+            .iter()
+            .filter_map(|write| match write {
+                SettingsWrite::KeepWatching {
+                    context,
+                    on:
+                        Some(KeepWatchingOn {
+                            sign_in: Some(_), ..
+                        }),
+                } => Some((
+                    context.clone(),
+                    live.revocations.get(context).copied().unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Forgets every consent but those the manager still has.
@@ -333,6 +387,12 @@ pub(super) struct KeepWatch {
     consents: HashMap<ClusterId, Arc<PluginConsent>>,
     /// The newest offer of each cluster.
     offers: HashMap<ClusterId, PendingOffer>,
+    /// The newest offer of each Settings row's background sign-in switch, used up by the Save
+    /// that carries it ([`ClusterManager::check_keep_watching_writes`]).
+    settings_offers: HashMap<ClusterId, PendingOffer>,
+    /// The offer each consent given by a Settings save came from, while that consent holds: the
+    /// same save asked again gets the same answer, not a refusal for an offer used up.
+    settings_given: HashMap<ClusterId, OfferTicket>,
     /// Names definitions in views. Without one, no toggle can be turned on.
     view_key: Option<ViewKey>,
     /// Consent a confirmed change broke. It stays void even if the change is undone later.
@@ -362,6 +422,8 @@ impl Default for KeepWatch {
             out_of_time: HashSet::new(),
             consents: HashMap::new(),
             offers: HashMap::new(),
+            settings_offers: HashMap::new(),
+            settings_given: HashMap::new(),
             view_key: ViewKey::new(),
             voided: HashSet::new(),
             turned_off: HashSet::new(),
@@ -714,6 +776,13 @@ impl ClusterManager {
         self.keep
             .offers
             .retain(|id, _| clusters.iter().any(|slot| slot.info.name == *id));
+        self.keep
+            .settings_offers
+            .retain(|id, _| clusters.iter().any(|slot| slot.info.name == *id));
+        let consents = &self.keep.consents;
+        self.keep
+            .settings_given
+            .retain(|id, _| consents.contains_key(id));
         let broken: Vec<ClusterId> = self
             .keep
             .consents
@@ -1162,22 +1231,14 @@ impl ClusterManager {
     /// for a credential that runs nothing, on the definition `shown`.
     pub(super) async fn set_keep_watching(&mut self, id: ClusterId, shown: Option<u64>) {
         let Some(shown) = shown else {
-            self.keep.consents.remove(&id);
-            self.keep.offers.remove(&id);
-            self.keep.feeds.remove(&id);
             // Before the settings write below: nothing reads through the kept connection after.
-            self.drop_stale_warm_lists(&id);
-            self.keep_watching_acted_on(&id);
-            self.keep.voided.remove(&id);
-            self.keep.turned_off.insert(id.clone());
+            self.stop_keep_watching_now(&id);
             let name = id.clone();
             self.write_settings("keep watching", move |dir| {
                 crate::settings::set_watched_cluster(dir, &name, None)
             })
             .await;
-            if self.settings.watched_cluster(&id).is_none() {
-                self.keep.turned_off.remove(&id);
-            }
+            self.stopped_keep_watching_written(&id);
             return;
         };
         let entry = match self.watch_entry(&id, shown) {
@@ -1190,6 +1251,311 @@ impl ClusterManager {
         self.save_watched(id, entry, None).await;
     }
 
+    /// Stops `id`'s watch at once, whether or not its entry can then be removed: no feed, offer
+    /// or consent is left, and it stays off until [`Self::stopped_keep_watching_written`].
+    fn stop_keep_watching_now(&mut self, id: &ClusterId) {
+        self.keep.consents.remove(id);
+        self.keep.offers.remove(id);
+        self.keep.settings_offers.remove(id);
+        self.keep.settings_given.remove(id);
+        self.keep.feeds.remove(id);
+        self.drop_stale_warm_lists(id);
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+        self.keep.turned_off.insert(id.clone());
+    }
+
+    /// After the write that removes `id`'s entry: once it is gone, nothing holds it off.
+    fn stopped_keep_watching_written(&mut self, id: &str) {
+        if self.settings.watched_cluster(id).is_none() {
+            self.keep.turned_off.remove(id);
+        }
+    }
+
+    /// Before the write that adds `id`'s entry: a stop or a turn-off before it no longer counts.
+    fn starting_keep_watching(&mut self, id: &str) {
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+        self.keep.turned_off.remove(id);
+    }
+
+    /// Checks the keep-watching writes of a Settings save ([`SettingsWrite::KeepWatching`]) as
+    /// the overview's toggle is checked: each turned on must still be the definition and server
+    /// it was asked on and be one Flint can watch, and the clusters watched once the save is in
+    /// may not pass [`MAX_WATCHED_CLUSTERS`]. A save that turns one on may not also change the
+    /// kubeconfig files, since it was checked against the definitions the files give now. A
+    /// row's background sign-in switch ([`KeepWatchingOn::sign_in`]) must still be the newest
+    /// offer, over the same definition, server and program: the program is read again here, so
+    /// a replaced one refuses. Its grant may not have been ended since the save was asked for:
+    /// `revoked` holds [`KeptGrants::revocations`] then ([`KeptGrants::signed_revocations`]).
+    /// The same consent asked again once given, by a save retried, is answered as before. `Err`
+    /// refuses the whole save, and has no other effect; `Ok` holds the consents to give once it
+    /// is written ([`Self::wrote_keep_watching`]), the offers they came from used up.
+    pub(super) async fn check_keep_watching_writes(
+        &mut self,
+        writes: &[SettingsWrite],
+        revoked: &HashMap<ClusterId, u64>,
+    ) -> Result<Vec<SettingsConsent>, String> {
+        self.void_broken_consents();
+        let mut kept: HashSet<&str> = self
+            .settings
+            .watched_clusters
+            .iter()
+            .map(|entry| entry.context.as_str())
+            .collect();
+        let mut turns_on = false;
+        let mut signs_in = Vec::new();
+        for write in writes {
+            let SettingsWrite::KeepWatching { context, on } = write else {
+                continue;
+            };
+            match on {
+                None => {
+                    kept.remove(context.as_str());
+                }
+                Some(on) => {
+                    turns_on = true;
+                    let entry = self.settings_entry(context, on)?;
+                    if let Some(approval) = &on.sign_in {
+                        let asked = revoked
+                            .get(context)
+                            .copied()
+                            .filter(|asked| *asked == self.keep.grants.revocations(context))
+                            .ok_or_else(|| sign_in_again(context))?;
+                        if self.settings_offer_holds(context, on, approval)? {
+                            signs_in.push((entry, asked));
+                        }
+                    }
+                    kept.insert(context.as_str());
+                }
+            }
+        }
+        if turns_on && kept.len() > MAX_WATCHED_CLUSTERS {
+            return Err(too_many_watched());
+        }
+        if turns_on && self.moves_kubeconfig(writes) {
+            return Err("Save the kubeconfig files first, then turn on Keep watching.".to_owned());
+        }
+        if signs_in.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Nothing is used up until every check above passed: a refused save changes nothing.
+        let mut sealed = Vec::new();
+        for (entry, asked) in signs_in {
+            let Some(offer) = self.keep.settings_offers.remove(&entry.context) else {
+                return Err(sign_in_again(&entry.context));
+            };
+            let sign_in = self.sign_in(&entry.context);
+            sealed.push((entry, asked, offer, sign_in));
+        }
+        // The program is read off the manager's thread; an unchanged one is not read again.
+        let verified = tokio::task::spawn_blocking(move || {
+            sealed
+                .into_iter()
+                .map(|(entry, asked, offer, sign_in)| {
+                    let same = matches!(
+                        &*sign_in,
+                        SignIn::Plugin(definition) if offer.consent.verify(definition)
+                    );
+                    (entry, asked, offer, same)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| "Flint could not check the sign-in command.".to_owned())?;
+        let mut consents = Vec::new();
+        for (entry, asked, offer, same) in verified {
+            // Ended while the program was read: the later choice wins.
+            if !same || self.keep.grants.revocations(&entry.context) != asked {
+                return Err(sign_in_again(&entry.context));
+            }
+            consents.push(SettingsConsent {
+                revocations: asked,
+                paths: self.kubeconfig_paths.clone(),
+                ticket: offer.ticket,
+                entry,
+                consent: offer.consent,
+            });
+        }
+        Ok(consents)
+    }
+
+    /// Whether the newest offer of `id`'s Settings switch is `approval`, over the definition and
+    /// server `on` was asked on, and its seal still holds for the definition shown now: `true`.
+    /// `false` when that offer was already given by a save written before, whose consent and
+    /// entry still hold: a save asked again gets the same answer.
+    fn settings_offer_holds(
+        &self,
+        id: &str,
+        on: &KeepWatchingOn,
+        approval: &PluginApproval,
+    ) -> Result<bool, String> {
+        if approval.context != id {
+            return Err(sign_in_again(id));
+        }
+        let Some(offer) = self
+            .keep
+            .settings_offers
+            .get(id)
+            .filter(|offer| offer.ticket == approval.ticket)
+        else {
+            let given = self.keep.settings_given.get(id) == Some(&approval.ticket)
+                && self.keep.consents.contains_key(id)
+                && self
+                    .settings
+                    .watched_cluster(id)
+                    .is_some_and(|entry| entry.server == on.server);
+            return if given {
+                Ok(false)
+            } else {
+                Err(sign_in_again(id))
+            };
+        };
+        if offer.fingerprint != Some(on.definition) || offer.server != on.server {
+            return Err(sign_in_again(id));
+        }
+        match &*self.sign_in(id) {
+            SignIn::Plugin(definition) if offer.consent.holds(definition) => Ok(true),
+            _ => Err(sign_in_again(id)),
+        }
+    }
+
+    /// A Settings save refused before anything of it was written: what it turned off is still
+    /// turned off, as the toggle's Off is whether or not its write lands. Its grant was already
+    /// ended ([`crate::CoreHandle::write_settings`]); its feed stops too, and it stays off until
+    /// its entry is gone.
+    pub(super) fn refused_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on: None } = write {
+                self.stop_keep_watching_now(context);
+                self.stopped_keep_watching_written(context);
+            }
+        }
+    }
+
+    /// Whether saving `writes` would change the kubeconfig files read.
+    fn moves_kubeconfig(&self, writes: &[SettingsWrite]) -> bool {
+        let mut after = (*self.settings).clone();
+        for write in writes {
+            write.apply(&mut after);
+        }
+        crate::kubeconfig::paths_for_settings(
+            &self.config.kubeconfig_base,
+            &after,
+            self.config.home.as_deref(),
+        ) != self.kubeconfig_paths
+    }
+
+    /// An offer for `id`'s background sign-in from a Settings row's switch, if `shown` still
+    /// names its definition and nothing but the cap refuses it, which its Save counts. It seals
+    /// the definition and the program it runs now, as the overview's toggle does; nothing runs
+    /// until a Save carrying it writes the entry. Replaces any earlier one.
+    pub(super) fn offer_settings_sign_in(
+        &mut self,
+        id: &str,
+        shown: u64,
+    ) -> Result<PluginOffer, String> {
+        self.void_broken_consents();
+        self.keep.settings_offers.remove(id);
+        let Some(slot) = self.cluster(id) else {
+            return Err(format!("cluster \"{id}\" no longer exists"));
+        };
+        let fingerprint = slot.fingerprint;
+        let Some(server) = slot.info.grant_server() else {
+            return Err(format!("\"{id}\" names no server."));
+        };
+        if let Some(why) = self.watch_refusal(id) {
+            return Err(why);
+        }
+        let consent = self.seal_shown_plugin(id, shown)?;
+        let ticket =
+            OfferTicket::new().ok_or_else(|| "Flint could not record this choice.".to_owned())?;
+        self.keep.settings_offers.insert(
+            id.to_owned(),
+            PendingOffer {
+                ticket: ticket.clone(),
+                consent,
+                fingerprint,
+                server,
+            },
+        );
+        Ok(PluginOffer {
+            context: id.to_owned(),
+            ticket,
+        })
+    }
+
+    /// Before a checked Settings save is written: clusters it turns off stop at once, as the
+    /// toggle stops them, and those it turns on may start once their entry is in.
+    pub(super) fn writing_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on } = write {
+                match on {
+                    None => self.stop_keep_watching_now(context),
+                    Some(_) => self.starting_keep_watching(context),
+                }
+            }
+        }
+    }
+
+    /// After a Settings save, `written` or not: a cluster it turned off stays off until its
+    /// entry is gone, and each of `consents` is given only if the save wrote its entry, its grant
+    /// was not ended meanwhile, and the kubeconfig files are the ones it was checked against.
+    pub(super) fn wrote_keep_watching(
+        &mut self,
+        writes: &[SettingsWrite],
+        consents: Vec<SettingsConsent>,
+        written: bool,
+    ) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on: None } = write {
+                self.stopped_keep_watching_written(context);
+            }
+        }
+        if !written {
+            return;
+        }
+        for given in consents {
+            let saved = self.settings.watched_cluster(&given.entry.context) == Some(&given.entry);
+            if !saved || self.kubeconfig_paths != given.paths {
+                continue;
+            }
+            let consent = Arc::new(given.consent);
+            // Checked under the grants' lock, so an Off sent from now on finds it held and ends it.
+            if self
+                .keep
+                .grants
+                .hold_if_current(&given.entry.context, &consent, given.revocations)
+            {
+                let id = given.entry.context;
+                self.keep.settings_given.insert(id.clone(), given.ticket);
+                self.keep.consents.insert(id, consent);
+            }
+        }
+    }
+
+    /// The entry for turning `id` on from Settings, if it still has exactly the definition and
+    /// server `on` was asked on and nothing but the cap refuses it, which the caller counts.
+    fn settings_entry(&self, id: &str, on: &KeepWatchingOn) -> Result<WatchedCluster, String> {
+        let Some(slot) = self.cluster(id) else {
+            return Err(format!("cluster \"{id}\" no longer exists"));
+        };
+        if slot.fingerprint != Some(on.definition)
+            || slot.info.grant_server().as_deref() != Some(on.server.as_str())
+        {
+            return Err(format!(
+                "\"{id}\" changed since Keep watching was turned on. Turn it on again."
+            ));
+        }
+        if let Some(why) = self.watch_refusal(id) {
+            return Err(why);
+        }
+        Ok(WatchedCluster {
+            context: id.to_owned(),
+            server: on.server.clone(),
+        })
+    }
+
     /// Writes `id`'s entry, and holds `consent` only if the entry is there afterwards.
     async fn save_watched(
         &mut self,
@@ -1197,9 +1563,7 @@ impl ClusterManager {
         entry: WatchedCluster,
         consent: Option<PluginConsent>,
     ) {
-        self.keep_watching_acted_on(&id);
-        self.keep.voided.remove(&id);
-        self.keep.turned_off.remove(&id);
+        self.starting_keep_watching(&id);
         let server = entry.server.clone();
         let name = id.clone();
         let revocations = self.keep.grants.revocations(&id);
@@ -1229,6 +1593,8 @@ impl ClusterManager {
     pub(super) fn revoke_background_sign_in(&mut self, id: &str) {
         self.keep.consents.remove(id);
         self.keep.offers.remove(id);
+        self.keep.settings_offers.remove(id);
+        self.keep.settings_given.remove(id);
         self.keep.feeds.remove(id);
         self.drop_stale_warm_lists(id);
         self.keep.stopped.remove(id);
@@ -1353,6 +1719,21 @@ impl ClusterManager {
 
     /// Why `id` cannot be turned on now, if so.
     fn keep_refusal(&self, id: &str) -> Option<String> {
+        if let Some(why) = self.watch_refusal(id) {
+            return Some(why);
+        }
+        self.cluster(id)?;
+        let others = self
+            .settings
+            .watched_clusters
+            .iter()
+            .filter(|entry| entry.context != id)
+            .count();
+        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
+    }
+
+    /// Why `id` cannot be turned on now, if so, leaving out the cap.
+    fn watch_refusal(&self, id: &str) -> Option<String> {
         let slot = self.cluster(id)?;
         if slot.info.server.is_none() {
             return Some(format!("\"{id}\" names no server."));
@@ -1374,24 +1755,13 @@ impl ClusterManager {
             ));
         }
         match &*self.sign_in(id) {
-            SignIn::Provider => {
-                return Some(format!(
-                    "\"{id}\" signs in through an auth provider, which Flint runs only for the \
-                     selected cluster."
-                ));
-            }
-            SignIn::Unknown => {
-                return Some(format!("\"{id}\" has a user Flint can't read."));
-            }
-            SignIn::Static | SignIn::Plugin(_) => {}
+            SignIn::Provider => Some(format!(
+                "\"{id}\" signs in through an auth provider, which Flint runs only for the \
+                 selected cluster."
+            )),
+            SignIn::Unknown => Some(format!("\"{id}\" has a user Flint can't read.")),
+            SignIn::Static | SignIn::Plugin(_) => None,
         }
-        let others = self
-            .settings
-            .watched_clusters
-            .iter()
-            .filter(|entry| entry.context != id)
-            .count();
-        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
     }
 
     /// Every cluster's toggle as it stands.
@@ -1456,3 +1826,8 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "watched_sign_in_tests.rs"]
 mod watched_sign_in_tests;
+
+// Keep watching saved from the Settings view.
+#[cfg(test)]
+#[path = "keep_watching_settings_tests.rs"]
+mod settings_tests;

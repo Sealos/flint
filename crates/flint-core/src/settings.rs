@@ -1607,6 +1607,8 @@ pub enum SettingsField {
     ClusterAlerts(ClusterPin),
     /// A cluster's own watch mode, by context name.
     ClusterWatchMode(String),
+    /// Whether a cluster is kept watched in the background, by context name.
+    KeepWatching(String),
     LogBufferLines,
     LogBufferMib,
     LogTotalMib,
@@ -1647,6 +1649,7 @@ impl SettingsField {
             } => format!("thresholds.clusters.{}.{}", pin.context, metric.key()),
             SettingsField::ClusterAlerts(pin) => format!("cluster_alerts.{}", pin.context),
             SettingsField::ClusterWatchMode(context) => format!("cluster_watch_mode.{context}"),
+            SettingsField::KeepWatching(context) => format!("watched_clusters.{context}"),
             SettingsField::LogBufferLines => "log_buffer_lines".to_owned(),
             SettingsField::LogBufferMib => "log_buffer_mib".to_owned(),
             SettingsField::LogTotalMib => "log_total_mib".to_owned(),
@@ -1684,6 +1687,13 @@ pub enum SettingsWrite {
     ClusterWatchMode {
         context: String,
         mode: Option<WatchMode>,
+    },
+    /// Keeps a cluster watched in the background (ADR-0012), or stops (`on: None`). There is no
+    /// global default. The core checks it as it checks the overview's toggle, cap included, and
+    /// refuses the whole save if it does not hold; it never lets an exec plugin run.
+    KeepWatching {
+        context: String,
+        on: Option<crate::keep_watching::KeepWatchingOn>,
     },
     /// Lines each log session keeps, within [`LOG_BUFFER_LINES_RANGE`].
     LogBufferLines(u32),
@@ -1741,6 +1751,9 @@ impl SettingsWrite {
             SettingsWrite::ClusterWatchMode { context, .. } => {
                 SettingsField::ClusterWatchMode(context.clone())
             }
+            SettingsWrite::KeepWatching { context, .. } => {
+                SettingsField::KeepWatching(context.clone())
+            }
             SettingsWrite::LogBufferLines(_) => SettingsField::LogBufferLines,
             SettingsWrite::LogBufferMib(_) => SettingsField::LogBufferMib,
             SettingsWrite::LogTotalMib(_) => SettingsField::LogTotalMib,
@@ -1760,6 +1773,7 @@ impl SettingsWrite {
             SettingsWrite::Threshold { .. } => "the threshold",
             SettingsWrite::ClusterAlerts { .. } => "the cluster's alerts",
             SettingsWrite::ClusterWatchMode { .. } => "the cluster's watch mode",
+            SettingsWrite::KeepWatching { .. } => "keep watching",
             SettingsWrite::LogBufferLines(_) => "the log buffer size",
             SettingsWrite::LogBufferMib(_) => "the log buffer memory",
             SettingsWrite::LogTotalMib(_) => "the total log memory",
@@ -1786,6 +1800,16 @@ impl SettingsWrite {
             }
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 settings.cluster_watch_mode.get(context) == mode.as_ref()
+            }
+            SettingsWrite::KeepWatching { context, on } => {
+                let mut entries = settings
+                    .watched_clusters
+                    .iter()
+                    .filter(|entry| entry.context == *context);
+                match on {
+                    Some(on) => entries.any(|entry| entry.server == on.server),
+                    None => entries.next().is_none(),
+                }
             }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines == *n,
             SettingsWrite::LogBufferMib(n) => settings.log_buffer_mib == *n,
@@ -1833,6 +1857,9 @@ impl SettingsWrite {
                     settings.cluster_watch_mode.remove(context);
                 }
             },
+            SettingsWrite::KeepWatching { context, on } => {
+                put_watched(&mut settings.watched_clusters, context, on.as_ref());
+            }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines = *n,
             SettingsWrite::LogBufferMib(n) => settings.log_buffer_mib = *n,
             SettingsWrite::LogTotalMib(n) => settings.log_total_mib = *n,
@@ -1865,6 +1892,23 @@ impl SettingsWrite {
             }
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 edit_watch_mode(table, Some(context), *mode)?;
+            }
+            SettingsWrite::KeepWatching { context, on } => {
+                let mut entries = table
+                    .get("watched_clusters")
+                    .cloned()
+                    .map(crate::keep_watching::watched_entries)
+                    .unwrap_or_default();
+                let before = entries.clone();
+                put_watched(&mut entries, context, on.as_ref());
+                if entries == before {
+                    return Ok(false);
+                }
+                if entries.is_empty() {
+                    table.remove("watched_clusters");
+                } else {
+                    table.insert("watched_clusters".into(), toml::Value::try_from(&entries)?);
+                }
             }
             SettingsWrite::LogBufferLines(n) => {
                 edit_bounded(table, path, "log_buffer_lines", *n, LOG_BUFFER_LINES_RANGE)?;
@@ -1918,6 +1962,7 @@ impl SettingsWrite {
             for write in writes {
                 changed |= write.edit(table, path)?;
             }
+            check_watched_cap(table, path, writes)?;
             Ok(changed)
         };
         if unprotect.is_some() {
@@ -1946,7 +1991,8 @@ impl SettingsWrite {
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 set_watch_mode(dir, Some(context), *mode)
             }
-            SettingsWrite::LogBufferLines(_)
+            SettingsWrite::KeepWatching { .. }
+            | SettingsWrite::LogBufferLines(_)
             | SettingsWrite::LogBufferMib(_)
             | SettingsWrite::LogTotalMib(_)
             | SettingsWrite::KubeconfigPaths(_)
@@ -1957,6 +2003,46 @@ impl SettingsWrite {
             }
         }
     }
+}
+
+/// Puts `context`'s keep-watching entry in `entries` (`on: None` removes it), kept in context
+/// order as [`set_watched_cluster`] keeps them.
+fn put_watched(
+    entries: &mut Vec<crate::keep_watching::WatchedCluster>,
+    context: &str,
+    on: Option<&crate::keep_watching::KeepWatchingOn>,
+) {
+    entries.retain(|entry| entry.context != context);
+    if let Some(on) = on {
+        entries.push(crate::keep_watching::WatchedCluster {
+            context: context.to_owned(),
+            server: on.server.clone(),
+        });
+    }
+    entries.sort_by(|a, b| a.context.cmp(&b.context));
+}
+
+/// Refuses a save that turns keep watching on for a cluster and leaves `table` with more than
+/// [`crate::keep_watching::MAX_WATCHED_CLUSTERS`] entries, checked once all of `writes` are in, so
+/// one turned off in the same save makes room. A save that turns none on is never refused here.
+fn check_watched_cap(
+    table: &toml::Table,
+    path: &Path,
+    writes: &[SettingsWrite],
+) -> Result<(), SettingsError> {
+    let turns_on = writes
+        .iter()
+        .any(|write| matches!(write, SettingsWrite::KeepWatching { on: Some(_), .. }));
+    let count = table.get("watched_clusters").cloned().map_or(0, |value| {
+        crate::keep_watching::watched_entries(value).len()
+    });
+    if turns_on && count > crate::keep_watching::MAX_WATCHED_CLUSTERS {
+        return Err(SettingsError::Invalid {
+            path: path.to_owned(),
+            reason: crate::keep_watching::too_many_watched(),
+        });
+    }
+    Ok(())
 }
 
 /// Refuses unless `table`, the file as read under the save lock, holds the settings `confirmed`
@@ -4096,6 +4182,94 @@ mod tests {
             !empty.path().join(SETTINGS_FILE).exists(),
             "clearing what is not set writes nothing"
         );
+    }
+
+    // covers UP-138: Settings saves keep watching per context and server, reloads it, and a
+    // save past the cap is refused whole.
+    #[test]
+    fn keep_watching_is_saved_reloaded_and_capped() {
+        use crate::keep_watching::{KeepWatchingOn, MAX_WATCHED_CLUSTERS};
+        let on = |context: &str| SettingsWrite::KeepWatching {
+            context: context.to_owned(),
+            on: Some(KeepWatchingOn {
+                server: format!("https://{context}.example"),
+                definition: 1,
+                sign_in: None,
+            }),
+        };
+        let off = |context: &str| SettingsWrite::KeepWatching {
+            context: context.to_owned(),
+            on: None,
+        };
+        assert_apply_matches_write(
+            "future_key = 1\n",
+            &[on("beta"), on("alpha"), off("beta"), off("gamma")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let written =
+            SettingsWrite::write_all(dir.path(), &[on("beta"), on("alpha"), off("gamma")]).unwrap();
+        let reloaded = load_settings(dir.path()).unwrap();
+        assert_eq!(written, reloaded);
+        let contexts: Vec<_> = reloaded
+            .watched_clusters
+            .iter()
+            .map(|e| (e.context.as_str(), e.server.as_str()))
+            .collect();
+        assert_eq!(
+            contexts,
+            [
+                ("alpha", "https://alpha.example"),
+                ("beta", "https://beta.example")
+            ]
+        );
+        assert!(on("alpha").holds_in(&reloaded));
+        assert!(off("gamma").holds_in(&reloaded));
+        assert!(!off("beta").holds_in(&reloaded));
+        // The same context at another server is another entry.
+        let moved = SettingsWrite::KeepWatching {
+            context: "alpha".into(),
+            on: Some(KeepWatchingOn {
+                server: "https://elsewhere.example".into(),
+                definition: 2,
+                sign_in: None,
+            }),
+        };
+        assert!(!moved.holds_in(&reloaded));
+
+        let after = SettingsWrite::write_all(dir.path(), &[off("alpha"), off("beta")]).unwrap();
+        assert!(after.watched_clusters.is_empty());
+        assert!(
+            !std::fs::read_to_string(dir.path().join(SETTINGS_FILE))
+                .unwrap()
+                .contains("watched_clusters")
+        );
+
+        // Full: one more is refused with the toggle's words, and nothing of the save is written.
+        let full: Vec<_> = (0..MAX_WATCHED_CLUSTERS)
+            .map(|i| on(&format!("c{i:02}")))
+            .collect();
+        SettingsWrite::write_all(dir.path(), &full).unwrap();
+        let before = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        let refused = SettingsWrite::write_all(
+            dir.path(),
+            &[on("extra"), SettingsWrite::Appearance(Appearance::Dark)],
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains(&crate::keep_watching::too_many_watched()),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap(),
+            before
+        );
+        // One turned off in the same save makes room.
+        let swapped = SettingsWrite::write_all(dir.path(), &[off("c00"), on("extra")]).unwrap();
+        assert_eq!(swapped.watched_clusters.len(), MAX_WATCHED_CLUSTERS);
+        assert!(swapped.watched_cluster("extra").is_some());
+        assert!(swapped.watched_cluster("c00").is_none());
     }
 
     #[test]
