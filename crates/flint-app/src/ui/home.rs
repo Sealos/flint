@@ -608,22 +608,24 @@ pub(super) fn render(
         .track_scroll(scroll)
         .px_6()
         .pb_6()
-        .pt_4()
+        // Under the blank band on macOS, which replaces the top padding.
+        .pt(px(if cfg!(target_os = "macos") { 16. } else { 24. }))
         .child(content)
         .test_support();
-    // The top strip is its own element, outside the focusable screen: a press on the screen
-    // takes focus and arrives handled, so a strip under it would never move the window. The
-    // window's drag strip sits under this blank band.
+    // On macOS the top strip is its own element, outside the focusable screen: a press on the
+    // screen takes focus and arrives handled, so the window's drag strip under a screen that
+    // reached the top would never move the window. Elsewhere nothing drags the window, and the
+    // screen keeps the whole area.
+    let band = if cfg!(target_os = "macos") {
+        super::workspace::HEADER_HEIGHT
+    } else {
+        0.
+    };
     v_flex()
         .flex_1()
         .min_w_0()
         .h_full()
-        .child(
-            div()
-                .flex_none()
-                .w_full()
-                .h(px(super::workspace::HEADER_HEIGHT)),
-        )
+        .child(div().flex_none().w_full().h(px(band)))
         .child(screen)
         .into_any_element()
 }

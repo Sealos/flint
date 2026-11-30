@@ -171,6 +171,19 @@ fn up_150_the_bare_top_of_home_moves_the_window() -> Result<()> {
     let at = app.mouse_down_at((600., 10.), &[])?;
     app.mouse_up(at, &[])?;
     assert_eq!(window_moves(&app)?, before + 1);
+
+    // Home shown over a running set draws no set header: the bare strip still moves the window.
+    app.click_with(&format!("cluster-{A}"), &[])?;
+    app.mark_selected(B);
+    app.click_with(&format!("cluster-{B}"), &["secondary"])?;
+    app.wait_for("/sets/picked", Equals(json!([A, B])))?;
+    press_open_together(&app, "/sets/open")?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for("/main/view", Equals("home".into()))?;
+    let before = window_moves(&app)?;
+    let at = app.mouse_down_at((600., 10.), &[])?;
+    app.mouse_up(at, &[])?;
+    assert_eq!(window_moves(&app)?, before + 1, "Home over a set");
     app.quit()?;
     Ok(())
 }

@@ -4403,12 +4403,15 @@ impl Render for Workspace {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         // With Home shown there is no header either.
-        let has_cluster = self.model.read(cx).active_cluster().is_some() && !self.home_shown(cx);
+        let home_shown = self.home_shown(cx);
+        let has_cluster = self.model.read(cx).active_cluster().is_some() && !home_shown;
+        // Home is drawn first in the main area, so a running set or a held edit under it draws
+        // nothing there: the strip is chosen from the view actually shown.
         let strip_shown = window_strip_shown(
             has_cluster,
             self.settings_page.open,
-            self.sets.running.is_some(),
-            self.edit_shown_alone(cx).is_some(),
+            self.sets.running.is_some() && !home_shown,
+            self.edit_shown_alone(cx).is_some() && !home_shown,
         );
         let widths = self.layout(window_width, cx);
         let traffic_lights = super::theme::traffic_light_inset(window);
