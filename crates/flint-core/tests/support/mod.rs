@@ -26,9 +26,12 @@ pub(super) async fn create_namespace(client: &Client, namespace: &str) {
 #[allow(dead_code, reason = "not every cluster test creates its own namespace")]
 pub(super) async fn delete_namespace(client: &Client, namespace: &str) {
     let namespaces: Api<Namespace> = Api::all(client.clone());
-    let _ = namespaces
+    if let Err(e) = namespaces
         .delete(namespace, &DeleteParams::background().grace_period(0))
-        .await;
+        .await
+    {
+        eprintln!("warning: namespace {namespace} was not deleted: {e}");
+    }
 }
 
 pub(super) fn test_kubeconfig() -> PathBuf {

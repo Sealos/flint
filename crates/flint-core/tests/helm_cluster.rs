@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use flint_core::handle::{Command, ConnectionState, Event};
-use flint_core::helm::{HelmError, HelmOutput, HelmQuery, ReleaseRef};
+use flint_core::helm::{HelmError, HelmOutput, HelmQuery, REASON_MASKED, ReleaseRef};
 use kube::Client;
 
 mod support;
@@ -18,7 +18,8 @@ use support::{
     Core, client, create_namespace, delete_namespace, init_logging, test_kubeconfig, unique_name,
 };
 
-/// A value the manifest copies and Flint must hide.
+/// A value set by the upgrade that Flint must hide, and that a template copies under a key not
+/// named like a secret.
 const PASSWORD: &str = "s3cr3t-value-12";
 /// Set in the child process of the missing-helm test.
 const NO_HELM_CHILD: &str = "FLINT_HELM_TEST_NO_PATH";
@@ -48,7 +49,7 @@ fn write_chart(dir: &Path, name: &str, broken: bool) -> PathBuf {
     .unwrap();
     std::fs::write(
         chart.join("values.yaml"),
-        format!("greeting: hello\ndbPassword: {PASSWORD}\n"),
+        "greeting: hello\ndbPassword: initial-placeholder\nnote: \"\"\n",
     )
     .unwrap();
     let key = if broken {
@@ -61,7 +62,7 @@ fn write_chart(dir: &Path, name: &str, broken: bool) -> PathBuf {
         format!(
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{{{ .Release.Name }}}}-config\n\
              data:\n  \"{key}\": {{{{ .Values.greeting | quote }}}}\n  password: {{{{ \
-             .Values.dbPassword | quote }}}}\n"
+             .Values.dbPassword | quote }}}}\n  note: {{{{ .Values.note | quote }}}}\n"
         ),
     )
     .unwrap();
@@ -69,10 +70,15 @@ fn write_chart(dir: &Path, name: &str, broken: bool) -> PathBuf {
 }
 
 /// Runs `helm` on the dev cluster alone, returning whether it succeeded.
-fn helm(args: &[&str]) -> bool {
+fn helm(context: &str, args: &[&str]) -> bool {
+    let kubeconfig = test_kubeconfig();
     let output = Process::new("helm")
+        .args(["--kubeconfig", kubeconfig.to_str().unwrap()])
+        .args(["--kube-context", context])
         .args(args)
-        .env("KUBECONFIG", test_kubeconfig())
+        .env("KUBECONFIG", &kubeconfig)
+        .env_remove("HELM_KUBECONTEXT")
+        .env_remove("HELM_NAMESPACE")
         .output()
         .expect("helm starts");
     if !output.status.success() {
@@ -176,7 +182,7 @@ async fn details_and_history(core: &Core, context: &str, namespace: &str) {
         .iter()
         .map(|r| (r.revision, r.status.as_str()))
         .collect();
-    assert_eq!(shown, [(1, "superseded"), (2, "deployed")]);
+    assert_eq!(shown, [(2, "deployed"), (1, "superseded")]);
 }
 
 async fn values_and_manifest(core: &Core, context: &str, namespace: &str) {
@@ -187,6 +193,7 @@ async fn values_and_manifest(core: &Core, context: &str, namespace: &str) {
     );
     // Only what the upgrade set; Helm leaves the chart's own defaults out.
     assert!(values.contains("changed"), "{values}");
+    assert!(values.contains('\u{2022}'), "{values}");
     assert!(!values.contains(PASSWORD), "{values}");
 
     let manifest = text(
@@ -201,9 +208,10 @@ async fn values_and_manifest(core: &Core, context: &str, namespace: &str) {
     assert!(manifest.contains("kind: ConfigMap"), "{manifest}");
     assert!(manifest.contains("web-config"), "{manifest}");
     assert!(manifest.contains("changed"), "{manifest}");
-    // The password the template copied is hidden.
+    // The password the template copied is hidden, also under a key that is not named like one.
     assert!(!manifest.contains(PASSWORD), "{manifest}");
-    assert!(manifest.contains('\u{2022}'), "{manifest}");
+    assert!(manifest.contains("password: \"\u{2022}"), "{manifest}");
+    assert!(manifest.contains("note: \"\u{2022}"), "{manifest}");
 }
 
 // A release that failed says why: its status and the reason Helm recorded.
@@ -218,10 +226,10 @@ async fn failed_release(core: &Core, context: &str, namespace: &str) {
         panic!("details");
     };
     assert_eq!(details.status, "failed");
-    assert!(
-        details.description.to_lowercase().contains("failed"),
-        "{details:?}"
-    );
+    // Helm's stored reason (the API server's refusal), with its quoted values hidden.
+    assert!(details.description.starts_with("Failed: "), "{details:?}");
+    assert!(details.description.contains("invalid"), "{details:?}");
+    assert!(details.description.ends_with(REASON_MASKED), "{details:?}");
 }
 
 async fn unknown_release(core: &Core, context: &str, namespace: &str) {
@@ -239,19 +247,29 @@ async fn unknown_release(core: &Core, context: &str, namespace: &str) {
 async fn checks(core: &Core, context: &str, namespaces: [&str; 2], charts: &Path) {
     let [one, two] = namespaces;
     let chart = |name: &str| charts.join(name).to_str().unwrap().to_owned();
-    assert!(helm(&["install", "web", &chart("web"), "-n", one]));
-    assert!(helm(&["install", "api", &chart("api"), "-n", two]));
-    assert!(helm(&[
-        "upgrade",
-        "web",
-        &chart("web"),
-        "-n",
-        one,
-        "--set",
-        "greeting=changed",
-    ]));
+    assert!(helm(context, &["install", "web", &chart("web"), "-n", one]));
+    assert!(helm(context, &["install", "api", &chart("api"), "-n", two]));
+    assert!(helm(
+        context,
+        &[
+            "upgrade",
+            "web",
+            &chart("web"),
+            "-n",
+            one,
+            "--set",
+            "greeting=changed",
+            "--set",
+            &format!("dbPassword={PASSWORD}"),
+            "--set",
+            &format!("note={PASSWORD}"),
+        ]
+    ));
     // The API server refuses the ConfigMap: Helm records the release as failed.
-    assert!(!helm(&["install", "broken", &chart("broken"), "-n", one]));
+    assert!(!helm(
+        context,
+        &["install", "broken", &chart("broken"), "-n", one]
+    ));
 
     core.activate(context).await;
     listing(core, context, namespaces).await;
@@ -306,13 +324,21 @@ async fn up_71_72_helm_reads() {
 #[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
 async fn up_72_no_helm_installed() {
     if std::env::var_os(NO_HELM_CHILD).is_none() {
-        let status = Process::new(std::env::current_exe().unwrap())
+        let output = Process::new(std::env::current_exe().unwrap())
             .args(["--exact", "up_72_no_helm_installed", "--include-ignored"])
             .env(NO_HELM_CHILD, "1")
             .env("PATH", "/nonexistent")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "the child without PATH failed");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the child without PATH failed: {report}"
+        );
+        assert!(
+            report.contains("1 passed"),
+            "the child ran no test: {report}"
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();
