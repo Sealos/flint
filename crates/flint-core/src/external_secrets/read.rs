@@ -54,6 +54,8 @@ pub enum KindRead<T> {
     Unreadable(ReadGap),
 }
 
+// A derive would require `T: Default`, which the object types are not.
+#[allow(clippy::derivable_impls)]
 impl<T> Default for KindRead<T> {
     fn default() -> Self {
         KindRead::NotServed
