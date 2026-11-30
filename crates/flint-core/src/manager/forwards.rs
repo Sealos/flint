@@ -7,7 +7,8 @@
 //! A proxy change is the one move from a connection to another: each forward is held, keeping
 //! its local port, until its cluster is back on the new setting. It is then bound to the new
 //! connection only if that is the same definition on the same server, unchanged meanwhile, and
-//! the gate lets it run on its new route as for a new forward; otherwise it ends, saying why.
+//! the gate lets it run on its new route as for a new forward; otherwise it ends, saying why. A
+//! cluster kept watching but not selected has its slot connect again for it, in the background.
 
 // module-tests: ../../../flint-e2e/tests/port_forward_keep.rs
 
@@ -21,7 +22,7 @@ use super::ClusterManager;
 use super::proxy_change::Outcome;
 use crate::ClusterId;
 use crate::credential::CredentialId;
-use crate::handle::{AdmittedMember, ForwardReconnect};
+use crate::handle::{AdmittedMember, ConnectionState, ForwardReconnect};
 use crate::keep_watching::KeepWatching;
 use crate::port_forward::{
     DialError, ForwardBinding, ForwardFailure, ForwardFailureKind, ForwardGrant, ForwardState,
@@ -454,6 +455,42 @@ impl ClusterManager {
         Some(Ok((pin, credential.id())))
     }
 
+    /// The clusters kept watching but neither selected nor in the running set whose slot a
+    /// forward held by a proxy change waits for: back on the new setting with no connection of
+    /// its own, as only the selection and the set's members connect after a load. Its kept feed
+    /// reads only, so the slot connects again for the forward, in the background: a plugin runs
+    /// only under the cluster's background sign-in consent ([`Self::forward_waits_on`]).
+    fn kept_slots_to_reconnect(&self) -> Vec<ClusterId> {
+        let mut clusters: Vec<ClusterId> = self
+            .forwards
+            .live
+            .values()
+            .filter(|live| live.rebinding.is_some() && !live.in_set && !live.ended.is_closed())
+            .map(|live| live.cluster.clone())
+            .filter(|cluster| {
+                self.active.as_deref() != Some(cluster.as_str())
+                    && !self.members.contains_key(cluster)
+                    && !self.held(cluster)
+                    && self.keep_watching(cluster)
+                    && self.cluster(cluster).is_some_and(|slot| {
+                        matches!(slot.state, ConnectionState::Disconnected)
+                            && slot.write_credential.is_none()
+                    })
+            })
+            .collect();
+        clusters.sort();
+        clusters.dedup();
+        clusters
+    }
+
+    /// Whether a forward held by a proxy change waits for `cluster`'s slot to connect again.
+    pub(super) fn forward_waits_on(&self, cluster: &str) -> bool {
+        self.forwards
+            .live
+            .values()
+            .any(|live| live.rebinding.is_some() && live.cluster == cluster)
+    }
+
     /// Why a forward held by a proxy change ends once nothing keeps its cluster running.
     fn no_longer_kept(&self, cluster: &str) -> ForwardFailure {
         let why = match self.keep_status(cluster) {
@@ -496,6 +533,9 @@ impl ClusterManager {
         }
         if self.forwards.live.is_empty() {
             return;
+        }
+        for cluster in self.kept_slots_to_reconnect() {
+            self.ensure_connected(&cluster);
         }
         let mut over = Vec::new();
         let mut now_kept = Vec::new();

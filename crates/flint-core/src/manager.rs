@@ -2776,11 +2776,14 @@ impl ClusterManager {
         self.next_attempt += 1;
         // A member in the background signs in once if the person just asked for it from the set
         // view. Otherwise it signs in under its keep-watching consent, if it has one, and never
-        // with a prompt.
+        // with a prompt. So does a watched cluster's slot connecting again for a forward a proxy
+        // change held.
         let once = self.take_member_sign_in(id, role, attempt);
-        let consent = (once.is_none() && role == Role::Background && self.members.contains_key(id))
-            .then(|| self.member_consent(id))
-            .flatten();
+        let consent = (once.is_none()
+            && role == Role::Background
+            && (self.members.contains_key(id) || self.forward_waits_on(id)))
+        .then(|| self.member_consent(id))
+        .flatten();
         let access = match (once, consent) {
             (Some(once), _) => once,
             (None, Some(consent)) => self.member_access(id, attempt, consent),
