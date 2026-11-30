@@ -10,7 +10,9 @@ use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
 use crate::ui::registry;
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, serve_pods};
+#[cfg(feature = "automation")]
+use crate::ui::support_tests::serve_pods;
+use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
 use crate::ui::view_state::{AppState, HomeCardState, HomeRowState, Main};
 
 fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
@@ -490,6 +492,7 @@ async fn a_pick_after_a_problem_click_wins(cx: &mut TestAppContext) {
 
 // A click on the active cluster's problem, while an earlier click's activation is still out,
 // opens at once and is not moved away by that activation.
+#[cfg(feature = "automation")]
 #[gpui_kit::test]
 async fn a_click_on_the_active_cluster_wins_over_an_activation_still_out(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
