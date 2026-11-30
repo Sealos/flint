@@ -20,6 +20,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
@@ -2465,12 +2466,20 @@ impl Workspace {
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("RESOURCES", px(0.), theme))
             .child(
-                div()
+                // The scrollbar has a column of its own: clear of the rows, and of the resize
+                // handle's band at the pane's edge.
+                h_flex()
                     .flex_1()
                     .min_h_0()
-                    .relative()
-                    .child(self.nav.clone())
-                    .child(self.nav.read(cx).scrollbar()),
+                    .child(div().flex_1().min_w_0().h_full().child(self.nav.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(Scrollbar::width())
+                            .h_full()
+                            .relative()
+                            .child(self.nav.read(cx).scrollbar()),
+                    ),
             )
             .child(pane_handle(
                 "nav-edge",

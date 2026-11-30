@@ -163,7 +163,7 @@ pub struct NavPanel {
 impl EventEmitter<NavEvent> for NavPanel {}
 
 impl NavPanel {
-    /// The scrollbar over the list, to be laid over the panel's own box.
+    /// The list's scrollbar, to fill a column beside the panel.
     pub fn scrollbar(&self) -> impl IntoElement {
         div().absolute().inset_0().child(
             Scrollbar::vertical(&self.scroll)
