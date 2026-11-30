@@ -234,6 +234,9 @@ pub struct Dock {
     /// The tab bar's width when last painted: when it changes, the active tab is brought into
     /// view again.
     strip_width: Rc<Cell<f32>>,
+    /// The width of the buttons that end the tab bar, as last painted: the strip leaves room for
+    /// them. 0 until painted.
+    bar_buttons: Rc<Cell<f32>>,
     /// The tab bar's bounds when last painted: where the tab list opens.
     bar: Rc<Cell<Bounds<Pixels>>>,
     /// The open tab list, until it is dismissed.
@@ -256,6 +259,9 @@ struct Strip {
     reveal: Option<usize>,
     /// How many tabs there are, as of the last render.
     tabs: usize,
+    /// The tabs' widths together, as last measured: when they change (a chip grew) the active
+    /// tab is brought into view again.
+    widths: f32,
     fit: StripFit,
 }
 
@@ -272,6 +278,7 @@ impl Dock {
             strip_state: Rc::default(),
             strip_wheel: Cell::new(0.),
             strip_width: Rc::default(),
+            bar_buttons: Rc::default(),
             bar: Rc::default(),
             tab_menu: None,
             contexts: None,
@@ -414,12 +421,18 @@ impl Dock {
     /// The sessions closing the dock would end: its shells and following log tabs still at
     /// work, shown or not ([`dock_model::ends_a_session`]).
     pub fn live_sessions(&self, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|_| true, cx)
+        self.live_sessions_where(|_| true, false, cx)
     }
 
     /// [`Self::live_sessions`] of the tabs on `context`.
     pub fn live_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|tab| tab.cluster.context == context, cx)
+        self.live_sessions_where(|tab| tab.cluster.context == context, false, cx)
+    }
+
+    /// [`Self::live_sessions_on`] and the Previous Logs still loading from `context`: all that
+    /// a disconnect would cut off, which is what the sidebar's badge counts.
+    pub fn open_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
+        self.live_sessions_where(|tab| tab.cluster.context == context, true, cx)
     }
 
     /// How many port forwards on `context` have not ended.
@@ -443,7 +456,14 @@ impl Dock {
         cx.notify();
     }
 
-    fn live_sessions_where(&self, of: impl Fn(&Tab) -> bool, cx: &App) -> LiveSessions {
+    /// `loading_previous` counts a Previous Logs tab that has not finished reading: it ends on
+    /// its own, so closing a window over it asks nothing, but a disconnect cuts it off.
+    fn live_sessions_where(
+        &self,
+        of: impl Fn(&Tab) -> bool,
+        loading_previous: bool,
+        cx: &App,
+    ) -> LiveSessions {
         let mut live = LiveSessions::default();
         for t in self.tabs.iter().filter(|t| of(t)) {
             let item = t.tab.item(cx);
@@ -456,7 +476,7 @@ impl Dock {
                 | TabKey::Forwards(_)
                 | TabKey::Helm(_) => continue,
             };
-            if dock_model::ends_a_session(item.tab_status(), reads_to_end) {
+            if dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous) {
                 *count += 1;
             }
         }
@@ -1222,6 +1242,14 @@ impl Dock {
     }
 }
 
+/// The room the buttons ending the tab bar take: as measured, else [`dock_model::BAR_BUTTONS`].
+fn trailing(measured: &Cell<f32>) -> f32 {
+    match measured.get() {
+        width if width > 0. => width,
+        _ => dock_model::BAR_BUTTONS,
+    }
+}
+
 impl Render for Dock {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_shown_log(cx);
@@ -1271,10 +1299,14 @@ impl Render for Dock {
         // The next frame draws the strip as wide as they are.
         let watch_width = {
             let watch = self.strip_width.clone();
+            let buttons = self.bar_buttons.clone();
             let bar = self.bar.clone();
             let state = self.strip_state.clone();
             let strip = self.strip.clone();
             let dock = cx.weak_entity();
+            // What this frame lays the strip out with: the offset set below matches it, so no
+            // tab is drawn cut for a frame while the new fit takes its width.
+            let drawn = fit;
             canvas(
                 move |bounds, _, cx| {
                     bar.set(bounds);
@@ -1290,18 +1322,37 @@ impl Render for Dock {
                         .collect();
                     // Not measured yet (a tab was just added): fitted when it is.
                     let measured = widths.len() == now_state.tabs;
+                    if measured {
+                        let total: f32 = widths.iter().sum();
+                        if (total - now_state.widths).abs() > 0.5 {
+                            // The tabs grew or shrank: the active one may now lie out of view.
+                            now_state.reveal = now_state.reveal.or(now_state.active);
+                            now_state.widths = total;
+                        }
+                    }
                     let mut redraw = now_state != state.get() || !measured;
                     if measured {
-                        let fit =
-                            dock_model::strip_fit(&widths, now_state.first, now, now_state.reveal);
-                        now_state.reveal = None;
+                        let fit = dock_model::strip_fit(
+                            &widths,
+                            now_state.first,
+                            now,
+                            trailing(&buttons),
+                            now_state.reveal,
+                        );
+                        // The request stays until the tab is wholly in view of this fit.
+                        let in_view = now_state.reveal.is_none_or(|tab| {
+                            fit.width.is_none() || (fit.first..fit.first + fit.shown).contains(&tab)
+                        });
+                        if in_view {
+                            now_state.reveal = None;
+                        }
                         now_state.first = fit.first;
                         redraw |= fit != state.get().fit;
                         now_state.fit = fit;
                         let left = |ix: usize| {
                             strip.bounds_for_item(ix).map_or(Pixels::ZERO, |b| b.left())
                         };
-                        strip.set_offset(point(left(0) - left(fit.first), Pixels::ZERO));
+                        strip.set_offset(point(left(0) - left(drawn.first), Pixels::ZERO));
                     }
                     state.set(now_state);
                     if redraw {
@@ -1363,6 +1414,17 @@ impl Render for Dock {
                     h_flex()
                         .px_1()
                         .flex_none()
+                        .relative()
+                        // Measures the buttons, so the strip leaves them their real room.
+                        .child({
+                            let buttons = self.bar_buttons.clone();
+                            canvas(
+                                move |bounds, _, _| buttons.set(f32::from(bounds.size.width)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full()
+                        })
                         .child(self.render_tab_list())
                         .child(self.render_hide()),
                 ),

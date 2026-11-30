@@ -579,7 +579,7 @@ impl Workspace {
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
         super::dock_model::live_badge(
-            dock.live_sessions_on(cluster, cx),
+            dock.open_sessions_on(cluster, cx),
             dock.live_forwards_on(cluster, cx),
         )
     }

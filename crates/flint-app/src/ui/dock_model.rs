@@ -68,7 +68,7 @@ pub const STRIP_CONTROLS: f32 = 2. * STRIP_EDGE + STRIP_COUNT;
 pub const STRIP_EDGE: f32 = 16.;
 /// The width of the hidden-tabs button.
 pub const STRIP_COUNT: f32 = 52.;
-/// The width of the buttons that end the tab bar (the tab list and hide).
+/// The width of the buttons that end the tab bar (the tab list and hide), until it is measured.
 pub const BAR_BUTTONS: f32 = 64.;
 /// Pixels of wheel or trackpad travel that move the strip by one tab.
 pub const STRIP_STEP: f32 = 24.;
@@ -102,17 +102,23 @@ impl StripFit {
 }
 
 /// Fits the tabs, whose widths are `widths`, in a bar `bar` wide: all of them when they fit,
-/// else whole tabs from `first` in what the bar leaves beside its buttons and the hidden-tabs
-/// count. `reveal` is a tab to bring into view. The first tab moves back so that no room at the
-/// end stays empty while tabs are hidden before.
-pub fn strip_fit(widths: &[f32], first: usize, bar: f32, reveal: Option<usize>) -> StripFit {
+/// else whole tabs from `first` in what the bar leaves beside its buttons (`buttons` wide) and
+/// the hidden-tabs count. `reveal` is a tab to bring into view. The first tab moves back so
+/// that no room at the end stays empty while tabs are hidden before.
+pub fn strip_fit(
+    widths: &[f32],
+    first: usize,
+    bar: f32,
+    buttons: f32,
+    reveal: Option<usize>,
+) -> StripFit {
     const SLACK: f32 = 0.5;
     let total = widths.len();
     if total == 0 {
         return StripFit::default();
     }
     let span = |from: usize, to: usize| widths[from..to].iter().sum::<f32>();
-    let room = (bar - BAR_BUTTONS).max(0.);
+    let room = (bar - buttons).max(0.);
     if span(0, total) <= room + SLACK {
         return StripFit {
             first: 0,
@@ -204,6 +210,14 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
     if total == 0 {
         return None;
     }
+    let ends = match (live.is_empty(), forwards) {
+        (_, 0) => "Disconnecting ends them.",
+        (true, _) => "They stay only while the cluster is kept watching.",
+        (false, _) => {
+            "Disconnecting ends the shells and log streams; port forwards stay only \
+                       while the cluster is kept watching."
+        }
+    };
     let forwards = match forwards {
         0 => None,
         1 => Some("1 port forward".to_owned()),
@@ -216,7 +230,7 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
     };
     Some(LiveBadge {
         label: format!("{total} live"),
-        tip: format!("{named} open on this cluster. Disconnecting ends them."),
+        tip: format!("{named} open on this cluster. {ends}"),
     })
 }
 
@@ -709,7 +723,9 @@ mod tests {
     // brings a tab into view on request.
     #[test]
     fn the_strip_fits_whole_tabs() {
-        use super::{BAR_BUTTONS, STRIP_CONTROLS, strip_fit};
+        use super::{BAR_BUTTONS, STRIP_CONTROLS, strip_fit as fit_in};
+        let strip_fit =
+            |widths: &[f32], first, bar, reveal| fit_in(widths, first, bar, BAR_BUTTONS, reveal);
         let widths = [100.; 8];
         // Everything fits: no controls, no width.
         let all = strip_fit(&widths, 0, 800. + BAR_BUTTONS, None);
@@ -742,6 +758,9 @@ mod tests {
         assert_eq!((fit.first, fit.shown, fit.width), (0, 1, Some(300.)));
         // No tabs, no fit.
         assert_eq!(strip_fit(&[], 3, 500., Some(1)).shown, 0);
+        // The buttons that end the bar take the room they measure, not a fixed one.
+        let wide = fit_in(&widths, 0, bar, BAR_BUTTONS + 100., None);
+        assert_eq!((wide.shown, wide.width), (3, Some(300.)));
     }
 
     // covers #270: the hidden-tabs tip says how many and on which side.
@@ -773,8 +792,12 @@ mod tests {
             tip.starts_with("1 shell and 2 log streams, 1 port forward open"),
             "{tip}"
         );
+        assert!(tip.contains("port forwards stay only while"), "{tip}");
         let LiveBadge { label, tip } = live_badge(LiveSessions::default(), 3).unwrap();
         assert_eq!(label, "3 live");
         assert!(tip.starts_with("3 port forwards open"), "{tip}");
+        assert!(!tip.contains("Disconnecting ends"), "{tip}");
+        let LiveBadge { tip, .. } = live_badge(LiveSessions { shells: 1, logs: 0 }, 0).unwrap();
+        assert!(tip.ends_with("Disconnecting ends them."), "{tip}");
     }
 }

@@ -239,6 +239,12 @@ pub fn hide_server_values(text: &str) -> String {
     redact_quoted(&hide_bearer_values(&redact_credentials(text).text))
 }
 
+/// An error text from a server or a connection, whole, with credentials and bearer values
+/// hidden and the rest kept, quoted names included, so an RBAC message stays readable.
+pub fn hide_server_credentials(text: &str) -> String {
+    hide_bearer_values(&redact_credentials(text).text)
+}
+
 /// Stands for a value hidden after `Bearer`.
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
 

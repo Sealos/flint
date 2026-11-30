@@ -701,7 +701,7 @@ impl TerminalView {
     /// What a failed shell said, in full: the core's own text, which the tab shows in pieces.
     pub(super) fn error_text(&self) -> Option<String> {
         match &self.snapshot.state {
-            flint_core::ExecState::Failed(failure) => Some(failure.message.trim().to_owned()),
+            flint_core::ExecState::Failed(failure) => Some(terminal_model::failure_said(failure)),
             _ => None,
         }
     }
@@ -792,7 +792,10 @@ impl TerminalView {
                         h_flex()
                             .gap_1()
                             .child(super::theme::copy_error_button("terminal-copy-error"))
-                            .child(restart()),
+                            // A shell refused for want of permission fails the same way again.
+                            .when(!terminal_model::restart_is_pointless(failure), |el| {
+                                el.child(restart())
+                            }),
                     )
                     .test_support()
                     .into_any_element(),

@@ -1223,6 +1223,54 @@ async fn a_failed_shell_copies_its_error(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
         Some(said)
     );
+    // A permission refusal fails the same way again: Copy error stays, Restart shell goes.
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("terminal-restart").is_none());
+    })
+    .unwrap();
+}
+
+// covers #271: a shell that failed on its connection or the upgrade copies its error too, with
+// credentials in the text hidden, in what is copied and in what the tab shows.
+#[gpui_kit::test]
+async fn a_failed_shells_copy_hides_credentials(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (_id, mut fake) = open_shell(cx, window, &dock);
+    for (kind, said) in [
+        (
+            flint_core::ExecFailureKind::Connection,
+            "the exec connection broke: reset by https://10.0.0.1:6443/x?token=s3cr3tvalue99&a=1 \
+             Authorization: Bearer abcdefghijklmnop0123",
+        ),
+        (
+            flint_core::ExecFailureKind::Upgrade,
+            "failed to switch protocol: 400 Bad Request at https://p.example/x?access_token=\
+             s3cr3tvalue99 Bearer abcdefghijklmnop0123",
+        ),
+    ] {
+        fake.set_state(ExecState::Failed(flint_core::ExecFailure::new(kind, said)));
+        draw(cx, window);
+        draw(cx, window);
+        let shown = dock.read_with(cx, |d, cx| d.shown_error(cx)).unwrap();
+        assert!(!shown.contains("s3cr3tvalue99"), "{shown}");
+        assert!(!shown.contains("abcdefghijklmnop0123"), "{shown}");
+        assert!(shown.contains("https://"), "{shown}");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+        cx.update_window(window, |_, window, cx| {
+            window.click("terminal-copy-error", cx)
+        })
+        .unwrap();
+        draw(cx, window);
+        let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+        assert_eq!(copied, shown);
+        assert!(!copied.contains("s3cr3tvalue99"), "{copied}");
+        assert!(!copied.contains("abcdefghijklmnop0123"), "{copied}");
+        // Not a permission refusal: starting again can work.
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("terminal-restart").is_some());
+        })
+        .unwrap();
+    }
 }
 
 // covers #271: a failed log tab offers Copy error, which copies the error as it ended with,
@@ -1274,4 +1322,126 @@ async fn a_failed_log_tab_copies_its_error(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
         Some(said)
     );
+}
+
+// covers #270: a Previous Logs tab still reading counts toward a cluster's badge, which a
+// disconnect would cut off, though closing the window over it asks nothing.
+#[gpui_kit::test]
+async fn the_badge_counts_previous_logs_still_loading(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, dock) = open_dock(cx);
+    let request = LogRequest {
+        previous: true,
+        ..log_request()
+    };
+    let key = request.clone();
+    cx.update_window(window, |_, window, cx| {
+        dock.update(cx, |dock, cx| {
+            dock.open(
+                TabKey::Logs(key.clone()),
+                TabCluster::new("test", None),
+                |window, cx| {
+                    DockTab::Logs(cx.new(|cx| LogView::new(core, request.clone(), window, cx)))
+                },
+                window,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    draw(cx, window);
+    let id = dock.read_with(cx, |d, _| d.active_id()).unwrap();
+    let DockTab::Logs(view) = dock.read_with(cx, |d, _| d.tab(id).cloned()).unwrap() else {
+        panic!("a log tab")
+    };
+    view.update(cx, |view, cx| {
+        view.stop_streaming();
+        let snapshot = flint_core::LogSnapshot {
+            state: flint_core::LogState::Streaming,
+            ..(**view.snapshot()).clone()
+        };
+        view.set_snapshot(std::sync::Arc::new(snapshot), cx);
+    });
+    let (closing, badge) = dock.read_with(cx, |d, cx| {
+        (
+            d.live_sessions_on("test", cx),
+            d.open_sessions_on("test", cx),
+        )
+    });
+    assert_eq!(closing.logs, 0, "it ends on its own");
+    assert_eq!(badge.logs, 1, "a disconnect would cut it off");
+}
+
+// covers #270: when the strip moves, the frame that draws the change shows no cut tab: the
+// offset changes with the strip's width, not a frame before it.
+#[gpui_kit::test]
+async fn the_strip_shows_no_cut_tab_on_the_frame_it_moves(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let mut tabs = Vec::new();
+    let mut fakes = Vec::new();
+    for n in 1..=9 {
+        let (id, fake) = open_shell_in(cx, window, &dock, &format!("web-{n}"));
+        draw(cx, window);
+        tabs.push(id);
+        fakes.push(fake);
+    }
+    draw(cx, window);
+    draw(cx, window);
+    let one_frame = |cx: &mut TestAppContext, what: &str| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        for &id in &tabs {
+            assert_ne!(tab_place(cx, window, id), "cut", "{what}: tab {id}");
+        }
+        cx.run_until_parked();
+    };
+    // Narrower and wider: the width of the strip follows the fit one frame late.
+    for width in [640., 1100., 700., 900.] {
+        cx.simulate_window_resize(window, size(px(width), px(400.)));
+        one_frame(cx, &format!("first frame at {width} wide"));
+        one_frame(cx, &format!("second frame at {width} wide"));
+    }
+    // A scroll step moves the first tab shown.
+    for step in [200., 1000., -300., -2000.] {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "dock-tabs",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-step), px(0.))),
+                cx,
+            )
+        })
+        .unwrap();
+        one_frame(cx, &format!("first frame after scrolling {step}"));
+        one_frame(cx, &format!("second frame after scrolling {step}"));
+    }
+}
+
+// covers #270: a reveal request outlives a layout that measured the tabs before they changed:
+// the active tab is in view once the tabs stop changing.
+#[gpui_kit::test]
+async fn a_reveal_waits_for_the_tabs_to_settle(cx: &mut TestAppContext) {
+    const ONE: &str = "gke_p1_z_core";
+    let (window, dock) = open_dock(cx);
+    dock.update(cx, |d, cx| d.set_contexts(vec![ONE.into()], cx));
+    let mut last = 0;
+    let mut fakes = Vec::new();
+    for n in 1..=10 {
+        let (id, fake) = open_shell_on(cx, window, &dock, ONE, &format!("web-{n}"));
+        last = id;
+        fakes.push(fake);
+    }
+    draw(cx, window);
+    draw(cx, window);
+    for contexts in [
+        vec![ONE.into(), "gke_p2_z_core".into()],
+        vec![ONE.into()],
+        vec![ONE.into(), "gke_p3_z_core".into()],
+    ] {
+        dock.update(cx, |d, cx| d.set_contexts(contexts, cx));
+        draw(cx, window);
+        draw(cx, window);
+        draw(cx, window);
+        assert!(tab_in_view(cx, window, last));
+    }
 }

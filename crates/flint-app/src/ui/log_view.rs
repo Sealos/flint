@@ -1066,7 +1066,9 @@ impl LogView {
     /// state word it in plain, and this is all of it.
     pub(super) fn error_text(&self) -> Option<String> {
         match &self.snapshot.state {
-            LogState::Ended { error, .. } => error.clone(),
+            LogState::Ended { error, .. } => error
+                .as_deref()
+                .map(flint_core::redact::hide_server_credentials),
             _ => None,
         }
     }
