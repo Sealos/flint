@@ -13,8 +13,8 @@ use super::super::registry::{
     ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
     NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
-    ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
+    ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -108,6 +108,11 @@ impl LogView {
             })
             .bind::<SetLogRange>(|view, action, _, cx| {
                 if let Ok(range) = Self::check_range(action) {
+                    view.set_range(range, cx);
+                }
+            })
+            .bind::<SetLogSince>(|view, action, _, cx| {
+                if let Ok(range) = Self::check_since(action) {
                     view.set_range(range, cx);
                 }
             })
@@ -381,6 +386,18 @@ impl LogView {
         } else {
             reject("tail and last_seconds are above zero")
         }
+    }
+
+    /// [`SetLogSince`] takes a time such as `2024-05-01T12:00:00Z`.
+    pub(in crate::ui) fn check_since(action: &SetLogSince) -> Result<LogRange, ActionError> {
+        action
+            .since
+            .trim()
+            .parse()
+            .map(LogRange::Since)
+            .map_err(|_| {
+                ActionError::rejected::<SetLogSince>("since is a time like 2024-05-01T12:00:00Z")
+            })
     }
 
     /// [`ChooseLogRange`] names one of the range menu's choices.

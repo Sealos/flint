@@ -3152,7 +3152,11 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
                 "web-2",
                 LogState::Ended {
                     hop: Default::default(),
-                    error: Some("Forbidden: pods \"web-2\" is forbidden".into()),
+                    error: Some(
+                        "Forbidden: pods \"web-2\" is forbidden\nAuthorization: Bearer \
+                         abcdefghijklmnop0123456789"
+                            .into(),
+                    ),
                     pod_deleted: false,
                 },
             ),
@@ -3185,6 +3189,9 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
         entries,
         [
             "web-2/app · Failed · You don't have permission to read this pod's logs.",
+            // What the server said, on one line and without the credential it carried.
+            "Forbidden: pods \"web-2\" is forbidden Authorization: Bearer [REDACTED:authorization]",
+            "Retry web-2/app",
             "web-3/app · Container hasn't started: ImagePullBackOff",
             "web-1/app · Streaming",
             // The separator, then what the containers without a stream wait for.
@@ -3387,10 +3394,25 @@ fn on_fake_api(
     AnyWindowHandle,
     Entity<LogView>,
 ) {
+    on_fake_api_with(cx, subject, |_| {})
+}
+
+/// [`on_fake_api`], with `setup` run on the server before the session opens.
+fn on_fake_api_with(
+    cx: &mut TestAppContext,
+    subject: LogSubject,
+    setup: impl FnOnce(&flint_e2e::fake_api::FakeApiServer),
+) -> (
+    flint_e2e::fake_api::FakeApiServer,
+    tempfile::TempDir,
+    AnyWindowHandle,
+    Entity<LogView>,
+) {
     use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Options};
     let server = FakeApiServer::start_blocking(Options::default()).unwrap();
     server.add_pod(FakePod::new("demo", "talker", &["app"]).label("app", "talker"));
     server.append_log(&ContainerLog::new("demo", "talker"), "hello\n");
+    setup(&server);
     let dir = tempfile::tempdir().unwrap();
     let kubeconfig = dir.path().join("kubeconfig");
     server.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
@@ -3475,6 +3497,134 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
         q.since_seconds == Some(300) && q.container.as_deref() == Some("app")
     })
     .await;
+}
+
+// covers #268: Retry reads the failed pod's stream again and no other: the API server gets one
+// more log request for that pod, none for the one still reading, and a stream that is not failed
+// ignores it.
+#[gpui_kit::test]
+async fn retry_reads_only_the_failed_pods_stream_again(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Gvr};
+    let workload = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let (server, _dir, _window, view) = on_fake_api_with(cx, workload, |server| {
+        server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", "refused"), "late\n");
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::new("", "v1", "pods"))
+                .named("refused")
+                .subresource("log")
+                .times(1),
+        );
+    });
+    let asked = |pod: &str| {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains(&format!("/pods/{pod}/log")))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
+    let streams = view.read_with(cx, |v, _| v.session.peek().pods.clone().unwrap());
+    let uid = |pod: &str| {
+        streams
+            .streams
+            .iter()
+            .find(|s| s.source.pod() == pod)
+            .unwrap()
+            .uid
+            .clone()
+    };
+    let (talker_before, refused_before) = (asked("talker"), asked("refused"));
+    assert!(talker_before >= 1 && refused_before >= 1);
+
+    // The pod still reading, and a recreated one under the failed pod's name: nothing opens.
+    view.read_with(cx, |v, _| {
+        v.retry_stream("talker", &uid("talker"), "app");
+        v.retry_stream("refused", "another-uid", "app");
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        (asked("talker"), asked("refused")),
+        (talker_before, refused_before)
+    );
+
+    view.read_with(cx, |v, _| v.retry_stream("refused", &uid("refused"), "app"));
+    until_pods(cx, &view, |p| p.failed() == 0 && p.live() == 2).await;
+    assert_eq!(asked("refused"), refused_before + 1);
+    assert_eq!(asked("talker"), talker_before, "the other stream stayed");
+}
+
+/// Waits, in real time, until the tab's session has published a pod set that passes `pred`: a
+/// session on the fake API server answers on the core's threads, not on the test clock.
+async fn until_pods(
+    cx: &mut TestAppContext,
+    view: &Entity<LogView>,
+    pred: impl Fn(&flint_core::PodSetStatus) -> bool,
+) {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let pods = view.read_with(cx, |v, _| v.session.peek().pods.clone());
+        if pods.as_deref().is_some_and(&pred) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pods never matched: {pods:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// covers #265: the palette's Read Logs Since a Time… takes a time and reopens the stream from it;
+// something that is not a time is refused.
+#[gpui_kit::test]
+async fn reading_logs_since_a_time_reopens_the_stream_from_it(cx: &mut TestAppContext) {
+    use crate::ui::registry::SetLogSince;
+    let spec = registry::find("logs::SetLogSince").expect("registered");
+    assert_eq!(spec.visibility, registry::Visibility::Palette);
+    assert!(spec.args[0].required);
+    assert!(
+        LogView::check_since(&SetLogSince {
+            since: "yesterday".into()
+        })
+        .is_err()
+    );
+    let pod = LogSubject::Pod(LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: Some("app".into()),
+    });
+    let (server, _dir, window, view) = on_fake_api(cx, pod);
+    run(
+        cx,
+        window,
+        "logs::SetLogSince",
+        serde_json::json!({"since": "2024-05-01T12:00:00Z"}),
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.range_text(), "Since 2024-05-01 12:00 UTC");
+    });
+    let deadline = std::time::Instant::now() + WAIT;
+    while !server
+        .log_requests()
+        .iter()
+        .any(|r| r.query.contains("sinceTime=2024-05-01T12"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream from the time: never asked for"
+        );
+        cx.background_executor
+            .timer(Duration::from_millis(20))
+            .await;
+        cx.run_until_parked();
+    }
 }
 
 /// The texts a window drew, for the headline checks below.

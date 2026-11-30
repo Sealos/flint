@@ -1219,9 +1219,31 @@ pub struct StreamRow {
     /// The stream's state in words: `Streaming`, `Failed · You don't have permission …`.
     pub state: String,
     pub tone: Tone,
+    /// What the server said when the stream failed, with credentials hidden: the row's state
+    /// says what it means, this says what it was. `Some` only for a failed stream, which Retry
+    /// can read again.
+    pub error: Option<String>,
 }
 
 impl StreamRow {
+    /// The most of the error the list shows; the stream's tab banner has all of it.
+    const ERROR_SHOWN: usize = 200;
+
+    /// The error as the list shows it: one line, cut short.
+    pub fn error_shown(&self) -> Option<String> {
+        let error = self.error.as_deref()?;
+        let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(match line.char_indices().nth(Self::ERROR_SHOWN) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line,
+        })
+    }
+
+    /// What the list's Retry entry for this row says.
+    pub fn retry_label(&self) -> String {
+        format!("Retry {}", self.label)
+    }
+
     /// The entry the list shows: the stream, then its state.
     pub fn entry(&self) -> String {
         format!("{} · {}", self.label, self.state)
@@ -1261,7 +1283,16 @@ pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
         .into_iter()
         .map(|s| {
             let text = stream_state_text(&s.state);
+            let error = match &s.state {
+                LogState::Ended {
+                    error: Some(error), ..
+                } if s.state.previous_not_available().is_none() => {
+                    Some(flint_core::redact::hide_server_credentials(error))
+                }
+                _ => None,
+            };
             StreamRow {
+                error,
                 pod: s.source.pod().to_owned(),
                 uid: s.uid.clone(),
                 container: s.source.container().to_owned(),

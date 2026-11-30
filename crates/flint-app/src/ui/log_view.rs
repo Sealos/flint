@@ -59,9 +59,9 @@ use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
 use super::notice::notice;
 use super::registry::{
-    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs, SaveLines,
-    SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly,
-    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
+    RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
+    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -799,6 +799,12 @@ impl LogView {
                 .iter()
                 .any(|s| s.source.pod() == pod && s.uid == uid)
         })
+    }
+
+    /// Reads the stream of `pod`'s `container` again if it failed, and no other: the workload
+    /// session's own streams, so on the connection this tab opened on.
+    pub(in crate::ui) fn retry_stream(&self, pod: &str, uid: &str, container: &str) {
+        self.session.retry_stream(pod, uid, container);
     }
 
     /// How lines are drawn now.
@@ -1771,18 +1777,36 @@ impl LogView {
             .dropdown_menu(move |menu, window, cx| {
                 menu_record::record(cx, "log-streams", || {
                     rows.iter()
-                        .map(|row| menu_record::Entry::new(row.entry(), true))
+                        .flat_map(|row| {
+                            let retry = row.error.is_some().then(|| row.retry_label());
+                            std::iter::once(row.entry()).chain(retry)
+                        })
+                        .map(|entry| menu_record::Entry::new(entry, true))
                         .collect()
                 });
-                let menu = rows.iter().fold(menu, |menu, row| {
-                    menu.item(PopupMenuItem::new(row.entry()).on_click(registry::on_click(
-                        OpenPodLogs {
-                            pod: row.pod.clone(),
-                            container: row.container.clone(),
-                            uid: Some(row.uid.clone()),
-                        },
-                    )))
-                });
+                // Each row opens that container's logs; a failed one also says what the server
+                // said, and offers to read it again.
+                let menu =
+                    rows.iter().fold(menu, |menu, row| {
+                        let menu = menu.item(PopupMenuItem::new(row.entry()).on_click(
+                            registry::on_click(OpenPodLogs {
+                                pod: row.pod.clone(),
+                                container: row.container.clone(),
+                                uid: Some(row.uid.clone()),
+                            }),
+                        ));
+                        let Some(error) = row.error_shown() else {
+                            return menu;
+                        };
+                        menu.label(error)
+                            .item(PopupMenuItem::new(row.retry_label()).on_click(
+                                registry::on_click(RetryPodStream {
+                                    pod: row.pod.clone(),
+                                    container: row.container.clone(),
+                                    uid: row.uid.clone(),
+                                }),
+                            ))
+                    });
                 let menu = notes
                     .iter()
                     .fold(menu.separator(), |menu, note| menu.label(note.clone()));

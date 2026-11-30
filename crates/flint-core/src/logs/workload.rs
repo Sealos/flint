@@ -136,6 +136,18 @@ struct Entry {
     stream: Stream,
 }
 
+/// A request to read one failed stream again: the pod container as the status listed it, so a
+/// pod recreated under the same name is not mistaken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamRetry {
+    pub pod: String,
+    pub uid: String,
+    pub container: String,
+}
+
+/// Where a session takes [`StreamRetry`] requests from.
+pub(crate) type RetryReceiver = tokio::sync::mpsc::UnboundedReceiver<StreamRetry>;
+
 /// Most outcomes taken from one ready stream in a row.
 const STEP_BATCH: usize = 256;
 
@@ -166,6 +178,8 @@ pub(crate) struct WorkloadFeed {
     status_dirty: bool,
     /// When to check the context next, and the check in flight (see [`PodSource::check`]).
     recheck: Recheck<Result<(), LogError>>,
+    /// Requests to read a failed stream again; `None` once the sender is gone.
+    retries: Option<RetryReceiver>,
 }
 
 impl WorkloadFeed {
@@ -195,6 +209,7 @@ impl WorkloadFeed {
             cursor: 0,
             status_dirty: true,
             recheck: Recheck::new(RECHECK_EVERY),
+            retries: None,
         };
         match &feed.target.pods {
             PodSet::Selector(selector) if selector.trim().is_empty() => {
@@ -556,6 +571,44 @@ impl WorkloadFeed {
 }
 
 impl WorkloadFeed {
+    /// Also reads a failed stream again when `retries` asks for it.
+    pub fn retrying_on(mut self, retries: RetryReceiver) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+
+    /// Reads `retry`'s stream again, if it is still the one listed and it ended on an error:
+    /// only that stream restarts (waiting for a slot at the cap, like any revival).
+    fn retry_stream(&mut self, retry: StreamRetry) {
+        let key = Key {
+            pod: retry.pod,
+            uid: retry.uid,
+            container: retry.container,
+        };
+        let failed = self.streams.iter().any(|e| {
+            e.key == key && matches!(e.stream.state(), LogState::Ended { error: Some(_), .. })
+        });
+        if failed && self.known.get(&key.pod).is_some_and(|p| p.uid == key.uid) {
+            self.admit(key);
+        }
+    }
+
+    /// Takes the retries asked for. Whether any was.
+    fn poll_retries(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut asked = false;
+        while let Some(retries) = &mut self.retries {
+            match retries.poll_recv(cx) {
+                Poll::Ready(Some(retry)) => {
+                    self.retry_stream(retry);
+                    asked = true;
+                }
+                Poll::Ready(None) => self.retries = None,
+                Poll::Pending => break,
+            }
+        }
+        asked
+    }
+
     /// Also checks the context as soon as `route_changes` moves.
     pub fn rechecking_on(mut self, route_changes: tokio::sync::watch::Receiver<u64>) -> Self {
         self.recheck = Recheck::new(RECHECK_EVERY).waking_on(route_changes);
@@ -579,6 +632,10 @@ impl WorkloadFeed {
 
 impl Feed for WorkloadFeed {
     fn poll(&mut self, cx: &mut Context<'_>, out: &mut Output) -> Poll<()> {
+        if self.poll_retries(cx) {
+            self.finish(out);
+            return Poll::Ready(());
+        }
         if let Poll::Ready(error) = self.poll_recheck(cx) {
             if let Some(error) = error {
                 self.release_held(out);
@@ -1054,6 +1111,79 @@ mod tests {
         run.until(|s| s.lines.len() == 1).await;
     }
 
+    // covers #268: a retry reads only the failed stream asked for again; a stream that is not
+    // failed, or is another pod's of the same name, is left alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_reopens_only_that_failed_stream() {
+        let pods = Arc::new(FakePods::default());
+        let logs = Arc::new(FakeLogs::default());
+        let (watch_tx, events) = mpsc::unbounded();
+        pods.watches.lock().unwrap().push_back(events);
+        let (tx, rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
+        let (paused, paused_rx) = watch::channel(false);
+        let (retry, retries) = tokio::sync::mpsc::unbounded_channel();
+        let config = config(1000, 32);
+        let feed = WorkloadFeed::new(
+            logs.clone(),
+            pods.clone(),
+            target(deployment(), None),
+            LogOptions::default(),
+            config,
+        )
+        .retrying_on(retries);
+        tokio::spawn(run(Box::new(feed), config, tx, paused_rx, None));
+        let mut run = Running {
+            rx,
+            _paused: paused,
+            pods,
+            logs: logs.clone(),
+            watch: watch_tx,
+        };
+        logs.fail.lock().unwrap().insert(
+            "web-b/app".into(),
+            LogError::fatal("Forbidden: pods \"web-b\" is forbidden"),
+        );
+        run.logs.fail.lock().unwrap().insert(
+            "web-c/app".into(),
+            LogError::fatal("Forbidden: pods \"web-c\" is forbidden"),
+        );
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+            pod("web-c", "c", &[("app", true)]),
+        ]);
+        run.opened("web-a/app").await;
+        run.until(|s| pods_of(s).failed() == 2).await;
+        let before = run.logs.opened();
+        let ask = |pod: &str, uid: &str, container: &str| {
+            retry
+                .send(StreamRetry {
+                    pod: pod.into(),
+                    uid: uid.into(),
+                    container: container.into(),
+                })
+                .unwrap()
+        };
+
+        // Not failed, or another pod's under the same name: nothing opens.
+        ask("web-a", "a", "app");
+        ask("web-b", "recreated", "app");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(run.logs.opened(), before);
+
+        // web-b, now readable: only it opens again.
+        run.logs.fail.lock().unwrap().remove("web-b/app");
+        ask("web-b", "b", "app");
+        run.opened("web-b/app").await;
+        let s = run
+            .until(|s| pods_of(s).failed() == 1 && pods_of(s).live() == 2)
+            .await;
+        assert_eq!(pods_of(&s).failed(), 1, "web-c stays failed");
+        let after = run.logs.opened();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after.last().map(String::as_str), Some("web-b/app"));
+    }
+
     // covers UP-45
     #[tokio::test(start_paused = true)]
     async fn a_broken_pod_watch_reconnects_and_relists_while_streams_go_on() {
@@ -1325,6 +1455,7 @@ mod tests {
             logs,
             pods.clone(),
             route_rx,
+            tokio::sync::mpsc::unbounded_channel().1,
         );
         tokio::spawn(run(feed, config, tx, paused_rx, None));
         rx.wait_for(|s| s.state == LogState::Streaming)
@@ -1460,6 +1591,7 @@ mod tests {
             logs.clone(),
             pods.clone(),
             tokio::sync::watch::channel(0).1,
+            tokio::sync::mpsc::unbounded_channel().1,
         );
         tokio::spawn(run(feed, config, tx, paused_rx, None));
         rx.wait_for(|s| s.state == LogState::Streaming)
