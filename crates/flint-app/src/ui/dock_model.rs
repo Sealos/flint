@@ -471,14 +471,29 @@ pub fn shown_copy_title(title: &str, copy: u32) -> String {
     copy_title(&shown, copy)
 }
 
-/// What the tab list says of a tab: its title, its cluster and its status.
-pub fn list_label(title: &str, copy: u32, cluster: &str, status: &str) -> String {
-    format!("{} — {cluster} · {status}", shown_copy_title(title, copy))
+/// What the tab list says of a tab: its kind, title, cluster and status.
+pub fn list_label(
+    kind: Option<&str>,
+    title: &str,
+    copy: u32,
+    cluster: &str,
+    status: &str,
+) -> String {
+    let title = kind_title(kind, &shown_copy_title(title, copy));
+    format!("{title} — {cluster} · {status}")
 }
 
-/// What a tab's accessible label and full name say: its title and its cluster.
-pub fn full_title(title: &str, cluster: &TabCluster) -> String {
+/// What a tab's accessible label says: its kind, full title and cluster.
+pub fn full_title(kind: Option<&str>, title: &str, cluster: &TabCluster) -> String {
+    let title = kind_title(kind, title);
     format!("{title} on {}", cluster.context)
+}
+
+fn kind_title(kind: Option<&str>, title: &str) -> String {
+    match kind {
+        Some(kind) => format!("{kind}: {title}"),
+        None => title.to_owned(),
+    }
 }
 
 /// Why a shell ended when its context was re-pointed at another server.
@@ -582,13 +597,13 @@ mod tests {
     // covers UP-42: tabs name their cluster in its short form, and long titles keep both ends.
     #[test]
     fn a_copy_gets_a_number_the_first_does_not() {
-        assert_eq!(copy_title("Shell: web · app", 1), "Shell: web · app");
-        assert_eq!(copy_title("Shell: web · app", 2), "Shell: web · app #2");
+        assert_eq!(copy_title("web · app", 1), "web · app");
+        assert_eq!(copy_title("web · app", 2), "web · app #2");
         assert_eq!(
             copy_title("web · app (previous)", 3),
             "web · app (previous) #3"
         );
-        let long = format!("Shell: {} · app", "w".repeat(80));
+        let long = format!("{} · app", "w".repeat(80));
         let shown = shown_copy_title(&long, 2);
         assert!(shown.ends_with(" · app #2"), "{shown}");
         assert!(shown.chars().count() <= TITLE_CHARS + 3, "{shown}");
@@ -620,28 +635,44 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), 4, "{shown:?}");
-        let label = list_label(&format!("{pod} · app (previous)"), 2, "dev", "Ended");
+        let label = list_label(
+            Some("Logs"),
+            &format!("{pod} · app (previous)"),
+            2,
+            "dev",
+            "Ended",
+        );
         assert!(
-            label.starts_with("ch") && label.contains(" · app (previous) #2 — dev"),
+            label.starts_with("Logs: ch") && label.contains(" · app (previous) #2 — dev"),
             "{label}"
         );
     }
 
     #[test]
     fn titles_and_labels_stay_short() {
-        let long = "Shell: checkout-api-7d9f8b6c5d-x2x9z · istio-proxy";
+        let long = "checkout-api-7d9f8b6c5d-x2x9z · istio-proxy";
         let shown = shown_title(long);
         assert_eq!(shown.chars().count(), TITLE_CHARS);
-        assert!(shown.starts_with("Shell: check"), "{shown}");
+        assert!(shown.starts_with("checkout"), "{shown}");
         assert!(shown.ends_with("istio-proxy"), "{shown}");
         assert_eq!(shown_title("web-1 · app"), "web-1 · app");
         assert_eq!(
-            list_label("Shell: web-1 · app", 1, "kind-dev", TabStatus::Live.word()),
+            list_label(
+                Some("Shell"),
+                "web-1 · app",
+                1,
+                "kind-dev",
+                TabStatus::Live.word()
+            ),
             "Shell: web-1 · app — kind-dev · live"
         );
         assert_eq!(
-            full_title("api (Deployment)", &TabCluster::new("kind-dev", None)),
-            "api (Deployment) on kind-dev"
+            full_title(
+                Some("Logs"),
+                "Deployment/api",
+                &TabCluster::new("kind-dev", None)
+            ),
+            "Logs: Deployment/api on kind-dev"
         );
     }
 

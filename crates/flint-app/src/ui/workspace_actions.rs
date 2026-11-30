@@ -57,8 +57,8 @@ use super::super::registry::{
     SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
     ToggleErrorsOnly, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
     ToggleNamespace, ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
-    ToggleSecretValue, ToggleSources, ToggleTimestamps, ToggleWide, ToggleWrap,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
+    ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -637,6 +637,7 @@ impl Workspace {
             })
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
             .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
+            .when::<ToggleTabErrorDetails>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ReconnectLogs>(|ws, cx| restartable_here(ws, true, cx))
             // Not on a protected cluster: the tab says why, with Unlock… beside it.
             .when::<RestartShell>(|ws, cx| {

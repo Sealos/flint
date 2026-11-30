@@ -367,7 +367,7 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     assert_eq!(s["dock"]["active"], shell);
     let sh = tab(&s, shell);
     assert_eq!(sh["kind"], "shell");
-    assert_eq!(sh["title"], "Shell: web · app");
+    assert_eq!(sh["title"], "web · app");
     assert_eq!(sh["status"], json!({"state": "running", "command": "bash"}));
     assert_eq!(sh["shell"]["screen"], json!(["$"]));
     assert_eq!(sh["shell"]["live"], true);
@@ -390,7 +390,7 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     assert_eq!(
         labels,
         [
-            "web · app — kind-alpha · Streaming",
+            "Logs: web · app — kind-alpha · Streaming",
             "Shell: web · app — kind-alpha · live"
         ]
     );
