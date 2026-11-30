@@ -263,7 +263,7 @@ pub struct ResourceList {
     rows_namespaces: Vec<String>,
     /// The selected object, when the rows drawn exist without it: the filters exclude it.
     hidden_selected: Option<Box<str>>,
-    /// The namespace or text filter changed: the next measurement starts the column widths
+    /// The namespace selection or the narrowing (`only`) changed: the next measurement starts the column widths
     /// over, so they fit the rows now shown. Live updates under the same filters only grow them.
     remeasure: bool,
     /// The last column measurement, reused while only the filter text changes.

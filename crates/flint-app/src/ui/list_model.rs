@@ -1989,6 +1989,48 @@ mod tests {
     }
 
     #[test]
+    fn measured_widths_are_reused_until_snapshot_selection_or_restart_changes() {
+        let snapshot = token_snapshot(flint_core::KindId::new("", "configmaps"), "abcdef");
+        let none: Vec<String> = Vec::new();
+        let calls = std::cell::Cell::new(0);
+        let measure_for = |snapshot: &KindSnapshot, namespaces: &[String]| {
+            let rows = rows_to_measure(snapshot, namespaces);
+            calls.set(calls.get() + 1);
+            measure_columns(snapshot, &rows, 0)
+        };
+        let (first, kept) = measured_widths(None, &snapshot, &none, false, || {
+            measure_for(&snapshot, &none)
+        });
+        assert_eq!(calls.get(), 1);
+        // The same version and selection, as after a filter text edit: no measuring.
+        let (again, kept) = measured_widths(Some(&kept), &snapshot, &none, false, || {
+            measure_for(&snapshot, &none)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(again, first);
+        assert_eq!(
+            first,
+            measure_columns(&snapshot, &rows_to_measure(&snapshot, &none), 0)
+        );
+
+        let mut newer = snapshot.clone();
+        newer.version += 1;
+        measured_widths(Some(&kept), &newer, &none, false, || {
+            measure_for(&newer, &none)
+        });
+        assert_eq!(calls.get(), 2);
+        let other = vec!["a".to_owned()];
+        measured_widths(Some(&kept), &snapshot, &other, false, || {
+            measure_for(&snapshot, &other)
+        });
+        assert_eq!(calls.get(), 3);
+        measured_widths(Some(&kept), &snapshot, &none, true, || {
+            measure_for(&snapshot, &none)
+        });
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
     fn a_masked_column_is_as_wide_whatever_its_value() {
         let secrets = flint_core::KindId::new("", "secrets");
         let short = measure_columns(&token_snapshot(secrets.clone(), "x"), &[0], 0);
