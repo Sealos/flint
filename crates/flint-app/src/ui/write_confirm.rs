@@ -552,6 +552,7 @@ mod tests {
         title: "Delete",
         ok: "Delete",
         deliberate: true,
+        at_replicas: None,
     };
 
     fn target() -> WriteTarget {
