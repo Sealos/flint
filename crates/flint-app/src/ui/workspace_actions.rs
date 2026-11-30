@@ -48,17 +48,17 @@ use super::super::registry::{
     JumpToStart, LeaveSearch, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
     OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
-    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, ReviewYamlEdit,
-    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
-    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
-    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream,
+    ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster,
+    SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine,
+    SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
+    ToggleErrorsOnly, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
+    ToggleNamespace, ToggleNavSection, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
+    ToggleSecretValue, ToggleSources, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -266,6 +266,7 @@ impl Workspace {
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
         .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
                 let height = f32::from(window.viewport_size().height);
@@ -602,6 +603,13 @@ impl Workspace {
                 },
                 |_, a, _| check_pod_logs(a),
             )
+            .add::<RetryPodStream>(
+                |ws, cx| {
+                    ws.shown_workload_logs(cx)
+                        .is_some_and(|(_, tab, _)| ws.sessions_blocked(&tab.cluster, cx).is_none())
+                },
+                |_, a, _| check_pod_stream(a),
+            )
             // The dock's.
             .when::<CloseActiveTab>(|ws, cx| {
                 let dock = ws.dock.read(cx);
@@ -659,6 +667,9 @@ impl Workspace {
             })
             .add::<ChooseLogRange>(view_open!(log), |_, a, _| {
                 LogView::check_range_choice(a).map(|_| ())
+            })
+            .add::<SetLogSince>(view_open!(log), |_, a, _| {
+                LogView::check_since(a).map(|_| ())
             })
             .when::<FocusSearch>(view_open!(log))
             .when::<NextMatch>(view_open!(log, LogView::has_matches))
@@ -1344,6 +1355,73 @@ impl Workspace {
             None => self.shown_server(&tab.cluster, cx),
         };
         self.open_logs_bound(request, member, server, true, window, cx);
+    }
+
+    /// Reads one failed stream of the shown workload tab again, in that tab's own session: so on
+    /// the connection it opened on. Refused when the context changed since that tab opened, or
+    /// the pod listed was replaced by another of the same name. No other stream restarts.
+    fn retry_pod_stream(
+        &mut self,
+        action: &RetryPodStream,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = check_pod_stream(action) {
+            let why = super::super::detail::reason(&e);
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let Some((id, tab, _)) = self.shown_workload_logs(cx) else {
+            self.refuse(
+                refused(Opening::Logs, "the dock shows no workload log tab"),
+                cx,
+            );
+            return;
+        };
+        if let Some(reason) = self.sessions_blocked(&tab.cluster, cx) {
+            self.refuse(refused(Opening::Logs, &reason), cx);
+            return;
+        }
+        let dock = self.dock.read(cx);
+        let (Some(DockTab::Logs(view)), Some((opened_on, repointed))) =
+            (dock.tab(id), dock.tab_cluster(id))
+        else {
+            return;
+        };
+        let (view, opened_on) = (view.clone(), opened_on.clone());
+        if !view.read(cx).can_retry() {
+            self.refuse(
+                refused(
+                    Opening::Logs,
+                    "this log tab's stream has ended: reopen the logs to read it again",
+                ),
+                cx,
+            );
+            return;
+        }
+        if !view.read(cx).reads_pod(&action.pod, &action.uid) {
+            let why = format!(
+                "{} is no longer the pod listed: it was replaced or removed",
+                action.pod
+            );
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        if repointed || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on {
+            let shown = self.cluster_names(cx).exact(&tab.cluster);
+            let why = format!("{shown} has changed since this log tab opened");
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        if self.sets.tab_pin(id).is_some()
+            && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
+        {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        view.update(cx, |view, _| {
+            view.retry_stream(&action.pod, &action.uid, &action.container);
+        });
     }
 
     pub(super) fn select_cluster(
@@ -2038,6 +2116,19 @@ fn check_pod_logs(action: &OpenPodLogs) -> Result<(), ActionError> {
     if action.pod.trim().is_empty() || action.container.trim().is_empty() {
         return Err(ActionError::rejected::<OpenPodLogs>(
             "give the pod and its container",
+        ));
+    }
+    Ok(())
+}
+
+/// [`RetryPodStream`] names a pod, its uid and a container.
+fn check_pod_stream(action: &RetryPodStream) -> Result<(), ActionError> {
+    if [&action.pod, &action.container, &action.uid]
+        .iter()
+        .any(|text| text.trim().is_empty())
+    {
+        return Err(ActionError::rejected::<RetryPodStream>(
+            "give the pod, its uid and its container",
         ));
     }
     Ok(())

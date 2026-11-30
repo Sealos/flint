@@ -986,6 +986,15 @@ pub struct SetLogRange {
     pub since: Option<String>,
 }
 
+/// Read the active log tab from a time on (an RFC 3339 time, as `2024-05-01T12:00:00Z`), and
+/// reopen its stream: the lines already shown are replaced.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetLogSince {
+    pub since: String,
+}
+
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
 /// ([`super::log_model::RANGE_CHOICES`]): what the palette's Set Log Range… asks for.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -1006,6 +1015,18 @@ pub struct OpenPodLogs {
     pub container: String,
     #[serde(default)]
     pub uid: Option<String>,
+}
+
+/// Read one failed stream of the active workload log tab again, and no other: the pod's
+/// container as the tab's streams list shows it. Refused when the tab's context changed since it
+/// opened, or the pod listed was replaced by one of the same name (`uid` is the listed pod's).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPodStream {
+    pub pod: String,
+    pub container: String,
+    pub uid: String,
 }
 
 /// Run the palette entry shown in row `row` (a click on it). `rows` is the version of the
@@ -2431,6 +2452,20 @@ const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "how far back to read",
     ArgKind::Choice(&super::log_model::RANGE_CHOICES),
 )];
+const LOG_SINCE: &[Arg] = &[arg(
+    "since",
+    "a past time to read from (RFC 3339), as 2024-05-01T12:00:00Z",
+    ArgKind::Text,
+)];
+const POD_STREAM: &[Arg] = &[
+    arg("pod", "pod name", ArgKind::Text),
+    arg("container", "container name", ArgKind::Text),
+    arg(
+        "uid",
+        "the pod's uid, as the streams list shows it",
+        ArgKind::Text,
+    ),
+];
 const POD_LOGS: &[Arg] = &[
     arg("pod", "pod name", ArgKind::Text),
     arg("container", "container name", ArgKind::Text),
@@ -3632,13 +3667,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<HoldReplicas>(
             "Hold Selected Autoscaler's Replicas",
-            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
-             review and confirm it.",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload or \
+             HorizontalPodAutoscaler at, then review and confirm it.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<ResumeAutoscaler>(
             "Resume Selected Autoscaler",
-            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
+            "Let the selected KEDA ScaledObject or held HorizontalPodAutoscaler scale again, \
+             after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
@@ -3807,6 +3843,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             LOG_RANGE_CHOICE,
         )
         .of(C::Logs, S::Logs),
+        Spec::with_args::<SetLogSince>(
+            "Read Logs Since a Time…",
+            "Read the log tab from a time on, as 2024-05-01T12:00:00Z. The stream reopens and the lines shown are replaced.",
+            LOG_SINCE,
+        )
+        .of(C::Logs, S::Logs),
         // The exact form, for automation: any line count, number of seconds or time.
         Spec::with_args::<SetLogRange>(
             "Set Exact Log Range…",
@@ -3819,6 +3861,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Pod Logs…",
             "Open one container's logs of a pod the workload log tab reads, in a tab of its own.",
             POD_LOGS,
+        )
+        .of(C::Logs, S::Workspace),
+        Spec::with_args::<RetryPodStream>(
+            "Retry Pod Stream…",
+            "Read one failed stream of the workload log tab again, and no other.",
+            POD_STREAM,
         )
         .of(C::Logs, S::Workspace),
         Spec::unit::<FocusSearch>("Search Logs", "Move focus to the log search field.")

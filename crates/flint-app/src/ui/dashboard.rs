@@ -173,6 +173,7 @@ pub const CATEGORY_NAMES: [&str; ProblemCategory::ALL.len()] = [
     category_name(ProblemCategory::ALL[5]),
     category_name(ProblemCategory::ALL[6]),
     category_name(ProblemCategory::ALL[7]),
+    category_name(ProblemCategory::ALL[8]),
 ];
 
 const fn category_name(category: ProblemCategory) -> &'static str {
@@ -185,6 +186,7 @@ const fn category_name(category: ProblemCategory) -> &'static str {
         ProblemCategory::ShortWorkloads => "short_workloads",
         ProblemCategory::Hpas => "hpas",
         ProblemCategory::Keda => "keda",
+        ProblemCategory::Karpenter => "karpenter",
     }
 }
 
@@ -464,6 +466,8 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
         WatchedKind::ReplicaSets => "ReplicaSets",
         WatchedKind::HorizontalPodAutoscalers => "HorizontalPodAutoscalers",
         WatchedKind::ScaledObjects => "ScaledObjects",
+        WatchedKind::NodePools => "NodePools",
+        WatchedKind::NodeClaims => "NodeClaims",
     }
 }
 
@@ -496,6 +500,7 @@ const fn category_label(category: ProblemCategory) -> &'static str {
         ProblemCategory::ShortWorkloads => "Short workloads",
         ProblemCategory::Hpas => "HPA problems",
         ProblemCategory::Keda => "KEDA problems",
+        ProblemCategory::Karpenter => "Karpenter problems",
     }
 }
 

@@ -619,14 +619,19 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
     })
     .await
     .unwrap();
+    // The ScaledObjects feed asks discovery once, on a new token like its other first reads,
+    // whether the cluster serves them; it does not, so it asks again only ten minutes later.
+    f.b.wait_for_request(WAIT, |request| request.path == "/apis")
+        .await
+        .unwrap();
     let runs = runs_once_settled(&f).await;
     // Past discovery's first retries: each would need a new token.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        0,
-        "nothing was sent without a token"
+        1,
+        "nothing was sent without a token, past the feed's own question"
     );
     assert!(vouches_for_none(&f));
     assert_eq!(
