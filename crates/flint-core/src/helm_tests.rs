@@ -1694,3 +1694,26 @@ fn a_run_directory_inherits_no_access() {
     let written = std::fs::read(private.join("kubeconfig")).unwrap_or_default();
     assert!(written.is_empty(), "nothing is written to a shared file");
 }
+
+// Helm 3 (from 3.10) and 4 leave the chart out of `helm status -o json`; `helm get metadata -o
+// json` has it. Both outputs are as Helm v4.3.1 prints them.
+const STATUS_WITHOUT_CHART: &str = r#"{"name":"web","info":{"first_deployed":"2026-11-30T10:00:00Z","last_deployed":"2026-11-30T10:01:00Z","deleted":"","description":"Upgrade complete","status":"deployed"},"config":{"greeting":"changed"},"manifest":"","version":2,"namespace":"apps"}"#;
+const METADATA: &str = r#"{"name":"web","chart":"web","version":"0.1.0","appVersion":"1.0","namespace":"apps","revision":2,"status":"deployed","deployedAt":"2026-11-30T10:01:00Z"}"#;
+
+#[test]
+fn details_take_the_chart_from_helm_get_metadata() {
+    let merged = with_chart_metadata(STATUS_WITHOUT_CHART.as_bytes(), METADATA.as_bytes()).unwrap();
+    let HelmOutput::Details(details) = parse(&HelmQuery::Details(release()), &merged).unwrap()
+    else {
+        panic!("details");
+    };
+    assert_eq!(details.chart, "web");
+    assert_eq!(details.chart_version, "0.1.0");
+    assert_eq!(details.app_version, "1.0");
+    assert_eq!(details.revision, 2);
+    assert_eq!(details.status, "deployed");
+
+    // A metadata Flint cannot read leaves the status as it was.
+    let kept = with_chart_metadata(STATUS_WITHOUT_CHART.as_bytes(), b"").unwrap();
+    assert_eq!(kept, STATUS_WITHOUT_CHART.as_bytes());
+}

@@ -858,9 +858,54 @@ async fn run_with(
         HelmQuery::Manifest(_) => {
             run_helm(binary, target, at_revision(query, revision), admin).await?
         }
-        _ => status,
+        _ => {
+            // `helm status` leaves the chart out of its output, so the chart is read apart.
+            let args = vec![
+                "get".to_owned(),
+                "metadata".to_owned(),
+                release.name().to_owned(),
+                format!("--namespace={}", release.namespace()),
+                format!("--revision={revision}"),
+                "--output=json".to_owned(),
+            ];
+            match run_helm(binary, target, args, admin).await {
+                Ok(metadata) => {
+                    tokio::task::spawn_blocking(move || with_chart_metadata(&status, &metadata))
+                        .await
+                        .map_err(|_| HelmError::BadOutput)??
+                }
+                // A Helm before 3.10 has no `get metadata`: the chart is then not shown.
+                Err(HelmError::Failed(_)) => status,
+                Err(e) => return Err(e),
+            }
+        }
     };
     off_thread(out, hidden).await
+}
+
+/// `helm get metadata`'s chart name, chart version and app version put into the `chart` of
+/// `helm status`'s output, where [`StatusOutput`] reads them.
+fn with_chart_metadata(status: &[u8], metadata: &[u8]) -> Result<Vec<u8>, HelmError> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Metadata {
+        chart: String,
+        version: String,
+        #[serde(rename = "appVersion")]
+        app_version: String,
+    }
+    // Only the chart is read from it: what it does not give leaves the chart out, as before.
+    let Ok(metadata) = serde_json::from_slice::<Metadata>(metadata) else {
+        return Ok(status.to_vec());
+    };
+    let mut status: serde_json::Value =
+        serde_json::from_slice(status).map_err(|_| HelmError::BadOutput)?;
+    status["chart"] = serde_json::json!({"metadata": {
+        "name": metadata.chart,
+        "version": metadata.version,
+        "appVersion": metadata.app_version,
+    }});
+    serde_json::to_vec(&status).map_err(|_| HelmError::BadOutput)
 }
 
 /// One `helm` command, to its output. The binary is checked again here, last before it starts
