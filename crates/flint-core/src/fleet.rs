@@ -40,7 +40,7 @@ use crate::ClusterId;
 use crate::api_path::validate_names;
 use crate::handle::{AdmittedMember, CoreHandle};
 use crate::read::KindId;
-use crate::rollout::{RolloutWait, rollout_wait_for};
+use crate::rollout::{RolloutWait, Written, rollout_wait_after};
 use crate::write::{
     ResourceChange, ReviewedEdit, WriteAction, WriteError, WriteIntent, WriteProposal, WriteTarget,
     WriteWarning,
@@ -495,6 +495,10 @@ impl CoreHandle {
                 let intent = reviewed.intent;
                 // Stamped before the write: a disconnect asked for from here on ends the wait.
                 let disconnects = bound.disconnects_of(&intent.target.cluster);
+                let written = Written {
+                    restart,
+                    at: k8s_openapi::jiff::Timestamp::now(),
+                };
                 bound.run_write(intent.clone()).await?;
                 if !waits {
                     return Ok(None);
@@ -503,7 +507,7 @@ impl CoreHandle {
                     core: bound,
                     intent,
                     kind,
-                    restart,
+                    written,
                     disconnects,
                     cancel,
                     timeout,
@@ -531,7 +535,7 @@ struct Rollout {
     /// The write, whose gate every read goes through.
     intent: WriteIntent,
     kind: KindId,
-    restart: bool,
+    written: Written,
     /// [`CoreHandle::disconnects_of`] the member before the write.
     disconnects: u64,
     cancel: FleetCancel,
@@ -590,7 +594,7 @@ impl Rollout {
                 Some(written) if written != live => return failed(RolloutFailure::Superseded),
                 Some(_) => {}
             }
-            match rollout_wait_for(&self.kind, &object, self.restart) {
+            match rollout_wait_after(&self.kind, &object, self.written) {
                 None => return FleetStatus::Done,
                 Some(RolloutWait::Finished) => return FleetStatus::RolledOut,
                 Some(RolloutWait::Failed(why)) => return failed(RolloutFailure::Failed(why)),

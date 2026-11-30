@@ -182,17 +182,15 @@ impl<'a> Reading<'a> {
             .unwrap_or_default()
             .iter()
             .find(|c| c.type_.as_deref() == Some(PROGRESSING));
-        let observed = has_observed(deployment.metadata.generation, status.observed_generation);
-        // The controller can advance observedGeneration while copying conditions unchanged.
-        // It preserves a previous timeout when paused and does not check deadlines then.
-        // lastUpdateTime dates the condition, and the spec generation has no matching timestamp.
-        let stalled = observed
-            && deployment.spec.paused != Some(true)
-            && !caught_up
+        let stalled = !caught_up
             && progressing.is_some_and(|c| {
                 c.status.as_deref() == Some("False")
                     && c.reason.as_deref() == Some(PROGRESS_DEADLINE_EXCEEDED)
             });
+        let observed = match (status.observed_generation, deployment.metadata.generation) {
+            (Some(observed), Some(generation)) => observed >= generation,
+            _ => true,
+        };
         Self {
             desired,
             updated,
@@ -223,20 +221,38 @@ pub enum RolloutWait {
 /// that is not its kind. A StatefulSet or DaemonSet updated `OnDelete` is waited for until its
 /// pods are up, not until they run the new revision.
 pub fn rollout_wait(kind: &KindId, object: &Value) -> Option<RolloutWait> {
-    rollout_wait_for(kind, object, false)
+    judge(kind, object, None)
 }
 
-/// A fleet restart also requires the workload to replace its pods automatically.
-pub(crate) fn rollout_wait_for(
+/// The write a fleet wait follows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Written {
+    /// A rollout restart, which a workload updated `OnDelete` never carries out by itself.
+    pub(crate) restart: bool,
+    /// When the write was sent. A `ProgressDeadlineExceeded` condition dated before it is about
+    /// an earlier change, which the controller keeps through a scale or a pause.
+    pub(crate) at: Timestamp,
+}
+
+/// [`rollout_wait`] for the rollout of the change `written` made.
+pub(crate) fn rollout_wait_after(
     kind: &KindId,
     object: &Value,
-    restart: bool,
+    written: Written,
 ) -> Option<RolloutWait> {
+    judge(kind, object, Some(written))
+}
+
+fn judge(kind: &KindId, object: &Value, written: Option<Written>) -> Option<RolloutWait> {
     if !crate::action_kinds::restarts(kind) {
         return None;
     }
+    let restart = written.is_some_and(|w| w.restart);
     match kind.plural() {
-        "deployments" => deployment_wait(&serde_json::from_value(object.clone()).ok()?),
+        "deployments" => deployment_wait(
+            &serde_json::from_value(object.clone()).ok()?,
+            written.map(|w| w.at),
+        ),
         "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
         "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
         _ => None,
@@ -244,30 +260,60 @@ pub(crate) fn rollout_wait_for(
 }
 
 const NOT_SEEN: &str = "the controller has not seen the change yet";
-const ON_DELETE_RESTART: &str = "OnDelete pods change only when deleted";
+/// Why a restart of a workload updated `OnDelete` does not roll out. A fleet preview refuses it
+/// first; this is for a strategy changed after that.
+pub(crate) const ON_DELETE_RESTART: &str = "OnDelete pods change only when deleted";
 
 /// Judged only once the controller has seen the latest spec: a failure or a success it reports
-/// before that is about an earlier change.
-fn deployment_wait(deployment: &Deployment) -> Option<RolloutWait> {
+/// before that is about an earlier change. With `since`, a deadline condition dated before it
+/// is too. A paused Deployment neither rolls out nor checks its deadline, so only its replica
+/// counts are waited for.
+fn deployment_wait(deployment: &Deployment, since: Option<Timestamp>) -> Option<RolloutWait> {
     let Some(status) = deployment.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     };
-    let reading = Reading::of(deployment, status);
-    if !reading.observed {
+    if !has_observed(deployment.metadata.generation, status.observed_generation) {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
     }
-    Some(if reading.stalled {
+    let reading = Reading::of(deployment, status);
+    let failed = reading.stalled && reading.progressing.is_some_and(|c| dated_since(c, since));
+    let Reading {
+        desired,
+        updated,
+        available,
+        total,
+        ..
+    } = reading;
+    Some(if failed {
         let message = reading.progressing.and_then(|c| c.message.clone());
         RolloutWait::Failed(message.unwrap_or_else(|| "progress deadline exceeded".to_owned()))
-    } else if reading.caught_up && reading.total <= reading.desired {
+    } else if deployment.spec.paused == Some(true) {
+        if available >= desired && total <= desired {
+            RolloutWait::Finished
+        } else {
+            RolloutWait::Waiting(format!(
+                "paused: {total} of {desired} replicas, {available} available"
+            ))
+        }
+    } else if reading.caught_up && total <= desired {
         // Also no replica beyond those asked for: a scale-down has finished too.
         RolloutWait::Finished
     } else {
         RolloutWait::Waiting(format!(
-            "{} of {} updated, {} available",
-            reading.updated, reading.desired, reading.available
+            "{updated} of {desired} updated, {available} available"
         ))
     })
+}
+
+/// Whether `condition` was set at `since` or later. Its times are whole seconds, so `since` is
+/// too. A condition without a time is counted.
+fn dated_since(condition: &DeploymentCondition, since: Option<Timestamp>) -> bool {
+    let Some(since) = since else { return true };
+    let at = condition
+        .last_update_time
+        .as_ref()
+        .or(condition.last_transition_time.as_ref());
+    at.is_none_or(|at| at.0.as_second() >= since.as_second())
 }
 
 /// Whether the controller has seen generation `generation` of the spec.
