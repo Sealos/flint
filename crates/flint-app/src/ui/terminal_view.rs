@@ -49,9 +49,7 @@ use super::icons::FlintIcon;
 use super::log_model::Tone;
 use super::log_view::Note;
 use super::notice::{details_button, error_detail, notice, notice_with, notice_with_disclosure};
-use super::registry::{
-    self, CopyText, PasteText, RestartShell, ScrollToBottom, ToggleShellErrorDetails, UnlockCluster,
-};
+use super::registry::{self, CopyText, PasteText, RestartShell, ScrollToBottom, UnlockCluster};
 use super::terminal_keys::{self, ALT_IS_META};
 use super::terminal_model::{
     self, CellSize, CursorLook, PADDING, Segment, ShellRequest, WheelLines, cell_at, cursor_look,
@@ -713,6 +711,14 @@ impl TerminalView {
         }
     }
 
+    /// Toggle Tab Error Details: shows or hides what a failed shell said under its headline.
+    pub(super) fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        if self.ended.is_none() && matches!(self.snapshot.state, flint_core::ExecState::Failed(_)) {
+            self.show_error_details = !self.show_error_details;
+            cx.notify();
+        }
+    }
+
     /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
     pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.error_text() else {
@@ -804,8 +810,6 @@ impl TerminalView {
                             .child(details_button(
                                 "terminal-toggle-details",
                                 self.show_error_details,
-                                self.focus.clone(),
-                                ToggleShellErrorDetails,
                             ))
                             .child(super::theme::copy_error_button("terminal-copy-error"))
                             // A shell refused for want of permission fails the same way again.

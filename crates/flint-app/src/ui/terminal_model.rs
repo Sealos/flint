@@ -343,7 +343,7 @@ pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
         ExecFailureKind::Other => "The shell could not start.",
         ExecFailureKind::Server => server_words(&failure.message),
     };
-    (headline, failure_said(failure))
+    (headline, failure_detail(failure))
 }
 
 /// Whether starting the shell again would fail the same way: the server refused it for want of
@@ -357,6 +357,20 @@ pub fn restart_is_pointless(failure: &ExecFailure) -> bool {
 /// text and the connection's. What the tab shows and what Copy error copies both come from here.
 pub fn failure_said(failure: &ExecFailure) -> String {
     flint_core::redact::hide_server_credentials(failure.message.trim())
+}
+
+/// What was said, without the core's own lead-in where the headline already says it: "The
+/// connection to the shell broke." over "the exec connection broke: reset" says "broke" once.
+fn failure_detail(failure: &ExecFailure) -> String {
+    let said = failure_said(failure);
+    let said = said.as_str();
+    match failure.kind {
+        ExecFailureKind::Connection => said
+            .strip_prefix("the exec connection broke:")
+            .map_or(said, str::trim)
+            .to_owned(),
+        _ => said.to_owned(),
+    }
 }
 
 /// The plain words for an exec the API server refused or failed, from what it said.
@@ -780,7 +794,7 @@ mod tests {
                 "the exec connection broke: reset"
             ))
             .1,
-            "the exec connection broke: reset"
+            "reset"
         );
         assert_eq!(
             failure_words(&ExecFailure::new(

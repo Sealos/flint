@@ -49,7 +49,7 @@ use super::menu_record;
 use super::port_forward_view::PortForwardsView;
 use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
-    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock,
+    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
 use super::terminal_model::ShellRequest;
 use super::terminal_view::TerminalView;
@@ -520,6 +520,15 @@ impl Dock {
             DockTab::Shell(view) => view.read(cx).error_text(),
             DockTab::Logs(view) => view.read(cx).error_text(),
             _ => None,
+        }
+    }
+
+    /// Shows or hides the full error text of the shown tab, when it has one.
+    fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab().filter(|_| self.visible).cloned() {
+            Some(DockTab::Shell(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            Some(DockTab::Logs(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            _ => {}
         }
     }
 
@@ -1037,6 +1046,7 @@ impl Dock {
                 None => cx.propagate(),
             })
             .bind::<CopyTabError>(|dock, _, _, cx| dock.copy_error(cx))
+            .bind::<ToggleTabErrorDetails>(|dock, _, _, cx| dock.toggle_error_details(cx))
             .bind::<CloseTab>(|dock, action, window, cx| {
                 match dock.check_tab::<CloseTab>(action.tab) {
                     Ok(()) => dock.close(action.tab, window, cx),

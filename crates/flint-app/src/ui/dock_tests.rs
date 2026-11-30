@@ -1386,7 +1386,11 @@ async fn a_failed_shells_copy_hides_credentials(cx: &mut TestAppContext) {
         .unwrap();
         draw(cx, window);
         cx.update_window(window, |_, window, _| {
-            let detail = format!("Details: {shown}");
+            // Details drop the core's own lead-in the headline already says.
+            let said = shown
+                .strip_prefix("the exec connection broke:")
+                .map_or(shown.as_str(), str::trim);
+            let detail = format!("Details: {said}");
             assert!(
                 gpui_kit::base::test_support::texts(window)
                     .iter()
@@ -1461,6 +1465,18 @@ async fn a_failed_log_tab_copies_its_error(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
         Some(said)
     );
+    // The details toggle is a palette action too, for a tab that has an error.
+    let detail_shown = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            window.try_find("log-ended-detail").is_some()
+        })
+        .unwrap()
+    };
+    assert!(!detail_shown(cx));
+    dispatch(cx, window, "dock::ToggleTabErrorDetails");
+    assert!(detail_shown(cx));
+    dispatch(cx, window, "dock::ToggleTabErrorDetails");
+    assert!(!detail_shown(cx));
 }
 
 // covers #270: a Previous Logs tab still reading counts toward a cluster's badge, which a

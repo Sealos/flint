@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, CopyText, OnView, PasteText, ScrollPageDown, ScrollPageUp, ScrollToBottom,
-    ScrollToTop, SelectText, ToggleShellErrorDetails,
+    ScrollToTop, SelectText,
 };
 use super::{NoteKind, TerminalView};
 use crate::ui::confirm::{self, DialogText};
@@ -19,14 +19,6 @@ impl TerminalView {
     /// Every shell tab action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<CopyText>(Self::copy_text)
-            .bind::<ToggleShellErrorDetails>(|view, _, _, cx| {
-                if view.ended.is_none()
-                    && matches!(view.snapshot.state, flint_core::ExecState::Failed(_))
-                {
-                    view.show_error_details = !view.show_error_details;
-                    cx.notify();
-                }
-            })
             .bind::<PasteText>(|view, _, window, cx| view.paste_clipboard(window, cx))
             .bind::<ScrollPageUp>(|view, _, _, _| {
                 let page = i32::from(view.snapshot.terminal.size.rows);

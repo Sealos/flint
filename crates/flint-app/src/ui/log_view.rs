@@ -61,8 +61,7 @@ use super::notice::{details_button, error_detail, notice, notice_with_disclosure
 use super::registry::{
     self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
     RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
-    ToggleLogErrorDetails, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
-    ToggleTimestamps, ToggleWrap,
+    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -253,8 +252,6 @@ impl LogView {
                     el.child(details_button(
                         "log-toggle-details",
                         self.show_error_details,
-                        self.focus.clone(),
-                        ToggleLogErrorDetails,
                     ))
                     .child(theme::copy_error_button("log-copy-error"))
                 })
@@ -1100,6 +1097,14 @@ impl LogView {
         }
         self.error_text()
             .map(|text| error_detail("log-ended-detail", text, theme.muted_foreground))
+    }
+
+    /// Toggle Tab Error Details: shows or hides the full error under the headline.
+    pub(super) fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        if self.has_error() {
+            self.show_error_details = !self.show_error_details;
+            cx.notify();
+        }
     }
 
     /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
@@ -2102,10 +2107,10 @@ impl LogView {
         } else {
             (text, detail)
         };
-        v_flex()
-            .id("log-empty")
-            .flex_1()
-            .min_h_0()
+        // The whole empty state scrolls when it is taller than the dock, so an expanded error
+        // is never cut off at the dock's least height.
+        let content = v_flex()
+            .min_h_full()
             .items_center()
             .justify_center()
             .gap_1()
@@ -2131,15 +2136,16 @@ impl LogView {
                 )
             })
             .children(self.error_controls())
-            .children(self.expanded_error_detail(theme).map(|detail| {
-                div()
-                    .id("log-error-scroll")
-                    .max_w(px(640.))
-                    .max_h(relative(0.5))
-                    .overflow_y_scroll()
-                    .text_xs()
-                    .child(detail)
-            }))
+            .children(
+                self.expanded_error_detail(theme)
+                    .map(|detail| div().max_w(px(640.)).text_xs().child(detail)),
+            );
+        div()
+            .id("log-empty")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content)
             .test_support()
             .into_any_element()
     }

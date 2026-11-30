@@ -120,12 +120,7 @@ pub fn error_detail(
 }
 
 /// Shows or hides the error details in the tab that owns this control.
-pub fn details_button(
-    id: impl Into<ElementId>,
-    shown: bool,
-    focus: FocusHandle,
-    action: impl Action,
-) -> Button {
+pub fn details_button(id: impl Into<ElementId>, shown: bool) -> Button {
     Button::new(id)
         .label(if shown {
             "Hide details"
@@ -134,7 +129,7 @@ pub fn details_button(
         })
         .xsmall()
         .ghost()
-        .on_click(registry::on_click_in(focus, action))
+        .on_click(registry::on_click(registry::ToggleTabErrorDetails))
 }
 
 /// A tinted strip in `color` with `text` wrapped to at most [`MAX_NOTICE_LINES`] lines; the

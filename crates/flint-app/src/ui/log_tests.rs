@@ -133,6 +133,16 @@ fn open_sized(
     request: LogRequest,
     width: f32,
 ) -> (AnyWindowHandle, Entity<LogView>) {
+    open_in(cx, core, request, width, 400.)
+}
+
+fn open_in(
+    cx: &mut TestAppContext,
+    core: CoreHandle,
+    request: LogRequest,
+    width: f32,
+    height: f32,
+) -> (AnyWindowHandle, Entity<LogView>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -143,7 +153,7 @@ fn open_sized(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(width), px(400.)),
+                    size: size(px(width), px(height)),
                 })),
                 ..Default::default()
             },
@@ -1265,6 +1275,61 @@ async fn an_ended_stream_has_no_pause(cx: &mut TestAppContext) {
     });
 }
 
+// covers #271: at the dock's least height, a log that failed before any line still lets the
+// expanded error be reached: the empty state scrolls.
+#[gpui_kit::test]
+async fn an_expanded_error_stays_reachable_at_the_least_dock_height(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_in(cx, core, request(), 470., 90.);
+    let mut lines = Feed::new(100);
+    let said = format!(
+        "Forbidden: pods is forbidden: User \"demo-viewer\" cannot get resource \"pods\" in API \
+         group \"\" in the namespace \"demo\"{}",
+        " and more words that make this message long".repeat(8)
+    );
+    feed(
+        cx,
+        &view,
+        lines.snapshot(
+            LogState::Ended {
+                hop: Default::default(),
+                error: Some(said.clone()),
+                pod_deleted: false,
+            },
+            false,
+            0,
+        ),
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-toggle-details").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.toggle_error_details(cx))
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "log-empty",
+            ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            cx,
+        )
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let pane = window.find("log-empty").bounds();
+        let detail = window.find("log-ended-detail").bounds();
+        assert!(
+            detail.bottom() <= pane.bottom() + px(1.),
+            "the end of the error is reachable: {detail:?} in {pane:?}"
+        );
+    })
+    .unwrap();
+    assert!(drawn_texts(cx, window).iter().any(|t| t.contains(&said)));
+}
+
 // covers UP-40 and #271: a 403 offers Copy error and expandable details. A previous
 // instance whose log could not be read can still be reconnected.
 #[gpui_kit::test]
@@ -1299,7 +1364,7 @@ async fn errors_offer_reconnect_when_it_can_help(cx: &mut TestAppContext) {
             window.find("log-toggle-details").label(),
             Some("Show details")
         );
-        window.click("log-toggle-details", cx);
+        view.update(cx, |v, cx| v.toggle_error_details(cx));
     })
     .unwrap();
     draw(cx, window);
@@ -3940,7 +4005,7 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
                     window.find("log-toggle-details").label(),
                     Some("Show details")
                 );
-                window.click("log-toggle-details", cx);
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
             })
             .unwrap();
             draw(cx, window);
@@ -3961,7 +4026,7 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
                     window.find("log-toggle-details").label(),
                     Some("Hide details")
                 );
-                window.click("log-toggle-details", cx);
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
             })
             .unwrap();
             draw(cx, window);

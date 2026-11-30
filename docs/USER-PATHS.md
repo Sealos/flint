@@ -358,8 +358,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
-  Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens beside it, and Reconnect
-  (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's output. An empty dock says
+  Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
+  beside it, and Reconnect (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's
+  output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
+  palette as Toggle Tab Error Details) and in Copy error. An empty dock says
   how to open logs or a shell. Log tabs share one memory budget (`log_total_mib`): over it, the tabs I looked at least
   recently drop their oldest lines first, never the one shown, keep streaming, and say "Older lines dropped to save
   memory". An ended tab can give back all its lines, and then says "All lines dropped to save memory."

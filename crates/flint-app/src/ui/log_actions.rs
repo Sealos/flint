@@ -13,8 +13,8 @@ use super::super::registry::{
     ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
     NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleLogErrorDetails, ToggleLogRegex,
-    ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
+    ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -40,12 +40,6 @@ impl LogView {
     /// Every log action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<TogglePause>(Self::toggle_pause)
-            .bind::<ToggleLogErrorDetails>(|view, _, _, cx| {
-                if view.has_error() {
-                    view.show_error_details = !view.show_error_details;
-                    cx.notify();
-                }
-            })
             .bind::<JumpToEnd>(|view, _, _, cx| {
                 // Following means new lines show again: a pause ends too (the selection stays).
                 if view.is_paused() {

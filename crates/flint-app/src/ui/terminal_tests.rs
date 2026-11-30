@@ -561,17 +561,29 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
                 window.find("terminal-toggle-details").label(),
                 Some("Show details")
             );
-            window.click("terminal-toggle-details", cx);
+            shell.view.update(cx, |v, cx| v.toggle_error_details(cx));
         })
         .unwrap();
         shell.settle(cx);
-        let details = format!("Details: {said}");
+        // The core's own lead-in is dropped where the headline already says it.
+        let shown = if kind == ExecFailureKind::Connection {
+            "reset"
+        } else {
+            said
+        };
+        let details = format!("Details: {shown}");
         assert_eq!(
             texts(cx)
                 .iter()
-                .filter(|t| t.contains(said))
+                .filter(|t| t.contains(shown))
                 .collect::<Vec<_>>(),
             [&details],
+        );
+        assert!(
+            !texts(cx)
+                .iter()
+                .any(|t| t.contains("exec connection broke")),
+            "the lead-in is not repeated"
         );
         cx.update_window(window, |_, window, cx| {
             assert_eq!(
@@ -585,12 +597,58 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
                     "the full message wraps: {detail:?}"
                 );
             }
-            window.click("terminal-toggle-details", cx);
+            shell.view.update(cx, |v, cx| v.toggle_error_details(cx));
         })
         .unwrap();
         shell.settle(cx);
         assert!(!texts(cx).iter().any(|t| t.contains(said)));
     }
+}
+
+// covers #271: a bearer token in what a failed shell said never reaches the headline, the
+// details or Copy error, and the rest of the text stays.
+#[gpui_kit::test]
+async fn a_failed_shell_never_shows_a_bearer_token(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    let said = "Forbidden: pods is forbidden; Authorization: Bearer abcdefghijklmnop0123 was sent";
+    shell
+        .fake
+        .set_state(ExecState::Failed(flint_core::ExecFailure::new(
+            flint_core::ExecFailureKind::Server,
+            said,
+        )));
+    shell.settle(cx);
+    let window = shell.window;
+    let texts = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    assert!(!texts(cx).iter().any(|t| t.contains("abcdefghijklmnop0123")));
+    cx.update_window(window, |_, _, cx| {
+        shell.view.update(cx, |v, cx| v.toggle_error_details(cx))
+    })
+    .unwrap();
+    shell.settle(cx);
+    let shown = texts(cx);
+    assert!(
+        shown.iter().any(|t| t.contains("pods is forbidden")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|t| t.contains("abcdefghijklmnop0123")),
+        "{shown:?}"
+    );
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+    // The button's action is the dock's; a lone shell window answers it directly.
+    shell.view.update(cx, |v, cx| v.copy_error(cx));
+    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+    assert!(copied.contains("pods is forbidden"), "{copied}");
+    assert!(!copied.contains("abcdefghijklmnop0123"), "{copied}");
 }
 
 // covers UP-41: the bell flashes the screen for a moment.

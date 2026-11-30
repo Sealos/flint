@@ -333,9 +333,7 @@ actions!(
         /// Scroll the shell tab to the oldest line kept.
         ScrollToTop,
         /// Scroll the shell tab back to the bottom, where new output appears.
-        ScrollToBottom,
-        /// Show or hide the full error text of a failed shell tab.
-        ToggleShellErrorDetails
+        ScrollToBottom
     ]
 );
 actions!(
@@ -356,14 +354,14 @@ actions!(
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Copy the full error text of the active shell or log tab that failed.
-        CopyTabError
+        CopyTabError,
+        /// Show or hide the full error text of the active shell or log tab that failed.
+        ToggleTabErrorDetails
     ]
 );
 actions!(
     logs,
     [
-        /// Show or hide the full error text of a failed log tab.
-        ToggleLogErrorDetails,
         /// Pause following (new lines are held back), or resume it.
         TogglePause,
         /// Scroll to the newest line and keep following.
@@ -3785,6 +3783,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              it (anything hidden from the tab stays hidden).",
         )
         .of(C::View, S::Dock),
+        Spec::unit::<ToggleTabErrorDetails>(
+            "Toggle Tab Error Details",
+            "Show or hide the full error text the active shell or log tab that failed was given \
+             (the headline stays).",
+        )
+        .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
             .of(C::View, S::Dock)
             .hidden(),
@@ -3799,12 +3803,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             .of(C::View, S::Workspace)
             .hidden(),
         // A log tab.
-        Spec::unit::<ToggleLogErrorDetails>(
-            "Toggle Log Error Details",
-            "Show or hide the full error text of a failed log tab.",
-        )
-        .of(C::Logs, S::Logs)
-        .hidden(),
         Spec::unit::<TogglePause>(
             "Toggle Pause",
             "Pause following (new lines are held back), or resume it.",
@@ -3988,12 +3986,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs)
         .hidden(),
         // A shell tab.
-        Spec::unit::<ToggleShellErrorDetails>(
-            "Toggle Shell Error Details",
-            "Show or hide the full error text of a failed shell tab.",
-        )
-        .of(C::Terminal, S::Terminal)
-        .hidden(),
         Spec::unit::<CopyText>(
             "Copy Terminal Selection",
             "Copy the text selected in the shell tab.",
