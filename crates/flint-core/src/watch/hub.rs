@@ -2,12 +2,13 @@
 //! subscription that reads it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::cluster::ClusterId;
+use crate::kind_use::ObjectCount;
 use crate::read::KindId;
 use crate::store::{Feed, KindSnapshot, SyncState};
 
@@ -24,6 +25,11 @@ pub(crate) struct Hub {
     state: Mutex<SyncState>,
     /// Live objects in the watch task's store, even when no rows are published.
     objects: AtomicUsize,
+    /// Whether the store held an object since the watch took the hub over, so a kind whose
+    /// only object came and went between two reads still counts as used.
+    seen: AtomicBool,
+    /// The namespaces a namespace-limited list reads, `None` for a list of the whole cluster.
+    limit: Mutex<Option<Arc<[String]>>>,
     /// How the watch task actually feeds the kind: it falls back to polling when watching is
     /// refused. For [`crate::CoreHandle::watched_kinds`].
     feed: Mutex<Feed>,
@@ -91,6 +97,8 @@ impl Hub {
             owner: Mutex::new(0),
             state: Mutex::new(SyncState::Idle),
             objects: AtomicUsize::new(0),
+            seen: AtomicBool::new(false),
+            limit: Mutex::new(None),
             feed: Mutex::new(Feed::Watch),
             on_publish: None,
             peeks: Mutex::new(Vec::new()),
@@ -345,8 +353,13 @@ impl Hub {
     /// Records the live object count if `epoch` still owns the hub.
     pub fn set_objects(&self, epoch: u64, n: usize) {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if *owner == epoch
-            && self.objects.swap(n, Ordering::Relaxed) != n
+        if *owner != epoch {
+            return;
+        }
+        if n > 0 {
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        if self.objects.swap(n, Ordering::Relaxed) != n
             && let Some(notify) = &self.on_publish
         {
             // A merger needs the count even when the state and published rows are unchanged.
@@ -356,6 +369,30 @@ impl Hub {
 
     pub fn objects(&self) -> usize {
         self.objects.load(Ordering::Relaxed)
+    }
+
+    /// Records the namespaces a namespace-limited list reads (`None`: the whole cluster) if
+    /// `epoch` still owns the hub. A change forgets that an object was seen: what was counted
+    /// came from other namespaces.
+    pub fn set_limit(&self, epoch: u64, namespaces: Option<&[String]>) {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner != epoch {
+            return;
+        }
+        let mut limit = self.limit.lock().unwrap_or_else(|e| e.into_inner());
+        if limit.as_deref() != namespaces {
+            *limit = namespaces.map(Arc::from);
+            self.seen.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// What the watch task holds of the kind, for [`HubRegistry::object_counts`].
+    pub fn object_count(&self) -> ObjectCount {
+        ObjectCount {
+            objects: self.objects(),
+            ever_had: self.seen.load(Ordering::Relaxed),
+            limited_to: self.limit.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
     }
 
     /// Records how the watch task feeds the kind if `epoch` still owns the hub.
@@ -376,6 +413,7 @@ impl Hub {
         let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         *owner += 1;
         self.objects.store(0, Ordering::Relaxed);
+        self.seen.store(false, Ordering::Relaxed);
         self.send(snapshot);
         *owner
     }
@@ -686,13 +724,13 @@ impl HubRegistry {
     }
 
     /// The live object count of every kind of `cluster` that has a hub, sorted by kind.
-    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, usize)> {
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, ObjectCount)> {
         let hubs = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut counts: Vec<_> = hubs
             .map
             .iter()
             .filter(|((c, _), _)| c == cluster)
-            .map(|((_, kind), hub)| (kind.clone(), hub.objects()))
+            .map(|((_, kind), hub)| (kind.clone(), hub.object_count()))
             .collect();
         drop(hubs);
         counts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -902,6 +940,14 @@ mod tests {
         assert_eq!(registry.states("c1"), [(pods, SyncState::Synced)]);
     }
 
+    fn object_counts(registry: &HubRegistry, cluster: &str) -> Vec<(KindId, usize)> {
+        registry
+            .object_counts(cluster)
+            .into_iter()
+            .map(|(kind, count)| (kind, count.objects))
+            .collect()
+    }
+
     #[test]
     fn object_counts_report_live_store_sizes_without_subscribing() {
         let registry = HubRegistry::default();
@@ -918,17 +964,17 @@ mod tests {
         hub.set_state(epoch, &SyncState::Synced);
 
         assert_eq!(
-            registry.object_counts("c1"),
+            object_counts(&registry, "c1"),
             [(namespaces.clone(), 0), (pods.clone(), 2)]
         );
-        assert_eq!(registry.object_counts("c2"), [(pods.clone(), 3)]);
-        assert!(registry.object_counts("missing").is_empty());
+        assert_eq!(object_counts(&registry, "c2"), [(pods.clone(), 3)]);
+        assert!(object_counts(&registry, "missing").is_empty());
         assert_eq!(hub.listeners(), 0);
         assert!(hub.latest().rows.is_empty());
 
         let next = hub.take_over(loading("c1"));
         hub.set_objects(epoch, 4);
-        assert_eq!(registry.object_counts("c1"), [(namespaces, 0), (pods, 0)]);
+        assert_eq!(object_counts(&registry, "c1"), [(namespaces, 0), (pods, 0)]);
         hub.set_objects(next, 1);
         assert_eq!(hub.objects(), 1);
         hub.set_objects(next, 0);

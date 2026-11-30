@@ -20,6 +20,7 @@ use crate::credential::WriteCredential;
 use crate::discovery::ClusterDiscovery;
 use crate::exec::{ContextCheck, ContextWatch, ExecRequest, ExecSession, LaunchCheck};
 use crate::helm::{HelmError, HelmOutput, HelmPin, HelmQuery, HelmTarget};
+use crate::kind_use::ObjectCount;
 use crate::kubeconfig::ContextInfo;
 use crate::logs::{
     Freshness, LogFilter, LogLines, LogOptions, LogSearch, LogSnapshot, LogSubject, LogTarget,
@@ -1465,7 +1466,7 @@ impl CoreHandle {
 
     /// The live object counts of `cluster`'s watch stores, sorted by kind. Takes a short lock
     /// and never subscribes, starts a watch, or waits on core work, so the UI thread may call it.
-    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, usize)> {
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, ObjectCount)> {
         self.hubs.object_counts(cluster)
     }
 

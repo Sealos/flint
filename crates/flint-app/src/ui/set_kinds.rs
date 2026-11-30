@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use flint_core::{ClusterDiscovery, ClusterId, KindId, KindInfo, NavEntry};
+use flint_core::{ClusterDiscovery, ClusterId, KindId, KindInfo, KindUse, NavEntry, UseTracker};
 
 /// What one member contributes.
 #[derive(Debug, Clone)]
@@ -213,6 +213,46 @@ impl SetKinds {
         exact
             .or_else(|| self.discovery.nav_entry(kind).ok())
             .cloned()
+    }
+
+    /// A member's own discovery, for tracking what its watches hold.
+    pub fn member_discovery(&self, member: &str) -> Option<&ClusterDiscovery> {
+        self.members
+            .iter()
+            .find(|m| m.cluster == member)?
+            .discovery
+            .as_deref()
+    }
+
+    /// Whether `kind` is in use in the set: on any member that serves it. Unknown while a
+    /// serving member's lists are, and while no member is known to serve it.
+    pub fn combined_use(
+        &self,
+        kind: &KindId,
+        trackers: &HashMap<ClusterId, UseTracker>,
+    ) -> KindUse {
+        let mut result = KindUse::Unknown;
+        let mut settled = true;
+        let mut serving = false;
+        for member in &self.members {
+            if !member
+                .discovery
+                .as_ref()
+                .is_some_and(|d| d.kind(kind).is_some_and(KindInfo::is_listable))
+            {
+                continue;
+            }
+            serving = true;
+            match trackers.get(&member.cluster).map(|t| t.get(kind)) {
+                Some(KindUse::InUse) => return KindUse::InUse,
+                Some(KindUse::NotInUse) => {}
+                _ => settled = false,
+            }
+        }
+        if serving && settled {
+            result = KindUse::NotInUse;
+        }
+        result
     }
 
     pub fn has_kinds(&self) -> bool {

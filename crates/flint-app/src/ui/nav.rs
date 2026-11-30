@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use flint_core::settings::EMPTY_GROUPS_KEY;
 use flint_core::{
-    ClusterDiscovery, ClusterId, KindId, NavEntry, NavSection, SectionKind, SyncState, UseTracker,
+    ClusterDiscovery, ClusterId, KindId, KindUse, NavEntry, NavSection, ObjectCount, SectionKind,
+    SyncState, UseTracker,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -177,6 +178,8 @@ pub struct NavPanel {
     collapsed: HashMap<ClusterId, Collapsed>,
     states: HashMap<KindId, SyncState>,
     kinds_in_use: UseTracker,
+    /// While a set is open: what each member's watches say, by member.
+    member_use: HashMap<ClusterId, UseTracker>,
     folding: bool,
     expanded_more: HashMap<ClusterId, BTreeSet<String>>,
     /// Problem counts of the cluster or set on screen, by kind.
@@ -213,6 +216,7 @@ impl NavPanel {
             collapsed: HashMap::new(),
             states: HashMap::new(),
             kinds_in_use: UseTracker::default(),
+            member_use: HashMap::new(),
             folding: false,
             expanded_more: HashMap::new(),
             problems: HashMap::new(),
@@ -240,15 +244,18 @@ impl NavPanel {
             self.overview = false;
             self.cursor = None;
         }
+        // A discovery refresh (a CRD added or changed) keeps what is known of the kinds that
+        // stayed; only another cluster, or a discovery lost with its connection, starts over.
+        let discovery_lost = self.discovery.is_some() && discovery.is_none();
         let tree_changed = self.cluster != cluster || !same_discovery(&self.discovery, &discovery);
-        if tree_changed {
+        if self.cluster != cluster || discovery_lost {
             self.kinds_in_use.reset();
         }
         let changed = tree_changed || self.error != error;
         self.cluster = cluster;
         self.discovery = discovery;
         self.error = error;
-        self.folding &= self.cluster.is_some();
+        self.folding &= self.cluster.is_some() || self.set.is_some();
         if tree_changed {
             self.track_use(&[], &[]);
         }
@@ -289,12 +296,16 @@ impl NavPanel {
             (None, None) => {}
             (None, Some(_)) => {
                 self.set = None;
+                self.member_use.clear();
                 cx.notify();
             }
             (Some(members), Some(set)) if set.built_from(&members) => {}
             (Some(members), _) => {
+                let first = self.set.is_none();
                 self.set = Some(SetKinds::new(members));
-                self.folding = false;
+                if first {
+                    self.member_use.clear();
+                }
                 cx.notify();
             }
         }
@@ -333,6 +344,10 @@ impl NavPanel {
 
     pub fn set_connection_failed(&mut self, failed: bool, cx: &mut Context<Self>) {
         if self.connection_failed != failed {
+            // The next connect starts over.
+            if failed {
+                self.kinds_in_use.reset();
+            }
             self.connection_failed = failed;
             cx.notify();
         }
@@ -352,7 +367,7 @@ impl NavPanel {
     pub fn set_states(
         &mut self,
         states: Vec<(KindId, SyncState)>,
-        counts: Vec<(KindId, usize)>,
+        counts: Vec<(KindId, ObjectCount)>,
         cx: &mut Context<Self>,
     ) -> bool {
         let use_changed = self.track_use(&states, &counts);
@@ -365,30 +380,81 @@ impl NavPanel {
         true
     }
 
-    fn track_use(&mut self, states: &[(KindId, SyncState)], counts: &[(KindId, usize)]) -> bool {
-        self.folding
-            && self.discovery.as_ref().is_some_and(|discovery| {
-                self.kinds_in_use.update(
-                    discovery
-                        .navigation
-                        .sections
-                        .iter()
-                        .flat_map(|s| &s.entries),
-                    states,
-                    counts,
-                )
-            })
+    fn track_use(
+        &mut self,
+        states: &[(KindId, SyncState)],
+        counts: &[(KindId, ObjectCount)],
+    ) -> bool {
+        if !self.folding || self.set.is_some() {
+            return false;
+        }
+        self.discovery.as_ref().is_some_and(|discovery| {
+            self.kinds_in_use.update(
+                discovery
+                    .navigation
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries),
+                states,
+                counts,
+            )
+        })
+    }
+
+    /// What a set member's watches say, for the set's tree (a kind is in use if any member has
+    /// an object). Returns whether a kind's use changed.
+    pub fn set_member_states(
+        &mut self,
+        member: &str,
+        states: &[(KindId, SyncState)],
+        counts: &[(KindId, ObjectCount)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (true, Some(set)) = (self.folding, &self.set) else {
+            return false;
+        };
+        let Some(discovery) = set.member_discovery(member) else {
+            return false;
+        };
+        let changed = self
+            .member_use
+            .entry(member.to_owned())
+            .or_default()
+            .update(
+                discovery
+                    .navigation
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries),
+                states,
+                counts,
+            );
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Whether `kind` is in use: in the set, on any member that serves it.
+    fn use_of(&self, kind: &KindId) -> KindUse {
+        match &self.set {
+            Some(set) => set.combined_use(kind, &self.member_use),
+            None => self.kinds_in_use.get(kind),
+        }
     }
 
     pub(super) fn folding(&self) -> bool {
         self.folding
     }
 
-    /// Enables folding for a single active cluster in All mode.
+    /// Folds the tree (the active cluster in All mode, or a set whose members all are). Turning
+    /// it on starts from nothing known: watches may have restarted while it was off.
     pub fn set_folding(&mut self, folding: bool, cx: &mut Context<Self>) {
-        let folding = folding && self.cluster.is_some() && self.set.is_none();
+        let folding = folding && (self.cluster.is_some() || self.set.is_some());
         if self.folding != folding {
             self.folding = folding;
+            self.kinds_in_use.reset();
+            self.member_use.clear();
             self.track_use(&[], &[]);
             cx.notify();
         }
@@ -417,7 +483,7 @@ impl NavPanel {
     fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
         fold::fold(
             sections,
-            &self.kinds_in_use,
+            &|kind| self.use_of(kind),
             self.selected.as_ref(),
             self.folding,
         )
@@ -498,7 +564,7 @@ impl NavPanel {
             });
             if self.more_expanded(cluster, EMPTY_GROUPS_KEY) {
                 for section in folded.empty_groups {
-                    let group = FoldedSection::plain(section, &self.kinds_in_use);
+                    let group = FoldedSection::plain(section, &|kind| self.use_of(kind));
                     self.push_section_rows(&mut rows, cluster, collapsed, group);
                 }
             }
@@ -518,7 +584,7 @@ impl NavPanel {
         rows.push(TreeRow::Section {
             section,
             collapsed,
-            count: folded.shown_count(),
+            count: folded.count,
         });
         if collapsed {
             return;

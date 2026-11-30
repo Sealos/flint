@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use flint_core::settings::EMPTY_GROUPS_KEY;
-use flint_core::{ConnectionState, Event, KindId, RefusalCause, SyncState};
+use flint_core::{ConnectionState, Event, KindId, ObjectCount, RefusalCause, SyncState};
 use gpui_kit::accesskit::{Node, Role};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -49,6 +49,13 @@ fn open_kind(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<KindId> {
     Some(list.read_with(cx, |l, _| l.kind().clone()))
 }
 
+fn count(objects: usize) -> ObjectCount {
+    ObjectCount {
+        objects,
+        ..ObjectCount::default()
+    }
+}
+
 #[gpui_kit::test]
 async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -70,7 +77,7 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
                     },
                 ),
             ],
-            vec![(pods, 1), (deployments, 0)],
+            vec![(pods, count(1)), (deployments, count(0))],
             cx,
         );
     });
@@ -109,7 +116,7 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
     assert!(t.find(cx, "nav-deployments.apps").is_some());
 }
 
-// covers UP-157: On view mode shows the full tree, and nothing is folded while folding is off.
+// covers UP-57: On view mode shows the full tree, and nothing is folded while folding is off.
 #[gpui_kit::test]
 async fn without_folding_the_navigation_shows_every_kind(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -121,7 +128,7 @@ async fn without_folding_the_navigation_shows_every_kind(cx: &mut TestAppContext
         nav.set_folding(false, cx);
         nav.set_states(
             vec![(deployments.clone(), SyncState::Synced)],
-            vec![(deployments, 0)],
+            vec![(deployments, count(0))],
             cx,
         );
     });
@@ -140,7 +147,7 @@ async fn empty_groups_expand_to_collapsed_headers(cx: &mut TestAppContext) {
     nav.update(cx, |nav, cx| {
         nav.set_states(
             vec![(widgets.clone(), SyncState::Synced)],
-            vec![(widgets, 0)],
+            vec![(widgets, count(0))],
             cx,
         );
     });
@@ -181,7 +188,7 @@ async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestApp
     nav.update(cx, |nav, cx| {
         nav.set_states(
             vec![(deployments.clone(), SyncState::Synced)],
-            vec![(deployments.clone(), 0)],
+            vec![(deployments.clone(), count(0))],
             cx,
         );
     });
@@ -206,7 +213,7 @@ async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestApp
     nav.update(cx, |nav, cx| {
         assert!(nav.set_states(
             vec![(deployments.clone(), SyncState::Synced)],
-            vec![(deployments, 1)],
+            vec![(deployments, count(1))],
             cx,
         ));
     });
@@ -454,4 +461,181 @@ async fn stale_nav_prefs_go_with_their_context(cx: &mut TestAppContext) {
         0,
         "the removed context's sections are forgotten"
     );
+}
+
+fn synced(kinds: &[&KindId]) -> Vec<(KindId, SyncState)> {
+    kinds
+        .iter()
+        .map(|kind| ((*kind).clone(), SyncState::Synced))
+        .collect()
+}
+
+fn entries_of(sections: &[flint_core::NavSection]) -> Vec<KindId> {
+    sections
+        .iter()
+        .flat_map(|s| s.entries.iter().map(|e| e.id.clone()))
+        .collect()
+}
+
+fn shown(nav: &Entity<NavPanel>, cx: &mut TestAppContext) -> crate::ui::view_state::NavState {
+    nav.read_with(cx, |nav, _| nav.view_state().unwrap())
+}
+
+// covers UP-57: a discovery refresh (a CRD added) keeps what is known of the kinds that stayed;
+// losing the discovery with the connection, or another cluster, starts over.
+#[gpui_kit::test]
+fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut TestAppContext) {
+    use crate::ui::support_tests::{discovery, entry, section};
+    let nav = cx.new(NavPanel::new);
+    let first = std::sync::Arc::new(discovery(standard_sections()));
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), Some(first.clone()), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let ids = entries_of(&standard_sections());
+    let all: Vec<&KindId> = ids.iter().collect();
+    let counts: Vec<_> = ids
+        .iter()
+        .map(|id| (id.clone(), count(usize::from(*id == KindId::pods()))))
+        .collect();
+    nav.update(cx, |nav, cx| nav.set_states(synced(&all), counts, cx));
+    let workloads = |cx: &mut TestAppContext| {
+        let state = shown(&nav, cx);
+        (state.sections[0].entries.len(), state.sections[0].more)
+    };
+    assert_eq!(workloads(cx), (1, 1));
+
+    // A CRD appears: a new discovery, with the same kinds beside it.
+    let mut sections = standard_sections();
+    sections.push(section(
+        "gadgets.example.com",
+        flint_core::SectionKind::ApiGroup,
+        vec![entry(
+            "gadgets.example.com",
+            "gadgets",
+            "Gadget",
+            "Gadgets",
+            true,
+        )],
+    ));
+    let refreshed = std::sync::Arc::new(discovery(sections));
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), Some(refreshed.clone()), None, cx)
+    });
+    assert_eq!(workloads(cx), (1, 1), "deployments stay folded");
+
+    // The connection is lost and comes back: nothing is known, so every kind shows.
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), None, None, cx)
+    });
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), Some(refreshed), None, cx)
+    });
+    assert_eq!(workloads(cx), (2, 0));
+}
+
+// covers UP-57: in a cluster set a kind is in use if any member has an object, the set folds only
+// while every member is in watch mode All, and the full tree shows otherwise.
+#[gpui_kit::test]
+fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) {
+    use crate::ui::set_kinds::MemberKinds;
+    use crate::ui::support_tests::discovery;
+    let member = |name: &str| MemberKinds {
+        cluster: name.into(),
+        shown: name.into(),
+        discovery: Some(std::sync::Arc::new(discovery(standard_sections()))),
+        complete: true,
+        signed_out: false,
+    };
+    let nav = cx.new(NavPanel::new);
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster_set(Some(vec![member("a"), member("b")]), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let ids = entries_of(&standard_sections());
+    let all: Vec<&KindId> = ids.iter().collect();
+    let counts = |used: &KindId| {
+        ids.iter()
+            .map(|id| (id.clone(), count(usize::from(id == used))))
+            .collect::<Vec<_>>()
+    };
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    // Only one member has listed so far: the other's kinds are unknown, so nothing folds.
+    nav.update(cx, |nav, cx| {
+        nav.set_member_states("a", &synced(&all), &counts(&pods), cx)
+    });
+    let state = shown(&nav, cx);
+    assert_eq!(state.sections[0].entries.len(), 2);
+    assert_eq!(state.sections[0].more, 0);
+
+    // The second lists with a Deployment: pods (on a) and deployments (on b) are both in use,
+    // and Network, with nothing anywhere, folds.
+    nav.update(cx, |nav, cx| {
+        nav.set_member_states("b", &synced(&all), &counts(&deployments), cx)
+    });
+    let state = shown(&nav, cx);
+    assert_eq!(state.sections[0].entries.len(), 2);
+    assert_eq!(state.sections[0].more, 0);
+    assert_eq!(state.sections[1].more, 1);
+    assert_eq!(state.empty_groups, 1);
+
+    // One member on On view: the set shows the full tree.
+    nav.update(cx, |nav, cx| nav.set_folding(false, cx));
+    let state = shown(&nav, cx);
+    assert_eq!(state.sections[1].more, 0);
+    assert_eq!(state.empty_groups, 0);
+}
+
+// covers UP-57: a collapsed header counts the kinds in use while folding, and every kind in On
+// view.
+#[gpui_kit::test]
+fn a_collapsed_header_counts_the_kinds_in_use_only_while_folding(cx: &mut TestAppContext) {
+    use crate::ui::support_tests::discovery;
+    let nav = cx.new(NavPanel::new);
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(
+            Some("a".into()),
+            Some(std::sync::Arc::new(discovery(standard_sections()))),
+            None,
+            cx,
+        );
+        nav.set_folding(true, cx);
+    });
+    // Services lists empty: Network is collapsed by default and has nothing in use.
+    let services = KindId::new("", "services");
+    nav.update(cx, |nav, cx| {
+        nav.set_states(synced(&[&services]), vec![(services.clone(), count(0))], cx)
+    });
+    let network = |cx: &mut TestAppContext| {
+        let state = shown(&nav, cx);
+        let section = state
+            .sections
+            .iter()
+            .find(|s| s.title == "Network")
+            .unwrap();
+        (section.collapsed, section.count)
+    };
+    assert_eq!(network(cx), (true, 0));
+    nav.update(cx, |nav, cx| nav.set_folding(false, cx));
+    assert_eq!(network(cx), (true, 1));
+}
+
+// covers UP-57: switching the watch mode All -> On view -> All unfolds and folds again.
+#[gpui_kit::test]
+async fn switching_the_watch_mode_refreshes_the_folding(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    assert!(nav.read_with(cx, |n, _| n.folding()));
+    t.dispatch(cx, "workspace::WatchOpenViewsOnly", json!(null))
+        .unwrap();
+    t.wait_for_label(cx, "watch-mode", "Live: on view").await;
+    assert!(!nav.read_with(cx, |n, _| n.folding()));
+    assert!(t.find(cx, "nav-more-Workloads").is_none());
+    t.dispatch(cx, "workspace::WatchAllKinds", json!(null))
+        .unwrap();
+    t.wait_for_label(cx, "watch-mode", "Live: all kinds").await;
+    assert!(nav.read_with(cx, |n, _| n.folding()));
 }

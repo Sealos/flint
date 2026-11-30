@@ -460,6 +460,8 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.refresh_problems(cx);
+                    this.refresh_folding(cx);
+                    this.refresh_set_use(cx);
                     let Some(cluster) = this.cluster.clone() else {
                         return;
                     };

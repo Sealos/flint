@@ -44,7 +44,7 @@ impl NavPanel {
                     .empty_groups
                     .into_iter()
                     .filter(|_| empty_groups_expanded)
-                    .map(|section| FoldedSection::plain(section, &self.kinds_in_use)),
+                    .map(|section| FoldedSection::plain(section, &|kind| self.use_of(kind))),
             )
             .map(|folded| {
                 let section = folded.section;
@@ -54,7 +54,7 @@ impl NavPanel {
                 NavSectionState {
                     title: section.title.clone(),
                     collapsed: is_collapsed,
-                    count: folded.shown_count(),
+                    count: folded.count,
                     more,
                     more_expanded,
                     cursor: cursor == Some(NavRow::Section(section.title.clone())),

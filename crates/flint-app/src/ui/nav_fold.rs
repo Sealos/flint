@@ -1,6 +1,6 @@
 //! A view of discovery that keeps unknown and open kinds visible (ADR-0019).
 
-use flint_core::{KindId, KindUse, NavEntry, NavSection, SectionKind, UseTracker};
+use flint_core::{KindId, KindUse, NavEntry, NavSection, SectionKind};
 
 pub(super) struct Folded<'a> {
     pub sections: Vec<FoldedSection<'a>>,
@@ -12,21 +12,21 @@ pub(super) struct FoldedSection<'a> {
     pub shown: Vec<&'a NavEntry>,
     pub hidden: Vec<&'a NavEntry>,
     pub in_use: usize,
+    /// What a collapsed header counts: the kinds in use while folding, else every kind.
+    pub count: usize,
 }
 
 impl<'a> FoldedSection<'a> {
-    pub fn shown_count(&self) -> usize {
-        debug_assert!(self.in_use <= self.shown.len());
-        self.shown.len()
-    }
-
-    pub fn plain(section: &'a NavSection, kinds: &UseTracker) -> Self {
-        Self::new(section, kinds, None, false)
+    /// Every kind shown, with the count of the kinds in use (an empty group's kinds).
+    pub fn plain(section: &'a NavSection, use_of: &dyn Fn(&KindId) -> KindUse) -> Self {
+        let mut folded = Self::new(section, use_of, None, false);
+        folded.count = folded.in_use;
+        folded
     }
 
     fn new(
         section: &'a NavSection,
-        kinds: &UseTracker,
+        use_of: &dyn Fn(&KindId) -> KindUse,
         open: Option<&KindId>,
         folding: bool,
     ) -> Self {
@@ -35,9 +35,10 @@ impl<'a> FoldedSection<'a> {
             shown: Vec::new(),
             hidden: Vec::new(),
             in_use: 0,
+            count: 0,
         };
         for entry in &section.entries {
-            let usage = kinds.get(&entry.id);
+            let usage = use_of(&entry.id);
             if usage == KindUse::InUse {
                 result.in_use += 1;
             }
@@ -47,13 +48,18 @@ impl<'a> FoldedSection<'a> {
                 result.shown.push(entry);
             }
         }
+        result.count = if folding {
+            result.in_use
+        } else {
+            section.entries.len()
+        };
         result
     }
 }
 
 pub(super) fn fold<'a>(
     sections: &'a [NavSection],
-    kinds: &UseTracker,
+    use_of: &dyn Fn(&KindId) -> KindUse,
     open: Option<&KindId>,
     folding: bool,
 ) -> Folded<'a> {
@@ -62,7 +68,7 @@ pub(super) fn fold<'a>(
         empty_groups: Vec::new(),
     };
     for section in sections {
-        let folded = FoldedSection::new(section, kinds, open, folding);
+        let folded = FoldedSection::new(section, use_of, open, folding);
         if folding && section.kind == SectionKind::ApiGroup && folded.shown.is_empty() {
             result.empty_groups.push(section);
         } else {
@@ -75,7 +81,7 @@ pub(super) fn fold<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_core::SyncState;
+    use flint_core::{ObjectCount, SyncState, UseTracker};
 
     fn section(title: &str, kind: SectionKind, plurals: &[&str]) -> NavSection {
         NavSection {
@@ -103,6 +109,13 @@ mod tests {
         }
     }
 
+    fn count(objects: usize) -> ObjectCount {
+        ObjectCount {
+            objects,
+            ..ObjectCount::default()
+        }
+    }
+
     fn tracker(sections: &[NavSection], used: &[&NavEntry], unused: &[&NavEntry]) -> UseTracker {
         let mut tracker = UseTracker::default();
         let states: Vec<_> = used
@@ -112,8 +125,8 @@ mod tests {
             .collect();
         let counts: Vec<_> = used
             .iter()
-            .map(|entry| (entry.id.clone(), 1))
-            .chain(unused.iter().map(|entry| (entry.id.clone(), 0)))
+            .map(|entry| (entry.id.clone(), count(1)))
+            .chain(unused.iter().map(|entry| (entry.id.clone(), count(0))))
             .collect();
         tracker.update(sections.iter().flat_map(|s| &s.entries), &states, &counts);
         tracker
@@ -128,7 +141,7 @@ mod tests {
         )];
         let entries = &sections[0].entries;
         let kinds = tracker(&sections, &[&entries[2]], &[&entries[0], &entries[3]]);
-        let result = fold(&sections, &kinds, Some(&entries[3].id), true);
+        let result = fold(&sections, &|id| kinds.get(id), Some(&entries[3].id), true);
         let workloads = &result.sections[0];
         assert_eq!(workloads.shown, [&entries[1], &entries[2], &entries[3]]);
         assert_eq!(workloads.hidden, [&entries[0]]);
@@ -153,7 +166,7 @@ mod tests {
                 &sections[3].entries[0],
             ],
         );
-        let result = fold(&sections, &kinds, None, true);
+        let result = fold(&sections, &|id| kinds.get(id), None, true);
         assert_eq!(result.empty_groups, [&sections[1]]);
         assert_eq!(result.sections.len(), 3);
         for (folded, section) in
@@ -173,7 +186,12 @@ mod tests {
                 usize::from(section.kind != SectionKind::ApiGroup)
             );
         }
-        let result = fold(&sections, &kinds, Some(&sections[1].entries[0].id), true);
+        let result = fold(
+            &sections,
+            &|id| kinds.get(id),
+            Some(&sections[1].entries[0].id),
+            true,
+        );
         assert!(result.empty_groups.is_empty());
         assert_eq!(result.sections[1].shown, [&sections[1].entries[0]]);
     }
@@ -183,7 +201,7 @@ mod tests {
         let sections = [section("empty.com", SectionKind::ApiGroup, &["widgets"])];
         let entry = &sections[0].entries[0];
         let kinds = tracker(&sections, &[], &[entry]);
-        let result = fold(&sections, &kinds, None, false);
+        let result = fold(&sections, &|id| kinds.get(id), None, false);
         assert_eq!(result.sections[0].shown, [entry]);
         assert!(result.sections[0].hidden.is_empty());
         assert!(result.empty_groups.is_empty());

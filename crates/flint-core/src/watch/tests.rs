@@ -1809,7 +1809,15 @@ async fn stored_rows_are_read_without_another_request() {
     task.abort();
 }
 
-// covers UP-157: the navigation reads how many objects each watch holds without a subscriber
+fn object_counts(registry: &HubRegistry, cluster: &str) -> Vec<(KindId, usize)> {
+    registry
+        .object_counts(cluster)
+        .into_iter()
+        .map(|(kind, count)| (kind, count.objects))
+        .collect()
+}
+
+// covers UP-57: the navigation reads how many objects each watch holds without a subscriber
 // and without another request. The count is in the hub before the state reads Synced, an
 // empty first list reads as zero, and later events move it.
 #[tokio::test(start_paused = true)]
@@ -1855,7 +1863,7 @@ async fn object_counts_are_read_from_the_watch_without_another_request() {
     .expect("the watch lists");
     assert_eq!(*at_synced.lock().unwrap(), Some(2), "counted before Synced");
     let (lists, watches) = (fake.list_calls("pods"), fake.watch_requests("pods").len());
-    assert_eq!(registry.object_counts("c"), [(pods().id(), 2)]);
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 2)]);
     assert_eq!(hub.listeners(), 0);
 
     fake.sender("pods")
@@ -1871,7 +1879,9 @@ async fn object_counts_are_read_from_the_watch_without_another_request() {
         .send(event("ADDED", pod("u4", "d", "Running", "13", true)))
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(registry.object_counts("c"), [(pods().id(), 3)]);
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 3)]);
+    assert!(hub.object_count().ever_had);
+    assert_eq!(hub.object_count().limited_to, None);
     assert_eq!(fake.list_calls("pods"), lists, "no list");
     assert_eq!(fake.watch_requests("pods").len(), watches, "no watch");
     task.abort();
@@ -1901,7 +1911,7 @@ async fn an_empty_first_list_reads_as_synced_with_no_objects() {
     })
     .await
     .expect("the watch lists");
-    assert_eq!(registry.object_counts("c"), [(pods().id(), 0)]);
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 0)]);
     task.abort();
 }
 
@@ -1938,6 +1948,12 @@ async fn a_namespace_limited_kind_counts_its_lanes_together() {
     .await
     .expect("the lanes list");
     assert_eq!(hub.objects(), 3);
+    let count = hub.object_count();
+    assert_eq!(
+        count.limited_to.as_deref(),
+        Some(&["a".to_owned(), "b".to_owned()][..])
+    );
+    assert!(count.ever_had);
     task.abort();
 }
 

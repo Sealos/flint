@@ -16,13 +16,9 @@ impl Workspace {
     /// lacking. Reads only what the core has already published.
     pub(in super::super) fn refresh_set_kinds(&mut self, cx: &mut Context<Self>) {
         let Some(run) = &self.sets.running else {
-            let folding = self.cluster.as_deref().is_some_and(|cluster| {
-                self.model.read(cx).settings.watch_mode_for(cluster) == WatchMode::All
-            });
-            self.nav.update(cx, |nav, cx| {
-                nav.set_cluster_set(None, None, cx);
-                nav.set_folding(folding, cx);
-            });
+            self.nav
+                .update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
+            self.refresh_folding(cx);
             return;
         };
         let members = self.member_kinds(&run.members, cx);
@@ -50,11 +46,44 @@ impl Workspace {
             nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
+        self.refresh_folding(cx);
         list.update(cx, |list, cx| {
             list.set_signed_out(signed_out, sign_in, waits, cx);
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+    }
+
+    /// Folds the navigation when the cluster on screen is in watch mode All, or every member of
+    /// the open set is: with one member on On view, the full tree shows (ADR-0019).
+    pub(in super::super) fn refresh_folding(&mut self, cx: &mut Context<Self>) {
+        let settings = &self.model.read(cx).settings;
+        let all = |cluster: &str| settings.watch_mode_for(cluster) == WatchMode::All;
+        let folding = match &self.sets.running {
+            Some(run) => run.members.iter().all(|m| all(m.context())),
+            None => self.cluster.as_deref().is_some_and(all),
+        };
+        self.nav.update(cx, |nav, cx| nav.set_folding(folding, cx));
+    }
+
+    /// Reads what each member's watches hold, for the open set's tree. Only reads the core's
+    /// stores: no request goes to a cluster.
+    pub(in super::super) fn refresh_set_use(&mut self, cx: &mut Context<Self>) {
+        if !self.nav.read(cx).folding() {
+            return;
+        }
+        let Some(run) = &self.sets.running else {
+            return;
+        };
+        let contexts: Vec<String> = run.members.iter().map(|m| m.context().to_owned()).collect();
+        let core = self.model.read(cx).core().clone();
+        for member in contexts {
+            let states = core.sync_states(&member);
+            let counts = core.object_counts(&member);
+            self.nav.update(cx, |nav, cx| {
+                nav.set_member_states(&member, &states, &counts, cx)
+            });
+        }
     }
 
     /// What each of `members` can be said to serve now. Only a connected member's newest

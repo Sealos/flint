@@ -12,9 +12,22 @@ pub enum KindUse {
     NotInUse,
 }
 
+/// What a watch holds of one kind, read without a request ([`crate::CoreHandle::object_counts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectCount {
+    /// Live objects now.
+    pub objects: usize,
+    /// Whether any object was held since the watch started, even if it is gone again.
+    pub ever_had: bool,
+    /// The namespaces a namespace-limited list reads, `None` for a list of the whole cluster.
+    pub limited_to: Option<std::sync::Arc<[String]>>,
+}
+
 #[derive(Default)]
 pub struct UseTracker {
     kinds: HashMap<KindId, KindUse>,
+    /// The namespaces each namespace-limited kind was last counted in.
+    limits: HashMap<KindId, std::sync::Arc<[String]>>,
 }
 
 impl UseTracker {
@@ -24,23 +37,36 @@ impl UseTracker {
 
     pub fn reset(&mut self) {
         self.kinds.clear();
+        self.limits.clear();
     }
 
-    /// Returns whether any entry's use changed.
+    /// Returns whether any entry's use changed. A kind listed namespace by namespace forgets
+    /// what it was when its namespaces change, since the objects counted came from others.
     pub fn update<'a>(
         &mut self,
         entries: impl Iterator<Item = &'a NavEntry>,
         states: &[(KindId, SyncState)],
-        counts: &[(KindId, usize)],
+        counts: &[(KindId, ObjectCount)],
     ) -> bool {
         let states: HashMap<_, _> = states.iter().map(|(id, state)| (id, state)).collect();
-        let counts: HashMap<_, _> = counts.iter().map(|(id, n)| (id, *n)).collect();
+        let counts: HashMap<_, _> = counts.iter().map(|(id, n)| (id, n)).collect();
         let mut changed = false;
         for entry in entries {
+            let count = counts.get(&entry.id).copied();
+            let limit = count.and_then(|c| c.limited_to.clone());
+            if self.limits.get(&entry.id) != limit.as_ref() {
+                match limit {
+                    Some(limit) => self.limits.insert(entry.id.clone(), limit),
+                    None => self.limits.remove(&entry.id),
+                };
+                changed |= self.kinds.remove(&entry.id).is_some();
+            }
             let previous = self.get(&entry.id);
             let next = if !entry.watched_in_all_mode() {
                 KindUse::NotInUse
-            } else if previous == KindUse::InUse || counts.get(&entry.id).is_some_and(|n| *n > 0) {
+            } else if previous == KindUse::InUse
+                || count.is_some_and(|c| c.objects > 0 || c.ever_had)
+            {
                 KindUse::InUse
             } else if states.get(&entry.id).is_some_and(|state| {
                 matches!(state, SyncState::Synced | SyncState::Unavailable) || state.is_no_access()
@@ -79,7 +105,21 @@ mod tests {
         tracker.update(
             std::iter::once(entry),
             &[(entry.id.clone(), state)],
-            &[(entry.id.clone(), n)],
+            &[(
+                entry.id.clone(),
+                ObjectCount {
+                    objects: n,
+                    ..ObjectCount::default()
+                },
+            )],
+        )
+    }
+
+    fn update_with(tracker: &mut UseTracker, entry: &NavEntry, count: ObjectCount) -> bool {
+        tracker.update(
+            std::iter::once(entry),
+            &[(entry.id.clone(), SyncState::Synced)],
+            &[(entry.id.clone(), count)],
         )
     }
 
@@ -174,5 +214,45 @@ mod tests {
         tracker.reset();
         assert_eq!(tracker.get(&pods.id), KindUse::Unknown);
         assert_eq!(tracker.get(&namespaces.id), KindUse::Unknown);
+    }
+
+    // covers UP-57: a kind that gained and lost its only object between two reads still unfolds.
+    #[test]
+    fn an_object_that_came_and_went_between_reads_counts() {
+        let mut tracker = UseTracker::default();
+        let jobs = entry(KindId::new("batch", "jobs"));
+        let seen = ObjectCount {
+            objects: 0,
+            ever_had: true,
+            limited_to: None,
+        };
+        assert!(update_with(&mut tracker, &jobs, seen));
+        assert_eq!(tracker.get(&jobs.id), KindUse::InUse);
+    }
+
+    // covers UP-57: a namespace-limited kind forgets its use when its namespaces change, and a
+    // cluster-wide kind keeps it.
+    #[test]
+    fn a_namespace_limited_kind_forgets_its_use_when_the_namespaces_change() {
+        let limited = |namespaces: &[&str], objects| ObjectCount {
+            objects,
+            ever_had: objects > 0,
+            limited_to: Some(namespaces.iter().map(|n| (*n).to_owned()).collect()),
+        };
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(update_with(&mut tracker, &pods, limited(&["a"], 2)));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        assert!(!update_with(&mut tracker, &pods, limited(&["a"], 0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        // The filter moves to an empty namespace: used before, not in use now.
+        assert!(update_with(&mut tracker, &pods, limited(&["b"], 0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+
+        let mut tracker = UseTracker::default();
+        let jobs = entry(KindId::new("batch", "jobs"));
+        assert!(update(&mut tracker, &jobs, SyncState::Synced, 1));
+        assert!(!update(&mut tracker, &jobs, SyncState::Synced, 0));
+        assert_eq!(tracker.get(&jobs.id), KindUse::InUse);
     }
 }

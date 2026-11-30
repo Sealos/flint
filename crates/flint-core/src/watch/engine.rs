@@ -809,6 +809,10 @@ impl Engine {
 
     fn finish_resync(&mut self) {
         self.store.finish_resync();
+        if self.namespace.is_none() {
+            // Listed across the whole cluster, whatever a namespace-limited list read before.
+            self.hub.set_limit(self.epoch, None);
+        }
         self.hub.set_objects(self.epoch, self.store.len());
         self.dirty = true;
     }
@@ -974,6 +978,8 @@ impl Engine {
             };
             let state = merged.state.clone();
             // Read counts after the lane states, so a lane that has synced has recorded its list.
+            let limit: Vec<String> = lanes.keys().cloned().collect();
+            self.hub.set_limit(self.epoch, Some(&limit));
             let objects = lanes.values().map(|lane| lane.hub.objects()).sum();
             self.hub.set_objects(self.epoch, objects);
             if !listening {

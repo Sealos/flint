@@ -82,7 +82,7 @@ pub use handle::{
     PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
     Subscription, WatchTiming,
 };
-pub use kind_use::{KindUse, UseTracker};
+pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
     FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
     LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
