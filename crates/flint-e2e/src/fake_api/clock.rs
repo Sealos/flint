@@ -88,6 +88,23 @@ pub fn map_timestamps(value: &mut Value, f: &impl Fn(i64) -> i64) {
     }
 }
 
+/// Moves every timestamp in `value` by `by` seconds, keeping its fraction as written.
+fn shift_timestamps(value: &mut Value, by: i64) {
+    match value {
+        Value::String(s) => {
+            if let Some((seconds, _)) = parse(s) {
+                // `parse` took the first 19 bytes as the seconds; the rest is the fraction and `Z`.
+                let fraction = &s[19..];
+                let shifted = format(seconds + by, 0);
+                *s = format!("{}{fraction}", shifted.trim_end_matches('Z'));
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| shift_timestamps(v, by)),
+        Value::Object(map) => map.values_mut().for_each(|v| shift_timestamps(v, by)),
+        _ => {}
+    }
+}
+
 /// How far a clock has run since its start. Tests move it forward or stop it.
 #[derive(Debug)]
 struct Elapsed {
@@ -187,9 +204,15 @@ impl Clock {
     /// [`Clock::rebase`] for a Table whose own `columnDefinitions` may be omitted (later watch
     /// events carry `null`): `columns` locates the `Age` column then, and the wire format stays.
     pub fn rebase_with_columns(&self, value: &mut Value, columns: &Value) {
-        map_timestamps(value, &|s| s + self.shift);
+        shift_timestamps(value, self.shift);
         self.render_ages(value, columns);
         self.render_restarts(value);
+    }
+
+    /// Shifts every timestamp a client sent from the server's time to fixture time, as objects
+    /// are stored, so that it reads back as sent, as on the API server.
+    pub fn unbase(&self, value: &mut Value) {
+        shift_timestamps(value, -self.shift);
     }
 
     /// Renders `"<n> (<age> ago)"` in the Restarts cells of rows that carry their last restart
@@ -308,6 +331,18 @@ mod tests {
         let after = clock.now_precise();
         assert!(after > before, "{after} after {before}");
         assert!(after < before + Duration::from_secs(60), "{after} jumped");
+    }
+
+    // A timestamp a client writes reads back as it sent it, fraction and all.
+    #[test]
+    fn a_written_timestamp_reads_back_as_sent() {
+        let clock = Clock::new(UNIX_EPOCH + Duration::from_secs(1_900_000_000));
+        let sent = json!({"at": "2030-03-17T17:46:40.123456789Z"});
+        let mut stored = sent.clone();
+        clock.unbase(&mut stored);
+        assert_ne!(stored, sent, "stored in fixture time");
+        clock.rebase(&mut stored);
+        assert_eq!(stored, sent);
     }
 
     #[test]

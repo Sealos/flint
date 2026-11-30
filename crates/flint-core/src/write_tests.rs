@@ -113,6 +113,7 @@ fn reviewed() -> ReviewedEdit {
         body: json!({"data": {"password": "aHVudGVyMg=="}}),
         secret: true,
         creates: false,
+        reviewed_spec: None,
         before: String::new(),
         after: String::new(),
     }
@@ -453,4 +454,23 @@ fn only_a_manifest_for_an_unshown_object_creates() {
     };
     assert!(!creates_when_absent(&unshown, &edit));
     assert!(!creates_when_absent(&unshown, &WriteProposal::Delete));
+}
+
+// covers #879: an apply keeps the spec its dry run stored to compare the write's with; a kind
+// without a spec has none, and a dry run that showed none fails closed.
+#[test]
+fn an_apply_keeps_the_spec_its_dry_run_stored() {
+    let spec = json!({"replicas": 2});
+    assert_eq!(
+        reviewed_spec(&json!({"spec": {"replicas": "2"}}), &json!({"spec": spec})),
+        Some(spec)
+    );
+    assert_eq!(
+        reviewed_spec(&json!({"data": {}}), &json!({"data": {}})),
+        None
+    );
+    assert_eq!(
+        reviewed_spec(&json!({"spec": {}}), &json!({})),
+        Some(Value::Null)
+    );
 }
