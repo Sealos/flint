@@ -636,7 +636,12 @@ fn confirm_plan(
     let on_ok = move |window: &mut Window, cx: &mut App| {
         // Runs once, whatever asks twice.
         if let Some(preview) = preview.borrow_mut().take() {
-            start_run(&this, &core, preview, &object, &lines, window, cx);
+            let (this, core, object, lines) =
+                (this.clone(), core.clone(), object.clone(), lines.clone());
+            // Once the plan has closed: the results are a dialog of their own.
+            window.defer(cx, move |window, cx| {
+                start_run(&this, &core, preview, &object, &lines, window, cx);
+            });
         }
         true
     };

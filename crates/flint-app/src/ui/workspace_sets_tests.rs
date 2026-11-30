@@ -1990,6 +1990,31 @@ async fn a_fleet_restart_runs_on_each_member_after_one_confirmation(cx: &mut Tes
     );
 }
 
+// covers #891: the plan closes when the run starts, so closing the results leaves no dialog.
+#[gpui_kit::test]
+async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, _| {
+        assert_eq!(window.find_all("ok").len(), 1, "the results alone");
+    })
+    .unwrap();
+    t.click(cx, "ok");
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(!confirm::any_open(window, cx), "no plan left underneath");
+    })
+    .unwrap();
+}
+
 // covers UP-100: the first member's failure stops the run: the next gets its dry run and nothing
 // else, and the results say which failed and which was not tried.
 #[gpui_kit::test]
