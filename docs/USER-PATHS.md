@@ -875,7 +875,42 @@ Deferred until cluster sets are scheduled (#199).
   owner. A problem disappears when it clears.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
-### UP-129 Pause, hold or resume a KEDA scaler
+### UP-129 See my External Secrets at a glance
+
+- **When** I open a cluster that serves the External Secrets operator's resource types, Config & Storage has an
+  External Secrets entry. Clusters without the types do not show it, and the generic API group lists stay.
+- **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
+  `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
+  gets one combined screen with a cluster column.
+- A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
+  or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
+  refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- No Secret value is read or shown.
+- Tests: unit (rules), ui, e2e.
+
+### UP-130 Be told when a secret store breaks
+
+- **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
+  and notifications.
+- Everything behind one broken store is one problem and one alert for the store, with the affected count. The
+  screen still lists each affected resource. Alerts never contain Secret values.
+- Tests: unit, ui, e2e.
+
+### UP-131 Refresh an External Secret
+
+- **When** I choose Refresh on one `ExternalSecret`, or on a store to refresh all failing and stale ones behind it in
+  one cluster.
+- **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
+  cluster set.
+- Tests: unit, ui, e2e (fake API).
+
+### UP-132 See what syncs a Secret
+
+- **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
+- **Then** editing or deleting that Secret warns first, as for Argo CD and Flux.
+- Tests: unit, ui.
+
+### UP-133 Pause, hold or resume a KEDA scaler
 - **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
 - **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
   any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which

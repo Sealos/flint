@@ -144,6 +144,7 @@ async fn the_limited_namespace_label_fits_the_minimum_width(cx: &mut TestAppCont
         denied: Vec::new(),
         reason: "pods is forbidden".into(),
         revisions: vec![1; 12],
+        unlisted: 0,
     }));
     let list = t.list(cx).unwrap();
     list.update(cx, |list, cx| list.set_snapshot(Arc::new(limited), cx));

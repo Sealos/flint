@@ -1,4 +1,4 @@
-//! The resource actions of a selected row (UP-53, UP-54, UP-129): delete, scale, rollout
+//! The resource actions of a selected row (UP-53, UP-54, UP-133): delete, scale, rollout
 //! restart, cordon, uncordon, drain, and an autoscaler's pause, hold and resume.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
@@ -1633,7 +1633,7 @@ mod tests {
         );
     }
 
-    // covers UP-129: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
+    // covers UP-133: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
     // actions even where it cannot be deleted; a ScaledJob and an HPA offer none of them.
     #[test]
     fn a_scaled_object_offers_pause_hold_and_resume() {

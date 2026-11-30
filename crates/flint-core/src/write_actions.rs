@@ -1805,7 +1805,7 @@ mod tests {
         }
     }
 
-    // covers UP-129: a pause, hold or resume is for a ScaledObject only, from the state its
+    // covers UP-133: a pause, hold or resume is for a ScaledObject only, from the state its
     // annotations say, and one that would change nothing, or a count past an int32, is refused.
     #[test]
     fn a_review_of_a_pause_reads_the_state_and_checks_the_kind() {

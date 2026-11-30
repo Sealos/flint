@@ -1,4 +1,4 @@
-//! Pause, hold and resume a KEDA ScaledObject (UP-129) through `review_write` and `run_write`,
+//! Pause, hold and resume a KEDA ScaledObject (UP-133) through `review_write` and `run_write`,
 //! against the fake API server serving `keda.sh` from a copy of the fixtures. No cluster needed.
 
 use std::path::Path;
@@ -163,7 +163,7 @@ fn pause(change: HoldChange) -> WriteProposal {
 
 const MERGE: &str = "application/merge-patch+json";
 
-// covers UP-129: each change is a server dry run at review, then one write at run: a JSON Merge
+// covers UP-133: each change is a server dry run at review, then one write at run: a JSON Merge
 // Patch of KEDA's two annotations as KEDA reads them, bound to the object's uid. Nothing else of
 // the object is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -222,7 +222,7 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
     }
 }
 
-// covers UP-129: Resume removes the pause and nothing else: a change made during the hold, to the
+// covers UP-133: Resume removes the pause and nothing else: a change made during the hold, to the
 // held count, another annotation or the spec, is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_keeps_a_change_made_during_the_hold() {
@@ -242,7 +242,7 @@ async fn resume_keeps_a_change_made_during_the_hold() {
     assert_eq!(live(&server)["spec"]["maxReplicaCount"], 20);
 }
 
-// covers UP-129: a pause or a hold is bound to the state it was reviewed from: another pause by
+// covers UP-133: a pause or a hold is bound to the state it was reviewed from: another pause by
 // then is a conflict, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_changed_since_the_review_is_a_conflict() {
@@ -265,7 +265,7 @@ async fn a_pause_changed_since_the_review_is_a_conflict() {
     }
 }
 
-// covers UP-129: a review is bound to the object it read: run for another target, or once the
+// covers UP-133: a review is bound to the object it read: run for another target, or once the
 // object was deleted and created again under its name, nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_is_bound_to_its_target() {
@@ -293,7 +293,7 @@ async fn a_review_is_bound_to_its_target() {
     assert_eq!(annotations(&server), json!({}));
 }
 
-// covers UP-129, UP-54: a protected cluster refuses each change at review, and RBAC refusing the
+// covers UP-133, UP-54: a protected cluster refuses each change at review, and RBAC refusing the
 // patch refuses it at the dry run; nothing is stored either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_change() {
@@ -337,7 +337,7 @@ async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_change() {
     assert_eq!(annotations(&server), json!({}));
 }
 
-// covers UP-129, UP-06: a kubeconfig that can't be read by the time the change runs refuses it,
+// covers UP-133, UP-06: a kubeconfig that can't be read by the time the change runs refuses it,
 // and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_kubeconfig_refuses_the_change() {

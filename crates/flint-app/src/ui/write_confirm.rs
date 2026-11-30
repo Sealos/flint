@@ -849,7 +849,7 @@ mod tests {
         );
     }
 
-    // covers UP-129: a pause, hold or resume says the state it starts from, what KEDA will do
+    // covers UP-133: a pause, hold or resume says the state it starts from, what KEDA will do
     // and the annotations it writes; none of them takes the button, and each says what it did.
     #[test]
     fn an_autoscalers_pause_is_worded_with_its_state_and_annotations() {
