@@ -356,3 +356,70 @@ async fn probe_read_only(
     }
     Ok(failures)
 }
+
+// covers UP-50: the editor's inline validation against the dev cluster's own schema, read by
+// the read-only client: a valid Deployment and ConfigMap pass, and a wrong type, an unknown
+// field and a missing required field are each underlined where they are.
+#[tokio::test]
+#[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
+async fn up_50_inline_validation_uses_the_clusters_schema() {
+    use flint_core::yaml_check::{Severity, check};
+    use flint_core::yaml_schema;
+
+    let loaded = kubeconfig::load(&[test_kubeconfig()]);
+    let context = loaded.contexts.first().expect("a context").name.clone();
+    assert_local_kind(&loaded.merged, &context);
+    let reader = cluster::connect(&loaded.merged, &context).await.unwrap();
+    let wait = Duration::from_secs(30);
+    let apps = yaml_schema::fetch(&reader, "apps/v1", wait).await.unwrap();
+    let core = yaml_schema::fetch(&reader, "v1", wait).await.unwrap();
+
+    let deployment = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: nginx
+        resources:
+          limits:
+            cpu: 1
+            memory: 64Mi
+";
+    assert_eq!(check(deployment, Some(&apps)), vec![]);
+    let configmap = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: b\n";
+    assert_eq!(check(configmap, Some(&core)), vec![]);
+
+    let wrong = deployment
+        .replace("replicas: 2", "replicas: two")
+        .replace("  selector:", "  selectr:");
+    let problems = check(&wrong, Some(&apps));
+    assert!(
+        problems.iter().all(|p| p.severity == Severity::Warning),
+        "{problems:?}"
+    );
+    let found: Vec<(u32, &str)> = problems
+        .iter()
+        .map(|p| (p.line, p.message.as_str()))
+        .collect();
+    for expected in [
+        (5, "\"spec.replicas\" must be an integer, not a string"),
+        (6, "unknown field \"selectr\" in \"spec\""),
+        (4, "\"spec\" is missing the required field \"selector\""),
+    ] {
+        assert!(found.contains(&expected), "{expected:?} in {found:?}");
+    }
+    let bad = configmap.replace("  a: b", "  a: [b]");
+    assert_eq!(check(&bad, Some(&core)).len(), 1);
+}
