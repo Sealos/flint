@@ -1,4 +1,6 @@
 //! UP-26: the whole app with 10,000 pods and a burst of 200 deletes, on the fake API server.
+//! `FLINT_E2E_LOAD_PODS` sets the pod count (default 10,000) and `FLINT_E2E_LOAD_SOAK_SECS` adds
+//! a soak with a log tab following (default 0, none); `scripts/benchmark.sh` sets both.
 //!
 //! Nightly only (`macos-load` in `memory.yml`): the PR and master suite skips it by name. It
 //! records its numbers and fails only on a gross regression: a round-trip over the live-list
@@ -16,12 +18,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use flint_e2e::app::{App, AppOptions, WAIT};
 use flint_e2e::backend::TestCluster;
-use flint_e2e::fake_api::Options;
+use flint_e2e::fake_api::{ContainerLog, Options};
 use serde_json::{Value, json};
 
 use crate::support::*;
 
-const PODS: usize = 10_000;
+const DEFAULT_PODS: usize = 10_000;
 const BURST: usize = 200;
 const NAMESPACE: &str = "demo";
 /// Keys sent after the burst, so the input latency has samples whatever the burst's length.
@@ -29,8 +31,33 @@ const QUIET_KEYS: usize = 100;
 /// The keys the input latency is measured with: the list cursor and scrolling. Whether the list
 /// handles one does not matter; the window draws a frame after each either way.
 const KEYS: [&str; 4] = ["down", "down", "pagedown", "up"];
+/// A pod of the fixtures with a log, followed during the soak.
+const LOGGED_POD: &str = "web-69c6f74b8b-qv4xv";
+const SOAK_LINE_EVERY: Duration = Duration::from_millis(100);
+const SOAK_SAMPLE_EVERY: Duration = Duration::from_secs(10);
 /// How often the app's memory is read during the burst.
 const RSS_SAMPLE_EVERY: Duration = Duration::from_millis(50);
+
+/// How many pods the run generates: `FLINT_E2E_LOAD_PODS`, more than the burst deletes.
+fn pods_to_generate() -> Result<usize> {
+    let pods = env_number("FLINT_E2E_LOAD_PODS")?.map_or(DEFAULT_PODS, |n| n as usize);
+    ensure!(
+        pods > BURST,
+        "FLINT_E2E_LOAD_PODS is {pods}; it must exceed the {BURST} pods the burst deletes"
+    );
+    Ok(pods)
+}
+
+/// A whole number from the environment variable `name`, if it is set.
+fn env_number(name: &str) -> Result<Option<u64>> {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            v.parse()
+                .with_context(|| format!("{name} is not a whole number: {v}"))
+        })
+        .transpose()
+}
 
 fn pod_name(index: usize) -> String {
     format!("load-{index:05}")
@@ -52,7 +79,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 /// Adds [`PODS`] rows to the pods table of the fixtures at `root`. In the fixtures rather than
 /// through `FakeApiServer::add_pod`, whose scan of the rows makes 10,000 calls take minutes.
-fn add_generated_pods(root: &Path) -> Result<()> {
+fn add_generated_pods(root: &Path, pods: usize) -> Result<()> {
     let path = root.join("tables/core/v1/pods.json");
     let mut table: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     let rows = table["rows"].as_array_mut().context("the pods table")?;
@@ -64,7 +91,7 @@ fn add_generated_pods(root: &Path) -> Result<()> {
     if let Some(metadata) = template["object"]["metadata"].as_object_mut() {
         metadata.remove("annotations");
     }
-    rows.extend((0..PODS).map(|index| {
+    rows.extend((0..pods).map(|index| {
         let mut row = template.clone();
         row["cells"][0] = pod_name(index).into();
         row["object"]["metadata"]["name"] = pod_name(index).into();
@@ -197,6 +224,70 @@ fn check_converged(state: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The number of the newest soak line the first dock tab shows.
+fn newest_soak_line(state: &Value) -> Result<u64> {
+    state["dock"]["tabs"][0]["logs"]["last_lines"]
+        .as_array()
+        .and_then(|lines| lines.iter().rev().find_map(|l| l["text"].as_str()))
+        .and_then(|text| text.strip_prefix("INFO soak line "))
+        .and_then(|n| n.parse().ok())
+        .context("a soak line among the log tab's newest lines")
+}
+
+/// Opens a log tab on a pod and follows it for `soak` while a line arrives every
+/// [`SOAK_LINE_EVERY`], reading the app's memory every [`SOAK_SAMPLE_EVERY`].
+fn soak_with_log_tab(
+    app: &App,
+    fake: &flint_e2e::fake_api::FakeApiServer,
+    pid: u32,
+    soak: Duration,
+) -> Result<Value> {
+    app.select_row(Some(NAMESPACE), LOGGED_POD)?;
+    app.wait_for("/detail/name", Equals(LOGGED_POD.into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    app.dispatch("detail::OpenLogs", Value::Null)?;
+    app.wait_for("/dock/tabs/0/status/state", Equals("streaming".into()))?;
+    let log = ContainerLog::new(NAMESPACE, LOGGED_POD);
+    let rss_start = rss_kib(pid)?;
+    let (mut peak, mut written) = (rss_start, 0u64);
+    // The newest line number the tab showed at the last sample, and how many lines had been
+    // written then: the tab must have caught up with those by the next sample.
+    let mut written_at_sample = 0u64;
+    let end = Instant::now() + soak;
+    let mut next_sample = Instant::now() + SOAK_SAMPLE_EVERY;
+    while Instant::now() < end {
+        fake.append_log(&log, &format!("INFO soak line {written}"));
+        written += 1;
+        if Instant::now() >= next_sample {
+            peak = peak.max(rss_kib(pid)?);
+            let shown = newest_soak_line(&app.state()?)?;
+            // A log that stopped (a reconnect that ended in an error, say) fails the soak
+            // instead of recording the memory of an idle tab.
+            ensure!(
+                shown + 1 >= written_at_sample,
+                "the log tab stopped receiving lines: it shows line {shown}, and {written_at_sample} \
+                 were written a sample ago"
+            );
+            written_at_sample = written;
+            next_sample += SOAK_SAMPLE_EVERY;
+        }
+        std::thread::sleep(SOAK_LINE_EVERY);
+    }
+    let shown = newest_soak_line(&app.state()?)?;
+    ensure!(
+        shown + 1 >= written_at_sample,
+        "the log tab stopped receiving lines: it shows line {shown}, and {written_at_sample} \
+         were written a sample ago"
+    );
+    let rss_end = rss_kib(pid)?;
+    Ok(json!({
+        "rss_start_kib": rss_start,
+        "rss_end_kib": rss_end,
+        "rss_peak_kib": peak.max(rss_end),
+        "log_lines_written": written,
+    }))
+}
+
 // covers UP-26
 #[test]
 #[ignore = "app e2e load test: nightly, needs macOS with a GUI session (see docs/TESTING.md)"]
@@ -204,23 +295,32 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     let fixtures = tempfile::tempdir()?;
     let options = Options::default();
     copy_tree(&options.fixtures, fixtures.path())?;
-    add_generated_pods(fixtures.path())?;
+    let generated = pods_to_generate()?;
+    let soak = Duration::from_secs(env_number("FLINT_E2E_LOAD_SOAK_SECS")?.unwrap_or(0));
+    add_generated_pods(fixtures.path(), generated)?;
     let cluster = TestCluster::fake(Options {
         fixtures: fixtures.path().to_owned(),
         ..options
     })?;
     let fake = cluster.fake_server().context("a fake cluster")?;
     let before = fake.rows(&fake.gvr("pods")).len();
-    ensure!(before >= PODS, "only {before} pods were served");
+    ensure!(before >= generated, "only {before} pods were served");
     let after = before - BURST;
 
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    // From process spawn, not from the harness's own set-up. The launch ends when the app
+    // answers a request, not when its socket first accepts a connection.
+    let launching = app.spawned_at();
+    app.state()?;
+    let launched_in = launching.elapsed();
     connect(&app, &cluster.context)?;
     let opening = Instant::now();
     app.open_view("pods")?;
     app.wait_for("/list/total", Equals(before.into()))?;
     app.wait_for("/list/sync", Equals("live".into()))?;
     let opened_in = opening.elapsed();
+    // Process start to a live list of every pod: launch, connect, discovery and the first list.
+    let cold_start_in = launching.elapsed();
     let pid = app.pid();
     let rss_before = rss_kib(pid)?;
 
@@ -279,7 +379,7 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
     round_trips.sort();
     let slowest = round_trips.last().copied();
     let bound = latency_bound();
-    let verdict = outcome
+    let burst_verdict = outcome
         .and_then(|state| check_converged(&state))
         .and(quiet)
         .and_then(|()| {
@@ -298,6 +398,16 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
             );
             Ok(())
         });
+    // The soak only runs after a good burst: its memory means nothing on a broken run.
+    let soaked = if burst_verdict.is_ok() && !soak.is_zero() {
+        Some(soak_with_log_tab(&app, fake, pid, soak))
+    } else {
+        None
+    };
+    let verdict = burst_verdict.and_then(|()| match &soaked {
+        Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+        _ => Ok(()),
+    });
     // The first line only: an app error goes on with the whole state and log.
     let failure = verdict
         .as_ref()
@@ -307,6 +417,8 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
         "pods": before,
         "deleted": BURST,
         "failure": failure,
+        "app_launch_ms": launched_in.as_millis() as u64,
+        "cold_start_ms": cold_start_in.as_millis() as u64,
         "list_opened_ms": opened_in.as_millis() as u64,
         "converged_ms": converged_in.as_millis() as u64,
         "round_trips": round_trips.len(),
@@ -324,6 +436,10 @@ fn up_26_large_list_stays_responsive() -> Result<()> {
         "rss_peak_during_burst_kib": rss_peak,
         "rss_samples_during_burst": rss_samples.load(Ordering::Relaxed),
         "rss_after_burst_kib": rss_after,
+        "soak_secs": soak.as_secs(),
+        "soak": soaked.as_ref().and_then(|s| s.as_ref().ok()),
+        // The automation channel has no frame-time probe yet, so list scroll is not measured.
+        "scroll_frame_ms": null,
     });
     eprintln!("UP-26 load: {report}");
     let written = std::env::var_os("FLINT_E2E_LOAD_REPORT")

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Runs the UP-26 load test (10,000 pods on the fake API server, then a burst of 200 deletes) and
-# writes its numbers with the machine and commit they came from:
+# Runs the UP-26 load test on the fake API server at each pod count (default 1000, 5000 and
+# 10000), then a burst of 200 deletes, then a soak with a log tab following, and writes the
+# numbers with the machine and commit they came from:
 #
-#   scripts/benchmark.sh [--profile debug|optimized] [output.json]
+#   scripts/benchmark.sh [--profile debug|optimized] [--pods 1000,5000,10000]
+#                        [--soak-minutes 30] [output.json]
+#
+#   --pods           pod counts, comma separated; each is a separate run of the app
+#   --soak-minutes   how long a log tab follows after the burst (default 30, 0 skips the soak);
+#                    the soak adds that long to every pod count
 #
 # The method is in docs/BENCHMARK.md. This reuses the nightly test (`macos-load` in
 # .github/workflows/memory.yml) rather than a second harness.
@@ -12,27 +18,55 @@
 #               (target/benchmark). The automation channel the test needs refuses --release, so
 #               this is the closest build to a shipped one; debug assertions stay on.
 #
-# Only the fake API server is used. The script sets KUBECONFIG itself and refuses to run when the
-# caller's points anywhere else, so a real cluster's kubeconfig cannot be picked up. macOS only
+# Only the fake API server is used. KUBECONFIG must be unset, /dev/null or the dev kind config
+# (.dev/kubeconfig); anything else (a real cluster's config, a list of files) fails at once. The
+# script then sets KUBECONFIG=/dev/null itself: even the kind config is never read. macOS only
 # (the test opens a window).
 set -euo pipefail
 
 profile=optimized
+pods=1000,5000,10000
+soak_minutes=30
 out=
 caller=$PWD
 while [ $# -gt 0 ]; do
   case $1 in
     --profile) profile=${2:-}; shift 2 ;;
-    -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+    --pods) pods=${2:-}; shift 2 ;;
+    --soak-minutes) soak_minutes=${2:-}; shift 2 ;;
+    -h | --help) sed -n '2,22p' "$0"; exit 0 ;;
     *) out=$1; shift ;;
   esac
 done
 case $profile in debug | optimized) ;; *) echo "error: --profile is debug or optimized" >&2; exit 2 ;; esac
 
+# Fail before anything is built if KUBECONFIG could reach a real cluster: it must be unset,
+# /dev/null or the dev kind config, named as one file (a relative path is the caller's).
 if [ -n "${KUBECONFIG:-}" ] && [ "$KUBECONFIG" != /dev/null ]; then
-  echo "error: KUBECONFIG is set to $KUBECONFIG; this benchmark runs on the fake API only. Unset it." >&2
-  exit 1
+  case $KUBECONFIG in
+    *:*) echo "error: KUBECONFIG is a list ($KUBECONFIG); it must be one file: unset, /dev/null or .dev/kubeconfig." >&2; exit 1 ;;
+  esac
+  case $KUBECONFIG in /*) kubeconfig_path=$KUBECONFIG ;; *) kubeconfig_path=$caller/$KUBECONFIG ;; esac
+  if [ ! -f "$kubeconfig_path" ] || [ "$(basename "$kubeconfig_path")" != kubeconfig ] ||
+    [ "$(basename "$(dirname "$kubeconfig_path")")" != .dev ]; then
+    echo "error: KUBECONFIG is $KUBECONFIG; it must be unset, /dev/null or the dev kind config (.dev/kubeconfig)." >&2
+    exit 1
+  fi
 fi
+# Base 10 always: a leading zero is not octal. The values are checked as numbers, not by length.
+case $soak_minutes in '' | *[!0-9]*) echo "error: --soak-minutes is a whole number" >&2; exit 2 ;; esac
+soak_minutes=$((10#$soak_minutes))
+case $pods in '' | *[!0-9,]* | ,* | *,, | *,) echo "error: --pods is a comma separated list of counts" >&2; exit 2 ;; esac
+IFS=, read -r -a requested <<<"$pods"
+counts=()
+for n in "${requested[@]}"; do
+  n=$((10#$n))
+  if [ "$n" -lt 1000 ]; then
+    echo "error: each pod count must be 1000 or more (got $n)" >&2
+    exit 2
+  fi
+  counts+=("$n")
+done
 export KUBECONFIG=/dev/null
 if [ "$(uname -s)" != Darwin ]; then
   echo "error: the app test needs macOS and a GUI session" >&2
@@ -66,29 +100,60 @@ if [ -z "$app_bin" ] || [ ! -f "$app_bin" ]; then
 fi
 
 raw=$(mktemp)
-trap 'rm -f "$raw"' EXIT
-# A failing load test still writes its report (with the failure in it); keep that report and
-# return the test's status after it is packaged.
-status=0
-FLINT_E2E_APP_BIN="$app_bin" FLINT_E2E_LOAD_REPORT="$raw" \
-  cargo test -p flint-e2e --test app --locked -- \
-  --ignored --exact load::up_26_large_list_stays_responsive --nocapture || status=$?
-if [ ! -s "$raw" ]; then
-  echo "error: the load test wrote no report (exit status $status)" >&2
-  exit $((status == 0 ? 1 : status))
-fi
+runs=$(mktemp)
+trap 'rm -f "$raw" "$runs"' EXIT
 
-result=$(jq -n --slurpfile load "$raw" \
-  --arg commit "$commit" --argjson dirty "$dirty" --arg profile "$profile" \
-  --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  --arg cpu "$(sysctl -n machdep.cpu.brand_string)" \
-  --argjson ram_bytes "$(sysctl -n hw.memsize)" \
-  --arg os "$(sw_vers -productName) $(sw_vers -productVersion)" \
-  --arg rustc "$(rustc --version)" \
-  '{commit: $commit, dirty: $dirty, profile: $profile, date: $date, cpu: $cpu,
-    ram_bytes: $ram_bytes, os: $os, rustc: $rustc, load: $load[0]}')
-if [ -n "$out" ]; then
-  printf '%s\n' "$result" >"$out"
-fi
-printf '%s\n' "$result"
+# Writes everything run so far, marking the first run that failed. Called after every run, so a
+# later failure never loses the completed runs.
+package() {
+  local result
+  result=$(jq -n --slurpfile loads "$runs" \
+    --arg commit "$commit" --argjson dirty "$dirty" --arg profile "$profile" \
+    --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg cpu "$(sysctl -n machdep.cpu.brand_string)" \
+    --argjson ram_bytes "$(sysctl -n hw.memsize)" \
+    --arg os "$(sw_vers -productName) $(sw_vers -productVersion)" \
+    --arg rustc "$(rustc --version)" \
+    --arg opt_level "${CARGO_PROFILE_DEV_OPT_LEVEL:-0}" \
+    --arg debug_info "${CARGO_PROFILE_DEV_DEBUG:-2}" \
+    --argjson planned "$(printf '%s\n' "${counts[@]}" | jq -sc .)" \
+    '{commit: $commit, dirty: $dirty, profile: $profile, date: $date, cpu: $cpu,
+      ram_bytes: $ram_bytes, os: $os, rustc: $rustc, backend: "fake API server",
+      cargo_profile: {name: "dev", opt_level: $opt_level, debug_info: $debug_info,
+                      debug_assertions: true, features: ["automation"]},
+      planned_pods: $planned,
+      failed_run: ([$loads[] | select(.exit_status != 0) | .pods_requested] | first),
+      complete: (($loads | length) == ($planned | length)),
+      runs: $loads}')
+  if [ -n "$out" ]; then
+    printf '%s\n' "$result" >"$out"
+  fi
+  printf '%s\n' "$result"
+}
+
+# A failing load test still writes its report (with the failure in it); every report is kept
+# with the pod count asked for and the test's exit status.
+status=0
+for count in "${counts[@]}"; do
+  echo "benchmark: $count pods, soak $soak_minutes min" >&2
+  : >"$raw"
+  run_status=0
+  FLINT_E2E_APP_BIN="$app_bin" FLINT_E2E_LOAD_REPORT="$raw" FLINT_E2E_LOAD_PODS="$count" \
+    FLINT_E2E_LOAD_SOAK_SECS=$((soak_minutes * 60)) \
+    cargo test -p flint-e2e --test app --locked -- \
+    --ignored --exact load::up_26_large_list_stays_responsive --nocapture || run_status=$?
+  if [ -s "$raw" ]; then
+    jq -c --argjson n "$count" --argjson st "$run_status" '. + {pods_requested: $n, exit_status: $st}' "$raw" >>"$runs"
+  else
+    echo "error: the load test wrote no report at $count pods (exit status $run_status)" >&2
+    [ "$run_status" -eq 0 ] && run_status=1
+    jq -nc --argjson n "$count" --argjson st "$run_status" \
+      '{pods_requested: $n, exit_status: $st, failure: "the load test wrote no report"}' >>"$runs"
+    package
+    exit "$run_status"
+  fi
+  [ "$status" -eq 0 ] && status=$run_status
+done
+
+package
 exit "$status"
