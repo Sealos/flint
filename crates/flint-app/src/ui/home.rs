@@ -599,16 +599,34 @@ pub(super) fn render(
                 ),
         );
     }
-    link_focus_then(v_flex().id("home"), scope, reveal)
+    let screen = link_focus_then(v_flex().id("home"), scope, reveal)
         .track_focus(scope)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .px_6()
+        .pb_6()
+        // Under the blank band on macOS, which replaces the top padding.
+        .pt(px(if cfg!(target_os = "macos") { 16. } else { 24. }))
+        .child(content)
+        .test_support();
+    // On macOS the top strip is its own element, outside the focusable screen: a press on the
+    // screen takes focus and arrives handled, so the window's drag strip under a screen that
+    // reached the top would never move the window. Elsewhere nothing drags the window, and the
+    // screen keeps the whole area.
+    let band = if cfg!(target_os = "macos") {
+        super::workspace::HEADER_HEIGHT
+    } else {
+        0.
+    };
+    v_flex()
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .p_6()
-        .child(content)
-        .test_support()
+        .child(div().flex_none().w_full().h(px(band)))
+        .child(screen)
         .into_any_element()
 }
 

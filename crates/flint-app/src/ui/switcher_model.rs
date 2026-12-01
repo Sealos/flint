@@ -588,6 +588,7 @@ mod tests {
                         namespace: ns.map(Arc::from),
                         resource_version: "1".into(),
                         generation: None,
+                        controller_owner: None,
                         created: None,
                         labels: Box::new([]),
                         cells: Box::new([]),

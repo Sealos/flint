@@ -623,6 +623,12 @@ pub struct ListState {
     pub filter: String,
     pub sort: Option<SortState>,
     pub wide: bool,
+    /// The ReplicaSet revision preference, when the list offers the toggle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_old_revisions: Option<bool>,
+    /// The number in the list header when old revisions are hidden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_revisions_hidden: Option<usize>,
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
@@ -643,6 +649,9 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
+    /// An old ReplicaSet revision shown while its list hides old revisions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dimmed: bool,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.

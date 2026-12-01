@@ -1,5 +1,5 @@
 //! Helpers shared by view tests that need the whole window: the workspace over kubeconfig
-//! contexts on 127.0.0.1, core events fed in as the core sends them, and rows fed by hand.
+//! test contexts, core events fed in as the core sends them, and rows fed by hand.
 //!
 //! Views keep their state private. The few hooks these helpers need are inherent impls in test
 //! files that are children of the view's module: [`Workspace`]'s in `workspace_tests.rs`,
@@ -52,7 +52,7 @@ pub struct TestWorkspace {
     /// `kind-beta`'s server: a local port nothing listens on.
     pub refused_server: String,
     /// The silent server. It never answers; tests can check that nothing connected to it.
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     /// The config dir, holding `settings.toml` and `state.toml`.
     pub dir: PathBuf,
     /// Every connection state each cluster has shown, in order (repeats collapsed).
@@ -159,7 +159,6 @@ pub async fn open_workspace_with(
     dir: &Path,
     kubeconfigs: impl FnOnce(&Path, &Servers) -> Vec<PathBuf>,
 ) -> TestWorkspace {
-    cx.executor().allow_parking();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!(
         "https://127.0.0.1:{}",
@@ -176,6 +175,43 @@ pub async fn open_workspace_with(
         refused: format!("https://127.0.0.1:{refused_port}"),
     };
     let kubeconfig_base = kubeconfigs(dir, &servers);
+    test_workspace(cx, dir, kubeconfig_base, servers, Some(listener)).await
+}
+
+/// Opens a ReplicaSets list with discovery and snapshots fed in, without connecting the core.
+pub async fn open_replicaset_workspace(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    rows: &[(&str, i64)],
+) -> TestWorkspace {
+    let servers = Servers {
+        silent: "https://127.0.0.1:9".into(),
+        refused: "https://127.0.0.1:10".into(),
+    };
+    let kubeconfig_base = alpha_and_beta(dir, &servers);
+    let t = test_workspace(cx, dir, kubeconfig_base, servers, None).await;
+    let mut sections = standard_sections();
+    sections[0].entries.push(entry(
+        "apps",
+        "replicasets",
+        "ReplicaSet",
+        "Replica Sets",
+        true,
+    ));
+    t.feed(cx, Event::ActiveChanged(Some("kind-alpha".into())));
+    t.show_connected_alpha(cx, sections);
+    t.open_kind(cx, "replicasets", replicasets(rows, 1)).await;
+    t
+}
+
+async fn test_workspace(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    kubeconfig_base: Vec<PathBuf>,
+    servers: Servers,
+    listener: Option<TcpListener>,
+) -> TestWorkspace {
+    cx.executor().allow_parking();
     let (window, workspace, model) = open_window_over(cx, dir, kubeconfig_base);
     let states: Rc<RefCell<Vec<(String, ConnectionState)>>> = Rc::default();
     let record = states.clone();
@@ -203,7 +239,7 @@ pub async fn open_workspace_with(
         window,
         workspace,
         model,
-        server,
+        server: servers.silent,
         refused_server: servers.refused,
         listener,
         dir: dir.to_owned(),
@@ -461,6 +497,10 @@ impl TestWorkspace {
             matches!(s, ConnectionState::Connecting)
         })
         .await;
+        self.show_connected_alpha(cx, sections);
+    }
+
+    fn show_connected_alpha(&self, cx: &mut TestAppContext, sections: Vec<NavSection>) {
         self.feed(
             cx,
             Event::ConnectionChanged {
@@ -682,7 +722,7 @@ impl TestWorkspace {
     /// connection, or has failed without reaching it. While the connection is held, open and
     /// unanswered, the attempt neither fails nor retries.
     pub async fn wait_for_alpha_attempt(&self, cx: &mut TestAppContext) -> Option<TcpStream> {
-        let listener = self.listener.try_clone().unwrap();
+        let listener = self.listener.as_ref().unwrap().try_clone().unwrap();
         listener.set_nonblocking(true).unwrap();
         let states = self.states.clone();
         let accepted: Rc<RefCell<Option<TcpStream>>> = Rc::default();
@@ -708,8 +748,9 @@ impl TestWorkspace {
 
     /// Whether anything has connected to the silent server (`kind-alpha`'s) so far.
     pub fn server_was_contacted(&self) -> bool {
-        self.listener.set_nonblocking(true).unwrap();
-        match self.listener.accept() {
+        let listener = self.listener.as_ref().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        match listener.accept() {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
             Err(e) => panic!("accept: {e}"),
@@ -843,6 +884,34 @@ pub fn pods(rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
     objects(KindId::pods(), rows, SyncState::Synced, 1)
 }
 
+/// ReplicaSets with an apps Deployment as their controller, with equal desired/current counts.
+pub fn replicasets(rows: &[(&str, i64)], version: u64) -> Arc<KindSnapshot> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|&(name, count)| ("demo", name, count))
+        .collect();
+    let kind = KindId::new("apps", "replicasets");
+    let mut snapshot = Arc::unwrap_or_clone(objects(kind, &rows, SyncState::Synced, version));
+    snapshot.columns = [
+        column("Name", ColumnRole::Name, ColumnType::String, 0),
+        column("Namespace", ColumnRole::Namespace, ColumnType::String, 0),
+        column("Current", ColumnRole::Value, ColumnType::Integer, 0),
+        column("Desired", ColumnRole::Value, ColumnType::Integer, 0),
+    ]
+    .into();
+    for row in &mut snapshot.rows {
+        let row = Arc::make_mut(row);
+        row.controller_owner = Some(flint_core::table::ControllerOwner {
+            group: "apps".into(),
+            kind: "Deployment".into(),
+            uid: "deployment-uid".into(),
+        });
+        let count = row.cells[2].clone();
+        row.cells = Box::new([Cell::Name, Cell::Namespace, count.clone(), count]);
+    }
+    Arc::new(snapshot)
+}
+
 /// A list of `kind` with (namespace, name, restarts) rows in `state`, in snapshot order. With
 /// every namespace `""`, the kind is cluster-scoped.
 pub fn objects(
@@ -881,6 +950,7 @@ pub fn objects(
                 namespace: (!ns.is_empty()).then(|| (*ns).into()),
                 resource_version: version.to_string().into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: cells.into_boxed_slice(),
