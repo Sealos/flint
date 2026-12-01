@@ -64,6 +64,12 @@ pub enum Command {
     },
     /// Release the left button at the point `Pointer` names, then let go of the modifiers.
     MouseUp(Pointer),
+    /// Turn the mouse wheel at the point `Pointer` names by `by` points: positive scrolls down,
+    /// to what is below, negative up. Whatever scrolls under that point takes it.
+    Scroll {
+        pointer: Pointer,
+        by: f32,
+    },
     /// Resize the window to `width` by `height` points, to check narrow and short layouts.
     ResizeWindow {
         width: f32,
@@ -194,7 +200,7 @@ struct PointerArgs {
     modifiers: Vec<String>,
 }
 
-/// Reads a `mouse_down`, `mouse_move` or `mouse_up` request.
+/// Reads a `mouse_down`, `mouse_move`, `mouse_up` or `scroll` request.
 fn pointer_of(cmd: &str, args: Value) -> Result<Pointer, Error> {
     let a: PointerArgs = args_of(cmd, args)?;
     let invalid = |why: &str| Error::new(ErrorCode::InvalidArgs, format!("{cmd}: {why}"));
@@ -406,6 +412,21 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
                 pressed,
             }
         }
+        "scroll" => {
+            let mut args = args;
+            let by = args
+                .as_object_mut()
+                .and_then(|args| args.remove("by"))
+                .and_then(|by| by.as_f64())
+                .filter(|by| by.is_finite())
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::InvalidArgs, "scroll: takes `by`, in points")
+                })?;
+            Command::Scroll {
+                pointer: pointer_of(cmd, args)?,
+                by: by as f32,
+            }
+        }
         "resize_window" => {
             let a: SizeArgs = args_of(cmd, args)?;
             let sizes = MIN_WINDOW..=MAX_WINDOW;
@@ -598,6 +619,19 @@ mod tests {
                     modifiers: vec![]
                 },
                 pressed: false
+            }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"scroll","args":{"id":"set-dashboard","by":120}}"#),
+            Command::Scroll {
+                pointer: Pointer {
+                    at: PointerAt::Element {
+                        id: "set-dashboard".into(),
+                        offset: None
+                    },
+                    modifiers: vec![]
+                },
+                by: 120.
             }
         );
         assert_eq!(

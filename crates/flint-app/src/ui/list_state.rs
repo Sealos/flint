@@ -56,6 +56,7 @@ impl CombinedResourceList {
                     namespace: info.namespace.map(str::to_owned),
                     name: info.name.to_owned(),
                     selected: self.selected.as_ref() == Some(&id),
+                    dimmed: false,
                     // Reversed so the first of two equal headers wins: Flint's Cluster column
                     // over a server column also named Cluster.
                     cells_by_column: names
@@ -134,6 +135,8 @@ impl CombinedResourceList {
                 })
             }),
             wide: self.show_wide,
+            show_old_revisions: None,
+            old_revisions_hidden: None,
             problems_only: self.problems.is_on(),
             placeholder: self.empty_state().map(|empty| match empty {
                 list_model::combined::EmptyState::Loading => "loading",
@@ -189,6 +192,7 @@ impl ResourceList {
                     namespace: row.namespace.as_deref().map(str::to_owned),
                     name: row.name.to_string(),
                     selected: selected == Some(&*row.uid),
+                    dimmed: self.old_revisions.dims(row),
                     cells_by_column: columns
                         .iter()
                         .zip(&cells)
@@ -217,6 +221,11 @@ impl ResourceList {
                 descending,
             }),
             wide: self.show_wide,
+            show_old_revisions: self
+                .has_old_revision_toggle()
+                .then_some(self.show_old_revisions),
+            old_revisions_hidden: (self.old_revisions.hidden_in_scope > 0)
+                .then_some(self.old_revisions.hidden_in_scope),
             problems_only: self.problems.is_on(),
             placeholder: self.placeholder_kind(),
             banners: self.banner_states(),

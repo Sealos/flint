@@ -17,7 +17,7 @@ pub fn link_focus<E: InteractiveElement>(element: E, scope: &FocusHandle) -> E {
     link_focus_then(element, scope, Rc::new(|_, _| {}))
 }
 
-/// [`link_focus`], and `then` runs after each move: to scroll what took focus into view.
+/// `link_focus`, and `then` runs after each move: to scroll what took focus into view.
 pub fn link_focus_then<E: InteractiveElement>(
     element: E,
     scope: &FocusHandle,
