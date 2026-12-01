@@ -72,6 +72,17 @@ async fn the_keys_are_off_by_default(cx: &mut TestAppContext) {
     assert_eq!(selected(cx, &t).as_deref(), Some("api"));
 }
 
+/// The spoken kind of each dock tab, in order.
+fn dock_tab_kinds(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<Option<&'static str>> {
+    t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        dock.tab_ids()
+            .iter()
+            .map(|id| dock.tab(*id).unwrap().item(cx).tab_kind().map(|(_, k)| k))
+            .collect()
+    })
+}
+
 // covers UP-155: j and k, g and G move over the rows, l and s open logs and a shell of the
 // selected pod.
 #[gpui_kit::test]
@@ -93,7 +104,9 @@ async fn the_keys_move_over_the_rows_and_open_logs_and_a_shell(cx: &mut TestAppC
     assert_eq!(dock_tabs(cx, &t).0, ["web · app"]);
     focus_list(cx, &t);
     t.press(cx, "s");
-    assert_eq!(dock_tabs(cx, &t).0, ["web · app", "Shell: web · app"]);
+    // Both tabs read `web · app`; the kind tells a shell from logs.
+    assert_eq!(dock_tabs(cx, &t).0, ["web · app", "web · app"]);
+    assert_eq!(dock_tab_kinds(cx, &t), [Some("Logs"), Some("Shell")]);
     assert!(!t.has_dialog(cx), "opening logs and a shell asks nothing");
 
     // `:` and `?` are bound as the keys GPUI reports, and open the switcher and the palette.
