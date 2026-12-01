@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::Settings;
+use flint_core::events::Events;
 use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
 use flint_core::keep_watching::{BACKGROUND_SIGN_IN_DEADLINE, KeepWatching};
 use flint_core::settings::ClusterPin;
@@ -461,6 +462,7 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     for cluster in ["c1", "c2"] {
         std::fs::write(f.dir.join(format!("hang-{cluster}")), "").unwrap();
     }
+    let events = f.core.handle.events();
     let asked = tokio::time::Instant::now();
     f.turn_on(&["c1", "c2", "c3"]).await;
     f.until_runs("c1", 1).await;
@@ -484,9 +486,15 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     f.until_status("c1", KeepWatching::SignInNeeded).await;
     until_queue(&f, |counts| counts == (0, 0)).await;
     let ended = asked.elapsed();
+    // c2's turn came as c1 ended, close to c2's own deadline. The app says how c2's sign-in
+    // ended, and the log is read then, before a retry could run c2 again.
+    let c2_started = sign_in_end(&events, "c2").await;
+    let c2_noted = measure(&f.log).runs_of("c2");
     tokio::time::sleep(QUIET).await;
     let measured = measure(&f.log);
-    eprintln!("several_logins: out of time after {ended:?}: {measured:?}");
+    eprintln!(
+        "several_logins: out of time after {ended:?}, c2 started: {c2_started}: {measured:?}"
+    );
     assert!(ended >= BACKGROUND_SIGN_IN_DEADLINE, "{ended:?}");
     assert!(
         ended < BACKGROUND_SIGN_IN_DEADLINE + Duration::from_secs(8),
@@ -500,19 +508,52 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
         "an ended sign-in never runs: {measured:?}"
     );
     assert!(f.may_need_browser("c1").await);
-    // c2's turn came as c1 ended, close to c2's own deadline: started before it, c2 ran out of
-    // time and may need a browser; still waiting at it, c2 never ran, so it says nothing of a
-    // browser and is tried again rather than stopped.
-    if measured.runs_of("c2") == 1 {
+    // Started before its deadline, c2 ran out of time and may need a browser. Its program counts
+    // as started once it is spawned, a moment before the plugin notes its run: killed at the
+    // deadline right after its start, it may not have noted it. Still waiting at its deadline,
+    // c2 never ran, so it says nothing of a browser and is tried again rather than stopped: the
+    // plugin then has no run of it.
+    if c2_started {
+        assert!(c2_noted <= 1, "{measured:?}");
         f.until_status("c2", KeepWatching::SignInNeeded).await;
         assert!(f.may_need_browser("c2").await);
     } else {
-        assert_eq!(measured.runs_of("c2"), 0, "{measured:?}");
+        assert_eq!(
+            c2_noted, 0,
+            "a sign-in that ran was said to wait: {measured:?}"
+        );
         assert_eq!(f.status("c2").await, KeepWatching::Watching);
         assert!(!f.may_need_browser("c2").await);
     }
     assert_ne!(f.status("c3").await, KeepWatching::SignInNeeded);
     assert!(!f.may_need_browser("c3").await);
+}
+
+/// Waits for `cluster`'s background sign-in to fail, and returns whether the app says its plugin
+/// had started: it ran out of time (`true`), or it waited behind others and never started
+/// (`false`).
+async fn sign_in_end(events: &Events, cluster: &str) -> bool {
+    let text = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ConnectionChanged {
+                cluster: changed,
+                state: ConnectionState::Failed(text),
+            } = events.recv().await.expect("core running")
+                && changed == cluster
+            {
+                return text.as_str().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{cluster}'s sign-in never ended"));
+    if text.contains("the sign-in may need a browser") {
+        true
+    } else if text.contains("did not start") {
+        false
+    } else {
+        panic!("{cluster}'s sign-in failed otherwise: {text}")
+    }
 }
 
 /// Waits until the app's queue of unattended runs (running, waiting) is as `wanted` says.
