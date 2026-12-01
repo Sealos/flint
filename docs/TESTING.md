@@ -144,6 +144,9 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     the name `dock-tab` and the number 3). `modifiers` are `shift`, `control`, `alt`, `secondary`. `mouse_down` answers
     the window point pressed, which `mouse_up` takes. `state.window_move_requests` counts presses that asked the
     system to move the window.
+  - `scroll {id, by}` / `scroll {x, y, by}`: a real mouse wheel turn of `by` points over that element's center (or
+    point), taken by whatever scrolls there: positive scrolls down, negative up. For a test to bring an element drawn
+    out of view into view before it clicks it, as a person scrolls to it.
   - `resize_window {width, height}`: resizes the window, in points (100 to 8000), to check narrow and short layouts.
   - The app also appends `window-closed` and `quit-hooks` to `automation-lifecycle.log` in its config directory, so a
     test can read the order of its exit after the socket is gone.
@@ -252,7 +255,7 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
 
   It waits for the socket, and fails at once with the app's log if the channel refuses to start (exit code 3).
   Typed calls, one connection each: `select_cluster`, `open_view`, `select_row`, `dispatch` (an action by name),
-  `type_text`, `press_key`, `right_click`, `mouse_down`, `mouse_up`, `mouse_down_at`, `click_with`, `bounds`, `wait_for_stable_bounds`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
+  `type_text`, `press_key`, `right_click`, `mouse_down`, `mouse_up`, `mouse_down_at`, `click_with`, `scroll`, `scroll_into_view`, `bounds`, `wait_for_stable_bounds`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
   `screenshot(name)` and `screenshot_themes(name)` (light and dark, through the View > Appearance actions). A failed
   call's error shows the channel's message, the last state (trimmed) and the end of the app's log, so a test that
   fails through `?` explains itself.
