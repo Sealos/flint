@@ -564,6 +564,50 @@ async fn using_the_saved_choice_again_keeps_the_cap() {
     assert_ne!(manager.keep_status("dev"), KeepWatching::Off);
 }
 
+// covers UP-139: with the cap filled, a cluster off for the session can still be saved on, by
+// the keep-watching button as by a Settings save: the session's Off masks it, so what is kept
+// watching stays at 32. Turning it on for the session counts, and is refused.
+#[tokio::test]
+async fn a_saved_on_masked_by_a_session_off_does_not_count_toward_the_cap() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 1).await;
+    session_on(&mut manager, "other");
+    session(&mut manager, "dev", SessionKeepWatching::Off);
+    assert_eq!(manager.kept_clusters().len(), MAX_WATCHED_CLUSTERS);
+    assert_eq!(manager.keep_watching_views()["dev"].refusal, None);
+
+    save(&mut manager, "dev", true).await;
+    assert!(
+        on_disk(config.path()).watched_cluster("dev").is_some(),
+        "the button saves it"
+    );
+    assert_eq!(
+        manager.keep_status("dev"),
+        KeepWatching::Off,
+        "the session's Off wins"
+    );
+    assert_eq!(manager.kept_clusters().len(), MAX_WATCHED_CLUSTERS);
+
+    save(&mut manager, "dev", false).await;
+    assert!(on_disk(config.path()).watched_cluster("dev").is_none());
+    let writes = vec![on(&manager, "dev")];
+    assert!(
+        save_settings(&mut manager, writes).await.is_ok(),
+        "Settings agrees"
+    );
+    assert!(on_disk(config.path()).watched_cluster("dev").is_some());
+
+    session_on(&mut manager, "dev");
+    assert_eq!(
+        manager.keep_watching_views()["dev"].session,
+        Some(false),
+        "refused"
+    );
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
+}
+
 // covers UP-139: an approval for the saved choice, while a choice for the session is set, is
 // saved with the cluster's entry; one for the session writes nothing.
 #[tokio::test]
@@ -766,26 +810,47 @@ async fn a_saved_approval_from_a_stale_view_writes_nothing_back() {
     assert!(!manager.keep.consents.contains_key("dev"));
 }
 
-// covers UP-139: the cap of 32 holds for feeds already running too: a reload that saves one more
-// entry while clusters on for the session alone fill the cap stops the one past it.
+/// A saved entry for `gone-extra-{i}`, a context that is not loaded, on (`on`) or removed.
+fn extra(i: usize, on: bool) -> SettingsWrite {
+    SettingsWrite::KeepWatching {
+        context: format!("gone-extra-{i}"),
+        on: on.then(|| KeepWatchingOn {
+            server: format!("https://gone-extra-{i}.example"),
+            definition: 0,
+            sign_in: None,
+        }),
+    }
+}
+
+// covers UP-139: the cap of 32 holds for clusters already on too: a reload that saves more
+// entries while clusters on for the session alone fill the cap stops those past it. Their
+// status is off, a port-forward no longer survives a switch, and no background sign-in consent
+// is used, a member's included; the session's choice stays, so they resume once slots free.
 #[tokio::test]
 async fn the_cap_stops_a_running_feed_past_it_after_a_reload() {
     let plugin = FakePlugin::new("exit 1\n");
     let config = tempfile::tempdir().unwrap();
-    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
-    fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 1).await;
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    manager.sync_forwards();
+    connect(&mut manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    let grant = manager.bound_forward_for_tests("other", 8080);
+    fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 2).await;
+    session_on(&mut manager, "dev");
     session_on(&mut manager, "other");
-    assert!(manager.keep.feeds.contains_key("other"), "32nd, it runs");
+    approve_dev(&mut manager).await;
+    assert!(manager.keep.feeds.contains_key("dev"), "31st, it runs");
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+    assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
+    assert!(manager.member_consent("dev").is_some());
 
-    let one_more = SettingsWrite::KeepWatching {
-        context: "gone-extra".into(),
-        on: Some(KeepWatchingOn {
-            server: "https://gone-extra.example".into(),
-            definition: 0,
-            sign_in: None,
-        }),
-    };
-    SettingsWrite::write_all(config.path(), &[one_more]).unwrap();
+    SettingsWrite::write_all(config.path(), &[extra(0, true), extra(1, true)]).unwrap();
     manager.reload_settings().await;
     sync(&mut manager);
     assert_eq!(
@@ -793,9 +858,47 @@ async fn the_cap_stops_a_running_feed_past_it_after_a_reload() {
         MAX_WATCHED_CLUSTERS
     );
     assert!(
-        !manager.keep.feeds.contains_key("other"),
+        !manager.keep.feeds.contains_key("dev"),
         "past the cap, it stops"
     );
+    for id in ["dev", "other"] {
+        assert_eq!(manager.keep_status(id), KeepWatching::Off, "{id}");
+        assert!(!manager.kept_by_choice(id), "{id}");
+        assert_eq!(
+            manager.keep_watching_views()[id].session,
+            Some(true),
+            "{id}"
+        );
+    }
+    assert!(
+        manager.member_consent("dev").is_none(),
+        "no background consent past the cap"
+    );
+    let forwards = manager.forward_signals();
+    manager.kept_grants().saved_off(&forwards, "other");
+    assert!(
+        grant.ended.borrow().is_some(),
+        "past the cap a saved off ends its forward"
+    );
+    let grant = manager.bound_forward_for_tests("other", 8081);
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(
+        grant.ended.borrow().is_some(),
+        "past the cap a forward ends on a switch"
+    );
+
+    SettingsWrite::write_all(config.path(), &[extra(0, false), extra(1, false)]).unwrap();
+    manager.reload_settings().await;
+    sync(&mut manager);
+    assert_eq!(
+        manager.keep_status("dev"),
+        KeepWatching::Watching,
+        "resumes"
+    );
+    assert!(manager.member_consent("dev").is_some());
+    assert!(manager.kept_by_choice("other"));
 }
 
 // covers UP-139: turning the saved choice off for a cluster whose sign-in runs a command, still

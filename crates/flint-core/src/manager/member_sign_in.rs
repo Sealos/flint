@@ -292,12 +292,7 @@ impl ClusterManager {
             return Err(changed());
         }
         // Past the cap, a file edited by hand starts only the first ones.
-        let capped = self
-            .kept_clusters()
-            .iter()
-            .take(crate::keep_watching::MAX_WATCHED_CLUSTERS)
-            .any(|kept| kept == id);
-        if !capped {
+        if !self.admitted(id) {
             return Err(crate::keep_watching::too_many_watched());
         }
         if self.kept_grants().revocations(id) != revoked {

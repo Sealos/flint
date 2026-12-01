@@ -36,10 +36,14 @@ pub(super) fn for_session(words: &str, session: Option<bool>) -> String {
 }
 
 /// The sidebar's badge for `view`: [`badge`], marked when the state is the session's choice. A
-/// cluster turned off for the session alone reads "paused".
+/// cluster turned off for the session alone reads "paused", as does one on for the session while
+/// a kubeconfig file defining it can't be read.
 pub(super) fn session_badge(view: &KeepWatchView) -> Option<String> {
     match (view.session, badge(view.status)) {
         (Some(false), _) => Some(for_session("paused", view.session)),
+        (Some(true), None) if view.status == KeepWatching::Paused => {
+            Some(for_session("paused", view.session))
+        }
         (_, Some(word)) => Some(for_session(word, view.session)),
         (_, None) => None,
     }
@@ -382,6 +386,30 @@ mod tests {
             view_tip(Some(&view(KeepWatching::Watching, None, true)), true),
             toggle_tip(KeepWatching::Watching, false)
         );
+    }
+
+    // covers UP-139: on for the session while a kubeconfig file defining it can't be read, the
+    // sidebar badge and the overview say "paused · this session", and the tooltip says why and
+    // what a restart goes back to.
+    #[test]
+    fn a_session_watch_paused_by_an_unreadable_file_reads_paused_this_session() {
+        let paused = view(KeepWatching::Paused, Some(true), false);
+        assert_eq!(
+            session_badge(&paused).as_deref(),
+            Some("paused · this session")
+        );
+        assert_eq!(
+            session_state(Some(&paused)).as_deref(),
+            Some("paused · this session")
+        );
+        let tip = view_tip(Some(&paused), false);
+        assert!(tip.starts_with("Paused: a kubeconfig file"), "{tip}");
+        assert!(
+            tip.contains("After a restart, Flint stops watching it"),
+            "{tip}"
+        );
+        // Without a choice for the session the sidebar stays as before.
+        assert_eq!(session_badge(&view(KeepWatching::Paused, None, true)), None);
     }
 
     #[test]

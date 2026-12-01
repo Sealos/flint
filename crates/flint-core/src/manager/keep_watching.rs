@@ -560,8 +560,18 @@ impl ClusterManager {
         self.keep.sign_ins = Some((Arc::clone(&self.kubeconfig), known));
     }
 
-    /// The toggle's state for `id` now.
+    /// The toggle's state for `id` now. One kept watching past [`MAX_WATCHED_CLUSTERS`] is off
+    /// until a slot frees ([`Self::admitted`]): nothing runs for it, so nothing says it does.
     pub(super) fn keep_status(&self, id: &str) -> KeepWatching {
+        if self.is_kept(id) && !self.admitted(id) {
+            return KeepWatching::Off;
+        }
+        self.uncapped_status(id)
+    }
+
+    /// [`Self::keep_status`] leaving out the cap: what a change of definition is judged by, so a
+    /// consent it broke stays void whether or not the cluster has a slot now.
+    fn uncapped_status(&self, id: &str) -> KeepWatching {
         let Some(route) = self.kept_route(id) else {
             return KeepWatching::Off;
         };
@@ -842,7 +852,7 @@ impl ClusterManager {
             .consents
             .iter()
             .filter(|(id, consent)| {
-                consent.is_void() || self.keep_status(id) == KeepWatching::NeedsConfirming
+                consent.is_void() || self.uncapped_status(id) == KeepWatching::NeedsConfirming
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -941,6 +951,10 @@ impl ClusterManager {
     /// not end it: a paused connection runs nothing anyway.
     pub(super) fn member_consent(&self, id: &str) -> Option<Arc<PluginConsent>> {
         let consent = self.keep.consents.get(id).filter(|c| !c.is_void())?;
+        // Past the cap nothing runs in the background, a member's connection included.
+        if !self.admitted(id) {
+            return None;
+        }
         // Given for the route keep watching was turned on for: another proxy is another route,
         // even before a pass of `sync_keep_watching` voids it.
         let route = self.kept_route(id)?;
@@ -1302,7 +1316,7 @@ impl ClusterManager {
             self.stopped_keep_watching_written(&id);
             return;
         };
-        let entry = match self.watch_entry(&id, shown) {
+        let entry = match self.watch_entry(&id, shown, true) {
             Ok(entry) => entry,
             Err(why) => {
                 self.emit(Event::Error(why));
@@ -1657,9 +1671,21 @@ impl ClusterManager {
         self.hold_consent(&id, &server, consent, revocations);
     }
 
-    /// Whether a choice for the session keeps `id` watching, whatever its sign-in waits for.
+    /// Whether a choice for the session keeps `id` watching, whatever its sign-in waits for, and
+    /// it has a slot under the cap ([`Self::admitted`]).
     pub(super) fn kept_by_choice(&self, id: &str) -> bool {
-        matches!(self.keep.session.get(id), Some(SessionChoice::On(_)))
+        matches!(self.keep.session.get(id), Some(SessionChoice::On(_))) && self.admitted(id)
+    }
+
+    /// Whether `id` is among the first [`MAX_WATCHED_CLUSTERS`] kept watching
+    /// ([`Self::kept_clusters`]): only those run, keep their port-forwards across a switch and
+    /// use a background sign-in consent. One past it keeps its choice and resumes once a slot
+    /// frees.
+    pub(super) fn admitted(&self, id: &str) -> bool {
+        self.kept_clusters()
+            .iter()
+            .take(MAX_WATCHED_CLUSTERS)
+            .any(|kept| kept == id)
     }
 
     /// Whether `id` is kept watching: by the session's choice if one is set, else by its saved
@@ -1709,16 +1735,18 @@ impl ClusterManager {
     /// asked on, and lets no exec plugin run: that takes the background sign-in toggle.
     pub(super) fn set_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
         match choice {
-            SessionKeepWatching::On { definition } => match self.watch_entry(&id, definition) {
-                Ok(entry) => {
-                    self.keep_watching_acted_on(&id);
-                    self.keep.voided.remove(&id);
-                    self.keep
-                        .session
-                        .insert(id, SessionChoice::On(entry.server));
+            SessionKeepWatching::On { definition } => {
+                match self.watch_entry(&id, definition, false) {
+                    Ok(entry) => {
+                        self.keep_watching_acted_on(&id);
+                        self.keep.voided.remove(&id);
+                        self.keep
+                            .session
+                            .insert(id, SessionChoice::On(entry.server));
+                    }
+                    Err(why) => self.emit(Event::Error(why)),
                 }
-                Err(why) => self.emit(Event::Error(why)),
-            },
+            }
             SessionKeepWatching::Off => {
                 let route = self.cluster(&id).and_then(|slot| slot.info.grant_server());
                 self.keep.grants_revoke(&id);
@@ -1751,18 +1779,22 @@ impl ClusterManager {
         self.share_session_choices();
     }
 
-    /// Tells the grants which clusters are kept watching by a choice for the session, and which
-    /// of those by it alone.
+    /// Tells the grants which clusters a choice for the session keeps watching with a slot under
+    /// the cap, so their port-forwards survive a saved Off, and which are on for the session alone.
     fn share_session_choices(&self) {
         let on: HashSet<ClusterId> = self
             .keep
             .session
+            .keys()
+            .filter(|id| self.kept_by_choice(id))
+            .cloned()
+            .collect();
+        let only = self
+            .keep
+            .session
             .iter()
             .filter(|(_, choice)| matches!(choice, SessionChoice::On(_)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let only = on
-            .iter()
+            .map(|(id, _)| id)
             .filter(|id| {
                 self.settings.watched_cluster(id).is_none() || self.keep.turned_off.contains(*id)
             })
@@ -2010,7 +2042,9 @@ impl ClusterManager {
 
     /// The entry for watching `id`, if the definition is still the one the request was made on.
     /// For an exec plugin this runs nothing until its background sign-in toggle is turned on.
-    fn watch_entry(&self, id: &str, shown: u64) -> Result<WatchedCluster, String> {
+    /// `saved`: the entry is for the saved choice ([`Self::saved_refusal`]), else for the
+    /// session's ([`Self::keep_refusal`]).
+    fn watch_entry(&self, id: &str, shown: u64, saved: bool) -> Result<WatchedCluster, String> {
         let Some(slot) = self.cluster(id) else {
             return Err(format!("cluster \"{id}\" no longer exists"));
         };
@@ -2019,7 +2053,12 @@ impl ClusterManager {
                 "\"{id}\" changed since this was confirmed. Confirm it again."
             ));
         }
-        if let Some(why) = self.keep_refusal(id) {
+        let refusal = if saved {
+            self.saved_refusal(id)
+        } else {
+            self.keep_refusal(id)
+        };
+        if let Some(why) = refusal {
             return Err(why);
         }
         let Some(server) = slot.info.grant_server() else {
@@ -2029,6 +2068,17 @@ impl ClusterManager {
             context: id.to_owned(),
             server,
         })
+    }
+
+    /// Why `id`'s saved choice cannot be turned on now, if so: [`Self::keep_refusal`], except
+    /// that while the session keeps `id` off, saving it on starts nothing, so the cap leaves it
+    /// out, as a Settings save counts it ([`Self::check_keep_watching_writes`]). Using the saved
+    /// choice again later is checked against the cap then.
+    fn saved_refusal(&self, id: &str) -> Option<String> {
+        if matches!(self.keep.session.get(id), Some(SessionChoice::Off(_))) {
+            return self.watch_refusal(id);
+        }
+        self.keep_refusal(id)
     }
 
     /// Why `id` cannot be turned on now, if so.
@@ -2115,7 +2165,8 @@ impl ClusterManager {
                     command,
                     shown_sign_in,
                     definition: slot.fingerprint,
-                    refusal: self.keep_refusal(&id),
+                    // What the keep-watching button checks: it saves.
+                    refusal: self.saved_refusal(&id),
                     session: self
                         .keep
                         .session

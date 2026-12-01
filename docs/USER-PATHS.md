@@ -1117,13 +1117,15 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** keep watching turns on or off until Flint quits, without changing the saved choice (UP-123, UP-138). While
   it is set it wins everywhere: the background feed, alerts, the home card and whether a port-forward survives a
   switch away from the cluster. The sidebar badge and the home card or row add `· this session` (a cluster off for
-  the session alone reads `paused · this session`), the overview shows it beside its button, and their tooltip says
+  the session alone, or on for it while a kubeconfig file defining it can't be read, reads `paused · this session`),
+  the overview shows it beside its button, and their tooltip says
   what a restart goes back to. The button and the sidebar menu entry name what a click does to the saved choice:
   **Keep Watching** saves it on, **Stop Watching** saves it off, whatever the session shows.
 - Changing the saved choice, from the button or Settings, leaves the session's choice. **Use Saved Setting** (in the
   caret, and the palette's **Use Saved Keep Watching Setting…**) or a restart drops it. Use Saved Setting that would
   bring back a saved on past the cap of 32, counted over what is watched now, is refused and the session's choice
-  stays.
+  stays. Saving on a cluster off for the session, from the button or Settings, does not count toward the cap: the
+  session's Off keeps it unwatched.
 - Clusters on for this session count toward the cap of 32. A cluster whose sign-in runs a command still runs nothing
   until its background sign-in switch is turned on, and that consent lasts until Flint quits at most. Every Off ends
   the cluster's sign-in at once, before anything queued: Stop Watching Just This Session, Use Saved Setting when the
@@ -1133,7 +1135,9 @@ Deferred until cluster sets are scheduled (#199).
   click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
   written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
   which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of
-  32 also stops a running background watch past it, after a reload. Turning the saved choice off for a cluster the
+  32 also stops a running background watch past it, after a reload: past it a cluster reads not watched, its
+  port-forwards no longer survive a switch and no background sign-in runs for it, while its session choice stays
+  and resumes once a slot frees. Turning the saved choice off for a cluster the
   session keeps on leaves a port-forward on its own connection until a switch away. A home row off for the session
   over a saved on offers **Stop Watching**, which saves it off. A context pointed at another server or proxy
   drops the choice. `flint mcp` sees only the saved choice, which is all that is written.
