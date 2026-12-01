@@ -924,7 +924,10 @@ fn up_128_problems_on_home_and_the_set_dashboard() -> Result<()> {
     )?;
     let group = &dashboard(&state)["problems"]["rows"][0];
     assert_eq!(group["object"], "StatefulSet demo/db", "{group}");
-    app.click(group["id"].as_str().context("the set problem link")?)?;
+    let link = group["id"].as_str().context("the set problem link")?;
+    // The problems list is below the member cards: on a short screen, scroll down to it.
+    app.scroll_into_view("set-dashboard", link)?;
+    app.click(link)?;
     app.wait_for("/active_cluster", Equals(B.into()))?;
     let state = app.wait_for("/detail/name", Equals("db".into()))?;
     assert_eq!(state["list"]["kind"], "statefulsets.apps");

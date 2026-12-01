@@ -906,6 +906,11 @@ impl ClusterManager {
         let refuse = |why: &'static str| {
             cluster::SendCheck::new(move || Box::pin(async move { Err(why.to_owned()) }))
         };
+        // Nothing to seal, and nothing would start: the error names the missing plugin. A retry
+        // makes a new check, so one installed since then is sealed and run.
+        if definition.program_missing() {
+            return Some(refuse(crate::auth_plugin::PROGRAM_MISSING));
+        }
         let (Some(seal), Some(fingerprint)) = (
             PluginConsent::seal(definition),
             self.cluster(id).and_then(|slot| slot.fingerprint),
