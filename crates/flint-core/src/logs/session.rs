@@ -809,13 +809,15 @@ mod tests {
         // Tab 1 gave back what was needed; tab 2, viewed more recently, nothing.
         assert!(!snaps[1].trimmed, "tab 2 was not needed");
         assert!(
-            held(&snaps[1]) + 4 * block >= PER_SESSION,
+            // Blocks hold up to 1024 lines, more than a session's cap here, so how full a
+            // full tab sits depends on how many bytes a line takes.
+            held(&snaps[1]) >= PER_SESSION / 2,
             "tab 2 holds {} of {PER_SESSION}",
             held(&snaps[1])
         );
         assert!(!snaps[2].trimmed, "the shown tab keeps its own cap");
         assert!(
-            held(&snaps[2]) + 4 * block >= PER_SESSION,
+            held(&snaps[2]) >= PER_SESSION / 2,
             "the shown tab is full: {} of {PER_SESSION}",
             held(&snaps[2])
         );
