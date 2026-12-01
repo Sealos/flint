@@ -862,6 +862,8 @@ pub struct LogTabState {
     pub timestamps: bool,
     /// Workload lines show their `[pod/container]` prefix.
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged into one timeline.
+    pub grouped: bool,
     pub wrap: bool,
     pub search: SearchState,
     /// The filtered view (UP-48).

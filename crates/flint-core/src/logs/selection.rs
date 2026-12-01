@@ -1,12 +1,17 @@
 //! A selection of consecutive log lines, by [`LineId`].
 //!
-//! Ids never change, so a selection stays on the same lines while new lines arrive. When the ring
-//! buffer evicts the start of a selection, [`LineSelection::clamp`] shrinks it to the lines still
+//! Ids never change, so a selection stays on the same lines while new lines arrive. "Consecutive"
+//! is in the order the lines are shown ([`LogLines::order`]): in a merged or grouped workload
+//! view, the lines between the two ends in that view, whatever their ids. When the ring buffer
+//! evicts the start of a selection, [`LineSelection::clamp`] shrinks it to the lines still
 //! present (or drops it when all are gone), and [`LineSelection::is_cut`] says so, so the UI can
 //! tell the user. Copy uses [`LineSelection::text`]; AI log analysis (#56) sends the same lines.
 
+use std::ops::Range;
+
 use super::buffer::LogLines;
 use super::line::{LineFormat, LineId, LogLine};
+use super::order::{LineKey, LogOrder};
 
 /// A range of lines from `anchor` (where the selection started) to `head` (where it was
 /// extended to, by mouse or Shift and the arrow keys). Either may be the larger.
@@ -38,27 +43,59 @@ impl LineSelection {
     /// Moves the head by `delta` lines (Shift and the arrow keys), staying on lines present in
     /// `lines`.
     pub fn move_head(self, delta: i64, lines: &LogLines) -> Self {
-        let Some(last) = lines.end_id().checked_sub(1).filter(|_| !lines.is_empty()) else {
+        if lines.is_empty() {
+            return self;
+        }
+        if lines.order() == LogOrder::Arrival {
+            let head = self
+                .head
+                .saturating_add_signed(delta)
+                .clamp(lines.first_id(), lines.end_id() - 1);
+            return self.extend_to(head);
+        }
+        let Some(at) = lines.index_of(self.head) else {
             return self;
         };
-        let head = self
-            .head
-            .saturating_add_signed(delta)
-            .clamp(lines.first_id(), last);
-        self.extend_to(head)
+        let to = (at as i64 + delta).clamp(0, lines.len() as i64 - 1) as usize;
+        match lines.at(to) {
+            Some((id, _)) => self.extend_to(id),
+            None => self,
+        }
     }
 
-    /// The first selected line.
+    /// The lowest id selected, whatever the order shown.
     pub fn start(&self) -> LineId {
         self.anchor.min(self.head)
     }
 
-    /// The last selected line (inclusive).
+    /// The highest id selected, whatever the order shown.
     pub fn end(&self) -> LineId {
         self.anchor.max(self.head)
     }
 
-    /// Lines selected, including any no longer present.
+    /// The ids of the first and the last selected line as `lines` shows them, when some of the
+    /// selection is in `lines` (see [`LineSelection::clamp`] for what remains of a cut one). In
+    /// arrival order, the lowest and the highest id, present or not.
+    pub fn first_last(&self, lines: &LogLines) -> Option<(LineId, LineId)> {
+        self.span(lines).map(|(lo, hi)| (lo.id(), hi.id()))
+    }
+
+    /// The keys of the first and the last selected line in the order of `lines`. In a display
+    /// order a cut end is gone from the order, so only the ends still present count: both, or
+    /// the one left, or none.
+    fn span(&self, lines: &LogLines) -> Option<(LineKey, LineKey)> {
+        if lines.order() == LogOrder::Arrival {
+            return Some((LineKey::arrival(self.start()), LineKey::arrival(self.end())));
+        }
+        match (lines.key(self.anchor), lines.key(self.head)) {
+            (Some(a), Some(h)) => Some((a.min(h), a.max(h))),
+            (Some(k), None) | (None, Some(k)) => Some((k, k)),
+            (None, None) => None,
+        }
+    }
+
+    /// Lines selected, including any no longer present, counting ids: in arrival order, the
+    /// ids from one end to the other.
     pub fn len(&self) -> u64 {
         self.end() - self.start() + 1
     }
@@ -68,19 +105,40 @@ impl LineSelection {
         false
     }
 
-    pub fn contains(&self, id: LineId) -> bool {
-        (self.start()..=self.end()).contains(&id)
+    /// Whether line `id` is selected, in the order `lines` shows.
+    pub fn contains(&self, id: LineId, lines: &LogLines) -> bool {
+        if lines.order() == LogOrder::Arrival {
+            return (self.start()..=self.end()).contains(&id);
+        }
+        match (self.span(lines), lines.key(id)) {
+            (Some((lo, hi)), Some(key)) => (lo..=hi).contains(&key),
+            _ => false,
+        }
+    }
+
+    /// The positions in `lines` of the selected lines that are present.
+    fn positions(&self, lines: &LogLines) -> Range<usize> {
+        if lines.is_empty() {
+            return 0..0;
+        }
+        if lines.order() == LogOrder::Arrival {
+            let last = lines.end_id() - 1;
+            let (start, end) = (self.start().max(lines.first_id()), self.end().min(last));
+            if start > end {
+                return 0..0;
+            }
+            return (start - lines.first_id()) as usize..(end - lines.first_id()) as usize + 1;
+        }
+        match self.span(lines) {
+            Some((lo, hi)) => lines.position(lo)..lines.position(hi) + 1,
+            None => 0..0,
+        }
     }
 
     /// How many selected lines are in `lines`, without visiting them: what the selection hint
     /// and the copy note count, every frame if need be.
     pub fn present_len(&self, lines: &LogLines) -> u64 {
-        let Some(last) = lines.end_id().checked_sub(1).filter(|_| !lines.is_empty()) else {
-            return 0;
-        };
-        let start = self.start().max(lines.first_id());
-        let end = self.end().min(last);
-        if start > end { 0 } else { end - start + 1 }
+        self.positions(lines).len() as u64
     }
 
     /// Whether some selected lines are no longer (or not yet) in `lines`.
@@ -89,8 +147,17 @@ impl LineSelection {
     }
 
     /// The part of the selection still present in `lines`, keeping its direction; `None` when
-    /// none of it is.
+    /// none of it is. In a display order, a selection with one end gone keeps the other end's
+    /// line only: where the lost end stood among the lines shown is not known any more.
     pub fn clamp(self, lines: &LogLines) -> Option<Self> {
+        if lines.order() != LogOrder::Arrival {
+            return match (lines.contains(self.anchor), lines.contains(self.head)) {
+                (true, true) => Some(self),
+                (true, false) => Some(LineSelection::line(self.anchor)),
+                (false, true) => Some(LineSelection::line(self.head)),
+                (false, false) => None,
+            };
+        }
         let last = lines.end_id().checked_sub(1)?;
         if lines.is_empty() || self.end() < lines.first_id() || self.start() > last {
             return None;
@@ -102,9 +169,10 @@ impl LineSelection {
         })
     }
 
-    /// The selected lines present in `lines`, oldest first.
+    /// The selected lines present in `lines`, first shown first.
     pub fn lines<'a>(&self, lines: &'a LogLines) -> impl Iterator<Item = (LineId, &'a LogLine)> {
-        lines.range(self.start(), self.end().saturating_add(1))
+        let at = self.positions(lines);
+        lines.shown(at.start, at.end)
     }
 
     /// The selected lines as shown, one per line, without redaction: what copy puts on the
@@ -163,7 +231,7 @@ mod tests {
             LineSelection::line(0).text(&lines, true),
             "2024-05-01T12:00:00Z line 0"
         );
-        assert!(down.contains(2) && !down.contains(4));
+        assert!(down.contains(2, &lines) && !down.contains(4, &lines));
         assert!(!down.is_empty());
     }
 

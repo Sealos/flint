@@ -14,8 +14,8 @@ use std::ops::Range;
 
 use flint_core::logs::{ContainerWait, FailedHop, LineRanges, NETWORK_FAILURES};
 use flint_core::{
-    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogRange, LogState,
-    LogSubject, PodSet, PodSetStatus, SearchQuery, WorkloadTarget,
+    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogOrder, LogRange, LogState,
+    LogSubject, PodSet, PodSetStatus, RowEdit, SearchQuery, WorkloadTarget,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -24,7 +24,7 @@ use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
 /// leave at the oldest end (the ring buffer evicted them) and arrive at the newest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListChange {
     Unchanged,
     /// `evicted` items left the front and `appended` items arrived at the back.
@@ -32,9 +32,15 @@ pub enum ListChange {
         evicted: usize,
         appended: usize,
     },
+    /// Items leave and arrive in the middle of the list (lines of a merged or grouped view, or
+    /// the rows of a filter), in these steps.
+    Edits(Vec<RowEdit>),
     /// Start over with this many items (no lines in common, or ids went backwards).
     Reset(usize),
 }
+
+/// Most steps a list takes at once before it starts over instead.
+const MAX_EDITS: usize = 512;
 
 /// The change from lines `old` (`first_id..end_id`) to lines `new`. Ids never change, so
 /// two snapshots of one session overlap on the ids both hold.
@@ -50,6 +56,68 @@ pub fn list_change(old: Range<LineId>, new: Range<LineId>) -> ListChange {
         evicted: (new.start - old.start) as usize,
         appended: (new.end - old.end) as usize,
     }
+}
+
+/// The change from the lines `old` to the lines `new` of one session, shown in the same order.
+/// In arrival order that is [`list_change`]. In a merged or grouped order, lines leave from
+/// wherever they stood and arrive where they belong, as steps ([`ListChange::Edits`]) that keep
+/// every item that stays, so the list's scroll position and its measured heights stay with their
+/// lines.
+pub fn lines_change(old: &LogLines, new: &LogLines) -> ListChange {
+    if old.order() == LogOrder::Arrival && new.order() == LogOrder::Arrival {
+        return list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id());
+    }
+    if old.first_id() == new.first_id() && old.end_id() == new.end_id() {
+        return ListChange::Unchanged;
+    }
+    if old.order() != new.order()
+        || old.is_empty()
+        || new.end_id() < old.end_id()
+        || new.first_id() < old.first_id()
+        || new.first_id() >= old.end_id()
+    {
+        return ListChange::Reset(new.len());
+    }
+    // Where the lines that left stood, and where the new lines stand now.
+    let left = old.first_id()..new.first_id();
+    let came = old.end_id()..new.end_id();
+    if left.end - left.start + (came.end - came.start) > (MAX_EDITS * 64) as u64 {
+        return ListChange::Reset(new.len());
+    }
+    let mut gone: Vec<usize> = left.filter_map(|id| old.index_of(id)).collect();
+    let mut arrived: Vec<usize> = came.filter_map(|id| new.index_of(id)).collect();
+    gone.sort_unstable();
+    arrived.sort_unstable();
+    let mut edits = Vec::new();
+    // Highest first, so the places of the ones still to go do not move.
+    for run in runs(&gone).into_iter().rev() {
+        edits.push(RowEdit::Remove {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    for run in runs(&arrived) {
+        edits.push(RowEdit::Insert {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    if edits.len() > MAX_EDITS {
+        return ListChange::Reset(new.len());
+    }
+    ListChange::Edits(edits)
+}
+
+/// The runs of consecutive numbers in `sorted`, as where each starts and how long it is.
+fn runs(sorted: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in sorted {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count == at => *count += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    runs
 }
 
 /// Lines longer than this are cut when lines are not wrapped: the rest would never be seen,
@@ -1022,7 +1090,12 @@ pub fn shown_count(shown: Option<usize>, total: usize) -> String {
 /// "3 of 17" when `current` is a match, "17 matches" otherwise, "No matches" for none.
 #[cfg(test)]
 pub fn match_text(search: &flint_core::LogSearch, current: Option<LineId>) -> String {
-    let at = current.and_then(|id| search.matches().binary_search(&id).ok());
+    let at = current.and_then(|id| {
+        search
+            .matches()
+            .binary_search(&flint_core::LineKey::arrival(id))
+            .ok()
+    });
     match_count_text(search.count(), at)
 }
 
@@ -1041,6 +1114,8 @@ pub fn match_count_text(count: usize, at: Option<usize>) -> String {
 pub enum Toggle {
     Timestamps,
     Sources,
+    /// A workload's lines grouped by pod (or merged into one timeline).
+    Grouped,
     Wrap,
     ErrorsOnly,
     Regex,
@@ -1079,6 +1154,8 @@ pub struct MenuFacts {
     pub timestamps: bool,
     pub workload: bool,
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged.
+    pub grouped: bool,
     pub wrap: bool,
     pub has_lines: bool,
     pub has_matches: bool,
@@ -1138,6 +1215,7 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
     if f.workload {
         rows.push(toggle("Pod Prefix", f.sources, Toggle::Sources));
+        rows.push(toggle("Group by Pod", f.grouped, Toggle::Grouped));
     }
     rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
     rows.push(toggle(

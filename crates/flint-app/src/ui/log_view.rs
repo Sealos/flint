@@ -33,8 +33,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::{
-    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogRange,
-    LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
+    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogOrder,
+    LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
 };
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -61,7 +61,8 @@ use super::notice::{details_button, error_detail, notice, notice_with_disclosure
 use super::registry::{
     self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
     RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
-    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -144,6 +145,8 @@ pub struct LogView {
     timestamps: bool,
     /// Show workload lines' `[pod/container]` prefix (on by default; pod sessions have none).
     sources: bool,
+    /// Show a workload's lines grouped by pod, not merged in one timeline (the default).
+    grouped: bool,
     wrap: bool,
     /// Paused with the Pause button or key.
     user_paused: bool,
@@ -159,7 +162,7 @@ pub struct LogView {
     shown_matches: std::cell::RefCell<
         Option<(
             actions::ShownMatchesKey,
-            Arc<std::collections::VecDeque<LineId>>,
+            Arc<std::collections::VecDeque<flint_core::LineKey>>,
         )>,
     >,
     /// The search's matches in the lines drawn, kept per line and bounded per frame.
@@ -355,6 +358,7 @@ impl LogView {
             list,
             timestamps: false,
             sources: true,
+            grouped: false,
             wrap: false,
             user_paused: false,
             selection_paused: false,
@@ -541,20 +545,28 @@ impl LogView {
         } else {
             snapshot
         };
+        // Lines are shown in the order the tab is set to: ordering them is a flag, not a copy.
+        let order = self.log_order();
+        let snapshot = if snapshot.lines.is_ordered_as(order) {
+            snapshot
+        } else {
+            Arc::new(LogSnapshot {
+                lines: snapshot.lines.ordered(order),
+                ..(*snapshot).clone()
+            })
+        };
         let old = &self.snapshot.lines;
         let new = &snapshot.lines;
         // A filtered list follows its rows instead ([`LogView::catch_up_filter`]); rows of
         // lines that left the buffer go at once, so the list never starts with a missing row.
         let change = if let Some(filter) = &mut self.filter {
-            match filter.evict(new.first_id()) {
-                0 => ListChange::Unchanged,
-                evicted => ListChange::Splice {
-                    evicted,
-                    appended: 0,
-                },
+            filter.evict(new.first_id());
+            match filter.take_edits() {
+                edits if edits.is_empty() => ListChange::Unchanged,
+                edits => ListChange::Edits(edits),
             }
         } else {
-            log_model::list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id())
+            log_model::lines_change(old, new)
         };
         match change {
             ListChange::Unchanged => {}
@@ -571,6 +583,7 @@ impl LogView {
                     self.list.splice(end..end, appended);
                 }
             }
+            ListChange::Edits(edits) => self.apply_edits(&edits),
             ListChange::Reset(count) => self.list.reset(count),
         }
         if self.show_error_details && self.snapshot.state != snapshot.state {
@@ -617,6 +630,45 @@ impl LogView {
     /// Whether the session reads a workload's pods, whose lines carry a source.
     pub fn is_workload(&self) -> bool {
         matches!(self.request.subject, LogSubject::Workload(_))
+    }
+
+    /// The order the lines are shown in: a workload's merged into one timeline or grouped by
+    /// pod, a pod's as they were read.
+    pub fn log_order(&self) -> LogOrder {
+        match (self.is_workload(), self.grouped) {
+            (false, _) => LogOrder::Arrival,
+            (true, false) => LogOrder::Merged,
+            (true, true) => LogOrder::Grouped,
+        }
+    }
+
+    /// Shows the lines in `order` at once, on the lines already read: the list starts over with
+    /// the line at its top still at its top, and the search and the filter find their lines
+    /// again in the new order.
+    pub(super) fn set_grouped(&mut self, grouped: bool, cx: &mut Context<Self>) {
+        if !self.is_workload() || self.grouped == grouped {
+            return;
+        }
+        self.grouped = grouped;
+        let anchor = self.scroll_anchor();
+        let lines = self.snapshot.lines.ordered(self.log_order());
+        self.snapshot = Arc::new(LogSnapshot {
+            lines,
+            ..(*self.snapshot).clone()
+        });
+        // What was found from the lines in the old order: the rows shown now are of no use.
+        self.rows_generation += 1;
+        *self.shown_matches.borrow_mut() = None;
+        // A filtered list keeps its rows until the filter found again lands and takes its place
+        // (keeping the place of the line at the top, as any change of filter does).
+        if !self.is_filtered() {
+            let rows = self.row_count();
+            self.list.reset(rows);
+            self.scroll_back_to(anchor);
+        }
+        self.requery(cx);
+        self.refilter(None, cx);
+        cx.notify();
     }
 
     /// How lines are shown, copied and saved now.
@@ -771,6 +823,7 @@ impl LogView {
             timestamps: self.timestamps,
             workload: self.is_workload(),
             sources: self.sources,
+            grouped: self.grouped,
             wrap: self.wrap,
             has_lines: self.has_lines(),
             has_matches: self.has_matches(),
@@ -917,20 +970,27 @@ impl LogView {
         // A filtered tab writes the rows it shows: all of them, the selected ones, or the
         // matches among them, as a list of lines.
         let (scope, matches) = match (self.filter_rows(), scope) {
-            (None, SaveScope::Matches) => (scope, self.search.matches().iter().copied().collect()),
+            (None, SaveScope::Matches) => (
+                scope,
+                self.search.matches().iter().map(|key| key.id()).collect(),
+            ),
             (None, _) => (scope, Vec::new()),
-            (Some(rows), SaveScope::All) => (SaveScope::Matches, rows.iter().copied().collect()),
+            (Some(rows), SaveScope::All) => (
+                SaveScope::Matches,
+                rows.iter().map(|key| key.id()).collect(),
+            ),
             (Some(rows), SaveScope::Matches) => (
                 SaveScope::Matches,
                 rows.iter()
-                    .copied()
-                    .filter(|id| self.search.is_match(*id))
+                    .filter(|key| self.search.is_match(**key))
+                    .map(|key| key.id())
                     .collect(),
             ),
             (Some(_), SaveScope::Selection) => (
                 SaveScope::Matches,
                 self.selection
-                    .map(|s| self.rows_between(s.start(), s.end()))
+                    .and_then(|s| s.first_last(&self.snapshot.lines))
+                    .map(|(from, to)| self.rows_between(from, to))
                     .unwrap_or_default(),
             ),
         };
@@ -1215,7 +1275,9 @@ impl LogView {
                 let _ = this.update(cx, |_, cx| cx.notify());
             });
         }
-        let selected = self.selection.is_some_and(|s| s.contains(id));
+        let selected = self
+            .selection
+            .is_some_and(|s| s.contains(id, &self.snapshot.lines));
         let color = match line.severity {
             Severity::Error => theme.danger,
             Severity::Warning => theme.warning,
@@ -1402,6 +1464,7 @@ impl LogView {
         let timestamps = self.timestamps;
         let workload = self.is_workload();
         let sources = self.sources;
+        let grouped = self.grouped;
         let wrap = self.wrap;
         let filtering = self.filtering || self.catching_up;
         let count = if filtering {
@@ -1667,6 +1730,17 @@ impl LogView {
                                     .selected(sources)
                                     .tooltip("Show or hide each line's pod (P)")
                                     .on_click(registry::on_click(ToggleSources)),
+                            )
+                            .child(
+                                Button::new("log-grouped")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Grouped")
+                                    .selected(grouped)
+                                    .tooltip(
+                                        "Group lines by pod, or merge them into one timeline (G)",
+                                    )
+                                    .on_click(registry::on_click(ToggleGrouped)),
                             )
                         })
                         .child(
@@ -2212,6 +2286,7 @@ fn fill_menu(
             menu.item(match toggle {
                 Toggle::Timestamps => item.on_click(registry::on_click(ToggleTimestamps)),
                 Toggle::Sources => item.on_click(registry::on_click(ToggleSources)),
+                Toggle::Grouped => item.on_click(registry::on_click(ToggleGrouped)),
                 Toggle::Wrap => item.on_click(registry::on_click(ToggleWrap)),
                 Toggle::ErrorsOnly => item.on_click(registry::on_click(ToggleErrorsOnly)),
                 Toggle::Regex => item.on_click(registry::on_click(ToggleLogRegex)),

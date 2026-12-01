@@ -3002,8 +3002,8 @@ async fn shown_matches_follow_new_and_evicted_lines(cx: &mut TestAppContext) {
     assert_eq!(now, generations, "lines only came and went");
     // Lines 162 to 201 are in the buffer: the errors 164 to 199 and a line either side, of
     // which those up to 199 say "line 1".
-    assert_eq!(shown.front(), Some(&163));
-    assert_eq!(shown.back(), Some(&199));
+    assert_eq!(shown.front().map(|k| k.id()), Some(163));
+    assert_eq!(shown.back().map(|k| k.id()), Some(199));
 }
 
 // covers UP-48: a refilter on its way is not lost to a long catch-up, and a context change

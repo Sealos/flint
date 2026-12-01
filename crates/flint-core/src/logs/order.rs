@@ -1,0 +1,625 @@
+//! The orders a workload session's lines can be shown in (UP-45, #349).
+//!
+//! Line ids are assigned once, in arrival order, and never change. A workload session also keeps
+//! two **display orders** over the same lines, so a front end switches between them at once on an
+//! open tab, without reading anything again:
+//!
+//! - [`LogOrder::Merged`]: every stream in one timeline, by timestamp.
+//! - [`LogOrder::Grouped`]: one block per pod, its containers together inside the block.
+//!
+//! [`LogOrder::Arrival`] is the order of the ids themselves: what a pod session always has, and
+//! what a snapshot's lines are in until a front end asks for another ([`super::LogLines::ordered`]).
+//!
+//! A display order is a sorted set of [`LineKey`]s, one per line. A key is a number that sorts
+//! lines in that order and holds the line's id in its low bits, so everything that keeps lines
+//! in display order (the matches of a search, the rows of a filter) stores keys, compares them
+//! as numbers, and needs no lookup to know which of two lines comes first. The keys of a mode
+//! never change, so a line inserted in the middle of the order moves nothing else.
+//!
+//! The keys live in blocks shared through `Arc`, like the lines: a snapshot clones the list of
+//! blocks, and an insert copies only the block it lands in if a snapshot still holds it.
+//! Inserting costs a search over the blocks and one block's memmove, whatever the line limit.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use super::line::{LineId, LogLine};
+
+/// How a session's lines are ordered for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LogOrder {
+    /// By line id, as the lines were read. A pod session's only order.
+    #[default]
+    Arrival,
+    /// All streams in one timeline, by timestamp. A line without a timestamp stays with the
+    /// previous line of its stream, and ties keep arrival order.
+    Merged,
+    /// One block per pod, in the order the pods first showed a line; the containers of a pod
+    /// together inside its block; each stream's lines in the order they were read.
+    Grouped,
+}
+
+/// Where a line stands in one [`LogOrder`]: a number that sorts lines in that order, with the
+/// line's id in its low 64 bits. Keys of one order are unique, and never change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineKey(u128);
+
+impl LineKey {
+    /// The key of line `id` in [`LogOrder::Arrival`].
+    pub fn arrival(id: LineId) -> Self {
+        LineKey(u128::from(id))
+    }
+
+    /// The line this key stands for.
+    pub fn id(self) -> LineId {
+        // The low 64 bits.
+        self.0 as LineId
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(high: u64, id: LineId) -> Self {
+        LineKey(u128::from(high) << 64 | u128::from(id))
+    }
+}
+
+/// A key equals an id when it is that line's key in arrival order, where a key is its id.
+impl PartialEq<LineId> for LineKey {
+    fn eq(&self, id: &LineId) -> bool {
+        self.0 == u128::from(*id)
+    }
+}
+
+/// What a line's keys in the display orders are made of. Set when the line enters the buffer
+/// ([`Sequencer`]), so a key can be worked out from the line alone, even long after it arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Place {
+    /// The timestamp the line is ordered by in [`LogOrder::Merged`], in nanoseconds: its own, or
+    /// the previous line of its stream's when it has none or an earlier one, so a stream never
+    /// goes backwards.
+    time: i64,
+    /// The pod's place in [`LogOrder::Grouped`]: the order the pods first showed a line.
+    pod: u32,
+    /// The container's place within its pod.
+    container: u32,
+}
+
+impl Place {
+    /// The key of the line with this place and `id` in `order`.
+    pub(crate) fn key(self, order: LogOrder, id: LineId) -> LineKey {
+        let id = u128::from(id);
+        LineKey(match order {
+            LogOrder::Arrival => id,
+            // Flipping the sign bit makes the signed time sort as unsigned.
+            LogOrder::Merged => u128::from(self.time as u64 ^ (1 << 63)) << 64 | id,
+            LogOrder::Grouped => u128::from(self.pod) << 96 | u128::from(self.container) << 64 | id,
+        })
+    }
+}
+
+/// Works out the [`Place`] of each line as it arrives: the timestamp it is merged by, and the
+/// slots of its pod and container.
+#[derive(Debug, Default)]
+pub(crate) struct Sequencer {
+    pods: HashMap<Box<str>, PodSlot>,
+    /// By `pod/container`.
+    streams: HashMap<Box<str>, StreamSlot>,
+    /// The newest timestamp any stream reached, where a stream's first line without one goes.
+    newest: i64,
+}
+
+#[derive(Debug)]
+struct PodSlot {
+    index: u32,
+    containers: u32,
+}
+
+#[derive(Debug)]
+struct StreamSlot {
+    pod: u32,
+    container: u32,
+    /// The time of the stream's last line, if it had one.
+    time: Option<i64>,
+}
+
+impl Sequencer {
+    pub(crate) fn place(&mut self, line: &LogLine) -> Place {
+        let own = line.timestamp.map(|ts| {
+            ts.as_nanosecond()
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        });
+        let Some(source) = &line.source else {
+            let time = own.unwrap_or(self.newest);
+            self.newest = self.newest.max(time);
+            return Place {
+                time,
+                ..Place::default()
+            };
+        };
+        if !self.streams.contains_key(source.label()) {
+            let pods = self.pods.len() as u32;
+            let pod = self.pods.entry(source.pod().into()).or_insert(PodSlot {
+                index: pods,
+                containers: 0,
+            });
+            let slot = StreamSlot {
+                pod: pod.index,
+                container: pod.containers,
+                time: None,
+            };
+            pod.containers += 1;
+            self.streams.insert(source.label().into(), slot);
+        }
+        let slot = self
+            .streams
+            .get_mut(source.label())
+            .expect("inserted just above");
+        let time = match (own, slot.time) {
+            (Some(own), Some(last)) => own.max(last),
+            (Some(own), None) => own,
+            (None, Some(last)) => last,
+            (None, None) => self.newest,
+        };
+        slot.time = Some(time);
+        self.newest = self.newest.max(time);
+        Place {
+            time,
+            pod: slot.pod,
+            container: slot.container,
+        }
+    }
+}
+
+/// Most keys in a block: a full block splits in two.
+const MAX_BLOCK: usize = 2048;
+
+#[derive(Debug, Clone, Default)]
+struct KeyBlock {
+    /// Ascending.
+    keys: Vec<LineKey>,
+    /// A lower bound of the ids in the block: the block holds nothing older.
+    min_id: LineId,
+}
+
+impl KeyBlock {
+    fn last(&self) -> Option<LineKey> {
+        self.keys.last().copied()
+    }
+
+    /// Drops the keys of lines before `first`.
+    fn purge(&mut self, first: LineId) {
+        self.keys.retain(|key| key.id() >= first);
+        self.min_id = self.keys.iter().map(|key| key.id()).min().unwrap_or(first);
+    }
+}
+
+/// The keys of one display order, growing and shrinking with the buffer.
+#[derive(Debug, Default)]
+pub(crate) struct OrderIndex {
+    blocks: Vec<Arc<KeyBlock>>,
+}
+
+impl OrderIndex {
+    /// Adds `key`: the keys stay sorted. A key after all others, the usual case in a timeline,
+    /// goes on the end without a search.
+    pub(crate) fn insert(&mut self, key: LineKey) {
+        let id = key.id();
+        let append = self
+            .blocks
+            .last()
+            .is_none_or(|block| block.last().is_none_or(|last| last < key));
+        if append {
+            match self.blocks.last_mut() {
+                Some(block) if block.keys.len() < MAX_BLOCK => {
+                    Arc::make_mut(block).keys.push(key);
+                    return;
+                }
+                _ => {
+                    self.blocks.push(Arc::new(KeyBlock {
+                        keys: vec![key],
+                        min_id: id,
+                    }));
+                    return;
+                }
+            }
+        }
+        let at = self
+            .blocks
+            .partition_point(|block| block.last().is_some_and(|last| last < key));
+        let block = Arc::make_mut(&mut self.blocks[at]);
+        let place = block.keys.partition_point(|k| *k < key);
+        block.keys.insert(place, key);
+        block.min_id = block.min_id.min(id);
+        if block.keys.len() > MAX_BLOCK {
+            let upper = block.keys.split_off(MAX_BLOCK / 2);
+            let min_id = upper.iter().map(|key| key.id()).min().unwrap_or(id);
+            self.blocks.insert(
+                at + 1,
+                Arc::new(KeyBlock {
+                    keys: upper,
+                    min_id,
+                }),
+            );
+        }
+    }
+
+    /// Drops the keys of lines before `first`.
+    pub(crate) fn purge(&mut self, first: LineId) {
+        let mut emptied = false;
+        for block in &mut self.blocks {
+            if block.min_id < first {
+                let block = Arc::make_mut(block);
+                block.purge(first);
+                emptied |= block.keys.is_empty();
+            }
+        }
+        if emptied {
+            self.blocks.retain(|block| !block.keys.is_empty());
+        }
+    }
+
+    /// The keys as they are, without the lines before `first`, which are left out of the view
+    /// even when the index still holds them (the index drops them in batches).
+    pub(crate) fn view(&self, first: LineId) -> OrderView {
+        OrderView::of(self.blocks.clone()).trimmed(first)
+    }
+}
+
+/// An immutable view of one display order. Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OrderView {
+    blocks: Arc<[Arc<KeyBlock>]>,
+    /// The position of each block's first key.
+    starts: Arc<[usize]>,
+    len: usize,
+}
+
+impl OrderView {
+    fn of(blocks: Vec<Arc<KeyBlock>>) -> Self {
+        let mut starts = Vec::with_capacity(blocks.len());
+        let mut len = 0;
+        for block in &blocks {
+            starts.push(len);
+            len += block.keys.len();
+        }
+        OrderView {
+            blocks: blocks.into(),
+            starts: starts.into(),
+            len,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The same view without the keys of lines before `first`. Blocks with none keep being
+    /// shared.
+    pub(crate) fn trimmed(&self, first: LineId) -> OrderView {
+        if self.blocks.iter().all(|block| block.min_id >= first) {
+            return self.clone();
+        }
+        let blocks = self
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                if block.min_id >= first {
+                    return Some(block.clone());
+                }
+                let mut copy = KeyBlock::clone(block);
+                copy.purge(first);
+                (!copy.keys.is_empty()).then(|| Arc::new(copy))
+            })
+            .collect();
+        OrderView::of(blocks)
+    }
+
+    /// The key at display position `ix`.
+    pub(crate) fn at(&self, ix: usize) -> Option<LineKey> {
+        if ix >= self.len {
+            return None;
+        }
+        let block = self.starts.partition_point(|start| *start <= ix) - 1;
+        self.blocks[block]
+            .keys
+            .get(ix - self.starts[block])
+            .copied()
+    }
+
+    /// How many keys sort before `key`: where it is, or would be.
+    pub(crate) fn position(&self, key: LineKey) -> usize {
+        let block = self
+            .blocks
+            .partition_point(|block| block.last().is_some_and(|last| last < key));
+        match self.blocks.get(block) {
+            None => self.len,
+            Some(b) => self.starts[block] + b.keys.partition_point(|k| *k < key),
+        }
+    }
+
+    /// The position of `key`, if the view holds it.
+    pub(crate) fn index_of(&self, key: LineKey) -> Option<usize> {
+        let at = self.position(key);
+        (self.at(at) == Some(key)).then_some(at)
+    }
+
+    /// The keys at positions `from..to`.
+    pub(crate) fn keys(&self, from: usize, to: usize) -> impl Iterator<Item = LineKey> + '_ {
+        let to = to.min(self.len);
+        let from = from.min(to);
+        let first_block = if from < to {
+            self.starts.partition_point(|start| *start <= from) - 1
+        } else {
+            self.blocks.len()
+        };
+        self.blocks
+            .iter()
+            .enumerate()
+            .skip(first_block)
+            .flat_map(move |(b, block)| {
+                let start = self.starts[b];
+                let lo = from.saturating_sub(start);
+                let hi = to.saturating_sub(start).min(block.keys.len());
+                block.keys[lo.min(hi)..hi].iter().copied()
+            })
+    }
+}
+
+/// One step of changing a list of rows into another, applied in order: each step's position is
+/// in the list as the steps before it left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowEdit {
+    /// `count` rows leave, starting at `at`.
+    Remove { at: usize, count: usize },
+    /// `count` rows arrive, starting at `at`.
+    Insert { at: usize, count: usize },
+}
+
+/// The steps that turn the sorted `old` keys into the sorted `new`, which start at row `base`.
+pub fn diff_rows(old: &[LineKey], new: &[LineKey], base: usize) -> Vec<RowEdit> {
+    let mut edits: Vec<RowEdit> = Vec::new();
+    let (mut i, mut j, mut at) = (0, 0, base);
+    while i < old.len() || j < new.len() {
+        let (removed, inserted) = match (old.get(i), new.get(j)) {
+            (Some(o), Some(n)) if o == n => {
+                i += 1;
+                j += 1;
+                at += 1;
+                continue;
+            }
+            (Some(o), Some(n)) if o < n => (true, false),
+            (Some(_), None) => (true, false),
+            _ => (false, true),
+        };
+        if removed {
+            let count = old[i..]
+                .iter()
+                .take_while(|o| new.get(j).is_none_or(|n| *o < n))
+                .count();
+            i += count;
+            edits.push(RowEdit::Remove { at, count });
+        } else if inserted {
+            let count = new[j..]
+                .iter()
+                .take_while(|n| old.get(i).is_none_or(|o| *n < o))
+                .count();
+            j += count;
+            edits.push(RowEdit::Insert { at, count });
+            at += count;
+        }
+    }
+    edits
+}
+
+/// Inserts the sorted `new` keys into the sorted `keys`, in one pass when some of them go before
+/// the last, and by appending when none do.
+pub(crate) fn merge_keys(keys: &mut VecDeque<LineKey>, new: &mut Vec<LineKey>) {
+    if new.is_empty() {
+        return;
+    }
+    new.sort_unstable();
+    if keys.back().is_none_or(|back| *back < new[0]) {
+        keys.extend(new.drain(..));
+        return;
+    }
+    let mut merged = VecDeque::with_capacity(keys.len() + new.len());
+    let mut old = std::mem::take(keys).into_iter().peekable();
+    let mut new = new.drain(..).peekable();
+    loop {
+        let take_old = match (old.peek(), new.peek()) {
+            (Some(o), Some(n)) => o < n,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        merged.extend(if take_old { old.next() } else { new.next() });
+    }
+    *keys = merged;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(high: u64, id: LineId) -> LineKey {
+        LineKey::for_test(high, id)
+    }
+
+    fn keys(view: &OrderView) -> Vec<LineKey> {
+        view.keys(0, view.len()).collect()
+    }
+
+    #[test]
+    fn a_key_sorts_by_its_order_and_holds_the_id() {
+        let early = Place {
+            time: -5,
+            pod: 1,
+            container: 0,
+        };
+        let late = Place {
+            time: 5,
+            pod: 0,
+            container: 3,
+        };
+        assert!(early.key(LogOrder::Merged, 9) < late.key(LogOrder::Merged, 1));
+        assert!(late.key(LogOrder::Grouped, 9) < early.key(LogOrder::Grouped, 1));
+        assert!(early.key(LogOrder::Merged, 1) < early.key(LogOrder::Merged, 2));
+        assert_eq!(late.key(LogOrder::Grouped, 77).id(), 77);
+        assert_eq!(LineKey::arrival(5).id(), 5);
+    }
+
+    #[test]
+    fn inserting_keeps_the_keys_sorted_across_blocks_and_splits_full_ones() {
+        let mut index = OrderIndex::default();
+        // Evens first, then the odds between them: every odd lands in the middle.
+        let n = 3 * MAX_BLOCK as u64;
+        for i in 0..n {
+            index.insert(key(i * 2, i));
+        }
+        for i in 0..n {
+            index.insert(key(i * 2 + 1, n + i));
+        }
+        let view = index.view(0);
+        assert_eq!(view.len(), 2 * n as usize);
+        let all = keys(&view);
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+        assert!(index.blocks.iter().all(|b| b.keys.len() <= MAX_BLOCK));
+        assert!(index.blocks.len() > 3);
+        for (ix, k) in all.iter().enumerate() {
+            assert_eq!(view.index_of(*k), Some(ix));
+            assert_eq!(view.at(ix), Some(*k));
+        }
+        // A key between two others is where it would be.
+        assert_eq!(view.position(key(7, 0)), 7);
+        assert_eq!(view.index_of(key(7, 0)), None);
+        assert_eq!(view.position(key(u64::MAX, 0)), view.len());
+    }
+
+    #[test]
+    fn a_view_does_not_change_when_the_index_does() {
+        let mut index = OrderIndex::default();
+        for i in 0..10 {
+            index.insert(key(i * 10, i));
+        }
+        let view = index.view(0);
+        index.insert(key(5, 10));
+        index.purge(5);
+        assert_eq!(view.len(), 10);
+        assert_eq!(index.view(0).len(), 6);
+    }
+
+    #[test]
+    fn a_view_leaves_out_lines_before_the_first_without_a_purge() {
+        let mut index = OrderIndex::default();
+        // Ids 0..6 with the oldest in the middle of the order.
+        for (high, id) in [(1, 3), (2, 0), (3, 4), (4, 1), (5, 5), (6, 2)] {
+            index.insert(key(high, id));
+        }
+        let view = index.view(3);
+        let ids: Vec<_> = keys(&view).iter().map(|k| k.id()).collect();
+        assert_eq!(ids, [3, 4, 5]);
+        assert_eq!(view.len(), 3);
+        index.purge(3);
+        assert_eq!(index.view(3).len(), 3);
+    }
+
+    #[test]
+    fn keys_can_be_read_from_the_middle_of_a_view() {
+        let mut index = OrderIndex::default();
+        for i in 0..(2 * MAX_BLOCK as u64 + 10) {
+            index.insert(key(i, i));
+        }
+        let view = index.view(0);
+        let from = MAX_BLOCK - 3;
+        let got: Vec<_> = view.keys(from, from + 8).map(|k| k.id()).collect();
+        assert_eq!(got, (from as u64..from as u64 + 8).collect::<Vec<_>>());
+        assert_eq!(view.keys(5, 5).count(), 0);
+        assert_eq!(view.keys(view.len() + 3, view.len() + 9).count(), 0);
+    }
+
+    fn apply(old: &[u64], edits: &[RowEdit], new: &[u64]) -> Vec<u64> {
+        let mut rows = old.to_vec();
+        let mut fresh = new.iter().copied().filter(|n| !old.contains(n));
+        for edit in edits {
+            match *edit {
+                RowEdit::Remove { at, count } => {
+                    rows.drain(at..at + count);
+                }
+                RowEdit::Insert { at, count } => {
+                    let added: Vec<u64> = fresh.by_ref().take(count).collect();
+                    rows.splice(at..at, added);
+                }
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_diff_turns_the_old_rows_into_the_new_in_runs() {
+        let to_keys = |v: &[u64]| v.iter().map(|n| key(*n, *n)).collect::<Vec<_>>();
+        let cases: [(&[u64], &[u64]); 6] = [
+            (&[1, 2, 3], &[1, 2, 3]),
+            (&[1, 2, 3], &[]),
+            (&[], &[4, 5]),
+            (&[1, 3, 5, 7], &[0, 1, 2, 3, 6, 7, 8]),
+            (&[1, 2, 3, 4], &[3, 4, 9]),
+            (&[2, 4, 6], &[1, 3, 5, 7]),
+        ];
+        for (old, new) in cases {
+            let edits = diff_rows(&to_keys(old), &to_keys(new), 0);
+            assert_eq!(
+                apply(old, &edits, new),
+                new,
+                "{old:?} to {new:?}: {edits:?}"
+            );
+        }
+        // Rows from another base shift every step.
+        let edits = diff_rows(&to_keys(&[1]), &to_keys(&[1, 2]), 10);
+        assert_eq!(edits, [RowEdit::Insert { at: 11, count: 1 }]);
+        // A run is one step.
+        let edits = diff_rows(&to_keys(&[1, 5]), &to_keys(&[1, 2, 3, 4, 5]), 0);
+        assert_eq!(edits, [RowEdit::Insert { at: 1, count: 3 }]);
+    }
+
+    #[test]
+    fn merging_sorted_keys_appends_or_interleaves() {
+        let mut keys: VecDeque<LineKey> = [1, 3, 5].iter().map(|n| key(*n, *n)).collect();
+        let mut after = vec![key(9, 9), key(7, 7)];
+        merge_keys(&mut keys, &mut after);
+        let ids: Vec<_> = keys.iter().map(|k| k.id()).collect();
+        assert_eq!(ids, [1, 3, 5, 7, 9]);
+        let mut between = vec![key(8, 8), key(2, 2), key(0, 0)];
+        merge_keys(&mut keys, &mut between);
+        let ids: Vec<_> = keys.iter().map(|k| k.id()).collect();
+        assert_eq!(ids, [0, 1, 2, 3, 5, 7, 8, 9]);
+    }
+
+    fn line(source: Option<(&str, &str)>, raw: &str) -> LogLine {
+        let mut line = LogLine::parse(raw, false);
+        line.source = source.map(|(p, c)| Arc::new(super::super::line::LineSource::new(p, c)));
+        line
+    }
+
+    #[test]
+    fn a_sequencer_keeps_each_stream_in_order_and_numbers_pods_by_first_line() {
+        let mut seq = Sequencer::default();
+        let a = ("pod-b", "app");
+        let first = seq.place(&line(Some(a), "2026-01-01T00:00:10Z one"));
+        let none = seq.place(&line(Some(a), "no timestamp"));
+        let back = seq.place(&line(Some(a), "2026-01-01T00:00:05Z earlier"));
+        assert_eq!(none.time, first.time, "stays with the previous line");
+        assert_eq!(back.time, first.time, "a stream never goes backwards");
+        let other = seq.place(&line(
+            Some(("pod-a", "app")),
+            "2026-01-01T00:00:07Z other pod",
+        ));
+        assert!(other.time < first.time);
+        assert_eq!((first.pod, other.pod), (0, 1), "by first line, not by name");
+        let sidecar = seq.place(&line(Some(("pod-b", "sidecar")), "2026-01-01T00:00:11Z x"));
+        assert_eq!((sidecar.pod, sidecar.container), (0, 1));
+        assert_eq!(seq.place(&line(Some(a), "again")).container, 0);
+        // A first line without a timestamp goes where the newest line is.
+        let orphan = seq.place(&line(Some(("pod-c", "app")), "no timestamp"));
+        assert_eq!(orphan.time, sidecar.time);
+    }
+}
