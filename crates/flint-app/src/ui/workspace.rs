@@ -590,7 +590,7 @@ impl Workspace {
     }
 
     /// The badge of a sidebar cluster for the shells, log streams and port forwards open on
-    /// it: its text and tooltip ([`dock_model::live_badge`]).
+    /// it: its text and tooltip ([`super::dock_model::live_badge`]).
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
         super::dock_model::live_badge(
