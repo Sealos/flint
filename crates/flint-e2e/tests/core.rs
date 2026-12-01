@@ -433,7 +433,11 @@ async fn ready_follows_a_deployment_through_a_rollout() {
         server
             .requests()
             .into_iter()
-            .filter(|r| r.is_about(gvr) && matches!(r.verb, Verb::List | Verb::Watch))
+            .filter(|r| {
+                r.is_about(gvr)
+                    && matches!(r.verb, Verb::List | Verb::Watch)
+                    && r.accept.contains("as=Table")
+            })
             .map(|r| r.query)
             .collect()
     };
