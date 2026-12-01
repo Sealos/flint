@@ -40,6 +40,7 @@ use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Node
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::discovery::api_group;
 use crate::external_secrets::EsKind;
 use crate::thresholds::ThresholdMetric;
 
@@ -1645,11 +1646,6 @@ fn is_scaling_disabled(condition: &HorizontalPodAutoscalerCondition) -> bool {
     condition.type_ == SCALING_ACTIVE
         && condition.status == "False"
         && condition.reason.as_deref() == Some(SCALING_DISABLED)
-}
-
-/// The API group of an `apiVersion`, empty for the core group.
-fn api_group(api_version: &str) -> &str {
-    api_version.rsplit_once('/').map_or("", |(group, _)| group)
 }
 
 /// The owner reference marked as an object's controller.
