@@ -16,6 +16,7 @@ mod activity;
 mod cluster_sets;
 mod compare;
 mod exec_plugins;
+mod glance;
 mod harness;
 mod helm;
 mod keyboard_palette;
