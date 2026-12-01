@@ -20,6 +20,9 @@ use crate::support::*;
 
 const NODE: &str = "flint-dev-control-plane";
 
+/// A window wide enough for the pod list's Node, IP and the other wide columns beside the usage columns.
+const WIDE: f64 = 3000.0;
+
 /// The row `name` of the open list, or null.
 fn row<'a>(state: &'a Value, name: &str) -> &'a Value {
     state["list"]["rows"]
@@ -74,7 +77,11 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
     // A window wide enough to keep the wide columns (Node, IP) beside the fixed ones.
-    app.request("resize_window", json!({"width": 1800.0, "height": 800}))?;
+    let applied = app.request("resize_window", json!({"width": WIDE, "height": 800}))?;
+    anyhow::ensure!(
+        applied["width"].as_f64() == Some(WIDE),
+        "the window did not become {WIDE} wide: {applied}"
+    );
 
     // Container states and restarts, in the pod list.
     let state = open_wide_pods(&app)?;
