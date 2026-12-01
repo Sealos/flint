@@ -551,6 +551,22 @@ impl std::fmt::Debug for PluginDefinition {
     }
 }
 
+impl PluginDefinition {
+    /// Whether its program is surely not there: no file at the path it names, or none on the
+    /// `PATH` it is searched on. `false` when that can't be told (its `PATH` dropped, or none).
+    pub(crate) fn program_missing(&self) -> bool {
+        self.program_missing_under(std::env::var_os("PATH").as_deref())
+    }
+
+    /// [`Self::program_missing`] with `path_var` as the app's own `PATH`.
+    fn program_missing_under(&self, path_var: Option<&OsStr>) -> bool {
+        let program = &self.program;
+        let searched = program.command.contains('/')
+            || (!program.drops_path && (program.path_var.is_some() || path_var.is_some()));
+        searched && program.resolve(path_var).is_none()
+    }
+}
+
 /// How `context` in `kubeconfig` signs in.
 pub(crate) fn sign_in_of(kubeconfig: &Kubeconfig, context: &str) -> SignIn {
     let Some(entry) = kubeconfig
@@ -1074,5 +1090,25 @@ mod tests {
         let searched = definition(&config(&plugin("aws")));
         assert!(PluginConsent::seal_under(&searched, Some(&empty)).is_none());
         assert!(PluginConsent::seal_under(&searched, None).is_none());
+    }
+
+    #[test]
+    fn a_program_is_missing_only_when_its_search_is_known() {
+        let programs = Programs::new();
+        let missing = programs.dir("bin").join("aws");
+        let named = definition(&config(&plugin(missing.to_str().expect("utf-8"))));
+        assert!(named.program_missing_under(None));
+        let empty = programs.dir("none").into_os_string();
+        let searched = definition(&config(&plugin("aws")));
+        assert!(searched.program_missing_under(Some(&empty)));
+        // Without a `PATH`, `execvp` searches a default: nothing tells it is missing.
+        assert!(!searched.program_missing_under(None));
+        let mut kubeconfig = config(&plugin("aws"));
+        let dropped = dropping(&mut kubeconfig, &["PATH"]);
+        assert!(!dropped.program_missing_under(Some(&empty)));
+        programs.write("bin", "aws", "a");
+        let path = programs.dir("bin").into_os_string();
+        assert!(!searched.program_missing_under(Some(&path)));
+        assert!(!named.program_missing_under(None));
     }
 }

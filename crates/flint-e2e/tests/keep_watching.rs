@@ -173,6 +173,26 @@ impl Fixture {
         .expect("a feed should have started");
     }
 
+    /// Waits until `b`'s feed has read the cluster: only values read are kept when it stops.
+    async fn until_read(&self) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let read = self.core.handle.telemetry("b").map(|t| t.snapshot);
+                if read.is_some_and(|s| {
+                    matches!(
+                        s.availability,
+                        Availability::Checked | Availability::Partial
+                    )
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the feed should have read the cluster");
+    }
+
     async fn rewrite(&self, user: serde_json::Value) {
         std::fs::write(&self.file, config(&self.a, &self.b, user)).unwrap();
         self.core.handle.reload_kubeconfig().await.unwrap();
@@ -299,22 +319,7 @@ async fn a_refused_login_keeps_the_last_values_with_their_age() {
     let f = fixture(TOKEN, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let read = f.core.handle.telemetry("b").map(|t| t.snapshot);
-            if read.is_some_and(|s| {
-                matches!(
-                    s.availability,
-                    Availability::Checked | Availability::Partial
-                )
-            }) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the feed should have read the cluster");
+    f.until_read().await;
     f.b.wait_for_watches(&Gvr::core("pods"), 1, WAIT)
         .await
         .unwrap();
@@ -991,9 +996,13 @@ async fn lasting_503s_on_an_established_feed_stop_the_plugin() {
     let f = fixture(EXPIRED, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
+    // A feed stopped before it read anything keeps no values.
+    f.until_read().await;
     f.b.wait_for_watches(&Gvr::core("pods"), 1, WAIT)
         .await
         .unwrap();
+    // Past the feed's event: what it published is what is kept.
+    settle().await;
     f.b.inject(Fault::status(503));
     f.b.send_watch(&Gvr::core("pods"), WatchStep::End);
     f.until_status(KeepWatching::SignInNeeded).await;
