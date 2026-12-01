@@ -793,6 +793,37 @@ impl App {
         .map(drop)
     }
 
+    /// Turns the mouse wheel over the drawn element `id` (its center) by `by` points: positive
+    /// scrolls down, negative up.
+    pub fn scroll(&self, id: &str, by: f32) -> Result<(), AppError> {
+        self.pointer("scroll", json!({ "id": id, "by": by }))
+            .map(drop)
+    }
+
+    /// Scrolls `container` down with the wheel, a step at a time, until the drawn element `id`
+    /// is in view, as a person scrolls to what they want to click.
+    pub fn scroll_into_view(&self, container: &str, id: &str) -> Result<(), AppError> {
+        const STEP: f32 = 120.;
+        const STEPS: usize = 50;
+        let mut last = None;
+        for _ in 0..STEPS {
+            match self.bounds(id) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.message.contains("drawn out of view") => {
+                    last = Some(error);
+                    self.scroll(container, STEP)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| AppError {
+            code: "rejected".into(),
+            message: format!("{id} stayed out of view"),
+            data: None,
+            log_tail: String::new(),
+        }))
+    }
+
     /// Where the drawn element `id` is: `[x, y, width, height]` in window points.
     pub fn bounds(&self, id: &str) -> Result<[f32; 4], AppError> {
         let answer = self.request("bounds", json!({ "id": id }))?;
