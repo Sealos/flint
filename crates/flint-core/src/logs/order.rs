@@ -210,7 +210,9 @@ impl OrderIndex {
         if append {
             match self.blocks.last_mut() {
                 Some(block) if block.keys.len() < MAX_BLOCK => {
-                    Arc::make_mut(block).keys.push(key);
+                    let block = Arc::make_mut(block);
+                    block.keys.push(key);
+                    block.min_id = block.min_id.min(id);
                     return;
                 }
                 _ => {
