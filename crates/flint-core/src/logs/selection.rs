@@ -269,7 +269,10 @@ mod tests {
         assert_eq!(sel.clamp(&now), None);
         let kept = sel.clamp_since(&now, &before).expect("rows remain");
         assert_eq!(kept, LineSelection::new(2, 4));
-        assert_eq!(kept.text(&now, false), "line 2\nline 3\nline 4");
+        assert_eq!(
+            kept.text(&now, false),
+            "[p/c] line 2\n[p/c] line 3\n[p/c] line 4"
+        );
         let reversed = LineSelection::new(1, 0).clamp_since(&now, &before);
         assert_eq!(reversed, Some(LineSelection::new(4, 2)));
     }
