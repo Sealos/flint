@@ -194,7 +194,8 @@ Flint is in early development.
   left out.
 - **Keep Watching Cluster…**, in a cluster's row menu, gathers overview data and alerts for that cluster while it is
   not selected. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), it asks for consent to sign in in
-  the background first.
+  the background first. The caret beside the button, or **Keep Watching Cluster For This Session…**, turns it on or
+  off until Flint quits without saving it; **Use Saved Keep Watching Setting…** goes back to the saved choice.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.

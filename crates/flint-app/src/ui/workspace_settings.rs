@@ -441,6 +441,8 @@ impl Workspace {
         // gives with the write, so a Save answered late loses nothing.
         let sent =
             self.signed_keep_watching(SettingsDraft::confirmed(&writes, confirmed.as_ref()), cx);
+        self.model
+            .update(cx, |model, _| model.settings_saving(&sent));
         let reply = self.model.read(cx).core().write_settings(sent);
         let written = writes.clone();
         let answer = cx.spawn_in(window, async move |this, cx| {

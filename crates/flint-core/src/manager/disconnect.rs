@@ -157,6 +157,7 @@ impl ClusterManager {
         }
         self.stop_slot(&id);
         self.cut_off_member_views(&id);
+        self.forget_session_keep_watching(&id);
         if self.settings.watched_cluster(&id).is_some() {
             self.set_keep_watching(id, None).await;
         } else {
