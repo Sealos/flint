@@ -421,6 +421,8 @@ impl Output {
         if detached.is_empty() {
             return Some(false);
         }
+        // Outside the budget's lock: the keys of the lines just given back go with them.
+        self.buffer.purge_evicted();
         self.trimmed = true;
         self.dirty = true;
         self.trim_frozen();

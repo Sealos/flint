@@ -472,7 +472,7 @@ history is not taken for a quiet pod (#254).
     window, so a line shows as soon as it is read. Two display orders over the same buffer (`logs/order.rs`,
     `LogLines::ordered`) switch at once on an open tab: **Merged** (the default for workload tabs) sorts by
     timestamp, a late line takes its place, a line without a timestamp stays with the previous line of its stream,
-    ties keep arrival order and a stream never goes backwards; **Grouped** keeps one block per pod (in the order
+    ties keep arrival order, and a timestamp far ahead of the clock counts as none so it cannot pin the lines after it; **Grouped** keeps one block per pod (in the order
     the pods first showed a line), containers together inside it. A line's key in each order is a number holding its
     id in the low bits, kept in sorted `Arc`-shared blocks next to the line blocks, so an insert costs a block
     search and one block copy whatever the line limit, and trimming drops the keys of evicted lines with their

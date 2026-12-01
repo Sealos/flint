@@ -255,6 +255,11 @@ impl LogFilter {
         }
         // The context a passing line brought goes with it.
         self.stale |= self.spec.context > 0 && self.passed.len() < passes;
+        // In a display order the oldest line is not the first row: an evicted context row can
+        // leave a neighbour that was shown for it, or hidden because of it, so the windows are
+        // found again.
+        self.stale |=
+            self.spec.context > 0 && self.order != LogOrder::Arrival && self.rows.len() < before;
         before - self.rows.len()
     }
 
@@ -317,6 +322,37 @@ mod tests {
             errors_only: false,
             context,
         }
+    }
+
+    #[test]
+    fn evicting_a_context_row_in_a_display_order_finds_the_windows_again() {
+        // Merged: ids 0..4 arrive, id 0 sorts in the middle of the order. One line of context.
+        let mut buffer = LogBuffer::new(100);
+        for (n, text) in ["1", "2", "3 hit", "4"].iter().enumerate() {
+            let mut line = LogLine::parse(
+                &format!("2026-01-01T00:00:{:02}Z {text}", [2, 1, 3, 4][n]),
+                false,
+            );
+            line.source = Some(std::sync::Arc::new(crate::logs::LineSource::new("p", "c")));
+            buffer.push(line);
+        }
+        let mut filter = LogFilter::new(matching("hit", 1));
+        filter.update(&buffer.view().ordered(LogOrder::Merged));
+        // Merged order is ids 1, 0, 2, 3; the hit (id 2) shows ids 0, 2, 3.
+        assert_eq!(rows(&filter), [0, 2, 3]);
+        // Evict id 0, a context row that is not the oldest row: the window is the same lines
+        // a fresh filter finds.
+        let mut trimmed = buffer.view().ordered(LogOrder::Merged).trimmed(1);
+        filter.update(&trimmed);
+        let mut fresh = LogFilter::new(matching("hit", 1));
+        fresh.update(&trimmed);
+        assert_eq!(rows(&filter), rows(&fresh));
+        assert_eq!(rows(&filter), [1, 2, 3]);
+        trimmed = trimmed.trimmed(2);
+        filter.update(&trimmed);
+        let mut fresh = LogFilter::new(matching("hit", 1));
+        fresh.update(&trimmed);
+        assert_eq!(rows(&filter), rows(&fresh));
     }
 
     // covers UP-48

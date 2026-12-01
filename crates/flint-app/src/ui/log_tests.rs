@@ -4034,3 +4034,96 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
         }
     }
 }
+
+// covers #349: grouping a filtered workload tab switches the lines and the rows to the new
+// order together, so a row is found by its line before and after the new rows land.
+#[gpui_kit::test]
+async fn grouping_a_filtered_tab_switches_the_rows_and_the_order_together(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    for n in 0..20u64 {
+        let pod = if n % 2 == 0 { "web-1" } else { "web-2" };
+        let error = if n % 5 == 4 { "ERROR " } else { "" };
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{n:02}Z {error}line {n}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 4).await;
+    assert_eq!(rows(cx, &view), [4, 9, 14, 19]);
+
+    run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
+    // The new rows are on their way: the lines are still in the order the rows are in.
+    let consistent = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let order = v.snapshot.lines.order();
+            let found: Vec<_> = (0..v.row_count())
+                .map(|ix| v.row_id(ix).and_then(|id| v.row_index(id)))
+                .collect();
+            (order, found)
+        })
+    };
+    let (order, found) = consistent(cx);
+    assert_eq!(order, flint_core::LogOrder::Merged);
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(3)]);
+
+    until_rows(cx, window, &view, 4).await;
+    let (order, found) = consistent(cx);
+    assert_eq!(order, flint_core::LogOrder::Grouped);
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(3)]);
+    // One block per pod: web-1's errors, then web-2's.
+    assert_eq!(rows(cx, &view), [4, 14, 9, 19]);
+}
+
+// covers #349: when so many lines arrive in the middle of a merged list that it starts over,
+// a reader who is not following the tail stays on the line at the top.
+#[gpui_kit::test]
+async fn a_merged_list_that_starts_over_keeps_the_readers_place(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    let push = |lines: &mut Feed, from: u64, to: u64, odd: u64| {
+        for n in from..to {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new("web-1", "app")));
+            lines.buffer.push(line);
+        }
+    };
+    push(&mut lines, 0, 1100, 0);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
+    };
+    assert_eq!(top(cx), Some(500));
+    // Every new line lands between two old ones: far more steps than the list takes at once.
+    push(&mut lines, 1100, 2200, 1);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    assert_eq!(top(cx), Some(500));
+    assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
+}

@@ -147,6 +147,10 @@ pub struct LogView {
     sources: bool,
     /// Show a workload's lines grouped by pod, not merged in one timeline (the default).
     grouped: bool,
+    /// The tab's order changed while a filter is shown: the snapshot stays in the order the
+    /// filter's rows are in until the filter found again for the new order lands, so a row
+    /// is never looked up with a key of another order ([`LogView::switch_order`]).
+    order_pending: bool,
     wrap: bool,
     /// Paused with the Pause button or key.
     user_paused: bool,
@@ -359,6 +363,7 @@ impl LogView {
             timestamps: false,
             sources: true,
             grouped: false,
+            order_pending: false,
             wrap: false,
             user_paused: false,
             selection_paused: false,
@@ -546,7 +551,12 @@ impl LogView {
             snapshot
         };
         // Lines are shown in the order the tab is set to: ordering them is a flag, not a copy.
-        let order = self.log_order();
+        // With a filter's rows still in the old order, in that one until the new rows land.
+        let order = if self.order_pending {
+            self.snapshot.lines.order()
+        } else {
+            self.log_order()
+        };
         let snapshot = if snapshot.lines.is_ordered_as(order) {
             snapshot
         } else {
@@ -568,6 +578,14 @@ impl LogView {
         } else {
             log_model::lines_change(old, new)
         };
+        // A list that starts over keeps a reader who is not following the tail where they were.
+        let place = (matches!(change, ListChange::Reset(_)) && !self.snapshot.lines.is_empty())
+            .then(|| {
+                (
+                    self.scroll_anchor(),
+                    self.list.logical_scroll_top().offset_in_item,
+                )
+            });
         match change {
             ListChange::Unchanged => {}
             ListChange::Splice { evicted, appended } => {
@@ -590,6 +608,16 @@ impl LogView {
             self.show_error_details = false;
         }
         let previous = std::mem::replace(&mut self.snapshot, snapshot);
+        let previous_lines = previous.lines.clone();
+        if let Some((Some(id), offset)) = place {
+            self.scroll_back_to(Some(id));
+            if let Some(ix) = self.row_index(id) {
+                self.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: offset,
+                });
+            }
+        }
         if previous.lines.first_id() < self.snapshot.lines.first_id() {
             cx.background_spawn(async move { drop(previous) }).detach();
         }
@@ -607,7 +635,7 @@ impl LogView {
         }
         let lines = self.snapshot.lines.clone();
         if let Some(selection) = self.selection {
-            self.selection = selection.clamp(&lines);
+            self.selection = selection.clamp_since(&lines, &previous_lines);
             if self.selection.is_none() {
                 self.end_selection();
             }
@@ -650,7 +678,28 @@ impl LogView {
             return;
         }
         self.grouped = grouped;
+        if self.is_filtered() {
+            // The rows shown are in the old order until the filter found again lands, and so
+            // are the lines they are looked up in: both change then, together.
+            self.order_pending = true;
+            self.refilter(None, cx);
+            cx.notify();
+            return;
+        }
         let anchor = self.scroll_anchor();
+        self.switch_order();
+        let rows = self.row_count();
+        self.list.reset(rows);
+        self.scroll_back_to(anchor);
+        self.requery(cx);
+        self.refilter(None, cx);
+        cx.notify();
+    }
+
+    /// Takes the snapshot to the order the tab is set to, and drops what was found from the
+    /// lines in the old order. The caller takes the list to the new rows and searches again.
+    pub(super) fn switch_order(&mut self) {
+        self.order_pending = false;
         let lines = self.snapshot.lines.ordered(self.log_order());
         self.snapshot = Arc::new(LogSnapshot {
             lines,
@@ -659,16 +708,6 @@ impl LogView {
         // What was found from the lines in the old order: the rows shown now are of no use.
         self.rows_generation += 1;
         *self.shown_matches.borrow_mut() = None;
-        // A filtered list keeps its rows until the filter found again lands and takes its place
-        // (keeping the place of the line at the top, as any change of filter does).
-        if !self.is_filtered() {
-            let rows = self.row_count();
-            self.list.reset(rows);
-            self.scroll_back_to(anchor);
-        }
-        self.requery(cx);
-        self.refilter(None, cx);
-        cx.notify();
     }
 
     /// How lines are shown, copied and saved now.
@@ -1315,7 +1354,12 @@ impl LogView {
                 let before = (0..ix)
                     .rev()
                     .filter_map(|p| self.row_id(p).and_then(|id| lines.get(id)));
-                log_model::day_separator(before, line, &self.tz)
+                // Grouped by pod, each block is a timeline of its own.
+                if lines.order() == LogOrder::Grouped {
+                    log_model::day_separator_in_stream(before, line, &self.tz)
+                } else {
+                    log_model::day_separator(before, line, &self.tz)
+                }
             })
             .flatten();
         let tz = self.tz.clone();

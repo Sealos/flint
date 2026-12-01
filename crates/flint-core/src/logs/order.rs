@@ -256,6 +256,12 @@ impl OrderIndex {
         }
     }
 
+    /// How many keys the index holds, evicted ones not yet purged included.
+    #[cfg(test)]
+    pub(crate) fn key_count(&self) -> usize {
+        self.blocks.iter().map(|block| block.keys.len()).sum()
+    }
+
     /// Drops the keys of lines before `first`.
     pub(crate) fn purge(&mut self, first: LineId) {
         let mut emptied = false;

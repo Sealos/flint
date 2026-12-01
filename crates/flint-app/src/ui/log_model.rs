@@ -201,6 +201,22 @@ pub fn day_separator<'a>(
     }
 }
 
+/// [`day_separator`] for lines grouped by pod: a block of one stream's lines is its own timeline,
+/// so the comparison starts again at each block, with only the lines of `line`'s stream before it
+/// counted.
+pub fn day_separator_in_stream<'a>(
+    before: impl Iterator<Item = &'a LogLine>,
+    line: &LogLine,
+    tz: &TimeZone,
+) -> Option<String> {
+    let stream = line.source.as_ref().map(|source| source.label());
+    day_separator(
+        before.take_while(|prev| prev.source.as_ref().map(|source| source.label()) == stream),
+        line,
+        tz,
+    )
+}
+
 /// The time zone timestamps show in, and its name for the toolbar: the system's, or UTC said as
 /// such when the system's cannot be read.
 pub fn system_zone() -> (TimeZone, String) {
@@ -2171,6 +2187,27 @@ mod tests {
         let bare = LogLine::parse("no stamp", false);
         let shown = show(&bare, ts_on(), &SearchQuery::default(), None);
         assert_eq!(shown.text, format!("{} no stamp", " ".repeat(TIME_WIDTH)));
+    }
+
+    #[test]
+    fn grouped_blocks_each_start_their_own_day_comparison() {
+        let tz = TimeZone::UTC;
+        let line = |pod: &str, text: &str| {
+            let mut l = LogLine::parse(text, false);
+            l.source = Some(std::sync::Arc::new(flint_core::LineSource::new(pod, "app")));
+            l
+        };
+        let a1 = line("web-1", "2026-11-19T10:00:00Z a1");
+        let a2 = line("web-1", "2026-11-20T10:00:00Z a2");
+        let b1 = line("web-2", "2026-11-19T11:00:00Z b1");
+        // The second block starts its day, though the block before it ended on a later one.
+        let before = [&a1, &a2];
+        assert!(day_separator(before.iter().rev().copied(), &b1, &tz).is_none());
+        assert!(day_separator_in_stream(before.iter().rev().copied(), &b1, &tz).is_some());
+        // Inside a block it is the same.
+        assert!(day_separator_in_stream([&a1].into_iter(), &a2, &tz).is_some());
+        let a3 = line("web-1", "2026-11-20T11:00:00Z a3");
+        assert!(day_separator_in_stream([&a2, &a1].into_iter(), &a3, &tz).is_none());
     }
 
     // covers UP-43: the view shows no date in a line, so a dated separator starts each day, and

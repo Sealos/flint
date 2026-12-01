@@ -169,6 +169,33 @@ impl LineSelection {
         })
     }
 
+    /// Like [`LineSelection::clamp`], for `lines` that follow `previous`, the snapshot the
+    /// selection was last clamped to. In a display order, where an end that left the buffer
+    /// stood among the lines is known from `previous`, so what remains is every selected line
+    /// still present between the two ends, not just the one end left.
+    pub fn clamp_since(self, lines: &LogLines, previous: &LogLines) -> Option<Self> {
+        if lines.order() == LogOrder::Arrival || previous.order() != lines.order() {
+            return self.clamp(lines);
+        }
+        let (Some(a), Some(h)) = (previous.key(self.anchor), previous.key(self.head)) else {
+            return self.clamp(lines);
+        };
+        let (lo, hi) = (a.min(h), a.max(h));
+        let start = lines.position(lo);
+        let at_hi = lines.position(hi);
+        let end = at_hi + usize::from(lines.keys(at_hi, at_hi + 1).next() == Some(hi));
+        if start >= end {
+            return None;
+        }
+        let first = lines.at(start)?.0;
+        let last = lines.at(end - 1)?.0;
+        Some(if a <= h {
+            LineSelection::new(first, last)
+        } else {
+            LineSelection::new(last, first)
+        })
+    }
+
     /// The selected lines present in `lines`, first shown first.
     pub fn lines<'a>(&self, lines: &'a LogLines) -> impl Iterator<Item = (LineId, &'a LogLine)> {
         let at = self.positions(lines);
@@ -216,6 +243,35 @@ mod tests {
             ));
         }
         buffer
+    }
+
+    #[test]
+    fn a_trim_that_removes_both_ends_keeps_the_rows_between_in_a_display_order() {
+        let mut buf = LogBuffer::new(3);
+        // Ids 0 and 1 sit at the two ends of the timeline, the others between.
+        for (n, sec) in [1, 5, 2, 3, 4].into_iter().enumerate() {
+            let mut line = LogLine::parse(&format!("2024-05-01T12:00:0{sec}Z line {n}"), false);
+            line.source = Some(std::sync::Arc::new(crate::logs::LineSource::new("p", "c")));
+            buf.push(line);
+        }
+        // The same lines before the trim: the ends are present there.
+        let mut early = LogBuffer::new(10);
+        for (n, sec) in [1, 5, 2, 3, 4].into_iter().enumerate() {
+            let mut line = LogLine::parse(&format!("2024-05-01T12:00:0{sec}Z line {n}"), false);
+            line.source = Some(std::sync::Arc::new(crate::logs::LineSource::new("p", "c")));
+            early.push(line);
+        }
+        let before = early.view().ordered(LogOrder::Merged);
+        let now = buf.view().ordered(LogOrder::Merged);
+        assert_eq!(now.first_id(), 2);
+        let sel = LineSelection::new(0, 1);
+        // The old rule had nothing left; the rows between the ends are still there.
+        assert_eq!(sel.clamp(&now), None);
+        let kept = sel.clamp_since(&now, &before).expect("rows remain");
+        assert_eq!(kept, LineSelection::new(2, 4));
+        assert_eq!(kept.text(&now, false), "line 2\nline 3\nline 4");
+        let reversed = LineSelection::new(1, 0).clamp_since(&now, &before);
+        assert_eq!(reversed, Some(LineSelection::new(4, 2)));
     }
 
     // covers UP-40

@@ -142,6 +142,14 @@ impl LogBuffer {
         id
     }
 
+    /// Drops the keys of lines evicted since the last purge from the display orders, so a buffer
+    /// that stopped receiving lines does not keep their memory after a trim.
+    pub fn purge_evicted(&mut self) {
+        if self.indexed == Some(true) && self.first > self.purged_to {
+            self.purge_orders();
+        }
+    }
+
     /// Drops the keys of evicted lines from the display orders.
     fn purge_orders(&mut self) {
         self.purged_to = self.first;
@@ -188,6 +196,7 @@ impl LogBuffer {
         while self.detach_oldest(bytes).is_some() {
             trimmed = true;
         }
+        self.purge_evicted();
         trimmed
     }
 
@@ -646,6 +655,22 @@ mod tests {
     }
 
     #[test]
+    fn a_trim_purges_the_display_keys_of_the_lines_it_dropped() {
+        let mut b = LogBuffer::new(10 * CHUNK_LINES);
+        for n in 0..(3 * CHUNK_LINES + 7) {
+            tagged(&mut b, "a", "app", &format!("{} line {n}", at(1)));
+        }
+        let before = b.merged.key_count();
+        assert_eq!(before, 3 * CHUNK_LINES + 7);
+        // Fewer lines than PURGE_EVERY went since the last purge, so a push would not purge.
+        assert!(b.trim_to(0));
+        let kept = b.len();
+        assert!(kept < before);
+        assert_eq!(b.merged.key_count(), kept);
+        assert_eq!(b.grouped.key_count(), kept);
+    }
+
+    #[test]
     fn merged_orders_by_timestamp_and_a_late_line_takes_its_place() {
         let mut b = LogBuffer::new(100);
         tagged(&mut b, "a", "app", &format!("{} a1", at(1)));
@@ -674,15 +699,15 @@ mod tests {
         let merged = b.view().ordered(LogOrder::Merged);
         let texts: Vec<String> = merged.iter().map(|(_, l)| l.text.to_string()).collect();
         // Equal times keep arrival order; a trace stays right after its stream's line; a
-        // stream never goes backwards.
+        // late line of the same stream takes its own place.
         assert_eq!(
             texts,
             [
+                "a-back",
                 "a-first",
                 "b-first",
                 "trace line one",
                 "trace line two",
-                "a-back",
                 "b-second"
             ]
         );

@@ -203,11 +203,18 @@ impl LogView {
             if self.filter.is_some() {
                 let anchor = self.scroll_anchor();
                 self.filter = None;
+                let switched = std::mem::take(&mut self.order_pending);
+                if switched {
+                    self.switch_order();
+                }
                 // Only a filtered tab uses it.
                 *self.shown_matches.borrow_mut() = None;
                 self.rows_generation += 1;
                 self.list.reset(self.snapshot.lines.len());
                 self.scroll_back_to(anchor);
+                if switched {
+                    self.requery(cx);
+                }
             }
             cx.notify();
             return;
@@ -221,7 +228,17 @@ impl LogView {
             if let Some(delay) = delay {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok(lines) = this.read_with(cx, |view, _| view.snapshot.lines.clone()) else {
+            let Ok(lines) = this.read_with(cx, |view, _| {
+                // Scanned in the order the tab is set to, which the snapshot is still not in
+                // when the order just changed.
+                let order = view.log_order();
+                let lines = view.snapshot.lines.clone();
+                if lines.is_ordered_as(order) {
+                    lines
+                } else {
+                    lines.ordered(order)
+                }
+            }) else {
                 return;
             };
             let filter = core.filter_logs(filter, lines).await;
@@ -231,10 +248,18 @@ impl LogView {
                 }
                 view.filter_scan.finished();
                 let anchor = view.scroll_anchor();
+                let switched = std::mem::take(&mut view.order_pending);
+                if switched {
+                    view.switch_order();
+                }
                 let rows = view.install_filter(filter);
                 view.list.reset(rows);
                 view.scroll_back_to(anchor);
                 view.filtering = false;
+                if switched {
+                    // May start another filter, for the search found again.
+                    view.requery(cx);
+                }
                 // Lines that came while it scanned are caught up with when the tab is drawn.
                 cx.notify();
             });
@@ -254,6 +279,10 @@ impl LogView {
         self._filter = Task::ready(());
         let spec = self.filter_spec();
         self.filter = spec.is_active().then(|| LogFilter::new(spec));
+        if self.order_pending {
+            // The lines start over, so there are no rows of the old order left to wait for.
+            self.switch_order();
+        }
         *self.shown_matches.borrow_mut() = None;
         self.rows_generation += 1;
     }
