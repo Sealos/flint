@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::events::Events;
 use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
 use flint_core::keep_watching::{BACKGROUND_SIGN_IN_DEADLINE, KeepWatching};
 use flint_core::settings::ClusterPin;
@@ -462,7 +461,6 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     for cluster in ["c1", "c2"] {
         std::fs::write(f.dir.join(format!("hang-{cluster}")), "").unwrap();
     }
-    let events = f.core.handle.events();
     let asked = tokio::time::Instant::now();
     f.turn_on(&["c1", "c2", "c3"]).await;
     f.until_runs("c1", 1).await;
@@ -488,7 +486,7 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     let ended = asked.elapsed();
     // c2's turn came as c1 ended, close to c2's own deadline. The app says how c2's sign-in
     // ended, and the log is read then, before a retry could run c2 again.
-    let c2_started = sign_in_end(&events, "c2").await;
+    let c2_started = sign_in_end(&f, "c2").await;
     let c2_noted = measure(&f.log).runs_of("c2");
     tokio::time::sleep(QUIET).await;
     let measured = measure(&f.log);
@@ -515,7 +513,6 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     // plugin then has no run of it.
     if c2_started {
         assert!(c2_noted <= 1, "{measured:?}");
-        f.until_status("c2", KeepWatching::SignInNeeded).await;
         assert!(f.may_need_browser("c2").await);
     } else {
         assert_eq!(
@@ -529,31 +526,23 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     assert!(!f.may_need_browser("c3").await);
 }
 
-/// Waits for `cluster`'s background sign-in to fail, and returns whether the app says its plugin
-/// had started: it ran out of time (`true`), or it waited behind others and never started
-/// (`false`).
-async fn sign_in_end(events: &Events, cluster: &str) -> bool {
-    let text = tokio::time::timeout(WAIT, async {
+/// Waits until the app has handled the end of `cluster`'s background sign-in at its deadline, and
+/// returns whether its plugin had started: it ran out of time and the cluster needs a sign-in
+/// (`true`), or it waited behind others and never started (`false`).
+async fn sign_in_end(f: &Fixture, cluster: &str) -> bool {
+    tokio::time::timeout(WAIT, async {
         loop {
-            if let Event::ConnectionChanged {
-                cluster: changed,
-                state: ConnectionState::Failed(text),
-            } = events.recv().await.expect("core running")
-                && changed == cluster
-            {
-                return text.as_str().to_owned();
+            if f.status(cluster).await == KeepWatching::SignInNeeded {
+                return true;
             }
+            if f.core.handle.sign_in_waited_out_for_tests(cluster) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{cluster}'s sign-in never ended"));
-    if text.contains("the sign-in may need a browser") {
-        true
-    } else if text.contains("did not start") {
-        false
-    } else {
-        panic!("{cluster}'s sign-in failed otherwise: {text}")
-    }
+    .unwrap_or_else(|_| panic!("{cluster}'s sign-in never ended"))
 }
 
 /// Waits until the app's queue of unattended runs (running, waiting) is as `wanted` says.

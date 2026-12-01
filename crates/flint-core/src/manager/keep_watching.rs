@@ -91,6 +91,10 @@ struct LiveGrants {
     /// own, while their [`HeldAccess`] lives.
     held: HashMap<u64, (ClusterId, CredentialAccess)>,
     next_held: u64,
+    /// Clusters whose background sign-in ended at its deadline still waiting for its turn, as
+    /// the manager handled it, for tests that tell that end from a run that started.
+    #[cfg(any(test, feature = "test-support"))]
+    waited_out: std::collections::HashSet<ClusterId>,
 }
 
 /// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
@@ -262,6 +266,19 @@ impl KeptGrants {
     #[cfg(test)]
     pub(crate) fn track_for_tests(&self) -> crate::connection::policy::PluginRun {
         self.0.runs.track()
+    }
+
+    /// Notes that `id`'s background sign-in ended still waiting for its turn.
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_waited_out(&self, id: &str) {
+        self.live().waited_out.insert(id.to_owned());
+    }
+
+    /// Whether the manager has handled a background sign-in of `id` that ended at its deadline
+    /// still waiting for its turn, so its plugin never started.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn waited_out_for_tests(&self, id: &str) -> bool {
+        self.live().waited_out.contains(id)
     }
 }
 
@@ -1148,6 +1165,10 @@ impl ClusterManager {
                 self.stop_kept(id, out_of_time);
             }
             Err(_) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if kept.access.waited_out() {
+                    self.keep.grants.note_waited_out(id);
+                }
                 self.keep.feeds.remove(id);
                 self.keep
                     .retry_at
