@@ -559,14 +559,18 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: unit (status rules per kind), mcp, ui, e2e (fake API server with full objects and a rollout, #129).
 
 ### UP-59 Old ReplicaSet revisions stay out of the way
-- **Status:** planned (#197, After 1.0), not built yet.
+- **Status:** built (#197).
 - **Given** Deployments that have rolled out many times, one rollout still scaling its old ReplicaSet down, and one
   orphan ReplicaSet scaled to 0.
 - **When** I open Replica Sets.
 - **Then** the header says how many old revisions are hidden (for example "84 old revisions hidden") with a Show
-  toggle. Only ReplicaSets with pods wanted or still running, and the orphan, are listed. A text filter that matches an
-  old revision shows it dimmed. Show is remembered per cluster.
-- Tests: unit (owner and replica rules), ui.
+  toggle, also reachable by keyboard. An old revision is a ReplicaSet whose controller owner is an `apps` Deployment
+  (by its owner reference, never its name) with 0 desired and 0 current replicas. Only ReplicaSets with pods wanted or
+  still running, and the orphan, are listed. A text filter that matches an old revision shows it dimmed. Opening one
+  by name (switcher, link) shows just that row without changing the setting. Show is remembered per cluster in
+  `state.toml`. Cluster set lists do not hide revisions.
+- Tests: unit (owner, group and replica rules, header text, remembered preference, core row owner), ui (hide, search,
+  toggle, keyboard, named open, unapplied edit, focus).
 
 M3 used every number in the 5x block, so its later paths continue at UP-121.
 
