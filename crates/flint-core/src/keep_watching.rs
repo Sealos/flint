@@ -568,7 +568,9 @@ pub(crate) enum ProgramProblem {
     /// No file at the path it names, or none on the `PATH` it is searched on.
     Missing,
     /// A file is there, the first one its search finds, but this process may not execute it.
-    NotExecutable(PathBuf),
+    NotExecutable,
+    /// Only a directory is there: at the path it names, or wherever its search looks.
+    Directory,
 }
 
 impl PluginDefinition {
@@ -585,12 +587,24 @@ impl PluginDefinition {
         if self.program.resolve(path_var).is_some() {
             return None;
         }
-        Some(
-            candidates
-                .into_iter()
-                .find(|path| path.exists())
-                .map_or(ProgramProblem::Missing, ProgramProblem::NotExecutable),
-        )
+        let kinds: Vec<_> = candidates
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.is_dir())
+            .collect();
+        Some(if kinds.contains(&false) {
+            ProgramProblem::NotExecutable
+        } else if kinds.is_empty() {
+            ProgramProblem::Missing
+        } else {
+            ProgramProblem::Directory
+        })
+    }
+
+    /// The command as the kubeconfig sets it, for an error to name by its file name only
+    /// ([`crate::redact::command_name`]).
+    pub(crate) fn program_command(&self) -> &str {
+        &self.program.command
     }
 }
 
@@ -1155,7 +1169,7 @@ mod tests {
         let named = definition(&config(&plugin(file.to_str().expect("utf-8"))));
         assert_eq!(
             named.program_problem_under(None),
-            Some(ProgramProblem::NotExecutable(file.clone()))
+            Some(ProgramProblem::NotExecutable)
         );
         // Found on the `PATH` searched, after a directory without it.
         let search =
@@ -1163,7 +1177,7 @@ mod tests {
         let searched = definition(&config(&plugin("aws")));
         assert_eq!(
             searched.program_problem_under(Some(&search)),
-            Some(ProgramProblem::NotExecutable(file.clone()))
+            Some(ProgramProblem::NotExecutable)
         );
         // Either way nothing resolves, so nothing is sealed or started.
         assert!(named.program.resolve(None).is_none());
@@ -1176,5 +1190,131 @@ mod tests {
             std::env::join_paths([programs.dir("plain"), programs.dir("bin")]).expect("a PATH");
         assert_eq!(searched.program_problem_under(Some(&later)), None);
         assert_eq!(searched.program.resolve(Some(&later)), Some(runs));
+    }
+
+    /// What the app shows for a launch check's `refusal`.
+    fn shown(refusal: String) -> String {
+        crate::cluster::ClusterError::kube(kube::Error::Auth(kube::client::AuthError::AuthExec(
+            refusal,
+        )))
+        .to_string()
+    }
+
+    /// The refusal the launch check gives for `definition`'s problem.
+    fn refusal(definition: &PluginDefinition, problem: &ProgramProblem) -> String {
+        let command = definition.program_command();
+        match problem {
+            ProgramProblem::Missing => crate::auth_plugin::PROGRAM_MISSING.to_owned(),
+            ProgramProblem::NotExecutable => crate::auth_plugin::not_executable(command),
+            ProgramProblem::Directory => crate::auth_plugin::directory(command),
+        }
+    }
+
+    // A bare command found on a `PATH` directory with a space in it: the error names the
+    // command, never the path the search found.
+    #[test]
+    fn a_bare_command_not_executable_on_a_spaced_path_dir_is_named_by_its_command_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let programs = Programs::new();
+        let file = programs.write("Cloud Tools", "aws", "a");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("not executable");
+        let search = programs.dir("Cloud Tools").into_os_string();
+        let searched = definition(&config(&plugin("aws")));
+        let problem = searched.program_problem_under(Some(&search));
+        assert_eq!(problem, Some(ProgramProblem::NotExecutable));
+        let text = shown(refusal(&searched, &problem.expect("a problem")));
+        assert!(
+            text.contains("`aws`") && text.contains("not executable"),
+            "{text}"
+        );
+        assert!(!text.contains("Cloud Tools"), "{text}");
+        assert!(
+            !text.contains(&*programs.0.path().to_string_lossy()),
+            "{text}"
+        );
+        assert!(PluginConsent::seal_under(&searched, Some(&search)).is_none());
+    }
+
+    // A command with no file name names a directory: the error names nothing and shows no path.
+    #[test]
+    fn a_command_without_a_file_name_is_not_named() {
+        let programs = Programs::new();
+        let dir = programs.dir("tools");
+        std::fs::create_dir_all(dir.join("bin")).expect("a dir");
+        let search = dir.join("bin").into_os_string();
+        let up = definition(&config(&plugin("..")));
+        let problem = up.program_problem_under(Some(&search));
+        assert_eq!(problem, Some(ProgramProblem::Directory));
+        for problem in [ProgramProblem::NotExecutable, ProgramProblem::Directory] {
+            let text = shown(refusal(&up, &problem));
+            assert!(text.contains("the exec auth plugin's"), "{text}");
+            assert!(!text.contains('`') && !text.contains(".."), "{text}");
+            assert!(!text.contains('/'), "{text}");
+        }
+        let named = format!("{}/..", dir.join("bin").display());
+        let parent = definition(&config(&plugin(&named)));
+        let problem = parent.program_problem_under(None);
+        assert_eq!(problem, Some(ProgramProblem::Directory));
+        let text = shown(refusal(&parent, &problem.expect("a problem")));
+        assert!(!text.contains('`') && !text.contains('/'), "{text}");
+    }
+
+    // A named path that is not executable is named by its file name only.
+    #[test]
+    fn a_named_path_not_executable_is_named_by_its_file_name_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let programs = Programs::new();
+        let file = programs.write("bin", "kubelogin", "a");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("not executable");
+        let named = definition(&config(&plugin(file.to_str().expect("utf-8"))));
+        let problem = named.program_problem_under(None);
+        assert_eq!(problem, Some(ProgramProblem::NotExecutable));
+        let text = shown(refusal(&named, &problem.expect("a problem")));
+        assert!(text.contains("`kubelogin`"), "{text}");
+        assert!(!text.contains('/'), "{text}");
+    }
+
+    // A directory where the program should be is refused as a directory, not as a file to make
+    // executable, and nothing is sealed or started.
+    #[test]
+    fn a_directory_for_a_program_is_refused_as_a_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let programs = Programs::new();
+        let at = programs.dir("tools").join("aws");
+        std::fs::create_dir_all(&at).expect("a dir");
+        let named = definition(&config(&plugin(at.to_str().expect("utf-8"))));
+        let problem = named.program_problem_under(None);
+        assert_eq!(problem, Some(ProgramProblem::Directory));
+        assert!(named.program.resolve(None).is_none());
+        assert!(PluginConsent::seal_under(&named, None).is_none());
+        let text = shown(refusal(&named, &problem.expect("a problem")));
+        assert!(
+            text.contains("`aws`") && text.contains("is a directory"),
+            "{text}"
+        );
+        assert!(!text.contains("chmod"), "{text}");
+        assert!(!text.contains("tools"), "{text}");
+
+        // The only match on the `PATH` searched is a directory.
+        let search = programs.dir("tools").into_os_string();
+        let searched = definition(&config(&plugin("aws")));
+        assert_eq!(
+            searched.program_problem_under(Some(&search)),
+            Some(ProgramProblem::Directory)
+        );
+        assert!(PluginConsent::seal_under(&searched, Some(&search)).is_none());
+
+        // A file that is there but not executable, later on the `PATH`: that is what to fix.
+        let file = programs.write("plain", "aws", "a");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("not executable");
+        let both =
+            std::env::join_paths([programs.dir("tools"), programs.dir("plain")]).expect("a PATH");
+        assert_eq!(
+            searched.program_problem_under(Some(&both)),
+            Some(ProgramProblem::NotExecutable)
+        );
     }
 }

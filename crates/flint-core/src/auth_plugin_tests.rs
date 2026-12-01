@@ -1378,7 +1378,7 @@ async fn a_program_not_executable_at_launch_says_so() {
         interactive_mode: Some(ExecInteractiveMode::Never),
         ..ExecConfig::default()
     };
-    let refusal = not_executable(&PathBuf::from("/opt/tools/bin/aws"));
+    let refusal = not_executable("/opt/tools/bin/aws");
     let access = CredentialAccess::always_checked(cluster::SendCheck::new(move || {
         Box::pin(std::future::ready(Err(refusal.clone())))
     }));

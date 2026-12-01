@@ -74,7 +74,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: cluster, ui (`FLINT_CLUSTER=kind-flint-dev`, `ui/workspace_home_tests.rs`).
 
 ### UP-04 Connection fails
-- **Given** a context that points at an unreachable server, uses an exec plugin that is missing or not executable, or
+- **Given** a context that points at an unreachable server, uses an exec plugin that is missing, not executable or a directory, or
   uses a plugin that hangs.
 - **When** I select it.
 - **Then** within the timeout I see an error stating the cause in plain words, and I can retry. Other clusters and the

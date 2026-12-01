@@ -862,8 +862,13 @@ impl ClusterManager {
             Some(ProgramProblem::Missing) => {
                 return Some(refuse(crate::auth_plugin::PROGRAM_MISSING.to_owned()));
             }
-            Some(ProgramProblem::NotExecutable(file)) => {
-                return Some(refuse(crate::auth_plugin::not_executable(&file)));
+            Some(ProgramProblem::NotExecutable) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::not_executable(command)));
+            }
+            Some(ProgramProblem::Directory) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::directory(command)));
             }
             None => {}
         }
