@@ -204,6 +204,8 @@ actions!(
         CloseDetail,
         /// Show or hide the extra `-o wide` columns.
         ToggleWide,
+        /// Show or hide old ReplicaSet revisions on the active cluster.
+        ToggleOldRevisions,
         /// Show only the rows with problems.
         ToggleProblemsOnly,
         /// Move focus to the list's text filter.
@@ -3392,6 +3394,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show or hide the extra columns of kubectl get -o wide.",
         )
         .of(C::List, S::List),
+        Spec::unit::<ToggleOldRevisions>(
+            "Toggle Old ReplicaSet Revisions",
+            "Show or hide old ReplicaSet revisions on the active cluster.",
+        )
+        .of(C::List, S::List)
+        .keys(&["secondary-shift-y"], Some(LIST_ALONE)),
         Spec::unit::<ToggleProblemsOnly>(
             "Toggle Problems Only",
             "Show only the rows with problems, in a list of pods, workloads or nodes.",

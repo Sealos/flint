@@ -89,6 +89,7 @@ fn row(name: &str, uid: &str) -> Row {
         namespace: Some("default".into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(0),
         labels: Box::new([]),
         cells: Box::new([Cell::Name]),

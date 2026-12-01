@@ -8196,6 +8196,7 @@ users:
                 namespace: Some("default".into()),
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: None,
                 labels: Box::new([]),
                 cells: Vec::new().into(),

@@ -48,12 +48,9 @@ pub fn compute(snapshot: &KindSnapshot, query: &ViewQuery, now: i64) -> Vec<u32>
     let secret = is_secret_list(snapshot.kind.as_str());
     // A cell with no declared column has no name to allow, so a Secret's stays hidden.
     let masked = |column: usize| is_masked_column(secret, &snapshot.columns, column);
-    let needle = query.text.trim().to_ascii_lowercase();
-    if !needle.is_empty() {
-        picked.retain(|&i| {
-            let row = &snapshot.rows[i as usize];
-            matches_text(row, &needle, now, masked) || (!secret && matches_manager(row, &needle))
-        });
+    if !query.text.trim().is_empty() {
+        let matches = text_filter(snapshot, &query.text, now);
+        picked.retain(|&i| matches(&snapshot.rows[i as usize]));
     }
     if let Some(sort) = query
         .sort
@@ -70,6 +67,23 @@ pub fn compute(snapshot: &KindSnapshot, query: &ViewQuery, now: i64) -> Vec<u32>
         });
     }
     picked
+}
+
+/// The list's text matcher, also used to check whether an individual row can be selected.
+pub fn text_filter<'a>(
+    snapshot: &'a KindSnapshot,
+    text: &str,
+    now: i64,
+) -> impl Fn(&Row) -> bool + 'a {
+    let needle = text.trim().to_ascii_lowercase();
+    let secret = is_secret_list(snapshot.kind.as_str());
+    move |row| {
+        needle.is_empty()
+            || matches_text(row, &needle, now, |i| {
+                is_masked_column(secret, &snapshot.columns, i)
+            })
+            || (!secret && matches_manager(row, &needle))
+    }
 }
 
 fn matches_text(row: &Row, needle: &str, now: i64, masked: impl Fn(usize) -> bool) -> bool {
@@ -206,6 +220,7 @@ mod tests {
             namespace: Some(ns.into()),
             resource_version: "1".into(),
             generation: None,
+            controller_owner: None,
             created: Some(created),
             labels: vec![(Arc::from("app"), Arc::from("web"))].into(),
             cells: vec![
@@ -275,6 +290,7 @@ mod tests {
                     namespace: Some("ns".into()),
                     resource_version: "1".into(),
                     generation: None,
+                    controller_owner: None,
                     created: Some(0),
                     labels: Box::new([]),
                     cells: vec![
@@ -353,6 +369,7 @@ mod tests {
                     namespace: Some("ns".into()),
                     resource_version: "1".into(),
                     generation: None,
+                    controller_owner: None,
                     created: Some(0),
                     labels: Box::new([]),
                     cells: vec![
