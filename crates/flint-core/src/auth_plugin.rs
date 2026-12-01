@@ -91,6 +91,14 @@ const NOT_ALLOWED: &str = "flint:not-allowed";
 /// A launch check's refusal for a program that is not there to start: told as the start's own
 /// "not found" ([`refused`]), so the error names the missing plugin.
 pub(crate) const PROGRAM_MISSING: &str = "flint:program-missing";
+const NOT_EXECUTABLE: &str = "flint:not-executable:";
+
+/// A launch check's refusal for a program whose file is there but may not be executed: names
+/// the file by its name only ([`crate::redact::command_name`]).
+pub(crate) fn not_executable(file: &std::path::Path) -> String {
+    let name = crate::redact::command_name(&file.to_string_lossy()).unwrap_or_default();
+    format!("{NOT_EXECUTABLE}{name}")
+}
 
 /// What a plugin run returned.
 #[derive(Debug)]
@@ -916,6 +924,9 @@ pub(crate) fn problem(text: &str) -> Option<(Option<String>, PluginProblem)> {
     }
     if let Some(name) = text.strip_prefix(STOPPED) {
         return Some((named(name), PluginProblem::Stopped));
+    }
+    if let Some(name) = text.strip_prefix(NOT_EXECUTABLE) {
+        return Some((named(name), PluginProblem::NotExecutable));
     }
     let name = text.strip_prefix(TOO_LARGE)?;
     Some((named(name), PluginProblem::TooLarge))

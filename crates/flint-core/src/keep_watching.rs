@@ -419,18 +419,29 @@ impl PluginProgram {
     /// this process may execute is the one. Without a `PATH`, `execvp` searches a default that
     /// differs between systems, so nothing is resolved.
     fn resolve(&self, path_var: Option<&OsStr>) -> Option<PathBuf> {
-        let found = if self.command.contains('/') {
-            Some(PathBuf::from(&self.command)).filter(|path| executable(path))
-        } else {
-            if self.drops_path {
-                return None;
-            }
-            let search = self.path_var.as_deref().or(path_var)?;
+        let found = self
+            .candidates(path_var)?
+            .into_iter()
+            .find(|path| executable(path))?;
+        std::path::absolute(found).ok()
+    }
+
+    /// The files the command may run, in the order `execvp` tries them when the app's own `PATH`
+    /// is `path_var`: the path it names, or its name in each directory of the `PATH` it is
+    /// searched on. `None` when that search can't be told ([`Self::resolve`]).
+    fn candidates(&self, path_var: Option<&OsStr>) -> Option<Vec<PathBuf>> {
+        if self.command.contains('/') {
+            return Some(vec![PathBuf::from(&self.command)]);
+        }
+        if self.drops_path {
+            return None;
+        }
+        let search = self.path_var.as_deref().or(path_var)?;
+        Some(
             std::env::split_paths(search)
                 .map(|dir| dir.join(&self.command))
-                .find(|path| executable(path))
-        };
-        std::path::absolute(found?).ok()
+                .collect(),
+        )
     }
 }
 
@@ -551,19 +562,35 @@ impl std::fmt::Debug for PluginDefinition {
     }
 }
 
+/// Why a plugin's program surely can't be started ([`PluginDefinition::program_problem`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProgramProblem {
+    /// No file at the path it names, or none on the `PATH` it is searched on.
+    Missing,
+    /// A file is there, the first one its search finds, but this process may not execute it.
+    NotExecutable(PathBuf),
+}
+
 impl PluginDefinition {
-    /// Whether its program is surely not there: no file at the path it names, or none on the
-    /// `PATH` it is searched on. `false` when that can't be told (its `PATH` dropped, or none).
-    pub(crate) fn program_missing(&self) -> bool {
-        self.program_missing_under(std::env::var_os("PATH").as_deref())
+    /// Why its program surely can't be started, or `None` when it can, or when that can't be
+    /// told (its `PATH` dropped, or none). It only tells why: it is `Some` exactly when its
+    /// search is known and nothing resolves ([`PluginProgram::resolve`]).
+    pub(crate) fn program_problem(&self) -> Option<ProgramProblem> {
+        self.program_problem_under(std::env::var_os("PATH").as_deref())
     }
 
-    /// [`Self::program_missing`] with `path_var` as the app's own `PATH`.
-    fn program_missing_under(&self, path_var: Option<&OsStr>) -> bool {
-        let program = &self.program;
-        let searched = program.command.contains('/')
-            || (!program.drops_path && (program.path_var.is_some() || path_var.is_some()));
-        searched && program.resolve(path_var).is_none()
+    /// [`Self::program_problem`] with `path_var` as the app's own `PATH`.
+    fn program_problem_under(&self, path_var: Option<&OsStr>) -> Option<ProgramProblem> {
+        let candidates = self.program.candidates(path_var)?;
+        if self.program.resolve(path_var).is_some() {
+            return None;
+        }
+        Some(
+            candidates
+                .into_iter()
+                .find(|path| path.exists())
+                .map_or(ProgramProblem::Missing, ProgramProblem::NotExecutable),
+        )
     }
 }
 
@@ -1097,18 +1124,57 @@ mod tests {
         let programs = Programs::new();
         let missing = programs.dir("bin").join("aws");
         let named = definition(&config(&plugin(missing.to_str().expect("utf-8"))));
-        assert!(named.program_missing_under(None));
+        assert_eq!(
+            named.program_problem_under(None),
+            Some(ProgramProblem::Missing)
+        );
         let empty = programs.dir("none").into_os_string();
         let searched = definition(&config(&plugin("aws")));
-        assert!(searched.program_missing_under(Some(&empty)));
+        assert_eq!(
+            searched.program_problem_under(Some(&empty)),
+            Some(ProgramProblem::Missing)
+        );
         // Without a `PATH`, `execvp` searches a default: nothing tells it is missing.
-        assert!(!searched.program_missing_under(None));
+        assert_eq!(searched.program_problem_under(None), None);
         let mut kubeconfig = config(&plugin("aws"));
         let dropped = dropping(&mut kubeconfig, &["PATH"]);
-        assert!(!dropped.program_missing_under(Some(&empty)));
+        assert_eq!(dropped.program_problem_under(Some(&empty)), None);
         programs.write("bin", "aws", "a");
         let path = programs.dir("bin").into_os_string();
-        assert!(!searched.program_missing_under(Some(&path)));
-        assert!(!named.program_missing_under(None));
+        assert_eq!(searched.program_problem_under(Some(&path)), None);
+        assert_eq!(named.program_problem_under(None), None);
+    }
+
+    #[test]
+    fn a_program_that_is_there_but_not_executable_is_told_from_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let programs = Programs::new();
+        let file = programs.write("plain", "aws", "a");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("not executable");
+        let named = definition(&config(&plugin(file.to_str().expect("utf-8"))));
+        assert_eq!(
+            named.program_problem_under(None),
+            Some(ProgramProblem::NotExecutable(file.clone()))
+        );
+        // Found on the `PATH` searched, after a directory without it.
+        let search =
+            std::env::join_paths([programs.dir("none"), programs.dir("plain")]).expect("a PATH");
+        let searched = definition(&config(&plugin("aws")));
+        assert_eq!(
+            searched.program_problem_under(Some(&search)),
+            Some(ProgramProblem::NotExecutable(file.clone()))
+        );
+        // Either way nothing resolves, so nothing is sealed or started.
+        assert!(named.program.resolve(None).is_none());
+        assert!(searched.program.resolve(Some(&search)).is_none());
+        assert!(PluginConsent::seal_under(&searched, Some(&search)).is_none());
+
+        // An executable one later on the `PATH` is the one `execvp` runs: no problem.
+        let runs = programs.write("bin", "aws", "b");
+        let later =
+            std::env::join_paths([programs.dir("plain"), programs.dir("bin")]).expect("a PATH");
+        assert_eq!(searched.program_problem_under(Some(&later)), None);
+        assert_eq!(searched.program.resolve(Some(&later)), Some(runs));
     }
 }
