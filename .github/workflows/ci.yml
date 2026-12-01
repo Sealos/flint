@@ -437,8 +437,9 @@ jobs:
       # target/debug/flint, built above.
       - name: App e2e
         id: e2e
-        # A hung window or socket wait must not hold the runner for the job's full hour.
-        timeout-minutes: 15
+        # A hung window or socket wait must not hold the runner for the job's full hour. The suite
+        # itself takes about 14 minutes on a macOS runner, so 25 leaves room for it to grow.
+        timeout-minutes: 25
         env:
           FLINT_E2E_APP_BIN: ${{ github.workspace }}/target/debug/flint
           FLINT_AUTOMATION_SCREENSHOTS: ${{ runner.temp }}/e2e-shots
