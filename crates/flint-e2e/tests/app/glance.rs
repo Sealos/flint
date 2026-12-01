@@ -44,6 +44,16 @@ fn section(state: &Value, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {name} section: {}", state["detail"]))
 }
 
+/// Opens the pod list with the `-o wide` columns (Node, IP).
+fn open_wide_pods(app: &App) -> Result<Value> {
+    let state = open_live(app, "pods", 17)?;
+    if state["list"]["wide"] == true {
+        return Ok(state);
+    }
+    app.dispatch("resource_list::ToggleWide", Value::Null)?;
+    Ok(app.wait_for("/list/wide", Equals(true.into()))?)
+}
+
 /// The addresses of an Endpoints cell (`10.244.0.7:80,10.244.0.8:80`), without ports.
 fn addresses(cell: &str) -> BTreeSet<String> {
     cell.split(',')
@@ -63,7 +73,7 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     connect(&app, &cluster.context)?;
 
     // Container states and restarts, in the pod list.
-    let state = open_live(&app, "pods", 17)?;
+    let state = open_wide_pods(&app)?;
     for (pod, ready, status) in [
         ("web-69c6f74b8b-qv4xv", "1/1", "Running"),
         ("crash-loop", "0/1", "CrashLoopBackOff"),
@@ -94,7 +104,7 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     app.screenshot_themes("up60-pod-detail")?;
 
     // The pods behind a service are the Endpoints list's addresses.
-    let pods = open_live(&app, "pods", 17)?;
+    let pods = open_wide_pods(&app)?;
     let web_ips: BTreeSet<String> = ["web-69c6f74b8b-qv4xv", "web-69c6f74b8b-x4gss"]
         .iter()
         .map(|pod| cell(&pods, pod, "IP").to_owned())
