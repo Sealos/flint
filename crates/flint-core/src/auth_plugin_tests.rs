@@ -1330,6 +1330,44 @@ async fn a_lease_ended_before_the_spawn_starts_no_plugin() {
     assert!(!plugin.dir.path().join("plugin.runs").exists());
 }
 
+// covers UP-04: a launch check that finds the program missing starts nothing, and the error
+// names a missing plugin, as the start's own "not found" would.
+#[tokio::test]
+async fn a_program_missing_at_launch_reads_as_not_found() {
+    let plugin = FakePlugin::new("echo run >> \"$0.runs\"\n");
+    let exec = ExecConfig {
+        command: Some(plugin.path().display().to_string()),
+        interactive_mode: Some(ExecInteractiveMode::Never),
+        ..ExecConfig::default()
+    };
+    let access = CredentialAccess::always_checked(cluster::SendCheck::new(|| {
+        Box::pin(std::future::ready(Err(PROGRAM_MISSING.to_owned())))
+    }));
+    let lease = access.grant(CredentialSource::Plugin).lease();
+
+    let mut started = false;
+    let result = run(
+        &exec,
+        &[],
+        &lease,
+        None,
+        std::future::ready(Acquired::None),
+        || started = true,
+    )
+    .await;
+
+    let Err(error) = result else {
+        panic!("a refused start gives no credential");
+    };
+    assert!(!started);
+    assert!(!plugin.dir.path().join("plugin.runs").exists());
+    let err = ClusterError::kube(kube::Error::Auth(error));
+    assert!(
+        matches!(err, ClusterError::ExecPluginNotFound { .. }),
+        "{err}"
+    );
+}
+
 /// A check that holds for its first `allowed` calls.
 fn holding_for(allowed: usize) -> cluster::SendCheck {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
