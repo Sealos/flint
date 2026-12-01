@@ -350,7 +350,12 @@ impl Store {
         if let Some(next) =
             table::next_layout(&object, self.namespaced, self.replica, slot.as_ref())
         {
-            if visible && slot.is_some() && !self.rows.is_empty() {
+            if visible
+                && !self.rows.is_empty()
+                && slot
+                    .as_ref()
+                    .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+            {
                 return Applied {
                     changed: false,
                     relayout: true,
@@ -430,7 +435,12 @@ impl Store {
         else {
             return false;
         };
-        if visible && slot.is_some() && !self.rows.is_empty() {
+        if visible
+            && !self.rows.is_empty()
+            && slot
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+        {
             return true;
         }
         *slot = Some(next);
