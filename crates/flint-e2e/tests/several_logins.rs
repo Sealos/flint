@@ -461,11 +461,13 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     for cluster in ["c1", "c2"] {
         std::fs::write(f.dir.join(format!("hang-{cluster}")), "").unwrap();
     }
-    let asked = tokio::time::Instant::now();
     // Each sign-in asks for its turn once its approval has been checked, which may finish in any
-    // order: c1 is running before c2 and c3 ask.
+    // order: c1 is running before c2 and c3 ask. Each deadline counts from its own ask, which
+    // comes after these instants.
+    let c1_asked = tokio::time::Instant::now();
     f.turn_on(&["c1"]).await;
     f.until_runs("c1", 1).await;
+    let c2_asked = tokio::time::Instant::now();
     f.turn_on(&["c2", "c3"]).await;
     // c2 and c3 wait for their turns behind c1.
     until_queue(&f, |(running, waiting)| running == 1 && waiting == 2).await;
@@ -485,8 +487,9 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     // c2 waited behind c1 for c1's whole run: its queued time counts, so it ends by its own
     // deadline from when it asked, not a whole deadline after its wait.
     f.until_status("c1", KeepWatching::SignInNeeded).await;
+    let c1_ended = c1_asked.elapsed();
     until_queue(&f, |counts| counts == (0, 0)).await;
-    let ended = asked.elapsed();
+    let c2_ended = c2_asked.elapsed();
     // c2's turn came as c1 ended, close to c2's own deadline. The app says how c2's sign-in
     // ended, and the log is read then, before a retry could run c2 again.
     let c2_started = sign_in_end(&f, "c2").await;
@@ -494,14 +497,18 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     tokio::time::sleep(QUIET).await;
     let measured = measure(&f.log);
     eprintln!(
-        "several_logins: out of time after {ended:?}, c2 started: {c2_started}: {measured:?}"
+        "several_logins: c1 out of time after {c1_ended:?}, c2 after {c2_ended:?}, c2 started: \
+         {c2_started}: {measured:?}"
     );
-    assert!(ended >= BACKGROUND_SIGN_IN_DEADLINE, "{ended:?}");
+    assert!(c1_ended >= BACKGROUND_SIGN_IN_DEADLINE, "{c1_ended:?}");
+    assert!(c2_ended >= BACKGROUND_SIGN_IN_DEADLINE, "{c2_ended:?}");
     assert!(
-        ended < BACKGROUND_SIGN_IN_DEADLINE + Duration::from_secs(8),
-        "the queued sign-in had a deadline of its own after its wait: {ended:?}"
+        c2_ended < BACKGROUND_SIGN_IN_DEADLINE + Duration::from_secs(8),
+        "the queued sign-in had a deadline of its own after its wait: {c2_ended:?}"
     );
     assert_unattended(&measured);
+    // Nothing ran c2 again while the test watched.
+    assert_eq!(measured.runs_of("c2"), c2_noted, "{measured:?}");
     assert_eq!(measured.runs_of("c1"), 1, "{measured:?}");
     assert_eq!(
         measured.runs_of("c3"),
