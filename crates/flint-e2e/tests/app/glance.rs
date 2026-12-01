@@ -71,6 +71,8 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     let fake = cluster.fake_server().expect("a fake server");
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
+    // A window wide enough to keep the wide columns (Node, IP) beside the fixed ones.
+    app.request("resize_window", json!({"width": 1800.0, "height": 800}))?;
 
     // Container states and restarts, in the pod list.
     let state = open_wide_pods(&app)?;
