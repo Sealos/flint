@@ -287,7 +287,11 @@ impl LogView {
             {
                 let from = LineKey::arrival(self.shown_matches_from(&old));
                 let kept = Arc::make_mut(&mut shown);
-                let evicted = kept.partition_point(|m| m.id() < key.first);
+                // Eviction can also drop context rows of an evicted passing line, whose ids
+                // are not below the first line: drop what is below the first row too.
+                let front = rows.front().copied();
+                let evicted =
+                    kept.partition_point(|m| m.id() < key.first || front.is_some_and(|f| *m < f));
                 kept.drain(..evicted);
                 let end = kept.partition_point(|m| *m < from);
                 kept.truncate(end);

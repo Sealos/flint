@@ -31,8 +31,9 @@ pub enum LogOrder {
     /// By line id, as the lines were read. A pod session's only order.
     #[default]
     Arrival,
-    /// All streams in one timeline, by timestamp. A line without a timestamp stays with the
-    /// previous line of its stream, and ties keep arrival order.
+    /// All streams in one timeline, by timestamp. A late or replayed line takes its place in the
+    /// timeline by its own timestamp. A line without a usable timestamp stays with the previous
+    /// line of its stream, and ties keep arrival order.
     Merged,
     /// One block per pod, in the order the pods first showed a line; the containers of a pod
     /// together inside its block; each stream's lines in the order they were read.
@@ -74,8 +75,8 @@ impl PartialEq<LineId> for LineKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Place {
     /// The timestamp the line is ordered by in [`LogOrder::Merged`], in nanoseconds: its own, or
-    /// the previous line of its stream's when it has none or an earlier one, so a stream never
-    /// goes backwards.
+    /// the previous line of its stream's when it has none or one too far in the future to be
+    /// believed.
     time: i64,
     /// The pod's place in [`LogOrder::Grouped`]: the order the pods first showed a line.
     pod: u32,
@@ -123,10 +124,18 @@ struct StreamSlot {
 
 impl Sequencer {
     pub(crate) fn place(&mut self, line: &LogLine) -> Place {
-        let own = line.timestamp.map(|ts| {
-            ts.as_nanosecond()
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-        });
+        let limit = jiff::Timestamp::now()
+            .as_nanosecond()
+            .saturating_add(FUTURE_SLACK_NANOS);
+        // A timestamp far ahead of the clock is a bad one: ordering by it would pin every later
+        // line of the stream behind it, so the line is treated as having none.
+        let own = line
+            .timestamp
+            .filter(|ts| ts.as_nanosecond() <= limit)
+            .map(|ts| {
+                ts.as_nanosecond()
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            });
         let Some(source) = &line.source else {
             let time = own.unwrap_or(self.newest);
             self.newest = self.newest.max(time);
@@ -154,8 +163,7 @@ impl Sequencer {
             .get_mut(source.label())
             .expect("inserted just above");
         let time = match (own, slot.time) {
-            (Some(own), Some(last)) => own.max(last),
-            (Some(own), None) => own,
+            (Some(own), _) => own,
             (None, Some(last)) => last,
             (None, None) => self.newest,
         };
@@ -168,6 +176,10 @@ impl Sequencer {
         }
     }
 }
+
+/// How far ahead of the clock a timestamp may be and still order a line: a day covers clock
+/// skew between a node and this machine.
+const FUTURE_SLACK_NANOS: i128 = 24 * 3600 * 1_000_000_000;
 
 /// Most keys in a block: a full block splits in two.
 const MAX_BLOCK: usize = 2048;
@@ -610,7 +622,7 @@ mod tests {
         let none = seq.place(&line(Some(a), "no timestamp"));
         let back = seq.place(&line(Some(a), "2026-01-01T00:00:05Z earlier"));
         assert_eq!(none.time, first.time, "stays with the previous line");
-        assert_eq!(back.time, first.time, "a stream never goes backwards");
+        assert!(back.time < first.time, "a late line takes its own place");
         let other = seq.place(&line(
             Some(("pod-a", "app")),
             "2026-01-01T00:00:07Z other pod",
@@ -623,5 +635,36 @@ mod tests {
         // A first line without a timestamp goes where the newest line is.
         let orphan = seq.place(&line(Some(("pod-c", "app")), "no timestamp"));
         assert_eq!(orphan.time, sidecar.time);
+    }
+
+    #[test]
+    fn a_replayed_line_after_a_reconnect_lands_at_its_own_timestamp() {
+        let mut seq = Sequencer::default();
+        let s = Some(("pod", "app"));
+        let one = seq.place(&line(s, "2026-01-01T00:00:01Z one"));
+        let two = seq.place(&line(s, "2026-01-01T00:00:02Z two"));
+        let three = seq.place(&line(s, "2026-01-01T00:00:03Z three"));
+        // The stream reconnects and sends the last two lines again.
+        let again = seq.place(&line(s, "2026-01-01T00:00:02Z two"));
+        let again3 = seq.place(&line(s, "2026-01-01T00:00:03Z three"));
+        assert_eq!((again.time, again3.time), (two.time, three.time));
+        assert!(one.time < again.time);
+        // Same time: arrival order decides, through the id.
+        assert!(two.key(LogOrder::Merged, 1) < again.key(LogOrder::Merged, 3));
+        // A line without a timestamp follows the replayed line it came after.
+        let tail = seq.place(&line(s, "continued"));
+        assert_eq!(tail.time, three.time);
+    }
+
+    #[test]
+    fn a_future_dated_line_does_not_pin_the_lines_after_it() {
+        let mut seq = Sequencer::default();
+        let s = Some(("pod", "app"));
+        let before = seq.place(&line(s, "2026-01-01T00:00:01Z before"));
+        let future = seq.place(&line(s, "2999-01-01T00:00:00Z future"));
+        let after = seq.place(&line(s, "2026-01-01T00:00:02Z after"));
+        assert_eq!(future.time, before.time, "treated as having no timestamp");
+        assert!(after.time > before.time && after.time < i64::MAX / 2);
+        assert_eq!(seq.newest, after.time);
     }
 }
