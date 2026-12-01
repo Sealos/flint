@@ -83,14 +83,25 @@ fn up_58_deployments_show_health_and_rollout_in_one_ready_column() -> Result<()>
 
     // Worst first: red, then amber, then green (by share, then name).
     app.dispatch("resource_list::SortBy", json!({"column": "Ready"}))?;
-    let state = app.wait_for(
+    app.wait_for(
         "/list/sort",
         Equals(json!({"column": "Ready", "descending": false})),
+    )?;
+    // Rows are recomputed in the background, so wait for the order, not just the direction.
+    let state = until(
+        "worst first",
+        || app.state().expect("state"),
+        |s| row_names(s).starts_with(&["podinfo".to_owned(), "web".to_owned()]),
     )?;
     let names = row_names(&state);
     assert_eq!(&names[..2], ["podinfo", "web"], "{names:?}");
     app.dispatch("resource_list::SortBy", json!({"column": "Ready"}))?;
-    let state = app.wait_for("/list/sort/descending", Equals(true.into()))?;
+    app.wait_for("/list/sort/descending", Equals(true.into()))?;
+    let state = until(
+        "worst last",
+        || app.state().expect("state"),
+        |s| row_names(s).ends_with(&["web".to_owned(), "podinfo".to_owned()]),
+    )?;
     let names = row_names(&state);
     assert_eq!(&names[names.len() - 2..], ["web", "podinfo"], "{names:?}");
     Ok(())

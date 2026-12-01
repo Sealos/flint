@@ -71,6 +71,8 @@ pub struct ReplicaFacts {
     pub paused: bool,
     pub update: UpdateMode,
     pub stuck: Option<Arc<str>>,
+    /// a Deployment whose Progressing condition reports a rollout still under way.
+    pub progressing: bool,
 }
 
 impl ReplicaFacts {
@@ -88,6 +90,7 @@ impl ReplicaFacts {
             paused: false,
             update: UpdateMode::Rolling,
             stuck: None,
+            progressing: false,
         }
     }
 
@@ -137,6 +140,13 @@ impl ReplicaFacts {
         }
         if kind == ReplicaKind::Deployment {
             facts.paused = spec.paused;
+            facts.progressing = status.conditions.iter().any(|condition| {
+                condition.ty == "Progressing"
+                    && matches!(
+                        condition.reason.as_str(),
+                        "ReplicaSetUpdated" | "NewReplicaSetCreated" | "FoundNewReplicaSet"
+                    )
+            });
             facts.stuck = status.conditions.iter().find_map(|condition| {
                 (condition.ty == "Progressing" && condition.reason == "ProgressDeadlineExceeded")
                     .then(|| {
@@ -156,12 +166,17 @@ impl ReplicaFacts {
         if !self.kind.needs_object() {
             return Rollout::None;
         }
+        let spec_pending = self
+            .observed_generation
+            .zip(self.generation)
+            .is_some_and(|(observed, generation)| observed < generation);
         if self.kind == ReplicaKind::Deployment {
-            if self.stuck.is_some() {
-                return Rollout::Stuck;
-            }
             if self.paused {
                 return Rollout::Paused;
+            }
+            // a stored deadline belongs to the previous spec until the controller sees the new one
+            if self.stuck.is_some() && !spec_pending {
+                return Rollout::Stuck;
             }
         }
         match self.update {
@@ -171,11 +186,7 @@ impl ReplicaFacts {
                 let replicas_pending = self
                     .updated
                     .is_some_and(|updated| updated < self.desired || self.current > updated);
-                let spec_pending = self
-                    .observed_generation
-                    .zip(self.generation)
-                    .is_some_and(|(observed, generation)| observed < generation);
-                if replicas_pending || spec_pending {
+                if replicas_pending || spec_pending || self.progressing {
                     Rollout::RollingOut
                 } else {
                     Rollout::None
@@ -205,17 +216,19 @@ impl ReplicaFacts {
         }
     }
 
-    /// packs health above the ready share (in millionths) for ascending sorts.
-    pub fn sort_key(&self) -> i64 {
-        const SHARE_BITS: u32 = 40;
-        let health = self.health();
-        let share = if self.desired > 0 && health != Health::Grey {
-            let scaled = i128::from(self.ready) * 1_000_000 / i128::from(self.desired);
-            scaled.clamp(0, (1 << SHARE_BITS) - 1) as i64
-        } else {
-            0
+    /// orders by health, then by the exact ready share (cross-multiplied, never rounded).
+    pub fn sort_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let share = |facts: &Self| {
+            if facts.desired > 0 && facts.health() != Health::Grey {
+                (i128::from(facts.ready.max(0)), i128::from(facts.desired))
+            } else {
+                (0, 1)
+            }
         };
-        ((health as i64) << SHARE_BITS) | share
+        let ((a_ready, a_desired), (b_ready, b_desired)) = (share(self), share(other));
+        self.health()
+            .cmp(&other.health())
+            .then_with(|| (a_ready * b_desired).cmp(&(b_ready * a_desired)))
     }
 
     pub fn text(&self) -> String {

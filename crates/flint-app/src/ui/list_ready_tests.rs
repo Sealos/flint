@@ -365,7 +365,7 @@ async fn wide_ready_headers_have_distinct_ids_tooltips_and_remembered_sorts(
             "server:Ready",
             true,
             5,
-            ["amber", "down", "up"],
+            ["up", "amber", "down"],
             ["up", "amber", "down"],
         ),
     ] {
@@ -384,14 +384,7 @@ async fn wide_ready_headers_have_distinct_ids_tooltips_and_remembered_sorts(
             },
         );
         list.update(cx, |list, cx| list.set_snapshot(data.clone(), cx));
-        expect_sort(
-            cx,
-            window,
-            &list,
-            (active == 2).then_some(2),
-            &default_order,
-        )
-        .await;
+        expect_sort(cx, window, &list, Some(2), &default_order).await;
         cx.update_window(window, |_, window, _| {
             assert!(window.try_find("sort-Ready-2").is_some());
             assert!(window.try_find("sort-Ready-5").is_none());
@@ -409,6 +402,8 @@ async fn wide_ready_headers_have_distinct_ids_tooltips_and_remembered_sorts(
         );
         let amber = shown.rows.iter().find(|r| r.name == "amber").unwrap();
         assert_eq!(amber.cells, ["amber", "demo", "1/2", "2", "2", "1"]);
+        // Flint's Ready, not the server's raw count drawn after it, is the cell for the header.
+        assert_eq!(amber.cells_by_column["Ready"], "1/2");
 
         let other = if active == 2 { 5 } else { 2 };
         let (other_id, other_order) = if other == 2 {
@@ -435,4 +430,19 @@ async fn wide_ready_headers_have_distinct_ids_tooltips_and_remembered_sorts(
             assert!(tips.contains(&format!("Ready\n{description}")), "{tips:?}");
         }
     }
+}
+
+#[test]
+fn flint_ready_wins_its_header_over_a_server_column_in_either_order() {
+    use super::state::by_header;
+
+    let entry = |cell: &str, ready| ("Ready".to_owned(), cell.to_owned(), ready);
+    for entries in [
+        vec![entry("1/2", true), entry("1", false)],
+        vec![entry("1", false), entry("1/2", true)],
+    ] {
+        assert_eq!(by_header(entries.into_iter())["Ready"], "1/2");
+    }
+    let plain = [entry("a", false), entry("b", false)];
+    assert_eq!(by_header(plain.into_iter())["Ready"], "b");
 }

@@ -5,7 +5,7 @@ use flint_core::combined::CombinedCell;
 use flint_core::redact::{is_masked_column, is_secret_list};
 use flint_core::replicas::{Health, ReplicaFacts, Rollout};
 use flint_core::table::unix_now;
-use flint_core::{Feed, ListFormat, SyncState};
+use flint_core::{ColumnRole, Feed, ListFormat, SyncState};
 
 use gpui_kit::*;
 
@@ -87,12 +87,12 @@ impl CombinedResourceList {
                         .map(|(facts, health)| ready_state(facts, health)),
                     // Reversed so the first of two equal headers wins: Flint's Cluster column
                     // over a server column also named Cluster.
-                    cells_by_column: names
-                        .iter()
-                        .cloned()
-                        .zip(cells.iter().cloned())
-                        .rev()
-                        .collect(),
+                    cells_by_column: by_header(columns.iter().zip(&names).zip(&cells).rev().map(
+                        |((&col, name), cell)| {
+                            let ready = list.columns()[col].role == Some(ColumnRole::Ready);
+                            (name.clone(), cell.clone(), ready)
+                        },
+                    )),
                     cells,
                 })
             })
@@ -230,11 +230,14 @@ impl ResourceList {
                         .zip(health)
                         .filter(|_| ready_shown)
                         .map(|(facts, health)| ready_state(facts, health)),
-                    cells_by_column: columns
-                        .iter()
-                        .zip(&cells)
-                        .map(|(&col, cell)| (shown_columns[col].name.to_string(), cell.clone()))
-                        .collect(),
+                    cells_by_column: by_header(columns.iter().zip(&cells).map(|(&col, cell)| {
+                        let column = &shown_columns[col];
+                        (
+                            column.name.to_string(),
+                            cell.clone(),
+                            column.role == ColumnRole::Ready,
+                        )
+                    })),
                     cells,
                 }
             })
@@ -367,4 +370,17 @@ impl ResourceList {
         }
         banners
     }
+}
+
+/// The cells by header. Of two columns with one header the later wins, except that Flint's Ready
+/// always wins over a server column of the same name.
+pub(super) fn by_header(
+    entries: impl Iterator<Item = (String, String, bool)>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|&(_, _, ready)| ready);
+    entries
+        .into_iter()
+        .map(|(name, cell, _)| (name, cell))
+        .collect()
 }

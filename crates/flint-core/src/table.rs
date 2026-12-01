@@ -885,6 +885,10 @@ impl ReplicaColumns {
                 .collect();
             columns.splice(at..at, std::iter::once(ready).chain(counts));
         } else {
+            // the server's own Ready must not show beside Flint's, so it joins the wide columns
+            for (column, _) in columns.iter_mut().filter(|(c, _)| matches(c)) {
+                column.priority = column.priority.max(1);
+            }
             let at = columns
                 .iter()
                 .take_while(|(c, _)| matches!(c.role, ColumnRole::Name | ColumnRole::Namespace))

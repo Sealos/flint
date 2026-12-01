@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use crate::gitops::ROW_MANAGER_KEY;
 use crate::redact::{is_masked_column, is_secret_list};
+use crate::replicas::ReplicaFacts;
 use crate::store::KindSnapshot;
 use crate::table::{Cell, Row};
 
@@ -145,7 +146,7 @@ pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ord
                 .map_or(SortKey::Empty, |c| SortKey::Num((now - c) as f64)),
             Some(Cell::Time(t)) => SortKey::Num((now - t) as f64),
             Some(Cell::Int(i)) => SortKey::Num(*i as f64),
-            Some(Cell::Replicas(facts)) => SortKey::Int(facts.sort_key()),
+            Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
             Some(Cell::Float(f)) => SortKey::Num(*f),
             Some(Cell::Bool(b)) => SortKey::Num(f64::from(u8::from(*b))),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
@@ -157,9 +158,9 @@ pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ord
         (SortKey::Empty, _) => Ordering::Greater,
         (_, SortKey::Empty) => Ordering::Less,
         (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(&y),
-        (SortKey::Int(x), SortKey::Int(y)) => x.cmp(&y),
-        (SortKey::Int(x), SortKey::Num(y)) => (x as f64).total_cmp(&y),
-        (SortKey::Num(x), SortKey::Int(y)) => x.total_cmp(&(y as f64)),
+        (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
+        (SortKey::Replicas(_), SortKey::Num(_)) => Ordering::Less,
+        (SortKey::Num(_), SortKey::Replicas(_)) => Ordering::Greater,
         (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
         (_, SortKey::Text(_)) => Ordering::Less,
         (SortKey::Text(_), _) => Ordering::Greater,
@@ -168,8 +169,8 @@ pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ord
 
 enum SortKey<'a> {
     Empty,
-    Int(i64),
     Num(f64),
+    Replicas(&'a ReplicaFacts),
     Text(&'a str),
 }
 

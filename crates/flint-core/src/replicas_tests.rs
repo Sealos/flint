@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 
 fn facts(kind: ReplicaKind, spec: Value, status: Value) -> ReplicaFacts {
     let object = serde_json::from_value(json!({"spec": spec, "status": status})).unwrap();
@@ -122,10 +123,11 @@ fn each_rollout_signal_is_sufficient_and_unknown_signals_are_ignored() {
 }
 
 #[test]
-fn a_stuck_deployment_wins_over_paused_and_uses_its_progress_message() {
+fn a_paused_deployment_wins_over_stuck_and_a_stuck_one_uses_its_progress_message() {
     let kind = ReplicaKind::Deployment;
-    let spec = json!({"replicas": 1, "paused": true});
-    let paused = facts(kind, spec.clone(), json!({}));
+    let spec = json!({"replicas": 1});
+    let paused_spec = json!({"replicas": 1, "paused": true});
+    let paused = facts(kind, paused_spec.clone(), json!({}));
     assert_eq!(paused.rollout(), Rollout::Paused);
     assert_eq!(paused.health(), Health::Red);
     assert_eq!(paused.text(), "0/1 · 0 current paused");
@@ -135,7 +137,8 @@ fn a_stuck_deployment_wins_over_paused_and_uses_its_progress_message() {
         ("Pods could not start", "Pods could not start"),
         ("", "Progress deadline exceeded"),
     ] {
-        let status = json!({"replicas": 1, "readyReplicas": 1, "conditions": [
+        let status = json!({"replicas": 1, "readyReplicas": 1, "observedGeneration": 4,
+            "conditions": [
             {"type": "Available", "reason": "ProgressDeadlineExceeded", "message": "wrong condition"},
             {"type": "Progressing", "reason": "ProgressDeadlineExceeded", "message": message}
         ]});
@@ -147,11 +150,51 @@ fn a_stuck_deployment_wins_over_paused_and_uses_its_progress_message() {
             stuck.details(),
             format!("0 up-to-date\n0 available\n{detail}")
         );
+        // pausing the stuck rollout, or editing the spec, takes the old deadline off the row
+        assert_eq!(
+            facts(kind, paused_spec.clone(), status.clone()).rollout(),
+            Rollout::Paused
+        );
+        let edited = json!({"observedGeneration": 3, "replicas": 1, "readyReplicas": 1,
+            "conditions": status["conditions"]});
+        let edited = facts(kind, spec.clone(), edited);
+        assert!(edited.stuck.is_some());
+        assert_eq!(edited.rollout(), Rollout::RollingOut);
+        assert_eq!(edited.health(), Health::Green);
         assert_eq!(
             facts(ReplicaKind::StatefulSet, spec.clone(), status).stuck,
             None
         );
     }
+}
+
+#[test]
+fn a_starting_deployment_stays_rolling_out_until_progressing_reports_it_complete() {
+    let kind = ReplicaKind::Deployment;
+    let spec = json!({"replicas": 3});
+    for (reason, rollout, health) in [
+        ("ReplicaSetUpdated", Rollout::RollingOut, Health::Amber),
+        ("NewReplicaSetCreated", Rollout::RollingOut, Health::Amber),
+        ("FoundNewReplicaSet", Rollout::RollingOut, Health::Amber),
+        ("NewReplicaSetAvailable", Rollout::None, Health::Red),
+    ] {
+        // every pod exists and is up to date, none is ready yet
+        let starting = facts(
+            kind,
+            spec.clone(),
+            json!({"replicas": 3, "updatedReplicas": 3, "observedGeneration": 4,
+                "conditions": [{"type": "Progressing", "reason": reason}]}),
+        );
+        assert_eq!(starting.rollout(), rollout, "{reason}");
+        assert_eq!(starting.health(), health, "{reason}");
+    }
+    let wrong_condition = facts(
+        kind,
+        spec,
+        json!({"replicas": 3, "updatedReplicas": 3, "observedGeneration": 4,
+            "conditions": [{"type": "Available", "reason": "ReplicaSetUpdated"}]}),
+    );
+    assert_eq!(wrong_condition.rollout(), Rollout::None);
 }
 
 #[test]
@@ -218,10 +261,20 @@ fn health_then_ready_share_order_the_keys() {
     assert_eq!(surge.health(), Health::Green);
     assert_eq!(surge.text(), "4/3 · 4 current");
     assert_eq!(grey.health(), Health::Grey);
-    assert_eq!(grey.sort_key(), counts(0, 0, 3).sort_key());
-    let keys =
-        [red, amber_low, amber_high, green, surge, extreme, grey].map(|facts| facts.sort_key());
-    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(grey.sort_cmp(&counts(0, 0, 3)), Ordering::Equal);
+    let ordered = [red, amber_low, amber_high, green, surge, extreme, grey];
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| pair[0].sort_cmp(&pair[1]) == Ordering::Less
+                && pair[1].sort_cmp(&pair[0]) == Ordering::Greater)
+    );
+    // shares a millionth apart are not tied by rounding
+    let near = counts(1_000_000, 3_000_001, 3_000_001);
+    let third = counts(333_333, 1_000_000, 1_000_000);
+    assert_eq!(near.sort_cmp(&third), Ordering::Greater);
+    assert_eq!(third.sort_cmp(&near), Ordering::Less);
+    assert_eq!(counts(2, 4, 4).sort_cmp(&counts(1, 2, 2)), Ordering::Equal);
     assert!(!short_of_desired_not_rolling_out(1, 2, true));
     assert!(short_of_desired_not_rolling_out(1, 2, false));
     assert!(!short_of_desired_not_rolling_out(0, 0, false));

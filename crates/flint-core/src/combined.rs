@@ -668,7 +668,7 @@ impl CombinedList {
             }),
             Some(Cell::Time(t)) => SortKey::Int(now.saturating_sub(*t)),
             Some(Cell::Int(i)) => SortKey::Int(*i),
-            Some(Cell::Replicas(facts)) => SortKey::Int(facts.sort_key()),
+            Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
             Some(Cell::Float(f)) => SortKey::Float(*f),
             Some(Cell::Bool(b)) => SortKey::Int(i64::from(*b)),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
@@ -687,6 +687,7 @@ enum SortKey<'a> {
     Empty,
     Int(i64),
     Float(f64),
+    Replicas(&'a ReplicaFacts),
     Text(&'a str),
 }
 
@@ -700,6 +701,9 @@ impl SortKey<'_> {
             (SortKey::Float(x), SortKey::Float(y)) => x.total_cmp(y),
             (SortKey::Int(x), SortKey::Float(y)) => compare_int_float(*x, *y),
             (SortKey::Float(x), SortKey::Int(y)) => compare_int_float(*y, *x).reverse(),
+            (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
+            (SortKey::Replicas(_), SortKey::Int(_) | SortKey::Float(_)) => Ordering::Less,
+            (SortKey::Int(_) | SortKey::Float(_), SortKey::Replicas(_)) => Ordering::Greater,
             (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
             (SortKey::Text(_), _) => Ordering::Greater,
             (_, SortKey::Text(_)) => Ordering::Less,

@@ -164,7 +164,7 @@ fn missing_count_columns_keep_the_server_columns_and_put_flint_ready_after_names
             "server:Ready"
         ]
     );
-    assert_eq!(snapshot.columns[4].priority, 0);
+    assert_eq!(snapshot.columns[4].priority, 1);
     assert_eq!(ready(&snapshot).text(), "1/2");
 }
 
@@ -287,4 +287,23 @@ async fn live_lists_and_watches_request_full_objects_only_for_rollout_kinds() {
         };
         let _events = source.watch(&kind, None, watch).await.unwrap();
     }
+}
+
+#[test]
+fn a_server_ready_left_beside_flint_ready_is_demoted_to_wide() {
+    let mut store = Store::new(true).with_kind(&kind("apps", "Deployment", "deployments"));
+    // no Up-to-date or Available column, so the server columns are kept, not replaced
+    let payload = table(
+        json!([{"name": "Name"}, {"name": "Ready", "type": "string"}]),
+        json!(["web", "1/2"]),
+        json!({"metadata": {"name": "web", "namespace": "demo"}}),
+    );
+    let snapshot = apply(&mut store, payload);
+    let ready: Vec<_> = snapshot
+        .columns
+        .iter()
+        .filter(|c| &*c.name == "Ready")
+        .map(|c| (c.role, c.priority))
+        .collect();
+    assert_eq!(ready, [(ColumnRole::Ready, 0), (ColumnRole::Value, 1)]);
 }

@@ -145,10 +145,18 @@ pub fn ready_facts(row: &Row, column: usize) -> Option<&ReplicaFacts> {
 /// again, rather than sorting by a column nobody sees.
 pub fn sort_column(columns: &[Column], spec: Option<&SortSpec>, drawn: &[usize]) -> Option<usize> {
     let spec = spec?;
-    drawn
-        .iter()
-        .copied()
-        .find(|&i| columns[i].key() == spec.column)
+    let drawn_as = |key: &str| drawn.iter().copied().find(|&i| columns[i].key() == key);
+    // a sort saved on the server's Ready, while only Flint's Ready is drawn, follows Flint's
+    drawn_as(&spec.column).or_else(|| {
+        (spec.column == "server:Ready")
+            .then(|| {
+                drawn
+                    .iter()
+                    .copied()
+                    .find(|&i| columns[i].role == ColumnRole::Ready)
+            })
+            .flatten()
+    })
 }
 
 /// The indexes in `new` of the columns `drawn` (indexes into `old`): the same indexes when the
@@ -1585,6 +1593,27 @@ mod tests {
             sort_column(&columns, Some(&server), &all(&columns)),
             Some(7)
         );
+    }
+
+    #[test]
+    fn a_sort_saved_on_the_server_ready_follows_flints_ready_when_only_it_is_drawn() {
+        let columns = vec![
+            col("Name", 0, ColumnRole::Name, ColumnType::String),
+            col("Ready", 0, ColumnRole::Ready, ColumnType::Other),
+            col("Ready", 1, ColumnRole::Value, ColumnType::String),
+        ];
+        let server = SortSpec {
+            column: "server:Ready".into(),
+            descending: true,
+        };
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1]), Some(1));
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1, 2]), Some(2));
+        assert_eq!(sort_column(&columns, Some(&server), &[0]), None);
+        let other = SortSpec {
+            column: "server:Image".into(),
+            descending: false,
+        };
+        assert_eq!(sort_column(&columns, Some(&other), &[0, 1]), None);
     }
 
     #[test]
