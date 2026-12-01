@@ -462,8 +462,11 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
         std::fs::write(f.dir.join(format!("hang-{cluster}")), "").unwrap();
     }
     let asked = tokio::time::Instant::now();
-    f.turn_on(&["c1", "c2", "c3"]).await;
+    // Each sign-in asks for its turn once its approval has been checked, which may finish in any
+    // order: c1 is running before c2 and c3 ask.
+    f.turn_on(&["c1"]).await;
     f.until_runs("c1", 1).await;
+    f.turn_on(&["c2", "c3"]).await;
     // c2 and c3 wait for their turns behind c1.
     until_queue(&f, |(running, waiting)| running == 1 && waiting == 2).await;
     // c3's sign-in is turned off while it waits: it leaves the queue and never runs.
