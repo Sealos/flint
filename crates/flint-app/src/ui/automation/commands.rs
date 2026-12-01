@@ -90,6 +90,7 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
         Command::Bounds { id } => bounds(target, cx, &id).await,
         Command::MouseDown(pointer) => mouse_down(target, cx, &pointer).await,
         Command::MouseUp(pointer) => mouse_up(target, cx, &pointer).await,
+        Command::Scroll { pointer, by } => scroll(target, cx, &pointer, by).await,
         Command::ResizeWindow { width, height } => {
             in_window(target, cx, |window, _| {
                 window.resize(size(px(width), px(height)));
@@ -270,6 +271,49 @@ async fn mouse_up(
         Ok::<_, Error>(at)
     })??;
     // A menu or a dialog opened by the click is built a frame later.
+    settle(target, cx).await;
+    settle(target, cx).await;
+    Ok(json!({"x": f32::from(at.x), "y": f32::from(at.y)}))
+}
+
+/// Moves the pointer to `pointer` and turns the wheel there by `by` points (positive scrolls
+/// down), holding its modifiers: a real scroll event, taken by whatever scrolls under the point.
+async fn scroll(
+    target: &Target,
+    cx: &mut AsyncApp,
+    pointer: &protocol::Pointer,
+    by: f32,
+) -> Result<Value, Error> {
+    settle(target, cx).await;
+    let at = in_window(target, cx, |window, cx| {
+        let at = pointer_point(window, pointer, "scroll")?;
+        set_modifiers(window, &pointer.modifiers, cx);
+        let modifiers = window.modifiers();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            ScrollEvent {
+                position: at,
+                // A view's scroll offset grows negative as it scrolls down.
+                delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+                modifiers,
+                touch_phase: TouchPhase::Moved,
+                ..ScrollEvent::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        set_modifiers(window, &[], cx);
+        Ok::<_, Error>(at)
+    })??;
+    // The view draws at its new offset a frame later.
     settle(target, cx).await;
     settle(target, cx).await;
     Ok(json!({"x": f32::from(at.x), "y": f32::from(at.y)}))

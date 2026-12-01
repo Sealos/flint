@@ -88,6 +88,9 @@ const TOO_LARGE: &str = "flint:too-large:";
 const RESTING: &str = "flint:resting:";
 const STOPPED: &str = "flint:stopped:";
 const NOT_ALLOWED: &str = "flint:not-allowed";
+/// A launch check's refusal for a program that is not there to start: told as the start's own
+/// "not found" ([`refused`]), so the error names the missing plugin.
+pub(crate) const PROGRAM_MISSING: &str = "flint:program-missing";
 
 /// What a plugin run returned.
 #[derive(Debug)]
@@ -285,7 +288,7 @@ async fn wait_for_sign_in(
     if lease.once_used()
         && let Some(refusal) = lease.launch_refusal().await
     {
-        return Err(AuthError::AuthExec(refusal));
+        return Err(refused(refusal));
     }
     let _waiting = lease.slot_waits().waiting();
     // In the line since its connection began preparing, if it took a place then.
@@ -447,7 +450,7 @@ async fn run(
     // Its own error and not `not_allowed`, which a waiting request answers by trying again while
     // the role allows it.
     if let Some(refusal) = lease.launch_refusal().await {
-        return Err(AuthError::AuthExec(refusal));
+        return Err(refused(refusal));
     }
     // Asked here, not only by the timer around this run: a turn that came as the deadline
     // passed (a runtime that stalled, a timer polled after this) starts nothing.
@@ -916,6 +919,15 @@ pub(crate) fn problem(text: &str) -> Option<(Option<String>, PluginProblem)> {
     }
     let name = text.strip_prefix(TOO_LARGE)?;
     Some((named(name), PluginProblem::TooLarge))
+}
+
+/// The error for a start a launch check refused with `refusal`: a missing program
+/// ([`PROGRAM_MISSING`]) as the start's own "not found", anything else as Flint's text.
+fn refused(refusal: String) -> AuthError {
+    if refusal == PROGRAM_MISSING {
+        return AuthError::AuthExecStart(std::io::ErrorKind::NotFound.into());
+    }
+    AuthError::AuthExec(refusal)
 }
 
 /// The error for a credential its [`CredentialGrant`] does not allow to run now.
