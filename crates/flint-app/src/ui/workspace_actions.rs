@@ -57,9 +57,9 @@ use super::super::registry::{
     ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
     ToggleClusterSidebar, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels, ToggleLogRegex,
     ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
+    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -436,6 +436,11 @@ impl Workspace {
             })
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
+            .when::<ToggleOldRevisions>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).has_old_revision_toggle())
+            })
             .when::<ToggleProblemsOnly>(|ws, cx| {
                 ws.list
                     .as_ref()

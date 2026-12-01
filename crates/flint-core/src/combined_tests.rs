@@ -39,6 +39,7 @@ fn row(namespace: &str, name: &str, uid: &str, values: &[Cell]) -> Arc<Row> {
         namespace: Some(namespace.into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(100),
         labels: Box::new([]),
         cells: cells.into(),

@@ -1,6 +1,5 @@
 //! UI state kept in `state.toml`: the namespace filter and the last open kind of each cluster,
-//! the sort of each cluster's lists per kind, and the pane sizes (side pane widths and the
-//! dock's height).
+//! list sorts and column widths, the ReplicaSet revision preference, and pane sizes.
 //!
 //! The file is read once at startup and written whole after each change, off the UI thread.
 //! The app is its only writer.
@@ -109,6 +108,28 @@ impl UiState {
                     }
                 }
             }
+        }
+        Some(self.to_save())
+    }
+
+    /// Whether the Replica Sets list shows old revisions on `cluster`.
+    pub fn show_old_revisions(&self, cluster: &str) -> bool {
+        self.state.show_old_revisions.contains(cluster)
+    }
+
+    /// Remembers the revision preference. Returns what to save when it changes.
+    pub fn set_show_old_revisions(
+        &mut self,
+        cluster: &str,
+        show: bool,
+    ) -> Option<(PathBuf, State)> {
+        if self.show_old_revisions(cluster) == show {
+            return None;
+        }
+        if show {
+            self.state.show_old_revisions.insert(cluster.to_owned());
+        } else {
+            self.state.show_old_revisions.remove(cluster);
         }
         Some(self.to_save())
     }
@@ -234,6 +255,26 @@ pub fn toggle_namespace(current: &[String], namespace: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_revisions_default_to_hidden_and_remember_each_cluster_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert!(!ui.show_old_revisions("dev"));
+        assert!(ui.set_show_old_revisions("dev", false).is_none());
+
+        save(ui.set_show_old_revisions("dev", true).unwrap());
+        assert!(ui.set_show_old_revisions("dev", true).is_none());
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert!(ui.show_old_revisions("dev"));
+        assert!(!ui.show_old_revisions("prod"));
+
+        save(ui.set_show_old_revisions("prod", true).unwrap());
+        save(ui.set_show_old_revisions("dev", false).unwrap());
+        let ui = UiState::load(dir.path().to_owned());
+        assert!(!ui.show_old_revisions("dev"));
+        assert!(ui.show_old_revisions("prod"));
+    }
 
     // covers UP-21
     #[test]

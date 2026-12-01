@@ -3,10 +3,9 @@
 //!
 //! Lists and watches ask for Tables with `includeObject=Metadata`, so every row carries the
 //! object's identity. See `docs/spikes/table-watch.md` for the wire format. Rows keep what a list
-//! needs and nothing else: `managedFields`, annotations and owner references are never stored
-//! (the detail view fetches the full object; of the annotations, a row keeps only the GitOps
-//! manager they name), the `Age` cell is never stored as text (the UI computes it from
-//! `creationTimestamp`), and repeated strings are interned per kind.
+//! needs: identity, labels, the GitOps manager named by annotations, and the controller owner's
+//! kind and uid. The detail view fetches the full object. The UI computes `Age` from
+//! `creationTimestamp`, and repeated strings are interned per kind.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -137,6 +136,14 @@ pub enum Cell {
     Time(i64),
 }
 
+/// The controller owner reference's interned identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerOwner {
+    pub group: Arc<str>,
+    pub kind: Arc<str>,
+    pub uid: Arc<str>,
+}
+
 /// One object in a list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -150,6 +157,7 @@ pub struct Row {
     /// `metadata.creationTimestamp`, Unix seconds.
     pub created: Option<i64>,
     pub labels: Box<[(Arc<str>, Arc<str>)]>,
+    pub controller_owner: Option<ControllerOwner>,
     /// One per column of the snapshot.
     pub cells: Box<[Cell]>,
 }
@@ -391,9 +399,23 @@ pub(crate) struct WireMeta {
     pub generation: Option<i64>,
     #[serde(default)]
     pub labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    owner_references: Option<Vec<WireOwnerReference>>,
     /// Only the annotations Flint needs are parsed; the rest are skipped.
     #[serde(default)]
     pub annotations: Option<MarkerAnnotations>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireOwnerReference {
+    #[serde(default)]
+    api_version: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    uid: String,
+    controller: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -861,7 +883,16 @@ pub(crate) fn build_row(
             interner.intern(&manager),
         ));
     }
-    let labels = labels.into_boxed_slice();
+    let controller_owner = meta
+        .owner_references
+        .into_iter()
+        .flatten()
+        .find(|owner| owner.controller == Some(true))
+        .map(|owner| ControllerOwner {
+            group: interner.intern(crate::discovery::api_group(&owner.api_version)),
+            kind: interner.intern(&owner.kind),
+            uid: interner.intern(&owner.uid),
+        });
     Some(Row {
         uid,
         name: name.into_boxed_str(),
@@ -869,7 +900,8 @@ pub(crate) fn build_row(
         resource_version: meta.resource_version.unwrap_or_default().into_boxed_str(),
         generation: meta.generation,
         created: meta.creation_timestamp.as_deref().and_then(parse_timestamp),
-        labels,
+        labels: labels.into_boxed_slice(),
+        controller_owner,
         cells: layout.cells(cells, interner, now),
     })
 }
@@ -1278,6 +1310,87 @@ pub(crate) mod tests {
         assert_eq!(row.cells[5], Cell::Age);
         assert_eq!(row.cell_text(5, 1_767_225_700), "100s");
         assert_eq!(row.cell_text(3, 0), "Running");
+    }
+
+    #[test]
+    fn list_and_watch_rows_keep_only_the_controller_owner() {
+        let mut table = pod_table(
+            &[
+                ("u1", "demo", "controlled", "Running"),
+                ("u2", "demo", "uncontrolled", "Running"),
+            ],
+            true,
+            "10",
+        );
+        table["rows"][0]["object"]["metadata"]["ownerReferences"] = json!([
+            {"kind": "Deployment", "uid": "non-controller", "controller": false},
+            {"kind": "ReplicaSet", "uid": "controller", "controller": true}
+        ]);
+        table["rows"][1]["object"]["metadata"]["ownerReferences"] =
+            json!([{"kind": "Deployment", "uid": "flag-omitted"}]);
+        let mut layout = None;
+        let mut interner = Interner::default();
+        let rows = object_rows(
+            parse(table.clone()),
+            true,
+            RowKind::default(),
+            &mut layout,
+            &mut interner,
+            0,
+        );
+        let owner = rows[0].controller_owner.as_ref().unwrap();
+        assert_eq!((&*owner.kind, &*owner.uid), ("ReplicaSet", "controller"));
+        assert!(rows[1].controller_owner.is_none());
+
+        table["rows"] = json!([table["rows"][0].clone()]);
+        table["columnDefinitions"] = Value::Null;
+        let updated = object_rows(
+            parse(table),
+            true,
+            RowKind::default(),
+            &mut layout,
+            &mut interner,
+            0,
+        );
+        let watched_owner = updated[0].controller_owner.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&owner.kind, &watched_owner.kind));
+        assert!(Arc::ptr_eq(&owner.uid, &watched_owner.uid));
+    }
+
+    #[test]
+    fn table_rows_parse_and_intern_controller_api_groups() {
+        let mut table = pod_table(
+            &[
+                ("u1", "demo", "built-in", "Running"),
+                ("u2", "demo", "custom-1", "Running"),
+                ("u3", "demo", "custom-2", "Running"),
+                ("u4", "demo", "core", "Running"),
+            ],
+            true,
+            "10",
+        );
+        for (i, api_version) in ["apps/v1", "example.com/v1", "example.com/v2", "v1"]
+            .into_iter()
+            .enumerate()
+        {
+            table["rows"][i]["object"]["metadata"]["ownerReferences"] = json!([
+                {"apiVersion": "other.example.com/v1", "kind": "Other", "uid": "other"},
+                {"apiVersion": api_version, "kind": "Deployment", "uid": "owner", "controller": true}
+            ]);
+        }
+        let rows = object_rows(
+            parse(table),
+            true,
+            RowKind::default(),
+            &mut None,
+            &mut Interner::default(),
+            0,
+        );
+        let group = |i: usize| &rows[i].controller_owner.as_ref().unwrap().group;
+        assert_eq!(group(0).as_ref(), "apps");
+        assert_eq!(group(1).as_ref(), "example.com");
+        assert!(Arc::ptr_eq(group(1), group(2)));
+        assert!(group(3).is_empty());
     }
 
     // covers UP-20: a watch that keeps resuming through churn does not keep dead strings (#257).

@@ -1533,6 +1533,7 @@ mod tests {
                         namespace: Some(ns.into()),
                         resource_version: "1".into(),
                         generation: None,
+                        controller_owner: None,
                         created: None,
                         labels: Box::new([]),
                         cells: Box::new([crate::table::Cell::Name]),
