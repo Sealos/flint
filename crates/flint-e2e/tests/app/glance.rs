@@ -51,7 +51,9 @@ fn open_wide_pods(app: &App) -> Result<Value> {
         return Ok(state);
     }
     app.dispatch("resource_list::ToggleWide", Value::Null)?;
-    Ok(app.wait_for("/list/wide", Equals(true.into()))?)
+    app.wait_for("/list/wide", Equals(true.into()))?;
+    app.wait_for("/list/columns", Contains(json!("Node")))?;
+    Ok(app.wait_for("/list/rows", Any(json!({"name": "crash-loop"})))?)
 }
 
 /// The addresses of an Endpoints cell (`10.244.0.7:80,10.244.0.8:80`), without ports.
