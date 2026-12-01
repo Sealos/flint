@@ -545,7 +545,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: unit, ui, e2e (fake API server: slow first lists, reconnects, request log).
 
 ### UP-58 Read workload health at a glance
-- **Status:** planned (#196, After 1.0), not built yet.
+- **Status:** built (#196).
 - **When** I open Deployments, StatefulSets, DaemonSets, ReplicaSets or Replication Controllers.
 - **Then** one Ready column shows "ready/desired" with a dot: green when all are ready (also "4/3" during a surge),
   amber when some are not or when none are yet while it rolls out, red when none are and it is not rolling out, grey
@@ -555,7 +555,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says "paused"; a Deployment past its progress deadline turns red with the condition's message on hover. Wide adds
   the server's raw columns next to Ready. Jobs and CronJobs keep their own columns. An agent's `list_resources` still
   gets the server's columns.
-- Tests: unit (status rules per kind), mcp, ui, e2e (fake API server with full objects and a rollout, #129).
+- Tests: unit (`replicas_tests.rs`: status rules per kind, rollout, paused, stuck, surge, sort order; `table_replica_tests.rs`,
+  `view.rs`, `combined_tests.rs`), mcp (`e2e/mcp.rs::up_58_agents_get_the_servers_deployment_columns`), ui (the dot,
+  dimming, sort, Wide and cluster sets), e2e (fake API server with full objects and a rollout:
+  `core.rs::ready_follows_a_deployment_through_a_rollout`, `app/workload_ready.rs`).
 
 ### UP-59 Old ReplicaSet revisions stay out of the way
 - **Status:** built (#197).

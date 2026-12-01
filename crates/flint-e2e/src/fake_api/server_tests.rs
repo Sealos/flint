@@ -191,6 +191,114 @@ async fn serves_tables_lists_objects_and_logs() {
 }
 
 #[tokio::test]
+async fn table_lists_include_full_objects_only_when_requested_and_held() {
+    let server = FakeApiServer::start().await.unwrap();
+    let client = server.unrestricted_client().await.unwrap();
+    let deployments = server.gvr("deployments");
+    server.finish_rollout(&deployments, Some("demo"), "web");
+    assert!(
+        server
+            .object(&deployments, Some("demo"), "podinfo")
+            .unwrap()["spec"]
+            .is_object()
+    );
+    let unrecorded = server.new_row(&deployments, Some("demo"), "table-only", &[]);
+    server.set_row(&deployments, unrecorded);
+
+    for (include, expected_kind) in [
+        ("Object", "Deployment"),
+        ("Metadata", "PartialObjectMetadata"),
+    ] {
+        let path = format!("/apis/apps/v1/namespaces/demo/deployments?includeObject={include}");
+        let table = fetch(&client, &path, TABLE).await.unwrap();
+        let row_object = |name| {
+            &table["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["object"]["metadata"]["name"].as_str() == Some(name))
+                .unwrap()["object"]
+        };
+        let web = row_object("web");
+        assert_eq!(web["kind"], expected_kind);
+        if include == "Object" {
+            assert_eq!(web["status"]["updatedReplicas"], 2);
+            assert_eq!(web["spec"]["replicas"], 2);
+        } else {
+            assert!(web.get("status").is_none());
+            assert!(web.get("spec").is_none());
+        }
+        assert_eq!(row_object("podinfo")["kind"], expected_kind);
+        assert_eq!(row_object("table-only")["kind"], "PartialObjectMetadata");
+    }
+
+    server.script_watch(&deployments, vec![WatchStep::End]);
+    let path = "/apis/apps/v1/namespaces/demo/deployments?watch=1&includeObject=Object&fieldSelector=metadata.name%3Dtable-only";
+    let events = watch_lines(&client, path).await.unwrap();
+    assert_eq!(types(&events), ["ADDED"]);
+    assert_eq!(
+        events[0]["object"]["rows"][0]["object"]["kind"],
+        "PartialObjectMetadata"
+    );
+}
+
+#[tokio::test]
+async fn table_watches_include_the_full_object_as_of_each_change() {
+    let server = FakeApiServer::start().await.unwrap();
+    let client = server.unrestricted_client().await.unwrap();
+    let deployments = server.gvr("deployments");
+    server.fail_rollout(&deployments, Some("demo"), "web", "Pods could not start");
+    let web = server.row(&deployments, Some("demo"), "web").unwrap();
+    let base =
+        "/apis/apps/v1/namespaces/demo/deployments?watch=1&fieldSelector=metadata.name%3Dweb";
+
+    server.script_watch(&deployments, vec![WatchStep::End]);
+    let metadata = watch_lines(&client, &format!("{base}&includeObject=Metadata"))
+        .await
+        .unwrap();
+    assert_eq!(types(&metadata), ["ADDED"]);
+    assert_eq!(
+        metadata[0]["object"]["rows"][0]["object"]["kind"],
+        "PartialObjectMetadata"
+    );
+
+    server.script_watch(
+        &deployments,
+        vec![
+            WatchStep::Modified(web.clone().with_label("track", "modified")),
+            WatchStep::Deleted(web),
+            WatchStep::End,
+        ],
+    );
+    let events = watch_lines(&client, &format!("{base}&includeObject=Object"))
+        .await
+        .unwrap();
+    assert_eq!(types(&events), ["ADDED", "MODIFIED", "DELETED"]);
+    for event in &events {
+        let table = &event["object"];
+        let object = &table["rows"][0]["object"];
+        assert_eq!(object["kind"], "Deployment");
+        assert_eq!(
+            object["status"]["conditions"][0]["message"],
+            "Pods could not start"
+        );
+        assert_eq!(
+            object["metadata"]["resourceVersion"],
+            table["metadata"]["resourceVersion"]
+        );
+    }
+    assert!(
+        events[0]["object"]["rows"][0]["object"]["metadata"]["labels"]
+            .get("track")
+            .is_none()
+    );
+    assert_eq!(
+        events[1]["object"]["rows"][0]["object"]["metadata"]["labels"]["track"],
+        "modified"
+    );
+}
+
+#[tokio::test]
 async fn objects_follow_rows_and_unrecorded_objects_are_made_up() {
     let server = FakeApiServer::start().await.unwrap();
     let client = server.unrestricted_client().await.unwrap();

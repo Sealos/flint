@@ -1,11 +1,12 @@
 //! The server-side Table format (`as=Table;g=meta.k8s.io`), the rows built from it, and one-shot
 //! Table lists.
 //!
-//! Lists and watches ask for Tables with `includeObject=Metadata`, so every row carries the
-//! object's identity. See `docs/spikes/table-watch.md` for the wire format. Rows keep what a list
-//! needs: identity, labels, the GitOps manager named by annotations, and the controller owner's
-//! kind and uid. The detail view fetches the full object. The UI computes `Age` from
-//! `creationTimestamp`, and repeated strings are interned per kind.
+//! Tables carry each row's identity with `includeObject=Metadata`. Live lists and watches for
+//! Deployments, StatefulSets and DaemonSets ask for `Object` to read replica counts and rollout
+//! state. See `docs/spikes/table-watch.md` for the wire format. Rows also keep labels, the GitOps
+//! manager named by annotations, and the controller owner's kind and uid. The detail view fetches
+//! the full object. The UI computes `Age` from `creationTimestamp`, and repeated strings are
+//! interned per kind.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +24,7 @@ use crate::cluster::{self, ClusterError};
 use crate::gitops;
 use crate::paging;
 use crate::read::{KindInfo, ListQuery};
+use crate::replicas::{ReplicaFacts, ReplicaKind};
 
 /// Asks for a Table and accepts plain JSON from servers that cannot produce one.
 pub(crate) const TABLE_ACCEPT: &str =
@@ -64,6 +66,8 @@ pub enum ColumnRole {
     Namespace,
     /// Computed from `creationTimestamp`; never stored as the server's frozen text.
     Age,
+    /// Readiness and rollout state computed by Flint for live workload lists.
+    Ready,
     Value,
     /// CPU in use, added by a list view from the metrics poll. Rows hold no cell for it.
     CpuUsage,
@@ -88,14 +92,15 @@ pub struct Column {
 impl Column {
     /// The column's identity, apart from its header text: what a remembered sort is saved by.
     /// The columns Flint draws from the object's metadata are `flint:name`, `flint:namespace`
-    /// and `flint:age`; the server's other columns are `server:<header>`. A column Flint computes
-    /// itself gets a role, and so a `flint:` key, of its own, so it is never taken for a server
+    /// and `flint:age`; Ready is `flint:ready`. The server's other columns are `server:<header>`.
+    /// A column Flint computes itself gets a role and a `flint:` key of its own, separate from a server
     /// column with the same header. Keys are saved in `state.toml`: a shipped key never changes.
     pub fn key(&self) -> String {
         match self.role {
             ColumnRole::Name => "flint:name".to_owned(),
             ColumnRole::Namespace => "flint:namespace".to_owned(),
             ColumnRole::Age => "flint:age".to_owned(),
+            ColumnRole::Ready => "flint:ready".to_owned(),
             ColumnRole::Value => format!("server:{}", self.name),
             ColumnRole::CpuUsage => "flint:cpu-usage".to_owned(),
             ColumnRole::MemoryUsage => "flint:memory-usage".to_owned(),
@@ -134,6 +139,8 @@ pub enum Cell {
     /// A point in time (Unix seconds). Date columns arrive as relative text ("5m") frozen when
     /// the server sent them; Flint turns that into an approximate timestamp so ages keep counting.
     Time(i64),
+    /// Readiness and rollout facts for a workload. Boxed to keep other cells compact.
+    Replicas(Box<ReplicaFacts>),
 }
 
 /// The controller owner reference's interned identity.
@@ -178,6 +185,7 @@ impl Row {
             Some(Cell::Float(f)) => Cow::Owned(f.to_string()),
             Some(Cell::Text(s)) => Cow::Borrowed(s),
             Some(Cell::Time(t)) => Cow::Owned(human_duration(now - t)),
+            Some(Cell::Replicas(facts)) => Cow::Owned(facts.text()),
         }
     }
 
@@ -331,7 +339,7 @@ pub(crate) struct WireObject {
     pub column_definitions: Option<Vec<WireColumn>>,
     #[serde(default)]
     pub rows: Option<Vec<WireRow>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fallback_items")]
     pub items: Option<Vec<WireItem>>,
     /// `Status` fields.
     #[serde(default)]
@@ -507,11 +515,82 @@ pub(crate) struct WireRow {
     pub object: Option<WireItem>,
 }
 
-/// A row's object (`PartialObjectMetadata`) or a fallback list item: only metadata is read.
+/// A row's object or a fallback list item. Full workload objects also carry replica fields.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct WireItem {
     #[serde(default)]
     pub metadata: WireMeta,
+    // Keep metadata-only rows small, even for large lists of Pods.
+    pub spec: Option<Box<WireWorkloadSpec>>,
+    pub status: Option<Box<WireWorkloadStatus>>,
+}
+
+/// A plain list has no replica column. Its items can have arbitrary spec and status schemas.
+fn fallback_items<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<WireItem>>, D::Error> {
+    #[derive(Deserialize)]
+    struct MetadataItem {
+        #[serde(default)]
+        metadata: WireMeta,
+    }
+
+    Ok(Option::<Vec<MetadataItem>>::deserialize(d)?.map(|items| {
+        items
+            .into_iter()
+            .map(|item| WireItem {
+                metadata: item.metadata,
+                ..WireItem::default()
+            })
+            .collect()
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct WireWorkloadSpec {
+    pub replicas: Option<i64>,
+    pub paused: bool,
+    pub update_strategy: WireStrategy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct WireStrategy {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub rolling_update: WireRollingUpdate,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct WireRollingUpdate {
+    pub partition: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct WireWorkloadStatus {
+    pub replicas: i64,
+    pub ready_replicas: i64,
+    pub updated_replicas: i64,
+    pub available_replicas: i64,
+    pub observed_generation: i64,
+    pub number_ready: i64,
+    pub desired_number_scheduled: i64,
+    pub current_number_scheduled: i64,
+    pub updated_number_scheduled: i64,
+    pub number_available: i64,
+    pub conditions: Vec<WireCondition>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct WireCondition {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub reason: String,
+    pub message: String,
 }
 
 /// One line of a watch stream.
@@ -720,53 +799,154 @@ pub(crate) fn wire_role(index: usize, name: &str, format: &str) -> ColumnRole {
 pub(crate) struct Layout {
     /// The published columns, Namespace included.
     pub columns: Arc<[Column]>,
-    /// Type and role of each server column, in server order.
-    wire: Box<[(ColumnType, ColumnRole)]>,
-    /// Where the synthetic Namespace cell goes, for namespaced kinds.
-    namespace_at: Option<usize>,
+    /// Where each published column gets its cell in a Table row.
+    sources: Box<[CellSource]>,
+    replica: Option<ReplicaColumns>,
     pub format: ListFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellSource {
+    Wire(usize),
+    Namespace,
+    Replicas,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplicaColumns {
+    kind: ReplicaKind,
+    ready: Option<usize>,
+    desired: Option<usize>,
+    current: Option<usize>,
+}
+
+impl ReplicaColumns {
+    fn new(kind: ReplicaKind, defs: &[WireColumn]) -> Self {
+        let index = |name| defs.iter().position(|d| d.name == name);
+        Self {
+            kind,
+            ready: index("Ready"),
+            desired: index("Desired"),
+            current: index("Current"),
+        }
+    }
+
+    fn facts(self, cells: &[Value], object: &WireItem) -> ReplicaFacts {
+        if self.kind.needs_object() && (object.spec.is_some() || object.status.is_some()) {
+            return ReplicaFacts::from_object(self.kind, object, object.metadata.generation);
+        }
+        let value = |index: Option<usize>| index.and_then(|i| cells.get(i));
+        let count = |index| value(index).and_then(Value::as_i64).unwrap_or(0);
+        let (ready, desired, current) = match self.kind {
+            ReplicaKind::Deployment | ReplicaKind::StatefulSet => {
+                let (ready, desired) = value(self.ready)
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.split_once('/'))
+                    .and_then(|(ready, desired)| Some((ready.parse().ok()?, desired.parse().ok()?)))
+                    .unwrap_or_default();
+                (ready, desired, desired)
+            }
+            _ => (count(self.ready), count(self.desired), count(self.current)),
+        };
+        let mut facts = ReplicaFacts::from_cells(self.kind, ready, desired, current);
+        facts.generation = object.metadata.generation;
+        facts
+    }
+
+    /// Inserts Ready at the first raw count, followed by the raw counts in server order.
+    fn add_column(self, columns: &mut Vec<(Column, CellSource)>) {
+        let replaced: &[&str] = match self.kind {
+            ReplicaKind::ReplicaSet | ReplicaKind::ReplicationController => {
+                &["Desired", "Current", "Ready"]
+            }
+            ReplicaKind::DaemonSet => &["Desired", "Current", "Ready", "Up-to-date", "Available"],
+            ReplicaKind::Deployment => &["Ready", "Up-to-date", "Available"],
+            ReplicaKind::StatefulSet => &["Ready"],
+        };
+        let matches = |c: &Column| replaced.contains(&&*c.name);
+        let ready = (
+            Column {
+                description: "Ready replicas and rollout status".into(),
+                ..Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready)
+            },
+            CellSource::Replicas,
+        );
+        if replaced
+            .iter()
+            .all(|&name| columns.iter().any(|(c, _)| &*c.name == name))
+        {
+            let at = columns.iter().position(|(c, _)| matches(c)).unwrap();
+            let counts: Vec<_> = columns
+                .extract_if(at.., |(c, _)| matches(c))
+                .map(|(mut c, source)| {
+                    c.priority = c.priority.max(1);
+                    (c, source)
+                })
+                .collect();
+            columns.splice(at..at, std::iter::once(ready).chain(counts));
+        } else {
+            let at = columns
+                .iter()
+                .take_while(|(c, _)| matches!(c.role, ColumnRole::Name | ColumnRole::Namespace))
+                .count();
+            columns.insert(at, ready);
+        }
+    }
 }
 
 impl Layout {
     /// The layout for a Table's column definitions. `previous` is reused when the columns did not
     /// change, so every snapshot shares one allocation.
-    pub fn from_table(defs: &[WireColumn], namespaced: bool, previous: Option<&Layout>) -> Layout {
-        let wire: Box<[(ColumnType, ColumnRole)]> = defs
+    pub fn from_table(
+        defs: &[WireColumn],
+        namespaced: bool,
+        replica: Option<ReplicaKind>,
+        previous: Option<&Layout>,
+    ) -> Layout {
+        let mut columns: Vec<_> = defs
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let ty = ColumnType::parse(&d.ty);
-                (ty, wire_role(i, &d.name, &d.format))
+                (
+                    Column {
+                        name: d.name.as_str().into(),
+                        ty: ColumnType::parse(&d.ty),
+                        format: d.format.as_str().into(),
+                        description: d.description.as_str().into(),
+                        priority: d.priority,
+                        role: wire_role(i, &d.name, &d.format),
+                    },
+                    CellSource::Wire(i),
+                )
             })
             .collect();
-        let namespace_at = namespaced
-            .then(|| usize::from(wire.first().is_some_and(|(_, r)| *r == ColumnRole::Name)));
-        let mut columns: Vec<Column> = defs
-            .iter()
-            .zip(wire.iter())
-            .map(|(d, (ty, role))| Column {
-                name: d.name.as_str().into(),
-                ty: *ty,
-                format: d.format.as_str().into(),
-                description: d.description.as_str().into(),
-                priority: d.priority,
-                role: *role,
-            })
-            .collect();
-        if let Some(at) = namespace_at {
+        if namespaced {
+            let at = usize::from(
+                columns
+                    .first()
+                    .is_some_and(|(c, _)| c.role == ColumnRole::Name),
+            );
             columns.insert(
                 at,
-                Column::synthetic("Namespace", ColumnType::String, ColumnRole::Namespace),
+                (
+                    Column::synthetic("Namespace", ColumnType::String, ColumnRole::Namespace),
+                    CellSource::Namespace,
+                ),
             );
         }
+        let replica = replica.map(|kind| ReplicaColumns::new(kind, defs));
+        if let Some(replica) = replica {
+            replica.add_column(&mut columns);
+        }
+        let (columns, sources): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
         let columns = match previous {
             Some(p) if p.format == ListFormat::Table && *p.columns == *columns => p.columns.clone(),
             _ => columns.into(),
         };
         Layout {
             columns,
-            wire,
-            namespace_at,
+            sources: sources.into_boxed_slice(),
+            replica,
             format: ListFormat::Table,
         }
     }
@@ -788,13 +968,19 @@ impl Layout {
         columns.push(Column::synthetic("Age", ColumnType::Date, ColumnRole::Age));
         Layout {
             columns: columns.into(),
-            wire: Box::new([]),
-            namespace_at: None,
+            sources: Box::new([]),
+            replica: None,
             format: ListFormat::Fallback,
         }
     }
 
-    fn cells(&self, wire_cells: Vec<Value>, interner: &mut Interner, now: i64) -> Box<[Cell]> {
+    fn cells(
+        &self,
+        mut wire_cells: Vec<Value>,
+        mut facts: Option<ReplicaFacts>,
+        interner: &mut Interner,
+        now: i64,
+    ) -> Box<[Cell]> {
         if self.format == ListFormat::Fallback {
             return self
                 .columns
@@ -806,19 +992,23 @@ impl Layout {
                 })
                 .collect();
         }
-        let mut out = Vec::with_capacity(self.columns.len());
-        let mut values = wire_cells.into_iter();
-        for (i, (ty, role)) in self.wire.iter().enumerate() {
-            if self.namespace_at == Some(i) {
-                out.push(Cell::Namespace);
-            }
-            let value = values.next().unwrap_or(Value::Null);
-            out.push(cell(value, *ty, *role, interner, now));
-        }
-        if self.namespace_at == Some(self.wire.len()) {
-            out.push(Cell::Namespace);
-        }
-        out.into_boxed_slice()
+        self.columns
+            .iter()
+            .zip(&self.sources)
+            .map(|(column, source)| match *source {
+                CellSource::Namespace => Cell::Namespace,
+                CellSource::Replicas => {
+                    Cell::Replicas(Box::new(facts.take().expect("replica facts")))
+                }
+                CellSource::Wire(i) => {
+                    let value = wire_cells
+                        .get_mut(i)
+                        .map(std::mem::take)
+                        .unwrap_or(Value::Null);
+                    cell(value, column.ty, column.role, interner, now)
+                }
+            })
+            .collect()
     }
 }
 
@@ -849,14 +1039,16 @@ fn cell(value: Value, ty: ColumnType, role: ColumnRole, interner: &mut Interner,
 
 /// Builds a row from an object's metadata and its server cells. `None` without a name (a
 /// bookmark's fake row, for example).
-pub(crate) fn build_row(
+fn build_row(
     layout: &Layout,
     kind: RowKind<'_>,
-    meta: WireMeta,
+    object: WireItem,
     cells: Vec<Value>,
     interner: &mut Interner,
     now: i64,
 ) -> Option<Row> {
+    let facts = layout.replica.map(|replica| replica.facts(&cells, &object));
+    let meta = object.metadata;
     let manager = row_manager(kind, &meta);
     let name = meta.name.filter(|n| !n.is_empty())?;
     let namespace = meta
@@ -902,7 +1094,7 @@ pub(crate) fn build_row(
         created: meta.creation_timestamp.as_deref().and_then(parse_timestamp),
         labels: labels.into_boxed_slice(),
         controller_owner,
-        cells: layout.cells(cells, interner, now),
+        cells: layout.cells(cells, facts, interner, now),
     })
 }
 
@@ -913,6 +1105,7 @@ pub(crate) fn build_row(
 pub(crate) struct RowKind<'a> {
     pub group: Option<&'a str>,
     pub kind: &'a str,
+    pub replica: Option<ReplicaKind>,
 }
 
 impl<'a> RowKind<'a> {
@@ -920,6 +1113,7 @@ impl<'a> RowKind<'a> {
         RowKind {
             group: Some(kind.group()),
             kind: kind.kind(),
+            replica: None,
         }
     }
 }
@@ -948,6 +1142,7 @@ fn row_manager(kind: RowKind<'_>, meta: &WireMeta) -> Option<String> {
 pub(crate) fn next_layout(
     object: &WireObject,
     namespaced: bool,
+    replica: Option<ReplicaKind>,
     current: Option<&Layout>,
 ) -> Option<Layout> {
     if object.is_table() {
@@ -955,9 +1150,12 @@ pub(crate) fn next_layout(
             .column_definitions
             .as_deref()
             .filter(|d| !d.is_empty())?;
-        let next = Layout::from_table(defs, namespaced, current);
-        let same = current
-            .is_some_and(|c| c.format == next.format && Arc::ptr_eq(&c.columns, &next.columns));
+        let next = Layout::from_table(defs, namespaced, replica, current);
+        let same = current.is_some_and(|c| {
+            Arc::ptr_eq(&c.columns, &next.columns)
+                && c.sources == next.sources
+                && c.replica == next.replica
+        });
         return (!same).then_some(next);
     }
     current
@@ -983,8 +1181,14 @@ pub(crate) fn rows_with(
             .unwrap_or_default()
             .into_iter()
             .filter_map(|r| {
-                let meta = r.object.map(|o| o.metadata).unwrap_or_default();
-                build_row(layout, kind, meta, r.cells, interner, now)
+                build_row(
+                    layout,
+                    kind,
+                    r.object.unwrap_or_default(),
+                    r.cells,
+                    interner,
+                    now,
+                )
             })
             .collect();
     }
@@ -992,12 +1196,22 @@ pub(crate) fn rows_with(
         // A plain `*List`.
         Some(items) => items
             .into_iter()
-            .filter_map(|i| build_row(layout, kind, i.metadata, Vec::new(), interner, now))
+            .filter_map(|i| build_row(layout, kind, i, Vec::new(), interner, now))
             .collect(),
         // A plain object (fallback watch event).
-        None => build_row(layout, kind, object.metadata, Vec::new(), interner, now)
-            .into_iter()
-            .collect(),
+        None => build_row(
+            layout,
+            kind,
+            WireItem {
+                metadata: object.metadata,
+                ..WireItem::default()
+            },
+            Vec::new(),
+            interner,
+            now,
+        )
+        .into_iter()
+        .collect(),
     }
 }
 
@@ -1010,7 +1224,7 @@ pub(crate) fn object_rows(
     interner: &mut Interner,
     now: i64,
 ) -> Vec<Row> {
-    if let Some(next) = next_layout(&object, namespaced, layout.as_ref()) {
+    if let Some(next) = next_layout(&object, namespaced, kind.replica, layout.as_ref()) {
         *layout = Some(next);
     }
     rows_with(object, kind, layout.as_ref(), interner, now)
@@ -1087,11 +1301,40 @@ pub(crate) fn collection_path(
     Ok(DynamicObject::url_path(&kind.resource, namespace))
 }
 
-/// Turns a kube request into a Table request: Table Accept header and `includeObject=Metadata`.
+/// How much of each object a Table should carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Include {
+    Metadata,
+    Object,
+}
+
+impl Include {
+    pub fn for_watch(kind: &KindInfo) -> Self {
+        if ReplicaKind::detect(Some(kind.group()), kind.kind())
+            .is_some_and(ReplicaKind::needs_object)
+        {
+            Self::Object
+        } else {
+            Self::Metadata
+        }
+    }
+}
+
+/// Turns a kube request into a Table request with the Table Accept header and `includeObject`.
 pub(crate) fn as_table_request(
     mut req: http::Request<Vec<u8>>,
+    include: Include,
 ) -> Result<http::Request<Vec<u8>>, FetchError> {
-    let uri = format!("{}&includeObject=Metadata", req.uri());
+    let include = match include {
+        Include::Metadata => "Metadata",
+        Include::Object => "Object",
+    };
+    let separator = if req.uri().query().is_some() {
+        '&'
+    } else {
+        '?'
+    };
+    let uri = format!("{}{separator}includeObject={include}", req.uri());
     *req.uri_mut() = uri
         .parse()
         .map_err(|e| FetchError::Other(format!("bad request URI: {e}")))?;
@@ -1147,11 +1390,12 @@ pub(crate) async fn fetch_page(
     client: &Client,
     path: &str,
     params: &ListParams,
+    include: Include,
 ) -> Result<WireObject, PageError> {
     let req = Request::new(path)
         .list(params)
         .map_err(|e| FetchError::Other(cluster::error_chain(&e)))?;
-    let req = as_table_request(req)?;
+    let req = as_table_request(req, include)?;
     let object: WireObject = client.request(req).await.map_err(PageError::from_kube)?;
     if object.is_status() {
         return Err(PageError {
@@ -1183,7 +1427,7 @@ pub async fn list_table(
     query: &ListQuery,
 ) -> Result<TablePage, ClusterError> {
     let path = collection_path(kind, query.namespace.as_deref())?;
-    let mut object = fetch_page(client, &path, &query.to_params())
+    let mut object = fetch_page(client, &path, &query.to_params(), Include::Metadata)
         .await
         .map_err(|e| e.error)?;
     let token = object.metadata.continue_.take();
@@ -1211,6 +1455,10 @@ pub async fn list_table(
 #[cfg(test)]
 #[path = "table_managed_tests.rs"]
 mod managed_tests;
+
+#[cfg(test)]
+#[path = "table_replica_tests.rs"]
+mod replica_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::ReplicaFacts;
 use flint_core::settings::SavedColumnWidths;
 use flint_core::{Cell, Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, Row, SortBy};
 
@@ -125,6 +126,17 @@ pub fn visible_columns(columns: &[Column], show_wide: bool) -> Vec<usize> {
 /// Whether the kind has any `-o wide` columns, so the toggle is worth showing.
 pub fn has_wide_columns(columns: &[Column]) -> bool {
     columns.iter().any(|c| c.priority > 0)
+}
+
+pub fn ready_column(columns: &[Column]) -> Option<usize> {
+    columns.iter().position(|c| c.role == ColumnRole::Ready)
+}
+
+pub fn ready_facts(row: &Row, column: usize) -> Option<&ReplicaFacts> {
+    match row.cells.get(column)? {
+        Cell::Replicas(facts) => Some(facts),
+        _ => None,
+    }
 }
 
 /// The index in `columns` of the column `spec` sorts by, looked up by key among the columns
@@ -527,6 +539,9 @@ impl ColumnWidths {
         // room for the longest form `kubectl` prints ("5m30s", "3y45d").
         if column.role == ColumnRole::Age || column.ty == ColumnType::Date {
             chars.max(AGE_CHARS)
+        } else if column.role == ColumnRole::Ready {
+            // leave room for the dot and the gap beside it.
+            chars + 2
         } else {
             chars
         }
@@ -803,8 +818,8 @@ impl<T: CellText> CellStyle<T> {
             raw_text()
         };
         let chars = text.as_ref();
-        // Stale rows are already muted; masked secrets have no status.
-        let tone = if flags.stale || !flags.health {
+        // stale rows are already muted, and flint ready cells show health in the dot.
+        let tone = if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {
             cell_tone(&column.name, chars, flags.finished)
@@ -2168,6 +2183,16 @@ mod tests {
         finished: false,
         masked: false,
     };
+
+    #[test]
+    fn flint_ready_leaves_health_coloring_to_the_dot() {
+        let ready = Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready);
+        assert_eq!(style(&ready, "1/2", WIDE, HEALTHY).tone, Tone::Normal);
+        assert_eq!(
+            style(&value("Ready"), "1/2", WIDE, HEALTHY).tone,
+            Tone::Warning,
+        );
+    }
 
     fn token_snapshot(kind: flint_core::KindId, token: &str) -> KindSnapshot {
         KindSnapshot {

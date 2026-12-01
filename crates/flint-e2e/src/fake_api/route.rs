@@ -162,6 +162,8 @@ fn resource_route(group: &str, version: &str, rest: &[&str]) -> Route {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     pub watch: bool,
+    /// `includeObject=Object` on a Table request.
+    pub include_object: bool,
     pub resource_version: Option<String>,
     pub send_initial_events: bool,
     pub allow_watch_bookmarks: bool,
@@ -212,6 +214,7 @@ impl Query {
             let truthy = value == "true" || value == "1";
             match key {
                 "watch" => q.watch = truthy,
+                "includeObject" => q.include_object = value == "Object",
                 "resourceVersion" => q.resource_version = Some(value),
                 "sendInitialEvents" => q.send_initial_events = truthy,
                 "allowWatchBookmarks" => q.allow_watch_bookmarks = truthy,

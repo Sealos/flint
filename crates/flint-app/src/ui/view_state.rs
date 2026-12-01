@@ -649,13 +649,22 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
-    /// An old ReplicaSet revision shown while its list hides old revisions.
+    /// a scaled-to-zero workload or an old ReplicaSet revision shown while old revisions are hidden.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dimmed: bool,
+    /// the dot and rollout of the flint ready cell, when shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.
     pub cells_by_column: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyState {
+    pub health: &'static str,
+    pub rollout: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

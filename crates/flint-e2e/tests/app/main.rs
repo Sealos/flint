@@ -36,3 +36,4 @@ mod settings;
 mod soak;
 mod support;
 mod window_close;
+mod workload_ready;
