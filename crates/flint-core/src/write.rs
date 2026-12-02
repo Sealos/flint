@@ -32,6 +32,7 @@ use crate::ClusterId;
 use crate::api_error::ApiError;
 use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::credential::CredentialBinding;
+use crate::handle::ReadPin;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
 use crate::karpenter_protect::{ProtectChange, Protection};
@@ -106,6 +107,9 @@ pub enum WriteProposal {
     /// Protect a node from Karpenter disruption, or remove that protection
     /// ([`crate::karpenter_protect`]).
     Disruption(ProtectChange),
+    /// Have the External Secrets operator sync an `ExternalSecret` now
+    /// ([`crate::external_secrets::refresh`]).
+    RefreshExternalSecret,
 }
 
 /// A reviewed change, ready to run.
@@ -125,6 +129,14 @@ impl WriteAction {
         }
     }
 
+    /// The read a view drew the object from, if the review was asked on one.
+    fn read(&self) -> Option<&ReadPin> {
+        match self {
+            WriteAction::ApplyYaml(_) => None,
+            WriteAction::Resource(action) => action.read.as_ref(),
+        }
+    }
+
     /// The credential this action was reviewed with.
     fn credential(&self) -> &CredentialBinding {
         match self {
@@ -141,6 +153,10 @@ pub struct ReviewedAction {
     bound: WriteTarget,
     /// The connection definition it was reviewed on.
     pin: ContextPin,
+    /// The read a view drew the object from, when the review was asked on it
+    /// ([`CoreHandle::review_write_on`]): every request of the review and of the write must be
+    /// on that read's definition and server.
+    read: Option<ReadPin>,
     /// The credential it was reviewed with.
     credential: CredentialBinding,
     change: ResourceChange,
@@ -195,6 +211,12 @@ pub enum ResourceChange {
         change: ProtectChange,
         from: Protection,
         disrupting: bool,
+    },
+    /// Set the operator's `force-sync` annotation to a new value, from the value the review read:
+    /// another one by then (a refresh someone else asked for) is a conflict.
+    RefreshExternalSecret {
+        /// The annotation as the review read it, if it had one.
+        from: Option<String>,
     },
 }
 
@@ -430,6 +452,8 @@ pub(crate) struct RequestGate {
     cluster: ClusterId,
     server: Option<String>,
     pin: Option<ContextPin>,
+    /// The read a view drew the target from: every request must be on its definition and server.
+    read: Option<ReadPin>,
     /// The credential every request of this review goes out with.
     credential: Option<CredentialBinding>,
     /// How many disconnects of the cluster were asked for when this gate was made: one asked
@@ -445,6 +469,7 @@ impl RequestGate {
             cluster: target.cluster.clone(),
             server: target.server.clone(),
             pin: None,
+            read: None,
             credential: None,
             disconnects,
         }
@@ -497,6 +522,11 @@ impl RequestGate {
                 .into()
             });
         }
+        // Not the connection the view read the object on: what it showed may be another
+        // cluster's, even where the server is the same.
+        if self.read.as_ref().is_some_and(|read| !pin.is_on_read(read)) {
+            return Err(WriteError::ConnectionChanged);
+        }
         self.pin = Some(pin.clone());
         let presented = credential.present(client.into_client()).await?;
         if let Some(reviewed) = &self.credential {
@@ -519,9 +549,32 @@ impl CoreHandle {
         target: WriteTarget,
         proposal: WriteProposal,
     ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
+        self.review_write_read(target, proposal, None)
+    }
+
+    /// [`Self::review_write`] for an object a view read on `read` ([`ReadPin`]): the review, and
+    /// the write it makes, are refused ([`WriteError::ConnectionChanged`]) before any request
+    /// unless the context is still on that read's definition and server. A read pin grants
+    /// nothing: the gate is asked as for any write.
+    pub fn review_write_on(
+        &self,
+        target: WriteTarget,
+        proposal: WriteProposal,
+        read: &ReadPin,
+    ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
+        self.review_write_read(target, proposal, Some(read.clone()))
+    }
+
+    fn review_write_read(
+        &self,
+        target: WriteTarget,
+        proposal: WriteProposal,
+        read: Option<ReadPin>,
+    ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
         let core = self.clone();
         let task = self.on_runtime(async move {
             let mut gate = RequestGate::new(core.clone(), &target);
+            gate.read = read;
             let kind = kind_of(&core, &target).await?;
             let client = gate.client().await?;
             let live = match read_live(&client, &kind, &target).await {
@@ -575,6 +628,7 @@ impl CoreHandle {
             check_bound(&intent)?;
             let mut gate = RequestGate::new(core.clone(), &intent.target);
             gate.pin = Some(intent.action.pin().clone());
+            gate.read = intent.action.read().cloned();
             gate.credential = Some(intent.action.credential().clone());
             let kind = kind_of(&core, &intent.target).await?;
             execute(&mut gate, &kind, intent, progress).await
@@ -596,6 +650,7 @@ impl CoreHandle {
             };
             let mut gate = RequestGate::new(core.clone(), &intent.target);
             gate.pin = Some(action.pin.clone());
+            gate.read = action.read.clone();
             gate.credential = Some(action.credential.clone());
             let kind = kind_of(&core, &intent.target).await?;
             write_actions::dry_run(
@@ -627,12 +682,14 @@ impl CoreHandle {
         let bound = check_bound(intent);
         let target = intent.target.clone();
         let pin = intent.action.pin().clone();
+        let read = intent.action.read().cloned();
         let credential = intent.action.credential().clone();
         let task = self.on_runtime(async move {
             bound?;
             let mut gate = RequestGate::new(core.clone(), &target);
             gate.disconnects = disconnects;
             gate.pin = Some(pin);
+            gate.read = read;
             gate.credential = Some(credential);
             let kind = kind_of(&core, &target).await?;
             let client = gate.client().await?;
@@ -897,17 +954,20 @@ async fn prepare(
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
-            // The server checks a pause or a node's protection before it is offered: RBAC or a
-            // webhook refusing it shows at review, and nothing is stored.
+            // The server checks a pause, a node's protection or a refresh before it is offered:
+            // RBAC or a webhook refusing it shows at review, and nothing is stored.
             if matches!(
                 change,
-                ResourceChange::Autoscaler { .. } | ResourceChange::Disruption { .. }
+                ResourceChange::Autoscaler { .. }
+                    | ResourceChange::Disruption { .. }
+                    | ResourceChange::RefreshExternalSecret { .. }
             ) {
                 write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
             }
             return Ok(WriteAction::Resource(ReviewedAction {
                 bound: target.clone(),
                 pin: gate.reviewed_pin()?,
+                read: gate.read.clone(),
                 credential: gate.reviewed_credential()?,
                 change,
                 reviewed,
