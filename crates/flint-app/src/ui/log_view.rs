@@ -607,13 +607,8 @@ impl LogView {
         // over instead.
         let change = if let Some(filter) = &mut self.filter {
             filter.evict(new.first_id());
-            match filter.take_edits() {
-                edits if edits.is_empty() => ListChange::Unchanged,
-                edits if log_model::too_many_edits(&edits) => {
-                    ListChange::Reset(filter.rows().len())
-                }
-                edits => ListChange::Edits(edits),
-            }
+            let edits = filter.take_edits();
+            log_model::edits_change(edits, filter.rows().len())
         } else {
             log_model::lines_change(old, new)
         };
