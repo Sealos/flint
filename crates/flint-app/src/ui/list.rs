@@ -1607,7 +1607,7 @@ impl ResourceList {
         let theme = cx.theme();
         let now = unix_now();
         let stale = !self.shown.state.is_current();
-        // Secret rows show only identity columns, as the MCP server does: a printer column
+        // Secret rows show only identity columns: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
         let ready_col = list_model::ready_column(&self.shown_columns)

@@ -1,5 +1,4 @@
-//! Credential redaction for free text: pod logs and event messages served to agents
-//! (ADR-0013). Each value that looks like a credential becomes `[REDACTED:<kind>]`; the text
+//! Credential redaction for free text: log lines and error messages. Each value that looks like a credential becomes `[REDACTED:<kind>]`; the text
 //! around it is kept, so a line still reads as it did.
 //!
 //! Logs can be large, so most text never reaches a regex. One Aho-Corasick pass over the whole

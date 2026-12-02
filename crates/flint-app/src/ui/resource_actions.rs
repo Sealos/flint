@@ -1358,7 +1358,7 @@ fn drain_dialog(target: &WriteTarget) -> DialogText {
 }
 
 /// The two options of the drain dialog, both off until chosen. Each checkbox performs a
-/// registered action from this view's focus, as the AI scope pickers do.
+/// registered action from this view's focus.
 pub(in crate::ui) struct DrainChoices {
     focus: FocusHandle,
     delete_emptydir_data: bool,

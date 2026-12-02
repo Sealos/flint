@@ -6,7 +6,7 @@ use flint_core::LogSubject;
 use gpui_kit::*;
 
 use super::super::view_state::{
-    ActivityTabState, CompareSideState, CompareTabState, DockState, Focus, TabClusterState,
+    CompareSideState, CompareTabState, DockState, Focus, ListingTabState, TabClusterState,
     TabState, TabStatusState,
 };
 use super::{Dock, DockTab, TabKey};
@@ -34,20 +34,17 @@ impl Dock {
                         let (status, text) = view.read(cx).status_state();
                         (status, text, None, None)
                     }
-                    DockTab::Activity(_) | DockTab::Compare(_) | DockTab::Forwards(_) => {
+                    DockTab::Compare(_) | DockTab::Forwards(_) => {
                         (TabStatusState::Watching, "Live".to_owned(), None, None)
                     }
                 };
-                let activity = match &tab.tab {
-                    DockTab::Activity(view) => Some(ActivityTabState {
-                        rows: view.read(cx).rows().iter().map(|r| r.label()).collect(),
-                    }),
-                    // The same list of rows: a forward's target, ports and state.
-                    DockTab::Forwards(view) => Some(ActivityTabState {
+                let listing = match &tab.tab {
+                    // A forward's target, ports and state.
+                    DockTab::Forwards(view) => Some(ListingTabState {
                         rows: view.read(cx).row_labels(),
                     }),
                     // What the list shows: the releases, or why helm could not read them.
-                    DockTab::Helm(view) => Some(ActivityTabState {
+                    DockTab::Helm(view) => Some(ListingTabState {
                         rows: view.read(cx).row_labels(),
                     }),
                     _ => None,
@@ -103,7 +100,7 @@ impl Dock {
                     status_text,
                     logs,
                     shell,
-                    activity,
+                    listing,
                     compare,
                     helm,
                 }
@@ -127,10 +124,7 @@ impl Dock {
         let in_tab = self.tabs.iter().find_map(|tab| match &tab.tab {
             DockTab::Logs(view) => view.read(cx).focus_in(window, cx),
             DockTab::Shell(view) => view.read(cx).focus_in(window, cx),
-            DockTab::Activity(_)
-            | DockTab::Compare(_)
-            | DockTab::Forwards(_)
-            | DockTab::Helm(_) => None,
+            DockTab::Compare(_) | DockTab::Forwards(_) | DockTab::Helm(_) => None,
         });
         Some(in_tab.unwrap_or(Focus::Dock))
     }
@@ -145,7 +139,6 @@ pub fn tab_kind(key: &TabKey) -> &'static str {
             LogSubject::Workload(_) => "workload_logs",
         },
         TabKey::Shell(_) => "shell",
-        TabKey::Activity(_) => "agent_activity",
         TabKey::Compare(..) => "compare",
         TabKey::Forwards(_) => "port_forwards",
         TabKey::Helm(_) => "helm_releases",

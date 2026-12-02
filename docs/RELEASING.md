@@ -30,21 +30,18 @@ Open the release on [GitHub Releases](https://github.com/Sealos/flint/releases),
 - [ ] It is marked **Latest**, and [/releases/latest](https://github.com/Sealos/flint/releases/latest) opens it. The
   `publish` job only marks a release Latest when no newer one is out, so an older release re-published later is
   correctly not Latest.
-- [ ] It has 24 files, six binaries, six CycloneDX SBOMs and a `.sha256` checksum for each, besides GitHub's two
+- [ ] It has 16 files, four binaries, four CycloneDX SBOMs and a `.sha256` checksum for each, besides GitHub's two
   Source code archives:
   - `flint-vX.Y.Z-macos-universal.dmg` and `.dmg.sha256`
   - `flint-vX.Y.Z-macos-universal.tar.gz` and `.tar.gz.sha256`
   - `flint-vX.Y.Z-linux-x86_64.AppImage` and `.AppImage.sha256`
   - `flint-vX.Y.Z-linux-aarch64.AppImage` and `.AppImage.sha256`
-  - `flint-mcp-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` and `.tar.gz.sha256`
-  - `flint-mcp-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` and `.tar.gz.sha256`
   - `flint-vX.Y.Z-macos-aarch64.cdx.json` and `flint-vX.Y.Z-macos-x86_64.cdx.json`, one per slice of the universal
     binary in the DMG and tarball, each with `.cdx.json.sha256`
   - `flint-vX.Y.Z-linux-x86_64.cdx.json` and `flint-vX.Y.Z-linux-aarch64.cdx.json`, each with `.cdx.json.sha256`
-  - `flint-mcp-vX.Y.Z-x86_64-unknown-linux-musl.cdx.json` and
-    `flint-mcp-vX.Y.Z-aarch64-unknown-linux-musl.cdx.json`, each with `.cdx.json.sha256`
 
-  v0.2.0 and earlier have no DMG. v0.2.1 and earlier have no `flint-mcp` archives. v0.3.1 and earlier have no SBOMs.
+  v0.2.0 and earlier have no DMG. v0.3.1 and earlier have no SBOMs. Older releases from v0.2.2 on also carry two
+  static Linux server archives and their SBOMs, 24 files in all.
 - [ ] The notes list the changes from `CHANGELOG.md`.
 - [ ] The checksums match. In an empty directory:
 
@@ -64,7 +61,7 @@ Open the release on [GitHub Releases](https://github.com/Sealos/flint/releases),
   It succeeds only if the file's digest was attested by a workflow run in `Sealos/flint`. To also pin the workflow,
   add `--signer-workflow Sealos/flint/.github/workflows/release-please.yml`. v0.4.0 and earlier have no build provenance, so `gh attestation verify` with its default predicate fails on them.
 
-The `publish` job already checks that all 24 files (the twelve binaries and SBOMs, each with its `.sha256`) are on the draft, non-empty and matching their checksums, and
+The `publish` job already checks that all 16 files (the eight binaries and SBOMs, each with its `.sha256`) are on the draft, non-empty and matching their checksums, and
 that the release ends up published (and Latest when it should be). This step confirms what someone downloading it
 sees.
 
