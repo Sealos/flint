@@ -8,8 +8,8 @@
 //!   shell opens in a pod of that list, never in one listed before.
 //!
 //! Automatic relists after workload changes or retries of failed lists back off from
-//! [`RELIST_DELAY`] to [`RELIST_MAX_DELAY`]. A new selection or a successful list that ran
-//! without a workload change starts the schedule over.
+//! [`RELIST_DELAY`] to [`RELIST_MAX_DELAY`]. A new selection, or a list from a menu or Shell
+//! that ran without a workload change, starts the schedule over.
 //!
 //! One list runs at a time: asking while one runs joins it, and a current list asked for while
 //! a cached one runs starts when that one ends. Dropping the view drops the request, which
@@ -48,12 +48,16 @@ const RELIST_MAX_DELAY: Duration = Duration::from_secs(30);
 /// Tracks the delay for the next automatic pod relist.
 pub(super) struct RelistBackoff {
     delay: Duration,
+    /// A relist from the timer is running or just ran: a quiet list of its own does not reset
+    /// the schedule, as a workload that keeps changing gives a quiet list between changes.
+    from_timer: bool,
 }
 
 impl Default for RelistBackoff {
     fn default() -> Self {
         Self {
             delay: RELIST_DELAY,
+            from_timer: false,
         }
     }
 }
@@ -141,6 +145,7 @@ impl DetailView {
             timer.await;
             let _ = this.update(cx, |view, cx| {
                 view._relist = None;
+                view.relist_backoff.from_timer = true;
                 view.ensure_pods_listed(cx);
             });
         }));
@@ -225,10 +230,13 @@ impl DetailView {
         self.pods_stale = changed || matches!(self.pods, Pods::Failed(_));
         if changed {
             self.relist_soon(cx);
-        } else if !self.pods_stale {
-            // A menu or Shell may have refreshed the list before the timer fired.
+        } else if !self.pods_stale && !self.relist_backoff.from_timer {
+            // A menu or Shell refreshed the list, with no change since: nothing is waiting.
             self.relist_backoff.reset();
             self._relist = None;
+        }
+        if started.is_some() {
+            self.relist_backoff.from_timer = false;
         }
         if freshness == Freshness::Current {
             self.run_pending_listed(cx);
