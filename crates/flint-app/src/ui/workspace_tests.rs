@@ -1747,6 +1747,29 @@ async fn opening_a_kind_reveals_the_main_area_from_a_maximized_dock(cx: &mut Tes
     assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
 }
 
+// covers UP-158: Go Back and Home give the main area back from a maximized dock, as opening a
+// kind does.
+#[gpui_kit::test]
+async fn going_back_and_home_reveal_the_main_area_from_a_maximized_dock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "services"}))
+        .unwrap();
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    t.dispatch(cx, "workspace::GoBack", Value::Null).unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    assert!(t.workspace.read_with(cx, |ws, _| ws.home.open));
+}
+
 // covers UP-158: the View menu's pane items say what they do now, the navigation one works with
 // no cluster open, and a hidden navigation leaves a way back on screen.
 #[gpui_kit::test]

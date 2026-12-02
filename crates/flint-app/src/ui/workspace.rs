@@ -2674,10 +2674,14 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("dock-pane")
-            .h(px(self.dock_height(window_height)))
-            .flex_none()
             .w_full()
             .relative()
+            // Maximized, it takes what the strips above it leave, so its bottom stays in the
+            // window; otherwise it has the height it was given.
+            .when(self.dock_maximized, |el| el.flex_1().min_h_0())
+            .when(!self.dock_maximized, |el| {
+                el.h(px(self.dock_height(window_height))).flex_none()
+            })
             .child(self.dock.clone())
             .when(self.dock_maximized && under_traffic_lights, |el| {
                 el.pt(px(HEADER_HEIGHT))

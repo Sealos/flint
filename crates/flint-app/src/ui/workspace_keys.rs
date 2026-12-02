@@ -221,8 +221,8 @@ impl Workspace {
         };
         let next = (at as isize + step).clamp(0, model.clusters.len() as isize - 1) as usize;
         self.sidebar_cursor = Some(model.clusters[next].info.name.clone());
-        // Into view, on the next layout: the rows follow the settings error card, if shown.
-        let before = usize::from(!self.panes.clusters_collapsed && model.settings_error.is_some());
+        // Into view, on the next layout: the rows follow the settings error, collapsed or not.
+        let before = usize::from(model.settings_error.is_some());
         self.sidebar_scroll.scroll_to_item(before + next);
         cx.notify();
     }
@@ -466,6 +466,8 @@ impl Workspace {
             if let Some(leaving) = leaving {
                 self.history.push_leaving(forward, leaving, here_filter);
             }
+            // The place stepped to must be seen: it gives the main area back from a maximized dock.
+            self.dock_maximized = false;
             if place.is_overview() {
                 self.show_overview(false, window, cx);
                 return;
