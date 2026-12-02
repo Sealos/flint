@@ -8,9 +8,9 @@ use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, CollapseSection, ExpandSection, OnView, OpenClusterOverview,
-    OpenSelectedKind, SelectNextKind, SelectPreviousKind, ToggleNavSection,
+    OpenExternalSecrets, OpenSelectedKind, SelectNextKind, SelectPreviousKind, ToggleNavSection,
 };
-use super::{NavEvent, NavPanel, NavRow};
+use super::{CONFIG_AND_STORAGE, NavEvent, NavPanel, NavRow};
 
 impl NavPanel {
     /// The navigation actions that work from anywhere in the window, and their handlers, for
@@ -18,6 +18,7 @@ impl NavPanel {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ToggleNavSection>(Self::toggle_section)
             .bind::<OpenClusterOverview>(|_, _, _, cx| cx.emit(NavEvent::OpenOverview))
+            .bind::<OpenExternalSecrets>(|_, _, _, cx| cx.emit(NavEvent::OpenExternalSecrets))
     }
 
     /// The keyboard cursor's actions: only while the navigation has focus, so they are bound
@@ -55,6 +56,7 @@ impl NavPanel {
         match self.cursor() {
             Some(NavRow::Kind(kind)) => cx.emit(NavEvent::Open(kind)),
             Some(NavRow::Section(title)) => self.set_collapsed(&title, None, cx),
+            Some(NavRow::ExternalSecrets) => cx.emit(NavEvent::OpenExternalSecrets),
             Some(NavRow::More(key)) => self.toggle_more(&key, cx),
             None => {}
         }
@@ -76,6 +78,7 @@ impl NavPanel {
                 Some(section) => section.title.clone(),
                 None => return,
             },
+            Some(NavRow::ExternalSecrets) => CONFIG_AND_STORAGE.to_owned(),
             Some(NavRow::More(key)) if key != EMPTY_GROUPS_KEY => key,
             _ => return,
         };
@@ -189,6 +192,24 @@ impl NavPanel {
             return;
         }
         self.set_collapsed(&action.section, None, cx);
+    }
+
+    /// Opens the section titled `title`, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn open_section_for_tests(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.set_collapsed(title, Some(false), cx);
+    }
+
+    /// Puts the keyboard cursor on `row`, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn put_cursor_on_for_tests(&mut self, row: NavRow) {
+        self.cursor = Some(row);
+    }
+
+    /// Enter on the cursor's row, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn press_enter_for_tests(&mut self, cx: &mut Context<Self>) {
+        self.open_cursor(cx);
     }
 
     /// Whether the section titled `title` is collapsed, for tests.

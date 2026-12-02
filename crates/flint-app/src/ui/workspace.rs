@@ -44,6 +44,7 @@ use super::detail::{
 };
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
 use super::dock_model::{LiveBadge, LiveSessions, TabCluster, confirmed_servers};
+use super::external_secrets::ExternalSecretsView;
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
@@ -55,10 +56,10 @@ use super::palette::CommandPalette;
 use super::registry::{
     self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
-    LockCluster, OnView, OpenClusterOverview, OpenObject, OpenView, RenameCluster, RetryConnection,
-    SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces, ShowHelmReleases,
-    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
-    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    LockCluster, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView,
+    RenameCluster, RetryConnection, SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces,
+    ShowHelmReleases, ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster,
+    UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -313,6 +314,8 @@ pub struct Workspace {
     detail: Option<Entity<DetailView>>,
     /// The active cluster's overview, in place of a list.
     dashboard: Option<(Entity<DashboardView>, Subscription)>,
+    /// The active cluster's External Secrets screen, in place of a list.
+    external_secrets: Option<Entity<ExternalSecretsView>>,
     /// The sidebar's choice of clusters, saved sets and the running set's combined list.
     sets: sets::ClusterSets,
     /// The Settings view and its draft, which outlives leaving it.
@@ -449,6 +452,7 @@ impl Workspace {
                 this.open_view(&open, window, cx);
             }
             NavEvent::OpenOverview => this.open_overview(window, cx),
+            NavEvent::OpenExternalSecrets => this.open_external_secrets(window, cx),
             NavEvent::MoreToggled { cluster, expanded } => {
                 let save = this.ui_state.set_nav_more(cluster, expanded.clone());
                 this.persist(save, cx);
@@ -551,7 +555,8 @@ impl Workspace {
         let on_focus_lost =
             cx.on_focus_lost(window, |this, window, cx| this.recover_focus(window, cx));
         let guards = Self::settings_guards(Self::set_guards(Self::guards(cx.entity().downgrade())))
-            .when::<OpenClusterOverview>(|ws, _| ws.cluster.is_some() || ws.sets.is_open());
+            .when::<OpenClusterOverview>(|ws, _| ws.cluster.is_some() || ws.sets.is_open())
+            .when::<OpenExternalSecrets>(|ws, cx| ws.can_open_external_secrets(cx));
         registry::install(focus.clone(), guards, cx);
         let cluster_sets = sets::ClusterSets::new(window, cx);
         // The window's close button asks first while a session would end, as Close Window does.
@@ -570,6 +575,7 @@ impl Workspace {
             problem_feed: Default::default(),
             detail: None,
             dashboard: None,
+            external_secrets: None,
             sets: cluster_sets,
             settings_page: super::settings_view::SettingsPage::new(cx),
             home: Default::default(),
@@ -1453,13 +1459,23 @@ impl Workspace {
         if self.finish_cross_cluster_problem(moved, window, cx) {
             return;
         }
+        let connected = self
+            .model
+            .read(cx)
+            .active_cluster()
+            .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
+        self.follow_external_secrets(discovered.discovery.as_deref(), connected, window, cx);
         let (Some(cluster), Some(discovery)) = (active, discovered.discovery) else {
             if discovered.error.is_some() {
                 self.open_overview_without_discovery(window, cx);
             }
             return;
         };
-        if self.list.is_some() || self.dashboard.is_some() || self.sets.is_open() {
+        if self.list.is_some()
+            || self.dashboard.is_some()
+            || self.external_secrets.is_some()
+            || self.sets.is_open()
+        {
             return;
         }
         let entries = || {
@@ -1518,7 +1534,12 @@ impl Workspace {
                 .cluster
                 .as_deref()
                 .is_some_and(|cluster| self.ui_state.last_view(cluster).is_some());
-        if !pending && self.list.is_none() && self.dashboard.is_none() && !self.sets.is_open() {
+        if !pending
+            && self.list.is_none()
+            && self.dashboard.is_none()
+            && self.external_secrets.is_none()
+            && !self.sets.is_open()
+        {
             self.open_default_overview(window, cx);
         }
     }
@@ -1562,6 +1583,7 @@ impl Workspace {
         if self.dashboard.take().is_some() {
             self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
         }
+        self.close_external_secrets(cx);
     }
 
     #[cfg(test)]
@@ -3564,7 +3586,16 @@ impl Workspace {
                     theme,
                 )
             });
+        let external_secrets = self
+            .external_secrets
+            .as_ref()
+            .filter(|_| !connection_stopped(&cluster.state));
         let content: AnyElement = match (&self.list, &cluster.state) {
+            _ if external_secrets.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .children(external_secrets.cloned())
+                .into_any_element(),
             _ if dashboard.is_some() => div()
                 .flex_1()
                 .min_h_0()
@@ -4757,6 +4788,7 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        self.external_secrets_follow_main(cx);
         self.follow_threshold_rows(cx);
         self.close_orphaned_threshold_entry(window, cx);
         self.sync_settings_fields(window, cx);
@@ -4991,6 +5023,9 @@ mod actions;
 
 #[path = "workspace_disconnect.rs"]
 mod disconnect;
+
+#[path = "workspace_external_secrets.rs"]
+mod external_secrets_entry;
 
 #[path = "workspace_forwards.rs"]
 mod forwards;

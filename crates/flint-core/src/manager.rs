@@ -19,7 +19,7 @@ use crate::credential::{CredentialSource, WriteCredential};
 use crate::discovery::ClusterDiscovery;
 use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
-    Event, ReadPin, Request, SlotBinding,
+    Event, PinnedReadError, ReadPin, Request, SlotBinding,
 };
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
@@ -1070,20 +1070,6 @@ impl ClusterManager {
             Request::Client { cluster, reply } => {
                 let _ = reply.send(self.client(&cluster));
             }
-            Request::PinnedClient {
-                cluster,
-                pin,
-                reply,
-            } => {
-                // In one step with taking the client, which a paused cluster doesn't give.
-                let client = match self.read_pin_changed(&cluster, &pin) {
-                    Some(why) => Err(why),
-                    None => self
-                        .client(&cluster)
-                        .ok_or_else(|| format!("\"{cluster}\" is not connected")),
-                };
-                let _ = reply.send(client);
-            }
             Request::WriteClient {
                 cluster,
                 server,
@@ -1260,6 +1246,24 @@ impl ClusterManager {
                         }
                     }
                 });
+            }
+            Request::PinnedClient {
+                cluster,
+                pin,
+                reply,
+            } => {
+                let result = if self.cluster(&cluster).is_none()
+                    || self.read_pin_changed(&cluster, &pin).is_some()
+                {
+                    Err(PinnedReadError::Changed)
+                } else if self.paused(&cluster) {
+                    Err(PinnedReadError::Paused)
+                } else {
+                    self.client(&cluster).ok_or_else(|| {
+                        PinnedReadError::Failed(format!("\"{cluster}\" is not connected"))
+                    })
+                };
+                let _ = reply.send(result);
             }
             Request::FetchPinnedObject {
                 cluster,

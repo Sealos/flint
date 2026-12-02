@@ -3,7 +3,10 @@
 use flint_core::settings::EMPTY_GROUPS_KEY;
 
 use super::super::view_state::{NavEntryState, NavSectionState, NavState, error_text};
-use super::{FoldedSection, Marker, NavPanel, NavRow};
+use super::{
+    CONFIG_AND_STORAGE, EXTERNAL_SECRETS_ID, EXTERNAL_SECRETS_LABEL, FoldedSection, Marker,
+    NavPanel, NavRow,
+};
 
 impl NavPanel {
     /// The sections, and the entries of the open ones. `None` with no cluster active.
@@ -56,33 +59,54 @@ impl NavPanel {
                 NavSectionState {
                     title: section.title.clone(),
                     collapsed: is_collapsed,
-                    count: folded.count,
+                    count: folded.count
+                        + usize::from(
+                            section.title == CONFIG_AND_STORAGE && self.has_external_secrets(),
+                        ),
                     more,
                     more_expanded,
                     cursor: cursor == Some(NavRow::Section(section.title.clone())),
                     entries: if is_collapsed {
                         Vec::new()
                     } else {
+                        let external = (section.title == CONFIG_AND_STORAGE
+                            && self.has_external_secrets())
+                        .then(|| NavEntryState {
+                            kind: EXTERNAL_SECRETS_ID.to_owned(),
+                            label: EXTERNAL_SECRETS_LABEL.to_owned(),
+                            selected: self.external_secrets_open,
+                            cursor: cursor == Some(NavRow::ExternalSecrets),
+                            marker: None,
+                            badge: None,
+                            problems: None,
+                        });
+                        let kind = |entry: &flint_core::NavEntry| NavEntryState {
+                            kind: entry.id.to_string(),
+                            label: entry.label.clone(),
+                            selected: self.selected.as_ref() == Some(&entry.id),
+                            cursor: cursor == Some(NavRow::Kind(entry.id.clone())),
+                            marker: self.entry_marker(&entry.id).map(marker_name),
+                            badge: self
+                                .set
+                                .as_ref()
+                                .and_then(|set| set.coverage(&entry.id))
+                                .and_then(|coverage| coverage.badge()),
+                            problems: self.problems.get(&entry.id).map(|badge| badge.text.clone()),
+                        };
+                        // In the order the navigation draws them: the entry follows the kinds
+                        // shown, before the folded ones.
                         folded
                             .shown
                             .into_iter()
-                            .chain(folded.hidden.into_iter().filter(|_| more_expanded))
-                            .map(|entry| NavEntryState {
-                                kind: entry.id.to_string(),
-                                label: entry.label.clone(),
-                                selected: self.selected.as_ref() == Some(&entry.id),
-                                cursor: cursor == Some(NavRow::Kind(entry.id.clone())),
-                                marker: self.entry_marker(&entry.id).map(marker_name),
-                                badge: self
-                                    .set
-                                    .as_ref()
-                                    .and_then(|set| set.coverage(&entry.id))
-                                    .and_then(|coverage| coverage.badge()),
-                                problems: self
-                                    .problems
-                                    .get(&entry.id)
-                                    .map(|badge| badge.text.clone()),
-                            })
+                            .map(kind)
+                            .chain(external)
+                            .chain(
+                                folded
+                                    .hidden
+                                    .into_iter()
+                                    .filter(|_| more_expanded)
+                                    .map(kind),
+                            )
                             .collect()
                     },
                 }

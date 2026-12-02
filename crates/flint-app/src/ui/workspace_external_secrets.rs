@@ -1,0 +1,146 @@
+//! Hosts the External Secrets screen (#941, ADR-0023): opens it from the navigation on clusters
+//! that serve the operator's kinds, pinned to the definition it opens on, keeps it in step with
+//! the connection, discovery and what the main area shows, and closes it when the cluster stops
+//! serving the kinds.
+
+// module-tests: external_secrets_tests.rs
+
+use flint_core::external_secrets::{self, Detection, EsoKinds};
+use flint_core::{ClusterDiscovery, ConnectionState};
+use gpui_kit::*;
+
+use super::super::external_secrets::ExternalSecretsView;
+use super::super::focus::release_unfocused_input;
+use super::Workspace;
+use super::keys::Place;
+
+impl Workspace {
+    /// The kinds the active cluster serves, when discovery says it serves any.
+    fn external_secrets_kinds(&self, cx: &App) -> Option<EsoKinds> {
+        let model = self.model.read(cx);
+        let cluster = model.active.as_ref()?;
+        let discovery = model.discovered(cluster)?.discovery.as_ref()?;
+        match external_secrets::detect(discovery) {
+            Detection::Served(kinds) => Some(kinds),
+            Detection::NotServed | Detection::Unknown => None,
+        }
+    }
+
+    /// Whether the External Secrets screen can open: a cluster serving the kinds is active, and
+    /// no set is.
+    pub(in crate::ui) fn can_open_external_secrets(&self, cx: &App) -> bool {
+        self.cluster.is_some() && !self.sets.is_open() && self.external_secrets_kinds(cx).is_some()
+    }
+
+    /// The navigation's External Secrets entry. Go Back returns to what was shown before.
+    pub(in crate::ui) fn open_external_secrets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_external_secrets(true, window, cx);
+    }
+
+    /// Shows the screen; `remember` puts the place shown before on Go Back's history (Go Back
+    /// and Go Forward keep the history themselves).
+    pub(in crate::ui) fn show_external_secrets(
+        &mut self,
+        remember: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_external_secrets(cx) {
+            return;
+        }
+        let (Some(cluster), Some(kinds)) = (self.cluster.clone(), self.external_secrets_kinds(cx))
+        else {
+            return;
+        };
+        // Even over Home: it comes to the front.
+        self.leave_home();
+        if let Some(view) = &self.external_secrets {
+            let focus = view.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            ws.show_external_secrets(remember, window, cx)
+        }) {
+            return;
+        }
+        let model = self.model.read(cx);
+        let Some(active) = model.active_cluster() else {
+            return;
+        };
+        // Every read stays on the definition the screen opens on.
+        let pin = active.read_pin();
+        let connected = matches!(active.state, ConnectionState::Connected(_));
+        let core = model.core().clone();
+        self.navigated(cx);
+        if remember {
+            self.remember_place(&Place::external_secrets(), cx);
+        }
+        self.close_list(cx);
+        let view = cx.new(|cx| ExternalSecretsView::new(core, cluster, pin, kinds, connected, cx));
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        release_unfocused_input(window, cx);
+        self.external_secrets = Some(view);
+        self.nav
+            .update(cx, |nav, cx| nav.set_external_secrets_open(true, cx));
+        cx.notify();
+    }
+
+    /// Closes the screen, when it is open.
+    pub(in crate::ui) fn close_external_secrets(&mut self, cx: &mut Context<Self>) {
+        if self.external_secrets.take().is_some() {
+            self.nav
+                .update(cx, |nav, cx| nav.set_external_secrets_open(false, cx));
+        }
+    }
+
+    /// Keeps the open screen in step with the connection and with what the cluster serves: it
+    /// reads the kinds at the versions discovery serves now, and closes, on to the overview,
+    /// once discovery says the kinds are gone. A discovery that cannot vouch for the operator's
+    /// group says nothing yet, so the screen stays as it is.
+    pub(in crate::ui) fn follow_external_secrets(
+        &mut self,
+        discovery: Option<&ClusterDiscovery>,
+        connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.external_secrets.clone() else {
+            return;
+        };
+        let detected = discovery.map(external_secrets::detect);
+        if matches!(detected, Some(Detection::NotServed)) {
+            self.close_external_secrets(cx);
+            self.open_default_overview(window, cx);
+            return;
+        }
+        view.update(cx, |view, cx| {
+            if let Some(Detection::Served(kinds)) = detected {
+                view.set_kinds(kinds);
+            }
+            view.set_connected(connected, cx);
+        });
+    }
+
+    /// Tells the open screen whether the main area shows it, so it reads only while it does.
+    /// Called as the workspace draws.
+    pub(in crate::ui) fn external_secrets_follow_main(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.external_secrets.clone() else {
+            return;
+        };
+        let shown = !self.home_shown(cx) && !self.sets.is_open() && !self.settings_page.open;
+        view.update(cx, |view, cx| view.set_shown(shown, cx));
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    pub(in crate::ui) fn external_secrets_view(&self) -> Option<Entity<ExternalSecretsView>> {
+        self.external_secrets.clone()
+    }
+}

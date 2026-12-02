@@ -201,6 +201,10 @@ impl Workspace {
                 .dashboard
                 .as_ref()
                 .map(|(view, _)| view.read(cx).view_state()),
+            external_secrets: self
+                .external_secrets
+                .as_ref()
+                .map(|view| view.read(cx).view_state()),
             dock,
             menu,
             palette: self.palette.as_ref().map(|(p, _)| p.read(cx).view_state()),

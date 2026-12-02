@@ -103,6 +103,8 @@ actions!(
     [
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        /// Open the active cluster's External Secrets screen.
+        OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
         OpenHome,
         /// Collapse the cluster sidebar to its status markers or expand it.
@@ -3380,6 +3382,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<OpenClusterOverview>(
             "Open Cluster Overview",
             "Show what needs attention on the active cluster.",
+        )
+        .of(C::View, S::Navigation),
+        Spec::unit::<OpenExternalSecrets>(
+            "Open External Secrets",
+            "Show the External Secrets operator's failing resources and stores on the active cluster, when it serves them.",
         )
         .of(C::View, S::Navigation),
         Spec::with_args::<super::dashboard::OpenProblemList>(
