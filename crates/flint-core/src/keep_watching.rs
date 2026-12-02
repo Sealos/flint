@@ -771,6 +771,10 @@ pub struct KeepWatchView {
     /// The route it is kept watching for, with its proxy ([`WatchedCluster::server`]): the
     /// session's choice's when one is on, else the saved entry's. `None` while it is not kept.
     pub route: Option<String>,
+    /// The route a connection to it takes now, with its proxy, kept or not. A choice for the
+    /// session sends it back ([`SessionKeepWatching`]), so one sent before a proxy change and
+    /// handled after it is refused.
+    pub grant_route: Option<String>,
 }
 
 /// What an approval of the background sign-in toggle is for (#962), named when its offer is asked
@@ -789,12 +793,13 @@ pub enum ApprovalOrigin {
 /// A keep-watching choice for the running session only (#962), over the saved one. It is never
 /// written, so `flint mcp` and the next launch see only the saved choice. Turning it on lets no
 /// exec plugin run: that takes the background sign-in toggle, as for the saved choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionKeepWatching {
-    /// On until the app quits, over the [`KeepWatchView::definition`] it was asked on.
-    On { definition: u64 },
-    /// Off until the app quits.
-    Off,
+    /// On until the app quits, over the [`KeepWatchView::definition`] and
+    /// [`KeepWatchView::grant_route`] it was asked on.
+    On { definition: u64, route: String },
+    /// Off until the app quits, for the [`KeepWatchView::grant_route`] it was asked on.
+    Off { route: Option<String> },
     /// Drops the session's choice: the saved one applies again.
     UseSaved,
 }

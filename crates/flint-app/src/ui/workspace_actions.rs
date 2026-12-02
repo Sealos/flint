@@ -1551,21 +1551,21 @@ impl Workspace {
         }
     }
 
-    /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving.
+    /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving,
+    /// for the definition and route its view shows: the core refuses it if either changed since.
     /// Turning it on lets no sign-in command run: that takes its background sign-in toggle.
     fn keep_watching_for_session(&mut self, cluster: &str, on: bool, cx: &mut Context<Self>) {
+        let Some(view) = self.model.read(cx).keep_watching(cluster) else {
+            return;
+        };
+        let route = view.grant_route.clone();
         let choice = if on {
-            let Some(definition) = self
-                .model
-                .read(cx)
-                .keep_watching(cluster)
-                .and_then(|view| view.definition)
-            else {
+            let (Some(definition), Some(route)) = (view.definition, route) else {
                 return;
             };
-            SessionKeepWatching::On { definition }
+            SessionKeepWatching::On { definition, route }
         } else {
-            SessionKeepWatching::Off
+            SessionKeepWatching::Off { route }
         };
         let cluster = cluster.to_owned();
         self.model

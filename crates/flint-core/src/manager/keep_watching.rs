@@ -69,6 +69,12 @@ pub(super) struct SettingsConsent {
     paths: Vec<PathBuf>,
 }
 
+/// Why a choice for the session is refused: the context's route changed since it was asked on,
+/// such as by a proxy change.
+fn route_changed(id: &str) -> String {
+    format!("\"{id}\" now connects through another route. Check it and try again.")
+}
+
 /// Why a Settings row's background sign-in switch no longer counts.
 fn sign_in_again(id: &str) -> String {
     format!("\"{id}\" changed. Turn its background sign-in on again, then save.")
@@ -104,6 +110,11 @@ struct LiveGrants {
     session_on: HashSet<ClusterId>,
     /// Of those, the ones without a saved entry: using the saved choice again turns them off.
     session_only: HashSet<ClusterId>,
+    /// How many choices for the session of each cluster are sent and not yet handled.
+    session_queued: HashMap<ClusterId, u64>,
+    /// Clusters whose saved choice was turned off while a choice for the session was queued:
+    /// whether their port-forwards end is decided once it is handled.
+    forwards_undecided: HashSet<ClusterId>,
 }
 
 /// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
@@ -200,13 +211,44 @@ impl KeptGrants {
 
     /// The saved choice of `id` turned off, before it is queued: its sign-in ends now. Its
     /// port-forwards end too, unless a choice for the session keeps it watching (#962): they
-    /// survive as for a cluster kept watching.
+    /// survive as for a cluster kept watching. While a choice for the session sent before is
+    /// still queued, that is decided once it is handled
+    /// ([`ClusterManager::set_session_keep_watching`]), so one that turns it on keeps them.
     pub(crate) fn saved_off(&self, forwards: &super::ForwardSignals, id: &str) {
-        let kept = self.live().session_on.contains(id);
         self.revoke(id);
-        if !kept {
+        let ends = {
+            let mut live = self.live();
+            if live.session_queued.contains_key(id) {
+                live.forwards_undecided.insert(id.to_owned());
+                false
+            } else {
+                !live.session_on.contains(id)
+            }
+        };
+        if ends {
             forwards.end_cluster(id);
         }
+    }
+
+    /// A choice for the session of `id` is sent, before it is queued.
+    pub(crate) fn session_sent(&self, id: &str) {
+        *self.live().session_queued.entry(id.to_owned()).or_default() += 1;
+    }
+
+    /// A choice for the session of `id` was handled, and shared ([`Self::set_session_choices`]).
+    /// Whether a saved Off sent while it was queued waits for its port-forwards to be decided,
+    /// now that none is left queued.
+    fn session_applied(&self, id: &str) -> bool {
+        let mut live = self.live();
+        let Some(queued) = live.session_queued.get_mut(id) else {
+            return false;
+        };
+        *queued = queued.saturating_sub(1);
+        if *queued > 0 {
+            return false;
+        }
+        live.session_queued.remove(id);
+        live.forwards_undecided.remove(id)
     }
 
     /// How many times `id`'s grant was ended so far.
@@ -1745,13 +1787,28 @@ impl ClusterManager {
         kept
     }
 
-    /// Sets `id`'s keep watching for the running session only, or drops that choice. Nothing is
-    /// written. Turning it on is checked as the saved toggle is, over the definition `On` was
-    /// asked on, and lets no exec plugin run: that takes the background sign-in toggle.
+    /// Sets `id`'s keep watching for the running session only, or drops that choice, as a
+    /// command sent through the handle ([`KeptGrants::session_sent`]). Nothing is written.
+    /// Turning it on is checked as the saved toggle is, over the definition and route `On` was
+    /// asked on, and lets no exec plugin run: that takes the background sign-in toggle. Once no
+    /// other choice for the session is queued for `id`, a saved Off sent meanwhile ends its
+    /// port-forwards unless the session keeps it watching ([`KeptGrants::saved_off`]).
     pub(super) fn set_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
+        self.apply_session_keep_watching(id.clone(), choice);
+        if self.keep.grants.session_applied(&id) && !self.kept_by_choice(&id) {
+            self.forward_signals().end_cluster(&id);
+        }
+    }
+
+    fn apply_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
         match choice {
-            SessionKeepWatching::On { definition } => {
+            SessionKeepWatching::On { definition, route } => {
                 match self.watch_entry(&id, definition, false) {
+                    // Sent before a proxy change and handled after it: not the route it was
+                    // asked on.
+                    Ok(entry) if entry.server != route => {
+                        self.emit(Event::Error(route_changed(&id)));
+                    }
                     Ok(entry) => {
                         self.keep_watching_acted_on(&id);
                         self.keep.voided.remove(&id);
@@ -1762,9 +1819,13 @@ impl ClusterManager {
                     Err(why) => self.emit(Event::Error(why)),
                 }
             }
-            SessionKeepWatching::Off => {
-                let route = self.cluster(&id).and_then(|slot| slot.info.grant_server());
+            SessionKeepWatching::Off { route } => {
+                // Its grant was ended when it was sent, whatever the route now.
                 self.keep.grants_revoke(&id);
+                if self.cluster(&id).and_then(|slot| slot.info.grant_server()) != route {
+                    self.emit(Event::Error(route_changed(&id)));
+                    return;
+                }
                 self.end_kept_now(&id);
                 self.keep.session.insert(id, SessionChoice::Off(route));
             }
@@ -2189,6 +2250,7 @@ impl ClusterManager {
                         .map(|choice| matches!(choice, SessionChoice::On(_))),
                     saved: self.settings.watched_cluster(&id).is_some(),
                     route: self.kept_route(&id).map(str::to_owned),
+                    grant_route: slot.info.grant_server(),
                 };
                 (id, view)
             })

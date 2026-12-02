@@ -2085,7 +2085,7 @@ impl CoreHandle {
             | Command::DisconnectCluster(cluster)
             | Command::SetSessionKeepWatching {
                 cluster,
-                choice: crate::keep_watching::SessionKeepWatching::Off,
+                choice: crate::keep_watching::SessionKeepWatching::Off { .. },
             } => Some(cluster.clone()),
             // The saved choice off ends the sign-in at once; port-forwards of a cluster the
             // session keeps watching go on (#962).
@@ -2110,6 +2110,10 @@ impl CoreHandle {
         }
         if let Command::DisconnectCluster(cluster) = &command {
             self.disconnects.bump(cluster);
+        }
+        // A saved Off sent after it, before it is handled, leaves the port-forwards to it.
+        if let Command::SetSessionKeepWatching { cluster, .. } = &command {
+            self.kept.session_sent(cluster);
         }
         if self.commands.push(command).is_err() {
             tracing::warn!("core is not running; command dropped");
@@ -2648,7 +2652,7 @@ mod tests {
         assert!(!sent(use_saved(), false), "saved on too, it stays watched");
         let off = Command::SetSessionKeepWatching {
             cluster: "dev".into(),
-            choice: SessionKeepWatching::Off,
+            choice: SessionKeepWatching::Off { route: None },
         };
         assert!(sent(off, false), "off for the session");
         let saved_off = Command::SetKeepWatching {
