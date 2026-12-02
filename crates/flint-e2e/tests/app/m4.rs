@@ -251,21 +251,8 @@ fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> 
         }
     }
     let state = app.state()?;
-    let actions = app.actions()?;
-    let dashboard_actions: Vec<_> = actions
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| {
-            a["name"]
-                .as_str()
-                .is_some_and(|n| n.starts_with("dashboard::"))
-        })
-        .collect();
     anyhow::bail!(
-        "{action} {args} did not open {kind}: {last}; focus {}, dashboard {}, list {}, {dashboard_actions:?}",
-        state["focus"],
-        state["dashboard"],
+        "{action} {args} did not open {kind}: {last}; the list is {}",
         state["list"]
     )
 }
@@ -313,7 +300,7 @@ fn up_65_the_short_workloads_count_opens_the_short_deployments() -> Result<()> {
         &app,
         "dashboard::OpenProblemList",
         json!({"category": "short_workloads"}),
-        "deployments",
+        "deployments.apps",
         1,
     )?;
     assert_eq!(row_names(&state), ["short-deploy"], "{}", state["list"]);
