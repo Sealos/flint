@@ -129,6 +129,13 @@ fn up_60_workload_at_a_glance() -> Result<()> {
 
     // Rollout progress, in the Deployment list, follows the cluster.
     let state = open_live(&app, "deployments", 5)?;
+    // The server's Up-to-date and Available columns are wide-view only.
+    if state["list"]["wide"] != true {
+        app.dispatch("resource_list::ToggleWide", Value::Null)?;
+        app.wait_for("/list/wide", Equals(true.into()))?;
+    }
+    app.wait_for("/list/columns", Contains(json!("Up-to-date")))?;
+    let state = app.wait_for("/list/rows", Any(json!({"name": "web"})))?;
     assert_eq!(cell(&state, "web", "Ready"), "2/2");
     assert_eq!(cell(&state, "web", "Up-to-date"), "2");
     assert_eq!(cell(&state, "web", "Available"), "2");
