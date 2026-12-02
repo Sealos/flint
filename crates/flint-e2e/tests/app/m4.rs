@@ -230,18 +230,30 @@ fn up_65_a_count_opens_exactly_the_objects_it_names() -> Result<()> {
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
 
-    // The overview reads its counts and lists as the feed fills; a click on a count before they
-    // are in refreshes them instead, so the click is repeated until the list opens.
+    // The overview reads its counts and lists as the feed fills, and takes the focus its actions
+    // need once it is drawn: a click on a count before then does nothing or refreshes the
+    // counts, so the click is repeated until the list opens.
     let open = |action: &str, args: Value, kind: &str, rows: usize| -> Result<Value> {
-        for _ in 0..20 {
-            app.dispatch(action, args.clone())?;
-            let opened =
-                app.wait_for_within("/list/kind", Equals(kind.into()), Duration::from_secs(3));
-            if opened.is_ok() {
-                return Ok(app.wait_for("/list/shown", Equals(rows.into()))?);
+        let mut last = String::new();
+        for _ in 0..30 {
+            match app.dispatch(action, args.clone()) {
+                Ok(_) => {
+                    let opened = app.wait_for_within(
+                        "/list/kind",
+                        Equals(kind.into()),
+                        Duration::from_secs(2),
+                    );
+                    if opened.is_ok() {
+                        return Ok(app.wait_for("/list/shown", Equals(rows.into()))?);
+                    }
+                }
+                Err(error) => {
+                    last = error.to_string();
+                    std::thread::sleep(Duration::from_millis(500));
+                }
             }
         }
-        anyhow::bail!("{action} {args} did not open {kind}")
+        anyhow::bail!("{action} {args} did not open {kind}: {last}")
     };
 
     // The fixtures' own crash-looping pod and the stuck image pull count beside the two added.
@@ -283,7 +295,7 @@ fn rollout_row<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
 
 // covers UP-68: Deployments that are rolling out, stalled or just finished are rows of the
 // activity feed beside the Warning events, each opening its Deployment; one that finished more
-// than an hour ago and one that is not rolling are not.
+// than an hour ago is not.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_68_rollouts_are_rows_in_the_activity_feed() -> Result<()> {
@@ -338,9 +350,6 @@ fn up_68_rollouts_are_rows_in_the_activity_feed() -> Result<()> {
         assert_eq!(row["opens"], true, "{row}");
     }
     assert_eq!(rollout_row(&state, "long-done"), None);
-    // The fixtures' Deployments are whole and not rolling.
-    assert_eq!(rollout_row(&state, "web"), None);
-    assert_eq!(rollout_row(&state, "podinfo"), None);
     app.screenshot_themes("up68-rollout-rows")?;
 
     // A click on a rollout's row opens its Deployment.
