@@ -597,6 +597,21 @@ open; the picker is one right-click or button away, and the buttons' tooltips sa
 Deployment, StatefulSet, DaemonSet, ReplicaSet or Job, Logs opens the workload session (all pods, prefixed) and Shell
 opens in its first ready pod by name.
 
+The menu also offers Copy Name (`row::CopyRowName`: the row's name, then "Copied" over the dock for a moment); on a
+workload, Show Pods (`row::ShowPods`: a current read of its pods when chosen, then the Pods list narrowed to them by
+UID, only on the open cluster; "no pods" is said after the read); and on a CronJob, Logs of its latest Job's pods
+(`row::OpenJobLogs`). The menu stays on the row it was opened on and closes once another row is shown. Its reads are
+bound to the connection the row was read on (`Workspace::row_pin`: the context's server and confirmed definition, a
+set's row only at the server its member was admitted on): each action carries it, is refused once the context has left
+it, and Show Pods reads through `CoreHandle::workload_pods_at`, which the core refuses in the step that hands over the
+client. A Show Pods answer that arrives after the person navigated is dropped. The latest Job is looked up each time
+the menu opens (`CoreHandle::latest_cronjob_job`: the Job whose controller is the CronJob by UID, with a 15 s deadline),
+kept only for the connection it was read on, and its pods are selected by the Job's UID label
+(`batch.kubernetes.io/controller-uid`, or `controller-uid` on older clusters), not by `job-name`. The entry is
+disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone. Only a
+single cluster's list has the row menu: a set's combined rows have none yet, so there these actions are reached only
+through the registry, with the same binding.
+
 - **Workload pods** (`ui/detail_pods.rs`, `CoreHandle::workload_pods`): never listed on each update of the workload.
   A cached list (`resourceVersion=0`) shows which pod a shell would open in: a moment after the row is selected (so
   key repeat through a list starts no request per row), when its menu opens if the list is missing, failed or

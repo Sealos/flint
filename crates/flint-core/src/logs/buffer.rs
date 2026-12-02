@@ -80,9 +80,10 @@ impl LogBuffer {
     }
 
     /// A buffer keeping at most `limit` lines (at least one) and about `budget` bytes. The
-    /// budget is raised to at least what one line of [`MAX_LINE_BYTES`](super::MAX_LINE_BYTES) needs per block.
+    /// budget is raised to at least what one line of [`MAX_LINE_BYTES`](super::MAX_LINE_BYTES)
+    /// needs per block, its display-order keys included, so the newest line is always kept.
     pub fn with_budget(limit: usize, budget: usize) -> Self {
-        let block_bytes = (budget / BLOCKS_PER_BUDGET).max(LogLine::max_heap_bytes());
+        let block_bytes = (budget / BLOCKS_PER_BUDGET).max(LogLine::max_heap_bytes() + ORDER_BYTES);
         LogBuffer {
             limit: limit.max(1),
             budget: budget.max(block_bytes),
@@ -156,11 +157,37 @@ impl LogBuffer {
         (self.merged.key_count(), self.grouped.key_count())
     }
 
-    /// Drops the keys of evicted lines from the display orders.
+    /// Drops the keys of evicted lines from the display orders, and what ordered the lines of
+    /// streams no longer read once none of their lines is left.
     fn purge_orders(&mut self) {
         self.purged_to = self.first;
         self.merged.purge(self.first);
         self.grouped.purge(self.first);
+        self.sequencer.reclaim(self.first);
+    }
+
+    /// Tells the buffer which streams (by `pod/container`) are still read, or may be again: a
+    /// workload's streams of pods that still exist. What ordered the lines of the others goes
+    /// with their last line.
+    pub fn set_live_sources<'a>(&mut self, live: impl IntoIterator<Item = &'a str>) {
+        if self.indexed != Some(true) {
+            return;
+        }
+        let live: std::collections::HashSet<&str> = live.into_iter().collect();
+        self.sequencer.set_live(|label| live.contains(label));
+        self.sequencer.reclaim(self.first);
+    }
+
+    /// How many streams and pods the display orders keep a slot for.
+    #[cfg(test)]
+    pub(crate) fn order_slots(&self) -> (usize, usize) {
+        self.sequencer.slots()
+    }
+
+    /// How many keys the display orders hold room for.
+    #[cfg(test)]
+    pub(crate) fn indexed_capacity(&self) -> (usize, usize) {
+        (self.merged.key_capacity(), self.grouped.key_capacity())
     }
 
     fn seal(&mut self) {
@@ -805,5 +832,73 @@ mod tests {
         filter.update(&grouped);
         let rows: Vec<LineId> = filter.rows().iter().map(|k| k.id()).collect();
         assert_eq!(rows, [2, 3], "in the block of pod b only");
+    }
+
+    // #1001: a tiny budget keeps the newest line of a workload too, whose display-order keys
+    // add to it.
+    #[test]
+    fn a_tiny_budget_keeps_the_newest_sourced_line() {
+        let mut buffer = LogBuffer::with_budget(10, 1);
+        let long = "y".repeat(MAX_LINE_BYTES);
+        for n in 0..5 {
+            let id = tagged(&mut buffer, "pod", "app", &long);
+            assert_eq!(buffer.len(), 1, "line {n}");
+            assert!(buffer.view().get(id).is_some());
+        }
+    }
+
+    // #997: a tab following pod after pod keeps slots for the streams it still shows or reads
+    // only.
+    #[test]
+    fn slots_of_departed_streams_go_with_their_lines() {
+        let mut b = LogBuffer::new(1_000);
+        for pod in 0..50 {
+            let name = format!("web-{pod}");
+            // Only the newest pod is still read.
+            b.set_live_sources([format!("{name}/app").as_str()]);
+            for n in 0..100 {
+                tagged(&mut b, &name, "app", &format!("{} line {n}", at(n % 60)));
+            }
+        }
+        b.purge_evicted();
+        // 1,000 lines are the last ten pods' (the newest among them still read).
+        assert_eq!(b.order_slots(), (10, 10));
+        // A stream no longer read keeps its slot while its lines are shown.
+        b.set_live_sources([]);
+        assert_eq!(b.order_slots(), (10, 10));
+        b.seal_tail();
+        assert!(b.trim_to(0));
+        assert!(b.is_empty());
+        assert_eq!(b.order_slots(), (0, 0));
+    }
+
+    // #1001: a trim that drops lines spread over the whole merged order gives back the room
+    // their keys took.
+    #[test]
+    fn a_trim_gives_back_the_room_of_interleaved_keys() {
+        let mut b = LogBuffer::new(200_000);
+        let time = |secs: u32| {
+            format!(
+                "2026-01-01T{:02}:{:02}:{:02}Z",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        };
+        for n in 0..99_000u32 {
+            tagged(&mut b, "a", "app", &format!("{} a {n}", time(n / 10)));
+        }
+        // The other pod's lines land between the first pod's, across the whole timeline.
+        for n in 0..1_000u32 {
+            tagged(&mut b, "b", "app", &format!("{} b {n}", time(n * 9)));
+        }
+        assert!(b.trim_to(0));
+        let kept = b.len();
+        assert!(kept < 1_000);
+        let (merged, grouped) = b.indexed_capacity();
+        assert!(
+            merged <= 8_192 && grouped <= 8_192,
+            "{merged} and {grouped} for {kept}"
+        );
     }
 }

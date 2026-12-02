@@ -107,9 +107,15 @@ async fn a_nodes_menu_follows_whether_it_is_cordoned(cx: &mut TestAppContext) {
     open_nodes(cx, &t).await;
     right_click(cx, &t, "node-1").await;
     show_fetched(cx, &t, node("node-1", false));
-    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
     show_fetched(cx, &t, node("node-1", true));
-    assert_eq!(menu(cx, &t), ["Uncordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Uncordon…", "Drain…", "Delete…"]
+    );
     assert!(
         t.dispatch(cx, "workspace::CordonNode", Value::Null)
             .is_err()
@@ -148,7 +154,10 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     open_nodes(cx, &t).await;
     right_click(cx, &t, "node-1").await;
     show_fetched(cx, &t, karpenter_node(json!({})));
-    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
     assert_eq!(offered(cx), [false, false]);
     t.press(cx, "escape");
 
@@ -186,7 +195,13 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     right_click(cx, &t, "node-1").await;
     assert_eq!(
         menu(cx, &t),
-        ["Cordon…", "Drain…", "Protect from Disruption…"]
+        [
+            "Copy Name",
+            "",
+            "Cordon…",
+            "Drain…",
+            "Protect from Disruption…"
+        ]
     );
     t.press(cx, "escape");
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "true"})));
@@ -202,6 +217,7 @@ fn list_one_pod(cx: &mut TestAppContext) {
             Box::pin(async {
                 Ok(vec![flint_core::WorkloadPod {
                     name: "web-1".to_owned(),
+                    uid: Some("uid-web-1".to_owned()),
                     ready: true,
                     containers: vec!["app".to_owned()],
                     default_container: Some("app".to_owned()),
@@ -377,6 +393,8 @@ async fn a_deletable_kind_has_a_menu_with_delete(cx: &mut TestAppContext) {
         [
             "Forward Port",
             "api could not be fetched: \"kind-alpha\" is not connected",
+            "",
+            "Copy Name",
             "",
             "Delete…"
         ]

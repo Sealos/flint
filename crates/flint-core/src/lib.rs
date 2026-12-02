@@ -86,10 +86,10 @@ pub use handle::{
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, LineFormat, LineId, LineKey, LineSelection, LineSource, LogFilter,
-    LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince, LogSnapshot, LogState,
-    LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery, Severity, StreamStatus,
-    WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
+    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
+    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
+    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{

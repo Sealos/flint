@@ -456,6 +456,8 @@ impl Output {
     }
 
     pub fn set_pods(&mut self, pods: Arc<PodSetStatus>) {
+        self.buffer
+            .set_live_sources(pods.streams.iter().map(|s| s.source.label()));
         self.pods = Some(pods);
         self.dirty = true;
     }

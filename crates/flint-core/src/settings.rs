@@ -910,7 +910,7 @@ pub struct State {
     /// [`EMPTY_GROUPS_KEY`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nav_more: BTreeMap<String, BTreeSet<String>>,
-    /// Pane sizes the user dragged, in points. Missing means the default.
+    /// Pane sizes and collapse state. Missing means the default layout.
     pub panes: PaneWidths,
     /// The sort chosen per cluster (context name) and kind id, by column key
     /// ([`crate::Column::key`]). Missing means the kind's default order.
@@ -945,8 +945,8 @@ pub struct ListSort {
     pub descending: bool,
 }
 
-/// Sizes of the window's resizable panes, in points: the widths of the side panes and the
-/// height of the bottom dock (`[panes]` in `state.toml`).
+/// The window's pane sizes in points and which side panes are collapsed (`[panes]` in
+/// `state.toml`). The sizes are kept when panes are collapsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneWidths {
@@ -955,6 +955,10 @@ pub struct PaneWidths {
     pub detail: Option<u32>,
     /// The bottom dock's height (log and shell tabs).
     pub dock: Option<u32>,
+    /// Show the cluster sidebar as a strip of status markers.
+    pub clusters_collapsed: bool,
+    /// Hide the navigation pane when a cluster or set is open.
+    pub navigation_collapsed: bool,
 }
 
 /// Where an OS keeps per-user configuration, for [`config_dir_from`].
@@ -4990,6 +4994,7 @@ mod tests {
                 navigation: None,
                 detail: Some(520),
                 dock: Some(300),
+                ..Default::default()
             },
             ..Default::default()
         };

@@ -1070,6 +1070,20 @@ impl ClusterManager {
             Request::Client { cluster, reply } => {
                 let _ = reply.send(self.client(&cluster));
             }
+            Request::PinnedClient {
+                cluster,
+                pin,
+                reply,
+            } => {
+                // In one step with taking the client, which a paused cluster doesn't give.
+                let client = match self.read_pin_changed(&cluster, &pin) {
+                    Some(why) => Err(why),
+                    None => self
+                        .client(&cluster)
+                        .ok_or_else(|| format!("\"{cluster}\" is not connected")),
+                };
+                let _ = reply.send(client);
+            }
             Request::WriteClient {
                 cluster,
                 server,

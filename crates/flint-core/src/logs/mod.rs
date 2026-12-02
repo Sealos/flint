@@ -34,7 +34,9 @@ pub use pattern::{
     GUARD_SCAN_BYTES, GUARD_SCAN_LINES, HIGHLIGHT_BYTES, LineRanges, MAX_PATTERN_BYTES,
     PatternError, ScanCancel,
 };
-pub use pods::{Freshness, PodSet, WorkloadKind, WorkloadPod, WorkloadTarget};
+pub use pods::{
+    Freshness, JOB_UID_LABELS, LatestJob, PodSet, WorkloadKind, WorkloadPod, WorkloadTarget,
+};
 pub use range::LogRange;
 pub use search::{LogSearch, SearchMatcher, SearchQuery};
 pub use selection::LineSelection;
@@ -44,7 +46,7 @@ pub use session::{
 };
 pub use workload::{PodSetStatus, StreamStatus};
 
-pub(crate) use pods::{KubePodSource, list_workload_pods};
+pub(crate) use pods::{KubePodSource, latest_cronjob_job, list_workload_pods};
 pub(crate) use session::{Budgeted, SessionConfig, feed, run};
 pub(crate) use source::{ClientLookup, KubeLogSource, LogError};
 pub(crate) use stop::until_stopped;
