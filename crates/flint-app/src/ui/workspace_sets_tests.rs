@@ -2934,3 +2934,6 @@ async fn a_signed_out_member_beside_a_working_one_is_only_a_chip(cx: &mut TestAp
         "no header chip"
     );
 }
+
+#[path = "workspace_set_row_menu_tests.rs"]
+mod row_menu_tests;
