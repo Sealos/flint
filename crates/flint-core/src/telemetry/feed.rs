@@ -12,15 +12,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use k8s_openapi::NamespaceResourceScope;
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, ListParams, WatchEvent, WatchParams};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use super::objects::{MAX_OBJECTS_PER_KIND, Tracked};
 use super::served::Served;
 use super::{CheckFailure, FailureCause, KindCheck, RequestGate, Shared, TelemetryTiming};
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::cluster::{ClusterError, SafeErrorText, Target, find_auth_error};
+use crate::problems::{Classifier, Problem, ReplicaSetIndex, ReplicaSetRead};
 
 /// Objects per page of a list.
 pub(super) const PAGE_SIZE: u32 = 500;
@@ -167,6 +171,34 @@ impl KindFeed {
         }
     }
 
+    /// The namespace column requires an open watch to certify the list.
+    async fn run_namespaced<K>(&self, namespace: &str)
+    where
+        K: Tracked<Scope = NamespaceResourceScope>,
+    {
+        let api = Api::<K>::namespaced(self.client.clone(), namespace);
+        let mut backoff = Backoff::new(self.timing.backoff_min, self.timing.backoff_max);
+        loop {
+            let Ok((items, mut version)) = self.list(&api).await else {
+                tokio::time::sleep(backoff.next()).await;
+                continue;
+            };
+            K::store(&mut self.shared.stores()).replace(items);
+            loop {
+                let end = self.watch(&api, &mut version).await;
+                if matches!(end, WatchEnd::Ended { healthy: true }) {
+                    K::store(&mut self.shared.stores()).check = KindCheck::Starting;
+                    self.shared.dirty.notify_one();
+                    backoff.reset();
+                    continue;
+                }
+                self.invalidate::<K>(KindCheck::Starting);
+                tokio::time::sleep(backoff.next()).await;
+                break;
+            }
+        }
+    }
+
     fn invalidate<K: Tracked>(&self, check: KindCheck) {
         K::store(&mut self.shared.stores()).invalidate(check);
         self.shared.dirty.notify_one();
@@ -303,6 +335,72 @@ impl KindFeed {
     }
 }
 
+/// Typed watches and trimmed stores for one namespace's Problems column.
+pub(crate) struct NamespaceProblemLane(KindFeed);
+
+impl NamespaceProblemLane {
+    pub(crate) fn new(
+        client: Client,
+        target: Target,
+        requests: RequestGate,
+        limiter: Arc<Semaphore>,
+        timing: TelemetryTiming,
+    ) -> Self {
+        Self(KindFeed {
+            client,
+            shared: Arc::new(Shared::new(Default::default())),
+            limiter,
+            requests,
+            target,
+            timing,
+        })
+    }
+
+    pub(crate) async fn run(&self, namespace: &str, changed: &Notify) {
+        let feed = &self.0;
+        tokio::join!(
+            feed.run_namespaced::<Pod>(namespace),
+            feed.run_namespaced::<ReplicaSet>(namespace),
+            feed.run_namespaced::<Deployment>(namespace),
+            feed.run_namespaced::<StatefulSet>(namespace),
+            feed.run_namespaced::<DaemonSet>(namespace),
+            async {
+                loop {
+                    feed.shared.dirty.notified().await;
+                    changed.notify_one();
+                }
+            },
+        );
+    }
+
+    /// Appends the problems of a certified lane, returning whether it could be checked.
+    pub(crate) fn classify(&self, classifier: &Classifier, problems: &mut Vec<Problem>) -> bool {
+        let stores = self.0.shared.stores();
+        let (Some(pods), Some(deployments), Some(stateful_sets), Some(daemon_sets)) = (
+            stores.pods.current(),
+            stores.deployments.current(),
+            stores.stateful_sets.current(),
+            stores.daemon_sets.current(),
+        ) else {
+            return false;
+        };
+        let read = stores
+            .replica_sets
+            .current()
+            .map_or(ReplicaSetRead::Failed, ReplicaSetRead::Complete);
+        let replica_sets = ReplicaSetIndex::from_read(read);
+        problems.extend(classifier.pods_with_replica_sets(pods, &replica_sets));
+        problems.extend(deployments.iter().filter_map(|d| classifier.deployment(d)));
+        problems.extend(
+            stateful_sets
+                .iter()
+                .filter_map(|s| classifier.stateful_set(s)),
+        );
+        problems.extend(daemon_sets.iter().filter_map(|d| classifier.daemon_set(d)));
+        true
+    }
+}
+
 fn advance(version: &mut String, next: Option<&str>) {
     if let Some(next) = next {
         next.clone_into(version);
@@ -342,6 +440,10 @@ pub(super) fn failure_of(err: &kube::Error, target: &Target) -> CheckFailure {
         detail: ClusterError::kube_ref(err).for_target(target).summary(),
     }
 }
+
+#[cfg(test)]
+#[path = "namespace_problem_lane_tests.rs"]
+mod namespace_problem_lane_tests;
 
 #[cfg(test)]
 mod tests {

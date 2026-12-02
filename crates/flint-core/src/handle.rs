@@ -445,6 +445,12 @@ pub(crate) enum Request {
             Option<watch::Receiver<Arc<crate::namespace_summary::NamespaceRequests>>>,
         >,
     },
+    OpenNamespaceProblems {
+        cluster: ClusterId,
+        reply: oneshot::Sender<
+            Option<watch::Receiver<Arc<crate::namespace_summary::NamespaceProblemCounts>>>,
+        >,
+    },
     /// An overview of `cluster` is showing, only if `cluster` is still the slot `generation`.
     OpenOverviewOn {
         id: u64,
@@ -1166,6 +1172,24 @@ impl CoreHandle {
         let (reply, received) = oneshot::channel();
         self.requests
             .push(Request::OpenNamespaceRequests {
+                cluster: cluster.to_owned(),
+                reply,
+            })
+            .ok()?;
+        received.await.ok().flatten()
+    }
+
+    /// Views share the slot's namespace-limited problems watch.
+    pub(crate) async fn open_namespace_problems(
+        &self,
+        cluster: &str,
+    ) -> Option<watch::Receiver<Arc<crate::namespace_summary::NamespaceProblemCounts>>> {
+        if !matches!(self.read_binding(cluster), Ok(None)) {
+            return None;
+        }
+        let (reply, received) = oneshot::channel();
+        self.requests
+            .push(Request::OpenNamespaceProblems {
                 cluster: cluster.to_owned(),
                 reply,
             })

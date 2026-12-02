@@ -17,7 +17,7 @@ mod pods;
 
 use feed::Source;
 
-const IDLE: Duration = Duration::from_secs(120);
+pub(crate) const IDLE: Duration = Duration::from_secs(120);
 
 /// The viewers and task of one cluster slot. The task can sleep with no viewers or data.
 pub(crate) struct RequestWatch {
@@ -101,7 +101,7 @@ impl Drop for RequestWatch {
     }
 }
 
-async fn idle(totals: &watch::Sender<Arc<NamespaceRequests>>, opened: &Notify) {
+pub(crate) async fn idle<T>(totals: &watch::Sender<T>, opened: &Notify) {
     loop {
         totals.closed().await;
         let deadline = Instant::now() + IDLE;

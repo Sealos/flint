@@ -214,3 +214,51 @@ fn problems_of_a_namespace_the_pods_list_does_not_cover_are_unavailable() {
     assert_eq!(summary.row("dev").problems, Some(0));
     assert_eq!(summary.row("elsewhere").problems, None);
 }
+
+#[test]
+fn limited_problems_fill_in_only_when_telemetry_is_unavailable() {
+    let mut snapshot = pods(&[("dev", "a")]);
+    Arc::make_mut(&mut snapshot).limited_to = Some(limit(
+        &["dev", "empty", "no-count", "reconnecting"],
+        &[true, true, true, false],
+    ));
+    let mut inputs = NamespaceInputs {
+        pods: snapshot,
+        problems: read(
+            vec![problem(ProblemKind::CrashLoop, "dev", "a")],
+            Vec::new(),
+        ),
+        limited_problems: Arc::new(NamespaceProblemCounts::for_tests([
+            ("dev", 4),
+            ("empty", 0),
+            ("reconnecting", 2),
+            ("elsewhere", 3),
+        ])),
+        requests: Arc::default(),
+        metrics: UsageRead::Waiting,
+    };
+    let telemetry = inputs.summarise(None);
+    assert_eq!(telemetry.row("dev").problems, Some(1));
+    assert_eq!(telemetry.row("no-count").problems, Some(0));
+    assert_eq!(telemetry.row("elsewhere").problems, None);
+
+    let fallback = NamespaceInputs {
+        pods: inputs.pods.clone(),
+        problems: ProblemRead::default(),
+        limited_problems: inputs.limited_problems.clone(),
+        requests: inputs.requests.clone(),
+        metrics: inputs.metrics.clone(),
+    };
+    let limited = fallback.summarise(Some((&inputs, &telemetry)));
+    assert_eq!(limited.row("dev").problems, Some(4));
+    assert_eq!(limited.row("empty").problems, Some(0));
+    for namespace in ["no-count", "reconnecting", "elsewhere"] {
+        assert_eq!(limited.row(namespace).problems, None, "{namespace}");
+    }
+
+    inputs.problems = fallback.problems.clone();
+    inputs.limited_problems = Arc::default();
+    assert!(!inputs.same_as(&fallback));
+    let cleared = inputs.summarise(Some((&fallback, &limited)));
+    assert_eq!(cleared.row("dev").problems, None);
+}

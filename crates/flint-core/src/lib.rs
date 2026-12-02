@@ -41,6 +41,7 @@ pub mod logs;
 mod manager;
 pub mod metrics;
 pub mod metrics_trend;
+mod namespace_problem_watch;
 mod namespace_request_watch;
 pub mod namespace_summary;
 pub mod paging;

@@ -134,6 +134,7 @@ pub(crate) struct Cluster {
     /// The telemetry feed on this slot's connection ([`ClusterManager::sync_telemetry`]).
     telemetry: Option<telemetry::SlotFeed>,
     namespace_requests: crate::namespace_request_watch::RequestWatch,
+    namespace_problems: crate::namespace_problem_watch::ProblemWatch,
     /// Follows the CRD list while the cluster is active.
     crd_task: Option<JoinHandle<()>>,
     /// Follows the namespace list while the cluster is active, for namespace-limited lists.
@@ -170,6 +171,8 @@ impl Cluster {
         config: &Arc<EngineConfig>,
     ) -> Self {
         let watches = ClusterWatches::new(info.name.clone(), hubs.clone(), config.clone());
+        let namespace_problems =
+            crate::namespace_problem_watch::ProblemWatch::new(Arc::from(info.name.as_str()));
         Self {
             info,
             fingerprint,
@@ -200,6 +203,7 @@ impl Cluster {
             warm: None,
             telemetry: None,
             namespace_requests: Default::default(),
+            namespace_problems,
             crd_task: None,
             namespaces_task: None,
             namespace_filter: Vec::new(),
@@ -210,6 +214,7 @@ impl Cluster {
     /// Ends the slot's connection and its permission to run a credential command.
     fn clear_connection(&mut self) {
         self.namespace_requests.stop();
+        self.namespace_problems.stop();
         self.telemetry = None;
         if self.warm.is_none() {
             self.watches.set_source(None);
@@ -762,6 +767,7 @@ impl ClusterManager {
             self.sync_selected_retry();
             self.sync_telemetry();
             self.sync_namespace_requests();
+            self.sync_namespace_problems();
             self.sync_proxy_report();
         }
     }
@@ -984,6 +990,12 @@ impl ClusterManager {
                 let updates = self
                     .cluster(&cluster)
                     .map(|slot| slot.namespace_requests.subscribe());
+                let _ = reply.send(updates);
+            }
+            Request::OpenNamespaceProblems { cluster, reply } => {
+                let updates = self
+                    .cluster(&cluster)
+                    .map(|slot| slot.namespace_problems.subscribe());
                 let _ = reply.send(updates);
             }
             Request::OpenOverviewOn {
