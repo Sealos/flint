@@ -1209,26 +1209,26 @@ pub fn declared_ports(object: &Value) -> Vec<DeclaredPort> {
             .is_none_or(|p| p.eq_ignore_ascii_case("TCP"))
     };
     let spec = object.get("spec");
-    let mut ports: Vec<DeclaredPort> =
-        if object.get("kind").and_then(Value::as_str) == Some("Service") {
-            spec.and_then(|s| s.get("ports"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(tcp)
-                .filter_map(|p| read(p, "port"))
-                .collect()
-        } else {
-            spec.and_then(|s| s.get("containers"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.get("ports").and_then(Value::as_array))
-                .flatten()
-                .filter(tcp)
-                .filter_map(|p| read(p, "containerPort"))
-                .collect()
-        };
+    let ports: Vec<DeclaredPort> = if object.get("kind").and_then(Value::as_str) == Some("Service")
+    {
+        spec.and_then(|s| s.get("ports"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(tcp)
+            .filter_map(|p| read(p, "port"))
+            .collect()
+    } else {
+        spec.and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("ports").and_then(Value::as_array))
+            .flatten()
+            .filter(tcp)
+            .filter_map(|p| read(p, "containerPort"))
+            .collect()
+    };
     // The first declaration of a port number stands, unless a later one says HTTP.
     let mut kept: Vec<DeclaredPort> = Vec::new();
     for port in ports {
