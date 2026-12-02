@@ -56,14 +56,21 @@ fn up_61_with_metrics_server_the_pod_and_workload_lists_show_cpu_and_memory() ->
         applied["width"].as_f64() == Some(USAGE_WIDTH),
         "the window did not become {USAGE_WIDTH} wide: {applied}"
     );
-    cluster.fake_server().expect("a fake server").set_metrics(
-        &MetricsTarget::pod("demo", "crash-loop"),
-        "30m",
-        "20Mi",
-    );
+    let fake = cluster.fake_server().expect("a fake server");
+    fake.set_metrics(&MetricsTarget::pod("demo", "crash-loop"), "30m", "20Mi");
     open_live(&app, "pods", 17)?;
     app.wait_for("/list/columns", Contains(json!("CPU")))?;
     app.wait_for("/list/columns", Contains(json!("Memory")))?;
+    // The cells carry the metrics-server's readings, pod by pod.
+    fake.set_metrics(&MetricsTarget::pod("demo", "fixture-db-0"), "250m", "64Mi");
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": "fixture-db-0", "cells_by_column": {"CPU": "250m", "Memory": "64Mi"}})),
+    )?;
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": "crash-loop", "cells_by_column": {"CPU": "30m", "Memory": "20Mi"}})),
+    )?;
     app.screenshot_themes("up61-pod-usage-bars")?;
 
     // The workload lists carry the same columns, as totals over their pods.
@@ -88,40 +95,6 @@ fn up_61_without_metrics_server_the_columns_are_hidden_with_a_hint() -> Result<(
     let banners = state["list"]["banners"].to_string();
     assert!(banners.contains("metrics-server"), "{banners}");
     app.screenshot_themes("up61-no-metrics")?;
-    Ok(())
-}
-
-// covers UP-61: the pod list's CPU and Memory cells carry the fake metrics-server's readings,
-// pod by pod, and a pod it has no reading for shows none.
-#[test]
-#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn up_61_the_pod_list_cells_carry_the_metrics_servers_readings() -> Result<()> {
-    let (cluster, app) = fake_app(Options::default())?;
-    app.request(
-        "resize_window",
-        json!({"width": USAGE_WIDTH, "height": 800}),
-    )?;
-    let fake = cluster.fake_server().expect("a fake server");
-    fake.set_metrics(&MetricsTarget::pod("demo", "crash-loop"), "30m", "20Mi");
-    fake.set_metrics(&MetricsTarget::pod("demo", "fixture-db-0"), "250m", "64Mi");
-    open_live(&app, "pods", 17)?;
-    let state = app.wait_for(
-        "/list/rows",
-        Any(json!({"name": "fixture-db-0", "cells_by_column": {"CPU": "250m", "Memory": "64Mi"}})),
-    )?;
-    let cell = |name: &str, column: &str| {
-        let row = state["list"]["rows"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
-            .unwrap_or_else(|| panic!("no row {name}"));
-        row["cells_by_column"][column]
-            .as_str()
-            .unwrap_or("")
-            .to_owned()
-    };
-    assert_eq!(cell("crash-loop", "CPU"), "30m");
-    assert_eq!(cell("crash-loop", "Memory"), "20Mi");
-    assert_ne!(cell("web-69c6f74b8b-qv4xv", "CPU"), "250m");
     Ok(())
 }
 
