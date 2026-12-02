@@ -214,6 +214,16 @@ async fn namespace_cells_show_values_missing_metrics_and_coverage(cx: &mut TestA
             "metrics not allowed",
         ),
     ] {
+        // Both errors blank the used part, so show a reading between them to see each one apply.
+        list.update(cx, |list, cx| {
+            list.set_namespace_summary(
+                summary(UsageRead::Current(Arc::new(
+                    [metrics("active", usage("120m", "40Mi"))].into(),
+                ))),
+                cx,
+            )
+        });
+        wait_for_cell(cx, window, &list, "active", "CPU", "120m / 500m").await;
         list.update(cx, |list, cx| {
             list.set_namespace_summary(summary(UsageRead::Unavailable(error)), cx)
         });
