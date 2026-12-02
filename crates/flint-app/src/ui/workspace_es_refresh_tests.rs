@@ -366,3 +366,39 @@ async fn a_refresh_is_taken_only_for_what_the_screen_shows(cx: &mut TestAppConte
     assert!(check(&t, cx, ONE, one("api", &cluster)).is_err());
     assert!(check(&t, cx, STORE, vault).is_err());
 }
+
+// covers UP-131: the screen draws each Refresh, named for what it refreshes, and a click takes
+// the registered action.
+#[gpui_kit::test]
+async fn the_screen_draws_each_refresh(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (cluster, server) = screen(cx, &t).await;
+    let label = |cx: &mut TestAppContext, id: &str| {
+        t.find(cx, id.to_owned())
+            .map(|found| found.label().unwrap_or_default().to_owned())
+    };
+    assert_eq!(
+        label(
+            cx,
+            "external-secrets-attention-externalsecrets/shop/api/refresh"
+        )
+        .as_deref(),
+        Some("Refresh ExternalSecret api in shop…")
+    );
+    assert_eq!(
+        label(cx, "external-secrets-store-secretstores/shop/vault/refresh").as_deref(),
+        Some("Refresh the 2 failing or stale ExternalSecrets behind SecretStore vault…")
+    );
+    assert_eq!(
+        label(cx, "external-secrets-store-secretstores/shop/quiet/refresh"),
+        None
+    );
+    // The action a click takes: its review is asked of the core, which has no connection here.
+    t.dispatch(
+        cx,
+        ONE,
+        json!({"namespace": "shop", "name": "api", "cluster": cluster, "server": server}),
+    )
+    .unwrap();
+}

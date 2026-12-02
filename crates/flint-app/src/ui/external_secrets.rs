@@ -1089,7 +1089,7 @@ impl ExternalSecretsView {
     }
 
     pub fn model_at(&self, now: Timestamp) -> ScreenModel {
-        ScreenModel::build(&Input {
+        let mut model = ScreenModel::build(&Input {
             loaded: self.loaded.as_ref(),
             read_error: self.read_error.as_deref(),
             refused: self.refused,
@@ -1098,7 +1098,16 @@ impl ExternalSecretsView {
             connected: self.connected,
             now,
             scope: &self.scope,
-        })
+        });
+        // A screen without a pin has nothing to review a refresh on.
+        if self.pin.is_none() {
+            model
+                .attention
+                .iter_mut()
+                .for_each(|row| row.refresh = None);
+            model.stores.iter_mut().for_each(|row| row.refresh = None);
+        }
+        model
     }
 }
 

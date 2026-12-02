@@ -322,7 +322,7 @@ impl Workspace {
                             .collect();
                         let refreshed = results
                             .iter()
-                            .filter(|(_, r)| matches!(r, RefreshResult::Refreshed(_)))
+                            .filter(|(_, result)| refreshed(result))
                             .count();
                         confirm::open(
                             window,
@@ -493,6 +493,12 @@ fn result_text(result: &RefreshResult) -> String {
         // A result this version does not word: nothing says it was refreshed.
         _ => "not known to be refreshed.".to_owned(),
     }
+}
+
+/// Whether `result` is a refresh the cluster kept: one it stored otherwise is not counted.
+fn refreshed(result: &RefreshResult) -> bool {
+    matches!(result, RefreshResult::Refreshed(outcome)
+        if !matches!(outcome.stored, Stored::Altered(_)))
 }
 
 /// The results of a store refresh: one line per target, in the order run, then where.
