@@ -209,6 +209,15 @@ async fn a_narrow_set_keeps_the_list_in_front_for_a_rows_menu(cx: &mut TestAppCo
     connect(cx, &t, "kind-beta");
     open_both(cx, &t).await;
     let (workspace, window) = (t.workspace.clone(), t.window);
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(600.), gpui_kit::px(500.)),
+    );
+    draw(cx, &t);
+    assert!(
+        workspace.read_with(cx, |ws, _| ws.narrow),
+        "a narrow window"
+    );
     let press = |cluster: &'static str, for_menu: bool, cx: &mut TestAppContext| {
         cx.update_window(window, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -224,6 +233,7 @@ async fn a_narrow_set_keeps_the_list_in_front_for_a_rows_menu(cx: &mut TestAppCo
             })
         })
         .unwrap();
+        draw(cx, &t);
         workspace.read_with(cx, |ws, _| (ws.detail.is_some(), ws.list_in_front))
     };
     assert_eq!(
@@ -238,10 +248,7 @@ async fn a_narrow_set_keeps_the_list_in_front_for_a_rows_menu(cx: &mut TestAppCo
     );
 
     let offered = |list_in_front: bool, cx: &mut TestAppContext| {
-        workspace.update(cx, |ws, _| {
-            ws.narrow = true;
-            ws.list_in_front = list_in_front;
-        });
+        workspace.update(cx, |ws, _| ws.list_in_front = list_in_front);
         t.available(cx).contains(&"resource_list::ShowRowMenu")
     };
     assert!(!offered(false, cx), "the detail is alone in front");
