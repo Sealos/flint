@@ -159,7 +159,7 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     let quick = Duration::from_secs(5);
     let state = app.wait_for_within(
         "/list/rows",
-        Any(json!({"name": "web", "cells_by_column": {"Ready": "2/3", "Up-to-date": "1", "Available": "2"}})),
+        Any(json!({"name": "web", "ready": {"rollout": "rolling out"}, "cells_by_column": {"Up-to-date": "1", "Available": "2"}})),
         quick,
     )?;
     assert_eq!(cell(&state, "podinfo", "Ready"), "1/1", "only web moved");
@@ -167,7 +167,7 @@ fn up_60_workload_at_a_glance() -> Result<()> {
     fake.send_watch(&deployments, WatchStep::Modified(web));
     app.wait_for_within(
         "/list/rows",
-        Any(json!({"name": "web", "cells_by_column": {"Ready": "2/2", "Up-to-date": "2", "Available": "2"}})),
+        Any(json!({"name": "web", "ready": {"health": "green", "rollout": "none"}, "cells_by_column": {"Ready": "2/2", "Up-to-date": "2", "Available": "2"}})),
         quick,
     )?;
     select(&app, Some("demo"), "web")?;
