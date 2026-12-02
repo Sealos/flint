@@ -598,7 +598,9 @@ client. A Show Pods answer that arrives after the person navigated is dropped. T
 the menu opens (`CoreHandle::latest_cronjob_job`: the Job whose controller is the CronJob by UID, with a 15 s deadline),
 kept only for the connection it was read on, and its pods are selected by the Job's UID label
 (`batch.kubernetes.io/controller-uid`, or `controller-uid` on older clusters), not by `job-name`. The entry is
-disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone.
+disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone. Only a
+single cluster's list has the row menu: a set's combined rows have none yet, so there these actions are reached only
+through the registry, with the same binding.
 
 - **Workload pods** (`ui/detail_pods.rs`, `CoreHandle::workload_pods`): never listed on each update of the workload.
   A cached list (`resourceVersion=0`) shows which pod a shell would open in: a moment after the row is selected (so

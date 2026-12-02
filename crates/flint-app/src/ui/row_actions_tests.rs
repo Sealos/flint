@@ -277,6 +277,20 @@ impl FakePods {
         reply.try_send(listed).unwrap();
         draw(cx, t);
     }
+
+    /// Answers the newest list still waiting, and draws: the one just asked for, whatever the
+    /// pane asked for before it.
+    fn answer_newest(&self, cx: &mut TestAppContext, t: &TestWorkspace, listed: Listed) {
+        let ix = self
+            .0
+            .borrow()
+            .iter()
+            .rposition(Asked::waits)
+            .expect("a list is waiting");
+        let reply = self.0.borrow_mut()[ix].reply.take().unwrap();
+        reply.try_send(listed).unwrap();
+        draw(cx, t);
+    }
 }
 
 /// Lets the delay pass after which a selected workload's pods are listed for showing.
@@ -3240,6 +3254,40 @@ async fn a_rows_menu_copies_its_name(cx: &mut TestAppContext) {
     assert!(dispatch(cx, &t, "row::CopyRowName", json!({"name": " "})).is_err());
 }
 
+/// A ConfigMaps list of `names` in `demo`, synced.
+fn config_maps(names: &[&str]) -> Arc<KindSnapshot> {
+    Arc::new(KindSnapshot {
+        kind: KindId::new("", "configmaps"),
+        ..(*deployments(names)).clone()
+    })
+}
+
+// covers #251: a row of a kind with no other action, with no other cluster to compare it with,
+// still has a menu: Copy Name.
+#[gpui_kit::test]
+async fn a_read_only_rows_menu_copies_its_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    activate(cx, &t, "kind-alpha").await;
+    let entry = NavEntry {
+        id: KindId::new("", "configmaps"),
+        label: "ConfigMaps".into(),
+        kind: "ConfigMap".into(),
+        api_version: "v1".into(),
+        namespaced: true,
+        listable: true,
+        watchable: true,
+    };
+    open_list(cx, &t, entry, config_maps(&["settings"]), "settings").await;
+    let rows = open_menu(cx, &t, "settings").await;
+    assert!(rows.iter().any(|row| row == "Copy Name"), "{rows:?}");
+    click_labelled(cx, &t, "Copy Name");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("settings")
+    );
+}
+
 // covers #251: Show Pods on a workload row reads its pods when chosen (a current read) and
 // opens the Pods list narrowed to them by UID; a workload with none says so after the read, and
 // the action stays on the row's cluster and on workloads.
@@ -3380,6 +3428,85 @@ async fn show_pods_is_bound_to_the_rows_connection(cx: &mut TestAppContext) {
             .unwrap_or(true),
         "nothing is narrowed on the cluster now open"
     );
+}
+
+/// Shows Deployment `web` in the open pane and types an edit into its YAML.
+fn edit_web(cx: &mut TestAppContext, t: &TestWorkspace) {
+    show_fetched(
+        cx,
+        t,
+        detail(json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web",
+                "resourceVersion": "1"},
+        })),
+    );
+    dispatch(cx, t, "detail::EditYaml", Value::Null).unwrap();
+    cx.run_until_parked();
+    let detail = t
+        .workspace
+        .read_with(cx, |ws, _| ws.detail.clone().unwrap());
+    cx.update_window(t.window, |_, window, cx| {
+        detail.update(cx, |d, cx| {
+            d.replace_in_edit("name: web", "name: web # typed", window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+// covers #251: with an unapplied edit open, Show Pods asks before leaving it. A context
+// re-pointed while the question is open shows nothing on Discard: the pods were read on the
+// connection it was on. Asked and discarded on the same connection, the pods are shown.
+#[gpui_kit::test]
+async fn show_pods_after_discarding_an_edit_stays_on_the_rows_connection(cx: &mut TestAppContext) {
+    use crate::ui::workspace::unapplied_tests::{answered, asked};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    crate::ui::support_tests::serve_pods(cx, &t);
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    let listed = || Ok(vec![workload_pod("web-a", true, &["app"])]);
+    let narrowed = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            ws.list
+                .as_ref()
+                .is_some_and(|l| l.read(cx).only().is_some())
+        })
+    };
+
+    // Re-pointed while the question is open: Discard opens nothing.
+    edit_web(cx, &t);
+    let pin = row_pin(cx, &t, "kind-alpha");
+    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
+    pods.answer_newest(cx, &t, listed());
+    asked(cx, &t).await;
+    repoint_alpha(cx, &t, MOVED);
+    t.click(cx, "ok");
+    answered(cx, &t).await;
+    draw(cx, &t);
+    assert_ne!(shown_list(cx, &t).0, KindId::pods(), "the list stays");
+    assert!(!narrowed(cx), "nothing is narrowed");
+
+    // Asked and discarded on the same connection: the pods are shown.
+    if t.workspace.read_with(cx, |ws, _| ws.detail.is_none()) {
+        open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    }
+    edit_web(cx, &t);
+    let pin = row_pin(cx, &t, "kind-alpha");
+    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
+    pods.answer_newest(cx, &t, listed());
+    asked(cx, &t).await;
+    t.click(cx, "ok");
+    answered(cx, &t).await;
+    draw(cx, &t);
+    assert_eq!(shown_list(cx, &t).0, KindId::pods());
+    assert!(narrowed(cx), "the list is narrowed to the workload's pods");
 }
 
 // covers #251: a CronJob row's Logs open the logs of its latest Job's pods, selected by the
@@ -3571,7 +3698,8 @@ async fn job_logs_stay_on_their_cluster_and_name(cx: &mut TestAppContext) {
 }
 
 // covers #251: a cluster set's rows do not show pods (the list is the set's, not the member's),
-// and a Job's logs on a member open only on the server it was admitted on.
+// and a Job's logs on a member open only on the server it was admitted on. A set's combined
+// rows have no row menu yet, so these are the registry's actions, dispatched directly.
 #[gpui_kit::test]
 async fn set_rows_refuse_show_pods_and_other_servers(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

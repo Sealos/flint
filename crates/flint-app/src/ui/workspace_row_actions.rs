@@ -231,17 +231,24 @@ impl Workspace {
             self.refuse(show_pods_refused(&format!("{} has no pods", a.name)), cx);
             return;
         }
+        // An unapplied edit asks first. What Discard goes on with is the action itself, from
+        // where it was asked: the pods are shown only if the person is still there, and
+        // `pods_to_show` checks the row's connection again (and asks about any other edit), so
+        // a context re-pointed while the question was open shows nothing.
+        let action = a.clone();
+        let asked_at = self.shown_at(cx);
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            if ws.shown_at(cx) == asked_at {
+                ws.pods_to_show(&action, Ok(pods.clone()), window, cx);
+            }
+        }) {
+            return;
+        }
         let filter = ObjectFilter {
             label: "pods".to_owned(),
             found_by: FoundBy::Workload(a.name.clone()),
             objects: Arc::new(objects),
         };
-        let again = filter.clone();
-        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
-            ws.open_narrowed_pods(again.clone(), window, cx)
-        }) {
-            return;
-        }
         self.open_narrowed_pods(filter, window, cx);
     }
 

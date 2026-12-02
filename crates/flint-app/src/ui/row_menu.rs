@@ -395,10 +395,13 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         .kind_scale_paths(&object.cluster, &object.kind, cx)
         .is_some();
     let forwards = detail.forward_target().is_some();
+    // Copy Name is on every named row, whatever its kind and whatever else it offers.
+    let copies_name = !object.name.trim().is_empty();
     if !has_row_actions(&object.kind, scalable, deletable)
         && writes.is_empty()
         && compare.is_none()
         && !forwards
+        && !copies_name
     {
         return None;
     }
