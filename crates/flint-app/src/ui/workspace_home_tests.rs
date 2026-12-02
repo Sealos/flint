@@ -52,6 +52,9 @@ fn view(status: KeepWatching) -> KeepWatchView {
         definition: Some(1),
         refusal: None,
         may_need_browser: false,
+        session: None,
+        saved: false,
+        route: None,
     }
 }
 
@@ -377,6 +380,10 @@ fn keep_watching_beta_on(
     view: KeepWatchView,
     route: &str,
 ) {
+    let view = KeepWatchView {
+        route: Some(route.to_owned()),
+        ..view
+    };
     let views = BTreeMap::from([("kind-beta".to_owned(), view)]);
     t.model.update(cx, |model, cx| {
         let mut settings = (*model.settings).clone();
