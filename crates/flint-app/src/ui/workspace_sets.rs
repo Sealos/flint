@@ -37,6 +37,7 @@ use gpui_kit::*;
 use super::super::confirm::{self, DialogText};
 use super::super::dashboard::set::{OpenSetMember, OpenSetProblem, SetDashboardView};
 use super::super::detail::{DetailEvent, DetailTab, DetailView, ObjectRef};
+use super::super::external_secrets_set::ExternalSecretsSetView;
 use super::super::focus::release_unfocused_input;
 use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
@@ -44,7 +45,7 @@ use super::super::registry::{
     self, ActionError, Bind, CloseClusterSet, CloseDetail, DeleteClusterSet, FocusFilter, Forward,
     Guards, OpenClusterSet, OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow,
     RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    ShowClusterSetList, ToggleClusterPicking, TogglePickedCluster,
+    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
@@ -126,6 +127,8 @@ pub(super) struct RunningSet {
     pub(super) list: Entity<CombinedResourceList>,
     /// The set's dashboard, shown in place of the list while open.
     dashboard: Option<Entity<SetDashboardView>>,
+    /// The set's External Secrets screen, shown in place of the list while open.
+    external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
     reports: Vec<MemberReport>,
     building: bool,
@@ -137,6 +140,12 @@ pub(super) struct RunningSet {
 }
 
 impl RunningSet {
+    /// Whether a screen of the set (its dashboard or External Secrets) is shown in place of the
+    /// combined list, which is kept behind it.
+    fn covers_list(&self) -> bool {
+        self.dashboard.is_some() || self.external_secrets.is_some()
+    }
+
     /// The members still on the server they were admitted on.
     pub(super) fn current_members(&self) -> impl Iterator<Item = &AdmittedMember> {
         self.members
@@ -356,19 +365,20 @@ impl Workspace {
     pub(super) fn set_guards(guards: Guards<Self>) -> Guards<Self> {
         // The combined list kept behind the dashboard takes no keys.
         fn list_open(ws: &Workspace, _: &App) -> bool {
-            ws.list.is_some()
-                || ws
-                    .sets
-                    .running
-                    .as_ref()
-                    .is_some_and(|r| r.dashboard.is_none())
+            ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
             ws.set_dashboard().is_some()
         }
+        fn list_covered(ws: &Workspace, _: &App) -> bool {
+            ws.sets
+                .running
+                .as_ref()
+                .is_some_and(RunningSet::covers_list)
+        }
         guards
             .when::<OpenClusterSetDashboard>(|ws, _| ws.sets.is_open())
-            .when::<ShowClusterSetList>(dashboard_open)
+            .when::<ShowClusterSetList>(list_covered)
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
             .when::<FocusFilter>(list_open)
@@ -378,6 +388,20 @@ impl Workspace {
             .when::<SelectLast>(list_open)
             .when::<CloseDetail>(list_open)
             .when::<OpenSelectedRow>(list_open)
+            // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
+            // nor behind a row's detail in a narrow window, where its menu would not show.
+            .when::<ShowRowMenu>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).can_show_row_menu())
+                    || ws
+                        .sets
+                        .running
+                        .as_ref()
+                        .filter(|run| run.dashboard.is_none())
+                        .filter(|_| !ws.set_detail_alone())
+                        .is_some_and(|run| run.list.read(cx).can_show_row_menu())
+            })
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
             .when::<OpenPickedClusters>(|ws, _| {
                 (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&ws.sets.picked.len())
@@ -1065,9 +1089,17 @@ impl Workspace {
                 });
                 list
             }
-            None => cx.new(|cx| {
-                CombinedResourceList::new(title, source, Vec::new(), saved_widths, window, cx)
-            }),
+            None => {
+                let list = cx.new(|cx| {
+                    CombinedResourceList::new(title, source, Vec::new(), saved_widths, window, cx)
+                });
+                // The same menu as a single cluster's rows: it acts on the selected row's detail,
+                // which reads through the row's member, and binds its reads to the member's
+                // admitted server (`Workspace::row_pin`).
+                let menu = super::super::row_menu::row_menu(cx.weak_entity());
+                list.update(cx, |list, _| list.set_row_menu(menu));
+                list
+            }
         };
         let events = cx.subscribe_in(&list, window, Self::on_combined_event);
         let feeds = subscriptions
@@ -1105,6 +1137,7 @@ impl Workspace {
             kind_label: shown_kind,
             list,
             dashboard: None,
+            external_secrets: None,
             snapshots,
             reports: Vec::new(),
             building: false,
@@ -1463,6 +1496,7 @@ impl Workspace {
         }
         self.sweep_set_members(cx);
         self.refresh_set_dashboard(cx);
+        self.refresh_set_external_secrets(cx);
         let Some(detail) = &self.detail else {
             return;
         };
@@ -1496,6 +1530,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let CombinedListEvent::MenuPressed = event {
+            // The selection that follows keeps the list, which hosts the row's menu, in front.
+            self.menu_row_pending = true;
+            return;
+        }
         if let CombinedListEvent::WidthsChanged { set, kind, widths } = event {
             let save = self
                 .ui_state
@@ -1553,8 +1592,9 @@ impl Workspace {
                 return;
             }
             // The edited object itself, whatever its label says now or however its member
-            // stands: it comes back in front, and the write gate still judges the edit.
-            self.list_in_front = false;
+            // stands: it comes back in front, and the write gate still judges the edit. A
+            // right-click keeps the list in front, as it hosts the row's menu.
+            self.list_in_front = std::mem::take(&mut self.menu_row_pending);
             release_unfocused_input(window, cx);
             cx.notify();
             return;
@@ -1588,8 +1628,9 @@ impl Workspace {
             .as_ref()
             .is_some_and(|d| *d.read(cx).object() == object)
         {
-            // Asked for again: a narrow window brings it back in front of the list.
-            self.list_in_front = false;
+            // Asked for again: a narrow window brings it back in front of the list, unless a
+            // right-click asked, whose menu the list hosts.
+            self.list_in_front = std::mem::take(&mut self.menu_row_pending);
             release_unfocused_input(window, cx);
             cx.notify();
             return;
@@ -1634,7 +1675,8 @@ impl Workspace {
             ),
         ];
         self.detail = Some(detail);
-        self.list_in_front = false;
+        // A right-click keeps the list in front: it hosts the row's menu.
+        self.list_in_front = std::mem::take(&mut self.menu_row_pending);
         release_unfocused_input(window, cx);
         self.tell_detail_sessions_blocked(cx);
         cx.notify();
@@ -1668,10 +1710,20 @@ impl Workspace {
             if run.dashboard.is_some() {
                 self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
             }
+            if run.external_secrets.is_some() {
+                self.nav
+                    .update(cx, |nav, cx| nav.set_external_secrets_open(false, cx));
+            }
             // Through the same queue as admissions, so it can't overtake a later one.
             drop(self.model.read(cx).core().admit_running_set(Vec::new()));
         }
         self.refresh_set_kinds(cx);
+    }
+
+    /// Whether the set's row detail is shown alone, in front of the combined list (a narrow
+    /// window), as `render_set_view` draws it.
+    pub(super) fn set_detail_alone(&self) -> bool {
+        self.detail.is_some() && self.narrow && !self.list_in_front
     }
 
     /// The running set's main area: the combined list beside the selected row's detail, or the
@@ -1692,6 +1744,11 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .children(run.dashboard.clone())
+                .into_any_element(),
+            _ if run.external_secrets.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .children(run.external_secrets.clone())
                 .into_any_element(),
             Some(detail) if self.narrow => div()
                 .flex_1()
@@ -1734,6 +1791,8 @@ impl Workspace {
                     &run.label,
                     if run.dashboard.is_some() {
                         "Overview"
+                    } else if run.external_secrets.is_some() {
+                        "External Secrets"
                     } else {
                         &run.kind_label
                     },
@@ -1806,7 +1865,7 @@ impl Workspace {
     pub(super) fn set_empty_state(&self, run: &RunningSet, cx: &App) -> Option<Vec<MemberLine>> {
         // An open row (an unapplied edit stays on show) or rows a surviving watch still supplies
         // keep the list: the block only stands in for a list with nothing to show.
-        if run.dashboard.is_some() || self.detail.is_some() {
+        if run.covers_list() || self.detail.is_some() {
             return None;
         }
         let names = self.cluster_names(cx);
@@ -1923,6 +1982,9 @@ impl Workspace {
                 dashboard: self
                     .set_dashboard()
                     .map(|view| view.read(cx).model.view_state()),
+                external_secrets: self
+                    .set_external_secrets()
+                    .map(|view| view.read(cx).view_state(cx)),
             }
         });
         ClusterSetsState {
@@ -1983,7 +2045,7 @@ impl Workspace {
                         .on_click(registry::on_click(SaveClusterSet { name: typed })),
                 )
             })
-            .child(if run.dashboard.is_some() {
+            .child(if run.covers_list() {
                 Button::new("show-set-list")
                     .xsmall()
                     .ghost()
@@ -2154,6 +2216,8 @@ impl Workspace {
 
 #[path = "workspace_set_dashboard.rs"]
 mod dashboard;
+#[path = "workspace_set_external_secrets.rs"]
+mod external_secrets;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
 

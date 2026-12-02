@@ -783,7 +783,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** I Cmd-click two to five clusters in the sidebar, open Pods, and sort by Status.
 - **Then** one list shows the pods of every selected cluster with a Cluster column (and each cluster's colour tag), the
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
-  detail from its own cluster.
+  detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
+  cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
 - Tests: unit (merging, union columns), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
@@ -931,6 +933,12 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
   gets one combined screen with a cluster column.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.

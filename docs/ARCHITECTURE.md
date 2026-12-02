@@ -609,9 +609,16 @@ client. A Show Pods answer that arrives after the person navigated is dropped. T
 the menu opens (`CoreHandle::latest_cronjob_job`: the Job whose controller is the CronJob by UID, with a 15 s deadline),
 kept only for the connection it was read on, and its pods are selected by the Job's UID label
 (`batch.kubernetes.io/controller-uid`, or `controller-uid` on older clusters), not by `job-name`. The entry is
-disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone. Only a
-single cluster's list has the row menu: a set's combined rows have none yet, so there these actions are reached only
-through the registry, with the same binding.
+disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone. A
+single cluster's list and a set's combined list both have the row menu (`row_menu::RowMenuHost`: the list names its
+rows, by uid or by cluster and uid, and `row_menu::RowMenus` opens, draws and dismisses the menu the same way for both).
+On a set's row a right-click, Shift-F10 or the Menu key selects the row by its cluster and uid, the menu's element is
+`row-menu-<cluster>/<uid>` (what the window's state reports as its owner), and the menu closes once that row leaves the
+list. Its entries are the same as on a single cluster's row and read the member through the row's detail pane, bound
+to the member's admitted server by its `ReadPin`; once the member changed, was re-pointed or left the set, the pin no
+longer matches and every bound action is refused. Show Pods stays disabled there, with its reason (a set's pods are
+not this list), and writes keep every gate of a single cluster's row (protection, consent, a confirmation naming the
+cluster and server).
 
 - **Workload pods** (`ui/detail_pods.rs`, `CoreHandle::workload_pods`): never listed on each update of the workload.
   A cached list (`resourceVersion=0`) shows which pod a shell would open in: a moment after the row is selected (so

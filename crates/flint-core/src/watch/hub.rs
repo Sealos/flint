@@ -358,6 +358,9 @@ impl Hub {
         }
         let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
         let changed = count.objects != n;
+        if n > count.objects {
+            count.arrivals += 1;
+        }
         count.objects = n;
         count.ever_had |= n > 0;
         drop(count);
@@ -388,6 +391,9 @@ impl Hub {
             count.ever_had = false;
             // Until the state settles again, it may still be the earlier namespaces'.
             count.pending = true;
+        }
+        if objects > count.objects || (ever_had && !count.ever_had) {
+            count.arrivals += 1;
         }
         count.objects = objects;
         count.ever_had |= ever_had || objects > 0;
@@ -835,6 +841,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arrivals_count_new_objects_and_survive_a_restart() {
+        let hub = Hub::new("c1".into(), KindId::pods());
+        let epoch = hub.take_over(KindSnapshot::empty(
+            "c1".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        hub.set_objects(epoch, 0);
+        assert_eq!(hub.object_count().arrivals, 0);
+        hub.set_objects(epoch, 1);
+        hub.set_objects(epoch, 0);
+        let count = hub.object_count();
+        assert_eq!((count.arrivals, count.ever_had), (1, true));
+        hub.set_objects(epoch, 2);
+        assert_eq!(hub.object_count().arrivals, 2);
+    }
+
+    #[test]
     fn a_detached_member_feed_gets_nothing_more_and_reads_idle() {
         let registry = HubRegistry::default();
         let pods = KindId::pods();
@@ -1033,11 +1057,14 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+        let mut now = hub.object_count();
+        now.arrivals = 0;
         assert_eq!(
-            hub.object_count(),
+            now,
             ObjectCount {
                 objects: 0,
                 ever_had: false,
+                arrivals: 0,
                 limited_to: Some(b),
                 pending: true,
             }

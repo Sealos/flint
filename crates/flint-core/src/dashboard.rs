@@ -403,6 +403,51 @@ impl<'a> CountedObject<'a> {
     }
 }
 
+/// Failing pods and short workloads per namespace, from the problems of one telemetry pass.
+///
+/// These are the objects the dashboard's two pod and workload counts add up, so a namespace's
+/// count and the cluster's agree: a StatefulSet or DaemonSet shortfall still inside its hold-down
+/// (`settling`) is left out. `None` when the pass could not check either category, because a
+/// count that could not be read must not show as zero.
+pub fn namespace_problems(
+    problems: &[Problem],
+    settling: &[ProblemId],
+    unchecked: &[ProblemKind],
+) -> Option<HashMap<String, u32>> {
+    let in_column = |category| {
+        matches!(
+            category,
+            ProblemCategory::FailingPods | ProblemCategory::ShortWorkloads
+        )
+    };
+    if unchecked
+        .iter()
+        .any(|kind| in_column(ProblemCategory::of_kind(*kind)))
+    {
+        return None;
+    }
+    let mut counted = HashSet::new();
+    let mut counts = HashMap::<String, u32>::new();
+    for problem in problems {
+        let category = ProblemCategory::of_kind(problem.kind());
+        let namespace = match &problem.id.subject {
+            ProblemSubject::Container { namespace, .. }
+            | ProblemSubject::Pod { namespace, .. }
+            | ProblemSubject::Workload { namespace, .. } => namespace,
+            _ => continue,
+        };
+        if !in_column(category)
+            || settling.contains(&problem.id)
+            || !counted.insert(CountedObject::of(category, &problem.id.subject))
+        {
+            continue;
+        }
+        let count = counts.entry(namespace.clone()).or_default();
+        *count = count.saturating_add(1);
+    }
+    Some(counts)
+}
+
 /// How many of `events` are Warnings last seen within [`WARNING_EVENT_WINDOW`] of `now`.
 ///
 /// Counts event objects, as the filtered list shows them, not their repeat counts. A time ahead

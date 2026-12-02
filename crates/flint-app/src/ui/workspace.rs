@@ -48,6 +48,7 @@ use super::external_secrets::ExternalSecretsView;
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
+use super::list::combined::SelectCombinedRow;
 use super::list::{ListEvent, Remembered, ResourceList};
 use super::log_view::{LogRequest, LogView};
 use super::nav::{NavEvent, NavPanel};
@@ -4836,6 +4837,11 @@ impl Render for Workspace {
                 // Only a detail the right-click opens stays out of the layout: one already beside
                 // the list keeps its room.
                 this.right_selected = right_click && this.detail.is_none();
+            }))
+            // A set's row: only a press for its menu (`CombinedListEvent::MenuPressed`, which
+            // comes after this) keeps the list in front.
+            .capture_action(cx.listener(|this, _: &SelectCombinedRow, _, _| {
+                this.menu_row_pending = false;
             }))
             .capture_action(cx.listener(|this, _: &OpenObject, _, _| {
                 this.list_in_front = false;

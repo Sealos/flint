@@ -309,6 +309,67 @@ pub struct OpenSetState {
     pub list: ListState,
     /// The set's dashboard, while it is open in place of the list.
     pub dashboard: Option<SetDashboardState>,
+    /// The set's External Secrets screen, while it is open in place of the list.
+    pub external_secrets: Option<ExternalSecretsSetState>,
+}
+
+/// The External Secrets screen of a cluster set (#943): a line per member, then the counts and
+/// lists of the members that were read, with a cluster on each row. Never holds a Secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetState {
+    pub members: Vec<ExternalSecretsSetMemberState>,
+    pub counts: Vec<ExternalSecretsSetCountState>,
+    pub attention: Vec<ExternalSecretsSetRowState>,
+    pub attention_more: usize,
+    pub stores: Vec<ExternalSecretsSetStoreState>,
+    pub stores_more: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetMemberState {
+    pub id: String,
+    pub cluster: String,
+    pub shown: String,
+    /// `counted`, `empty`, `loading`, `forbidden`, `unreadable`, `no_operator`, `not_confirmed`,
+    /// `waiting` or `blocked`.
+    pub state: &'static str,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetCountState {
+    pub kind: &'static str,
+    pub text: String,
+    pub failing: usize,
+    /// The members the count covers, of the members of the set.
+    pub covered: usize,
+    pub of: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetRowState {
+    pub id: String,
+    pub cluster: String,
+    pub out_of_date: bool,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub failure: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetStoreState {
+    pub id: String,
+    pub cluster: String,
+    pub out_of_date: bool,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub provider: String,
+    pub ready: &'static str,
+    pub readers: Option<usize>,
 }
 
 /// The open dashboard of a cluster set.
@@ -1088,7 +1149,8 @@ pub struct CursorState {
 /// An open context menu or drop-down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuState {
-    /// The element it opened on: `row-menu-<uid>` for a row's menu, `null` for another menu.
+    /// The element it opened on: `row-menu-<uid>` for a row's menu (`row-menu-<cluster>/<uid>`
+    /// on a cluster set's row), `null` for another menu.
     pub owner: Option<String>,
     /// What a row's menu says above its entries (why nothing can open).
     pub note: Option<String>,

@@ -212,6 +212,20 @@ fn deployment(name: &str, available: i64) -> Value {
     )
 }
 
+/// A StatefulSet of three replicas with `ready` of them ready.
+fn stateful_set(name: &str, ready: i64) -> Value {
+    object(
+        "apps/v1",
+        "StatefulSet",
+        Some("demo"),
+        name,
+        json!({
+        "spec": {"replicas": 3, "serviceName": name, "selector": {}, "template": {}},
+        "status": {"replicas": 3, "readyReplicas": ready, "availableReplicas": ready,
+                   "currentReplicas": 3, "updatedReplicas": 3}}),
+    )
+}
+
 /// An HPA from one to five replicas whose condition `condition` changed two hours ago.
 fn hpa(name: &str, min: i64, condition: Value) -> Value {
     object(
@@ -357,6 +371,33 @@ async fn up_65_dashboard_counts_match_the_cluster() {
     let (snapshot, watched, polled) = dashboard(&server).await;
     assert_eq!(watched, base, "{snapshot:#?}");
     assert_eq!(polled, polled_base);
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-65: a StatefulSet that is short of ready replicas is a problem from the first read,
+// but the short-workloads count leaves it out until the shortfall has lasted its hold-down (a
+// pod being replaced is not an alert); a short Deployment counts at once. That the count rises
+// once the hold-down has passed needs clock control (#129).
+#[tokio::test]
+async fn up_65_a_short_stateful_set_is_not_counted_while_it_is_held_down() {
+    let server = FakeApiServer::start().await.unwrap();
+    let (_, base, _) = dashboard(&server).await;
+
+    let deployments = Gvr::new("apps", "v1", "deployments");
+    let stateful_sets = Gvr::new("apps", "v1", "statefulsets");
+    server.set_object(&deployments, deployment("short-deploy", 1));
+    server.set_object(&stateful_sets, stateful_set("short-db", 1));
+    server.set_object(&stateful_sets, stateful_set("whole-db", 3));
+
+    let (snapshot, watched, _) = dashboard(&server).await;
+    // The feed knows both shortfalls, so each is a problem to list and alert on later ...
+    assert_eq!(
+        named(&snapshot, ProblemKind::WorkloadShort),
+        ["workload/short-db", "workload/short-deploy"],
+        "{snapshot:#?}"
+    );
+    // ... and the tile counts the Deployment only: the new feed has just seen the StatefulSet.
+    assert_eq!(watched, plus(base, [0, 0, 0, 1, 0]), "{snapshot:#?}");
     assert!(server.writes().is_empty());
 }
 
