@@ -195,10 +195,11 @@ fn shown_pods(state: &Value) -> Vec<String> {
     names
 }
 
-/// The overview's tiles, by their element ids: `dashboard-tile-<category>`, in the order of
-/// `ProblemCategory` (failing pods first, short workloads sixth).
-const FAILING_PODS_TILE: &str = "dashboard-tile-0";
-const SHORT_WORKLOADS_TILE: &str = "dashboard-tile-5";
+/// The overview's tiles, by their numbered element ids (`name#number`, which the pointer
+/// commands take): the number is the category's place in `ProblemCategory`, failing pods first
+/// and short workloads sixth.
+const FAILING_PODS_TILE: &str = "dashboard-tile#0";
+const SHORT_WORKLOADS_TILE: &str = "dashboard-tile#5";
 
 /// A fake cluster with failing pods and short Deployments beside healthy ones, and the app on
 /// its overview.
@@ -235,13 +236,16 @@ fn app_with_problems() -> Result<(TestCluster, App)> {
     Ok((cluster, app))
 }
 
-/// Clicks the overview's tile `tile` until the list of `kind` is open, and returns the state
+/// Presses and releases the overview's tile `tile` until the list of `kind` is open, and returns the state
 /// once it shows `rows` rows. The overview reads its counts and lists as the feed fills: a click
 /// on a tile before then does nothing or only refreshes them, so the click is repeated.
 fn open_count(app: &App, tile: &str, kind: &str, rows: usize) -> Result<Value> {
     let mut last = String::new();
     for _ in 0..30 {
-        match app.click(tile) {
+        match app
+            .mouse_down(tile, None, &[])
+            .and_then(|at| app.mouse_up(at, &[]))
+        {
             Ok(_) => {
                 let opened =
                     app.wait_for_within("/list/kind", Equals(kind.into()), Duration::from_secs(2));
