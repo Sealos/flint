@@ -180,10 +180,13 @@ pub enum Command {
         definition: Option<u64>,
     },
     /// The person turned on `cluster`'s background sign-in toggle
-    /// ([`CoreHandle::offer_keep_watching`]): its plugin may run until the app quits. Accepted
-    /// once, for the definition the toggle showed.
+    /// ([`CoreHandle::offer_keep_watching`]): its plugin may run in the background. For the saved
+    /// choice the consent is saved with the cluster's entry and holds across restarts while its
+    /// definition and program stay the same; for the session's, it ends when the app quits.
+    /// Accepted once, for the definition the toggle showed.
     ApproveKeepWatching(crate::keep_watching::PluginApproval),
-    /// Turns the background sign-in toggle off: no new launch, and its background watch stops.
+    /// Turns the background sign-in toggle off: no new launch, its background watch stops, and
+    /// its saved consent is removed from the settings.
     RevokeBackgroundSignIn(ClusterId),
     /// Keep watching `cluster` for the running session only, over its saved choice, or use the
     /// saved choice again. Never written. Turning it on runs no exec plugin until its background
