@@ -205,6 +205,13 @@ pub enum Command {
     ApproveKeepWatching(crate::keep_watching::PluginApproval),
     /// Turns the background sign-in toggle off: no new launch, and its background watch stops.
     RevokeBackgroundSignIn(ClusterId),
+    /// Keep watching `cluster` for the running session only, over its saved choice, or use the
+    /// saved choice again. Never written. Turning it on runs no exec plugin until its background
+    /// sign-in toggle is turned on, as for [`Command::SetKeepWatching`].
+    SetSessionKeepWatching {
+        cluster: ClusterId,
+        choice: crate::keep_watching::SessionKeepWatching,
+    },
 }
 
 /// What a member of the running set is doing.
@@ -327,6 +334,13 @@ pub(crate) enum Request {
     OfferKeepWatching {
         cluster: ClusterId,
         shown: u64,
+        /// What its approval is for.
+        origin: crate::keep_watching::ApprovalOrigin,
+        /// How many times the cluster's grant was ended when the offer was asked for: an Off
+        /// after the click refuses its approval.
+        revocations: u64,
+        /// Whether the view clicked showed the choice saved on, if known.
+        saved: Option<bool>,
         reply: oneshot::Sender<Result<crate::keep_watching::PluginOffer, String>>,
     },
     /// An offer to turn on `cluster`'s background sign-in from a Settings row, for the
@@ -945,17 +959,42 @@ impl CoreHandle {
 
     /// The first step of turning on `cluster`'s background sign-in toggle, for the definition the
     /// toggle showed ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)). A
-    /// newer offer replaces an older one. `Err` says why it can't be turned on.
+    /// newer offer replaces an older one. `Err` says why it can't be turned on. Its approval is for
+    /// the saved choice, and is refused if the grant is ended from now on: an Off after the click
+    /// wins over a late answer.
     pub fn offer_keep_watching(
         &self,
         cluster: &str,
         shown: u64,
     ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
     {
+        self.offer_keep_watching_for(
+            cluster,
+            shown,
+            crate::keep_watching::ApprovalOrigin::Saved,
+            None,
+        )
+    }
+
+    /// [`Self::offer_keep_watching`], approving `origin`: the saved choice or the session's.
+    /// `saved` is whether the view clicked showed the choice saved on
+    /// ([`KeepWatchView::saved`](crate::keep_watching::KeepWatchView::saved)): an approval for the
+    /// saved choice is refused, writing nothing, once the saved choice is no longer that.
+    pub fn offer_keep_watching_for(
+        &self,
+        cluster: &str,
+        shown: u64,
+        origin: crate::keep_watching::ApprovalOrigin,
+        saved: Option<bool>,
+    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
+    {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::OfferKeepWatching {
             cluster: cluster.to_owned(),
             shown,
+            origin,
+            revocations: self.kept.revocations(cluster),
+            saved,
             reply,
         });
         async move {
@@ -1438,7 +1477,7 @@ impl CoreHandle {
     ) -> impl Future<Output = Result<Arc<crate::Settings>, String>> + Send + 'static {
         for write in &writes {
             if let crate::settings::SettingsWrite::KeepWatching { context, on: None } = write {
-                self.end_kept_grant(context);
+                self.kept.saved_off(&self.forwards, context);
             }
         }
         // A consent a row's switch gave is refused if its grant is ended from now on.
@@ -2050,14 +2089,33 @@ impl CoreHandle {
     /// dropped.
     pub fn send(&self, command: Command) {
         // Ending a grant does not wait its turn behind a save the queue may be stuck on.
-        if let Command::RevokeBackgroundSignIn(cluster)
-        | Command::DisconnectCluster(cluster)
-        | Command::SetKeepWatching {
-            cluster,
-            definition: None,
-        } = &command
-        {
-            self.end_kept_grant(cluster);
+        let ends = match &command {
+            Command::RevokeBackgroundSignIn(cluster)
+            | Command::DisconnectCluster(cluster)
+            | Command::SetSessionKeepWatching {
+                cluster,
+                choice: crate::keep_watching::SessionKeepWatching::Off,
+            } => Some(cluster.clone()),
+            // The saved choice off ends the sign-in at once; port-forwards of a cluster the
+            // session keeps watching go on (#962).
+            Command::SetKeepWatching {
+                cluster,
+                definition: None,
+            } => {
+                self.kept.saved_off(&self.forwards, cluster);
+                None
+            }
+            // Using the saved choice again is an Off for a cluster kept for the session alone
+            // (#962). A save still queued that turns it on finds its consent ended: the later
+            // choice wins, and nothing runs without being turned on again.
+            Command::SetSessionKeepWatching {
+                cluster,
+                choice: crate::keep_watching::SessionKeepWatching::UseSaved,
+            } if self.kept.kept_for_session_only(cluster) => Some(cluster.clone()),
+            _ => None,
+        };
+        if let Some(cluster) = ends {
+            self.end_kept_grant(&cluster);
         }
         if let Command::DisconnectCluster(cluster) = &command {
             self.disconnects.bump(cluster);
@@ -2563,6 +2621,50 @@ mod tests {
         assert_eq!(core.kept.revocations("dev"), revocations + 1);
         assert!(other.grant(CredentialSource::Plugin).allowed());
         let _ = save.await;
+    }
+
+    // covers UP-139: every Off for keep watching for the session ends the cluster's grant before
+    // the command is queued: off for the session, the saved choice off while the session keeps
+    // it on, and Use saved setting while it is on for the session alone. Use saved setting over
+    // a saved on ends nothing. An approval sent carries the revocations counted then.
+    #[tokio::test]
+    async fn every_session_off_ends_the_grant_before_it_is_queued() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        use crate::keep_watching::SessionKeepWatching;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path());
+        let sent = |command: Command, session_only: bool| {
+            let access = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+            let held = core.kept.hold_access("dev", &access);
+            let grant = access.grant(CredentialSource::Plugin);
+            assert!(grant.allowed());
+            let ids: std::collections::HashSet<_> =
+                session_only.then(|| "dev".to_owned()).into_iter().collect();
+            core.kept.set_session_choices(ids.clone(), ids);
+            core.send(command);
+            drop(held);
+            !grant.allowed()
+        };
+        let use_saved = || Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::UseSaved,
+        };
+        // The manager idle, so it can't share its own choices between the two steps.
+        let _ = core.keep_watching().await;
+        assert!(sent(use_saved(), true), "on for the session alone");
+        let _ = core.keep_watching().await;
+        assert!(!sent(use_saved(), false), "saved on too, it stays watched");
+        let off = Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::Off,
+        };
+        assert!(sent(off, false), "off for the session");
+        let saved_off = Command::SetKeepWatching {
+            cluster: "dev".into(),
+            definition: None,
+        };
+        assert!(sent(saved_off, true), "the saved choice off");
     }
 
     #[tokio::test]

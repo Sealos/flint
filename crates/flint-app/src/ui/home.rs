@@ -13,6 +13,7 @@ use flint_core::settings::ClusterTag;
 use flint_core::telemetry::VersionCheck;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -53,6 +54,11 @@ pub(super) fn status_word(status: KeepWatching) -> &'static str {
         KeepWatching::Paused => "paused",
         _ => "not watched",
     })
+}
+
+/// [`status_word`], marked when the state is the session's choice alone (#962).
+pub(super) fn card_status(status: KeepWatching, session: Option<bool>) -> String {
+    keep_watching::for_session(status_word(status), session)
 }
 
 /// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
@@ -144,14 +150,18 @@ pub(super) type OnSignIn = Rc<dyn Fn(CardSignIn, &mut App)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeepButton {
     pub enabled: bool,
+    /// What a click does ([`keep_watching::button_label`]).
+    pub label: &'static str,
     pub tip: String,
 }
 
 /// The Keep Watching button of a cluster not kept watching. Enabled only where the row menu's
 /// toggle would turn watching on: a sign-in command still needs its own consent after that.
 pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> KeepButton {
+    let label = keep_watching::button_label(view);
     let disabled = |tip: &str| KeepButton {
         enabled: false,
+        label,
         tip: tip.to_owned(),
     };
     if !settings_ok {
@@ -160,14 +170,31 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
     let Some(view) = view else {
         return disabled("Flint is still reading this cluster's sign-in.");
     };
+    // Off for the session over a saved on (#962): the click saves off, as its label says. One that
+    // saves on is checked as the toggle's turn on is.
+    if view.session.is_some() && !keep_watching::saves_on(view) {
+        return KeepButton {
+            enabled: true,
+            label,
+            tip: keep_watching::view_tip(Some(view), true),
+        };
+    }
     if let Some(why) = &view.refusal {
         return disabled(why);
+    }
+    if view.session.is_some() && view.definition.is_some() {
+        return KeepButton {
+            enabled: true,
+            label,
+            tip: keep_watching::view_tip(Some(view), true),
+        };
     }
     if view.status != KeepWatching::Off || view.definition.is_none() {
         return disabled("This cluster can't be kept watching now.");
     }
     KeepButton {
         enabled: true,
+        label,
         tip: keep_watching::toggle_tip(KeepWatching::Off, false).to_owned(),
     }
 }
@@ -250,6 +277,20 @@ pub(super) struct HomeRow {
     pub label: String,
     pub tag: Option<ClusterTag>,
     pub keep: KeepButton,
+    /// Its state: "not watched", or "paused · this session" while the session turned it off.
+    pub state: String,
+    /// What a restart goes back to while a choice for the session is set.
+    pub state_tip: Option<&'static str>,
+}
+
+/// A row's state and its tooltip ([`HomeRow::state`]): a cluster turned off for the session alone
+/// says so, and what a restart goes back to.
+pub(super) fn row_state(view: Option<&KeepWatchView>) -> (String, Option<&'static str>) {
+    let tip = view.and_then(keep_watching::session_tip);
+    match view.and_then(|view| view.session) {
+        Some(false) => (keep_watching::for_session("paused", Some(false)), tip),
+        _ => ("not watched".to_owned(), tip),
+    }
 }
 
 /// A watched cluster on the home screen.
@@ -258,6 +299,10 @@ pub(super) struct WatchedCard<'a> {
     /// Its name as shown.
     pub shown: String,
     pub status: KeepWatching,
+    /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
+    pub session: Option<bool>,
+    /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
+    pub session_tip: Option<&'static str>,
     /// Its card once read; until then its name and state stand in.
     pub card: Option<&'a HomeCard>,
     /// Its Sign in, or why it is disabled.
@@ -354,14 +399,16 @@ fn render_watched(
         cluster,
         shown,
         status,
+        session,
+        session_tip,
         card,
         sign_in,
         waiting_for,
         cancel,
     } = watched;
     let status_text = SharedString::from(match waiting_for {
-        Some(wait) => wait.clone(),
-        None => status_word(*status).to_owned(),
+        Some(wait) => keep_watching::for_session(wait, *session),
+        None => card_status(*status, *session),
     });
     let status_color = match status {
         KeepWatching::Watching => theme.success,
@@ -424,6 +471,11 @@ fn render_watched(
                                 .aria_label(status_text.clone())
                                 .text_color(theme.muted_foreground)
                                 .child(status_text.clone())
+                                .when_some(*session_tip, |el, tip| {
+                                    el.tooltip(move |window, cx| {
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                })
                                 .test_support(),
                         ),
                 )
@@ -478,7 +530,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
     let cluster = &row.cluster;
     h_flex()
         .id(SharedString::from(format!("home-row-{cluster}")))
-        .aria_label(format!("{}: not watched", row.label))
+        .aria_label(format!("{}: {}", row.label, row.state))
         .w_full()
         .gap_2()
         .px_2()
@@ -496,10 +548,14 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
         )
         .child(
             div()
+                .id(SharedString::from(format!("home-row-state-{cluster}")))
                 .flex_none()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("not watched"),
+                .child(row.state.clone())
+                .when_some(row.state_tip, |el, tip| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                }),
         )
         .child(open_button(
             format!("home-open-{cluster}"),
@@ -510,10 +566,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
             Button::new(SharedString::from(format!("home-keep-{cluster}")))
                 .xsmall()
                 .ghost()
-                .label(keep_watching::toggle_label(
-                    KeepWatching::Off,
-                    flint_core::keep_watching::BackgroundSignIn::NotNeeded,
-                ))
+                .label(row.keep.label)
                 .disabled(!row.keep.enabled)
                 .tooltip(row.keep.tip.clone())
                 .on_click(registry::on_click(ToggleKeepWatching {
@@ -639,7 +692,7 @@ mod tests {
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
         CardRoute, CardSignIn, HomeCard, HomeRead, ROUTE_CHANGED, blocked_reason, build,
-        card_sign_in, keep_button, plan, status_word,
+        card_sign_in, card_status, keep_button, plan, status_word,
     };
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
@@ -651,7 +704,24 @@ mod tests {
             definition,
             refusal: None,
             may_need_browser: false,
+            session: None,
+            saved: false,
+            route: None,
         }
+    }
+
+    // covers UP-139: a card whose state is the session's choice alone says so.
+    #[test]
+    fn a_card_kept_for_the_session_says_this_session() {
+        assert_eq!(
+            card_status(KeepWatching::Watching, Some(true)),
+            "watching · this session"
+        );
+        assert_eq!(card_status(KeepWatching::Watching, None), "watching");
+        assert_eq!(
+            card_status(KeepWatching::NeedsConfirming, Some(true)),
+            "sign-in needed · this session"
+        );
     }
 
     #[test]
@@ -739,6 +809,27 @@ mod tests {
         assert!(!button.enabled);
         assert_eq!(button.tip, "Five clusters are kept watching already.");
         assert!(!keep_button(Some(&view(KeepWatching::Off, Some(7))), false).enabled);
+    }
+
+    // covers UP-139: a row off for the session over a saved on offers what its click does, saving
+    // off, never a "Keep Watching" that would delete the saved entry; one saved off offers saving on.
+    #[test]
+    fn a_row_off_for_the_session_names_what_its_click_saves() {
+        let mut paused = view(KeepWatching::Off, Some(7));
+        paused.session = Some(false);
+        paused.saved = true;
+        let button = keep_button(Some(&paused), true);
+        assert!(button.enabled);
+        assert_eq!(button.label, "Stop Watching");
+        assert!(button.tip.contains("After a restart"), "{}", button.tip);
+        paused.saved = false;
+        let button = keep_button(Some(&paused), true);
+        assert!(button.enabled);
+        assert_eq!(button.label, "Keep Watching");
+        assert_eq!(
+            keep_button(Some(&view(KeepWatching::Off, Some(7))), true).label,
+            "Keep Watching"
+        );
     }
 
     fn read(cluster: &str, blocked: Option<String>) -> ClusterRead {
