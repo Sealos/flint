@@ -26,6 +26,7 @@ use super::registry::{
 
 const ROW_HEIGHT: f32 = 24.;
 const LINE_HEIGHT: f32 = 18.;
+const PANE_LOADING: &str = "Loading…";
 /// Lines moved by Page Up and Page Down.
 const PAGE: usize = 20;
 pub const EMPTY: &str = "No Helm releases on this cluster.";
@@ -298,6 +299,27 @@ impl HelmView {
             Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
             Load::Ready(releases) if releases.is_empty() => vec![EMPTY.to_owned()],
             Load::Ready(releases) => releases.iter().map(release_label).collect(),
+        }
+    }
+
+    /// What the selected release's pane shows, as the window's state reports it.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn view_state(&self) -> super::view_state::HelmTabState {
+        let release = self
+            .selected_release()
+            .map(|r| format!("{}/{}", r.namespace, r.name));
+        let lines = match &self.content {
+            _ if release.is_none() => Vec::new(),
+            Load::Loading => vec![PANE_LOADING.to_owned()],
+            Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
+            Load::Ready(lines) => (0..lines.len())
+                .map(|ix| lines.line(ix).to_owned())
+                .collect(),
+        };
+        super::view_state::HelmTabState {
+            pane: self.pane.label().to_lowercase(),
+            release,
+            lines,
         }
     }
 
@@ -593,7 +615,7 @@ impl HelmView {
         match &self.content {
             _ if self.selected.is_none() => div().into_any_element(),
             Load::Loading => self
-                .message("helm-pane-loading", "Loading…".to_owned(), cx)
+                .message("helm-pane-loading", PANE_LOADING.to_owned(), cx)
                 .into_any_element(),
             Load::HelmMissing(error) | Load::Failed(error) => self
                 .message("helm-pane-error", error.to_string(), cx)
@@ -796,13 +818,18 @@ impl Render for HelmView {
 
 #[cfg(test)]
 mod tests {
-    use flint_core::helm::{HelmDetails, HelmError, HelmOutput, HelmRelease, HelmRevision};
+    use flint_core::helm::{
+        HelmDetails, HelmError, HelmOutput, HelmRelease, HelmRevision, MASK, mask_values,
+    };
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use serde_json::json;
 
     use crate::ui::dock::DockItem as _;
+    use crate::ui::support_tests::{TestWorkspace, open_workspace};
 
     use super::{
-        Lines, NO_VALUES, Pane, details_text, history_text, keep_selection, pane_lines,
-        release_label,
+        HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text, keep_selection,
+        pane_lines, release_label,
     };
 
     fn release(name: &str, namespace: &str) -> HelmRelease {
@@ -816,15 +843,110 @@ mod tests {
         }
     }
 
+    fn open_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": "kind-beta"}),
+        )
+        .unwrap();
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn the_dock_state_reports_each_helm_pane(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        let details = HelmDetails {
+            name: "web".into(),
+            namespace: "demo".into(),
+            status: "deployed".into(),
+            ..HelmDetails::default()
+        };
+        let history = [HelmRevision {
+            revision: 2,
+            status: "deployed".into(),
+            chart: "web-1.0".into(),
+            updated: "now".into(),
+            description: "Upgrade complete".into(),
+        }];
+        const SECRET: &str = "example-unmasked-helm-password";
+        let masked = mask_values(json!({"password": SECRET})).unwrap();
+        assert!(masked.contains(MASK));
+        let details_display = details_text(&details);
+        let history_display = history_text(&history);
+        let manifest_yaml = "apiVersion: v1\n\nkind: ConfigMap\n";
+        let details = HelmOutput::Details(details.into());
+        let history = HelmOutput::History(history.into());
+        let values = HelmOutput::Text(masked.as_str().into());
+        let manifest = HelmOutput::Text(manifest_yaml.into());
+
+        for (pane, label, output, text) in [
+            (Pane::Details, "details", details, details_display.as_str()),
+            (Pane::History, "history", history, history_display.as_str()),
+            (Pane::Values, "values", values, masked.as_str()),
+            (Pane::Manifest, "manifest", manifest, manifest_yaml),
+        ] {
+            view.update(cx, |view, _| {
+                view.releases = Load::Ready([release("web", "demo")].into());
+                view.selected = Some(0);
+                view.pane = pane;
+                view.content = Load::Ready(pane_lines(pane, output));
+            });
+            let state = cx
+                .update_window(t.window, |_, window, cx| {
+                    t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+                })
+                .unwrap();
+            let tab = state
+                .dock
+                .tabs
+                .iter()
+                .find(|t| t.kind == "helm_releases")
+                .unwrap();
+            let helm = tab.helm.as_ref().unwrap();
+            assert_eq!(helm.pane, label);
+            assert_eq!(helm.release.as_deref(), Some("demo/web"));
+            assert_eq!(helm.lines, text.lines().collect::<Vec<_>>(), "{label}");
+            assert!(!serde_json::to_string(tab).unwrap().contains(SECRET));
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_helm_pane_state_reports_messages_for_the_selected_release(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        view.update(cx, |view, _| {
+            view.releases = Load::Ready([release("web", "demo")].into());
+            view.selected = Some(0);
+            view.content = Load::Loading;
+            assert_eq!(view.view_state().lines, ["Loading…"]);
+
+            let error = HelmError::NotStarted;
+            let message = error.to_string();
+            view.content = Load::Failed(error);
+            assert_eq!(view.view_state().lines, [message]);
+
+            view.selected = None;
+            let state = view.view_state();
+            assert_eq!(state.release, None);
+            assert!(state.lines.is_empty());
+        });
+    }
+
     // The action opens one tab per cluster, and a cluster helm may not run on says why.
     #[gpui_kit::test]
     async fn the_action_opens_the_tab_and_says_why_it_cannot_read(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use crate::ui::registry::ActionError;
-        use crate::ui::support_tests::open_workspace;
         use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
@@ -858,10 +980,9 @@ mod tests {
     #[gpui_kit::test]
     async fn a_missing_helm_is_a_message_and_a_failure_is_not(cx: &mut gpui_kit::TestAppContext) {
         use crate::ui::dock::TabStatus;
-        use crate::ui::support_tests::{WAIT, open_workspace};
+        use crate::ui::support_tests::WAIT;
         use crate::ui::view_state::TabStatusState;
         use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
@@ -918,7 +1039,6 @@ mod tests {
         use flint_core::helm::HelmError;
         use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options};
         use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-        use serde_json::json;
         use std::os::unix::fs::PermissionsExt as _;
 
         let server = FakeApiServer::start_blocking(Options::default()).unwrap();
@@ -974,9 +1094,6 @@ mod tests {
     // The warning about the binary is on screen with an accessible name, and blocks nothing.
     #[gpui_kit::test]
     async fn the_view_shows_the_binary_warning(cx: &mut gpui_kit::TestAppContext) {
-        use crate::ui::support_tests::open_workspace;
-        use serde_json::json;
-
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
         t.dispatch(
