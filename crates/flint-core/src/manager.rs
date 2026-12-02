@@ -790,6 +790,9 @@ impl ClusterManager {
             } => self.set_keep_watching(cluster, definition).await,
             Command::ApproveKeepWatching(approval) => self.approve_keep_watching(approval).await,
             Command::RevokeBackgroundSignIn(cluster) => self.revoke_background_sign_in(&cluster),
+            Command::SetSessionKeepWatching { cluster, choice } => {
+                self.set_session_keep_watching(cluster, choice);
+            }
             Command::SetAiExposed {
                 cluster,
                 server,
@@ -900,9 +903,14 @@ impl ClusterManager {
             Request::OfferKeepWatching {
                 cluster,
                 shown,
+                origin,
+                revocations,
+                saved,
                 reply,
             } => {
-                let _ = reply.send(self.offer_keep_watching(&cluster, shown));
+                let offer =
+                    self.offer_keep_watching_at(&cluster, shown, (origin, saved), revocations);
+                let _ = reply.send(offer);
             }
             Request::OfferSettingsSignIn {
                 cluster,

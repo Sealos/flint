@@ -24,6 +24,7 @@ use super::super::registry::{
     ShowHelmValues,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::clusters::ClustersModel;
 use super::super::compare::{self, CompareView};
@@ -63,8 +64,9 @@ use super::super::registry::{
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, EditAiScope, Handler, ShowAgentActivity,
-    ShowHelmReleases, ToggleKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession,
+    ShowAgentActivity, ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching,
+    UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
@@ -120,175 +122,180 @@ impl<E: InteractiveElement> Bind<ResourceList> for NotOnRows<Forward<E, Resource
 impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
-        Self::bind_row_actions(bind)
-            .bind::<ToggleCommandPalette>(|this, _, window, cx| {
-                this.toggle_palette_in(Mode::Actions, window, cx)
-            })
-            .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
-            .bind::<OpenObject>(Self::open_object)
-            .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
-            .bind::<GoBack>(Self::go_back)
-            .bind::<GoForward>(Self::go_forward)
-            .bind::<BackToList>(Self::back_to_list)
-            .bind::<FocusNextPane>(|this, _, window, cx| this.focus_pane(1, window, cx))
-            .bind::<FocusPreviousPane>(|this, _, window, cx| this.focus_pane(-1, window, cx))
-            .bind::<About>(Self::about)
-            .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
-            .bind::<SelectCluster>(Self::select_cluster)
-            .bind::<ExposeToAi>(Self::expose_to_ai)
-            .bind::<HideFromAi>(Self::hide_from_ai)
-            .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
-            .bind::<DisconnectCluster>(Self::ask_disconnect)
-            .bind::<CancelSignIn>(|ws, a, _, cx| {
-                let cluster = a.cluster.clone();
-                ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
-            })
-            .bind::<EditAiScope>(Self::edit_ai_scope)
-            .bind::<ShowAgentActivity>(Self::show_agent_activity)
-            .bind::<ShowHelmReleases>(Self::show_helm_releases)
-            .bind::<RefreshHelmReleases>(|ws, _, _, cx| ws.on_helm(cx, HelmView::refresh))
-            .bind::<SelectHelmRelease>(|ws, a, _, cx| {
-                ws.on_helm(cx, |view, cx| view.select_named(&a.namespace, &a.name, cx));
-            })
-            .bind::<ShowHelmDetails>(|ws, _, _, cx| {
-                ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Details, cx));
-            })
-            .bind::<ShowHelmHistory>(|ws, _, _, cx| {
-                ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::History, cx));
-            })
-            .bind::<ShowHelmValues>(|ws, _, _, cx| {
-                ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Values, cx));
-            })
-            .bind::<ShowHelmManifest>(|ws, _, _, cx| {
-                ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Manifest, cx));
-            })
-            .bind::<OpenCompare>(Self::open_compare)
-            .bind::<CompareObject>(Self::compare_object)
-            .bind::<ForwardPort>(Self::forward_port)
-            .bind::<ShowPortForwards>(Self::show_port_forwards)
-            .bind::<StartPortForward>(Self::start_port_forward)
-            .bind::<StopPortForward>(Self::stop_port_forward)
-            .bind::<StopAllPortForwards>(Self::stop_all_port_forwards)
-            .bind::<OpenForwardedPort>(Self::open_forwarded_port)
-            .bind::<UnlockCluster>(Self::unlock_cluster)
-            .bind::<RenameCluster>(Self::rename_cluster)
-            .bind::<SetClusterTag>(|this, action, _, cx| {
-                this.write_cluster_tag::<SetClusterTag>(
-                    &action.cluster,
-                    action.endpoint,
-                    Some(action.tag),
-                    cx,
-                )
-            })
-            .bind::<ClearClusterTag>(|this, action, _, cx| {
-                this.write_cluster_tag::<ClearClusterTag>(
-                    &action.cluster,
-                    action.endpoint,
-                    None,
-                    cx,
-                )
-            })
-            .bind::<LockCluster>(Self::lock_cluster)
-            .bind::<TrustCluster>(Self::trust_cluster)
-            .bind::<UntrustCluster>(Self::untrust_cluster)
-            .bind::<DeleteObject>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Delete, window, cx)
-            })
-            .bind::<ScaleObject>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Scale, window, cx)
-            })
-            .bind::<RestartObject>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::RolloutRestart, window, cx)
-            })
-            .bind::<RestartAcrossSet>(|this, _, window, cx| {
-                fleet_view::request(this, FleetChoice::RolloutRestart, window, cx)
-            })
-            .bind::<ScaleAcrossSet>(|this, _, window, cx| {
-                fleet_view::request(this, FleetChoice::Scale, window, cx)
-            })
-            .bind::<ApplyAcrossSet>(|this, _, window, cx| {
-                fleet_view::request(this, FleetChoice::ApplyYaml, window, cx)
-            })
-            .bind::<DeleteAcrossSet>(|this, _, window, cx| {
-                fleet_view::request(this, FleetChoice::Delete, window, cx)
-            })
-            .bind::<CordonNode>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Cordon, window, cx)
-            })
-            .bind::<UncordonNode>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Uncordon, window, cx)
-            })
-            .bind::<DrainNode>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Drain, window, cx)
-            })
-            .bind::<PauseAutoscaler>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Pause, window, cx)
-            })
-            .bind::<HoldReplicas>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::HoldReplicas, window, cx)
-            })
-            .bind::<ResumeAutoscaler>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Resume, window, cx)
-            })
-            .bind::<ProtectNode>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Protect, window, cx)
-            })
-            .bind::<UnprotectNode>(|this, _, window, cx| {
-                resource_actions::request(this, ResourceAction::Unprotect, window, cx)
-            })
-            .bind::<ShowDrainReport>(|this, _, window, cx| {
-                let names = this.cluster_names(cx);
-                resource_actions::show_drain_report(&names, window, cx)
-            })
-            .bind::<RetryConnection>(Self::retry_connection)
-            .bind::<CancelConnection>(|this, _, _, cx| {
-                if this.model.read(cx).can_cancel_connection() {
-                    this.model.update(cx, |model, _| model.cancel_connection());
-                }
-            })
-            .bind::<WatchAllKinds>(|this, _, _, cx| {
-                this.set_watch_mode(true, Some(WatchMode::All), cx)
-            })
-            .bind::<WatchOpenViewsOnly>(|this, _, _, cx| {
-                this.set_watch_mode(true, Some(WatchMode::OnView), cx)
-            })
-            .bind::<UseDefaultWatchMode>(|this, _, _, cx| this.set_watch_mode(true, None, cx))
-            .bind::<DefaultWatchAllKinds>(|this, _, _, cx| {
-                this.set_watch_mode(false, Some(WatchMode::All), cx)
-            })
-            .bind::<DefaultWatchOpenViewsOnly>(|this, _, _, cx| {
-                this.set_watch_mode(false, Some(WatchMode::OnView), cx)
-            })
-            .bind::<OpenView>(Self::open_view)
-            .bind::<SetNamespaces>(Self::set_namespaces)
-            .bind::<ToggleNamespace>(Self::toggle_namespace)
-            .bind::<AddNamespace>(Self::add_namespace)
-            .bind::<ShowAllNamespaces>(|this, _, _, cx| {
-                if this.cluster.is_some() {
-                    this.set_namespace_filter(Vec::new(), cx)
-                }
-            })
-            .bind::<OpenNamespaceFilter>(|this, _, _, cx| {
-                this.namespace_popover_open = true;
-                cx.notify();
-            })
-            .bind::<NamespacePickerNext>(|this, _, window, cx| {
-                this.move_in_namespace_picker(true, window, cx)
-            })
-            .bind::<NamespacePickerPrevious>(|this, _, window, cx| {
-                this.move_in_namespace_picker(false, window, cx)
-            })
-            .bind::<SetPaneWidth>(Self::set_pane_width)
-            .bind::<OpenSelectorLogs>(Self::open_selector_logs)
-            .bind::<OpenPodLogs>(Self::open_pod_logs)
-            .bind::<RetryPodStream>(Self::retry_pod_stream)
-            .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
-                Ok(()) => {
-                    let height = f32::from(window.viewport_size().height);
-                    this.resize_dock(action.height, height, cx);
-                }
-                Err(e) => tracing::warn!("{e}"),
-            })
+        let bind = Self::bind_row_actions(bind);
+        bind.bind::<ToggleCommandPalette>(|this, _, window, cx| {
+            this.toggle_palette_in(Mode::Actions, window, cx)
+        })
+        .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
+        .bind::<OpenObject>(Self::open_object)
+        .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
+        .bind::<GoBack>(Self::go_back)
+        .bind::<GoForward>(Self::go_forward)
+        .bind::<BackToList>(Self::back_to_list)
+        .bind::<FocusNextPane>(|this, _, window, cx| this.focus_pane(1, window, cx))
+        .bind::<FocusPreviousPane>(|this, _, window, cx| this.focus_pane(-1, window, cx))
+        .bind::<About>(Self::about)
+        .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
+        .bind::<SelectCluster>(Self::select_cluster)
+        .bind::<ExposeToAi>(Self::expose_to_ai)
+        .bind::<HideFromAi>(Self::hide_from_ai)
+        .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, true, cx);
+        })
+        .bind::<StopWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, false, cx);
+        })
+        .bind::<UseSavedKeepWatching>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| {
+                m.set_session_keep_watching(cluster, SessionKeepWatching::UseSaved);
+            });
+        })
+        .bind::<DisconnectCluster>(Self::ask_disconnect)
+        .bind::<CancelSignIn>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
+        })
+        .bind::<EditAiScope>(Self::edit_ai_scope)
+        .bind::<ShowAgentActivity>(Self::show_agent_activity)
+        .bind::<ShowHelmReleases>(Self::show_helm_releases)
+        .bind::<RefreshHelmReleases>(|ws, _, _, cx| ws.on_helm(cx, HelmView::refresh))
+        .bind::<SelectHelmRelease>(|ws, a, _, cx| {
+            ws.on_helm(cx, |view, cx| view.select_named(&a.namespace, &a.name, cx));
+        })
+        .bind::<ShowHelmDetails>(|ws, _, _, cx| {
+            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Details, cx));
+        })
+        .bind::<ShowHelmHistory>(|ws, _, _, cx| {
+            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::History, cx));
+        })
+        .bind::<ShowHelmValues>(|ws, _, _, cx| {
+            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Values, cx));
+        })
+        .bind::<ShowHelmManifest>(|ws, _, _, cx| {
+            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Manifest, cx));
+        })
+        .bind::<OpenCompare>(Self::open_compare)
+        .bind::<CompareObject>(Self::compare_object)
+        .bind::<ForwardPort>(Self::forward_port)
+        .bind::<ShowPortForwards>(Self::show_port_forwards)
+        .bind::<StartPortForward>(Self::start_port_forward)
+        .bind::<StopPortForward>(Self::stop_port_forward)
+        .bind::<StopAllPortForwards>(Self::stop_all_port_forwards)
+        .bind::<OpenForwardedPort>(Self::open_forwarded_port)
+        .bind::<UnlockCluster>(Self::unlock_cluster)
+        .bind::<RenameCluster>(Self::rename_cluster)
+        .bind::<SetClusterTag>(|this, action, _, cx| {
+            this.write_cluster_tag::<SetClusterTag>(
+                &action.cluster,
+                action.endpoint,
+                Some(action.tag),
+                cx,
+            )
+        })
+        .bind::<ClearClusterTag>(|this, action, _, cx| {
+            this.write_cluster_tag::<ClearClusterTag>(&action.cluster, action.endpoint, None, cx)
+        })
+        .bind::<LockCluster>(Self::lock_cluster)
+        .bind::<TrustCluster>(Self::trust_cluster)
+        .bind::<UntrustCluster>(Self::untrust_cluster)
+        .bind::<DeleteObject>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Delete, window, cx)
+        })
+        .bind::<ScaleObject>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Scale, window, cx)
+        })
+        .bind::<RestartObject>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::RolloutRestart, window, cx)
+        })
+        .bind::<RestartAcrossSet>(|this, _, window, cx| {
+            fleet_view::request(this, FleetChoice::RolloutRestart, window, cx)
+        })
+        .bind::<ScaleAcrossSet>(|this, _, window, cx| {
+            fleet_view::request(this, FleetChoice::Scale, window, cx)
+        })
+        .bind::<ApplyAcrossSet>(|this, _, window, cx| {
+            fleet_view::request(this, FleetChoice::ApplyYaml, window, cx)
+        })
+        .bind::<DeleteAcrossSet>(|this, _, window, cx| {
+            fleet_view::request(this, FleetChoice::Delete, window, cx)
+        })
+        .bind::<CordonNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Cordon, window, cx)
+        })
+        .bind::<UncordonNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Uncordon, window, cx)
+        })
+        .bind::<DrainNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Drain, window, cx)
+        })
+        .bind::<PauseAutoscaler>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Pause, window, cx)
+        })
+        .bind::<HoldReplicas>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::HoldReplicas, window, cx)
+        })
+        .bind::<ResumeAutoscaler>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Resume, window, cx)
+        })
+        .bind::<ProtectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Protect, window, cx)
+        })
+        .bind::<UnprotectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Unprotect, window, cx)
+        })
+        .bind::<ShowDrainReport>(|this, _, window, cx| {
+            let names = this.cluster_names(cx);
+            resource_actions::show_drain_report(&names, window, cx)
+        })
+        .bind::<RetryConnection>(Self::retry_connection)
+        .bind::<CancelConnection>(|this, _, _, cx| {
+            if this.model.read(cx).can_cancel_connection() {
+                this.model.update(cx, |model, _| model.cancel_connection());
+            }
+        })
+        .bind::<WatchAllKinds>(|this, _, _, cx| this.set_watch_mode(true, Some(WatchMode::All), cx))
+        .bind::<WatchOpenViewsOnly>(|this, _, _, cx| {
+            this.set_watch_mode(true, Some(WatchMode::OnView), cx)
+        })
+        .bind::<UseDefaultWatchMode>(|this, _, _, cx| this.set_watch_mode(true, None, cx))
+        .bind::<DefaultWatchAllKinds>(|this, _, _, cx| {
+            this.set_watch_mode(false, Some(WatchMode::All), cx)
+        })
+        .bind::<DefaultWatchOpenViewsOnly>(|this, _, _, cx| {
+            this.set_watch_mode(false, Some(WatchMode::OnView), cx)
+        })
+        .bind::<OpenView>(Self::open_view)
+        .bind::<SetNamespaces>(Self::set_namespaces)
+        .bind::<ToggleNamespace>(Self::toggle_namespace)
+        .bind::<AddNamespace>(Self::add_namespace)
+        .bind::<ShowAllNamespaces>(|this, _, _, cx| {
+            if this.cluster.is_some() {
+                this.set_namespace_filter(Vec::new(), cx)
+            }
+        })
+        .bind::<OpenNamespaceFilter>(|this, _, _, cx| {
+            this.namespace_popover_open = true;
+            cx.notify();
+        })
+        .bind::<NamespacePickerNext>(|this, _, window, cx| {
+            this.move_in_namespace_picker(true, window, cx)
+        })
+        .bind::<NamespacePickerPrevious>(|this, _, window, cx| {
+            this.move_in_namespace_picker(false, window, cx)
+        })
+        .bind::<SetPaneWidth>(Self::set_pane_width)
+        .bind::<OpenSelectorLogs>(Self::open_selector_logs)
+        .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<RetryPodStream>(Self::retry_pod_stream)
+        .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
+            Ok(()) => {
+                let height = f32::from(window.viewport_size().height);
+                this.resize_dock(action.height, height, cx);
+            }
+            Err(e) => tracing::warn!("{e}"),
+        })
     }
 
     /// Registers the workspace's actions on its root element, and forwards the open views'.
@@ -340,6 +347,19 @@ impl Workspace {
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
+            // Nothing is written: these need no readable settings.
+            .add::<KeepWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<KeepWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<StopWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<StopWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<UseSavedKeepWatching>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<UseSavedKeepWatching>(&a.cluster, cx),
+            )
             .add::<DisconnectCluster>(|_, _| true, |ws, a, cx| ws.check_disconnect(&a.cluster, cx))
             .add::<CancelSignIn>(
                 |_, _| true,
@@ -1523,13 +1543,34 @@ impl Workspace {
         let Some(view) = self.model.read(cx).keep_watching(&cluster).cloned() else {
             return;
         };
-        if !keep_watching::turns_on(view.status, view.sign_in) {
+        if !keep_watching::saves_on(&view) {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, None));
         } else if let Some(definition) = view.definition {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
         }
+    }
+
+    /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving.
+    /// Turning it on lets no sign-in command run: that takes its background sign-in toggle.
+    fn keep_watching_for_session(&mut self, cluster: &str, on: bool, cx: &mut Context<Self>) {
+        let choice = if on {
+            let Some(definition) = self
+                .model
+                .read(cx)
+                .keep_watching(cluster)
+                .and_then(|view| view.definition)
+            else {
+                return;
+            };
+            SessionKeepWatching::On { definition }
+        } else {
+            SessionKeepWatching::Off
+        };
+        let cluster = cluster.to_owned();
+        self.model
+            .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
     }
 
     /// Opens the confirmation naming the context and its server (and the previous server, when

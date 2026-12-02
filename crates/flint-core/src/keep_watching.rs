@@ -721,6 +721,41 @@ pub struct KeepWatchView {
     pub definition: Option<u64>,
     /// Why it cannot be turned on, if so.
     pub refusal: Option<String>,
+    /// The choice made for the running session only, if one is: `Some(true)` on, `Some(false)`
+    /// off. While set it wins over [`Self::saved`], and it ends when the app quits or the saved
+    /// choice is used again ([`SessionKeepWatching::UseSaved`]).
+    pub session: Option<bool>,
+    /// Whether keep watching is saved on: what a restart goes back to.
+    pub saved: bool,
+    /// The route it is kept watching for, with its proxy ([`WatchedCluster::server`]): the
+    /// session's choice's when one is on, else the saved entry's. `None` while it is not kept.
+    pub route: Option<String>,
+}
+
+/// What an approval of the background sign-in toggle is for (#962), named when its offer is asked
+/// for ([`crate::CoreHandle::offer_keep_watching`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalOrigin {
+    /// The saved choice: approving writes the cluster's entry, as the toggle always did, even
+    /// while a choice for the session is set.
+    #[default]
+    Saved,
+    /// The choice for the running session: held until the app quits, never written. Refused
+    /// unless keep watching is on for the session.
+    Session,
+}
+
+/// A keep-watching choice for the running session only (#962), over the saved one. It is never
+/// written, so `flint mcp` and the next launch see only the saved choice. Turning it on lets no
+/// exec plugin run: that takes the background sign-in toggle, as for the saved choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKeepWatching {
+    /// On until the app quits, over the [`KeepWatchView::definition`] it was asked on.
+    On { definition: u64 },
+    /// Off until the app quits.
+    Off,
+    /// Drops the session's choice: the saved one applies again.
+    UseSaved,
 }
 
 #[cfg(test)]
