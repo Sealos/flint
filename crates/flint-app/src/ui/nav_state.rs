@@ -8,6 +8,7 @@ impl NavPanel {
     pub fn view_state(&self) -> Option<NavState> {
         // An open set's kinds are still coming; the active cluster's state is not theirs.
         let own = self.set.is_none();
+        let scroll_offset = -f32::from(self.scroll.offset().y);
         let error = self.error.as_deref().filter(|_| own).map(error_text);
         let Some((cluster, discovery)) = self.tree() else {
             if own {
@@ -23,6 +24,7 @@ impl NavPanel {
             return Some(NavState {
                 status,
                 error,
+                scroll_offset,
                 sections: Vec::new(),
             });
         };
@@ -73,6 +75,7 @@ impl NavPanel {
         Some(NavState {
             status: "ready",
             error,
+            scroll_offset,
             sections,
         })
     }

@@ -20,6 +20,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
@@ -2468,7 +2469,7 @@ impl Workspace {
         }
     }
 
-    fn render_nav_column(&self, width: f32, theme: &Theme) -> impl IntoElement {
+    fn render_nav_column(&self, width: f32, theme: &Theme, cx: &App) -> impl IntoElement {
         v_flex()
             .w(px(width))
             .h_full()
@@ -2480,7 +2481,22 @@ impl Workspace {
             .border_color(theme.sidebar_border)
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("RESOURCES", px(0.), theme))
-            .child(div().flex_1().min_h_0().child(self.nav.clone()))
+            .child(
+                // The scrollbar has a column of its own: clear of the rows, and of the resize
+                // handle's band at the pane's edge.
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(self.nav.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(Scrollbar::width())
+                            .h_full()
+                            .relative()
+                            .child(self.nav.read(cx).scrollbar()),
+                    ),
+            )
             .child(pane_handle(
                 "nav-edge",
                 Pane::Navigation,
@@ -4492,7 +4508,9 @@ impl Render for Workspace {
         let traffic_lights = super::theme::traffic_light_inset(window);
         h_flex()
             .id("workspace")
-            .key_context(registry::WORKSPACE)
+            .key_context(super::keymap::workspace_context(
+                self.model.read(cx).settings.keymap,
+            ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))
@@ -4546,7 +4564,7 @@ impl Render for Workspace {
                 cx,
             ))
             .when(self.nav_shown(cx), |el| {
-                el.child(self.render_nav_column(widths.navigation, theme))
+                el.child(self.render_nav_column(widths.navigation, theme, cx))
             })
             .child(
                 // The main area over the dock, which spans it whichever cluster is active.

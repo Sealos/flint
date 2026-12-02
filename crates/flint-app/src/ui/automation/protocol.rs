@@ -56,6 +56,12 @@ pub enum Command {
     /// Answers with the window point pressed. A later `MouseUp` ends the click, so a test can
     /// change the screen in between.
     MouseDown(Pointer),
+    /// Move the pointer to the point `Pointer` names, holding the left button down when `pressed`
+    /// (a drag after `MouseDown`) and not otherwise (a hover). Answers with the window point.
+    MouseMove {
+        pointer: Pointer,
+        pressed: bool,
+    },
     /// Release the left button at the point `Pointer` names, then let go of the modifiers.
     MouseUp(Pointer),
     /// Turn the mouse wheel at the point `Pointer` names by `by` points: positive scrolls down,
@@ -198,7 +204,7 @@ struct PointerArgs {
     modifiers: Vec<String>,
 }
 
-/// Reads where a `mouse_down`, `mouse_up` or `scroll` request acts.
+/// Reads a `mouse_down`, `mouse_move`, `mouse_up` or `scroll` request.
 fn pointer_of(cmd: &str, args: Value) -> Result<Pointer, Error> {
     let a: PointerArgs = args_of(cmd, args)?;
     let invalid = |why: &str| Error::new(ErrorCode::InvalidArgs, format!("{cmd}: {why}"));
@@ -393,6 +399,23 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
         }
         "mouse_down" => Command::MouseDown(pointer_of(cmd, args)?),
         "mouse_up" => Command::MouseUp(pointer_of(cmd, args)?),
+        "mouse_move" => {
+            let mut args = args;
+            let pressed = match args.as_object_mut().and_then(|map| map.remove("pressed")) {
+                None => false,
+                Some(Value::Bool(pressed)) => pressed,
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgs,
+                        "mouse_move: `pressed` is true or false",
+                    ));
+                }
+            };
+            Command::MouseMove {
+                pointer: pointer_of(cmd, args)?,
+                pressed,
+            }
+        }
         "scroll" => {
             let mut args = args;
             let by = args
@@ -584,6 +607,26 @@ mod tests {
                 at: PointerAt::Window { x: 10., y: 20.5 },
                 modifiers: vec![]
             })
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":10,"y":20.5,"pressed":true}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 10., y: 20.5 },
+                    modifiers: vec![]
+                },
+                pressed: true
+            }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":1,"y":2}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 1., y: 2. },
+                    modifiers: vec![]
+                },
+                pressed: false
+            }
         );
         assert_eq!(
             ok(r#"{"cmd":"scroll","args":{"id":"set-dashboard","by":120}}"#),

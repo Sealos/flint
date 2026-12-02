@@ -783,6 +783,21 @@ impl App {
         )
     }
 
+    /// Moves the pointer to window point `at` with the left button held (`pressed`, a drag after
+    /// [`App::mouse_down`]) or not (a hover), holding `modifiers`.
+    pub fn mouse_move_at(
+        &self,
+        at: (f32, f32),
+        pressed: bool,
+        modifiers: &[&str],
+    ) -> Result<(), AppError> {
+        self.pointer(
+            "mouse_move",
+            json!({ "x": at.0, "y": at.1, "pressed": pressed, "modifiers": modifiers }),
+        )
+        .map(drop)
+    }
+
     /// Releases the left button at window point `at` (what [`App::mouse_down`] answered, or
     /// another), holding `modifiers` for the release, then lets go of them.
     pub fn mouse_up(&self, at: (f32, f32), modifiers: &[&str]) -> Result<(), AppError> {
