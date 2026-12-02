@@ -174,6 +174,7 @@ pub struct PortForwardsView {
     selected: Option<u64>,
     scroll: ScrollHandle,
     row_menus: RowMenus<u64>,
+    menu_unfocused: bool,
     _inputs: [Subscription; 2],
 }
 
@@ -207,6 +208,7 @@ impl PortForwardsView {
             selected: None,
             scroll: ScrollHandle::new(),
             row_menus: RowMenus::default(),
+            menu_unfocused: false,
             _inputs: inputs,
         }
     }
@@ -780,9 +782,18 @@ impl RowMenuHost for PortForwardsView {
 
 impl Render for PortForwardsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus went to another pane: the menu must not stay drawn over it. The frame a menu
+        // opens in has not drawn it yet, so focus in it shows only from the next frame: the
+        // menu goes after two frames in a row with focus outside the panel.
         if self.row_menus.is_open() && !self.focus.contains_focused(window, cx) {
-            // Focus went to another pane: the menu must not stay drawn over it.
-            cx.defer_in(window, |view, _, cx| row_menu::dismiss_open_menu(view, cx));
+            if self.menu_unfocused {
+                row_menu::dismiss_open_menu(self, cx);
+            } else {
+                self.menu_unfocused = true;
+                cx.notify();
+            }
+        } else {
+            self.menu_unfocused = false;
         }
         let muted = cx.theme().muted_foreground;
         let form = self.render_form(cx).into_any_element();
