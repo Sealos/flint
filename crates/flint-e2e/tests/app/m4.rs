@@ -6,13 +6,15 @@
 //! Not here: UP-60 (the detail pane's container states, rollout progress and endpoints) has no
 //! automation state to read yet, UP-62 to UP-64 need the diagram, which is not built, and
 //! UP-66's sparkline needs a clock control. UP-66's figures and UP-65's counts are in
-//! `dashboard_usage.rs` and `dashboard_counts.rs`.
+//! `dashboard_usage.rs` and `dashboard_counts.rs`; what a count opens is below.
+
+use std::time::Duration;
 
 use anyhow::Result;
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
 use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
-use flint_e2e::fake_api::{Gvr, MetricsTarget, Options};
+use flint_e2e::fake_api::{FakePod, Gvr, MetricsTarget, Options};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -149,6 +151,206 @@ fn up_68_activity_feed() -> Result<()> {
     let state = app.wait_for("/detail/name", Equals(POD.into()))?;
     assert_eq!(state["detail"]["namespace"], "demo", "{}", state["detail"]);
     assert_eq!(state["dashboard"], Value::Null);
+    assert!(fake.writes().is_empty());
+    Ok(())
+}
+
+/// A fixture time `minutes` before the fixtures' "now", which the server moves to its start.
+fn ago(minutes: i64) -> String {
+    Timestamp::from_second(FIXTURE_NOW_SECONDS - minutes * 60)
+        .unwrap()
+        .to_string()
+}
+
+/// A Deployment of three replicas with the given status fields and `Progressing` condition.
+fn deployment(name: &str, status: Value, progressing: Value) -> Value {
+    let mut status = status;
+    status["observedGeneration"] = json!(2);
+    status["conditions"] = json!([progressing]);
+    json!({
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": name, "namespace": "demo", "uid": format!("uid-{name}"),
+                     "generation": 2, "creationTimestamp": ago(600)},
+        "spec": {"replicas": 3, "selector": {"matchLabels": {"app": name}}, "template": {}},
+        "status": status,
+    })
+}
+
+fn progressing(status: &str, reason: &str, minutes: i64) -> Value {
+    json!({"type": "Progressing", "status": status, "reason": reason,
+           "message": format!("the rollout is {reason}"),
+           "lastUpdateTime": ago(minutes), "lastTransitionTime": ago(minutes)})
+}
+
+/// The pod names the open list shows, sorted.
+fn shown_pods(state: &Value) -> Vec<String> {
+    let mut names = row_names(state);
+    names.sort();
+    names
+}
+
+// covers UP-65: a click on a dashboard count opens the list of exactly the objects it counts: the
+// failing pods without their healthy neighbours, and the short Deployments of the short
+// workloads, not the Deployments that are whole.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_65_a_count_opens_exactly_the_objects_it_names() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let crash_looping = |name: &str| {
+        FakePod::new("demo", name, &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff")
+    };
+    fake.add_pod(crash_looping("failing-one"));
+    fake.add_pod(crash_looping("failing-two"));
+    fake.add_pod(FakePod::new("demo", "healthy", &["app"]));
+    let deployments = Gvr::new("apps", "v1", "deployments");
+    let short = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 1});
+    let whole = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3});
+    fake.set_object(
+        &deployments,
+        deployment(
+            "short-deploy",
+            short,
+            progressing("True", "NewReplicaSetAvailable", 180),
+        ),
+    );
+    fake.set_object(
+        &deployments,
+        deployment(
+            "whole-deploy",
+            whole,
+            progressing("True", "NewReplicaSetAvailable", 180),
+        ),
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+
+    // The overview reads its counts and lists as the feed fills; a click on a count before they
+    // are in refreshes them instead, so the click is repeated until the list opens.
+    let open = |action: &str, args: Value, kind: &str, rows: usize| -> Result<Value> {
+        for _ in 0..20 {
+            app.dispatch(action, args.clone())?;
+            let opened =
+                app.wait_for_within("/list/kind", Equals(kind.into()), Duration::from_secs(3));
+            if opened.is_ok() {
+                return Ok(app.wait_for("/list/shown", Equals(rows.into()))?);
+            }
+        }
+        anyhow::bail!("{action} {args} did not open {kind}")
+    };
+
+    // The fixtures' own crash-looping pod and the stuck image pull count beside the two added.
+    let state = open(
+        "dashboard::OpenProblemList",
+        json!({"category": "failing_pods"}),
+        "pods",
+        4,
+    )?;
+    let names = shown_pods(&state);
+    for failing in ["failing-one", "failing-two", "crash-loop"] {
+        assert!(names.iter().any(|n| n == failing), "{failing}: {names:?}");
+    }
+    for healthy in ["healthy", "fixture-db-0", "podinfo-c6497595d-b8chj"] {
+        assert!(!names.iter().any(|n| n == healthy), "{healthy}: {names:?}");
+    }
+
+    // Back on the overview, the short workloads open the Deployments that are short, and only them.
+    app.dispatch("workspace::OpenClusterOverview", Value::Null)?;
+    app.wait_for("/dashboard/warnings_available", Equals(true.into()))?;
+    let state = open(
+        "dashboard::OpenShortWorkloads",
+        json!({"kind": "deployments"}),
+        "deployments",
+        1,
+    )?;
+    assert_eq!(row_names(&state), ["short-deploy"], "{}", state["list"]);
+    assert!(fake.writes().is_empty());
+    Ok(())
+}
+
+/// The activity feed's row for the Deployment `name`'s rollout, if there is one.
+fn rollout_row<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
+    state["dashboard"]["warnings"]
+        .as_array()?
+        .iter()
+        .find(|row| row["name"] == name && !row["rollout"].is_null())
+}
+
+// covers UP-68: Deployments that are rolling out, stalled or just finished are rows of the
+// activity feed beside the Warning events, each opening its Deployment; one that finished more
+// than an hour ago and one that is not rolling are not.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_68_rollouts_are_rows_in_the_activity_feed() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let deployments = Gvr::new("apps", "v1", "deployments");
+    let complete = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3});
+    let moving = json!({"replicas": 4, "updatedReplicas": 1, "availableReplicas": 3});
+    let stuck = json!({"replicas": 4, "updatedReplicas": 1, "availableReplicas": 2});
+    for (name, status, condition) in [
+        (
+            "rolling",
+            moving,
+            progressing("True", "ReplicaSetUpdated", 2),
+        ),
+        (
+            "stalled",
+            stuck,
+            progressing("False", "ProgressDeadlineExceeded", 20),
+        ),
+        (
+            "just-done",
+            complete.clone(),
+            progressing("True", "NewReplicaSetAvailable", 10),
+        ),
+        (
+            "long-done",
+            complete.clone(),
+            progressing("True", "NewReplicaSetAvailable", 180),
+        ),
+    ] {
+        fake.set_object(&deployments, deployment(name, status, condition));
+    }
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+
+    // The Deployments are watched, so the rows are in once the overview has read them.
+    let state = app.wait_for(
+        "/dashboard/warnings",
+        Any(json!({"name": "stalled", "rollout": "Rollout stalled"})),
+    )?;
+    for (name, label) in [
+        ("rolling", "Rollout progressing"),
+        ("stalled", "Rollout stalled"),
+        ("just-done", "Rollout complete"),
+    ] {
+        let row = rollout_row(&state, name).unwrap_or_else(|| panic!("no row for {name}"));
+        assert_eq!(row["rollout"], label, "{row}");
+        assert_eq!(row["reason"], label, "{row}");
+        assert_eq!(row["kind"], "Deployment.apps", "{row}");
+        assert_eq!(row["namespace"], "demo", "{row}");
+        assert_eq!(row["opens"], true, "{row}");
+    }
+    assert_eq!(rollout_row(&state, "long-done"), None);
+    // The fixtures' Deployments are whole and not rolling.
+    assert_eq!(rollout_row(&state, "web"), None);
+    assert_eq!(rollout_row(&state, "podinfo"), None);
+    app.screenshot_themes("up68-rollout-rows")?;
+
+    // A click on a rollout's row opens its Deployment.
+    let id = rollout_row(&state, "stalled").expect("the stalled row")["id"]
+        .as_str()
+        .expect("the row's id")
+        .to_owned();
+    app.click(&id)?;
+    let state = app.wait_for("/detail/name", Equals("stalled".into()))?;
+    assert_eq!(state["detail"]["namespace"], "demo", "{}", state["detail"]);
     assert!(fake.writes().is_empty());
     Ok(())
 }
