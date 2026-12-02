@@ -1,6 +1,6 @@
 //! Which discovered kinds have held objects since the cluster was opened (ADR-0019).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{KindId, NavEntry, SyncState};
 
@@ -19,6 +19,10 @@ pub struct ObjectCount {
     pub objects: usize,
     /// Whether any object was held since the watch started, even if it is gone again.
     pub ever_had: bool,
+    /// How many times objects arrived (a count that rose, or a first object seen) since the
+    /// watch started. It only grows, so a window can tell activity after its start from
+    /// `ever_had` history before it.
+    pub arrivals: u64,
     /// The namespaces a namespace-limited list reads, `None` for a list of the whole cluster.
     pub limited_to: Option<std::sync::Arc<[String]>>,
     /// Whether the namespaces changed since the watch's state last settled: a
@@ -37,6 +41,14 @@ pub struct UseTracker {
     kinds: HashMap<KindId, KindUse>,
     /// The namespaces each namespace-limited kind was last counted in.
     limits: HashMap<KindId, std::sync::Arc<[String]>>,
+    /// The kinds whose count this window has read.
+    seen: HashSet<KindId>,
+    /// The kinds a watch already held objects of when this window first read them, with its
+    /// `arrivals` then: its `ever_had` is from before the window (a warm watch the tracker came
+    /// back to), so only later arrivals count as use.
+    carried: HashMap<KindId, u64>,
+    /// Whether this window began with a [`UseTracker::reset`], on watches that may be older.
+    restarted: bool,
 }
 
 impl UseTracker {
@@ -44,12 +56,20 @@ impl UseTracker {
         self.kinds.get(id).copied().unwrap_or_default()
     }
 
+    /// Starts a new window: what a watch held before it is not use. The next count read of a
+    /// kind is its starting point.
     pub fn reset(&mut self) {
+        self.restarted = true;
         self.kinds.clear();
         self.limits.clear();
+        self.seen.clear();
+        self.carried.clear();
     }
 
-    /// Returns whether any entry's use changed. A kind listed namespace by namespace forgets
+    /// Returns whether any entry's use changed. A kind that left `entries` (a CRD removed from
+    /// discovery) is forgotten, so one created again follows the first-list rule. A tracker that
+    /// reads a watch which held objects before it began (a warm watch kept across a cluster
+    /// switch) starts from the count it reads, not from that watch's history. A kind listed namespace by namespace forgets
     /// what it was when its namespaces change, since the objects counted came from others. A
     /// kind with no count (no watch read, or an update with no counts at all, as after a
     /// discovery refresh) keeps what it was: no count says nothing about its namespaces.
@@ -62,11 +82,21 @@ impl UseTracker {
         let states: HashMap<_, _> = states.iter().map(|(id, state)| (id, state)).collect();
         let counts: HashMap<_, _> = counts.iter().map(|(id, n)| (id, n)).collect();
         let mut changed = false;
+        let entries: Vec<&NavEntry> = entries.collect();
+        let current: HashSet<&KindId> = entries.iter().map(|e| &e.id).collect();
+        let before = self.kinds.len();
+        self.kinds.retain(|id, _| current.contains(id));
+        self.limits.retain(|id, _| current.contains(id));
+        self.seen.retain(|id| current.contains(id));
+        self.carried.retain(|id, _| current.contains(id));
+        changed |= self.kinds.len() != before;
         for entry in entries {
             let count = counts.get(&entry.id).copied();
             if let Some(count) = count
                 && self.limits.get(&entry.id) != count.limited_to.as_ref()
             {
+                self.seen.remove(&entry.id);
+                self.carried.remove(&entry.id);
                 let limit = count.limited_to.clone();
                 match limit {
                     Some(limit) => self.limits.insert(entry.id.clone(), limit),
@@ -74,11 +104,22 @@ impl UseTracker {
                 };
                 changed |= self.kinds.remove(&entry.id).is_some();
             }
+            if let Some(count) = count
+                && self.restarted
+                && self.seen.insert(entry.id.clone())
+                && count.ever_had
+                && count.objects == 0
+            {
+                self.carried.insert(entry.id.clone(), count.arrivals);
+            }
+            let since = self.carried.get(&entry.id).copied();
             let previous = self.get(&entry.id);
             let next = if !entry.watched_in_all_mode() {
                 KindUse::NotInUse
             } else if previous == KindUse::InUse
-                || count.is_some_and(|c| c.objects > 0 || c.ever_had)
+                || count.is_some_and(|c| {
+                    c.objects > 0 || (c.ever_had && since.is_none_or(|at| c.arrivals > at))
+                })
             {
                 KindUse::InUse
             } else if states.get(&entry.id).is_some_and(|state| settles(state))
@@ -195,8 +236,16 @@ mod tests {
         let mut tracker = UseTracker::default();
         let pods = entry(KindId::pods());
         let namespaces = entry(KindId::namespaces());
-        assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 0));
-        assert!(update(&mut tracker, &namespaces, SyncState::Unavailable, 0));
+        let both = [&pods, &namespaces];
+        let states = [
+            (pods.id.clone(), failed(RefusalCause::Denied)),
+            (namespaces.id.clone(), SyncState::Unavailable),
+        ];
+        let counts: Vec<_> = both
+            .iter()
+            .map(|e| (e.id.clone(), ObjectCount::default()))
+            .collect();
+        assert!(tracker.update(both.into_iter(), &states, &counts));
         assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
         assert_eq!(tracker.get(&namespaces.id), KindUse::NotInUse);
         assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 1));
@@ -215,6 +264,76 @@ mod tests {
             assert!(update(&mut tracker, &entry, SyncState::Synced, 2));
             assert_eq!(tracker.get(&entry.id), KindUse::NotInUse);
         }
+    }
+
+    // A warm watch outlives a cluster switch with its `ever_had`: the tracker that comes back
+    // starts from what the watch holds now.
+    #[test]
+    fn a_tracker_on_a_warm_watch_starts_from_the_current_count() {
+        let warm = |objects| ObjectCount {
+            objects,
+            ever_had: true,
+            ..ObjectCount::default()
+        };
+        let mut tracker = UseTracker::default();
+        tracker.reset();
+        let pods = entry(KindId::pods());
+        assert!(update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert!(!update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert!(update_with(&mut tracker, &pods, warm(1)));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        tracker.reset();
+        assert!(update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+    }
+
+    // On a warm watch, an object that came and went after the window began still counts.
+    #[test]
+    fn a_warm_watch_that_gains_and_loses_an_object_between_reads_unfolds() {
+        let warm = |arrivals| ObjectCount {
+            ever_had: true,
+            arrivals,
+            ..ObjectCount::default()
+        };
+        let mut tracker = UseTracker::default();
+        tracker.reset();
+        let jobs = entry(KindId::new("batch", "jobs"));
+        assert!(update_with(&mut tracker, &jobs, warm(3)));
+        assert_eq!(tracker.get(&jobs.id), KindUse::NotInUse);
+        assert!(update_with(&mut tracker, &jobs, warm(4)));
+        assert_eq!(tracker.get(&jobs.id), KindUse::InUse);
+    }
+
+    // A CRD that leaves discovery and comes back is a new kind: its first list decides again.
+    #[test]
+    fn a_kind_that_leaves_discovery_is_forgotten() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        let gadgets = entry(KindId::new("example.com", "gadgets"));
+        let both = [&pods, &gadgets];
+        let states: Vec<_> = both
+            .iter()
+            .map(|e| (e.id.clone(), SyncState::Synced))
+            .collect();
+        let used = ObjectCount {
+            objects: 1,
+            ..ObjectCount::default()
+        };
+        let counts: Vec<_> = both.iter().map(|e| (e.id.clone(), used.clone())).collect();
+        assert!(tracker.update(both.into_iter(), &states, &counts));
+        assert!(tracker.update(std::iter::once(&pods), &[], &[]));
+        assert_eq!(tracker.get(&gadgets.id), KindUse::Unknown);
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        let loading = [(gadgets.id.clone(), SyncState::Loading)];
+        assert!(!tracker.update(
+            [&pods, &gadgets].into_iter(),
+            &loading,
+            &[(gadgets.id.clone(), ObjectCount::default())]
+        ));
+        assert_eq!(tracker.get(&gadgets.id), KindUse::Unknown);
+        assert!(!tracker.update(std::iter::once(&pods), &[], &[]));
     }
 
     #[test]
@@ -237,6 +356,7 @@ mod tests {
         let seen = ObjectCount {
             objects: 0,
             ever_had: true,
+            arrivals: 0,
             limited_to: None,
             pending: false,
         };
@@ -251,6 +371,7 @@ mod tests {
         let limited = |namespaces: &[&str], objects| ObjectCount {
             objects,
             ever_had: objects > 0,
+            arrivals: 0,
             limited_to: Some(namespaces.iter().map(|n| (*n).to_owned()).collect()),
             pending: false,
         };
@@ -278,6 +399,7 @@ mod tests {
         let empty_in_a = ObjectCount {
             objects: 0,
             ever_had: false,
+            arrivals: 0,
             limited_to: Some(std::sync::Arc::from(["a".to_owned()])),
             pending: false,
         };
@@ -300,6 +422,7 @@ mod tests {
         let limited = |ns: &str, objects, pending| ObjectCount {
             objects,
             ever_had: objects > 0,
+            arrivals: 0,
             limited_to: Some(std::sync::Arc::from([ns.to_owned()])),
             pending,
         };

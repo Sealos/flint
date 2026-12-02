@@ -12,6 +12,7 @@ use flint_core::{FilterSpec, LineId, LineKey, LogFilter, RowEdit, SearchQuery, d
 use gpui_kit::*;
 
 use super::LogView;
+use super::log_model::ListChange;
 
 /// Stops the scan it watches when it is replaced, told to, or dropped with the tab, so that a
 /// scan nobody wants lets go of its snapshot at the next line.
@@ -409,14 +410,17 @@ impl LogView {
     /// steps for one frame, keeping the reader at `anchor` (the line at the top before the
     /// rows changed).
     fn take_list_through(&mut self, edits: Vec<RowEdit>, was_empty: bool, anchor: Option<LineId>) {
-        if crate::ui::log_model::too_many_edits(&edits) {
-            let rows = self.row_count();
-            self.list.reset(rows);
-            self.scroll_back_to(anchor);
-            return;
+        match crate::ui::log_model::edits_change(edits, self.row_count()) {
+            ListChange::Reset(rows) => {
+                self.list.reset(rows);
+                self.scroll_back_to(anchor);
+            }
+            ListChange::Edits(edits) => {
+                self.apply_edits(&edits);
+                self.after_row_edits(was_empty);
+            }
+            ListChange::Unchanged | ListChange::Splice { .. } => self.after_row_edits(was_empty),
         }
-        self.apply_edits(&edits);
-        self.after_row_edits(was_empty);
     }
 
     fn after_row_edits(&mut self, was_empty: bool) {

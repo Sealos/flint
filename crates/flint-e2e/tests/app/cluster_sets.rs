@@ -244,6 +244,64 @@ fn up_82_combine_clusters_into_one_view() -> Result<()> {
     Ok(())
 }
 
+/// The element id of the combined row of `name` on `cluster`.
+fn row_id_of(state: &Value, cluster: &str, name: &str) -> Option<String> {
+    open_rows(state)
+        .iter()
+        .find(|r| cell(r, "Cluster") == cluster && r["name"] == name)
+        .and_then(|r| r["id"].as_str())
+        .map(str::to_owned)
+}
+
+// covers UP-82: a set's row has the row menu, on its own cluster, by a right-click or the keys.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_82_a_set_rows_menu_opens_on_its_own_cluster() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_pods(&two.a, &[("api", "Running")]);
+    seed_pods(&two.b, &[("api", "Running")]);
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    let state = app.wait_for(ROWS, Test::at_least(2))?;
+
+    // A right-click selects the row of b, and its menu is named by cluster and uid.
+    let on_b = row_id_of(&state, B, "api").context("b's row")?;
+    app.right_click(&on_b)?;
+    let state = app.wait_for("/menu/entries", Any(json!({"label": "Copy Name"})))?;
+    let owner = state["menu"]["owner"].as_str().unwrap_or_default();
+    ensure!(
+        owner.starts_with(&format!("row-menu-{B}/")),
+        "{}",
+        state["menu"]
+    );
+    app.wait_for(ROWS, Any(json!({"id": on_b, "selected": true})))?;
+    app.wait_for("/detail/name", Equals("api".into()))?;
+    app.screenshot("up82-set-row-menu")?;
+    app.press_key("escape")?;
+    app.wait_for("/menu", Equals(Value::Null))?;
+
+    // Shift-F10 on the selected row of a opens a's menu.
+    let on_a = row_id_of(&state, A, "api").context("a's row")?;
+    app.click(&on_a)?;
+    app.wait_for(ROWS, Any(json!({"id": on_a, "selected": true})))?;
+    app.press_key("shift-f10")?;
+    let state = app.wait_for("/menu/entries", Any(json!({"label": "Copy Name"})))?;
+    let owner = state["menu"]["owner"].as_str().unwrap_or_default();
+    ensure!(
+        owner.starts_with(&format!("row-menu-{A}/")),
+        "{}",
+        state["menu"]
+    );
+    app.press_key("escape")?;
+    app.wait_for("/menu", Equals(Value::Null))?;
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
 // covers UP-83
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]

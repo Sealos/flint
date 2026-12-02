@@ -203,6 +203,8 @@ pub struct NavPanel {
     kinds_in_use: UseTracker,
     /// While a set is open: what each member's watches say, by member.
     member_use: HashMap<ClusterId, UseTracker>,
+    /// While a set is open: each member's watch states, to say whether any member can list a kind.
+    member_states: HashMap<ClusterId, HashMap<KindId, SyncState>>,
     folding: bool,
     expanded_more: HashMap<ClusterId, BTreeSet<String>>,
     /// Problem counts of the cluster or set on screen, by kind.
@@ -255,6 +257,7 @@ impl NavPanel {
             states: HashMap::new(),
             kinds_in_use: UseTracker::default(),
             member_use: HashMap::new(),
+            member_states: HashMap::new(),
             folding: false,
             expanded_more: HashMap::new(),
             problems: HashMap::new(),
@@ -326,7 +329,20 @@ impl NavPanel {
         };
         self.collapsed
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
-        self.expanded_more.retain(|cluster, _| listed(cluster));
+        self.expanded_more
+            .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+    }
+
+    /// The watch state text of `id`'s row, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn state_text_of(&self, id: &KindId) -> String {
+        state_text(self.state_of(id))
+    }
+
+    /// Whether the row of `id` shows a denial, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn denied(&self, id: &KindId) -> bool {
+        self.folding && self.state_of(id).is_some_and(SyncState::is_no_access)
     }
 
     /// The clusters whose open sections are remembered, for tests.
@@ -348,6 +364,7 @@ impl NavPanel {
             (None, Some(_)) => {
                 self.set = None;
                 self.member_use.clear();
+                self.member_states.clear();
                 cx.notify();
             }
             (Some(members), Some(set)) if set.built_from(&members) => {}
@@ -356,6 +373,7 @@ impl NavPanel {
                 self.set = Some(SetKinds::new(members));
                 if first {
                     self.member_use.clear();
+                    self.member_states.clear();
                 }
                 cx.notify();
             }
@@ -476,16 +494,30 @@ impl NavPanel {
         counts: &[(KindId, ObjectCount)],
         cx: &mut Context<Self>,
     ) -> bool {
-        let (true, Some(set)) = (self.folding, &self.set) else {
+        let Some(set) = &self.set else {
             return false;
         };
-        let Some(discovery) = set.member_discovery(member) else {
+        // Kept while the tree is not folded too: a refusal's reason shows either way.
+        let member_states: HashMap<KindId, SyncState> = states.iter().cloned().collect();
+        let states_changed = self.member_states.get(member) != Some(&member_states);
+        if states_changed {
+            self.member_states.insert(member.to_owned(), member_states);
+        }
+        let (true, Some(discovery)) = (self.folding, set.member_discovery(member)) else {
+            if states_changed {
+                cx.notify();
+            }
             return false;
         };
         let changed = self
             .member_use
             .entry(member.to_owned())
-            .or_default()
+            .or_insert_with(|| {
+                // A member's watches may be older than its tracker.
+                let mut tracker = UseTracker::default();
+                tracker.reset();
+                tracker
+            })
             .update(
                 discovery
                     .navigation
@@ -495,10 +527,45 @@ impl NavPanel {
                 states,
                 counts,
             );
-        if changed {
+        if changed || states_changed {
             cx.notify();
         }
         changed
+    }
+
+    /// The watch state a row shows for `id`. In a set, a kind is denied only when no member that
+    /// serves it, or has it watched, can list it, so its denial shows then (also with no active cluster), and one
+    /// member's refusal never dims a kind another lists.
+    fn state_of(&self, id: &KindId) -> Option<&SyncState> {
+        let Some(set) = &self.set else {
+            return self.states.get(id);
+        };
+        let state_in = |m: &ClusterId| self.member_states.get(m).and_then(|s| s.get(id));
+        let mut serving: Vec<Option<&SyncState>> =
+            set.serving_members(id).into_iter().map(state_in).collect();
+        // A member whose discovery can't vouch for the kind (a refresh that failed) may still
+        // have it watched: a live watch there means someone can list it.
+        let live = set
+            .unconfirmed_members(id)
+            .into_iter()
+            .filter_map(state_in)
+            .find(|s| !s.is_no_access());
+        if live.is_some() && !serving.is_empty() {
+            serving.push(live);
+        }
+        if serving.is_empty() {
+            return self.states.get(id);
+        }
+        if serving
+            .iter()
+            .all(|s| s.is_some_and(SyncState::is_no_access))
+        {
+            return serving[0];
+        }
+        self.states
+            .get(id)
+            .filter(|s| !s.is_no_access())
+            .or_else(|| serving.into_iter().flatten().find(|s| !s.is_no_access()))
     }
 
     /// Whether `kind` is in use: in the set, on any member that serves it.
@@ -521,6 +588,7 @@ impl NavPanel {
             self.folding = folding;
             self.kinds_in_use.reset();
             self.member_use.clear();
+            self.member_states.clear();
             self.track_use(&[], &[]);
             cx.notify();
         }
@@ -886,7 +954,7 @@ impl NavPanel {
     }
 
     fn entry_marker(&self, id: &KindId) -> Option<Marker> {
-        let state = self.states.get(id)?;
+        let state = self.state_of(id)?;
         if self.folding && state.is_no_access() {
             Some(Marker::Failed)
         } else {
@@ -896,7 +964,7 @@ impl NavPanel {
 
     fn render_entry(&self, entry: &NavEntry, theme: &Theme, cursor: bool) -> AnyElement {
         let is_selected = self.selected.as_ref() == Some(&entry.id);
-        let state = self.states.get(&entry.id);
+        let state = self.state_of(&entry.id);
         let mark = self.entry_marker(&entry.id);
         let state_text = state_text(state);
         let listable = entry.listable;

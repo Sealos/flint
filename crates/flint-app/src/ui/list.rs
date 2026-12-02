@@ -36,7 +36,7 @@ use list_model::{CELL_PADDING, CHAR_WIDTH};
 
 use super::list_model::{self, ColumnWidths, OldRevisionColumns, OldRevisions, SortSpec};
 use super::notice::notice;
-use super::row_menu::{OpenRowMenu, RowMenu};
+use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use flint_core::settings::SavedColumnWidths;
 
 use super::registry::{
@@ -321,11 +321,8 @@ pub struct ResourceList {
     computes_done: usize,
     focus: FocusHandle,
     filter: Entity<InputState>,
-    /// A row's context menu, for kinds that have one (pods and workloads: UP-47).
-    row_menu: Option<RowMenu>,
-    /// The row menu now open. The list holds it, not the row: opening the detail pane narrows
-    /// the row, which must not close the menu (#496).
-    open_row_menu: Option<OpenRowMenu>,
+    /// A row's context menu (UP-47), and the one now open.
+    row_menus: RowMenus<String>,
     _watch: Task<()>,
     _compute: Task<()>,
     _tick: Task<()>,
@@ -491,8 +488,7 @@ impl ResourceList {
             computes_done: 0,
             focus: cx.focus_handle(),
             filter,
-            row_menu: None,
-            open_row_menu: None,
+            row_menus: RowMenus::default(),
             _watch: watch,
             _compute: Task::ready(()),
             _tick: tick,
@@ -538,11 +534,10 @@ impl ResourceList {
 
     /// Gives each row a context menu built by `menu`; right-clicking a row selects it first.
     pub fn set_row_menu(&mut self, menu: RowMenu) {
-        self.row_menu = Some(menu);
+        self.row_menus.set_builder(menu);
     }
 
-    /// Opens the row menu of `uid` at `position`, replacing one already open. Built after the
-    /// press has been handled, so the menu sees the row it selected.
+    /// Opens the row menu of `uid` at `position`, replacing one already open.
     fn show_row_menu(
         &mut self,
         uid: String,
@@ -550,21 +545,7 @@ impl ResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(build) = self.row_menu.clone() else {
-            return;
-        };
-        let back_to = OpenRowMenu::focus_before(self.open_row_menu.take(), window, cx)
-            .unwrap_or_else(|| self.focus.clone());
-        cx.defer_in(window, move |list, window, cx| {
-            // The selection did not move there (a question about an unapplied edit is open):
-            // the menu's actions would be another row's.
-            if list.selected.as_ref().map(|s| &*s.uid) != Some(uid.as_str()) {
-                return;
-            }
-            let open = OpenRowMenu::open(&build, uid, position, back_to, window, cx);
-            list.open_row_menu = Some(open);
-            cx.notify();
-        });
+        row_menu::show_row_menu(self, uid, position, window, cx);
     }
 
     /// A right-press on the row `uid`, after its selection was asked for.
@@ -582,7 +563,7 @@ impl ResourceList {
     ///
     /// [`ShowRowMenu`]: super::registry::ShowRowMenu
     pub(in crate::ui) fn can_show_row_menu(&self) -> bool {
-        self.row_menu.is_some()
+        self.row_menus.has_builder()
             && self
                 .selected
                 .as_ref()
@@ -603,31 +584,7 @@ impl ResourceList {
     }
 
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
-        self.open_row_menu.is_some()
-    }
-
-    /// Called by the open menu when it is dismissed.
-    pub(in crate::ui) fn row_menu_closed(&mut self, cx: &mut Context<Self>) {
-        self.open_row_menu = None;
-        cx.notify();
-    }
-
-    /// The open menu to draw. One whose row has left the list is dismissed instead: its entries
-    /// would act on something no longer shown.
-    fn drawn_row_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.open_row_menu.as_ref()?;
-        let listed = self
-            .rows
-            .iter()
-            .any(|&ix| &*self.shown.rows[ix as usize].uid == open.uid());
-        if !listed {
-            let menu = open.menu().clone();
-            cx.defer_in(window, move |_, _, cx| {
-                menu.update(cx, |_, cx| cx.emit(DismissEvent));
-            });
-            return None;
-        }
-        open.element(window, cx)
+        self.row_menus.is_open()
     }
 
     /// The namespaces the drawn list fell back to, when the account cannot list all of them.
@@ -1522,7 +1479,7 @@ impl ResourceList {
     fn layout(&self, available: Option<f32>) -> (Vec<(usize, f32)>, usize) {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let bar_width = list_usage::BAR_CHARS as f32 * CHAR_WIDTH;
+        let bar_width = list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH;
         let (mut drawn, dropped) = list_model::fit_columns(
             columns,
             |i| width(self.widths.chars(i, &columns[i])),
@@ -1652,7 +1609,7 @@ impl ResourceList {
                         .usage
                         .bar_fits(column.role, width, CHAR_WIDTH, CELL_PADDING);
                 let bar_room = if with_bar {
-                    list_usage::BAR_CHARS as f32 * CHAR_WIDTH
+                    list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
                 } else {
                     0.
                 };
@@ -1718,26 +1675,41 @@ impl ResourceList {
                         el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
                     })
                     .when_some(bar, |el, bar| {
-                        el.child(usage_bar(bar, theme)).when_some(
-                            bar.level.marker(),
-                            |el, marker| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .font_semibold()
-                                        .text_color(theme.danger)
-                                        .child(marker),
-                                )
-                            },
-                        )
+                        el.child(usage_bar(
+                            bar,
+                            theme,
+                            format!("usage-bar-{}-{:?}", row.uid, column.role),
+                        ))
                     })
-                    .child(
-                        div()
+                    .map(|el| {
+                        let text = div()
                             .min_w_0()
                             .truncate()
                             .child(shown.clone())
-                            .test_text(shown),
-                    )
+                            .test_text(shown);
+                        if !with_bar {
+                            return el.child(text);
+                        }
+                        // The values sit right-aligned in a slot as wide as the column's widest,
+                        // and the Over marker in the room before the number, so neither moves
+                        // the bar.
+                        let marker = bar.and_then(|bar| bar.level.marker()).map(|marker| {
+                            div()
+                                .flex_none()
+                                .font_semibold()
+                                .text_color(theme.danger)
+                                .child(marker)
+                        });
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .justify_end()
+                                .w(px(self.usage.slot_chars(column.role) as f32 * CHAR_WIDTH))
+                                .children(marker)
+                                .child(text),
+                        )
+                    })
                     .when(column.role == ColumnRole::Name, |el| {
                         el.children(managed::marker(row, secrets, theme))
                     })
@@ -1745,10 +1717,10 @@ impl ResourceList {
                 el = el.child(cell);
             }
             let el = el.child(div().flex_1()).test_support();
-            elements.push(match &self.row_menu {
+            elements.push(match self.row_menus.has_builder() {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
-                Some(_) => {
+                true => {
                     let press = row_press(select, row.uid.to_string(), cx.weak_entity());
                     let on_right = press.clone();
                     div()
@@ -1764,7 +1736,7 @@ impl ResourceList {
                         .child(long_press_area(press))
                         .into_any_element()
                 }
-                None => el.into_any_element(),
+                false => el.into_any_element(),
             });
         }
         elements
@@ -2521,9 +2493,11 @@ const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_GAP: f32 = 8.;
 
 /// A usage bar: the fill is the use, the tick the request, and the end the limit.
-fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme) -> impl IntoElement {
+fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
     let colour = bar.level.color(theme);
     div()
+        .id(SharedString::from(id))
+        .test_support()
         .relative()
         .flex_none()
         .w(px(USAGE_BAR_WIDTH))
@@ -2629,6 +2603,37 @@ pub(super) fn row_menu_anchor(
     point(shown.left() + px(32.), row + px(ROW_HEIGHT))
 }
 
+impl RowMenuHost for ResourceList {
+    /// The row's uid.
+    type Row = String;
+
+    fn row_menus(&self) -> &RowMenus<String> {
+        &self.row_menus
+    }
+
+    fn row_menus_mut(&mut self) -> &mut RowMenus<String> {
+        &mut self.row_menus
+    }
+
+    fn is_selected_row(&self, uid: &String) -> bool {
+        self.selected.as_ref().map(|s| &*s.uid) == Some(uid.as_str())
+    }
+
+    fn is_listed_row(&self, uid: &String) -> bool {
+        self.rows
+            .iter()
+            .any(|&ix| &*self.shown.rows[ix as usize].uid == uid.as_str())
+    }
+
+    fn rows_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_menu_name(uid: &String) -> String {
+        format!("row-menu-{uid}")
+    }
+}
+
 impl Render for ResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The pane width from the last layout decides which wide columns fit. While it keeps
@@ -2649,7 +2654,7 @@ impl Render for ResourceList {
         self.dropped_wide = dropped;
         self.resort_if_drawn_changed(cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
-        let row_menu = self.drawn_row_menu(window, cx);
+        let open_menu = row_menu::drawn_row_menu(self, window, cx);
 
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
@@ -2718,12 +2723,12 @@ impl Render for ResourceList {
                         .test_support(),
                 )
             })
-            .children(row_menu)
+            .children(open_menu)
     }
 }
 
 /// Pressing a row for its menu, at a window position.
-type RowPress = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+pub(super) type RowPress = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// What pressing a row for its menu does: selects the row, then opens the menu on it.
 fn row_press(select: SelectRow, uid: String, list: WeakEntity<ResourceList>) -> RowPress {
@@ -2737,7 +2742,7 @@ fn row_press(select: SelectRow, uid: String, list: WeakEntity<ResourceList>) -> 
 }
 
 /// A finger has no right button: a long press on the row opens its menu too.
-fn long_press_area(press: RowPress) -> impl IntoElement {
+pub(super) fn long_press_area(press: RowPress) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
