@@ -85,6 +85,19 @@ pub enum Appearance {
     Dark,
 }
 
+/// Which keys the app listens to. The default keymap is the app's own; `terminal` adds the keys of
+/// terminal Kubernetes navigators (`j` and `k` to move, `l` for logs) on top of it. Both run the
+/// same registered actions, so a write action keeps its confirmation either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keymap {
+    /// The app's own keys only.
+    #[default]
+    Default,
+    /// The terminal-style keys as well, outside text fields and shell tabs.
+    Terminal,
+}
+
 /// A cluster as the user chose it: the context name and the API server URL it pointed to when
 /// the user chose it. Both must match for the choice to hold, so a context that is re-pointed,
 /// or has the same name in another `KUBECONFIG`, is not covered by it. AI exposure (ADR-0009),
@@ -529,6 +542,8 @@ pub(crate) fn set_proxy(
 pub struct Settings {
     /// Flint Light, Flint Dark, or whichever the system uses.
     pub appearance: Appearance,
+    /// The keymap in use. The app's own (`default`) unless chosen in Settings.
+    pub keymap: Keymap,
     /// Clusters the MCP server may see (ADR-0009), as context name plus API server URL. Empty by
     /// default: nothing is exposed.
     pub ai_exposed_clusters: Vec<AiExposure>,
@@ -679,6 +694,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             appearance: Appearance::default(),
+            keymap: Keymap::default(),
             ai_exposed_clusters: Vec::new(),
             trusted_clusters: Vec::new(),
             protect_local_clusters: false,
@@ -1082,6 +1098,7 @@ fn validate(settings: &Settings, path: &Path) -> Result<(), SettingsError> {
 /// The top-level keys of [`Settings`].
 const SETTINGS_KEYS: &[&str] = &[
     "appearance",
+    "keymap",
     "ai_exposed_clusters",
     "trusted_clusters",
     "protect_local_clusters",
@@ -1577,6 +1594,14 @@ pub fn set_appearance(dir: &Path, appearance: Appearance) -> Result<Settings, Se
     })
 }
 
+/// Sets the keymap and writes `settings.toml`. Returns the settings as written.
+pub fn set_keymap(dir: &Path, keymap: Keymap) -> Result<Settings, SettingsError> {
+    edit_settings(dir, |table, _| {
+        table.insert("keymap".into(), toml::Value::try_from(keymap)?);
+        Ok(())
+    })
+}
+
 /// Turns desktop notifications on or off and writes `settings.toml`. Returns the settings as
 /// written.
 pub fn set_desktop_notifications(dir: &Path, enabled: bool) -> Result<Settings, SettingsError> {
@@ -1596,6 +1621,7 @@ pub enum SettingsField {
     /// First, so a draft lists (and a log of a save names) the loosening of the write gate first.
     ProtectLocalClusters,
     Appearance,
+    Keymap,
     DesktopNotifications,
     WatchMode,
     /// A threshold: global (`cluster` is `None`) or one cluster's override.
@@ -1637,6 +1663,7 @@ impl SettingsField {
     pub fn key(&self) -> String {
         match self {
             SettingsField::Appearance => "appearance".to_owned(),
+            SettingsField::Keymap => "keymap".to_owned(),
             SettingsField::DesktopNotifications => "desktop_notifications".to_owned(),
             SettingsField::WatchMode => "watch_mode".to_owned(),
             SettingsField::Threshold {
@@ -1668,6 +1695,7 @@ impl SettingsField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsWrite {
     Appearance(Appearance),
+    Keymap(Keymap),
     DesktopNotifications(bool),
     /// The global watch mode, not a cluster's override.
     WatchMode(WatchMode),
@@ -1742,6 +1770,7 @@ impl SettingsWrite {
     pub fn field(&self) -> SettingsField {
         match self {
             SettingsWrite::Appearance(_) => SettingsField::Appearance,
+            SettingsWrite::Keymap(_) => SettingsField::Keymap,
             SettingsWrite::DesktopNotifications(_) => SettingsField::DesktopNotifications,
             SettingsWrite::WatchMode(_) => SettingsField::WatchMode,
             SettingsWrite::Threshold {
@@ -1768,6 +1797,7 @@ impl SettingsWrite {
     pub fn what(&self) -> &'static str {
         match self {
             SettingsWrite::Appearance(_) => "the appearance",
+            SettingsWrite::Keymap(_) => "the keymap",
             SettingsWrite::DesktopNotifications(_) => "desktop notifications",
             SettingsWrite::WatchMode(_) => "the watch mode",
             SettingsWrite::Threshold { .. } => "the threshold",
@@ -1788,6 +1818,7 @@ impl SettingsWrite {
     pub fn holds_in(&self, settings: &Settings) -> bool {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance == *a,
+            SettingsWrite::Keymap(k) => settings.keymap == *k,
             SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications == *on,
             SettingsWrite::WatchMode(m) => settings.watch_mode == *m,
             SettingsWrite::Threshold {
@@ -1827,6 +1858,7 @@ impl SettingsWrite {
     pub fn apply(&self, settings: &mut Settings) {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance = *a,
+            SettingsWrite::Keymap(k) => settings.keymap = *k,
             SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications = *on,
             SettingsWrite::WatchMode(m) => settings.watch_mode = *m,
             SettingsWrite::Threshold {
@@ -1877,6 +1909,9 @@ impl SettingsWrite {
         match self {
             SettingsWrite::Appearance(a) => {
                 table.insert("appearance".into(), toml::Value::try_from(a)?);
+            }
+            SettingsWrite::Keymap(k) => {
+                table.insert("keymap".into(), toml::Value::try_from(k)?);
             }
             SettingsWrite::DesktopNotifications(on) => {
                 table.insert("desktop_notifications".into(), toml::Value::Boolean(*on));
@@ -1978,6 +2013,7 @@ impl SettingsWrite {
     pub fn write(&self, dir: &Path) -> Result<Settings, SettingsError> {
         match self {
             SettingsWrite::Appearance(a) => set_appearance(dir, *a),
+            SettingsWrite::Keymap(k) => set_keymap(dir, *k),
             SettingsWrite::DesktopNotifications(on) => set_desktop_notifications(dir, *on),
             SettingsWrite::WatchMode(m) => set_watch_mode(dir, None, Some(*m)),
             SettingsWrite::Threshold {
@@ -4093,6 +4129,30 @@ mod tests {
     fn rejects_unknown_appearance() {
         assert!(toml::from_str::<Settings>("appearance = \"sepia\"").is_err());
         assert!(toml::from_str::<Settings>("appearance = \"Dark\"").is_err());
+    }
+
+    // covers UP-155
+    #[test]
+    fn the_keymap_is_off_until_chosen_and_is_one_typed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().keymap, Keymap::Default);
+        assert!(toml::from_str::<Settings>("keymap = \"vim\"").is_err());
+
+        let saved = SettingsWrite::Keymap(Keymap::Terminal)
+            .write(dir.path())
+            .unwrap();
+        assert_eq!(saved.keymap, Keymap::Terminal);
+        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert_eq!(text.trim(), "keymap = \"terminal\"");
+        assert_eq!(
+            SettingsWrite::Keymap(Keymap::Terminal).field().key(),
+            "keymap"
+        );
+
+        let mut settings = Settings::default();
+        assert!(!SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
+        SettingsWrite::Keymap(Keymap::Terminal).apply(&mut settings);
+        assert!(SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
     }
 
     // covers UP-126

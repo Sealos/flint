@@ -91,6 +91,24 @@ const NOT_ALLOWED: &str = "flint:not-allowed";
 /// A launch check's refusal for a program that is not there to start: told as the start's own
 /// "not found" ([`refused`]), so the error names the missing plugin.
 pub(crate) const PROGRAM_MISSING: &str = "flint:program-missing";
+const NOT_EXECUTABLE: &str = "flint:not-executable:";
+const DIRECTORY: &str = "flint:directory:";
+
+/// A launch check's refusal for a program whose file is there but may not be executed. It names
+/// the program by the file name of `command`, the command as the kubeconfig sets it
+/// ([`crate::redact::command_name`]), never by the path a search found: that path's directory
+/// can name the home folder. A command with no file name is not named.
+pub(crate) fn not_executable(command: &str) -> String {
+    let name = redact::command_name(command).unwrap_or_default();
+    format!("{NOT_EXECUTABLE}{name}")
+}
+
+/// A launch check's refusal for a program whose path is a directory, named as
+/// [`not_executable`] names it.
+pub(crate) fn directory(command: &str) -> String {
+    let name = redact::command_name(command).unwrap_or_default();
+    format!("{DIRECTORY}{name}")
+}
 
 /// What a plugin run returned.
 #[derive(Debug)]
@@ -916,6 +934,12 @@ pub(crate) fn problem(text: &str) -> Option<(Option<String>, PluginProblem)> {
     }
     if let Some(name) = text.strip_prefix(STOPPED) {
         return Some((named(name), PluginProblem::Stopped));
+    }
+    if let Some(name) = text.strip_prefix(NOT_EXECUTABLE) {
+        return Some((named(name), PluginProblem::NotExecutable));
+    }
+    if let Some(name) = text.strip_prefix(DIRECTORY) {
+        return Some((named(name), PluginProblem::Directory));
     }
     let name = text.strip_prefix(TOO_LARGE)?;
     Some((named(name), PluginProblem::TooLarge))

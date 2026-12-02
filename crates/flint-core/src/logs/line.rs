@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 
+use super::order::Place;
+
 /// A line's position in its session: assigned in arrival order, starting at 0, and never reused,
 /// so it stays valid (and comparable) after older lines are evicted from the ring buffer.
 pub type LineId = u64;
@@ -78,7 +80,7 @@ impl Default for LineFormat {
 }
 
 /// One line as stored in the buffer. Cheap to clone (the text and the source are shared).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LogLine {
     /// The timestamp the API server prefixed (Flint always asks for `timestamps=true`), or `None`
     /// if the line did not start with one.
@@ -92,7 +94,22 @@ pub struct LogLine {
     /// The pod and container the line came from: set in workload sessions, `None` in pod
     /// sessions.
     pub source: Option<Arc<LineSource>>,
+    /// What the line's keys in the display orders are made of, set when it enters the buffer.
+    /// Not part of what the line says: two lines are equal without it.
+    pub(crate) place: Place,
 }
+
+impl PartialEq for LogLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+            && self.text == other.text
+            && self.severity == other.severity
+            && self.truncated == other.truncated
+            && self.source == other.source
+    }
+}
+
+impl Eq for LogLine {}
 
 impl LogLine {
     /// Splits off the leading RFC 3339 timestamp, if any, strips terminal escape sequences and
@@ -118,6 +135,7 @@ impl LogLine {
             text: Arc::from(text.as_ref()),
             truncated,
             source: None,
+            place: Place::default(),
         }
     }
 

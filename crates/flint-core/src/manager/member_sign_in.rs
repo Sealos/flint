@@ -287,18 +287,12 @@ impl ClusterManager {
         }
         // Kept watching for the route it has now: another route is turned on again, not signed
         // in.
-        let entry = self.settings.watched_cluster(id).map(|entry| &entry.server);
-        if entry.is_none() || entry != grant_server.as_ref() {
+        let route = self.kept_route(id);
+        if route.is_none() || route != grant_server.as_deref() {
             return Err(changed());
         }
         // Past the cap, a file edited by hand starts only the first ones.
-        let capped = self
-            .settings
-            .watched_clusters
-            .iter()
-            .take(crate::keep_watching::MAX_WATCHED_CLUSTERS)
-            .any(|entry| entry.context == id);
-        if !capped {
+        if !self.admitted(id) {
             return Err(crate::keep_watching::too_many_watched());
         }
         if self.kept_grants().revocations(id) != revoked {

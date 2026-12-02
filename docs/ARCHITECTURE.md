@@ -468,9 +468,19 @@ history is not taken for a quiet pod (#254).
   task, with the same reconnect, backoff and dedup as a pod session.
   - Lines carry their source (`pod/container`, one shared `Arc` per stream). `display`, copy (`text_as`) and
     search (`SearchQuery::sources`) can include or leave out the `[pod/container]` prefix.
-  - Lines interleave in **arrival order**; there is no global timestamp sort. A reorder window would delay every
-    line and still misplace any line later than the window (a slow node, a replay after a reconnect), while line
-    ids must never change once assigned. Initial tails therefore show as one block per stream.
+  - Lines enter the buffer in **arrival order** and get their ids there; ids never change and there is no reorder
+    window, so a line shows as soon as it is read. Two display orders over the same buffer (`logs/order.rs`,
+    `LogLines::ordered`) switch at once on an open tab: **Merged** (the default for workload tabs) sorts by
+    timestamp, a late line takes its place, a line without a timestamp stays with the previous line of its stream,
+    ties keep arrival order, and a timestamp far ahead of the clock counts as none so it cannot pin the lines after it; **Grouped** keeps one block per pod (in the order
+    the pods first showed a line), containers together inside it. A line's key in each order is a number holding its
+    id in the low bits, kept in sorted `Arc`-shared blocks next to the line blocks, so an insert costs a block
+    search and one block copy whatever the line limit, and trimming drops the keys of evicted lines with their
+    blocks. Search matches, filter rows (context lines are neighbours in the display order), selection, copy and
+    save all follow the display order. The list takes the inserts and removals as steps (`RowEdit`) so a line
+    inserted above the viewport does not move what is read; following pins to the newest line in Merged and to the
+    end of the view in Grouped. The choice is a toolbar toggle (Grouped, key G, Group by Pod in the view menu) that
+    lives with the tab like Timestamps and Line Wrap.
   - **One budget** for the session: all streams fill the same buffer. Without `tail_lines`, the line limit is
     shared out between the containers found at start (those over the cap included); an explicit `tail_lines`
     applies per container (like `kubectl logs -l`). At most 32 streams read at once (`MAX_STREAMS`); further

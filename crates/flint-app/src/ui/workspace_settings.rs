@@ -28,8 +28,8 @@ use super::super::settings_draft::{Change, SettingsDraft};
 use super::super::settings_keep_watching::KeepWatchingColumn;
 use super::super::settings_view::{
     self, ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
-    EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
-    SaveSettings, Saving, ShowSettingsSection, Stop, Then,
+    EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl,
+    RevertSettings, SaveSettings, Saving, ShowSettingsSection, Stop, Then,
 };
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::SettingsState;
@@ -106,6 +106,7 @@ impl Workspace {
             .when::<PreviousSettingsControl>(open)
             .when::<ActivateSettingsControl>(open)
             .when::<EditAppearance>(editable)
+            .when::<EditKeymap>(editable)
             .when::<EditDesktopNotifications>(editable)
             .when::<EditWatchMode>(editable)
             // A threshold still being typed is entered by Save, which then checks the draft,
@@ -139,6 +140,7 @@ impl Workspace {
         .bind::<EditAppearance>(|ws, action, _, cx| {
             ws.edit_settings(Change::Appearance(action.appearance), cx)
         })
+        .bind::<EditKeymap>(|ws, action, _, cx| ws.edit_settings(Change::Keymap(action.keymap), cx))
         .bind::<EditDesktopNotifications>(|ws, action, _, cx| {
             ws.edit_settings(Change::DesktopNotifications(action.enabled), cx)
         })
@@ -439,6 +441,8 @@ impl Workspace {
         // gives with the write, so a Save answered late loses nothing.
         let sent =
             self.signed_keep_watching(SettingsDraft::confirmed(&writes, confirmed.as_ref()), cx);
+        self.model
+            .update(cx, |model, _| model.settings_saving(&sent));
         let reply = self.model.read(cx).core().write_settings(sent);
         let written = writes.clone();
         let answer = cx.spawn_in(window, async move |this, cx| {
@@ -575,6 +579,7 @@ impl Workspace {
             Stop::SaveAnyway | Stop::Save => self.save_settings(None, window, cx),
             Stop::Section(section) => self.show_settings_section(section, window, cx),
             Stop::Appearance(appearance) => self.edit_settings(Change::Appearance(appearance), cx),
+            Stop::Keymap(keymap) => self.edit_settings(Change::Keymap(keymap), cx),
             Stop::DesktopNotifications => {
                 let file = self.model.read(cx).settings.clone();
                 let on = self.settings_page.draft.shown(&file).desktop_notifications;

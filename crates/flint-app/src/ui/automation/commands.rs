@@ -89,6 +89,7 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
         Command::RightClick { id } => right_click(target, cx, &id).await,
         Command::Bounds { id } => bounds(target, cx, &id).await,
         Command::MouseDown(pointer) => mouse_down(target, cx, &pointer).await,
+        Command::MouseMove { pointer, pressed } => mouse_move(target, cx, &pointer, pressed).await,
         Command::MouseUp(pointer) => mouse_up(target, cx, &pointer).await,
         Command::Scroll { pointer, by } => scroll(target, cx, &pointer, by).await,
         Command::ResizeWindow { width, height } => {
@@ -227,6 +228,34 @@ async fn mouse_down(
                 modifiers,
                 click_count: 1,
                 first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        Ok::<_, Error>(at)
+    })??;
+    settle(target, cx).await;
+    Ok(json!({"x": f32::from(at.x), "y": f32::from(at.y)}))
+}
+
+/// Moves the pointer to `pointer`, with the left button held when `pressed`: whatever took a
+/// press follows the drag as it would from a hand.
+async fn mouse_move(
+    target: &Target,
+    cx: &mut AsyncApp,
+    pointer: &protocol::Pointer,
+    pressed: bool,
+) -> Result<Value, Error> {
+    settle(target, cx).await;
+    let at = in_window(target, cx, |window, cx| {
+        let at = pointer_point(window, pointer, "mouse_move")?;
+        set_modifiers(window, &pointer.modifiers, cx);
+        let modifiers = window.modifiers();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: at,
+                pressed_button: pressed.then_some(MouseButton::Left),
+                modifiers,
             }
             .to_platform_input(),
             cx,
