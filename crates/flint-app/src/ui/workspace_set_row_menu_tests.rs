@@ -197,3 +197,53 @@ async fn a_set_rows_menu_refuses_its_binding_once_the_member_is_repointed(cx: &m
     assert_eq!(replacement.load(Ordering::SeqCst), 0, "the replacement");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "the old server");
 }
+
+// In a narrow window a row pressed for its menu (a right-click or a long press) keeps the list,
+// which hosts the menu, in front of the row's detail; a plain click brings the detail forward.
+// While the detail is alone in front, Show Row Menu is not offered: its menu would not show.
+#[gpui_kit::test]
+async fn a_narrow_set_keeps_the_list_in_front_for_a_rows_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    let (workspace, window) = (t.workspace.clone(), t.window);
+    let press = |cluster: &'static str, for_menu: bool, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let list = ws.sets.running.as_ref().unwrap().list.clone();
+                if for_menu {
+                    list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
+                }
+                let id = flint_core::combined::CombinedRowId {
+                    cluster: cluster.into(),
+                    uid: "uid-web".into(),
+                };
+                list.update(cx, |list, cx| list.reselect(&id, window, cx));
+            })
+        })
+        .unwrap();
+        workspace.read_with(cx, |ws, _| (ws.detail.is_some(), ws.list_in_front))
+    };
+    assert_eq!(
+        press("kind-beta", true, cx),
+        (true, true),
+        "a press for the menu"
+    );
+    assert_eq!(
+        press("kind-alpha", false, cx),
+        (true, false),
+        "a plain selection"
+    );
+
+    let offered = |list_in_front: bool, cx: &mut TestAppContext| {
+        workspace.update(cx, |ws, _| {
+            ws.narrow = true;
+            ws.list_in_front = list_in_front;
+        });
+        t.available(cx).contains(&"resource_list::ShowRowMenu")
+    };
+    assert!(!offered(false, cx), "the detail is alone in front");
+    assert!(offered(true, cx), "the list is in front");
+}

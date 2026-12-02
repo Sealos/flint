@@ -4838,9 +4838,10 @@ impl Render for Workspace {
                 // the list keeps its room.
                 this.right_selected = right_click && this.detail.is_none();
             }))
-            // A set's row: a right-click keeps the list, which hosts the menu, in front.
+            // A set's row: only a press for its menu (`CombinedListEvent::MenuPressed`, which
+            // comes after this) keeps the list in front.
             .capture_action(cx.listener(|this, _: &SelectCombinedRow, _, _| {
-                this.menu_row_pending = std::mem::take(&mut this.right_press);
+                this.menu_row_pending = false;
             }))
             .capture_action(cx.listener(|this, _: &OpenObject, _, _| {
                 this.list_in_front = false;

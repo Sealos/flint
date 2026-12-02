@@ -378,7 +378,8 @@ impl Workspace {
             .when::<SelectLast>(list_open)
             .when::<CloseDetail>(list_open)
             .when::<OpenSelectedRow>(list_open)
-            // A single cluster's list, or the set's while it is in front.
+            // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
+            // nor behind a row's detail in a narrow window, where its menu would not show.
             .when::<ShowRowMenu>(|ws, cx| {
                 ws.list
                     .as_ref()
@@ -388,6 +389,7 @@ impl Workspace {
                         .running
                         .as_ref()
                         .filter(|run| run.dashboard.is_none())
+                        .filter(|_| !ws.set_detail_alone())
                         .is_some_and(|run| run.list.read(cx).can_show_row_menu())
             })
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
@@ -1516,6 +1518,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let CombinedListEvent::MenuPressed = event {
+            // The selection that follows keeps the list, which hosts the row's menu, in front.
+            self.menu_row_pending = true;
+            return;
+        }
         if let CombinedListEvent::WidthsChanged { set, kind, widths } = event {
             let save = self
                 .ui_state
@@ -1695,6 +1702,12 @@ impl Workspace {
             drop(self.model.read(cx).core().admit_running_set(Vec::new()));
         }
         self.refresh_set_kinds(cx);
+    }
+
+    /// Whether the set's row detail is shown alone, in front of the combined list (a narrow
+    /// window), as `render_set_view` draws it.
+    pub(super) fn set_detail_alone(&self) -> bool {
+        self.detail.is_some() && self.narrow && !self.list_in_front
     }
 
     /// The running set's main area: the combined list beside the selected row's detail, or the

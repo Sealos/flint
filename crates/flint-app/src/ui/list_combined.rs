@@ -124,6 +124,9 @@ struct CombinedSelectionBefore {
 }
 
 pub enum CombinedListEvent {
+    /// A row was pressed for its menu (a right-click or a long press), just before its selection
+    /// is asked for: the list hosts the menu, so it stays in front of the row's detail.
+    MenuPressed,
     /// A row was selected, with its own cluster, or the selection was cleared.
     Selected(Option<CombinedRowId>),
     /// The selected row was asked for again (Enter, or another click): show its detail.
@@ -1715,6 +1718,9 @@ fn row_press(
         },
     );
     std::rc::Rc::new(move |position, window, cx| {
+        // Before the selection, so the workspace knows the row is pressed for its menu when the
+        // selection reaches it.
+        let _ = list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
         select(&(), window, cx);
         let _ = list.update(cx, |list, cx| {
             row_menu::show_row_menu(list, id.clone(), position, window, cx)
