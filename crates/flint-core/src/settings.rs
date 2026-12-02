@@ -604,9 +604,9 @@ pub struct Settings {
     /// Post a desktop notification when a watched cluster has a new problem (#210). Off by
     /// default. Covers only clusters with a telemetry feed, which watch mode On view never has.
     pub desktop_notifications: bool,
-    /// Clusters kept watched in the background (ADR-0012), each bound to its server. Agreement to
-    /// run an exec plugin is not here: it lasts until the app quits. Change them through
-    /// [`set_watched_cluster`].
+    /// Clusters kept watched in the background (ADR-0012), each bound to its server, with the
+    /// background sign-in consent given for it, if any ([`crate::keep_watching::SavedSignIn`]).
+    /// Change them through [`set_watched_cluster`] and [`set_watched_sign_in`].
     #[serde(
         deserialize_with = "crate::keep_watching::readable_watched",
         skip_serializing_if = "Vec::is_empty"
@@ -1433,20 +1433,81 @@ pub fn set_watched_cluster(
             .cloned()
             .map(crate::keep_watching::watched_entries)
             .unwrap_or_default();
-        current.retain(|existing| existing.context != context);
-        if let Some(entry) = entry {
+        let kept = take_watched(&mut current, context);
+        if let Some(mut entry) = entry {
             if current.len() >= crate::keep_watching::MAX_WATCHED_CLUSTERS {
                 return Err(SettingsError::Invalid {
                     path: path.to_owned(),
                     reason: crate::keep_watching::too_many_watched(),
                 });
             }
+            entry.sign_in = entry.sign_in.or(kept_sign_in(kept, &entry.server));
             current.push(entry);
         }
         current.sort_by(|a, b| a.context.cmp(&b.context));
         table.insert("watched_clusters".into(), toml::Value::try_from(&current)?);
         Ok(())
     })
+}
+
+/// Saves `sign_in` as the background sign-in consent of `context`'s keep-watching entry on
+/// `server`, or removes the one saved (`None`, whatever its server), and writes `settings.toml`
+/// (#1016). Saving one changes nothing unless that exact entry is there: a consent is never saved
+/// for another route, nor brings back an entry turned off meanwhile.
+pub fn set_watched_sign_in(
+    dir: &Path,
+    context: &str,
+    server: &str,
+    sign_in: Option<crate::keep_watching::SavedSignIn>,
+) -> Result<Settings, SettingsError> {
+    let saving = sign_in.is_some();
+    let edit = |table: &mut toml::Table, _: &Path| {
+        let Some(value) = table.get("watched_clusters").cloned() else {
+            return Ok(false);
+        };
+        let mut current = crate::keep_watching::watched_entries(value);
+        let Some(entry) = current
+            .iter_mut()
+            .find(|entry| entry.context == context && (!saving || entry.server == server))
+        else {
+            return Ok(false);
+        };
+        if entry.sign_in == sign_in {
+            return Ok(false);
+        }
+        entry.sign_in = sign_in.clone();
+        table.insert("watched_clusters".into(), toml::Value::try_from(&current)?);
+        Ok(true)
+    };
+    if saving {
+        // Saving widens what runs at the next launch: never without the lock.
+        edit_settings_locked(dir, edit)
+    } else {
+        // Removing one is a revocation, which goes ahead as other revocations do.
+        edit_settings_if_changed(dir, edit)
+    }
+}
+
+/// Removes `context`'s entries from `entries`, and gives back the first.
+fn take_watched(
+    entries: &mut Vec<crate::keep_watching::WatchedCluster>,
+    context: &str,
+) -> Option<crate::keep_watching::WatchedCluster> {
+    let index = entries.iter().position(|entry| entry.context == context)?;
+    let taken = entries.remove(index);
+    entries.retain(|entry| entry.context != context);
+    Some(taken)
+}
+
+/// The saved background sign-in of `kept`, an entry being replaced, if the new one is on the same
+/// `server`: turning keep watching on again on the same route keeps its consent, as the running
+/// app does. Another route never inherits it.
+fn kept_sign_in(
+    kept: Option<crate::keep_watching::WatchedCluster>,
+    server: &str,
+) -> Option<crate::keep_watching::SavedSignIn> {
+    kept.filter(|kept| kept.server == server)
+        .and_then(|kept| kept.sign_in)
 }
 
 /// Sets the custom name of `context` (`None` removes it), and writes `settings.toml`. Returns
@@ -2058,12 +2119,11 @@ fn put_watched(
     context: &str,
     on: Option<&crate::keep_watching::KeepWatchingOn>,
 ) {
-    entries.retain(|entry| entry.context != context);
+    let kept = take_watched(entries, context);
     if let Some(on) = on {
-        entries.push(crate::keep_watching::WatchedCluster {
-            context: context.to_owned(),
-            server: on.server.clone(),
-        });
+        let mut entry = crate::keep_watching::WatchedCluster::new(context, on.server.clone());
+        entry.sign_in = kept_sign_in(kept, &on.server);
+        entries.push(entry);
     }
     entries.sort_by(|a, b| a.context.cmp(&b.context));
 }
@@ -4251,6 +4311,84 @@ mod tests {
         assert!(
             !empty.path().join(SETTINGS_FILE).exists(),
             "clearing what is not set writes nothing"
+        );
+    }
+
+    // #1016: a background sign-in consent is saved only with its own entry and route, kept when
+    // keep watching is turned on again on that route, and removed with the entry or on its own.
+    #[test]
+    fn a_saved_sign_in_belongs_to_its_entry_and_route() {
+        use crate::keep_watching::{KeepWatchingOn, SavedSignIn, WatchedCluster};
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = SavedSignIn {
+            salt: "01".repeat(16),
+            seal: "02".repeat(32),
+            program: "/usr/local/bin/aws".to_owned(),
+            sha256: "03".repeat(32),
+        };
+        let saved = |settings: &Settings| {
+            settings
+                .watched_cluster("dev")
+                .and_then(|entry| entry.sign_in.clone())
+        };
+        let route = "https://a.example";
+        // No entry: nothing is saved, and no entry is made.
+        let none = set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+        assert!(none.watched_clusters.is_empty());
+        set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route))).unwrap();
+        // Another route: nothing.
+        let other = set_watched_sign_in(
+            dir.path(),
+            "dev",
+            "https://b.example",
+            Some(sign_in.clone()),
+        )
+        .unwrap();
+        assert_eq!(saved(&other), None);
+        let written = set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+        assert_eq!(saved(&written), Some(sign_in.clone()));
+        let reloaded = load_settings(dir.path()).unwrap();
+        assert_eq!(saved(&reloaded), Some(sign_in.clone()));
+        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(text.contains("sha256 = "), "typed fields: {text}");
+
+        // Turned on again on the same route, from the toggle or a Settings save, it stays.
+        let again = set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route)))
+            .unwrap();
+        assert_eq!(saved(&again), Some(sign_in.clone()));
+        let on = |server: &str| SettingsWrite::KeepWatching {
+            context: "dev".to_owned(),
+            on: Some(KeepWatchingOn {
+                server: server.to_owned(),
+                definition: 1,
+                sign_in: None,
+            }),
+        };
+        let saved_again = SettingsWrite::write_all(dir.path(), &[on(route)]).unwrap();
+        assert_eq!(saved(&saved_again), Some(sign_in.clone()));
+        let mut applied = saved_again.clone();
+        on(route).apply(&mut applied);
+        assert_eq!(saved(&applied), Some(sign_in.clone()));
+        // On another route it is gone.
+        let moved = SettingsWrite::write_all(dir.path(), &[on("https://b.example")]).unwrap();
+        assert_eq!(saved(&moved), None);
+        set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route))).unwrap();
+        set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+
+        // Removed on its own, whatever the route named, and the entry stays.
+        let cleared = set_watched_sign_in(dir.path(), "dev", "", None).unwrap();
+        assert_eq!(saved(&cleared), None);
+        assert!(cleared.watched_cluster("dev").is_some());
+        // And with the entry.
+        set_watched_sign_in(dir.path(), "dev", route, Some(sign_in)).unwrap();
+        let off = set_watched_cluster(dir.path(), "dev", None).unwrap();
+        assert!(off.watched_clusters.is_empty());
+        let again = set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route)))
+            .unwrap();
+        assert_eq!(
+            saved(&again),
+            None,
+            "turning it on again brings nothing back"
         );
     }
 

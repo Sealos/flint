@@ -1207,3 +1207,60 @@ fn a_padded_kind_selector_is_recorded_as_the_kind_it_read() {
     assert_eq!(recorded("list_resources", "po ds"), "…(+5 bytes)");
     assert_eq!(recorded("get_events", " Pod "), "…(+5 bytes)");
 }
+
+// #1016: a background sign-in consent saved with a keep-watching entry is the app's alone. The
+// MCP server never runs a plugin because of it: a context kept watching with a saved consent and
+// not exposed is never connected.
+#[tokio::test]
+async fn a_saved_background_sign_in_runs_no_plugin_here() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (url, accepts) = counting_listener().await;
+    let server = server_with(dir.path(), None, "", Limits::default());
+    let (plugin, mark) = (dir.path().join("plugin"), dir.path().join("launched"));
+    std::fs::write(
+        &plugin,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf '{{\"status\":{{\"token\":\"t\"}}}}'\n",
+            mark.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kubeconfig = std::fs::read_to_string(dir.path().join("kubeconfig")).unwrap();
+    let exec = format!(
+        "    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: {}\n      \
+         interactiveMode: Never\n",
+        plugin.display()
+    );
+    let kubeconfig = kubeconfig
+        .replace("    token: not-a-real-token\n", &exec)
+        .replace("http://127.0.0.1:1", &url);
+    std::fs::write(dir.path().join("kubeconfig"), kubeconfig).unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        format!(
+            "[[watched_clusters]]\ncontext = \"silent\"\nserver = \"{url}\"\n\n\
+             [watched_clusters.sign_in]\nsalt = \"{}\"\nseal = \"{}\"\nprogram = \"{}\"\n\
+             sha256 = \"{}\"\n",
+            "01".repeat(16),
+            "02".repeat(32),
+            plugin.display(),
+            "03".repeat(32)
+        ),
+    )
+    .unwrap();
+
+    let mut client = Client::start(&server, 64 * 1024).await;
+    client.call(1, "list_clusters", json!({})).await;
+    let reply = client.next().await;
+    let _: Value = serde_json::from_str(text(&reply)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!mark.exists(), "the plugin was launched");
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "reached the API"
+    );
+}

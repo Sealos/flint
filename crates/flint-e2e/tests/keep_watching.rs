@@ -409,10 +409,7 @@ async fn a_provisional_context_runs_no_plugin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_thirty_third_cluster_is_refused() {
     let watched = (0..MAX_WATCHED_CLUSTERS)
-        .map(|at| WatchedCluster {
-            context: format!("other-{at}"),
-            server: "https://other.example".to_owned(),
-        })
+        .map(|at| WatchedCluster::new(format!("other-{at}"), "https://other.example".to_owned()))
         .collect();
     let f = fixture(
         TOKEN,
@@ -453,32 +450,109 @@ const EXPIRED: &str = "printf '{\"apiVersion\":\"client.authentication.k8s.io/v1
                        \"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\",\
                        \"expirationTimestamp\":\"2020-01-01T00:00:00Z\"}}'\n";
 
+/// The background sign-in consent saved with `b`'s entry in the settings in `config`, once
+/// written.
+async fn saved_sign_in(config: &Path) -> settings::Settings {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(saved) = settings::load_settings(config)
+                && saved
+                    .watched_cluster("b")
+                    .is_some_and(|entry| entry.sign_in.is_some())
+            {
+                return saved;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the consent should have been saved with the entry")
+}
+
+/// Starts the app again on `earlier` and `file`, with the settings file the last run left in
+/// `config`.
+async fn relaunch(config: &Path, earlier: &Path, file: &Path) -> Core {
+    let next = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(next.path().join("config")).unwrap();
+    std::fs::copy(
+        config.join("settings.toml"),
+        next.path().join("config").join("settings.toml"),
+    )
+    .unwrap();
+    let saved = settings::load_settings(config).unwrap();
+    let paths = vec![earlier.to_owned(), file.to_owned()];
+    Core::start_on_context(next, paths, saved, "a").await
+}
+
+// covers UP-123 (#1016): a consent given for the saved choice is saved with it. After a restart
+// the kept cluster signs in unattended and connects with no click; once its program's digest
+// changes, nothing runs, it asks again, and the saved consent is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn consent_does_not_survive_a_restart() {
+async fn consent_survives_a_restart_until_its_program_changes() {
     let f = fixture(TOKEN, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
-    let runs = run_lines(&f.runs).len();
-    let config_dir = f.core.dir.path().join("config");
-    let saved = settings::load_settings(&config_dir).unwrap();
-    assert_eq!(saved.watched_clusters.len(), 1, "the choice is kept");
-
-    let Core { handle, dir: _kept } = f.core;
+    let config = f.core.dir.path().join("config");
+    saved_sign_in(&config).await;
+    let Core { handle, dir: first } = f.core;
     drop(handle);
-    let next = tempfile::tempdir().unwrap();
-    let core =
-        Core::start_on_context(next, vec![f.earlier.clone(), f.file.clone()], saved, "a").await;
+    let runs = run_lines(&f.runs).len();
+
+    let core = relaunch(&config, &f.earlier, &f.file).await;
+    tokio::time::timeout(WAIT, async {
+        while core.handle.telemetry("b").is_none()
+            || core.handle.keep_watching().await["b"].status != KeepWatching::Watching
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kept cluster should connect after a restart, with no click");
+    let lines = run_lines(&f.runs);
+    assert_eq!(lines.len(), runs + 1, "one unattended run: {lines:?}");
+    let run = lines.last().unwrap();
+    assert!(run.contains("no-tty []"), "no terminal, empty stdin: {run}");
+    assert!(run.contains("\"interactive\":false"), "{run}");
+    let view = core.handle.keep_watching().await["b"].clone();
+    assert_eq!(view.sign_in, BackgroundSignIn::On);
+    assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
+    let config = core.dir.path().join("config");
+    saved_sign_in(&config).await;
+    let Core {
+        handle,
+        dir: second,
+    } = core;
+    drop(handle);
     settle().await;
-    assert_eq!(
-        core.handle.keep_watching().await["b"].status,
-        KeepWatching::NeedsConfirming
-    );
-    assert_eq!(
-        run_lines(&f.runs).len(),
-        runs,
-        "nothing ran after a restart"
-    );
+    let runs = run_lines(&f.runs).len();
+
+    // A CLI upgrade: the same path, other contents.
+    let script = std::fs::read_to_string(&f.script).unwrap();
+    std::fs::write(&f.script, format!("{script}# upgraded\n")).unwrap();
+    let core = relaunch(&config, &f.earlier, &f.file).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let removed =
+                settings::load_settings(&core.dir.path().join("config")).is_ok_and(|saved| {
+                    saved
+                        .watched_cluster("b")
+                        .is_some_and(|entry| entry.sign_in.is_none())
+                });
+            if removed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the voided consent should be removed, keep watching kept");
+    settle().await;
+    let view = core.handle.keep_watching().await["b"].clone();
+    assert_eq!(view.status, KeepWatching::NeedsConfirming);
+    assert_eq!(view.sign_in, BackgroundSignIn::Off);
+    assert_eq!(run_lines(&f.runs).len(), runs, "nothing ran");
     assert!(core.handle.telemetry("b").is_none());
+    drop((first, second));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1371,10 +1445,7 @@ async fn turning_keep_watching_off_drops_the_history() {
 #[test]
 fn the_setting_is_typed_and_capped_on_write() {
     let dir = tempfile::tempdir().unwrap();
-    let entry = |at: usize| WatchedCluster {
-        context: format!("c{at}"),
-        server: "https://a.example".to_owned(),
-    };
+    let entry = |at: usize| WatchedCluster::new(format!("c{at}"), "https://a.example".to_owned());
     for at in 0..MAX_WATCHED_CLUSTERS {
         settings::set_watched_cluster(dir.path(), &format!("c{at}"), Some(entry(at))).unwrap();
     }

@@ -834,8 +834,9 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I choose Keep Watching Cluster… in a cluster's row menu and switch to another cluster.
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
-  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits. One sign-in that may open a browser runs at a time, ahead of background sign-ins
+  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent given for the saved
+  choice is saved with it: after a restart the sign-in runs with no click while the definition, the program's path
+  and its SHA-256 are unchanged, and any change asks again (#1016). One sign-in that may open a browser runs at a time, ahead of background sign-ins
   still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
   cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
@@ -1126,7 +1127,7 @@ Deferred until cluster sets are scheduled (#199).
   cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
   the kubeconfig files at once.
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
-  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  naming the command. Only a click on it gives consent, saved with the entry once given: it is bound, like the toggle's, to the
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
   entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
   (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without

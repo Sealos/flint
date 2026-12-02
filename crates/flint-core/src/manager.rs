@@ -399,6 +399,14 @@ enum Internal {
     },
     /// Time to connect kept clusters that failed for a reason worth retrying.
     KeepWatchRetry,
+    /// A background sign-in consent saved with `cluster`'s keep-watching entry was read back
+    /// (#1016): `consent` is `None` if it no longer holds.
+    SignInRestored {
+        cluster: ClusterId,
+        sign_in: crate::keep_watching::SavedSignIn,
+        consent: Option<crate::keep_watching::PluginConsent>,
+        revocations: u64,
+    },
     /// The credential of a member's connection made under consent, attempt `attempt`, failed
     /// or was refused.
     MemberCredentialFailed {
@@ -739,6 +747,7 @@ impl ClusterManager {
         self.reload_activity().await;
         self.reload_kubeconfig().await;
         self.sync_keep_watching();
+        self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         loop {
             tokio::select! {
@@ -755,6 +764,7 @@ impl ClusterManager {
                 Some(msg) = internal_rx.recv() => self.handle_internal(msg).await,
             }
             self.sync_keep_watching();
+            self.sync_saved_sign_ins().await;
             self.sync_forwards();
             self.sync_selected_retry();
             self.sync_telemetry();
@@ -2025,6 +2035,12 @@ impl ClusterManager {
             Internal::KeepWatchFailed { cluster, attempt } => self.kept_failed(&cluster, attempt),
             // The loop's sync starts what is due.
             Internal::KeepWatchRetry => {}
+            Internal::SignInRestored {
+                cluster,
+                sign_in,
+                consent,
+                revocations,
+            } => self.sign_in_restored(cluster, sign_in, consent, revocations),
             Internal::MemberCredentialFailed { cluster, attempt } => {
                 self.member_credential_failed(&cluster, attempt, running_set::consent_ended());
             }

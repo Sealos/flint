@@ -26,7 +26,8 @@ use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
     ApprovalOrigin, BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn,
     MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer, ProgramProblem,
-    SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of, too_many_watched,
+    SavedSignIn, SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of,
+    too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
 use crate::settings::SettingsWrite;
@@ -554,9 +555,22 @@ pub(super) struct KeepWatch {
     /// Of those stopped, the ones whose unattended sign-in was ended at its deadline: it may need
     /// a browser.
     out_of_time: HashSet<ClusterId>,
-    /// Agreement to run a plugin, for the running app only. Nothing restores an entry removed
-    /// from here but a new approval.
+    /// Agreement to run a plugin. Nothing restores an entry removed from here but a new approval,
+    /// or, once per run of the app, the consent saved with the cluster's entry
+    /// ([`ClusterManager::sync_saved_sign_ins`]).
     consents: HashMap<ClusterId, Arc<PluginConsent>>,
+    /// The saved consent ([`SavedSignIn`]) each held consent was read back from or written as. A
+    /// saved one that no held consent stands for is removed from the settings.
+    saved: HashMap<ClusterId, SavedSignIn>,
+    /// Consents held for the saved choice, still to be written with their entries.
+    unsaved: HashSet<ClusterId>,
+    /// Clusters whose saved consent was read back once this run, or that held a consent: a saved
+    /// one is never read back again, so one that could not be removed brings nothing back.
+    restore_tried: HashSet<ClusterId>,
+    /// Clusters whose saved consent is being read back.
+    restoring: HashSet<ClusterId>,
+    /// Saved consents a removal was tried for, so a failed write is not tried again each pass.
+    clear_tried: HashSet<(ClusterId, SavedSignIn)>,
     /// The newest offer of each cluster.
     offers: HashMap<ClusterId, PendingOffer>,
     /// The newest offer of each Settings row's background sign-in switch, used up by the Save
@@ -597,6 +611,11 @@ impl Default for KeepWatch {
             stopped: HashMap::new(),
             out_of_time: HashSet::new(),
             consents: HashMap::new(),
+            saved: HashMap::new(),
+            unsaved: HashSet::new(),
+            restore_tried: HashSet::new(),
+            restoring: HashSet::new(),
+            clear_tried: HashSet::new(),
             offers: HashMap::new(),
             settings_offers: HashMap::new(),
             settings_given: HashMap::new(),
@@ -1763,7 +1782,10 @@ impl ClusterManager {
             return;
         }
         for given in consents {
-            let saved = self.settings.watched_cluster(&given.entry.context) == Some(&given.entry);
+            let saved = self
+                .settings
+                .watched_cluster(&given.entry.context)
+                .is_some_and(|entry| entry.same_route(&given.entry));
             // Off for the session wins over the saved choice: nothing is held for it.
             if !saved || self.kubeconfig_paths != given.paths || !self.is_kept(&given.entry.context)
             {
@@ -1772,6 +1794,8 @@ impl ClusterManager {
             // Checked under the grants' lock, so an Off sent from now on finds it held and ends it.
             let id = given.entry.context;
             if self.hold_consent(&id, &given.entry.server, given.consent, given.revocations) {
+                // Given for the saved choice: saved with the entry ([`Self::sync_saved_sign_ins`]).
+                self.keep.unsaved.insert(id.clone());
                 self.keep.settings_given.insert(id, given.ticket);
             }
         }
@@ -1793,10 +1817,7 @@ impl ClusterManager {
         if let Some(why) = self.watch_refusal(id) {
             return Err(why);
         }
-        Ok(WatchedCluster {
-            context: id.to_owned(),
-            server: on.server.clone(),
-        })
+        Ok(WatchedCluster::new(id, on.server.clone()))
     }
 
     /// Writes `id`'s entry, and holds `consent` only if the entry is there afterwards and its
@@ -1822,7 +1843,10 @@ impl ClusterManager {
             return;
         };
         // Turned off since the offer was asked for, or off for the session: nothing is held.
-        self.hold_consent(&id, &server, consent, revocations);
+        if self.hold_consent(&id, &server, consent, revocations) {
+            // For the saved choice: saved with the entry ([`Self::sync_saved_sign_ins`]).
+            self.keep.unsaved.insert(id);
+        }
     }
 
     /// Whether a choice for the session keeps `id` watching, whatever its sign-in waits for, and
@@ -2063,6 +2087,11 @@ impl ClusterManager {
         if !self.keep.grants.hold_if_current(id, &consent, revocations) {
             return false;
         }
+        // A new consent stands for no saved one until it is written, and the one saved before
+        // is never read back after it.
+        self.keep.saved.remove(id);
+        self.keep.unsaved.remove(id);
+        self.keep.restore_tried.insert(id.to_owned());
         self.keep.consents.insert(id.to_owned(), consent);
         self.keep
             .consent_routes
@@ -2208,10 +2237,9 @@ impl ClusterManager {
             return Err(why);
         }
         match &*self.sign_in(id) {
-            SignIn::Plugin(definition) if offer.consent.holds(definition) => Ok(WatchedCluster {
-                context: id.to_owned(),
-                server: offer.server.clone(),
-            }),
+            SignIn::Plugin(definition) if offer.consent.holds(definition) => {
+                Ok(WatchedCluster::new(id, offer.server.clone()))
+            }
             _ => Err(changed()),
         }
     }
@@ -2240,10 +2268,7 @@ impl ClusterManager {
         let Some(server) = slot.info.grant_server() else {
             return Err(format!("\"{id}\" names no server."));
         };
-        Ok(WatchedCluster {
-            context: id.to_owned(),
-            server,
-        })
+        Ok(WatchedCluster::new(id, server))
     }
 
     /// Why `id`'s saved choice cannot be turned on now, if so: [`Self::keep_refusal`], except
@@ -2365,6 +2390,10 @@ impl ClusterManager {
         }
     }
 }
+
+// The consent saved with a keep-watching entry (#1016).
+#[path = "saved_sign_in.rs"]
+mod saved_sign_in;
 
 #[cfg(test)]
 #[path = "keep_watching_tests.rs"]
