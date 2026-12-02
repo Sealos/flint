@@ -6,7 +6,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::super::{expose_dialog, trust_dialog, unlock_dialog, writes_paused_reason};
+use super::super::{trust_dialog, unlock_dialog, writes_paused_reason};
 use super::resource_actions_tests::connect_deletable;
 use super::row_actions_tests::{
     activate, dispatch, draw, open_list, pod_detail, pods_entry, show_fetched,
@@ -124,8 +124,7 @@ async fn a_changed_url_that_displays_the_same_is_explained(cx: &mut TestAppConte
         dir.path().join("settings.toml"),
         format!(
             "protect_local_clusters = true\n\
-             trusted_clusters = [{{ context = \"kind-alpha\", server = \"{PINNED}\" }}]\n\
-             ai_exposed_clusters = [{{ context = \"kind-alpha\", server = \"{PINNED}\" }}]\n"
+             trusted_clusters = [{{ context = \"kind-alpha\", server = \"{PINNED}\" }}]\n"
         ),
     )
     .unwrap();
@@ -138,12 +137,10 @@ async fn a_changed_url_that_displays_the_same_is_explained(cx: &mut TestAppConte
     draw(cx, &t);
 
     let tip = t.description(cx, "cluster-kind-alpha").unwrap_or_default();
-    for pin in ["trusted", "exposed"] {
-        assert!(
-            tip.contains(&format!("{pin} at another URL that shows the same here")),
-            "{tip}"
-        );
-    }
+    assert!(
+        tip.contains("trusted at another URL that shows the same here"),
+        "{tip}"
+    );
     assert!(
         !tip.contains("hidden-value") && !tip.contains("someone"),
         "{tip}"
@@ -167,8 +164,7 @@ async fn a_changed_url_shows_only_its_origin(cx: &mut TestAppContext) {
             dir.path().join("settings.toml"),
             format!(
                 "protect_local_clusters = true\n\
-                 trusted_clusters = [{{ context = \"kind-alpha\", server = \"{pinned}\" }}]\n\
-                 ai_exposed_clusters = [{{ context = \"kind-alpha\", server = \"{pinned}\" }}]\n"
+                 trusted_clusters = [{{ context = \"kind-alpha\", server = \"{pinned}\" }}]\n"
             ),
         )
         .unwrap();
@@ -183,8 +179,7 @@ async fn a_changed_url_shows_only_its_origin(cx: &mut TestAppContext) {
         let tip = t.description(cx, "cluster-kind-alpha").unwrap_or_default();
         assert!(tip.contains(origin), "{tip}");
         let trust = trust_dialog("alpha", "kind-alpha", server, Some(&pinned)).text;
-        let expose = expose_dialog("kind-alpha", server, Some(&pinned)).text;
-        for text in [&tip, &trust, &expose] {
+        for text in [&tip, &trust] {
             assert!(!text.contains(VALUE) && !text.contains("/k8s"), "{text}");
         }
     }

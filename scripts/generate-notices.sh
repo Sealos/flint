@@ -35,8 +35,6 @@ flint-app aarch64-apple-darwin
 flint-app x86_64-apple-darwin
 flint-app x86_64-unknown-linux-gnu
 flint-app aarch64-unknown-linux-gnu
-flint-mcp x86_64-unknown-linux-musl
-flint-mcp aarch64-unknown-linux-musl
 EOF
 [ -s "$work/linked.txt" ] || { echo "error: cargo tree listed no crates" >&2; exit 1; }
 

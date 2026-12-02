@@ -216,6 +216,9 @@ pub struct NavPanel {
     external_secrets: bool,
     /// The External Secrets screen is open in the main area.
     external_secrets_open: bool,
+    /// While a set is open: some member serves the operator's kinds, so the navigation has the
+    /// entry for the set's screen.
+    set_external_secrets: bool,
     scroll: ScrollHandle,
     scroll_to_selected: bool,
     /// The cluster's connection failed, so no discovery is coming.
@@ -265,6 +268,7 @@ impl NavPanel {
             overview: false,
             external_secrets: false,
             external_secrets_open: false,
+            set_external_secrets: false,
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
             connection_failed: false,
@@ -286,7 +290,8 @@ impl NavPanel {
             self.selected = None;
             self.overview = false;
             self.external_secrets = false;
-            self.external_secrets_open = false;
+            // The set's screen stays open as its active cluster changes.
+            self.external_secrets_open &= self.set.is_some();
             self.cursor = None;
         }
         // A discovery refresh (a CRD added or changed) keeps what is known of the kinds that
@@ -311,7 +316,7 @@ impl NavPanel {
                 Some(Detection::Unknown) => self.external_secrets,
                 Some(Detection::NotServed) | None => false,
             };
-            if !self.external_secrets {
+            if !self.external_secrets && self.set.is_none() {
                 self.external_secrets_open = false;
             }
             cx.notify();
@@ -363,6 +368,8 @@ impl NavPanel {
             (None, None) => {}
             (None, Some(_)) => {
                 self.set = None;
+                self.set_external_secrets = false;
+                self.external_secrets_open = false;
                 self.member_use.clear();
                 self.member_states.clear();
                 cx.notify();
@@ -686,9 +693,25 @@ impl NavPanel {
     }
 
     /// Whether the navigation has the External Secrets entry: the active cluster serves the
-    /// operator's kinds. A cluster set has none.
+    /// operator's kinds, or, with a set open, some member does.
     pub fn has_external_secrets(&self) -> bool {
-        self.external_secrets && self.set.is_none() && self.cluster.is_some()
+        if self.set.is_some() {
+            self.set_external_secrets
+        } else {
+            self.external_secrets && self.cluster.is_some()
+        }
+    }
+
+    /// Whether some member of the open set serves the operator's kinds.
+    pub fn set_set_external_secrets(&mut self, served: bool, cx: &mut Context<Self>) {
+        if self.set_external_secrets == served {
+            return;
+        }
+        self.set_external_secrets = served;
+        if !served {
+            self.external_secrets_open = false;
+        }
+        cx.notify();
     }
 
     /// Whether the overview is marked as open.

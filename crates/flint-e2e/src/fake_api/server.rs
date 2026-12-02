@@ -564,7 +564,7 @@ impl FakeApiServer {
     fn require(&self, gvr: &Gvr) {
         assert!(
             !self.inner.options.hidden.contains(gvr),
-            "this fake API server hides {gvr} (Options::hidden)"
+            "this fake API server hides a requested resource (Options::hidden)"
         );
         let resources = &self.inner.fixtures.resources;
         if resources.get(gvr).is_some() {
@@ -574,7 +574,7 @@ impl FakeApiServer {
             .suggest(&gvr.resource)
             .map(|r| format!("; did you mean {}?", r.gvr))
             .unwrap_or_default();
-        panic!("the fake API server does not serve {gvr}{hint}");
+        panic!("the fake API server does not serve a requested resource{hint}");
     }
 
     /// The listable resource with this plural, as this server's discovery lists it (`"deployments"`

@@ -1,9 +1,7 @@
 //! View tests for the workspace's actions: through the registry, through clicks and keys, and
 //! with focus on the workspace itself (the actions forwarded to the list and detail pane).
 
-use flint_core::settings::AiExposureState;
 use flint_core::{ClusterId, ConnectionState, Event, ServerVersion, SyncState};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, FocusHandle, TestAppContext};
 use serde_json::{Value, json};
@@ -128,11 +126,6 @@ async fn registered_actions_drive_the_workspace(cx: &mut TestAppContext) {
         t.dispatch(cx, "detail::Refresh", Value::Null),
         Err(ActionError::NotAvailable("detail::Refresh".into()))
     );
-    // Hiding a hidden cluster would do nothing.
-    assert!(matches!(
-        t.dispatch(cx, "workspace::HideFromAi", json!({"cluster": "kind-beta"})),
-        Err(ActionError::Rejected { .. })
-    ));
     // Namespace names are trimmed; blank ones are refused.
     t.dispatch(
         cx,
@@ -418,66 +411,6 @@ async fn a_palette_can_list_actions_with_shortcuts(cx: &mut TestAppContext) {
     assert!(!names.contains(&"detail::Close"), "{names:?}");
     let shortcut = shortcut.expect("Focus Filter has a key");
     assert!(shortcut.to_lowercase().contains('f'), "{shortcut}");
-}
-
-// The confirmation's buttons are registered actions too.
-#[gpui_kit::test]
-async fn the_expose_dialog_answers_confirm_and_cancel(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    let has_dialog = |cx: &mut TestAppContext| {
-        cx.update_window(t.window, |_, window, cx| window.has_active_dialog(cx))
-            .unwrap()
-    };
-
-    t.dispatch(
-        cx,
-        "workspace::ExposeToAi",
-        json!({"cluster": "kind-alpha"}),
-    )
-    .unwrap();
-    cx.wait_for(t.window, WAIT, |window, cx| window.has_active_dialog(cx))
-        .await;
-    // The automation state says what the dialog asks.
-    let workspace = t.workspace.clone();
-    let dialog = cx
-        .update_window(t.window, |_, window, cx| {
-            workspace.update(cx, |ws, cx| ws.view_state(window, cx).dialog)
-        })
-        .unwrap()
-        .expect("the dialog is in the state");
-    assert_eq!(dialog.title, "Expose to AI agents?");
-    assert!(
-        dialog.text.contains("Context: kind-alpha"),
-        "{}",
-        dialog.text
-    );
-    assert_eq!(dialog.buttons, ["Expose", "Cancel"]);
-    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
-    cx.wait_for(t.window, WAIT, |window, cx| !window.has_active_dialog(cx))
-        .await;
-    assert!(!has_dialog(cx));
-
-    t.dispatch(
-        cx,
-        "workspace::ExposeToAi",
-        json!({"cluster": "kind-alpha"}),
-    )
-    .unwrap();
-    cx.wait_for(t.window, WAIT, |window, cx| window.has_active_dialog(cx))
-        .await;
-    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
-    let model = t.model.clone();
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        let model = model.read(cx);
-        model
-            .clusters
-            .iter()
-            .find(|c| c.info.name == "kind-alpha")
-            .is_some_and(|c| model.ai_exposure(c) == AiExposureState::Exposed)
-    })
-    .await;
-    assert!(!has_dialog(cx));
 }
 
 // SetPaneWidth resizes like a drag: measured from the panes as shown, and a request a narrow

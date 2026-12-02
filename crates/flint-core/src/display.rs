@@ -102,6 +102,40 @@ fn draws_misleadingly(c: char) -> bool {
         )
 }
 
+/// Whether `c` does not show as itself: a format character (Unicode category Cf: bidi controls,
+/// zero-width characters, tags), a line or paragraph separator, or another default-ignorable
+/// character such as a variation selector or a blank filler.
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// [`short_name`] of a context as one line ([`single_line`]).
 fn short_single_line(context: &str) -> String {
     short_name(&single_line(context))
@@ -635,7 +669,7 @@ fn latin_look_alike(c: char) -> char {
 }
 
 /// What each context is called on screen: its custom name, else [`short_name`]. Only for
-/// display: MCP, `FLINT_CLUSTER`, exposure and trust go by the context name.
+/// display: `FLINT_CLUSTER` and trust go by the context name.
 ///
 /// A custom name must not pass for another cluster, so one with the same [`cluster_name_key`] as
 /// another context's name or short name, or as another custom name, is not used. Saved names

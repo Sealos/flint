@@ -20,7 +20,7 @@ fn helm_tab(state: &Value) -> Option<&Value> {
 fn helm_rows(state: &Value) -> Option<Vec<String>> {
     let tab = helm_tab(state)?;
     Some(
-        tab["activity"]["rows"]
+        tab["listing"]["rows"]
             .as_array()?
             .iter()
             .filter_map(|row| row.as_str().map(str::to_owned))

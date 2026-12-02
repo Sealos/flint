@@ -1,5 +1,7 @@
 //! Keeps the navigation and the set's list header in step with what the members serve.
 
+// module-tests: external_secrets_set_tests.rs
+
 use flint_core::handle::{AdmittedMember, MemberStatus};
 use flint_core::{
     ConnectionState, CoreHandle, KindId, Subscription as KindSubscription, WatchMode,
@@ -24,6 +26,7 @@ impl Workspace {
         };
         let members = self.member_kinds(&run.members, cx);
         let (kind, list) = (run.kind.clone(), run.list.clone());
+        let selected = run.external_secrets.is_none().then(|| kind.clone());
         let ready: Vec<AdmittedMember> = run
             .members
             .iter()
@@ -44,7 +47,7 @@ impl Workspace {
                 .collect()
         };
         let note = self.nav.update(cx, |nav, cx| {
-            nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
+            nav.set_cluster_set(Some(members), selected, cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
         self.load_nav_more(cx);
@@ -54,6 +57,12 @@ impl Workspace {
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+        self.refresh_set_external_secrets(cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn refresh_set_kinds_for_test(&mut self, cx: &mut Context<Self>) {
+        self.refresh_set_kinds(cx);
     }
 
     /// Gives the navigation the saved more rows of the name its tree is kept under: the active

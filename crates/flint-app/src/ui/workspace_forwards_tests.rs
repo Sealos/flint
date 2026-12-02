@@ -3,7 +3,7 @@
 
 use flint_core::ObjectDetail;
 use flint_core::access::Access;
-use flint_core::port_forward::{FakeForward, ForwardRequest, ForwardTarget};
+use flint_core::port_forward::{DeclaredPort, FakeForward, ForwardRequest, ForwardTarget};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -227,6 +227,46 @@ async fn stop_ends_one_forward(cx: &mut TestAppContext) {
         .unwrap();
     assert!(first_fake.is_stopped());
     assert!(!second_fake.is_stopped());
+}
+
+// covers UP-74: a port that says HTTP has the button; any listening port opens from the menu.
+#[gpui_kit::test]
+async fn only_http_ports_show_the_open_button(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let declared = |name: Option<&str>, app: Option<&str>| DeclaredPort {
+        port: 8080,
+        name: name.map(Into::into),
+        app_protocol: app.map(Into::into),
+    };
+    let mut ids = Vec::new();
+    for (i, d) in [
+        declared(Some("http"), None),
+        declared(Some("metrics"), Some("https")),
+        declared(None, None),
+        declared(Some("postgres"), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (forward, fake) = FakeForward::new(request());
+        fake.listen(18090 + i as u16);
+        ids.push(view.update(cx, |v, cx| v.adopt_declared_for_tests(forward, d, cx)));
+        std::mem::forget(fake);
+    }
+    let shown: Vec<bool> = ids
+        .iter()
+        .map(|id| view.read_with(cx, |v, _| v.shows_open_button(*id)))
+        .collect();
+    assert_eq!(shown, [true, true, false, false]);
+    // The menu's action opens an unnamed port at its own address.
+    t.dispatch(cx, "port_forward::OpenForwardedPort", json!({"id": ids[2]}))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some("http://127.0.0.1:18092"));
 }
 
 /// The panel open with `count` listening forwards, each with its fake.

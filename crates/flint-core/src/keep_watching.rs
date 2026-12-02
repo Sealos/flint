@@ -152,7 +152,7 @@ pub struct KeepWatchingOn {
 }
 
 /// The entries of `watched_clusters` this version can read. One it can't is left out, and never
-/// makes the settings file unreadable, which would also hide every cluster from the MCP server.
+/// makes the settings file unreadable, which would also drop every trust and keep-watching pin.
 pub(crate) fn readable_watched<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<WatchedCluster>, D::Error> {
@@ -168,16 +168,6 @@ pub(crate) fn watched_entries(value: toml::Value) -> Vec<WatchedCluster> {
         .into_iter()
         .filter_map(|entry| entry.try_into().ok())
         .collect()
-}
-
-/// The [`SavedSignIn`] a consent given now for `context` in `kubeconfig` saves, for tests of
-/// other crates that need a genuine one.
-#[cfg(any(test, feature = "test-support"))]
-pub fn saved_sign_in_for_tests(kubeconfig: &Kubeconfig, context: &str) -> Option<SavedSignIn> {
-    let SignIn::Plugin(definition) = sign_in_of(kubeconfig, context) else {
-        return None;
-    };
-    PluginConsent::seal(&definition)?.saved()
 }
 
 /// Agreement to run one exact definition. Never shown; saved only as a [`SavedSignIn`].
@@ -953,7 +943,7 @@ pub enum ApprovalOrigin {
 }
 
 /// A keep-watching choice for the running session only (#962), over the saved one. It is never
-/// written, so `flint mcp` and the next launch see only the saved choice. Turning it on lets no
+/// written, so the next launch sees only the saved choice. Turning it on lets no
 /// exec plugin run: that takes the background sign-in toggle, as for the saved choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionKeepWatching {

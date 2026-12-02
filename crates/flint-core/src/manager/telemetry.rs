@@ -85,9 +85,10 @@ impl ClusterManager {
     /// connection the cluster already has. It never connects, so a cluster neither selected nor
     /// in the running set gets a feed only by keep watching.
     pub(super) fn wants_telemetry(&self, id: &str) -> bool {
-        if !self.wants_watches(id) || self.kept_feed_handed_over(id) {
-            return false;
-        }
+        self.wants_watches(id) && !self.kept_feed_handed_over(id) && self.can_read_slot(id)
+    }
+
+    fn can_read_slot(&self, id: &str) -> bool {
         let Some(slot) = self.cluster(id) else {
             return false;
         };
@@ -115,6 +116,32 @@ impl ClusterManager {
                     || slot.access.signed_in_once_access()
             }
             Role::Paused | Role::Retired => false,
+        }
+    }
+
+    pub(super) fn sync_namespace_requests(&mut self) {
+        for index in 0..self.clusters.len() {
+            let id = self.clusters[index].info.name.clone();
+            if !self.can_read_slot(&id) {
+                self.clusters[index].namespace_requests.stop();
+                continue;
+            }
+            if !self.wants_watches(&id) || !self.clusters[index].namespace_requests.needs_task() {
+                continue;
+            }
+            let target = cluster::Target::of(&self.kubeconfig.merged, &id);
+            let requests = self
+                .telemetry
+                .request_gate(reads_token_file(&self.kubeconfig.merged, &id));
+            let slot = &mut self.clusters[index];
+            if let Some(client) = slot.client.as_ref() {
+                slot.namespace_requests.start(
+                    client.read.clone(),
+                    target,
+                    requests,
+                    slot.watches.scope_updates(),
+                );
+            }
         }
     }
 

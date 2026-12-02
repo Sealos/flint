@@ -1,6 +1,6 @@
 [package]
 name = "flint-e2e"
-description = "End-to-end test harness for Flint: the app over its automation channel, the MCP server, and a fake Kubernetes API server replaying fixtures recorded from kind."
+description = "End-to-end test harness for Flint: the app over its automation channel and a fake Kubernetes API server replaying fixtures recorded from kind."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -32,7 +32,7 @@ rcgen.workspace = true
 base64.workspace = true
 tokio-tungstenite.workspace = true
 anyhow.workspace = true
-# Scratch config directories for the app and the MCP server.
+# Scratch config directories for the app.
 tempfile.workspace = true
 # Process groups and liveness checks for the app the harness starts.
 libc.workspace = true

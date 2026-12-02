@@ -111,7 +111,7 @@ enum Tracking<'a> {
     Unreadable,
 }
 
-/// Whether `value` is what the app or the MCP server put in place of a hidden value.
+/// Whether `value` is a placeholder put in place of a hidden value, not the value itself.
 fn is_masked(value: &str) -> bool {
     value == "<redacted>" || value.starts_with("[REDACTED") || value.contains('\u{2022}')
 }
@@ -644,7 +644,11 @@ mod tests {
             json!({ARGO_TRACKING_ID: "<redacted>"}),
         ] {
             let labelled = secret(json!({APP_INSTANCE: "shop"}), annotations);
-            assert_eq!(shown_secret(&labelled), None, "{labelled}");
+            assert_eq!(
+                shown_secret(&labelled),
+                None,
+                "an annotation value was shown for a Secret"
+            );
         }
         let credential = secret(
             json!({}),
