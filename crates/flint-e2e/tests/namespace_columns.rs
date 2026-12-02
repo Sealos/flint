@@ -1,0 +1,185 @@
+//! UP-69: the Namespaces list's aggregate columns against the fake API server. The tests
+//! read the same watch as the list. `app/namespaces.rs` checks the displayed text.
+
+use flint_core::dashboard::ProblemCategory;
+use flint_core::metrics::Usage;
+use flint_core::namespace_summary::{NamespaceRow, NamespaceUsage, NamespaceWatch};
+use flint_core::problems::WorkloadKind;
+use flint_core::telemetry::{FailureCause, KindCheck, WatchedKind};
+use flint_core::{ProblemKind, ProblemSubject, Settings};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb};
+
+#[allow(dead_code, reason = "this binary uses only the started core")]
+mod core_support;
+mod namespace_columns_support;
+
+use core_support::{Core, WAIT};
+use namespace_columns_support::{
+    DEMO, HEALTHY, OTHER, SHORT_DB, populate, requested_pod, set_metrics,
+};
+
+async fn open_watch(core: &Core) -> NamespaceWatch {
+    NamespaceWatch::open(core.handle.clone(), CONTEXT.into()).await
+}
+
+async fn until_row(
+    watch: &mut NamespaceWatch,
+    namespace: &str,
+    ready: impl Fn(NamespaceRow) -> bool,
+) -> NamespaceRow {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let row = watch.inputs().summarise(None).row(namespace);
+            if ready(row) {
+                return row;
+            }
+            assert!(watch.changed().await, "namespace watch ended: {row:?}");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let last = watch.inputs().summarise(None).row(namespace);
+        panic!("timed out waiting for {namespace}: {last:?}");
+    })
+}
+
+fn usage(cpu: &str, memory: &str) -> Usage {
+    Usage {
+        cpu: cpu.parse().unwrap(),
+        memory: memory.parse().unwrap(),
+    }
+}
+
+// covers UP-69: a crash loop and a short Deployment count, and a settling StatefulSet is held.
+#[tokio::test]
+async fn up_69_problems_and_pods_match_the_dashboard_and_list() {
+    let server = FakeApiServer::start().await.unwrap();
+    populate(&server);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let mut watch = open_watch(&core).await;
+    let demo = until_row(&mut watch, DEMO, |row| row.problems.is_some()).await;
+
+    let snapshot = core.handle.telemetry(CONTEXT).unwrap().snapshot;
+    let failing_pods = snapshot.counts.get(ProblemCategory::FailingPods).unwrap();
+    let short_workloads = snapshot
+        .counts
+        .get(ProblemCategory::ShortWorkloads)
+        .unwrap();
+    assert_eq!((failing_pods, short_workloads), (1, 1), "{snapshot:#?}");
+    assert_eq!(
+        demo.problems,
+        Some(u64::from(failing_pods + short_workloads))
+    );
+    assert_eq!(demo.problems, Some(2));
+    assert_eq!(demo.pods, Some(2));
+
+    let short_db = snapshot.problems.iter().find(|problem| {
+        problem.kind() == ProblemKind::WorkloadShort
+            && matches!(&problem.id.subject,
+                ProblemSubject::Workload { kind: WorkloadKind::StatefulSet, namespace, name, .. }
+                if namespace == DEMO && name == SHORT_DB)
+    });
+    let short_db = short_db.expect("telemetry knows about the StatefulSet shortfall");
+    assert!(snapshot.settling.contains(&short_db.id), "{snapshot:#?}");
+    let other = watch.inputs().summarise(None).row(OTHER);
+    assert_eq!(other.problems, Some(0));
+    assert_eq!(other.pods, Some(1));
+}
+
+// covers UP-69: effective requests for unfinished pods and usage from the metrics poll.
+#[tokio::test]
+async fn up_69_sums_effective_requests_and_current_usage() {
+    let server = FakeApiServer::start().await.unwrap();
+    populate(&server);
+    let mut completed = requested_pod(DEMO, "completed", "3", "1Gi");
+    completed["spec"]["restartPolicy"] = "Never".into();
+    server.add_pod(FakePod::from_json(completed).terminated("app", 0));
+    set_metrics(&server);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let mut watch = open_watch(&core).await;
+    let demo = until_row(&mut watch, DEMO, |row| {
+        row.requests.is_some() && matches!(row.usage, NamespaceUsage::Current(_))
+    })
+    .await;
+
+    // The crash-looping pod requests 225m / 72Mi, the healthy one 275m / 112Mi.
+    assert_eq!(demo.requests, Some(usage("500m", "184Mi")));
+    assert_eq!(demo.pods, Some(3));
+    assert_eq!(demo.usage, NamespaceUsage::Current(usage("60m", "48Mi")));
+
+    // The requests watch subtracts the deleted pod's contribution from the initial tally.
+    server.force_delete_pod(DEMO, HEALTHY);
+    let reduced = until_row(&mut watch, DEMO, |row| {
+        row.pods == Some(2) && row.requests.is_some() && row.requests != demo.requests
+    })
+    .await;
+    assert_eq!(reduced.requests, Some(usage("225m", "72Mi")));
+}
+
+// covers UP-69: missing metrics leave the other aggregates available.
+#[tokio::test]
+async fn up_69_without_metrics_server_counts_and_requests_still_show() {
+    let server = FakeApiServer::start_with(Options {
+        no_metrics: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    populate(&server);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let mut watch = open_watch(&core).await;
+    let demo = until_row(&mut watch, DEMO, |row| {
+        row.problems.is_some()
+            && row.requests.is_some()
+            && row.usage == NamespaceUsage::NotInstalled
+    })
+    .await;
+    assert_eq!(
+        demo,
+        NamespaceRow {
+            problems: Some(2),
+            pods: Some(2),
+            requests: Some(usage("500m", "184Mi")),
+            usage: NamespaceUsage::NotInstalled,
+        },
+    );
+}
+
+// covers UP-69: pods and requests fall back to the context namespace when cluster-wide reads fail.
+#[tokio::test]
+async fn up_69_limited_pod_access_leaves_other_namespaces_unavailable() {
+    let server = FakeApiServer::start().await.unwrap();
+    populate(&server);
+    let pods = Gvr::core("pods");
+    let deny_pods = Fault::forbidden()
+        .on(&pods)
+        .verb(Verb::List)
+        .verb(Verb::Watch);
+    server.inject(deny_pods.clone().cluster_wide());
+    for row in server.rows(&Gvr::core("namespaces")) {
+        if row.name() != DEMO {
+            server.inject(deny_pods.clone().in_namespace(row.name()));
+        }
+    }
+    let core = Core::start_with(&server, Some(DEMO), Settings::default()).await;
+    let mut watch = open_watch(&core).await;
+    let demo = until_row(&mut watch, DEMO, |row| {
+        row.requests.is_some()
+            && core.handle.telemetry(CONTEXT).is_some_and(|feed| {
+                feed.snapshot.kinds.iter().any(|(kind, check)| {
+                    *kind == WatchedKind::Pods
+                        && matches!(check, KindCheck::Failed(failure) if failure.cause == FailureCause::Forbidden)
+                })
+            })
+    })
+    .await;
+    assert_eq!(demo.pods, Some(2));
+    assert_eq!(demo.requests, Some(usage("500m", "184Mi")));
+    // Problems use the cluster-wide telemetry feed, whose pods read was refused.
+    assert_eq!(demo.problems, None);
+
+    let other = watch.inputs().summarise(None).row(OTHER);
+    assert_eq!(other.pods, None);
+    assert_eq!(other.problems, None);
+    assert_eq!(other.requests, None);
+}
