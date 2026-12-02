@@ -1260,7 +1260,7 @@ pub(crate) const MAX_LANES: usize = 100;
 
 /// The namespaces of `scope` that get a lane: the first [`MAX_LANES`] by name. Also how many
 /// were left out.
-fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
+pub(crate) fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
     let mut names: Vec<String> = scope.to_vec();
     names.sort();
     names.dedup();

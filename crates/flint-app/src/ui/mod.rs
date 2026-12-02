@@ -44,6 +44,7 @@ mod keep_watching;
 mod keymap;
 mod list;
 mod list_model;
+mod list_namespaces;
 #[cfg(test)]
 mod list_sort_tests;
 mod list_usage;

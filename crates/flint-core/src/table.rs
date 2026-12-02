@@ -73,6 +73,22 @@ pub enum ColumnRole {
     CpuUsage,
     /// Memory in use, added by a list view from the metrics poll. Rows hold no cell for it.
     MemoryUsage,
+    NamespaceProblems,
+    NamespacePods,
+    NamespaceCpu,
+    NamespaceMemory,
+}
+
+impl ColumnRole {
+    pub fn is_namespace_aggregate(self) -> bool {
+        matches!(
+            self,
+            Self::NamespaceProblems
+                | Self::NamespacePods
+                | Self::NamespaceCpu
+                | Self::NamespaceMemory
+        )
+    }
 }
 
 /// One column. A kind's columns are shared (`Arc<[Column]>`) by every snapshot until the
@@ -104,6 +120,10 @@ impl Column {
             ColumnRole::Value => format!("server:{}", self.name),
             ColumnRole::CpuUsage => "flint:cpu-usage".to_owned(),
             ColumnRole::MemoryUsage => "flint:memory-usage".to_owned(),
+            ColumnRole::NamespaceProblems => "flint:namespace-problems".to_owned(),
+            ColumnRole::NamespacePods => "flint:namespace-pods".to_owned(),
+            ColumnRole::NamespaceCpu => "flint:namespace-cpu".to_owned(),
+            ColumnRole::NamespaceMemory => "flint:namespace-memory".to_owned(),
         }
     }
 
@@ -118,6 +138,23 @@ impl Column {
             role,
         }
     }
+}
+
+/// The aggregate columns in the Namespaces list. The view supplies their live values.
+pub fn namespace_columns() -> [Column; 4] {
+    [
+        Column {
+            description: "failing pods and stalled workloads".into(),
+            ..Column::synthetic(
+                "Problems",
+                ColumnType::Integer,
+                ColumnRole::NamespaceProblems,
+            )
+        },
+        Column::synthetic("Pods", ColumnType::Integer, ColumnRole::NamespacePods),
+        Column::synthetic("CPU", ColumnType::Number, ColumnRole::NamespaceCpu),
+        Column::synthetic("Memory", ColumnType::Number, ColumnRole::NamespaceMemory),
+    ]
 }
 
 /// One cell, kept compact (24 bytes). Name, Namespace and Age refer to the row's own fields
@@ -810,6 +847,7 @@ enum CellSource {
     Wire(usize),
     Namespace,
     Replicas,
+    Aggregate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -905,6 +943,7 @@ impl Layout {
         defs: &[WireColumn],
         namespaced: bool,
         replica: Option<ReplicaKind>,
+        namespace_totals: bool,
         previous: Option<&Layout>,
     ) -> Layout {
         let mut columns: Vec<_> = defs
@@ -938,6 +977,9 @@ impl Layout {
                 ),
             );
         }
+        if namespace_totals {
+            columns.extend(namespace_columns().map(|column| (column, CellSource::Aggregate)));
+        }
         let replica = replica.map(|kind| ReplicaColumns::new(kind, defs));
         if let Some(replica) = replica {
             replica.add_column(&mut columns);
@@ -956,7 +998,7 @@ impl Layout {
     }
 
     /// Name, Namespace (for namespaced kinds) and Age, for servers that return no Table.
-    pub fn fallback(namespaced: bool) -> Layout {
+    pub fn fallback(namespaced: bool, namespace_totals: bool) -> Layout {
         let mut columns = vec![Column::synthetic(
             "Name",
             ColumnType::String,
@@ -970,6 +1012,9 @@ impl Layout {
             ));
         }
         columns.push(Column::synthetic("Age", ColumnType::Date, ColumnRole::Age));
+        if namespace_totals {
+            columns.extend(namespace_columns());
+        }
         Layout {
             columns: columns.into(),
             sources: Box::new([]),
@@ -992,7 +1037,8 @@ impl Layout {
                 .map(|c| match c.role {
                     ColumnRole::Name => Cell::Name,
                     ColumnRole::Namespace => Cell::Namespace,
-                    _ => Cell::Age,
+                    ColumnRole::Age => Cell::Age,
+                    _ => Cell::Null,
                 })
                 .collect();
         }
@@ -1001,6 +1047,7 @@ impl Layout {
             .zip(&self.sources)
             .map(|(column, source)| match *source {
                 CellSource::Namespace => Cell::Namespace,
+                CellSource::Aggregate => Cell::Null,
                 CellSource::Replicas => {
                     Cell::Replicas(Box::new(facts.take().expect("replica facts")))
                 }
@@ -1147,6 +1194,7 @@ pub(crate) fn next_layout(
     object: &WireObject,
     namespaced: bool,
     replica: Option<ReplicaKind>,
+    namespace_totals: bool,
     current: Option<&Layout>,
 ) -> Option<Layout> {
     if object.is_table() {
@@ -1154,7 +1202,7 @@ pub(crate) fn next_layout(
             .column_definitions
             .as_deref()
             .filter(|d| !d.is_empty())?;
-        let next = Layout::from_table(defs, namespaced, replica, current);
+        let next = Layout::from_table(defs, namespaced, replica, namespace_totals, current);
         let same = current.is_some_and(|c| {
             Arc::ptr_eq(&c.columns, &next.columns)
                 && c.sources == next.sources
@@ -1164,7 +1212,7 @@ pub(crate) fn next_layout(
     }
     current
         .is_none_or(|l| l.format != ListFormat::Fallback)
-        .then(|| Layout::fallback(namespaced))
+        .then(|| Layout::fallback(namespaced, namespace_totals))
 }
 
 /// The rows of one list response or watch event, built with `layout` (from [`next_layout`]).
@@ -1228,7 +1276,7 @@ pub(crate) fn object_rows(
     interner: &mut Interner,
     now: i64,
 ) -> Vec<Row> {
-    if let Some(next) = next_layout(&object, namespaced, kind.replica, layout.as_ref()) {
+    if let Some(next) = next_layout(&object, namespaced, kind.replica, false, layout.as_ref()) {
         *layout = Some(next);
     }
     rows_with(object, kind, layout.as_ref(), interner, now)
@@ -1446,7 +1494,7 @@ pub async fn list_table(
         unix_now(),
     );
     let end = paging::enforce_limit(&mut rows, query.limit, token);
-    let layout = layout.unwrap_or_else(|| Layout::fallback(kind.namespaced));
+    let layout = layout.unwrap_or_else(|| Layout::fallback(kind.namespaced, false));
     Ok(TablePage {
         columns: layout.columns,
         rows,
@@ -2059,7 +2107,7 @@ pub(crate) mod tests {
                 "annotations":{"k8s.io/initial-events-end":"true"}}}}]});
         let object = parse(bookmark);
         assert!(object.is_initial_events_end());
-        let mut layout = Some(Layout::fallback(true));
+        let mut layout = Some(Layout::fallback(true, false));
         assert!(
             object_rows(
                 object,
@@ -2121,5 +2169,47 @@ pub(crate) mod tests {
         let unknown: WireEvent =
             serde_json::from_str(r#"{"type":"WHATEVER","object":{}}"#).unwrap();
         assert_eq!(unknown.ty, EventType::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod namespace_columns_tests {
+    use super::*;
+
+    #[test]
+    fn live_namespace_columns_have_distinct_keys_and_null_wire_cells() {
+        let defs: Vec<WireColumn> = serde_json::from_value(serde_json::json!([
+            {"name": "Name", "type": "string", "format": "name"},
+            {"name": "Status", "type": "string"},
+            {"name": "CPU", "type": "number"},
+        ]))
+        .unwrap();
+        let live = Layout::from_table(&defs, false, None, true, None);
+        let once = Layout::from_table(&defs, false, None, false, None);
+        assert_eq!(live.columns.len(), once.columns.len() + 4);
+        assert_eq!(live.columns[2].key(), "server:CPU");
+        assert_eq!(live.columns[5].key(), "flint:namespace-cpu");
+        assert_eq!(live.columns[6].key(), "flint:namespace-memory");
+        let cells = live.cells(
+            vec!["ns".into(), "Active".into(), 5.into()],
+            None,
+            &mut Interner::default(),
+            0,
+        );
+        assert!(cells[3..].iter().all(|cell| *cell == Cell::Null));
+
+        let fallback = Layout::fallback(false, true);
+        let cells = fallback.cells(Vec::new(), None, &mut Interner::default(), 0);
+        assert_eq!(
+            cells.as_ref(),
+            [
+                Cell::Name,
+                Cell::Age,
+                Cell::Null,
+                Cell::Null,
+                Cell::Null,
+                Cell::Null
+            ]
+        );
     }
 }

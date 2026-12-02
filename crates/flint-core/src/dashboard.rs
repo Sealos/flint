@@ -1,7 +1,7 @@
 //! The "Problems now" counts of a cluster dashboard (ADR-0017).
 //!
-//! Everything here is pure: callers pass what they already hold and the current time, and nothing
-//! touches the network. [`ProblemSummariser`] turns one cluster's [`ProblemSnapshot`] into
+//! [`TableProblems`] reads the pod and replica-workload Tables for the cluster dashboard and
+//! the Namespaces list. [`ProblemSummariser`] turns a telemetry feed's [`ProblemSnapshot`] into
 //! [`ProblemCounts`], and [`ProblemTotals`] adds the counts of several clusters for a cluster set.
 //!
 //! # Counting
@@ -17,9 +17,8 @@
 //!
 //! # Hold-down
 //!
-//! A StatefulSet or DaemonSet shortfall only counts once it has lasted [`Problem::hold_down`], so
-//! the summariser keeps one per cluster across passes. A pass that could not check workloads does
-//! not restart that wait.
+//! In telemetry, the summariser applies [`Problem::hold_down`] to StatefulSet and DaemonSet
+//! shortfalls. A pass that could not check workloads does not restart that wait.
 
 // module-tests: dashboard_tests.rs
 
@@ -31,6 +30,10 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, Scaler, WorkloadKind};
 use crate::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
+
+mod table_problems;
+pub(crate) use table_problems::Coverage;
+pub use table_problems::{ProblemTables, TableProblems};
 
 /// How far back a Warning event counts.
 pub const WARNING_EVENT_WINDOW: SignedDuration = SignedDuration::from_secs(60 * 60);

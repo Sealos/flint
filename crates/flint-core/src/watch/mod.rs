@@ -25,7 +25,7 @@ use crate::read::{KindId, KindInfo};
 use crate::settings::WatchMode;
 use crate::store::{Feed, KindSnapshot, SyncState};
 
-pub(crate) use engine::EngineConfig;
+pub(crate) use engine::{EngineConfig, lane_scope};
 pub(crate) use hub::{Hub, HubRegistry, MemberFeed};
 #[cfg(test)]
 pub(crate) use source::WatchRequest;
@@ -113,6 +113,10 @@ impl ClusterWatches {
                 true
             }
         });
+    }
+
+    pub(crate) fn scope_updates(&self) -> watch::Receiver<Arc<[String]>> {
+        self.scope.subscribe()
     }
 
     #[cfg(test)]

@@ -1,0 +1,61 @@
+use serde_json::json;
+
+use super::*;
+
+fn pod(uid: &str, phase: &str, cpu: &str) -> Pod {
+    serde_json::from_value(json!({
+        "kind": "Pod",
+        "metadata": {"namespace": "dev", "uid": uid, "resourceVersion": "3"},
+        "spec": {"containers": [{"name": "app", "resources": {"requests": {"cpu": cpu}}}]},
+        "status": {"phase": phase},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn tally_replaces_contributions_and_removes_finished_and_deleted_pods() {
+    let mut tally = Tally::default();
+    let cpu = |tally: &Tally| tally.total("dev").cpu.millis();
+    assert!(tally.apply(pod("one", "Pending", "100m"), false).unwrap());
+    assert!(tally.apply(pod("two", "Running", "200m"), false).unwrap());
+    assert!(!tally.apply(pod("two", "Running", "200m"), false).unwrap());
+    assert_eq!(cpu(&tally), 300);
+
+    assert!(tally.apply(pod("one", "Running", "500m"), false).unwrap());
+    assert_eq!(cpu(&tally), 700);
+    assert!(tally.apply(pod("two", "Succeeded", "200m"), false).unwrap());
+    assert_eq!(cpu(&tally), 500);
+    assert!(tally.apply(pod("one", "Running", "500m"), true).unwrap());
+    assert!(!tally.apply(pod("one", "Running", "500m"), true).unwrap());
+    assert!(tally.totals().is_empty());
+    assert!(tally.previous.is_empty());
+}
+
+#[test]
+fn reads_pod_objects_and_versions_from_tables_and_plain_responses() {
+    let object = serde_json::to_value(pod("one", "Pending", "100m")).unwrap();
+    let table = json!({"kind": "Table", "rows": [{"object": object.clone()}]});
+    let list =
+        json!({"kind": "PodList", "metadata": {"resourceVersion": "3"}, "items": [object.clone()]});
+    let plain = object;
+    for response in [table, list, plain] {
+        let wire: Wire = serde_json::from_value(response).unwrap();
+        assert_eq!(wire.version(), Some("3"));
+        let mut tally = Tally::default();
+        for pod in wire.pods().unwrap() {
+            tally.apply(pod, false).unwrap();
+        }
+        assert_eq!(tally.total("dev").cpu.millis(), 100);
+    }
+}
+
+#[test]
+fn a_table_with_only_pod_metadata_does_not_claim_to_know_requests() {
+    let wire: Wire = serde_json::from_value(json!({
+        "kind": "Table",
+        "rows": [{"object": {"kind": "PartialObjectMetadata", "metadata": {"namespace": "dev", "uid": "pod"}}}]
+    })).unwrap();
+    let mut tally = Tally::default();
+    assert!(tally.apply(wire.pods().unwrap().remove(0), false).is_err());
+    assert!(tally.totals().is_empty());
+}
