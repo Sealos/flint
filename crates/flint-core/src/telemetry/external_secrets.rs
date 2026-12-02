@@ -282,6 +282,22 @@ impl TargetChecks {
     }
 }
 
+/// The targets to check, each with the latest sync of any ExternalSecret using it.
+fn target_candidates<'a>(
+    items: impl Iterator<Item = &'a ExternalSecret>,
+    now: Timestamp,
+) -> BTreeMap<TargetName, Option<Timestamp>> {
+    items
+        .filter(|es| needs_target_check(es, now))
+        .fold(BTreeMap::new(), |mut latest, es| {
+            let synced = latest
+                .entry((es.namespace.clone(), es.target.clone()))
+                .or_insert(es.refresh_time);
+            *synced = (*synced).max(es.refresh_time);
+            latest
+        })
+}
+
 /// Checks only eligible targets, once per distinct namespace/name. A cluster starts at most
 /// 24 checks per batch, with four in flight and five seconds between batches. A cached target
 /// waits at least fifteen minutes between checks. Round-robin ordering gives a large inventory
@@ -296,21 +312,15 @@ pub(super) async fn check_targets(
         let batch = {
             let mut stores = shared.stores();
             let now = Timestamp::now();
-            let candidates = stores
-                .external_secrets
-                .current()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item.model.as_ref())
-                .filter(|es| needs_target_check(es, now))
-                .fold(BTreeMap::new(), |mut latest, es| {
-                    // Shared targets are rechecked against the latest sync of any user.
-                    let synced = latest
-                        .entry((es.namespace.clone(), es.target.clone()))
-                        .or_insert(es.refresh_time);
-                    *synced = (*synced).max(es.refresh_time);
-                    latest
-                });
+            let candidates = target_candidates(
+                stores
+                    .external_secrets
+                    .current()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.model.as_ref()),
+                now,
+            );
             stores.secret_targets.next(candidates, Instant::now())
         };
         let mut checks = stream::iter(batch)
@@ -352,6 +362,81 @@ pub(super) async fn check_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synced_json(name: &str, target: &str, refresh: &str) -> serde_json::Value {
+        serde_json::json!({
+            "metadata": {"namespace": "demo", "name": name},
+            "spec": {"target": {"name": target}},
+            "status": {
+                "refreshTime": refresh,
+                "conditions": [{"type": "Ready", "status": "True", "reason": "SecretSynced"}],
+            },
+        })
+    }
+
+    fn synced_at(name: &str, target: &str, refresh: &str) -> ExternalSecret {
+        ExternalSecret::from_object(&synced_json(name, target, refresh)).unwrap()
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_a_shared_target_is_rechecked_against_the_latest_sync_of_any_user() {
+        let newer = synced_at("newer", "shared", "2020-01-02T00:00:00Z");
+        let older = synced_at("older", "shared", "2020-01-01T00:00:00Z");
+        let key = ("demo".to_owned(), "shared".to_owned());
+        for items in [[&newer, &older], [&older, &newer]] {
+            let candidates = target_candidates(items.into_iter(), Timestamp::now());
+            assert_eq!(
+                candidates,
+                BTreeMap::from([(key.clone(), newer.refresh_time)])
+            );
+        }
+        // An absence read between the two syncs is due again whichever resource comes last.
+        let read_at = "2020-01-01T12:00:00Z".parse().unwrap();
+        let now = Instant::now();
+        let mut checks = TargetChecks::default();
+        checks
+            .results
+            .insert(key.clone(), (now, read_at, TargetPresence::Absent));
+        let candidates = target_candidates([&newer, &older].into_iter(), Timestamp::now());
+        assert_eq!(checks.next(candidates, now), [key]);
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_an_absence_stale_for_one_user_of_a_shared_target_is_published_for_none() {
+        let shared = Arc::new(Shared::new(crate::problems::ProblemWaits::default()));
+        let key = ("demo".to_owned(), "shared".to_owned());
+        {
+            let mut stores = shared.stores();
+            stores.external_secrets.replace(vec![
+                (
+                    serde_json::from_value(synced_json("older", "shared", "2020-01-01T00:00:00Z"))
+                        .unwrap(),
+                    (),
+                ),
+                (
+                    serde_json::from_value(synced_json("newer", "shared", "2020-01-02T00:00:00Z"))
+                        .unwrap(),
+                    (),
+                ),
+            ]);
+            stores.external_secrets.check = KindCheck::Current;
+            stores.secret_targets.results.insert(
+                key,
+                (
+                    Instant::now(),
+                    "2020-01-01T12:00:00Z".parse().unwrap(),
+                    TargetPresence::Absent,
+                ),
+            );
+        }
+        let (inventory, unverified) = shared.stores().external_secrets_inventory(Timestamp::now());
+        let mut names: Vec<_> = unverified.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["newer", "older"]);
+        assert_eq!(inventory.secrets.exists("demo", "shared"), None);
+    }
 
     // covers UP-141
     #[test]

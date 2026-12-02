@@ -1638,3 +1638,90 @@ fn up_141_an_unverified_target_holds_only_its_own_alert() {
     assert!(matches!(resolved.as_slice(), [AlertEvent::Resolved(_)]));
     assert_eq!(engine.open(&cluster).len(), 2);
 }
+
+fn target_missing(name: &str) -> (Problem, AlertKey) {
+    use crate::external_secrets::Subject;
+    use crate::problems::ExternalSecretsIssue;
+
+    let subject = Subject {
+        kind: EsKind::ExternalSecret,
+        namespace: Some("demo".into()),
+        name: name.into(),
+        uid: None,
+    };
+    let key = AlertKey::external_secret_target(&subject);
+    let problem = observation(
+        ProblemKind::ExternalSecrets(EsKind::ExternalSecret, ExternalSecretsIssue::TargetMissing),
+        ProblemSubject::ExternalSecrets(subject),
+        None,
+    );
+    (problem, key)
+}
+
+fn observe_unverified(
+    engine: &mut AlertEngine,
+    minute: i64,
+    problems: &[Problem],
+    unverified: &[AlertKey],
+) -> Vec<AlertEvent> {
+    engine
+        .observe(
+            &cluster(),
+            at(minute),
+            ClusterSnapshot::Available {
+                problems,
+                unchecked: &[],
+                unverified,
+            },
+        )
+        .unwrap()
+}
+
+// covers UP-141
+#[test]
+fn up_141_a_problem_the_operator_reports_while_unverified_updates_its_alert_and_raises_once() {
+    let mut engine = AlertEngine::new(config());
+    let (b, b_key) = target_missing("b");
+    assert!(observe_unverified(&mut engine, 0, &[], &[]).is_empty());
+    assert_eq!(
+        observe_unverified(&mut engine, 1, std::slice::from_ref(&b), &[]).len(),
+        1
+    );
+    let unverified = [b_key];
+    for minute in 2..6 {
+        assert!(
+            observe_unverified(&mut engine, minute, std::slice::from_ref(&b), &unverified)
+                .is_empty()
+        );
+    }
+    assert_eq!(engine.open(&cluster()).len(), 1);
+}
+
+// covers UP-141
+#[test]
+fn up_141_a_target_unverified_at_the_first_check_is_baseline_when_it_turns_out_missing() {
+    let mut engine = AlertEngine::new(config());
+    let (a, a_key) = target_missing("a");
+    let (b, _) = target_missing("b");
+    // The first check of the kind: A's target is still queued.
+    let unverified = [a_key];
+    assert!(observe_unverified(&mut engine, 0, &[], &unverified).is_empty());
+    // A's answer arrives: it was already missing at the first check, so nothing is raised.
+    assert!(observe_unverified(&mut engine, 1, std::slice::from_ref(&a), &[]).is_empty());
+    // A target that went missing afterwards still alerts.
+    let raised = observe_unverified(&mut engine, 2, &[a, b], &[]);
+    assert!(matches!(raised.as_slice(), [AlertEvent::Raised(_)]));
+}
+
+// covers UP-141
+#[test]
+fn up_141_alert_on_existing_raises_a_target_unverified_at_the_first_check() {
+    let mut engine = AlertEngine::new(AlertConfig {
+        alert_on_existing: true,
+        ..config()
+    });
+    let (a, a_key) = target_missing("a");
+    assert!(observe_unverified(&mut engine, 0, &[], &[a_key]).is_empty());
+    let raised = observe_unverified(&mut engine, 1, &[a], &[]);
+    assert!(matches!(raised.as_slice(), [AlertEvent::Raised(_)]));
+}
