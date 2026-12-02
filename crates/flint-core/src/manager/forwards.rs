@@ -719,6 +719,7 @@ impl ClusterManager {
             return;
         }
         self.reconnect_kept_slots();
+        let grants = self.kept_grants();
         let mut over = Vec::new();
         let mut now_kept = Vec::new();
         let mut rebound = Vec::new();
@@ -731,12 +732,15 @@ impl ClusterManager {
             // A forward that was kept ends with keep watching, not while a cluster still kept
             // (the session's choice, #962) waits for its background sign-in: its own connection
             // goes on until a switch away.
-            // A choice for the session still queued decides it once handled: a saved Off from
-            // the Settings queue may land first.
-            let still_kept = self.kept_by_choice(&live.cluster)
-                || self.kept_grants().session_queued(&live.cluster);
-            let unneeded =
-                !kept && (switched || (live.kept && !still_kept) || self.left_its_set(live));
+            let still_kept = self.kept_by_choice(&live.cluster);
+            // One running when the saved choice was turned off while a choice for the session
+            // was queued waits for it ([`KeptGrants::saved_off`]): a switch, the set left or the
+            // Off itself, which a Settings save may apply first, end it only once that choice
+            // is handled. Its gate is still asked below.
+            let undecided = grants.forward_undecided(&live.cluster, *id);
+            let unneeded = !kept
+                && !undecided
+                && (switched || (live.kept && !still_kept) || self.left_its_set(live));
             if let Some(revision) = live.rebinding {
                 // Its old connection is gone, so it asks no gate until it is bound again. Keep
                 // watching paused until the files under the new setting settle may still resume.

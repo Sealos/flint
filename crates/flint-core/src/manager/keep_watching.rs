@@ -53,6 +53,30 @@ struct PendingOffer {
     /// Whether the view clicked showed the choice saved on, if known: an approval for the saved
     /// choice made from a view that has changed since is refused, and writes nothing.
     saved: Option<bool>,
+    /// The route keep watching applied to, and the saved entry's, when it was asked for
+    /// ([`OfferRoutes::of`]): the offer ends once either changes, a choice for the session used
+    /// or dropped, or a save or reload of the settings included, so a late approval never
+    /// carries over to another route.
+    routes: OfferRoutes,
+}
+
+/// What [`PendingOffer::routes`] holds.
+#[derive(Clone, PartialEq, Eq)]
+struct OfferRoutes {
+    kept: Option<String>,
+    saved: Option<String>,
+}
+
+impl OfferRoutes {
+    fn of(manager: &ClusterManager, id: &str) -> Self {
+        OfferRoutes {
+            kept: manager.kept_route(id).map(str::to_owned),
+            saved: manager
+                .settings
+                .watched_cluster(id)
+                .map(|entry| entry.server.clone()),
+        }
+    }
 }
 
 /// The consent a Settings save carries for a cluster it turns on, checked and sealed, to give
@@ -114,12 +138,16 @@ struct LiveGrants {
     session_on: HashSet<ClusterId>,
     /// Of those, the ones without a saved entry: using the saved choice again turns them off.
     session_only: HashSet<ClusterId>,
-    /// How many choices for the session of each cluster are sent and not yet handled.
-    session_queued: HashMap<ClusterId, u64>,
-    /// The port-forwards running when the saved choice of a cluster was turned off while a
-    /// choice for the session was queued: whether they end is decided once it is handled. One
-    /// started after the Off is not among them.
-    forwards_undecided: HashMap<ClusterId, HashSet<u64>>,
+    /// The number given to the last choice for the session sent.
+    last_session_sent: u64,
+    /// The choices for the session of each cluster sent and not yet handled, by number, in the
+    /// order sent, which is the order the manager handles them in.
+    session_queued: HashMap<ClusterId, std::collections::VecDeque<u64>>,
+    /// For each saved Off of a cluster sent while choices for the session were queued: the last
+    /// of those, and the port-forwards running then. Whether they end is decided once that one
+    /// is handled, by what the session's choices make of the cluster then. One started after
+    /// the Off is not among them, and a choice sent after it does not decide it.
+    forwards_undecided: HashMap<ClusterId, Vec<(u64, HashSet<u64>)>>,
 }
 
 /// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
@@ -223,14 +251,16 @@ impl KeptGrants {
         self.revoke(id);
         let ends = {
             let mut live = self.live();
-            if live.session_queued.contains_key(id) {
-                live.forwards_undecided
-                    .entry(id.to_owned())
-                    .or_default()
-                    .extend(forwards.of_cluster(id));
-                false
-            } else {
-                !live.session_on.contains(id)
+            match live.session_queued.get(id).and_then(|queued| queued.back()) {
+                Some(&last) => {
+                    let running = forwards.of_cluster(id).into_iter().collect();
+                    live.forwards_undecided
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push((last, running));
+                    false
+                }
+                None => !live.session_on.contains(id),
             }
         };
         if ends {
@@ -240,31 +270,54 @@ impl KeptGrants {
 
     /// A choice for the session of `id` is sent, before it is queued.
     pub(crate) fn session_sent(&self, id: &str) {
-        *self.live().session_queued.entry(id.to_owned()).or_default() += 1;
+        let mut live = self.live();
+        live.last_session_sent += 1;
+        let sent = live.last_session_sent;
+        live.session_queued
+            .entry(id.to_owned())
+            .or_default()
+            .push_back(sent);
     }
 
-    /// Whether a choice for the session of `id` is sent and not yet handled.
-    pub(crate) fn session_queued(&self, id: &str) -> bool {
-        self.live().session_queued.contains_key(id)
+    /// Whether port-forward `forward` of `cluster` waits for the choices for the session queued
+    /// before a saved Off ([`Self::saved_off`]): until they are handled, only that decides
+    /// whether it ends for keep watching.
+    pub(crate) fn forward_undecided(&self, cluster: &str, forward: u64) -> bool {
+        self.live()
+            .forwards_undecided
+            .get(cluster)
+            .is_some_and(|offs| offs.iter().any(|(_, ids)| ids.contains(&forward)))
     }
 
-    /// A choice for the session of `id` was handled, and shared ([`Self::set_session_choices`]).
-    /// The port-forwards a saved Off sent while it was queued left undecided, now that none is
-    /// left queued.
+    /// The oldest choice for the session of `id` still queued was handled, and shared
+    /// ([`Self::set_session_choices`]). The port-forwards of each saved Off that waited for it
+    /// and nothing sent after it: whether they end is decided now.
     fn session_applied(&self, id: &str) -> Vec<u64> {
         let mut live = self.live();
         let Some(queued) = live.session_queued.get_mut(id) else {
             return Vec::new();
         };
-        *queued = queued.saturating_sub(1);
-        if *queued > 0 {
+        let Some(handled) = queued.pop_front() else {
             return Vec::new();
+        };
+        if queued.is_empty() {
+            live.session_queued.remove(id);
         }
-        live.session_queued.remove(id);
-        live.forwards_undecided
-            .remove(id)
-            .map(|ids| ids.into_iter().collect())
-            .unwrap_or_default()
+        let Some(offs) = live.forwards_undecided.get_mut(id) else {
+            return Vec::new();
+        };
+        let mut decided = HashSet::new();
+        offs.retain(|(waits_for, ids)| {
+            let due = *waits_for <= handled;
+            if due {
+                decided.extend(ids.iter().copied());
+            }
+            !due
+        });
+        if offs.is_empty() {
+            live.forwards_undecided.remove(id);
+        }
+        decided.into_iter().collect()
     }
 
     /// How many times `id`'s grant was ended so far.
@@ -908,6 +961,16 @@ impl ClusterManager {
                 .retain(|id| settings.watched_cluster(id).is_some());
         }
         let clusters = &self.clusters;
+        let moved: Vec<ClusterId> = self
+            .keep
+            .offers
+            .iter()
+            .filter(|(id, offer)| offer.routes != OfferRoutes::of(self, id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in moved {
+            self.keep.offers.remove(&id);
+        }
         self.keep
             .offers
             .retain(|id, _| clusters.iter().any(|slot| slot.info.name == *id));
@@ -1660,6 +1723,7 @@ impl ClusterManager {
                 origin: ApprovalOrigin::Saved,
                 revocations: self.keep.grants.revocations(id),
                 saved: None,
+                routes: OfferRoutes::of(self, id),
             },
         );
         Ok(PluginOffer {
@@ -2070,6 +2134,7 @@ impl ClusterManager {
                 origin,
                 revocations,
                 saved,
+                routes: OfferRoutes::of(self, id),
             },
         );
         Ok(PluginOffer {
