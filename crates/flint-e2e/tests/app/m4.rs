@@ -250,7 +250,13 @@ fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> 
             }
         }
     }
-    anyhow::bail!("{action} {args} did not open {kind}: {last}")
+    let state = app.state()?;
+    anyhow::bail!(
+        "{action} {args} did not open {kind}: {last}; focus {}, dashboard {}, list {}",
+        state["focus"],
+        state["dashboard"],
+        state["list"]
+    )
 }
 
 // covers UP-65: a click on the failing-pods count opens the list of exactly the pods it counts,
