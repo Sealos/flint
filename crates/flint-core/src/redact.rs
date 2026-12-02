@@ -440,16 +440,15 @@ fn plain_server_origin(url: &str) -> String {
 /// path may hold spaces: with whitespace in it, nothing can tell which is which without looking
 /// at the disk (which a stalled mount can hang), so nothing of it is shown (`None`: say "the exec
 /// auth plugin"). A spaced path like `/opt/Cloud Tools/kubelogin` is therefore not named, which
-/// is the price of never showing an argument.
+/// is the price of never showing an argument. A command with no file name (`..`, `/`,
+/// `/opt/bin/..`) is not named either: what it holds is a directory.
 pub fn command_name(command: &str) -> Option<String> {
     let command = command.trim();
     if command.is_empty() || command.contains(char::is_whitespace) {
         return None;
     }
-    let name = std::path::Path::new(command)
-        .file_name()
-        .map_or_else(|| command.to_owned(), |n| n.to_string_lossy().into_owned());
-    Some(name)
+    let name = std::path::Path::new(command).file_name()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -911,6 +910,15 @@ mod tests {
             Some("gke-gcloud-auth-plugin")
         );
         assert_eq!(command_name(""), None);
+    }
+
+    // Without a file name the command names a directory, so nothing of it is shown.
+    #[test]
+    fn command_names_show_nothing_of_a_command_without_a_file_name() {
+        assert_eq!(command_name(".."), None);
+        assert_eq!(command_name("."), None);
+        assert_eq!(command_name("/"), None);
+        assert_eq!(command_name("/opt/tools/.."), None);
     }
 
     // With whitespace in the command, none of it is shown: an argument (slashes and all) never

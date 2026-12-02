@@ -34,6 +34,13 @@ async fn open_settings(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWo
         .unwrap();
     t.focus_workspace(cx);
     t.press_key_of(cx, "flint::OpenSettings");
+    // The modal is drawn over the window a frame after the key; later checks start from there.
+    let window = t.window;
+    cx.wait_for(window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.has_active_dialog(cx) && window.try_find("settings-modal").is_some()
+    })
+    .await;
     t
 }
 
@@ -70,12 +77,26 @@ async fn shown_dialog(cx: &mut TestAppContext, t: &TestWorkspace) -> DialogState
     state(cx, t).dialog.expect("a dialog is open")
 }
 
-/// Whether the Settings modal is open, as a dialog over the window, and Settings knows it.
+/// Whether Settings is open: the view says so, and then the modal is a dialog drawn over the
+/// window. A closed Settings is the view's word alone, as the modal stays drawn until its exit
+/// animation ends (see `wait_for_modal_gone`).
 fn modal_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    cx.run_until_parked();
     let open = state(cx, t).settings.open;
-    assert_eq!(open, t.has_dialog(cx), "the modal and the view agree");
-    assert_eq!(open, t.find(cx, "settings-modal").is_some());
+    if open {
+        assert!(t.has_dialog(cx), "the view is open, so is its dialog");
+        assert!(t.find(cx, "settings-modal").is_some());
+    }
     open
+}
+
+/// Waits until the closed modal's exit animation has ended: no dialog, no `settings-modal`.
+async fn wait_for_modal_gone(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        !window.has_active_dialog(cx) && window.try_find("settings-modal").is_none()
+    })
+    .await;
 }
 
 // covers UP-126, #854: Cmd-, (Ctrl-, on Linux) opens Settings as a modal over the main window
@@ -305,6 +326,7 @@ async fn save_writes_only_the_edited_fields(cx: &mut TestAppContext) {
     // Saved: nothing to ask, and Esc closes at once.
     t.press(cx, "escape");
     assert!(!modal_open(cx, &t));
+    wait_for_modal_gone(cx, &t).await;
     assert!(!t.has_confirmation(cx));
     let written = t.settings_toml();
     assert!(written.contains("appearance = \"dark\""), "{written}");
@@ -802,9 +824,14 @@ async fn the_keyboard_alone_changes_and_saves_a_setting(cx: &mut TestAppContext)
     wait_for_file(cx, &t, |s| s.appearance == flint_core::Appearance::Dark).await;
     assert!(!state(cx, &t).settings.dirty);
 
-    // A section, from the keyboard.
+    // A section, from the keyboard: Keyboard comes before Alerts.
     t.press(cx, "tab");
     t.press(cx, "tab");
+    t.press(cx, "tab");
+    assert_eq!(
+        state(cx, &t).settings.cursor.as_deref(),
+        Some("settings-section-keyboard")
+    );
     t.press(cx, "tab");
     assert_eq!(
         state(cx, &t).settings.cursor.as_deref(),

@@ -3,13 +3,21 @@
 //! start, restart and go. Every stream writes into the session's one buffer, so the line limit
 //! and byte budget hold for the session as a whole.
 //!
-//! **Ordering.** Lines interleave in arrival order: each stream's lines stay in order, and
-//! lines of different streams are appended as they are read. There is no global sort by
-//! timestamp. A reorder window would delay every line by the window, and a line that arrives
-//! later than the window (a slow node, a reconnect that replays from `since_time`) would still
-//! land out of order, while line ids must be assigned once and never change. The initial tails of
-//! several pods therefore show as one block per stream. Timestamps are always requested, so
-//! each line still shows when it was written.
+//! **Ordering.** Every stream writes into the one buffer in arrival order: each stream's lines
+//! stay in order, and lines of different streams are appended as they are read. Line ids follow
+//! that order, are assigned once and never change. There is no reorder window, so a line is
+//! shown as soon as it is read. What a front end shows is a display order over the same buffer
+//! (see [`super::LogOrder`]), switched on an open tab without reading anything again:
+//!
+//! - **Merged** (the default for a workload tab): all streams in one timeline by timestamp. A
+//!   late line (a slow node, a replay after a reconnect) takes its place in the timeline. A
+//!   line without a parseable timestamp stays with the previous line of its stream, so a stack
+//!   trace is never split; ties keep arrival order; a stream never goes backwards.
+//! - **Grouped**: one block per pod, in the order the pods first showed a line, with a pod's
+//!   containers together inside its block; a new line joins its stream's place in the block.
+//! - **Arrival**: the ids' order, what a pod session has.
+//!
+//! Timestamps are always requested, so each line also shows when it was written.
 //!
 //! **Limits.** At most [`SessionConfig::max_streams`] streams read at once; further containers
 //! wait in a queue (first come, first served) and start as others end. Without a `tail_lines`,

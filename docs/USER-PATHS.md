@@ -74,8 +74,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: cluster, ui (`FLINT_CLUSTER=kind-flint-dev`, `ui/workspace_home_tests.rs`).
 
 ### UP-04 Connection fails
-- **Given** a context that points at an unreachable server, uses an exec plugin that is missing, or uses a plugin that
-  hangs.
+- **Given** a context that points at an unreachable server, uses an exec plugin that is missing, not executable or a
+  directory, or uses a plugin that hangs.
 - **When** I select it.
 - **Then** within the timeout I see an error stating the cause in plain words, and I can retry. Other clusters and the
   rest of the UI keep working. A plugin that hangs is killed at the timeout, with anything it started; retrying while
@@ -395,7 +395,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   pane, or Cmd-L), or for a label selector (Open Logs by Label Selector in the palette, which asks for the namespace
   and then the selector).
 - **Then** one tab, titled `Deployment/web` for a workload or `-l app=web` for a selector, shows the lines of every
-  matching pod and container merged in arrival order. If a container was named, the title adds it as ` · app`.
+  matching pod and container, merged into one timeline by timestamp (the default) or grouped by pod (Grouped, key G, or
+  Group by Pod in the view menu), switched at once without reopening. Merged follows the newest line; Grouped follows
+  the end of the view; a line that lands above what I am reading does not move it. If a container was named, the title adds it as ` · app`.
   Each line is prefixed with the part of the pod's name that tells it from the others, and its container when it
   has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
@@ -1051,6 +1053,24 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
+
+### UP-155 Use a terminal-style keymap
+- **When** I choose "Flint and terminal-style" under Settings > Keyboard and save.
+- **Then** the keys in [`KEYMAP.md`](./KEYMAP.md) work at once, with no restart: `j` and `k` move over rows and panes,
+  `g` and `Shift-G` jump to the first and last row, `/` filters, `:` opens the resource switcher, `?` the command
+  palette, `l` opens the selected object's logs, `p` its previous logs, `s` a shell, `d` the overview, `y` the YAML and
+  `Ctrl-D` starts a delete. The command palette lists each key beside the action. I can open logs, open a shell and ask
+  to delete a pod without the mouse.
+- The keys are off until chosen. They run the registered actions through their handlers and guards, so a write keeps its
+  review and confirmation: `Ctrl-D` opens the delete confirmation and deletes nothing until I confirm. No other write
+  has a key in this keymap. `s` is a write too, because a shell runs code in the pod: a protected cluster refuses it
+  until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
+- A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
+  run as commands.
+- The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
+- Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/app/keymap.rs`).
 
 ### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
 - **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready

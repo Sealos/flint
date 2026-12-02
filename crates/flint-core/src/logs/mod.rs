@@ -11,6 +11,7 @@ mod budget;
 mod buffer;
 mod filter;
 mod line;
+mod order;
 mod pattern;
 mod pods;
 mod range;
@@ -28,6 +29,7 @@ pub use filter::{FilterSpec, LogFilter, MAX_CONTEXT};
 pub use line::{
     LineFormat, LineId, LineSource, LogLine, MAX_LINE_BYTES, Severity, classify, strip_controls,
 };
+pub use order::{LineKey, LogOrder, RowEdit, diff_rows};
 pub use pattern::{
     GUARD_SCAN_BYTES, GUARD_SCAN_LINES, HIGHLIGHT_BYTES, LineRanges, MAX_PATTERN_BYTES,
     PatternError, ScanCancel,

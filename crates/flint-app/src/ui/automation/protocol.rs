@@ -56,6 +56,12 @@ pub enum Command {
     /// Answers with the window point pressed. A later `MouseUp` ends the click, so a test can
     /// change the screen in between.
     MouseDown(Pointer),
+    /// Move the pointer to the point `Pointer` names, holding the left button down when `pressed`
+    /// (a drag after `MouseDown`) and not otherwise (a hover). Answers with the window point.
+    MouseMove {
+        pointer: Pointer,
+        pressed: bool,
+    },
     /// Release the left button at the point `Pointer` names, then let go of the modifiers.
     MouseUp(Pointer),
     /// Turn the mouse wheel at the point `Pointer` names by `by` points: positive scrolls down,
@@ -135,6 +141,10 @@ struct Request {
 const MIN_WINDOW: f32 = 100.;
 const MAX_WINDOW: f32 = 8000.;
 
+/// The largest wheel turn `scroll` takes, either way, in points: far more than one turn of a
+/// real wheel, and small enough that whatever scrolls takes it in a few steps.
+const MAX_SCROLL: f64 = 10_000.;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SizeArgs {
@@ -194,7 +204,7 @@ struct PointerArgs {
     modifiers: Vec<String>,
 }
 
-/// Reads where a `mouse_down`, `mouse_up` or `scroll` request acts.
+/// Reads a `mouse_down`, `mouse_move`, `mouse_up` or `scroll` request.
 fn pointer_of(cmd: &str, args: Value) -> Result<Pointer, Error> {
     let a: PointerArgs = args_of(cmd, args)?;
     let invalid = |why: &str| Error::new(ErrorCode::InvalidArgs, format!("{cmd}: {why}"));
@@ -389,15 +399,35 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
         }
         "mouse_down" => Command::MouseDown(pointer_of(cmd, args)?),
         "mouse_up" => Command::MouseUp(pointer_of(cmd, args)?),
+        "mouse_move" => {
+            let mut args = args;
+            let pressed = match args.as_object_mut().and_then(|map| map.remove("pressed")) {
+                None => false,
+                Some(Value::Bool(pressed)) => pressed,
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgs,
+                        "mouse_move: `pressed` is true or false",
+                    ));
+                }
+            };
+            Command::MouseMove {
+                pointer: pointer_of(cmd, args)?,
+                pressed,
+            }
+        }
         "scroll" => {
             let mut args = args;
             let by = args
                 .as_object_mut()
                 .and_then(|args| args.remove("by"))
                 .and_then(|by| by.as_f64())
-                .filter(|by| by.is_finite())
+                .filter(|by| by.abs() <= MAX_SCROLL)
                 .ok_or_else(|| {
-                    Error::new(ErrorCode::InvalidArgs, "scroll: takes `by`, in points")
+                    Error::new(
+                        ErrorCode::InvalidArgs,
+                        format!("scroll: takes `by`, in points, -{MAX_SCROLL} to {MAX_SCROLL}"),
+                    )
                 })?;
             Command::Scroll {
                 pointer: pointer_of(cmd, args)?,
@@ -579,6 +609,26 @@ mod tests {
             })
         );
         assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":10,"y":20.5,"pressed":true}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 10., y: 20.5 },
+                    modifiers: vec![]
+                },
+                pressed: true
+            }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":1,"y":2}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 1., y: 2. },
+                    modifiers: vec![]
+                },
+                pressed: false
+            }
+        );
+        assert_eq!(
             ok(r#"{"cmd":"scroll","args":{"id":"set-dashboard","by":120}}"#),
             Command::Scroll {
                 pointer: Pointer {
@@ -659,6 +709,23 @@ mod tests {
         assert_eq!(
             err(r#"{"id":4,"cmd":"resize_window","args":{"width":1,"height":320}}"#),
             (json!(4), ErrorCode::InvalidArgs)
+        );
+    }
+
+    #[test]
+    fn scroll_takes_only_a_practical_wheel_turn() {
+        let scroll =
+            |by: &str| format!(r#"{{"id":5,"cmd":"scroll","args":{{"id":"x","by":{by}}}}}"#);
+        for by in ["10000", "-10000", "0", "-120.5"] {
+            assert!(matches!(ok(&scroll(by)), Command::Scroll { .. }), "{by}");
+        }
+        // Finite as an f64 but not as an f32, or a turn no wheel gives.
+        for by in ["1e300", "-1e39", "10000.5", "-20000", "\"120\"", "null"] {
+            assert_eq!(err(&scroll(by)), (json!(5), ErrorCode::InvalidArgs), "{by}");
+        }
+        assert_eq!(
+            err(r#"{"id":5,"cmd":"scroll","args":{"id":"x"}}"#),
+            (json!(5), ErrorCode::InvalidArgs)
         );
     }
 

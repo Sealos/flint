@@ -1581,6 +1581,15 @@ impl CoreHandle {
         self.kept.runs().queue().counts()
     }
 
+    /// Whether `cluster`'s background sign-in ended at its deadline still waiting for its turn
+    /// behind other runs, so its plugin never started (it is tried again), as the app handled
+    /// it. A run whose plugin started and ran out of time instead stops the cluster, which then
+    /// needs a sign-in.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sign_in_waited_out_for_tests(&self, cluster: &str) -> bool {
+        self.kept.waited_out_for_tests(cluster)
+    }
+
     /// Puts `snapshot` in its kind's store as a watch would, for front-end tests of what reads
     /// the stores without subscribing ([`CoreHandle::stored_snapshots`]). While the returned
     /// value is kept, the kind counts as subscribed, so reading it does not wait for a watch
