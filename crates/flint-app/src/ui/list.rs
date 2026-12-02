@@ -2540,6 +2540,7 @@ fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoEl
     let colour = bar.level.color(theme);
     div()
         .id(SharedString::from(id))
+        .test_support()
         .relative()
         .flex_none()
         .w(px(USAGE_BAR_WIDTH))
