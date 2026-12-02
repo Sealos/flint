@@ -262,11 +262,11 @@ async fn only_http_ports_show_the_open_button(cx: &mut TestAppContext) {
         .map(|id| view.read_with(cx, |v, _| v.shows_open_button(*id)))
         .collect();
     assert_eq!(shown, [true, true, false, false]);
-    // The menu's action still opens an unnamed port.
-    assert_eq!(
-        view.read_with(cx, |v, _| v.url(ids[2])).as_deref(),
-        Some("http://127.0.0.1:18092")
-    );
+    // The menu's action opens an unnamed port at its own address.
+    t.dispatch(cx, "port_forward::OpenForwardedPort", json!({"id": ids[2]}))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some("http://127.0.0.1:18092"));
 }
 
 /// The panel open with `count` listening forwards, each with its fake.

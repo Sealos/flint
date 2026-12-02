@@ -1229,9 +1229,21 @@ pub fn declared_ports(object: &Value) -> Vec<DeclaredPort> {
                 .filter_map(|p| read(p, "containerPort"))
                 .collect()
         };
-    let mut seen = std::collections::HashSet::new();
-    ports.retain(|p| seen.insert(p.port));
-    ports
+    // The first declaration of a port number stands, unless a later one says HTTP.
+    let mut kept: Vec<DeclaredPort> = Vec::new();
+    for port in ports {
+        match kept.iter_mut().find(|k| k.port == port.port) {
+            None => kept.push(port),
+            Some(k)
+                if !is_http_port(k.name.as_deref(), k.app_protocol.as_deref())
+                    && is_http_port(port.name.as_deref(), port.app_protocol.as_deref()) =>
+            {
+                *k = port;
+            }
+            Some(_) => {}
+        }
+    }
+    kept
 }
 
 /// Whether a port says it speaks HTTP: named `http`, `https` or `web`, or with `appProtocol` `http`
@@ -1767,6 +1779,17 @@ mod tests {
         assert!(!is_http_port(None, None));
         assert!(!is_http_port(Some("postgres"), None));
         assert!(!is_http_port(Some("grpc"), Some("h2c")));
+    }
+
+    #[test]
+    fn a_later_http_declaration_of_a_port_wins() {
+        let pod = json!({"kind": "Pod", "spec": {"containers": [
+            {"ports": [{"containerPort": 8080}]},
+            {"ports": [{"containerPort": 8080, "name": "http"}, {"containerPort": 9090}]},
+        ]}});
+        let ports = declared_ports(&pod);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].name.as_deref(), Some("http"));
     }
 
     // An endpoint without a uid can't be checked against the pod it names.

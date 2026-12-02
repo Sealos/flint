@@ -129,11 +129,12 @@ impl Row {
 
     /// Whether the port says it speaks HTTP, and so shows the Open in Browser button.
     fn is_http(&self) -> bool {
-        let declared = self.declared.as_ref();
-        is_http_port(
-            declared.and_then(|p| p.name.as_deref()),
-            declared.and_then(|p| p.app_protocol.as_deref()),
-        )
+        // A port the target does not declare (or whose details were not loaded yet) cannot be
+        // told apart, so it keeps the button.
+        let Some(declared) = self.declared.as_ref() else {
+            return true;
+        };
+        is_http_port(declared.name.as_deref(), declared.app_protocol.as_deref())
     }
 
     /// Target, ports and state, as one line for the row's accessible name.
