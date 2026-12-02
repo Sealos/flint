@@ -258,11 +258,13 @@ pub(super) fn sign_in_tip(status: KeepWatching, sign_in: BackgroundSignIn) -> &'
 
 /// The cluster whose background sign-in click still awaiting its offer `command` drops
 /// ([`SignInAsks::off`]): every Off, and Use Saved Setting only when it turns watching off, that
-/// is for a cluster on for the session alone, or one not reported yet. Over a saved on it stays
-/// watched, and the answer still counts.
+/// is for a cluster on for the session without a saved entry for the route it has now, or one
+/// not reported yet. Over a saved on for that route it stays watched, and the answer still
+/// counts.
 pub(super) fn ends_sign_in_ask<'a>(
     command: &'a flint_core::Command,
     views: &std::collections::BTreeMap<String, KeepWatchView>,
+    settings: &flint_core::Settings,
 ) -> Option<&'a str> {
     use flint_core::Command;
     use flint_core::keep_watching::SessionKeepWatching;
@@ -282,7 +284,13 @@ pub(super) fn ends_sign_in_ask<'a>(
             choice: SessionKeepWatching::UseSaved,
         } => views
             .get(cluster)
-            .is_none_or(|view| view.session == Some(true) && !view.saved)
+            .is_none_or(|view| {
+                let saved = settings
+                    .watched_cluster(cluster)
+                    .map(|entry| entry.server.as_str());
+                view.session == Some(true)
+                    && (saved.is_none() || saved != view.grant_route.as_deref())
+            })
             .then_some(cluster.as_str()),
         _ => None,
     }
@@ -632,38 +640,66 @@ mod tests {
             cluster: cluster.to_owned(),
             choice: SessionKeepWatching::UseSaved,
         };
+        let route = |view: KeepWatchView| KeepWatchView {
+            grant_route: Some("https://now.example".to_owned()),
+            ..view
+        };
         let views = std::collections::BTreeMap::from([
             (
                 "alone".to_owned(),
-                view(KeepWatching::Watching, Some(true), false),
+                route(view(KeepWatching::Watching, Some(true), false)),
             ),
             (
                 "saved".to_owned(),
-                view(KeepWatching::Watching, Some(true), true),
+                route(view(KeepWatching::Watching, Some(true), true)),
             ),
-            ("off".to_owned(), view(KeepWatching::Off, Some(false), true)),
+            (
+                "elsewhere".to_owned(),
+                route(view(KeepWatching::Watching, Some(true), true)),
+            ),
+            (
+                "off".to_owned(),
+                route(view(KeepWatching::Off, Some(false), true)),
+            ),
         ]);
-        let command = use_saved("alone");
-        assert_eq!(ends_sign_in_ask(&command, &views), Some("alone"));
-        let command = use_saved("unknown");
-        assert_eq!(ends_sign_in_ask(&command, &views), Some("unknown"));
-        assert_eq!(ends_sign_in_ask(&use_saved("saved"), &views), None);
-        assert_eq!(ends_sign_in_ask(&use_saved("off"), &views), None);
+        let entry = |context: &str, server: &str| flint_core::keep_watching::WatchedCluster {
+            context: context.to_owned(),
+            server: server.to_owned(),
+        };
+        let settings = flint_core::Settings {
+            watched_clusters: vec![
+                entry("saved", "https://now.example"),
+                entry("elsewhere", "https://before.example"),
+                entry("off", "https://now.example"),
+            ],
+            ..Default::default()
+        };
+        let ends =
+            |command: &Command| ends_sign_in_ask(command, &views, &settings).map(str::to_owned);
+        assert_eq!(ends(&use_saved("alone")).as_deref(), Some("alone"));
+        assert_eq!(ends(&use_saved("unknown")).as_deref(), Some("unknown"));
+        assert_eq!(
+            ends(&use_saved("elsewhere")).as_deref(),
+            Some("elsewhere"),
+            "saved for another route, it turns off"
+        );
+        assert_eq!(ends(&use_saved("saved")), None);
+        assert_eq!(ends(&use_saved("off")), None);
         let off = Command::SetSessionKeepWatching {
             cluster: "saved".to_owned(),
             choice: SessionKeepWatching::Off { route: None },
         };
-        assert_eq!(ends_sign_in_ask(&off, &views), Some("saved"));
+        assert_eq!(ends(&off).as_deref(), Some("saved"));
         let saved_off = Command::SetKeepWatching {
             cluster: "saved".to_owned(),
             definition: None,
         };
-        assert_eq!(ends_sign_in_ask(&saved_off, &views), Some("saved"));
+        assert_eq!(ends(&saved_off).as_deref(), Some("saved"));
 
         let mut asks = SignInAsks::default();
         let ask = asks.ask("saved");
-        if let Some(cluster) = ends_sign_in_ask(&use_saved("saved"), &views) {
-            asks.off(cluster);
+        if let Some(cluster) = ends(&use_saved("saved")) {
+            asks.off(&cluster);
         }
         assert!(asks.answered("saved", ask), "it stays watched");
     }

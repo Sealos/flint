@@ -1000,6 +1000,8 @@ async fn a_session_choice_sent_before_a_proxy_change_is_refused() {
         None,
         "no Off is set for a route it was not asked on"
     );
+    assert!(!manager.keep.consents.contains_key("other"));
+    assert!(!manager.keep.offers.contains_key("other"));
 }
 
 // A saved Off sent while a choice for the session is still queued leaves the port-forwards to
@@ -1112,4 +1114,44 @@ async fn an_unreadable_file_pauses_a_session_watch() {
     manager.reload_kubeconfig().await;
     sync(&mut manager);
     assert_eq!(manager.keep_watching_views()["other"].session, Some(true));
+}
+
+// A saved Off from a Settings save, on a queue of its own, may be handled before a choice for
+// the session sent earlier: a kept forward waits for that choice instead of ending with the
+// saved Off, and goes on when it keeps the cluster watching.
+#[tokio::test]
+async fn a_saved_off_handled_before_a_queued_session_on_keeps_its_forwards() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    manager.sync_forwards();
+    connect(&mut manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    save(&mut manager, "other", true).await;
+    let grant = manager.bound_forward_for_tests("other", 8080);
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept by the saved choice");
+
+    let queued = on_choice(&manager, "other");
+    let forwards = manager.forward_signals();
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    save_settings(&mut manager, vec![off("other")])
+        .await
+        .unwrap();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "the queued choice decides");
+
+    session(&mut manager, "other", queued);
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept for the session");
+    assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
 }

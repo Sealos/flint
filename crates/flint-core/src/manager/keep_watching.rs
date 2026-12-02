@@ -112,9 +112,10 @@ struct LiveGrants {
     session_only: HashSet<ClusterId>,
     /// How many choices for the session of each cluster are sent and not yet handled.
     session_queued: HashMap<ClusterId, u64>,
-    /// Clusters whose saved choice was turned off while a choice for the session was queued:
-    /// whether their port-forwards end is decided once it is handled.
-    forwards_undecided: HashSet<ClusterId>,
+    /// The port-forwards running when the saved choice of a cluster was turned off while a
+    /// choice for the session was queued: whether they end is decided once it is handled. One
+    /// started after the Off is not among them.
+    forwards_undecided: HashMap<ClusterId, HashSet<u64>>,
 }
 
 /// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
@@ -219,7 +220,10 @@ impl KeptGrants {
         let ends = {
             let mut live = self.live();
             if live.session_queued.contains_key(id) {
-                live.forwards_undecided.insert(id.to_owned());
+                live.forwards_undecided
+                    .entry(id.to_owned())
+                    .or_default()
+                    .extend(forwards.of_cluster(id));
                 false
             } else {
                 !live.session_on.contains(id)
@@ -235,20 +239,28 @@ impl KeptGrants {
         *self.live().session_queued.entry(id.to_owned()).or_default() += 1;
     }
 
+    /// Whether a choice for the session of `id` is sent and not yet handled.
+    pub(crate) fn session_queued(&self, id: &str) -> bool {
+        self.live().session_queued.contains_key(id)
+    }
+
     /// A choice for the session of `id` was handled, and shared ([`Self::set_session_choices`]).
-    /// Whether a saved Off sent while it was queued waits for its port-forwards to be decided,
-    /// now that none is left queued.
-    fn session_applied(&self, id: &str) -> bool {
+    /// The port-forwards a saved Off sent while it was queued left undecided, now that none is
+    /// left queued.
+    fn session_applied(&self, id: &str) -> Vec<u64> {
         let mut live = self.live();
         let Some(queued) = live.session_queued.get_mut(id) else {
-            return false;
+            return Vec::new();
         };
         *queued = queued.saturating_sub(1);
         if *queued > 0 {
-            return false;
+            return Vec::new();
         }
         live.session_queued.remove(id);
-        live.forwards_undecided.remove(id)
+        live.forwards_undecided
+            .remove(id)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// How many times `id`'s grant was ended so far.
@@ -1795,8 +1807,9 @@ impl ClusterManager {
     /// port-forwards unless the session keeps it watching ([`KeptGrants::saved_off`]).
     pub(super) fn set_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
         self.apply_session_keep_watching(id.clone(), choice);
-        if self.keep.grants.session_applied(&id) && !self.kept_by_choice(&id) {
-            self.forward_signals().end_cluster(&id);
+        let undecided = self.keep.grants.session_applied(&id);
+        if !undecided.is_empty() && !self.kept_by_choice(&id) {
+            self.forward_signals().end(&undecided);
         }
     }
 
@@ -1820,13 +1833,14 @@ impl ClusterManager {
                 }
             }
             SessionKeepWatching::Off { route } => {
-                // Its grant was ended when it was sent, whatever the route now.
+                // Its grant was ended when it was sent, whatever the route now, and so is all
+                // it held: a refused Off leaves no consent, offer or feed of the grant behind.
                 self.keep.grants_revoke(&id);
+                self.end_kept_now(&id);
                 if self.cluster(&id).and_then(|slot| slot.info.grant_server()) != route {
                     self.emit(Event::Error(route_changed(&id)));
                     return;
                 }
-                self.end_kept_now(&id);
                 self.keep.session.insert(id, SessionChoice::Off(route));
             }
             SessionKeepWatching::UseSaved => {

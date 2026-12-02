@@ -103,6 +103,26 @@ impl ForwardSignals {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The forwards running on `cluster` now.
+    pub(crate) fn of_cluster(&self, cluster: &str) -> Vec<u64> {
+        self.lock()
+            .live
+            .iter()
+            .filter(|(_, signal)| signal.cluster == cluster)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Ends the forwards `ids` still running, now.
+    pub(crate) fn end(&self, ids: &[u64]) {
+        let signals = self.lock();
+        for id in ids {
+            if let Some(signal) = signals.live.get(id) {
+                signal.ended.send_replace(Some(ForwardState::Stopped));
+            }
+        }
+    }
+
     /// Ends every forward on `cluster`, now.
     pub(crate) fn end_cluster(&self, cluster: &str) {
         for signal in self.lock().live.values() {
@@ -711,7 +731,10 @@ impl ClusterManager {
             // A forward that was kept ends with keep watching, not while a cluster still kept
             // (the session's choice, #962) waits for its background sign-in: its own connection
             // goes on until a switch away.
-            let still_kept = self.kept_by_choice(&live.cluster);
+            // A choice for the session still queued decides it once handled: a saved Off from
+            // the Settings queue may land first.
+            let still_kept = self.kept_by_choice(&live.cluster)
+                || self.kept_grants().session_queued(&live.cluster);
             let unneeded =
                 !kept && (switched || (live.kept && !still_kept) || self.left_its_set(live));
             if let Some(revision) = live.rebinding {
