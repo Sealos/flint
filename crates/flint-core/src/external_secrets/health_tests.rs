@@ -709,16 +709,19 @@ fn up_141_classifies_all_external_secrets_problem_kinds() {
     let (problems, grouped) = classifier.external_secrets(&inventory);
     assert!(grouped.is_empty());
     assert_eq!(problems.len(), 5);
-    for kind in [
+    for (index, kind) in [
         ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::SyncFailed),
         ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::TargetMissing),
         ProblemKind::ExternalSecrets(EsKind::ExternalSecret, Issue::Stale),
         ProblemKind::ExternalSecrets(EsKind::ClusterExternalSecret, Issue::NamespacesFailing),
         ProblemKind::ExternalSecrets(EsKind::SecretStore, Issue::StoreNotReady),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
             problems.iter().any(|problem| problem.kind() == kind),
-            "{kind:?}"
+            "expected problem number {index} is missing"
         );
     }
     assert!(

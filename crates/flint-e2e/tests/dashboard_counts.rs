@@ -594,7 +594,11 @@ async fn up_141_dashboard_groups_large_inventory_and_checks_only_eligible_target
         .iter()
         .filter(|r| r.is_about(&Gvr::core("secrets")))
         .collect();
-    assert_eq!(secret_requests.len(), 4, "{secret_requests:?}");
+    assert_eq!(
+        secret_requests.len(),
+        4,
+        "unexpected number of list requests"
+    );
     let mut selectors = Vec::new();
     for request in secret_requests {
         assert_eq!(request.verb, Verb::List);

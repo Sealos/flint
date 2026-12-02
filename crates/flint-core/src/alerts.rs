@@ -598,6 +598,9 @@ struct ClusterState {
     tracked: HashMap<AlertKey, Tracked>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
+    /// Targets that could not be verified when their kind had its first check: a problem found
+    /// there later was already present at that check, so it is baseline too.
+    baseline_pending: HashSet<AlertKey>,
     /// When each present problem with a hold-down was first seen.
     first_seen: HashMap<ProblemId, Timestamp>,
     window: RateWindow,
@@ -752,6 +755,7 @@ impl ClusterState {
         Self {
             tracked: HashMap::new(),
             baselined: HashSet::new(),
+            baseline_pending: HashSet::new(),
             first_seen: HashMap::new(),
             window: RateWindow::new(now),
             unavailable_since: None,
@@ -971,13 +975,18 @@ impl AlertEngine {
         let mut new: Vec<(AlertKey, Seen)> = seen.into_iter().collect();
         new.sort_by(|(a, _), (b, _)| alert_order(a).cmp(&alert_order(b)));
         let mut over_capacity = HashSet::new();
+        let first_checked: Vec<ProblemKind> = ALL_KINDS
+            .into_iter()
+            .filter(|kind| !unchecked.contains(kind) && !state.baselined.contains(kind))
+            .collect();
         for (key, group) in new {
             if state.tracked.len() >= tracking_limit(key.kind.severity()) {
                 *untracked.entry(key.kind).or_default() += 1;
                 over_capacity.insert(key.kind);
                 continue;
             }
-            let baseline = !config.alert_on_existing && !state.baselined.contains(&key.kind);
+            let baseline = !config.alert_on_existing
+                && (!state.baselined.contains(&key.kind) || state.baseline_pending.contains(&key));
             let mut raised = false;
             if !baseline {
                 if state.window.raised < config.burst_limit
@@ -1003,6 +1012,15 @@ impl AlertEngine {
             state.tracked.insert(key, entry);
         }
 
+        state.baseline_pending.extend(
+            unverified
+                .iter()
+                .filter(|key| first_checked.contains(&key.kind))
+                .cloned(),
+        );
+        state
+            .baseline_pending
+            .retain(|key| unverified.contains(key));
         for kind in ALL_KINDS {
             if !unchecked.contains(&kind) {
                 state.baselined.insert(kind);
@@ -1143,8 +1161,21 @@ fn update_tracked(
 ) -> Vec<(AlertKey, Tracked)> {
     let mut resolved = Vec::new();
     state.tracked.retain(|key, entry| {
-        if unchecked.contains(&key.kind) || unverified.contains(key) {
+        if unchecked.contains(&key.kind) {
             entry.status = Status::Unknown;
+            return true;
+        }
+        if unverified.contains(key) {
+            // A problem the operator itself reports is established even if the rest could not
+            // be verified: it updates the alert instead of raising it again.
+            match seen.remove(key) {
+                Some(group) => {
+                    entry.status = Status::Open;
+                    entry.affected = group.affected;
+                    entry.summary = group.summary;
+                }
+                None => entry.status = Status::Unknown,
+            }
             return true;
         }
         let clearing_since = match entry.status {

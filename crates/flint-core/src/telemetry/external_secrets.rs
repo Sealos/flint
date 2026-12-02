@@ -176,20 +176,30 @@ impl Stores {
             ..Inventory::default()
         };
         let mut unverified = Vec::new();
+        // ExternalSecrets may share a target: an absence is only published when it is fresh for
+        // every one of them, so a newer sync cannot be judged by an answer older than itself.
+        let mut by_target: BTreeMap<TargetName, Vec<&ExternalSecret>> = BTreeMap::new();
         for es in inventory.external_secrets.items() {
-            if !needs_target_check(es, now) {
-                continue;
+            if needs_target_check(es, now) {
+                by_target
+                    .entry((es.namespace.clone(), es.target.clone()))
+                    .or_default()
+                    .push(es);
             }
-            match self.secret_targets.get(&es.namespace, &es.target) {
-                Some((read_at, presence)) if fresh_for(es, read_at, presence) => {
+        }
+        for ((namespace, target), group) in by_target {
+            match self.secret_targets.get(&namespace, &target) {
+                Some((read_at, presence))
+                    if group.iter().all(|es| fresh_for(es, read_at, presence)) =>
+                {
                     if matches!(presence, TargetPresence::Unknown(_)) {
-                        unverified.push(subject_of(es));
+                        unverified.extend(group.iter().map(|es| subject_of(es)));
                     }
                     inventory
                         .secrets
-                        .insert(&es.namespace, &es.target, presence.clone());
+                        .insert(&namespace, &target, presence.clone());
                 }
-                _ => unverified.push(subject_of(es)),
+                _ => unverified.extend(group.iter().map(|es| subject_of(es))),
             }
         }
         (inventory, unverified)
@@ -293,8 +303,14 @@ pub(super) async fn check_targets(
                 .flatten()
                 .filter_map(|item| item.model.as_ref())
                 .filter(|es| needs_target_check(es, now))
-                .map(|es| ((es.namespace.clone(), es.target.clone()), es.refresh_time))
-                .collect();
+                .fold(BTreeMap::new(), |mut latest, es| {
+                    // Shared targets are rechecked against the latest sync of any user.
+                    let synced = latest
+                        .entry((es.namespace.clone(), es.target.clone()))
+                        .or_insert(es.refresh_time);
+                    *synced = (*synced).max(es.refresh_time);
+                    latest
+                });
             stores.secret_targets.next(candidates, Instant::now())
         };
         let mut checks = stream::iter(batch)

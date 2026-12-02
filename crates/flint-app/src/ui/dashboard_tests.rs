@@ -1068,6 +1068,7 @@ async fn up_141_the_external_secrets_tile_is_hidden_at_zero_and_shown_when_unkno
                 kind: "secretstores.external-secrets.io",
                 filter: crate::ui::list::ObjectFilter {
                     label: "External Secrets problems".into(),
+                    found_by: Default::default(),
                     objects: Arc::new(store),
                 },
             },
@@ -1075,6 +1076,7 @@ async fn up_141_the_external_secrets_tile_is_hidden_at_zero_and_shown_when_unkno
                 kind: "externalsecrets.external-secrets.io",
                 filter: crate::ui::list::ObjectFilter {
                     label: "External Secrets problems".into(),
+                    found_by: Default::default(),
                     objects: Arc::default(),
                 },
             },
