@@ -30,6 +30,7 @@ use super::super::dashboard::set::AGE_OUT_INTERVAL;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
+use super::super::keep_watching;
 use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
 };
@@ -406,16 +407,15 @@ impl Workspace {
                 let summary = self.cluster_summary(&cluster, cx);
                 let server = summary.and_then(|summary| summary.info.server.as_deref());
                 let now = summary.and_then(|summary| summary.info.grant_server());
+                let view = model.keep_watching(&cluster);
+                // The route kept watching for: the session's choice's, else the saved entry's.
                 let route = home::CardRoute {
                     now: now.as_deref(),
-                    kept: model
-                        .settings
-                        .watched_cluster(&cluster)
-                        .map(|entry| entry.server.as_str()),
+                    kept: view.and_then(|view| view.route.as_deref()),
                 };
                 let sign_in = home::card_sign_in(
                     &cluster,
-                    model.keep_watching(&cluster),
+                    view,
                     server,
                     route,
                     active == Some(cluster.as_str()) || in_set(&cluster),
@@ -432,6 +432,8 @@ impl Workspace {
                     waiting_for,
                     cluster,
                     status,
+                    session: view.and_then(|view| view.session),
+                    session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
             })
@@ -459,13 +461,19 @@ impl Workspace {
             unwatched: plan
                 .unwatched
                 .into_iter()
-                .map(|cluster| HomeRow {
-                    label: names.of(&cluster),
-                    tag: self
-                        .cluster_summary(&cluster, cx)
-                        .and_then(|c| model.cluster_tag(c)),
-                    keep: home::keep_button(model.keep_watching(&cluster), settings_ok),
-                    cluster,
+                .map(|cluster| {
+                    let view = model.keep_watching(&cluster);
+                    let (state, state_tip) = home::row_state(view);
+                    HomeRow {
+                        label: names.of(&cluster),
+                        tag: self
+                            .cluster_summary(&cluster, cx)
+                            .and_then(|c| model.cluster_tag(c)),
+                        keep: home::keep_button(view, settings_ok),
+                        state,
+                        state_tip,
+                        cluster,
+                    }
                 })
                 .collect(),
         }

@@ -135,6 +135,10 @@ struct Request {
 const MIN_WINDOW: f32 = 100.;
 const MAX_WINDOW: f32 = 8000.;
 
+/// The largest wheel turn `scroll` takes, either way, in points: far more than one turn of a
+/// real wheel, and small enough that whatever scrolls takes it in a few steps.
+const MAX_SCROLL: f64 = 10_000.;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SizeArgs {
@@ -395,9 +399,12 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
                 .as_object_mut()
                 .and_then(|args| args.remove("by"))
                 .and_then(|by| by.as_f64())
-                .filter(|by| by.is_finite())
+                .filter(|by| by.abs() <= MAX_SCROLL)
                 .ok_or_else(|| {
-                    Error::new(ErrorCode::InvalidArgs, "scroll: takes `by`, in points")
+                    Error::new(
+                        ErrorCode::InvalidArgs,
+                        format!("scroll: takes `by`, in points, -{MAX_SCROLL} to {MAX_SCROLL}"),
+                    )
                 })?;
             Command::Scroll {
                 pointer: pointer_of(cmd, args)?,
@@ -659,6 +666,23 @@ mod tests {
         assert_eq!(
             err(r#"{"id":4,"cmd":"resize_window","args":{"width":1,"height":320}}"#),
             (json!(4), ErrorCode::InvalidArgs)
+        );
+    }
+
+    #[test]
+    fn scroll_takes_only_a_practical_wheel_turn() {
+        let scroll =
+            |by: &str| format!(r#"{{"id":5,"cmd":"scroll","args":{{"id":"x","by":{by}}}}}"#);
+        for by in ["10000", "-10000", "0", "-120.5"] {
+            assert!(matches!(ok(&scroll(by)), Command::Scroll { .. }), "{by}");
+        }
+        // Finite as an f64 but not as an f32, or a turn no wheel gives.
+        for by in ["1e300", "-1e39", "10000.5", "-20000", "\"120\"", "null"] {
+            assert_eq!(err(&scroll(by)), (json!(5), ErrorCode::InvalidArgs), "{by}");
+        }
+        assert_eq!(
+            err(r#"{"id":5,"cmd":"scroll","args":{"id":"x"}}"#),
+            (json!(5), ErrorCode::InvalidArgs)
         );
     }
 

@@ -1368,6 +1368,58 @@ async fn a_program_missing_at_launch_reads_as_not_found() {
     );
 }
 
+// covers UP-04: a launch check that finds the program's file there but not executable starts
+// nothing, and the error says so, naming the file, not that the plugin is missing.
+#[tokio::test]
+async fn a_program_not_executable_at_launch_says_so() {
+    let plugin = FakePlugin::new("echo run >> \"$0.runs\"\n");
+    let exec = ExecConfig {
+        command: Some(plugin.path().display().to_string()),
+        interactive_mode: Some(ExecInteractiveMode::Never),
+        ..ExecConfig::default()
+    };
+    let refusal = not_executable("/opt/tools/bin/aws");
+    let access = CredentialAccess::always_checked(cluster::SendCheck::new(move || {
+        Box::pin(std::future::ready(Err(refusal.clone())))
+    }));
+    let lease = access.grant(CredentialSource::Plugin).lease();
+
+    let mut started = false;
+    let result = run(
+        &exec,
+        &[],
+        &lease,
+        None,
+        std::future::ready(Acquired::None),
+        || started = true,
+    )
+    .await;
+
+    let Err(error) = result else {
+        panic!("a refused start gives no credential");
+    };
+    assert!(!started);
+    assert!(!plugin.dir.path().join("plugin.runs").exists());
+    let err = ClusterError::kube(kube::Error::Auth(error));
+    assert!(
+        matches!(
+            &err,
+            ClusterError::ExecPlugin {
+                command: Some(command),
+                problem: cluster::PluginProblem::NotExecutable,
+            } if command == "aws"
+        ),
+        "{err:?}"
+    );
+    let shown = err.to_string();
+    assert!(
+        shown.contains("`aws`") && shown.contains("not executable"),
+        "{shown}"
+    );
+    // Only the file's name: its directory can name the home folder.
+    assert!(!shown.contains("/opt/tools"), "{shown}");
+}
+
 /// A check that holds for its first `allowed` calls.
 fn holding_for(allowed: usize) -> cluster::SendCheck {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
