@@ -429,6 +429,11 @@ impl CombinedResourceList {
         let Some((target, _)) = &self.pending_object else {
             return;
         };
+        // The person moved on to the filter while the row loaded: leave their typing alone.
+        if self.filter.focus_handle(cx).contains_focused(window, cx) {
+            self.pending_object = None;
+            return;
+        }
         let list = &self.shown.list;
         let line = if let Some(uid) = &target.uid {
             let id = CombinedRowId {
@@ -863,6 +868,8 @@ impl CombinedResourceList {
         if self.problems_hide(&id) {
             return;
         }
+        // Any choice of a row ends a wait for another.
+        self.pending_object = None;
         let before = self.selection_now();
         window.focus(&self.focus, cx);
         self.selected_line = Some(line);
