@@ -20,6 +20,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
@@ -410,6 +411,10 @@ impl Workspace {
                 this.open_view(&open, window, cx);
             }
             NavEvent::OpenOverview => this.open_overview(window, cx),
+            NavEvent::MoreToggled { cluster, expanded } => {
+                let save = this.ui_state.set_nav_more(cluster, expanded.clone());
+                this.persist(save, cx);
+            }
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -457,6 +462,8 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.refresh_problems(cx);
+                    this.refresh_folding(cx);
+                    this.refresh_set_use(cx);
                     let Some(cluster) = this.cluster.clone() else {
                         return;
                     };
@@ -464,8 +471,17 @@ impl Workspace {
                     if this.model.read(cx).can_cancel_connection() {
                         cx.notify();
                     }
-                    let states = this.model.read(cx).core().sync_states(&cluster);
-                    if this.nav.update(cx, |nav, cx| nav.set_states(states, cx)) {
+                    let core = this.model.read(cx).core();
+                    let states = core.sync_states(&cluster);
+                    let counts = if this.nav.read(cx).folding() {
+                        core.object_counts(&cluster)
+                    } else {
+                        Vec::new()
+                    };
+                    if this
+                        .nav
+                        .update(cx, |nav, cx| nav.set_states(states, counts, cx))
+                    {
                         cx.notify();
                     }
                 });
@@ -1358,9 +1374,10 @@ impl Workspace {
                 cx,
             );
             if cluster_changed {
-                nav.set_states(Vec::new(), cx);
+                nav.set_states(Vec::new(), Vec::new(), cx);
             }
         });
+        self.load_nav_more(cx);
         // The overview first: opening it closes a set, whose held members then need no feed.
         self.show_alert_overview(cluster_changed, window, cx);
         self.refresh_set_kinds(cx);
@@ -2468,7 +2485,7 @@ impl Workspace {
         }
     }
 
-    fn render_nav_column(&self, width: f32, theme: &Theme) -> impl IntoElement {
+    fn render_nav_column(&self, width: f32, theme: &Theme, cx: &App) -> impl IntoElement {
         v_flex()
             .w(px(width))
             .h_full()
@@ -2480,7 +2497,22 @@ impl Workspace {
             .border_color(theme.sidebar_border)
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("RESOURCES", px(0.), theme))
-            .child(div().flex_1().min_h_0().child(self.nav.clone()))
+            .child(
+                // The scrollbar has a column of its own: clear of the rows, and of the resize
+                // handle's band at the pane's edge.
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(self.nav.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(Scrollbar::width())
+                            .h_full()
+                            .relative()
+                            .child(self.nav.read(cx).scrollbar()),
+                    ),
+            )
             .child(pane_handle(
                 "nav-edge",
                 Pane::Navigation,
@@ -3051,7 +3083,7 @@ impl Workspace {
             .disabled(!settings_ok || !enabled)
             .tab_stop(false)
             .tooltip(format!(
-                "{label}\nAll kinds: every kind is watched. On view: the kinds of open views and the problem kinds are watched"
+                "{label}\nAll kinds watches every kind and folds unused kinds in the navigation. On view shows the full navigation and watches open views and problem kinds."
             ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let settings = model.read(cx).settings.clone();
@@ -4492,7 +4524,9 @@ impl Render for Workspace {
         let traffic_lights = super::theme::traffic_light_inset(window);
         h_flex()
             .id("workspace")
-            .key_context(registry::WORKSPACE)
+            .key_context(super::keymap::workspace_context(
+                self.model.read(cx).settings.keymap,
+            ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))
@@ -4546,7 +4580,7 @@ impl Render for Workspace {
                 cx,
             ))
             .when(self.nav_shown(cx), |el| {
-                el.child(self.render_nav_column(widths.navigation, theme))
+                el.child(self.render_nav_column(widths.navigation, theme, cx))
             })
             .child(
                 // The main area over the dock, which spans it whichever cluster is active.

@@ -123,6 +123,15 @@ impl FakeRow {
         &self.0
     }
 
+    /// Serializes the row with the full object if one was requested and held.
+    pub(crate) fn table_json(&self, object: Option<&Value>) -> Value {
+        let mut row = self.0.clone();
+        if let Some(object) = object {
+            row["object"] = object.clone();
+        }
+        row
+    }
+
     /// The row's `PartialObjectMetadata` metadata.
     pub fn metadata(&self) -> &Value {
         self.0.pointer("/object/metadata").unwrap_or(&Value::Null)

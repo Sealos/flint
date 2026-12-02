@@ -64,7 +64,7 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
+    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
     EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
     SaveSettings, ShowSettingsSection,
 };
@@ -382,6 +382,8 @@ actions!(
         ToggleWrap,
         /// Show or hide a workload line's pod and container.
         ToggleSources,
+        /// Show a workload's lines merged into one timeline, or grouped by pod.
+        ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
         /// Show only warnings and errors, or every line.
@@ -721,12 +723,14 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
-/// Open or close a navigation section, by its title.
+/// Open or close a navigation section or its more row.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleNavSection {
     pub section: String,
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// Replace the active cluster's namespace filter (empty: all namespaces).
@@ -1288,6 +1292,11 @@ impl fmt::Debug for ActionSpec {
 }
 
 impl ActionSpec {
+    /// A new action of this kind with no arguments, to bind a key to.
+    pub(super) fn new_action(&self) -> Box<dyn Action> {
+        (self.probe)()
+    }
+
     /// Whether the action needs arguments (a palette asks for them first).
     pub fn takes_args(&self) -> bool {
         !self.args.is_empty()
@@ -1398,6 +1407,47 @@ impl ActionSpec {
         self.own_hint(std::iter::once(fires), cx)
     }
 
+    /// The keys bound to the action under `context` that are not its own (a keymap's aliases),
+    /// as the OS writes them, for those that fire from `focus` with the precedence of
+    /// [`ActionSpec::shortcut_in`]: a deeper binding of another action that would run takes the key.
+    pub(super) fn aliases_in(
+        &self,
+        context: &str,
+        contexts: &[KeyContext],
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<String> {
+        let action = (self.probe)();
+        let predicate =
+            KeyBindingContextPredicate::parse(context).expect("static key context parses");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let is_own = |b: &KeyBinding| {
+            b.action().partial_eq(&*action) && b.predicate().as_deref() == Some(&predicate)
+        };
+        let os = cx.platform_info().os;
+        keymap
+            .bindings_for_action(&*action)
+            .filter(|b| is_own(b))
+            .filter(|binding| {
+                let (candidates, _) = keymap.bindings_for_input(binding.keystrokes(), contexts);
+                candidates
+                    .iter()
+                    .find(|c| is_own(c) || would_run(c.action(), focus, window, cx))
+                    .is_some_and(is_own)
+            })
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| keystroke_hint(k.modifiers(), k.key(), os))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
     /// Whether one of the action's own keys fires it from `focus` ([`ActionSpec::shortcut_in`]).
     pub fn bound_in(
         &self,
@@ -1455,7 +1505,7 @@ pub fn key_hint(keys: &str) -> String {
 }
 
 /// [`key_hint`] for `os`.
-fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
+pub(super) fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
     match Keystroke::parse_with_os(keys, os) {
         Ok(keystroke) => keystroke_hint(&keystroke.modifiers, &keystroke.key, os),
         Err(_) => keys.to_owned(),
@@ -1798,6 +1848,8 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // The optional terminal-style keys come last, so they are the latest bindings of their actions.
+    super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
     cx.bind_keys(bindings);
 }
@@ -2280,6 +2332,11 @@ const EDIT_APPEARANCE: &[Arg] = &[arg(
     "system, light or dark",
     ArgKind::Choice(&["system", "light", "dark"]),
 )];
+const EDIT_KEYMAP: &[Arg] = &[arg(
+    "keymap",
+    "default or terminal",
+    ArgKind::Choice(&["default", "terminal"]),
+)];
 const EDIT_NOTIFICATIONS: &[Arg] = &[arg("enabled", "true or false", ArgKind::Bool)];
 const EDIT_LOG_LINES: &[Arg] = &[arg("lines", "from 1000 to 1000000", ArgKind::Number)];
 const EDIT_LOG_MIB: &[Arg] = &[arg("mib", "from 8 to 1024", ArgKind::Number)];
@@ -2407,11 +2464,19 @@ const SHORT_WORKLOAD_KIND: &[Arg] = &[arg(
     "which kind of short workload",
     ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
 )];
-const SECTION: &[Arg] = &[arg(
-    "section",
-    "section title, as shown: Workloads",
-    ArgKind::Text,
-)];
+const SECTION: &[Arg] = &[
+    arg(
+        "section",
+        "section title as shown, or empty or #empty-groups for the empty groups row",
+        ArgKind::Text,
+    ),
+    Arg {
+        name: "more",
+        description: "toggle the more row instead of the section header (default false)",
+        required: false,
+        kind: ArgKind::Bool,
+    },
+];
 const PANE: &[Arg] = &[
     arg(
         "pane",
@@ -2680,6 +2745,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit Appearance…",
             "Set the appearance in the Settings draft.",
             EDIT_APPEARANCE,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditKeymap>(
+            "Edit Keymap…",
+            "Set the keymap in the Settings draft: Flint's own keys, or with the terminal-style keys added.",
+            EDIT_KEYMAP,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditDesktopNotifications>(
@@ -3225,7 +3296,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ToggleNavSection>(
             "Toggle Navigation Section…",
-            "Open or close a section of the resource navigation.",
+            "Open or close a section of the resource navigation or toggle its more row.",
             SECTION,
         )
         .of(C::View, S::Navigation)
@@ -3899,6 +3970,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["p"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleGrouped>(
+            "Toggle Group by Pod",
+            "Show a workload's lines grouped by pod, or merged into one timeline by timestamp, \
+             without reloading.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["g"], Some(LOG_PLAIN)),
         Spec::unit::<ToggleWrap>("Toggle Line Wrap", "Wrap long lines, or cut them at the edge.")
             .of(C::Logs, S::Logs)
             .keys(&["w"], Some(LOG_PLAIN)),

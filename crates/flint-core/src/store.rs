@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cluster::ClusterId;
 use crate::read::{KindId, KindInfo};
+use crate::replicas::ReplicaKind;
 use crate::table::{self, Column, Interner, Layout, ListFormat, Row, RowKind, WireObject};
 
 /// Why the server refused a list or watch.
@@ -212,6 +213,7 @@ pub(crate) struct Store {
     /// The discovered group and kind of its rows; `None` and empty when unknown.
     group: Option<Box<str>>,
     kind: Box<str>,
+    replica: Option<ReplicaKind>,
     layout: Option<Layout>,
     rows: HashMap<Box<str>, Arc<Row>>,
     /// Rows of a list in progress; swapped in when it completes, so a relist never shows a
@@ -260,6 +262,7 @@ impl Store {
             namespaced,
             group: None,
             kind: Box::default(),
+            replica: None,
             layout: None,
             rows: HashMap::new(),
             pending: None,
@@ -274,6 +277,7 @@ impl Store {
     pub fn with_kind(mut self, kind: &KindInfo) -> Self {
         self.group = Some(kind.group().into());
         self.kind = kind.kind().into();
+        self.replica = ReplicaKind::detect(Some(kind.group()), kind.kind());
         self
     }
 
@@ -282,7 +286,7 @@ impl Store {
         self.revision = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
-    #[cfg(test)]
+    /// The live rows, excluding an unfinished list.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -343,8 +347,15 @@ impl Store {
         } else {
             &mut self.pending_layout
         };
-        if let Some(next) = table::next_layout(&object, self.namespaced, slot.as_ref()) {
-            if visible && slot.is_some() && !self.rows.is_empty() {
+        if let Some(next) =
+            table::next_layout(&object, self.namespaced, self.replica, slot.as_ref())
+        {
+            if visible
+                && !self.rows.is_empty()
+                && slot
+                    .as_ref()
+                    .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+            {
                 return Applied {
                     changed: false,
                     relayout: true,
@@ -355,6 +366,7 @@ impl Store {
         let kind = RowKind {
             group: self.group.as_deref(),
             kind: &self.kind,
+            replica: self.replica,
         };
         let rows = table::rows_with(object, kind, slot.as_ref(), &mut self.interner, now);
         let target = self.pending.as_mut().unwrap_or(&mut self.rows);
@@ -419,10 +431,16 @@ impl Store {
         } else {
             &mut self.pending_layout
         };
-        let Some(next) = table::next_layout(object, self.namespaced, slot.as_ref()) else {
+        let Some(next) = table::next_layout(object, self.namespaced, self.replica, slot.as_ref())
+        else {
             return false;
         };
-        if visible && slot.is_some() && !self.rows.is_empty() {
+        if visible
+            && !self.rows.is_empty()
+            && slot
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+        {
             return true;
         }
         *slot = Some(next);

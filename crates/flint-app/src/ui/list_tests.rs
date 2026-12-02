@@ -13,16 +13,16 @@ use flint_core::{
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, Window, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, Point, TestAppContext, Window,
+    WindowBounds, WindowOptions, px, size,
 };
 
 use super::{Remembered, ResourceList};
 use crate::ui::support_tests::{open_workspace_with, replicasets};
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
-fn core() -> (CoreHandle, tempfile::TempDir) {
+pub(super) fn core() -> (CoreHandle, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let core = CoreHandle::start(CoreConfig {
         config_dir: dir.path().to_owned(),
@@ -113,6 +113,24 @@ fn open_kind(
     label: &'static str,
     width: f32,
 ) -> (AnyWindowHandle, Entity<ResourceList>) {
+    open_kind_remembered(
+        cx,
+        core,
+        (group, plural, kind),
+        label,
+        width,
+        Remembered::default(),
+    )
+}
+
+pub(super) fn open_kind_remembered(
+    cx: &mut TestAppContext,
+    core: CoreHandle,
+    (group, plural, kind): (&str, &str, &str),
+    label: &'static str,
+    width: f32,
+    remembered: Remembered,
+) -> (AnyWindowHandle, Entity<ResourceList>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -137,7 +155,7 @@ fn open_kind(
                         "test".into(),
                         &entry,
                         Vec::new(),
-                        Remembered::default(),
+                        remembered,
                         window,
                         cx,
                     );
@@ -682,7 +700,7 @@ async fn a_hidden_namespace_shows_in_the_name_tooltip(cx: &mut TestAppContext) {
 }
 
 /// The texts painted in the window's last frame.
-fn painted_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+pub(super) fn painted_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
     cx.update_window(window, |_, window, _| {
         gpui_kit::base::test_support::texts(window)
             .into_iter()
@@ -694,21 +712,31 @@ fn painted_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String
 
 /// Moves the pointer over `row`'s cell in `column` (cells line up with their headers), lets a
 /// tooltip's delay pass, and returns the text of the tooltips built meanwhile.
-fn hover_cell(
+pub(super) fn hover_cell(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     row: &str,
     column: &str,
 ) -> Vec<String> {
-    super::CELL_TOOLTIPS.with_borrow_mut(Vec::clear);
     let (row, header) = (format!("row-{row}"), format!("sort-{column}"));
-    cx.update_window(window, |_, window, cx| {
+    hover_tooltip(cx, window, |window| {
         let row = window.find(row).bounds();
         let header = window.find(header).bounds();
-        let at = Point::new(
+        Point::new(
             header.origin.x + header.size.width / 2.,
             row.origin.y + row.size.height / 2.,
-        );
+        )
+    })
+}
+
+pub(super) fn hover_tooltip(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    position: impl FnOnce(&Window) -> Point<Pixels>,
+) -> Vec<String> {
+    super::LIST_TOOLTIPS.with_borrow_mut(Vec::clear);
+    cx.update_window(window, |_, window, cx| {
+        let at = position(window);
         window.simulate_mouse_move(at, cx);
     })
     .unwrap();
@@ -716,7 +744,7 @@ fn hover_cell(
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
-    super::CELL_TOOLTIPS.with_borrow(Clone::clone)
+    super::LIST_TOOLTIPS.with_borrow(Clone::clone)
 }
 
 // covers UP-20: a Secret list shows only identity columns; a printer column added by an

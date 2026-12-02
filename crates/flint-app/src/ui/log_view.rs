@@ -33,8 +33,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::{
-    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogRange,
-    LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
+    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogOrder,
+    LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
 };
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -61,7 +61,8 @@ use super::notice::{details_button, error_detail, notice, notice_with_disclosure
 use super::registry::{
     self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
     RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
-    ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -144,6 +145,12 @@ pub struct LogView {
     timestamps: bool,
     /// Show workload lines' `[pod/container]` prefix (on by default; pod sessions have none).
     sources: bool,
+    /// Show a workload's lines grouped by pod, not merged in one timeline (the default).
+    grouped: bool,
+    /// The tab's order changed while a filter is shown: the snapshot stays in the order the
+    /// filter's rows are in until the filter found again for the new order lands, so a row
+    /// is never looked up with a key of another order ([`LogView::switch_order`]).
+    order_pending: bool,
     wrap: bool,
     /// Paused with the Pause button or key.
     user_paused: bool,
@@ -159,7 +166,7 @@ pub struct LogView {
     shown_matches: std::cell::RefCell<
         Option<(
             actions::ShownMatchesKey,
-            Arc<std::collections::VecDeque<LineId>>,
+            Arc<std::collections::VecDeque<flint_core::LineKey>>,
         )>,
     >,
     /// The search's matches in the lines drawn, kept per line and bounded per frame.
@@ -355,6 +362,8 @@ impl LogView {
             list,
             timestamps: false,
             sources: true,
+            grouped: false,
+            order_pending: false,
             wrap: false,
             user_paused: false,
             selection_paused: false,
@@ -541,21 +550,42 @@ impl LogView {
         } else {
             snapshot
         };
+        // Lines are shown in the order the tab is set to: ordering them is a flag, not a copy.
+        // With a filter's rows still in the old order, in that one until the new rows land.
+        let order = if self.order_pending {
+            self.snapshot.lines.order()
+        } else {
+            self.log_order()
+        };
+        let snapshot = if snapshot.lines.is_ordered_as(order) {
+            snapshot
+        } else {
+            Arc::new(LogSnapshot {
+                lines: snapshot.lines.ordered(order),
+                ..(*snapshot).clone()
+            })
+        };
         let old = &self.snapshot.lines;
         let new = &snapshot.lines;
         // A filtered list follows its rows instead ([`LogView::catch_up_filter`]); rows of
         // lines that left the buffer go at once, so the list never starts with a missing row.
         let change = if let Some(filter) = &mut self.filter {
-            match filter.evict(new.first_id()) {
-                0 => ListChange::Unchanged,
-                evicted => ListChange::Splice {
-                    evicted,
-                    appended: 0,
-                },
+            filter.evict(new.first_id());
+            match filter.take_edits() {
+                edits if edits.is_empty() => ListChange::Unchanged,
+                edits => ListChange::Edits(edits),
             }
         } else {
-            log_model::list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id())
+            log_model::lines_change(old, new)
         };
+        // A list that starts over keeps a reader who is not following the tail where they were.
+        let place = (matches!(change, ListChange::Reset(_)) && !self.snapshot.lines.is_empty())
+            .then(|| {
+                (
+                    self.scroll_anchor(),
+                    self.list.logical_scroll_top().offset_in_item,
+                )
+            });
         match change {
             ListChange::Unchanged => {}
             ListChange::Splice { evicted, appended } => {
@@ -571,12 +601,23 @@ impl LogView {
                     self.list.splice(end..end, appended);
                 }
             }
+            ListChange::Edits(edits) => self.apply_edits(&edits),
             ListChange::Reset(count) => self.list.reset(count),
         }
         if self.show_error_details && self.snapshot.state != snapshot.state {
             self.show_error_details = false;
         }
         let previous = std::mem::replace(&mut self.snapshot, snapshot);
+        let previous_lines = previous.lines.clone();
+        if let Some((Some(id), offset)) = place {
+            self.scroll_back_to(Some(id));
+            if let Some(ix) = self.row_index(id) {
+                self.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: offset,
+                });
+            }
+        }
         if previous.lines.first_id() < self.snapshot.lines.first_id() {
             cx.background_spawn(async move { drop(previous) }).detach();
         }
@@ -594,7 +635,13 @@ impl LogView {
         }
         let lines = self.snapshot.lines.clone();
         if let Some(selection) = self.selection {
-            self.selection = selection.clamp(&lines);
+            // In a display order a line that arrives after a pause can land between the ends
+            // of the selection: it was never selected, so the selection ends. Arrival order
+            // only appends.
+            self.selection = (lines.order() == LogOrder::Arrival
+                || lines.end_id() == previous_lines.end_id())
+            .then(|| selection.clamp_since(&lines, &previous_lines))
+            .flatten();
             if self.selection.is_none() {
                 self.end_selection();
             }
@@ -617,6 +664,62 @@ impl LogView {
     /// Whether the session reads a workload's pods, whose lines carry a source.
     pub fn is_workload(&self) -> bool {
         matches!(self.request.subject, LogSubject::Workload(_))
+    }
+
+    /// The order the lines are shown in: a workload's merged into one timeline or grouped by
+    /// pod, a pod's as they were read.
+    pub fn log_order(&self) -> LogOrder {
+        match (self.is_workload(), self.grouped) {
+            (false, _) => LogOrder::Arrival,
+            (true, false) => LogOrder::Merged,
+            (true, true) => LogOrder::Grouped,
+        }
+    }
+
+    /// Shows the lines in `order` at once, on the lines already read: the list starts over with
+    /// the line at its top still at its top, and the search and the filter find their lines
+    /// again in the new order.
+    pub(super) fn set_grouped(&mut self, grouped: bool, cx: &mut Context<Self>) {
+        if !self.is_workload() || self.grouped == grouped {
+            return;
+        }
+        self.grouped = grouped;
+        // A range of lines in one order is other lines in the other: it would copy and save
+        // lines that were never selected.
+        self.end_selection();
+        if self.is_filtered() {
+            // The rows shown are in the old order until the filter found again lands, and so
+            // are the lines they are looked up in: both change then, together.
+            self.order_pending = true;
+            self.refilter(None, cx);
+            cx.notify();
+            return;
+        }
+        let anchor = self.scroll_anchor();
+        self.switch_order();
+        let rows = self.row_count();
+        self.list.reset(rows);
+        self.scroll_back_to(anchor);
+        self.requery(cx);
+        self.refilter(None, cx);
+        cx.notify();
+    }
+
+    /// Takes the snapshot to the order the tab is set to, and drops what was found from the
+    /// lines in the old order. The caller takes the list to the new rows and searches again.
+    pub(super) fn switch_order(&mut self) {
+        self.order_pending = false;
+        // A selection made in the old order (a filtered tab stays selectable until its new rows
+        // land) is a range of other lines in the new one.
+        self.end_selection();
+        let lines = self.snapshot.lines.ordered(self.log_order());
+        self.snapshot = Arc::new(LogSnapshot {
+            lines,
+            ..(*self.snapshot).clone()
+        });
+        // What was found from the lines in the old order: the rows shown now are of no use.
+        self.rows_generation += 1;
+        *self.shown_matches.borrow_mut() = None;
     }
 
     /// How lines are shown, copied and saved now.
@@ -771,6 +874,7 @@ impl LogView {
             timestamps: self.timestamps,
             workload: self.is_workload(),
             sources: self.sources,
+            grouped: self.grouped,
             wrap: self.wrap,
             has_lines: self.has_lines(),
             has_matches: self.has_matches(),
@@ -917,20 +1021,27 @@ impl LogView {
         // A filtered tab writes the rows it shows: all of them, the selected ones, or the
         // matches among them, as a list of lines.
         let (scope, matches) = match (self.filter_rows(), scope) {
-            (None, SaveScope::Matches) => (scope, self.search.matches().iter().copied().collect()),
+            (None, SaveScope::Matches) => (
+                scope,
+                self.search.matches().iter().map(|key| key.id()).collect(),
+            ),
             (None, _) => (scope, Vec::new()),
-            (Some(rows), SaveScope::All) => (SaveScope::Matches, rows.iter().copied().collect()),
+            (Some(rows), SaveScope::All) => (
+                SaveScope::Matches,
+                rows.iter().map(|key| key.id()).collect(),
+            ),
             (Some(rows), SaveScope::Matches) => (
                 SaveScope::Matches,
                 rows.iter()
-                    .copied()
-                    .filter(|id| self.search.is_match(*id))
+                    .filter(|key| self.search.is_match(**key))
+                    .map(|key| key.id())
                     .collect(),
             ),
             (Some(_), SaveScope::Selection) => (
                 SaveScope::Matches,
                 self.selection
-                    .map(|s| self.rows_between(s.start(), s.end()))
+                    .and_then(|s| s.first_last(&self.snapshot.lines))
+                    .map(|(from, to)| self.rows_between(from, to))
                     .unwrap_or_default(),
             ),
         };
@@ -1215,7 +1326,9 @@ impl LogView {
                 let _ = this.update(cx, |_, cx| cx.notify());
             });
         }
-        let selected = self.selection.is_some_and(|s| s.contains(id));
+        let selected = self
+            .selection
+            .is_some_and(|s| s.contains(id, &self.snapshot.lines));
         let color = match line.severity {
             Severity::Error => theme.danger,
             Severity::Warning => theme.warning,
@@ -1253,7 +1366,12 @@ impl LogView {
                 let before = (0..ix)
                     .rev()
                     .filter_map(|p| self.row_id(p).and_then(|id| lines.get(id)));
-                log_model::day_separator(before, line, &self.tz)
+                // Grouped by pod, each block is a timeline of its own.
+                if lines.order() == LogOrder::Grouped {
+                    log_model::day_separator_in_stream(before, line, &self.tz)
+                } else {
+                    log_model::day_separator(before, line, &self.tz)
+                }
             })
             .flatten();
         let tz = self.tz.clone();
@@ -1402,6 +1520,7 @@ impl LogView {
         let timestamps = self.timestamps;
         let workload = self.is_workload();
         let sources = self.sources;
+        let grouped = self.grouped;
         let wrap = self.wrap;
         let filtering = self.filtering || self.catching_up;
         let count = if filtering {
@@ -1667,6 +1786,17 @@ impl LogView {
                                     .selected(sources)
                                     .tooltip("Show or hide each line's pod (P)")
                                     .on_click(registry::on_click(ToggleSources)),
+                            )
+                            .child(
+                                Button::new("log-grouped")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Grouped")
+                                    .selected(grouped)
+                                    .tooltip(
+                                        "Group lines by pod, or merge them into one timeline (G)",
+                                    )
+                                    .on_click(registry::on_click(ToggleGrouped)),
                             )
                         })
                         .child(
@@ -2212,6 +2342,7 @@ fn fill_menu(
             menu.item(match toggle {
                 Toggle::Timestamps => item.on_click(registry::on_click(ToggleTimestamps)),
                 Toggle::Sources => item.on_click(registry::on_click(ToggleSources)),
+                Toggle::Grouped => item.on_click(registry::on_click(ToggleGrouped)),
                 Toggle::Wrap => item.on_click(registry::on_click(ToggleWrap)),
                 Toggle::ErrorsOnly => item.on_click(registry::on_click(ToggleErrorsOnly)),
                 Toggle::Regex => item.on_click(registry::on_click(ToggleLogRegex)),

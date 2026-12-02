@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use crate::gitops::ROW_MANAGER_KEY;
 use crate::redact::{is_masked_column, is_secret_list};
+use crate::replicas::ReplicaFacts;
 use crate::store::KindSnapshot;
 use crate::table::{Cell, Row};
 
@@ -101,7 +102,7 @@ fn matches_text(row: &Row, needle: &str, now: i64, masked: impl Fn(usize) -> boo
         }
         let hit = match cell {
             Cell::Text(s) => contains_ignore_case(s, needle),
-            Cell::Int(_) | Cell::Float(_) | Cell::Bool(_) => {
+            Cell::Int(_) | Cell::Float(_) | Cell::Bool(_) | Cell::Replicas(_) => {
                 contains_ignore_case(&row.cell_text(i, now), needle)
             }
             _ => false,
@@ -145,6 +146,7 @@ pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ord
                 .map_or(SortKey::Empty, |c| SortKey::Num((now - c) as f64)),
             Some(Cell::Time(t)) => SortKey::Num((now - t) as f64),
             Some(Cell::Int(i)) => SortKey::Num(*i as f64),
+            Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
             Some(Cell::Float(f)) => SortKey::Num(*f),
             Some(Cell::Bool(b)) => SortKey::Num(f64::from(u8::from(*b))),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
@@ -156,15 +158,19 @@ pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ord
         (SortKey::Empty, _) => Ordering::Greater,
         (_, SortKey::Empty) => Ordering::Less,
         (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(&y),
+        (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
+        (SortKey::Replicas(_), SortKey::Num(_)) => Ordering::Less,
+        (SortKey::Num(_), SortKey::Replicas(_)) => Ordering::Greater,
         (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
-        (SortKey::Num(_), SortKey::Text(_)) => Ordering::Less,
-        (SortKey::Text(_), SortKey::Num(_)) => Ordering::Greater,
+        (_, SortKey::Text(_)) => Ordering::Less,
+        (SortKey::Text(_), _) => Ordering::Greater,
     }
 }
 
 enum SortKey<'a> {
     Empty,
     Num(f64),
+    Replicas(&'a ReplicaFacts),
     Text(&'a str),
 }
 
@@ -267,6 +273,73 @@ mod tests {
         idx.iter()
             .map(|&i| s.rows[i as usize].name.to_string())
             .collect()
+    }
+
+    #[test]
+    fn ready_cells_sort_by_health_and_share_and_match_their_display_text() {
+        use crate::replicas::{ReplicaFacts, ReplicaKind};
+
+        let rows = [
+            ("a-green", 3, 3, None),
+            ("b-grey", 0, 0, None),
+            ("c-amber-half", 1, 2, None),
+            ("d-red", 0, 2, None),
+            ("e-amber-quarter", 1, 4, None),
+            ("f-starting", 0, 3, Some(0)),
+            ("g-grey", 0, 0, None),
+        ]
+        .into_iter()
+        .map(|(name, ready, desired, updated)| {
+            let mut item = row("demo", name, "", 0, 0);
+            let facts = ReplicaFacts {
+                updated,
+                ..ReplicaFacts::from_cells(ReplicaKind::Deployment, ready, desired, desired)
+            };
+            Arc::make_mut(&mut item).cells[2] = Cell::Replicas(Box::new(facts));
+            item
+        })
+        .collect();
+        let mut snapshot = snapshot();
+        snapshot.rows = rows;
+        Arc::make_mut(&mut snapshot.columns)[2] =
+            Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready);
+        let mut query = ViewQuery {
+            sort: Some(SortBy {
+                column: 2,
+                descending: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&snapshot, &compute(&snapshot, &query, 0)),
+            [
+                "d-red",
+                "f-starting",
+                "e-amber-quarter",
+                "c-amber-half",
+                "a-green",
+                "b-grey",
+                "g-grey"
+            ]
+        );
+        query.sort.as_mut().unwrap().descending = true;
+        assert_eq!(
+            names(&snapshot, &compute(&snapshot, &query, 0)),
+            [
+                "b-grey",
+                "g-grey",
+                "a-green",
+                "c-amber-half",
+                "e-amber-quarter",
+                "f-starting",
+                "d-red"
+            ]
+        );
+        query.text = "0/3 ↻ ROLLING OUT".into();
+        assert_eq!(
+            names(&snapshot, &compute(&snapshot, &query, 0)),
+            ["f-starting"]
+        );
     }
 
     /// A list of `kind` with a `Token` printer column holding `values`, one row each, plus a cell

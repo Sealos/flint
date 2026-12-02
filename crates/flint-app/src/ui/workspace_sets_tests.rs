@@ -218,6 +218,49 @@ async fn a_saved_set_opens_its_combined_list(cx: &mut TestAppContext) {
     assert!(t.find(cx, "cluster-set-view").is_none());
 }
 
+// A set opened with no active cluster shows the more rows saved under its first member, the
+// name its tree keeps them under.
+#[gpui_kit::test]
+async fn a_set_opened_without_a_cluster_restores_its_more_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    cx.update(|cx| cx.set_global(SettingsDir(dir.path().to_owned())));
+    let saved = std::collections::BTreeSet::from(["Workloads".to_owned()]);
+    t.workspace.update(cx, |ws, _| {
+        for cluster in ["kind-alpha", "kind-beta"] {
+            ws.ui_state.set_nav_more(cluster, saved.clone());
+        }
+    });
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    pick(cx, &t, "kind-alpha");
+    pick(cx, &t, "kind-beta");
+    t.dispatch(
+        cx,
+        "cluster_sets::SaveClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        !workspace.read(cx).sets.saved.is_empty()
+    })
+    .await;
+    t.dispatch(
+        cx,
+        "cluster_sets::OpenClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.cluster, None, "no cluster is active");
+        let nav = ws.nav.read(cx);
+        let key = nav.tree_key().expect("the set keys its tree").clone();
+        assert_eq!(nav.expanded_more_of(&key), saved);
+    });
+}
+
 /// Forwards to `upstream`, counting the PATCH, PUT and DELETE requests that pass.
 fn counting_proxy(upstream: &str) -> (String, Arc<AtomicUsize>) {
     counting_proxy_holding(upstream, Arc::new(AtomicBool::new(false)))
@@ -2015,7 +2058,13 @@ async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppCo
     t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
         .await;
     // The results are the newest dialog; closing them must leave none, once any exit animation
-    // has ended: a plan left underneath would stay.
+    // has ended: a plan left underneath would stay. The closing plan's own "ok" can still be
+    // drawn for a frame, so click once the results' is the only one.
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+    })
+    .await;
     t.click(cx, "ok");
     cx.wait_for(t.window, WAIT, |window, cx| {
         window.render_frame(cx);

@@ -21,6 +21,8 @@ pub struct AppState {
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
+    /// The keymap in use (the saved `keymap` setting): `default` or `terminal`.
+    pub keymap: &'static str,
     /// Where the contexts come from.
     pub kubeconfig: KubeconfigState,
     pub clusters: Vec<ClusterState>,
@@ -32,6 +34,8 @@ pub struct AppState {
     pub main: Main,
     pub header: Option<HeaderState>,
     pub nav: Option<NavState>,
+    /// The navigation pane's width in points, as shown (0 while it is hidden).
+    pub nav_width: f32,
     pub list: Option<ListState>,
     pub detail: Option<DetailState>,
     /// The cluster's own dashboard (the overview), while it is open.
@@ -98,6 +102,8 @@ pub struct SettingsState {
     pub edited: Vec<String>,
     /// The values shown: the file with the edits on top.
     pub appearance: &'static str,
+    /// The `keymap` setting: `default` or `terminal`.
+    pub keymap: &'static str,
     pub desktop_notifications: bool,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
@@ -566,12 +572,17 @@ pub struct HeaderState {
 }
 
 /// The resource navigation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NavState {
     /// `discovering`, `failed` or `ready`.
     pub status: &'static str,
     pub error: Option<String>,
+    /// How far the list is scrolled, in points (0 at the top).
+    pub scroll_offset: f32,
     pub sections: Vec<NavSectionState>,
+    /// API groups under the empty groups row.
+    pub empty_groups: usize,
+    pub empty_groups_expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -579,6 +590,9 @@ pub struct NavSectionState {
     pub title: String,
     pub collapsed: bool,
     pub count: usize,
+    /// Kinds under the section's more row.
+    pub more: usize,
+    pub more_expanded: bool,
     /// The navigation's keyboard cursor is on its header (shown with the focus ring while the
     /// navigation has focus).
     pub cursor: bool,
@@ -649,13 +663,22 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
-    /// An old ReplicaSet revision shown while its list hides old revisions.
+    /// a scaled-to-zero workload or an old ReplicaSet revision shown while old revisions are hidden.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dimmed: bool,
+    /// the dot and rollout of the flint ready cell, when shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.
     pub cells_by_column: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyState {
+    pub health: &'static str,
+    pub rollout: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -862,6 +885,8 @@ pub struct LogTabState {
     pub timestamps: bool,
     /// Workload lines show their `[pod/container]` prefix.
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged into one timeline.
+    pub grouped: bool,
     pub wrap: bool,
     pub search: SearchState,
     /// The filtered view (UP-48).
