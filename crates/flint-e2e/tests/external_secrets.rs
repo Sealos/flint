@@ -559,3 +559,97 @@ async fn up_129_a_repointed_context_refuses_the_pinned_reads() {
     assert_eq!(operator(&other), 0, "nothing was asked of the new server");
     assert_eq!(operator(&server), asked_before);
 }
+
+/// The core's pin for `context`, from the cluster list a reload sends.
+async fn pin_for(core: &core_support::Core, context: &str) -> ReadPin {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == context)
+            {
+                break cluster.read_pin();
+            }
+        }
+    })
+    .await
+    .expect("the cluster list")
+}
+
+// covers UP-129 (ADR-0023, #943): each member of a set is read through its own pin, on the server
+// it was admitted on. One member repointed to another server is refused before any request is
+// sent, and the other member is still read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start_with_operator(&dir.path().join("a")).await;
+    let b = start_with_operator(&dir.path().join("b")).await;
+    let moved_to = start_with_operator(&dir.path().join("moved")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let path = config_dir.path().join("kubeconfig");
+    flint_e2e::fake_api::write_kubeconfigs(&path, &[(&a, "a", None), (&b, "b", None)]).unwrap();
+    let core = core_support::Core::start_on_context(
+        config_dir,
+        vec![path.clone()],
+        Settings::default(),
+        "a",
+    )
+    .await;
+    let client = connect(&a, dir.path()).await;
+    let kinds = detection(&client).await.kinds().cloned().unwrap();
+    core.handle
+        .send(Command::SetRunningSet(vec!["a".into(), "b".into()]));
+    let (pin_a, pin_b) = (pin_for(&core, "a").await, pin_for(&core, "b").await);
+    assert_ne!(pin_a.server, pin_b.server, "each member has its own server");
+
+    let operator = |server: &FakeApiServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains(GROUP))
+            .count()
+    };
+    let read_a = core
+        .handle
+        .external_secrets("a", &pin_a, kinds.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_a.external_secrets.items().len(), 4);
+    assert!(operator(&a) > 0);
+    assert_eq!(operator(&b), 0, "a's read asked nothing of b");
+    let read_b = core
+        .handle
+        .external_secrets("b", &pin_b, kinds.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_b.external_secrets.items().len(), 4);
+    assert!(operator(&b) > 0);
+
+    // b is repointed at another server: its pinned reads are refused, a's are not.
+    flint_e2e::fake_api::write_kubeconfigs(&path, &[(&a, "a", None), (&moved_to, "b", None)])
+        .unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let (asked_a, asked_b) = (operator(&a), operator(&b));
+    assert_eq!(
+        core.handle
+            .external_secrets("b", &pin_b, kinds.clone())
+            .await
+            .unwrap_err(),
+        PinnedReadError::Changed
+    );
+    assert_eq!(
+        operator(&moved_to),
+        0,
+        "nothing was asked of the new server"
+    );
+    assert_eq!(operator(&b), asked_b);
+    assert!(
+        core.handle
+            .external_secrets("a", &pin_a, kinds)
+            .await
+            .is_ok(),
+        "the other member is still read"
+    );
+    assert!(operator(&a) > asked_a);
+}

@@ -412,7 +412,7 @@ impl Workspace {
                 |ws, a, cx| ws.check_open_view(a, cx),
             )
             .add::<OpenObject>(
-                |ws, _| ws.cluster.is_some(),
+                |ws, _| ws.cluster.is_some() || ws.sets.is_open(),
                 |ws, a, cx| ws.check_open_object(a, cx),
             )
             .add::<OpenCrossClusterProblem>(
