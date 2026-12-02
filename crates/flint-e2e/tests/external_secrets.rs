@@ -408,9 +408,12 @@ async fn up_129_an_answer_that_does_not_parse_is_neither_logged_nor_kept() {
     drop(guard);
 
     let KindRead::Unreadable(ReadGap::Failed(text)) = &inventory.cluster_secret_stores else {
-        panic!("{:?}", inventory.cluster_secret_stores);
+        panic!("ClusterSecretStores were not an unreadable failure");
     };
-    assert!(!text.as_str().contains(SENTINEL), "{text}");
+    assert!(
+        !text.as_str().contains(SENTINEL),
+        "the failure text carries the sentinel"
+    );
     let assessment = inventory.assess(k8s_openapi::jiff::Timestamp::now());
     assert_eq!(assessment.targets_unchecked.len(), 4);
     for kept in [format!("{inventory:?}"), format!("{assessment:?}")] {
