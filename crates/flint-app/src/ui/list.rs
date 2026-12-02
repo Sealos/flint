@@ -14,6 +14,7 @@ use super::detail::DetailView;
 use super::list_usage::{self, ListUsage, UsageSource, UsageSubject};
 use super::list_usage_bar;
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::table::unix_now;
 use flint_core::{
     Cell, ClusterId, ColumnRole, CoreHandle, Feed, KindId, KindSnapshot, ListFormat, NavEntry, Row,
@@ -47,11 +48,10 @@ use super::registry::{
 pub const CONTEXT: &str = "ResourceList";
 pub const ROW_HEIGHT: f32 = 24.;
 
-// The kit's tooltips paint plain text that view tests cannot observe: this records what a cell's
-// tooltip was built with.
+// the kit's tooltips paint plain text that view tests cannot observe.
 #[cfg(test)]
 thread_local! {
-    static CELL_TOOLTIPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LIST_TOOLTIPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 /// How narrow Namespace gets in a tight list (characters), so status columns fit. It keeps room
 /// for its header and the sort arrow, as measured. Name stops at [`list_model::NAME_MIN_CHARS`].
@@ -1573,6 +1573,8 @@ impl ResourceList {
         // Secret rows show only identity columns, as the MCP server does: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
+        let ready_col = list_model::ready_column(&self.shown_columns)
+            .filter(|&col| !is_masked_column(secrets, &self.shown_columns, col));
         let health = list_model::has_health_columns(self.kind.as_str());
         let selected_uid = self.selected.as_ref().map(|s| &*s.uid);
         let ncols = self.shown_columns.len().max(1);
@@ -1586,7 +1588,9 @@ impl ResourceList {
                 break;
             };
             let row = &self.shown.rows[row_ix as usize];
-            let muted = stale || self.old_revisions.dims(row);
+            let ready = ready_col.and_then(|col| list_model::ready_facts(row, col));
+            let ready_health = ready.map(ReplicaFacts::health);
+            let muted = stale || self.old_revisions.dims(row) || ready_health == Some(Health::Grey);
             let is_selected = selected_uid == Some(&*row.uid);
             let select = SelectRow {
                 namespace: row.namespace.as_deref().map(str::to_owned),
@@ -1625,6 +1629,8 @@ impl ResourceList {
             };
             for &(col, width) in &self.drawn {
                 let column = &self.shown_columns[col];
+                let ready = ready.filter(|_| ready_col == Some(col));
+                let dot = ready.and(ready_health);
                 let usage_column =
                     matches!(column.role, ColumnRole::CpuUsage | ColumnRole::MemoryUsage);
                 // A column too narrow for its bar (see `shed_usage`) shows the value alone, and a
@@ -1650,12 +1656,18 @@ impl ResourceList {
                 } = list_model::CellStyle::of(
                     column,
                     || self.shown_cell(row_ix as usize, col, now),
-                    list_model::text_width(column, row, secrets, width - bar_room),
+                    list_model::text_width(
+                        column,
+                        row,
+                        secrets,
+                        width - bar_room - ready_room(dot),
+                    ),
                     list_model::RowFlags {
                         masked: is_masked_column(secrets, &self.shown_columns, col),
                         ..flags
                     },
                 );
+                let tooltip = ready_tooltip(ready, &shown, tooltip);
                 // With its column hidden, the Name cell is where the namespace can be read.
                 let tooltip = match row.namespace.as_deref() {
                     Some(namespace) if namespace_hidden && column.role == ColumnRole::Name => {
@@ -1690,6 +1702,9 @@ impl ResourceList {
                         el.justify_end().font_features(tabular_figures())
                     })
                     .gap(px(USAGE_BAR_GAP))
+                    .when_some(dot, |el, health| {
+                        el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
+                    })
                     .when_some(bar, |el, bar| {
                         el.child(usage_bar(bar, theme)).when_some(
                             bar.level.marker(),
@@ -1714,13 +1729,7 @@ impl ResourceList {
                     .when(column.role == ColumnRole::Name, |el| {
                         el.children(managed::marker(row, secrets, theme))
                     })
-                    .when_some(tooltip, |el, text| {
-                        el.tooltip(move |window, cx| {
-                            #[cfg(test)]
-                            CELL_TOOLTIPS.with_borrow_mut(|tips| tips.push(text.to_string()));
-                            Tooltip::new(text.clone()).build(window, cx)
-                        })
-                    });
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 el = el.child(cell);
             }
             let el = el.child(div().flex_1()).test_support();
@@ -1807,7 +1816,7 @@ impl ResourceList {
                             .text_color(theme.foreground),
                         )
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(list_tooltip(tip.into()))
                     .test_support(),
             );
         }
@@ -2417,6 +2426,55 @@ fn cell_text(row: &Row, col: usize, now: i64) -> SharedString {
     }
 }
 
+const READY_DOT_SIZE: f32 = 6.;
+const READY_DOT_GAP: f32 = 4.;
+
+fn ready_room(health: Option<Health>) -> f32 {
+    if health.is_some() {
+        READY_DOT_SIZE + READY_DOT_GAP
+    } else {
+        0.
+    }
+}
+
+fn ready_dot(health: Health, theme: &Theme) -> impl IntoElement {
+    let color = match health {
+        Health::Red => theme.danger,
+        Health::Amber => theme.warning,
+        Health::Green => theme.success,
+        Health::Grey => theme.muted_foreground,
+    };
+    let dot = div()
+        .flex_none()
+        .size(px(READY_DOT_SIZE))
+        .rounded_full()
+        .bg(color);
+    #[cfg(test)]
+    let dot = dot.id("ready-dot").test_support();
+    dot
+}
+
+fn ready_tooltip(
+    facts: Option<&ReplicaFacts>,
+    shown: &SharedString,
+    tooltip: Option<SharedString>,
+) -> Option<SharedString> {
+    if let Some(details) = facts.map(ReplicaFacts::details)
+        && !details.is_empty()
+    {
+        return Some(format!("{shown}\n{details}").into());
+    }
+    tooltip
+}
+
+fn list_tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        #[cfg(test)]
+        LIST_TOOLTIPS.with_borrow_mut(|tips| tips.push(text.to_string()));
+        Tooltip::new(text.clone()).build(window, cx)
+    }
+}
+
 /// The element id of column `col`'s header: `sort-<header>`, with the column's index appended
 /// when another column has the same header.
 fn header_id(columns: &[flint_core::Column], col: usize) -> String {
@@ -2708,3 +2766,7 @@ mod state;
 #[cfg(test)]
 #[path = "list_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "list_ready_tests.rs"]
+mod ready_tests;

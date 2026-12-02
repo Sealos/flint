@@ -349,6 +349,106 @@ async fn live_lists_follow_watch_events() {
     );
 }
 
+/// The Ready cell's facts of the row named `name`.
+fn ready_of(snap: &KindSnapshot, name: &str) -> Option<flint_core::ReplicaFacts> {
+    let at = snap
+        .columns
+        .iter()
+        .position(|c| c.role == flint_core::ColumnRole::Ready)?;
+    let row = snap.rows.iter().find(|r| &*r.name == name)?;
+    match row.cells.get(at)? {
+        flint_core::Cell::Replicas(facts) => Some((**facts).clone()),
+        _ => None,
+    }
+}
+
+// covers UP-58: Deployments are listed with their full objects, so the Ready column shows a
+// rollout and a stuck rollout live, and the server's own counts stay as Wide columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_follows_a_deployment_through_a_rollout() {
+    use flint_core::{Health, Rollout};
+
+    let server = FakeApiServer::start().await.unwrap();
+    let gvr = deployments();
+    let kind = KindId::new("apps", "deployments");
+    server.finish_rollout(&gvr, Some("demo"), "web");
+    let core = Core::start(&server, None).await;
+    let mut sub = core.subscribe(&kind);
+    let synced = until(&mut sub, "synced", |s| s.state == SyncState::Synced).await;
+
+    // One Ready of Flint's, before the server's raw counts, which only Wide shows.
+    let shown: Vec<_> = synced
+        .columns
+        .iter()
+        .map(|c| (&*c.name, c.role, c.priority))
+        .collect();
+    let ready_at = shown
+        .iter()
+        .position(|c| c.1 == flint_core::ColumnRole::Ready)
+        .unwrap_or_else(|| panic!("no Ready column in {shown:?}"));
+    assert_eq!(shown[ready_at].2, 0, "{shown:?}");
+    for raw in ["Ready", "Up-to-date", "Available"] {
+        let column = shown
+            .iter()
+            .find(|c| c.0 == raw && c.1 != flint_core::ColumnRole::Ready);
+        assert!(column.is_some_and(|c| c.2 >= 1), "{raw} in {shown:?}");
+    }
+    let web = ready_of(&synced, "web").expect("web has a Ready cell");
+    assert_eq!(web.health(), Health::Green);
+    assert_eq!(web.rollout(), Rollout::None);
+    assert_eq!(web.text(), "2/2");
+
+    // A scale starts a rollout: the new generation is not observed, one pod is updated.
+    let mut object = server.object(&gvr, Some("demo"), "web").unwrap();
+    object["spec"]["replicas"] = 3.into();
+    object["metadata"]["generation"] = 5.into();
+    object["status"] = serde_json::json!({
+        "observedGeneration": 4, "replicas": 3, "updatedReplicas": 1,
+        "readyReplicas": 2, "availableReplicas": 2,
+    });
+    server.set_object(&gvr, object);
+    let row = server.row(&gvr, Some("demo"), "web").unwrap();
+    server.send_watch(&gvr, WatchStep::Modified(row.clone()));
+    let rolling = until(&mut sub, "rolling out", |s| {
+        ready_of(s, "web").is_some_and(|f| f.rollout() == Rollout::RollingOut)
+    })
+    .await;
+    let facts = ready_of(&rolling, "web").unwrap();
+    assert_eq!(facts.health(), Health::Amber);
+    assert_eq!(facts.text(), "2/3 \u{21bb} rolling out");
+
+    // The controller gives up: red, with its message on hover.
+    server.fail_rollout(&gvr, Some("demo"), "web", "ReplicaSet web-2 has timed out");
+    server.send_watch(&gvr, WatchStep::Modified(row));
+    let stuck = until(&mut sub, "stuck", |s| {
+        ready_of(s, "web").is_some_and(|f| f.rollout() == Rollout::Stuck)
+    })
+    .await;
+    let facts = ready_of(&stuck, "web").unwrap();
+    assert_eq!(facts.health(), Health::Red);
+    assert!(facts.details().contains("timed out"), "{}", facts.details());
+
+    // Deployments ask for whole objects, nothing else here does.
+    let lists = |server: &FakeApiServer, gvr: &Gvr| -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.is_about(gvr)
+                    && matches!(r.verb, Verb::List | Verb::Watch)
+                    && r.accept.contains("as=Table")
+            })
+            .map(|r| r.query)
+            .collect()
+    };
+    let asked = lists(&server, &gvr);
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().all(|q| q.contains("includeObject=Object")),
+        "{asked:?}"
+    );
+}
+
 fn names_of(server: &FakeApiServer, gvr: &Gvr, namespace: &str) -> Vec<String> {
     sorted(
         server

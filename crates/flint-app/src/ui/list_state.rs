@@ -3,17 +3,37 @@
 
 use flint_core::combined::CombinedCell;
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::{Health, ReplicaFacts, Rollout};
 use flint_core::table::unix_now;
-use flint_core::{Feed, ListFormat, SyncState};
+use flint_core::{ColumnRole, Feed, ListFormat, SyncState};
 
 use gpui_kit::*;
 
 use super::super::object::MASK;
 use super::super::view_state::{
-    Banner, Focus, Level, ListState, RowState, SortState, error_text, sync_word,
+    Banner, Focus, Level, ListState, ReadyState, RowState, SortState, error_text, sync_word,
 };
 use super::combined::{self, CombinedResourceList};
 use super::{ResourceList, limited_banner, list_model, problems};
+
+fn ready_state(facts: &ReplicaFacts, health: Health) -> ReadyState {
+    ReadyState {
+        health: match health {
+            Health::Red => "red",
+            Health::Amber => "amber",
+            Health::Green => "green",
+            Health::Grey => "grey",
+        },
+        rollout: match facts.rollout() {
+            Rollout::None => "none",
+            Rollout::RollingOut => "rolling out",
+            Rollout::Paused => "paused",
+            Rollout::Stuck => "stuck",
+            Rollout::Partitioned => "partitioned",
+            Rollout::OnDelete => "on delete",
+        },
+    }
+}
 
 #[cfg_attr(
     not(test),
@@ -33,6 +53,8 @@ impl CombinedResourceList {
             .iter()
             .map(|&col| list.columns()[col].name.to_string())
             .collect();
+        let ready_col = list_model::ready_column(&self.shown.columns);
+        let ready_shown = ready_col.is_some_and(|col| columns.contains(&col));
         let now = unix_now();
         let rows = self
             .view
@@ -42,6 +64,8 @@ impl CombinedResourceList {
             .filter_map(|&at| {
                 let info = list.row_info(at)?;
                 let id = list.row_id(at)?;
+                let ready = ready_col.and_then(|col| list.ready_facts(at, col));
+                let health = ready.map(ReplicaFacts::health);
                 let cells: Vec<String> = columns
                     .iter()
                     .map(|&col| match list.cell(at, col, now) {
@@ -56,15 +80,19 @@ impl CombinedResourceList {
                     namespace: info.namespace.map(str::to_owned),
                     name: info.name.to_owned(),
                     selected: self.selected.as_ref() == Some(&id),
-                    dimmed: false,
+                    dimmed: health == Some(Health::Grey),
+                    ready: ready
+                        .zip(health)
+                        .filter(|_| ready_shown)
+                        .map(|(facts, health)| ready_state(facts, health)),
                     // Reversed so the first of two equal headers wins: Flint's Cluster column
                     // over a server column also named Cluster.
-                    cells_by_column: names
-                        .iter()
-                        .cloned()
-                        .zip(cells.iter().cloned())
-                        .rev()
-                        .collect(),
+                    cells_by_column: by_header(columns.iter().zip(&names).zip(&cells).rev().map(
+                        |((&col, name), cell)| {
+                            let ready = list.columns()[col].role == Some(ColumnRole::Ready);
+                            (name.clone(), cell.clone(), ready)
+                        },
+                    )),
                     cells,
                 })
             })
@@ -169,6 +197,9 @@ impl ResourceList {
             self.drawn.iter().map(|&(col, _)| col).collect()
         };
         let secrets = is_secret_list(self.kind.as_str());
+        let ready_col = list_model::ready_column(shown_columns)
+            .filter(|&col| !is_masked_column(secrets, shown_columns, col));
+        let ready_shown = ready_col.is_some_and(|col| columns.contains(&col));
         let selected = self.selected.as_ref().map(|s| &*s.uid);
         let now = unix_now();
         let rows = self
@@ -177,6 +208,8 @@ impl ResourceList {
             .take(ListState::ROW_LIMIT)
             .map(|&i| {
                 let row = &snapshot.rows[i as usize];
+                let ready = ready_col.and_then(|col| list_model::ready_facts(row, col));
+                let health = ready.map(ReplicaFacts::health);
                 let cells: Vec<String> = columns
                     .iter()
                     .map(|&col| {
@@ -192,12 +225,19 @@ impl ResourceList {
                     namespace: row.namespace.as_deref().map(str::to_owned),
                     name: row.name.to_string(),
                     selected: selected == Some(&*row.uid),
-                    dimmed: self.old_revisions.dims(row),
-                    cells_by_column: columns
-                        .iter()
-                        .zip(&cells)
-                        .map(|(&col, cell)| (shown_columns[col].name.to_string(), cell.clone()))
-                        .collect(),
+                    dimmed: self.old_revisions.dims(row) || health == Some(Health::Grey),
+                    ready: ready
+                        .zip(health)
+                        .filter(|_| ready_shown)
+                        .map(|(facts, health)| ready_state(facts, health)),
+                    cells_by_column: by_header(columns.iter().zip(&cells).map(|(&col, cell)| {
+                        let column = &shown_columns[col];
+                        (
+                            column.name.to_string(),
+                            cell.clone(),
+                            column.role == ColumnRole::Ready,
+                        )
+                    })),
                     cells,
                 }
             })
@@ -330,4 +370,17 @@ impl ResourceList {
         }
         banners
     }
+}
+
+/// The cells by header. Of two columns with one header the later wins, except that Flint's Ready
+/// always wins over a server column of the same name.
+pub(super) fn by_header(
+    entries: impl Iterator<Item = (String, String, bool)>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|&(_, _, ready)| ready);
+    entries
+        .into_iter()
+        .map(|(name, cell, _)| (name, cell))
+        .collect()
 }

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use crate::cluster::ClusterId;
 use crate::read::KindId;
 use crate::redact::{is_masked_column, is_secret_list};
+use crate::replicas::ReplicaFacts;
 use crate::settings::ClusterTag;
 use crate::store::{KindSnapshot, SyncState};
 use crate::table::{Cell, Column, ColumnRole, ColumnType, Row};
@@ -487,6 +488,18 @@ impl CombinedList {
         }
     }
 
+    /// the readiness facts of this member's row, when the column shows them.
+    pub fn ready_facts(&self, at: RowRef, column: usize) -> Option<&ReplicaFacts> {
+        let member = self.members.get(at.member())?;
+        let Slot::Shown(index) = *member.slots.get(column)? else {
+            return None;
+        };
+        match self.checked_row(at)?.cells.get(index as usize)? {
+            Cell::Replicas(facts) => Some(facts),
+            _ => None,
+        }
+    }
+
     /// The rows that pass `query`, in display order. Rows that tie keep the default order:
     /// namespace, name, then cluster. Blank cells sort last in both directions, so one cluster
     /// lacking a column never pushes the others' rows down.
@@ -655,6 +668,7 @@ impl CombinedList {
             }),
             Some(Cell::Time(t)) => SortKey::Int(now.saturating_sub(*t)),
             Some(Cell::Int(i)) => SortKey::Int(*i),
+            Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
             Some(Cell::Float(f)) => SortKey::Float(*f),
             Some(Cell::Bool(b)) => SortKey::Int(i64::from(*b)),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
@@ -673,6 +687,7 @@ enum SortKey<'a> {
     Empty,
     Int(i64),
     Float(f64),
+    Replicas(&'a ReplicaFacts),
     Text(&'a str),
 }
 
@@ -686,6 +701,9 @@ impl SortKey<'_> {
             (SortKey::Float(x), SortKey::Float(y)) => x.total_cmp(y),
             (SortKey::Int(x), SortKey::Float(y)) => compare_int_float(*x, *y),
             (SortKey::Float(x), SortKey::Int(y)) => compare_int_float(*y, *x).reverse(),
+            (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
+            (SortKey::Replicas(_), SortKey::Int(_) | SortKey::Float(_)) => Ordering::Less,
+            (SortKey::Int(_) | SortKey::Float(_), SortKey::Replicas(_)) => Ordering::Greater,
             (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
             (SortKey::Text(_), _) => Ordering::Greater,
             (_, SortKey::Text(_)) => Ordering::Less,

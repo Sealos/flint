@@ -1476,6 +1476,9 @@ fn opening_events(
                     resource_version: state.resource_version(),
                     ty: "ADDED",
                     object: state.object_of(gvr, &row),
+                    has_full_object: state
+                        .held_object(gvr, row.namespace(), row.name())
+                        .is_some(),
                     row,
                     previous: None,
                 }))
