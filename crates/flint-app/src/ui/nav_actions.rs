@@ -351,9 +351,9 @@ mod tests {
                 ],
             ),
             section(
-                "Storage",
-                SectionKind::BuiltIn,
-                vec![entry("", "configmaps", "ConfigMap", "ConfigMaps", true)],
+                "example.com",
+                SectionKind::ApiGroup,
+                vec![entry("example.com", "widgets", "Widget", "Widgets", true)],
             ),
         ]);
         let found = Arc::new(ClusterDiscovery::new(found.kinds));
