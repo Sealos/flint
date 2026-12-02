@@ -21,6 +21,15 @@ pub struct ObjectCount {
     pub ever_had: bool,
     /// The namespaces a namespace-limited list reads, `None` for a list of the whole cluster.
     pub limited_to: Option<std::sync::Arc<[String]>>,
+    /// Whether the namespaces changed since the watch's state last settled ([`settles`]): a
+    /// settled state read beside this count may belong to the namespaces read before.
+    pub pending: bool,
+}
+
+/// Whether a watch in `state` has said all it will about its objects for now: listed, or
+/// unavailable or refused for good.
+pub fn settles(state: &SyncState) -> bool {
+    matches!(state, SyncState::Synced | SyncState::Unavailable) || state.is_no_access()
 }
 
 #[derive(Default)]
@@ -72,9 +81,9 @@ impl UseTracker {
                 || count.is_some_and(|c| c.objects > 0 || c.ever_had)
             {
                 KindUse::InUse
-            } else if states.get(&entry.id).is_some_and(|state| {
-                matches!(state, SyncState::Synced | SyncState::Unavailable) || state.is_no_access()
-            }) {
+            } else if states.get(&entry.id).is_some_and(|state| settles(state))
+                && !count.is_some_and(|c| c.pending)
+            {
                 KindUse::NotInUse
             } else {
                 previous
@@ -229,6 +238,7 @@ mod tests {
             objects: 0,
             ever_had: true,
             limited_to: None,
+            pending: false,
         };
         assert!(update_with(&mut tracker, &jobs, seen));
         assert_eq!(tracker.get(&jobs.id), KindUse::InUse);
@@ -242,6 +252,7 @@ mod tests {
             objects,
             ever_had: objects > 0,
             limited_to: Some(namespaces.iter().map(|n| (*n).to_owned()).collect()),
+            pending: false,
         };
         let mut tracker = UseTracker::default();
         let pods = entry(KindId::pods());
@@ -268,6 +279,7 @@ mod tests {
             objects: 0,
             ever_had: false,
             limited_to: Some(std::sync::Arc::from(["a".to_owned()])),
+            pending: false,
         };
         let mut tracker = UseTracker::default();
         let pods = entry(KindId::pods());
@@ -278,6 +290,30 @@ mod tests {
         let loading = (pods.id.clone(), SyncState::Loading);
         let counts = [(pods.id.clone(), empty_in_a)];
         assert!(!tracker.update(std::iter::once(&pods), &[loading], &counts));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+    }
+
+    // A settled state read beside the count of namespaces that have not listed yet (the filter
+    // changed between the two reads) folds nothing; the new namespaces' own list does.
+    #[test]
+    fn a_settled_state_from_the_previous_namespaces_folds_nothing() {
+        let limited = |ns: &str, objects, pending| ObjectCount {
+            objects,
+            ever_had: objects > 0,
+            limited_to: Some(std::sync::Arc::from([ns.to_owned()])),
+            pending,
+        };
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(update_with(&mut tracker, &pods, limited("a", 2, false)));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        assert!(update_with(&mut tracker, &pods, limited("b", 0, true)));
+        assert_eq!(tracker.get(&pods.id), KindUse::Unknown);
+        let loading = [(pods.id.clone(), SyncState::Loading)];
+        let counts = [(pods.id.clone(), limited("b", 0, true))];
+        assert!(!tracker.update(std::iter::once(&pods), &loading, &counts));
+        assert_eq!(tracker.get(&pods.id), KindUse::Unknown);
+        assert!(update_with(&mut tracker, &pods, limited("b", 0, false)));
         assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
     }
 }

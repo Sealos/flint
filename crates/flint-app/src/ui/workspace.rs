@@ -1372,12 +1372,10 @@ impl Workspace {
                 cx,
             );
             if cluster_changed {
-                if let Some(cluster) = &active {
-                    nav.set_expanded_more(cluster, self.ui_state.nav_more(cluster), cx);
-                }
                 nav.set_states(Vec::new(), Vec::new(), cx);
             }
         });
+        self.load_nav_more(cx);
         // The overview first: opening it closes a set, whose held members then need no feed.
         self.show_alert_overview(cluster_changed, window, cx);
         self.refresh_set_kinds(cx);

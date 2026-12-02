@@ -18,6 +18,7 @@ impl Workspace {
         let Some(run) = &self.sets.running else {
             self.nav
                 .update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
+            self.load_nav_more(cx);
             self.refresh_folding(cx);
             return;
         };
@@ -46,12 +47,25 @@ impl Workspace {
             nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
+        self.load_nav_more(cx);
         self.refresh_folding(cx);
         list.update(cx, |list, cx| {
             list.set_signed_out(signed_out, sign_in, waits, cx);
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+    }
+
+    /// Gives the navigation the saved more rows of the name its tree is kept under: the active
+    /// cluster, or an open set's first member. What the navigation toggles is saved under that
+    /// same name, so the two never disagree.
+    pub(in super::super) fn load_nav_more(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.nav.read(cx).tree_key().cloned() else {
+            return;
+        };
+        let expanded = self.ui_state.nav_more(&key);
+        self.nav
+            .update(cx, |nav, cx| nav.set_expanded_more(&key, expanded, cx));
     }
 
     /// Folds the navigation when the cluster on screen is in watch mode All, or every member of

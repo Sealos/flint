@@ -318,6 +318,10 @@ impl Hub {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         if *owner == epoch {
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+            if crate::kind_use::settles(state) {
+                // The state now speaks for the namespaces counted.
+                self.count.lock().unwrap_or_else(|e| e.into_inner()).pending = false;
+            }
             self.end_outage_if_synced(state);
             #[cfg(test)]
             self.probe_state();
@@ -382,6 +386,8 @@ impl Hub {
         if count.limited_to.as_deref() != namespaces {
             count.limited_to = namespaces.map(Arc::from);
             count.ever_had = false;
+            // Until the state settles again, it may still be the earlier namespaces'.
+            count.pending = true;
         }
         count.objects = objects;
         count.ever_had |= ever_had || objects > 0;
@@ -999,16 +1005,26 @@ mod tests {
         let a: Arc<[String]> = Arc::from(["a".to_owned()]);
         let b: Arc<[String]> = Arc::from(["b".to_owned()]);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Arc::new(std::sync::Barrier::new(2));
         let writer = {
-            let (hub, stop) = (hub.clone(), stop.clone());
+            let (hub, stop, started) = (hub.clone(), stop.clone(), started.clone());
             let (a, b) = (a.clone(), b.clone());
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                let mut first = true;
+                loop {
                     hub.set_listed(epoch, Some(&a), 5, true);
                     hub.set_listed(epoch, Some(&b), 0, false);
+                    if std::mem::take(&mut first) {
+                        // The reader starts once a pair was written, so the end state is B's.
+                        started.wait();
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             })
         };
+        started.wait();
         for _ in 0..20_000 {
             let count = hub.object_count();
             if count.limited_to.as_deref() == Some(&*b) {
@@ -1023,8 +1039,33 @@ mod tests {
                 objects: 0,
                 ever_had: false,
                 limited_to: Some(b),
+                pending: true,
             }
         );
+    }
+
+    // Moving to other namespaces leaves the count pending until a settled state speaks for
+    // them; a state that has not settled leaves it pending.
+    #[test]
+    fn a_namespace_change_is_pending_until_the_state_settles() {
+        let hub = Hub::new("c1".into(), KindId::pods());
+        let epoch = hub.take_over(KindSnapshot::empty(
+            "c1".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        let (a, b) = (["a".to_owned()], ["b".to_owned()]);
+        hub.set_listed(epoch, Some(&a), 2, false);
+        hub.set_state(epoch, &SyncState::Synced);
+        assert!(!hub.object_count().pending);
+        hub.set_listed(epoch, Some(&a), 3, false);
+        assert!(!hub.object_count().pending, "same namespaces");
+        hub.set_listed(epoch, Some(&b), 0, false);
+        assert!(hub.object_count().pending);
+        hub.set_state(epoch, &SyncState::Loading);
+        assert!(hub.object_count().pending);
+        hub.set_state(epoch, &SyncState::Synced);
+        assert!(!hub.object_count().pending);
     }
 
     // covers UP-31: reading the stores creates no hub, skips kinds that hold no rows, leaves

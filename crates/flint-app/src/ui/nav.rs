@@ -342,6 +342,21 @@ impl NavPanel {
         shown_tree(&self.set, &self.cluster, &self.discovery)
     }
 
+    /// The name the tree keeps its sections and more rows under, even before its kinds arrive:
+    /// the active cluster, else an open set's first member.
+    pub(in crate::ui) fn tree_key(&self) -> Option<&ClusterId> {
+        match &self.set {
+            Some(set) => self.cluster.as_ref().or_else(|| set.first_member()),
+            None => self.cluster.as_ref(),
+        }
+    }
+
+    /// The more rows open under `cluster`, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn expanded_more_of(&self, cluster: &str) -> BTreeSet<String> {
+        self.expanded_more.get(cluster).cloned().unwrap_or_default()
+    }
+
     pub fn set_connection_failed(&mut self, failed: bool, cx: &mut Context<Self>) {
         if self.connection_failed != failed {
             // The next connect starts over.
