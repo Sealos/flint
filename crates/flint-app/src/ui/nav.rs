@@ -9,14 +9,18 @@
 //! theme's focus ring while the navigation has focus.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flint_core::external_secrets::{self, Detection};
+use flint_core::settings::EMPTY_GROUPS_KEY;
 use flint_core::{
-    ClusterDiscovery, ClusterId, KindId, NavEntry, NavSection, SectionKind, SyncState,
+    ClusterDiscovery, ClusterId, KindId, KindUse, NavEntry, NavSection, ObjectCount, SectionKind,
+    SyncState, UseTracker,
 };
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
@@ -25,10 +29,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::list::problems::ProblemBadge;
-use super::registry::{self, OpenClusterOverview, OpenView, RetryConnection, ToggleNavSection};
+use super::registry::{
+    self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
+};
 use super::set_kinds::{MemberKinds, SetKinds};
 use super::theme::status_dot;
 use super::tooltip_text::beside_row;
+
+#[path = "nav_fold.rs"]
+mod fold;
+
+use fold::{Folded, FoldedSection};
 
 /// Which sections are open, per cluster. Sections the user never toggled follow
 /// [`collapsed_by_default`].
@@ -46,6 +57,11 @@ impl Collapsed {
     pub fn toggle(&mut self, section: &NavSection) {
         let next = !self.is_collapsed(section);
         self.0.insert(section.title.clone(), next);
+    }
+
+    /// Opens the section titled `title`.
+    pub fn open_titled(&mut self, title: &str) {
+        self.0.insert(title.to_owned(), false);
     }
 
     /// Opens the section holding `kind`, so the open list is visible in the navigation.
@@ -116,12 +132,49 @@ fn state_text(state: Option<&SyncState>) -> String {
 /// The height of a section header or kind row.
 const ROW_HEIGHT: f32 = 24.;
 
-/// A row the keyboard cursor can be on: a section header, by title, or a kind.
+/// A row the keyboard cursor can be on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRow {
     Section(String),
     Kind(KindId),
+    More(String),
+    /// The External Secrets screen, after the kinds shown in Config & Storage.
+    ExternalSecrets,
 }
+
+/// Visible rows shared by rendering and keyboard navigation.
+enum TreeRow<'a> {
+    Section {
+        section: &'a NavSection,
+        collapsed: bool,
+        count: usize,
+    },
+    Kind(&'a NavEntry),
+    More {
+        key: &'a str,
+        count: usize,
+    },
+    ExternalSecrets,
+}
+
+impl TreeRow<'_> {
+    fn nav_row(&self) -> NavRow {
+        match self {
+            Self::Section { section, .. } => NavRow::Section(section.title.clone()),
+            Self::Kind(entry) => NavRow::Kind(entry.id.clone()),
+            Self::More { key, .. } => NavRow::More((*key).into()),
+            Self::ExternalSecrets => NavRow::ExternalSecrets,
+        }
+    }
+}
+
+/// The section the External Secrets entry is in.
+pub(in crate::ui) const CONFIG_AND_STORAGE: &str = "Config & Storage";
+
+/// What the entry is called, and its `kind` in the automation state.
+pub(in crate::ui) const EXTERNAL_SECRETS_LABEL: &str = "External Secrets";
+#[cfg(any(test, feature = "automation"))]
+pub(in crate::ui) const EXTERNAL_SECRETS_ID: &str = "external-secrets";
 
 /// What the navigation asks of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +183,13 @@ pub enum NavEvent {
     Open(KindId),
     /// Open the cluster overview.
     OpenOverview,
+    /// Open the External Secrets screen.
+    OpenExternalSecrets,
+    /// Remember the expanded more rows on this cluster.
+    MoreToggled {
+        cluster: ClusterId,
+        expanded: BTreeSet<String>,
+    },
 }
 
 pub struct NavPanel {
@@ -140,11 +200,20 @@ pub struct NavPanel {
     error: Option<String>,
     collapsed: HashMap<ClusterId, Collapsed>,
     states: HashMap<KindId, SyncState>,
+    kinds_in_use: UseTracker,
+    /// While a set is open: what each member's watches say, by member.
+    member_use: HashMap<ClusterId, UseTracker>,
+    folding: bool,
+    expanded_more: HashMap<ClusterId, BTreeSet<String>>,
     /// Problem counts of the cluster or set on screen, by kind.
     problems: HashMap<KindId, ProblemBadge>,
     selected: Option<KindId>,
     /// The cluster overview is open in the main area.
     overview: bool,
+    /// The cluster serves the External Secrets operator's kinds, so the navigation has its entry.
+    external_secrets: bool,
+    /// The External Secrets screen is open in the main area.
+    external_secrets_open: bool,
     scroll: ScrollHandle,
     scroll_to_selected: bool,
     /// The cluster's connection failed, so no discovery is coming.
@@ -162,6 +231,17 @@ pub struct NavPanel {
 impl EventEmitter<NavEvent> for NavPanel {}
 
 impl NavPanel {
+    /// The list's scrollbar, to fill a column beside the panel.
+    pub fn scrollbar(&self) -> impl IntoElement {
+        div().absolute().inset_0().child(
+            Scrollbar::vertical(&self.scroll)
+                .id("nav-scrollbar")
+                .mode(ScrollbarMode::Hover)
+                // Over its own column, not over the list the handle belongs to.
+                .viewport_from_layout(),
+        )
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         NavPanel {
             focus: cx.focus_handle(),
@@ -173,9 +253,15 @@ impl NavPanel {
             error: None,
             collapsed: HashMap::new(),
             states: HashMap::new(),
+            kinds_in_use: UseTracker::default(),
+            member_use: HashMap::new(),
+            folding: false,
+            expanded_more: HashMap::new(),
             problems: HashMap::new(),
             selected: None,
             overview: false,
+            external_secrets: false,
+            external_secrets_open: false,
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
             connection_failed: false,
@@ -196,15 +282,35 @@ impl NavPanel {
             self.problems.clear();
             self.selected = None;
             self.overview = false;
+            self.external_secrets = false;
+            self.external_secrets_open = false;
             self.cursor = None;
         }
-        let changed = self.cluster != cluster
-            || self.error != error
-            || !same_discovery(&self.discovery, &discovery);
+        // A discovery refresh (a CRD added or changed) keeps what is known of the kinds that
+        // stayed; only another cluster, or a discovery lost with its connection, starts over.
+        let discovery_lost = self.discovery.is_some() && discovery.is_none();
+        let tree_changed = self.cluster != cluster || !same_discovery(&self.discovery, &discovery);
+        if self.cluster != cluster || discovery_lost {
+            self.kinds_in_use.reset();
+        }
+        let changed = tree_changed || self.error != error;
         self.cluster = cluster;
         self.discovery = discovery;
         self.error = error;
+        self.folding &= self.cluster.is_some() || self.set.is_some();
+        if tree_changed {
+            self.track_use(&[], &[]);
+        }
         if changed {
+            // A discovery that cannot vouch for the operator's group says nothing yet.
+            self.external_secrets = match self.discovery.as_deref().map(external_secrets::detect) {
+                Some(Detection::Served(_)) => true,
+                Some(Detection::Unknown) => self.external_secrets,
+                Some(Detection::NotServed) | None => false,
+            };
+            if !self.external_secrets {
+                self.external_secrets_open = false;
+            }
             cx.notify();
         }
     }
@@ -220,6 +326,7 @@ impl NavPanel {
         };
         self.collapsed
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+        self.expanded_more.retain(|cluster, _| listed(cluster));
     }
 
     /// The clusters whose open sections are remembered, for tests.
@@ -240,11 +347,16 @@ impl NavPanel {
             (None, None) => {}
             (None, Some(_)) => {
                 self.set = None;
+                self.member_use.clear();
                 cx.notify();
             }
             (Some(members), Some(set)) if set.built_from(&members) => {}
             (Some(members), _) => {
+                let first = self.set.is_none();
                 self.set = Some(SetKinds::new(members));
+                if first {
+                    self.member_use.clear();
+                }
                 cx.notify();
             }
         }
@@ -281,8 +393,27 @@ impl NavPanel {
         shown_tree(&self.set, &self.cluster, &self.discovery)
     }
 
+    /// The name the tree keeps its sections and more rows under, even before its kinds arrive:
+    /// the active cluster, else an open set's first member.
+    pub(in crate::ui) fn tree_key(&self) -> Option<&ClusterId> {
+        match &self.set {
+            Some(set) => self.cluster.as_ref().or_else(|| set.first_member()),
+            None => self.cluster.as_ref(),
+        }
+    }
+
+    /// The more rows open under `cluster`, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn expanded_more_of(&self, cluster: &str) -> BTreeSet<String> {
+        self.expanded_more.get(cluster).cloned().unwrap_or_default()
+    }
+
     pub fn set_connection_failed(&mut self, failed: bool, cx: &mut Context<Self>) {
         if self.connection_failed != failed {
+            // The next connect starts over.
+            if failed {
+                self.kinds_in_use.reset();
+            }
             self.connection_failed = failed;
             cx.notify();
         }
@@ -299,14 +430,135 @@ impl NavPanel {
         &self.states
     }
 
-    pub fn set_states(&mut self, states: Vec<(KindId, SyncState)>, cx: &mut Context<Self>) -> bool {
+    pub fn set_states(
+        &mut self,
+        states: Vec<(KindId, SyncState)>,
+        counts: Vec<(KindId, ObjectCount)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let use_changed = self.track_use(&states, &counts);
         let states: HashMap<KindId, SyncState> = states.into_iter().collect();
-        if states == self.states {
+        if states == self.states && !use_changed {
             return false;
         }
         self.states = states;
         cx.notify();
         true
+    }
+
+    fn track_use(
+        &mut self,
+        states: &[(KindId, SyncState)],
+        counts: &[(KindId, ObjectCount)],
+    ) -> bool {
+        if !self.folding || self.set.is_some() {
+            return false;
+        }
+        self.discovery.as_ref().is_some_and(|discovery| {
+            self.kinds_in_use.update(
+                discovery
+                    .navigation
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries),
+                states,
+                counts,
+            )
+        })
+    }
+
+    /// What a set member's watches say, for the set's tree (a kind is in use if any member has
+    /// an object). Returns whether a kind's use changed.
+    pub fn set_member_states(
+        &mut self,
+        member: &str,
+        states: &[(KindId, SyncState)],
+        counts: &[(KindId, ObjectCount)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (true, Some(set)) = (self.folding, &self.set) else {
+            return false;
+        };
+        let Some(discovery) = set.member_discovery(member) else {
+            return false;
+        };
+        let changed = self
+            .member_use
+            .entry(member.to_owned())
+            .or_default()
+            .update(
+                discovery
+                    .navigation
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.entries),
+                states,
+                counts,
+            );
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Whether `kind` is in use: in the set, on any member that serves it.
+    fn use_of(&self, kind: &KindId) -> KindUse {
+        match &self.set {
+            Some(set) => set.combined_use(kind, &self.member_use),
+            None => self.kinds_in_use.get(kind),
+        }
+    }
+
+    pub(super) fn folding(&self) -> bool {
+        self.folding
+    }
+
+    /// Folds the tree (the active cluster in All mode, or a set whose members all are). Turning
+    /// it on starts from nothing known: watches may have restarted while it was off.
+    pub fn set_folding(&mut self, folding: bool, cx: &mut Context<Self>) {
+        let folding = folding && (self.cluster.is_some() || self.set.is_some());
+        if self.folding != folding {
+            self.folding = folding;
+            self.kinds_in_use.reset();
+            self.member_use.clear();
+            self.track_use(&[], &[]);
+            cx.notify();
+        }
+    }
+
+    /// Loads the saved expansions when a cluster is shown.
+    pub fn set_expanded_more(
+        &mut self,
+        cluster: &str,
+        expanded: BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if expanded.is_empty() {
+            if self.expanded_more.remove(cluster).is_none() {
+                return;
+            }
+        } else {
+            if self.expanded_more.get(cluster) == Some(&expanded) {
+                return;
+            }
+            self.expanded_more.insert(cluster.to_owned(), expanded);
+        }
+        cx.notify();
+    }
+
+    fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
+        fold::fold(
+            sections,
+            &|kind| self.use_of(kind),
+            self.selected.as_ref(),
+            self.folding,
+        )
+    }
+
+    fn more_expanded(&self, cluster: &str, key: &str) -> bool {
+        self.expanded_more
+            .get(cluster)
+            .is_some_and(|keys| keys.contains(key))
     }
 
     pub fn set_selected(&mut self, kind: Option<KindId>, cx: &mut Context<Self>) {
@@ -323,6 +575,7 @@ impl NavPanel {
         if let Some(kind) = &kind {
             self.cursor = Some(NavRow::Kind(kind.clone()));
             self.overview = false;
+            self.external_secrets_open = false;
         }
         self.selected = kind;
         cx.notify();
@@ -336,8 +589,38 @@ impl NavPanel {
         self.overview = open;
         if open {
             self.selected = None;
+            self.external_secrets_open = false;
         }
         cx.notify();
+    }
+
+    /// Marks the External Secrets screen as open or closed in the main area.
+    pub fn set_external_secrets_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.external_secrets_open == open {
+            return;
+        }
+        self.external_secrets_open = open;
+        if open {
+            self.selected = None;
+            self.overview = false;
+            self.cursor = Some(NavRow::ExternalSecrets);
+            self.scroll_to_selected = true;
+            // Opened from elsewhere (an alert, the palette): its section shows it.
+            if let Some((cluster, _)) = self.tree() {
+                let cluster = cluster.clone();
+                self.collapsed
+                    .entry(cluster)
+                    .or_default()
+                    .open_titled(CONFIG_AND_STORAGE);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the navigation has the External Secrets entry: the active cluster serves the
+    /// operator's kinds. A cluster set has none.
+    pub fn has_external_secrets(&self) -> bool {
+        self.external_secrets && self.set.is_none() && self.cluster.is_some()
     }
 
     /// Whether the overview is marked as open.
@@ -351,27 +634,72 @@ impl NavPanel {
         &self.focus
     }
 
-    /// The rows the cursor can be on, top to bottom: every section header, and the listable
-    /// kinds of the open sections.
+    /// The rows the cursor can be on, top to bottom. Kinds discovery cannot list are skipped.
     pub(in crate::ui) fn rows(&self) -> Vec<NavRow> {
         let Some((cluster, discovery)) = self.tree() else {
             return Vec::new();
         };
-        let collapsed = self.collapsed.get(cluster).cloned().unwrap_or_default();
+        self.tree_rows(cluster, &discovery.navigation.sections)
+            .iter()
+            .filter(|row| !matches!(row, TreeRow::Kind(entry) if !entry.listable))
+            .map(TreeRow::nav_row)
+            .collect()
+    }
+
+    fn tree_rows<'a>(&self, cluster: &str, sections: &'a [NavSection]) -> Vec<TreeRow<'a>> {
+        let folded = self.folded(sections);
+        let default = Collapsed::default();
+        let collapsed = self.collapsed.get(cluster).unwrap_or(&default);
         let mut rows = Vec::new();
-        for section in &discovery.navigation.sections {
-            rows.push(NavRow::Section(section.title.clone()));
-            if !collapsed.is_collapsed(section) {
-                rows.extend(
-                    section
-                        .entries
-                        .iter()
-                        .filter(|e| e.listable)
-                        .map(|e| NavRow::Kind(e.id.clone())),
-                );
+        for section in folded.sections {
+            self.push_section_rows(&mut rows, cluster, collapsed, section);
+        }
+        if !folded.empty_groups.is_empty() {
+            rows.push(TreeRow::More {
+                key: EMPTY_GROUPS_KEY,
+                count: folded.empty_groups.len(),
+            });
+            if self.more_expanded(cluster, EMPTY_GROUPS_KEY) {
+                for section in folded.empty_groups {
+                    let group = FoldedSection::plain(section, &|kind| self.use_of(kind));
+                    self.push_section_rows(&mut rows, cluster, collapsed, group);
+                }
             }
         }
         rows
+    }
+
+    fn push_section_rows<'a>(
+        &self,
+        rows: &mut Vec<TreeRow<'a>>,
+        cluster: &str,
+        collapsed: &Collapsed,
+        folded: FoldedSection<'a>,
+    ) {
+        let section = folded.section;
+        let collapsed = collapsed.is_collapsed(section);
+        rows.push(TreeRow::Section {
+            section,
+            collapsed,
+            count: folded.count
+                + usize::from(section.title == CONFIG_AND_STORAGE && self.has_external_secrets()),
+        });
+        if collapsed {
+            return;
+        }
+        rows.extend(folded.shown.into_iter().map(TreeRow::Kind));
+        if section.title == CONFIG_AND_STORAGE && self.has_external_secrets() {
+            rows.push(TreeRow::ExternalSecrets);
+        }
+        if !folded.hidden.is_empty() {
+            rows.push(TreeRow::More {
+                key: &section.title,
+                count: folded.hidden.len(),
+            });
+            if self.more_expanded(cluster, &section.title) {
+                rows.extend(folded.hidden.into_iter().map(TreeRow::Kind));
+            }
+        }
     }
 
     /// Where the cursor is: where the arrows left it while that row shows, else on the open
@@ -385,6 +713,9 @@ impl NavPanel {
                 self.selected
                     .clone()
                     .map(NavRow::Kind)
+                    .or(self
+                        .external_secrets_open
+                        .then_some(NavRow::ExternalSecrets))
                     .filter(|c| rows.contains(c))
             })
             .or_else(|| rows.first().cloned())
@@ -418,12 +749,158 @@ impl NavPanel {
             .test_support()
     }
 
+    /// The External Secrets entry, drawn like a kind's.
+    fn render_external_secrets(&self, theme: &Theme, cursor: bool) -> AnyElement {
+        let open = self.external_secrets_open;
+        h_flex()
+            .id("nav-external-secrets")
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(EXTERNAL_SECRETS_LABEL)
+            .pl_5()
+            .pr_2()
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .gap_1()
+            .rounded(theme.radius)
+            .text_sm()
+            .cursor_pointer()
+            .on_click(registry::on_click(OpenExternalSecrets))
+            .relative()
+            .when(open, |el| {
+                el.bg(theme.list_active).child(super::theme::selection_edge(
+                    theme.list_active_border,
+                    px(4.),
+                ))
+            })
+            .when(!open, |el| el.hover(|el| el.bg(theme.list_hover)))
+            .border_1()
+            .border_color(super::theme::cursor_ring(theme, cursor))
+            .child(
+                div()
+                    .id("nav-label-external-secrets")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(EXTERNAL_SECRETS_LABEL)
+                    .test_support(),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_section(
+        &self,
+        section: &NavSection,
+        index: usize,
+        collapsed: bool,
+        count: usize,
+        theme: &Theme,
+        cursor: bool,
+    ) -> AnyElement {
+        h_flex()
+            .id(("nav-section", index))
+            .flex_none()
+            .aria_label(section.title.clone())
+            .px_1()
+            .h(px(ROW_HEIGHT))
+            .gap_1()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .text_xs()
+            .font_semibold()
+            .text_color(theme.muted_foreground)
+            .hover(|el| el.bg(theme.list_hover))
+            .border_1()
+            .border_color(super::theme::cursor_ring(theme, cursor))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall(),
+            )
+            .child(
+                div()
+                    .id(("nav-section-label", index))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(if section.kind == SectionKind::ApiGroup {
+                        section.title.clone()
+                    } else {
+                        section.title.to_uppercase()
+                    })
+                    .tooltip({
+                        let full = section.title.clone();
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                    })
+                    .test_support(),
+            )
+            .when(collapsed, |el| {
+                el.child(
+                    div()
+                        .font_features(super::list::tabular_figures())
+                        .child(count.to_string()),
+                )
+            })
+            .on_click(registry::on_click(ToggleNavSection {
+                section: section.title.clone(),
+                ..Default::default()
+            }))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_more(&self, key: &str, count: usize, theme: &Theme, cursor: bool) -> AnyElement {
+        let (id, label) = if key == EMPTY_GROUPS_KEY {
+            (
+                "nav-empty-groups".to_owned(),
+                format!("{count} empty groups"),
+            )
+        } else {
+            (format!("nav-more-{key}"), format!("{count} more"))
+        };
+        h_flex()
+            .id(SharedString::from(id))
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(label.clone())
+            .pl_5()
+            .pr_2()
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .rounded(theme.radius)
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.list_hover))
+            .border_1()
+            .border_color(super::theme::cursor_ring(theme, cursor))
+            .on_click(registry::on_click(ToggleNavSection {
+                section: key.to_owned(),
+                more: true,
+            }))
+            .child(format!("… {label}"))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn entry_marker(&self, id: &KindId) -> Option<Marker> {
+        let state = self.states.get(id)?;
+        if self.folding && state.is_no_access() {
+            Some(Marker::Failed)
+        } else {
+            marker(state)
+        }
+    }
+
     fn render_entry(&self, entry: &NavEntry, theme: &Theme, cursor: bool) -> AnyElement {
         let is_selected = self.selected.as_ref() == Some(&entry.id);
         let state = self.states.get(&entry.id);
-        let mark = state.and_then(marker);
+        let mark = self.entry_marker(&entry.id);
         let state_text = state_text(state);
         let listable = entry.listable;
+        let denied = self.folding && state.is_some_and(SyncState::is_no_access);
         let coverage = self.set.as_ref().and_then(|s| s.coverage(&entry.id));
         let badge = coverage.and_then(|c| c.badge());
         let tip = format!(
@@ -436,7 +913,9 @@ impl NavPanel {
             } else {
                 " (cluster-scoped)"
             },
-            if listable {
+            if denied {
+                format!("cannot be listed\n{state_text}")
+            } else if listable {
                 state_text
             } else {
                 "cannot be listed".to_owned()
@@ -464,7 +943,7 @@ impl NavPanel {
             .gap_1()
             .rounded(theme.radius)
             .text_sm()
-            .when(!listable, |el| {
+            .when(!listable || denied, |el| {
                 el.text_color(theme.muted_foreground.opacity(0.6))
             })
             .when(listable, |el| {
@@ -631,108 +1110,71 @@ impl Render for NavPanel {
                 );
             }
             (Some((cluster, discovery)), _) => {
-                let collapsed = self.collapsed.get(cluster).cloned().unwrap_or_default();
+                let sections = &discovery.navigation.sections;
+                let section_indices: HashMap<_, _> = sections
+                    .iter()
+                    .enumerate()
+                    .map(|(i, section)| (section.title.as_str(), i))
+                    .collect();
                 let mut first_group = true;
-                // The overview is of the active cluster.
+                let mut in_empty_groups = false;
                 if self.cluster.is_some() {
                     rows.push(self.render_overview(&theme).into_any_element());
                 }
-                for (i, section) in discovery.navigation.sections.iter().enumerate() {
-                    if section.kind == SectionKind::ApiGroup && first_group {
-                        first_group = false;
-                        rows.push(
-                            (div()
-                                .id("nav-custom-resources")
-                                .flex_none()
-                                .px_2()
-                                .pt_3()
-                                .pb_1()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.muted_foreground)
-                                .child("CUSTOM RESOURCES"))
-                            .into_any_element(),
-                        );
-                    }
-                    if section.kind == SectionKind::Other && !first_group {
-                        // Set the remaining built-ins apart from the custom resources above.
-                        rows.push(div().flex_none().h(px(8.)).into_any_element());
-                    }
-                    let is_collapsed = collapsed.is_collapsed(section);
-                    let toggle_section = section.title.clone();
-                    let ring = cursor.as_ref() == Some(&NavRow::Section(section.title.clone()));
-                    if ring {
-                        cursor_row = Some(rows.len());
-                    }
-                    rows.push(
-                        (h_flex()
-                            .id(("nav-section", i))
-                            .flex_none()
-                            .aria_label(section.title.clone())
-                            .px_1()
-                            .h(px(ROW_HEIGHT))
-                            .gap_1()
-                            .rounded(theme.radius)
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .hover(|el| el.bg(theme.list_hover))
-                            .border_1()
-                            .border_color(super::theme::cursor_ring(&theme, ring))
-                            .child(
-                                Icon::new(if is_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .xsmall(),
-                            )
-                            .child(
-                                div()
-                                    .id(("nav-section-label", i))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(if section.kind == SectionKind::ApiGroup {
-                                        section.title.clone()
-                                    } else {
-                                        section.title.to_uppercase()
-                                    })
-                                    // A title cut to the sidebar's width shows whole here.
-                                    .tooltip({
-                                        let full = section.title.clone();
-                                        move |window, cx| {
-                                            Tooltip::new(full.clone()).build(window, cx)
-                                        }
-                                    })
-                                    .test_support(),
-                            )
-                            .when(is_collapsed, |el| {
-                                el.child(
+                for row in self.tree_rows(cluster, sections) {
+                    let ring = cursor.as_ref().is_some_and(|c| *c == row.nav_row());
+                    let element = match row {
+                        TreeRow::Section {
+                            section,
+                            collapsed,
+                            count,
+                        } => {
+                            if section.kind == SectionKind::ApiGroup
+                                && first_group
+                                && !in_empty_groups
+                            {
+                                first_group = false;
+                                rows.push(
                                     div()
-                                        .font_features(super::list::tabular_figures())
-                                        .child(section.entries.len().to_string()),
-                                )
-                            })
-                            .on_click(registry::on_click(ToggleNavSection {
-                                section: toggle_section,
-                            }))
-                            .test_support())
-                        .into_any_element(),
-                    );
-                    if !is_collapsed {
-                        for entry in &section.entries {
+                                        .id("nav-custom-resources")
+                                        .flex_none()
+                                        .px_2()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child("CUSTOM RESOURCES")
+                                        .into_any_element(),
+                                );
+                            }
+                            if section.kind == SectionKind::Other && !first_group {
+                                rows.push(div().flex_none().h(px(8.)).into_any_element());
+                            }
+                            let index = section_indices[section.title.as_str()];
+                            self.render_section(section, index, collapsed, count, &theme, ring)
+                        }
+                        TreeRow::Kind(entry) => {
                             if self.selected.as_ref() == Some(&entry.id) {
                                 selected_row = Some(rows.len());
                             }
-                            let ring = cursor.as_ref() == Some(&NavRow::Kind(entry.id.clone()));
-                            if ring {
-                                cursor_row = Some(rows.len());
-                            }
-                            rows.push(self.render_entry(entry, &theme, ring));
+                            self.render_entry(entry, &theme, ring)
                         }
+                        TreeRow::More { key, count } => {
+                            in_empty_groups |= key == EMPTY_GROUPS_KEY;
+                            self.render_more(key, count, &theme, ring)
+                        }
+                        TreeRow::ExternalSecrets => {
+                            if self.external_secrets_open {
+                                selected_row = Some(rows.len());
+                            }
+                            self.render_external_secrets(&theme, ring)
+                        }
+                    };
+                    if ring {
+                        cursor_row = Some(rows.len());
                     }
+                    rows.push(element);
                 }
             }
         }

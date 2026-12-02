@@ -640,6 +640,7 @@ fn list(kind: &'static str, label: &str, objects: CountedObjects) -> ProblemList
     ProblemList {
         kind,
         filter: ObjectFilter {
+            found_by: Default::default(),
             label: label.to_owned(),
             objects: Arc::new(objects),
         },

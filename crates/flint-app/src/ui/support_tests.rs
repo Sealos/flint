@@ -971,7 +971,6 @@ pub fn objects(
 }
 
 /// Gives `kind-alpha` a navigation with Pods, as if its discovery had arrived.
-#[cfg(feature = "automation")]
 pub fn serve_pods(cx: &mut TestAppContext, t: &TestWorkspace) {
     use flint_core::{ClusterDiscovery, KindInfo};
 

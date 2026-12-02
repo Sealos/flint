@@ -14,7 +14,7 @@ use crate::manager::{ClusterManager, Internal};
 use crate::settings::{Settings, SettingsWrite};
 
 /// Saves `writes` as the Settings view does, and returns the core's answer.
-async fn save(
+pub(super) async fn save(
     manager: &mut ClusterManager,
     writes: Vec<SettingsWrite>,
 ) -> Result<Arc<Settings>, String> {
@@ -41,7 +41,7 @@ async fn save_asked(
 }
 
 /// Turning `id` on, over the definition and server it has now.
-fn on(manager: &ClusterManager, id: &str) -> SettingsWrite {
+pub(super) fn on(manager: &ClusterManager, id: &str) -> SettingsWrite {
     on_signed(manager, id, None)
 }
 
@@ -69,7 +69,7 @@ fn switch_on(manager: &mut ClusterManager) -> PluginApproval {
         .approve()
 }
 
-fn off(id: &str) -> SettingsWrite {
+pub(super) fn off(id: &str) -> SettingsWrite {
     SettingsWrite::KeepWatching {
         context: id.to_owned(),
         on: None,

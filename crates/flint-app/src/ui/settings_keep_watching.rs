@@ -386,6 +386,10 @@ mod tests {
             shown_sign_in: shown,
             definition: Some(1),
             refusal: None,
+            session: None,
+            saved: false,
+            route: None,
+            grant_route: None,
         }
     }
 

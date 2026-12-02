@@ -34,6 +34,7 @@ pub mod handle;
 pub mod helm;
 pub mod karpenter_protect;
 pub mod keep_watching;
+mod kind_use;
 pub mod kubeconfig;
 mod logging;
 pub mod logs;
@@ -50,6 +51,7 @@ mod read_only;
 mod recheck;
 pub mod recordings;
 pub mod redact;
+pub mod replicas;
 pub mod rollout;
 pub mod secret_edit;
 pub mod settings;
@@ -82,11 +84,12 @@ pub use handle::{
     PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
     Subscription, WatchTiming,
 };
+pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
-    LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
-    LogTarget, PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind,
-    WorkloadPod, WorkloadTarget,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
+    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
+    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
+    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
@@ -96,7 +99,8 @@ pub use problems::{
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
 pub use read::{KindId, KindInfo, ObjectDetail};
 pub use recheck::DefinitionHolds;
-pub use settings::{Appearance, Settings, WatchMode};
+pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
+pub use settings::{Appearance, Keymap, Settings, WatchMode};
 pub use store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, SyncState};
 pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row};
 pub use terminal::{TerminalSize, TerminalSnapshot};
@@ -105,3 +109,4 @@ pub use thresholds::{
     ThresholdSettings, Thresholds,
 };
 pub use view::{SortBy, ViewQuery};
+pub use watch::left_out_of_all_mode;

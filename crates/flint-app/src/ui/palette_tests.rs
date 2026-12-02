@@ -621,8 +621,18 @@ async fn the_menus_hold_the_standard_items(cx: &mut TestAppContext) {
         menu.items
             .iter()
             .filter_map(|item| match item {
-                OwnedMenuItem::Action { name, action, .. } => {
-                    assert!(registry::spec_of(&**action).is_some(), "{name}");
+                OwnedMenuItem::Action {
+                    name,
+                    action,
+                    disabled,
+                    ..
+                } => {
+                    assert!(
+                        registry::spec_of(&**action).is_some()
+                            || (*disabled
+                                && action.as_any().is::<crate::ui::app_menus::Unavailable>()),
+                        "{name}"
+                    );
                     Some(name.to_string())
                 }
                 OwnedMenuItem::Submenu(menu) => Some(menu.name.to_string()),
@@ -659,7 +669,11 @@ async fn the_menus_hold_the_standard_items(cx: &mut TestAppContext) {
             "Go to Resource",
             "Go Back",
             "Go Forward",
-            "Appearance"
+            "Appearance",
+            "Hide Cluster Sidebar",
+            "Hide Navigation Pane",
+            "Show Dock",
+            "Maximize Dock"
         ]
     );
 }

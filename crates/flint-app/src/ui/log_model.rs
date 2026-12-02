@@ -14,8 +14,8 @@ use std::ops::Range;
 
 use flint_core::logs::{ContainerWait, FailedHop, LineRanges, NETWORK_FAILURES};
 use flint_core::{
-    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogRange, LogState,
-    LogSubject, PodSet, PodSetStatus, SearchQuery, WorkloadTarget,
+    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogOrder, LogRange, LogState,
+    LogSubject, PodSet, PodSetStatus, RowEdit, SearchQuery, WorkloadTarget,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -24,7 +24,7 @@ use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
 /// leave at the oldest end (the ring buffer evicted them) and arrive at the newest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListChange {
     Unchanged,
     /// `evicted` items left the front and `appended` items arrived at the back.
@@ -32,8 +32,19 @@ pub enum ListChange {
         evicted: usize,
         appended: usize,
     },
+    /// Items leave and arrive in the middle of the list (lines of a merged or grouped view, or
+    /// the rows of a filter), in these steps.
+    Edits(Vec<RowEdit>),
     /// Start over with this many items (no lines in common, or ids went backwards).
     Reset(usize),
+}
+
+/// Most steps a list takes at once before it starts over instead.
+const MAX_EDITS: usize = 512;
+
+/// Whether `edits` are too many steps for the list to take at once: it starts over instead.
+pub fn too_many_edits(edits: &[RowEdit]) -> bool {
+    edits.len() > MAX_EDITS
 }
 
 /// The change from lines `old` (`first_id..end_id`) to lines `new`. Ids never change, so
@@ -50,6 +61,68 @@ pub fn list_change(old: Range<LineId>, new: Range<LineId>) -> ListChange {
         evicted: (new.start - old.start) as usize,
         appended: (new.end - old.end) as usize,
     }
+}
+
+/// The change from the lines `old` to the lines `new` of one session, shown in the same order.
+/// In arrival order that is [`list_change`]. In a merged or grouped order, lines leave from
+/// wherever they stood and arrive where they belong, as steps ([`ListChange::Edits`]) that keep
+/// every item that stays, so the list's scroll position and its measured heights stay with their
+/// lines.
+pub fn lines_change(old: &LogLines, new: &LogLines) -> ListChange {
+    if old.order() == LogOrder::Arrival && new.order() == LogOrder::Arrival {
+        return list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id());
+    }
+    if old.first_id() == new.first_id() && old.end_id() == new.end_id() {
+        return ListChange::Unchanged;
+    }
+    if old.order() != new.order()
+        || old.is_empty()
+        || new.end_id() < old.end_id()
+        || new.first_id() < old.first_id()
+        || new.first_id() >= old.end_id()
+    {
+        return ListChange::Reset(new.len());
+    }
+    // Where the lines that left stood, and where the new lines stand now.
+    let left = old.first_id()..new.first_id();
+    let came = old.end_id()..new.end_id();
+    if left.end - left.start + (came.end - came.start) > (MAX_EDITS * 64) as u64 {
+        return ListChange::Reset(new.len());
+    }
+    let mut gone: Vec<usize> = left.filter_map(|id| old.index_of(id)).collect();
+    let mut arrived: Vec<usize> = came.filter_map(|id| new.index_of(id)).collect();
+    gone.sort_unstable();
+    arrived.sort_unstable();
+    let mut edits = Vec::new();
+    // Highest first, so the places of the ones still to go do not move.
+    for run in runs(&gone).into_iter().rev() {
+        edits.push(RowEdit::Remove {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    for run in runs(&arrived) {
+        edits.push(RowEdit::Insert {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    if too_many_edits(&edits) {
+        return ListChange::Reset(new.len());
+    }
+    ListChange::Edits(edits)
+}
+
+/// The runs of consecutive numbers in `sorted`, as where each starts and how long it is.
+fn runs(sorted: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in sorted {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count == at => *count += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    runs
 }
 
 /// Lines longer than this are cut when lines are not wrapped: the rest would never be seen,
@@ -131,6 +204,22 @@ pub fn day_separator<'a>(
         }
         Some(_) => None,
     }
+}
+
+/// [`day_separator`] for lines grouped by pod: a block of one stream's lines is its own timeline,
+/// so the comparison starts again at each block, with only the lines of `line`'s stream before it
+/// counted.
+pub fn day_separator_in_stream<'a>(
+    before: impl Iterator<Item = &'a LogLine>,
+    line: &LogLine,
+    tz: &TimeZone,
+) -> Option<String> {
+    let stream = line.source.as_ref().map(|source| source.label());
+    day_separator(
+        before.take_while(|prev| prev.source.as_ref().map(|source| source.label()) == stream),
+        line,
+        tz,
+    )
 }
 
 /// The time zone timestamps show in, and its name for the toolbar: the system's, or UTC said as
@@ -1022,7 +1111,12 @@ pub fn shown_count(shown: Option<usize>, total: usize) -> String {
 /// "3 of 17" when `current` is a match, "17 matches" otherwise, "No matches" for none.
 #[cfg(test)]
 pub fn match_text(search: &flint_core::LogSearch, current: Option<LineId>) -> String {
-    let at = current.and_then(|id| search.matches().binary_search(&id).ok());
+    let at = current.and_then(|id| {
+        search
+            .matches()
+            .binary_search(&flint_core::LineKey::arrival(id))
+            .ok()
+    });
     match_count_text(search.count(), at)
 }
 
@@ -1041,6 +1135,8 @@ pub fn match_count_text(count: usize, at: Option<usize>) -> String {
 pub enum Toggle {
     Timestamps,
     Sources,
+    /// A workload's lines grouped by pod (or merged into one timeline).
+    Grouped,
     Wrap,
     ErrorsOnly,
     Regex,
@@ -1079,6 +1175,8 @@ pub struct MenuFacts {
     pub timestamps: bool,
     pub workload: bool,
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged.
+    pub grouped: bool,
     pub wrap: bool,
     pub has_lines: bool,
     pub has_matches: bool,
@@ -1138,6 +1236,7 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
     if f.workload {
         rows.push(toggle("Pod Prefix", f.sources, Toggle::Sources));
+        rows.push(toggle("Group by Pod", f.grouped, Toggle::Grouped));
     }
     rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
     rows.push(toggle(
@@ -1578,6 +1677,14 @@ mod tests {
 
     use super::*;
     use flint_core::LogSearch;
+
+    // A list takes a few steps at once, and starts over past MAX_EDITS of them.
+    #[test]
+    fn a_list_starts_over_past_the_most_steps() {
+        let steps = |n: usize| vec![RowEdit::Insert { at: 0, count: 1 }; n];
+        assert!(!too_many_edits(&steps(MAX_EDITS)));
+        assert!(too_many_edits(&steps(MAX_EDITS + 1)));
+    }
 
     /// Timestamps on or off, no source prefix.
     fn ts(timestamps: bool) -> LineFormat {
@@ -2093,6 +2200,27 @@ mod tests {
         let bare = LogLine::parse("no stamp", false);
         let shown = show(&bare, ts_on(), &SearchQuery::default(), None);
         assert_eq!(shown.text, format!("{} no stamp", " ".repeat(TIME_WIDTH)));
+    }
+
+    #[test]
+    fn grouped_blocks_each_start_their_own_day_comparison() {
+        let tz = TimeZone::UTC;
+        let line = |pod: &str, text: &str| {
+            let mut l = LogLine::parse(text, false);
+            l.source = Some(std::sync::Arc::new(flint_core::LineSource::new(pod, "app")));
+            l
+        };
+        let a1 = line("web-1", "2026-11-19T10:00:00Z a1");
+        let a2 = line("web-1", "2026-11-20T10:00:00Z a2");
+        let b1 = line("web-2", "2026-11-19T11:00:00Z b1");
+        // The second block starts its day, though the block before it ended on a later one.
+        let before = [&a1, &a2];
+        assert!(day_separator(before.iter().rev().copied(), &b1, &tz).is_none());
+        assert!(day_separator_in_stream(before.iter().rev().copied(), &b1, &tz).is_some());
+        // Inside a block it is the same.
+        assert!(day_separator_in_stream([&a1].into_iter(), &a2, &tz).is_some());
+        let a3 = line("web-1", "2026-11-20T11:00:00Z a3");
+        assert!(day_separator_in_stream([&a2, &a1].into_iter(), &a3, &tz).is_none());
     }
 
     // covers UP-43: the view shows no date in a line, so a dated separator starts each day, and

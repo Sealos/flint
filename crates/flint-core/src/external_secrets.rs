@@ -40,8 +40,9 @@ pub use model::{
     RefreshPolicy, SecretStore, StoreKey, StoreScope,
 };
 pub use read::{
-    Inventory, KindRead, READ_DEADLINE, ReadGap, SecretPresence, TargetPresence, read_inventory,
-    read_inventory_within,
+    Inventory, KindRead, READ_DEADLINE, ReadGap, SecretPresence, TARGET_CHECKS_DEADLINE,
+    TargetPresence, check_targets_within, read_inventory, read_inventory_within, read_kinds_within,
+    targets_to_check,
 };
 
 /// The operator's API group.

@@ -20,6 +20,7 @@ use crate::credential::WriteCredential;
 use crate::discovery::ClusterDiscovery;
 use crate::exec::{ContextCheck, ContextWatch, ExecRequest, ExecSession, LaunchCheck};
 use crate::helm::{HelmError, HelmOutput, HelmPin, HelmQuery, HelmTarget};
+use crate::kind_use::ObjectCount;
 use crate::kubeconfig::ContextInfo;
 use crate::logs::{
     Freshness, LogFilter, LogLines, LogOptions, LogSearch, LogSnapshot, LogSubject, LogTarget,
@@ -205,6 +206,13 @@ pub enum Command {
     ApproveKeepWatching(crate::keep_watching::PluginApproval),
     /// Turns the background sign-in toggle off: no new launch, and its background watch stops.
     RevokeBackgroundSignIn(ClusterId),
+    /// Keep watching `cluster` for the running session only, over its saved choice, or use the
+    /// saved choice again. Never written. Turning it on runs no exec plugin until its background
+    /// sign-in toggle is turned on, as for [`Command::SetKeepWatching`].
+    SetSessionKeepWatching {
+        cluster: ClusterId,
+        choice: crate::keep_watching::SessionKeepWatching,
+    },
 }
 
 /// What a member of the running set is doing.
@@ -327,6 +335,13 @@ pub(crate) enum Request {
     OfferKeepWatching {
         cluster: ClusterId,
         shown: u64,
+        /// What its approval is for.
+        origin: crate::keep_watching::ApprovalOrigin,
+        /// How many times the cluster's grant was ended when the offer was asked for: an Off
+        /// after the click refuses its approval.
+        revocations: u64,
+        /// Whether the view clicked showed the choice saved on, if known.
+        saved: Option<bool>,
         reply: oneshot::Sender<Result<crate::keep_watching::PluginOffer, String>>,
     },
     /// An offer to turn on `cluster`'s background sign-in from a Settings row, for the
@@ -451,6 +466,13 @@ pub(crate) enum Request {
         /// Set for a row of a running set: checked before a client is taken.
         member: Option<AdmittedMember>,
         reply: oneshot::Sender<Result<Arc<ObjectSchemas>, String>>,
+    },
+    /// The cluster's read client, refused unless the context still matches `pin` and is not
+    /// paused.
+    PinnedClient {
+        cluster: ClusterId,
+        pin: ReadPin,
+        reply: oneshot::Sender<Result<kube::Client, PinnedReadError>>,
     },
     /// One object, no events, refused unless the context still matches `pin`.
     FetchPinnedObject {
@@ -676,6 +698,36 @@ pub struct SlotBinding {
 pub struct ReadPin {
     pub definition: u64,
     pub server: Option<String>,
+}
+
+/// Why a read pinned to a context's identity ([`ReadPin`]) was not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedReadError {
+    /// The context is gone, or is no longer the definition or server the pin was taken from.
+    /// Nothing was sent, and nothing will be on this pin.
+    Changed,
+    /// The context is paused until its kubeconfig is confirmed. Nothing was sent.
+    Paused,
+    /// Anything else (not connected, the core stopped), worded for showing.
+    Failed(String),
+}
+
+impl PinnedReadError {
+    fn stopped() -> Self {
+        PinnedReadError::Failed("the core stopped before answering".to_owned())
+    }
+}
+
+impl std::fmt::Display for PinnedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PinnedReadError::Changed => f.write_str("the context changed since this view opened"),
+            PinnedReadError::Paused => {
+                f.write_str("the context is paused until its kubeconfig is confirmed")
+            }
+            PinnedReadError::Failed(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Why a pinned activation did not happen. The active cluster is unchanged.
@@ -945,17 +997,42 @@ impl CoreHandle {
 
     /// The first step of turning on `cluster`'s background sign-in toggle, for the definition the
     /// toggle showed ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)). A
-    /// newer offer replaces an older one. `Err` says why it can't be turned on.
+    /// newer offer replaces an older one. `Err` says why it can't be turned on. Its approval is for
+    /// the saved choice, and is refused if the grant is ended from now on: an Off after the click
+    /// wins over a late answer.
     pub fn offer_keep_watching(
         &self,
         cluster: &str,
         shown: u64,
     ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
     {
+        self.offer_keep_watching_for(
+            cluster,
+            shown,
+            crate::keep_watching::ApprovalOrigin::Saved,
+            None,
+        )
+    }
+
+    /// [`Self::offer_keep_watching`], approving `origin`: the saved choice or the session's.
+    /// `saved` is whether the view clicked showed the choice saved on
+    /// ([`KeepWatchView::saved`](crate::keep_watching::KeepWatchView::saved)): an approval for the
+    /// saved choice is refused, writing nothing, once the saved choice is no longer that.
+    pub fn offer_keep_watching_for(
+        &self,
+        cluster: &str,
+        shown: u64,
+        origin: crate::keep_watching::ApprovalOrigin,
+        saved: Option<bool>,
+    ) -> impl Future<Output = Result<crate::keep_watching::PluginOffer, String>> + Send + use<>
+    {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::OfferKeepWatching {
             cluster: cluster.to_owned(),
             shown,
+            origin,
+            revocations: self.kept.revocations(cluster),
+            saved,
             reply,
         });
         async move {
@@ -1438,7 +1515,7 @@ impl CoreHandle {
     ) -> impl Future<Output = Result<Arc<crate::Settings>, String>> + Send + 'static {
         for write in &writes {
             if let crate::settings::SettingsWrite::KeepWatching { context, on: None } = write {
-                self.end_kept_grant(context);
+                self.kept.saved_off(&self.forwards, context);
             }
         }
         // A consent a row's switch gave is refused if its grant is ended from now on.
@@ -1511,6 +1588,12 @@ impl CoreHandle {
         self.hubs.states(cluster)
     }
 
+    /// The live object counts of `cluster`'s watch stores, sorted by kind. Takes a short lock
+    /// and never subscribes, starts a watch, or waits on core work, so the UI thread may call it.
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, ObjectCount)> {
+        self.hubs.object_counts(cluster)
+    }
+
     /// The rows the watches of `cluster` hold in memory now, one snapshot per kind that has
     /// listed, for a search over every object (the resource switcher). Never reaches the API
     /// server and never starts a watch, in either watch mode: kinds not watched now are left
@@ -1533,6 +1616,15 @@ impl CoreHandle {
     #[cfg(any(test, feature = "test-support"))]
     pub fn plugin_queue_for_tests(&self) -> (usize, usize) {
         self.kept.runs().queue().counts()
+    }
+
+    /// Whether `cluster`'s background sign-in ended at its deadline still waiting for its turn
+    /// behind other runs, so its plugin never started (it is tried again), as the app handled
+    /// it. A run whose plugin started and ran out of time instead stops the cluster, which then
+    /// needs a sign-in.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sign_in_waited_out_for_tests(&self, cluster: &str) -> bool {
+        self.kept.waited_out_for_tests(cluster)
     }
 
     /// Puts `snapshot` in its kind's store as a watch would, for front-end tests of what reads
@@ -1987,7 +2079,31 @@ impl CoreHandle {
         pods: PodSet,
         freshness: Freshness,
     ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
-        let client = self.read_client(cluster);
+        self.list_workload_pods(cluster, None, namespace, pods, freshness)
+    }
+
+    /// [`Self::workload_pods`], only while `cluster` is still the definition `pin` was taken
+    /// from: the core checks that as it hands over the client, so a refused read sends nothing.
+    pub fn workload_pods_at(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        namespace: &str,
+        pods: PodSet,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
+        self.list_workload_pods(cluster, Some(pin.clone()), namespace, pods, freshness)
+    }
+
+    fn list_workload_pods(
+        &self,
+        cluster: &str,
+        pin: Option<ReadPin>,
+        namespace: &str,
+        pods: PodSet,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
+        let client = self.read_client_at(cluster, pin);
         let namespace = namespace.to_owned();
         let listed = spawn_aborting(&self.runtime, async move {
             crate::logs::list_workload_pods(client.await?, &namespace, &pods, freshness)
@@ -2001,10 +2117,125 @@ impl CoreHandle {
         }
     }
 
-    /// The client for a one-off read of `cluster`, through the member this handle is bound to.
-    fn read_client(
+    /// Lists the External Secrets resources `kinds` names on a connected cluster, only while it
+    /// is not paused and is still the definition `pin` was taken from: the core checks that as
+    /// it hands out the client, so a refused read sends no request. No target Secret is
+    /// checked ([`Self::external_secret_targets`] does that). Never fails as a whole: a kind
+    /// that cannot be listed is reported as unreadable. Works on any executor; dropping the
+    /// future stops the requests.
+    pub fn external_secrets(
         &self,
         cluster: &str,
+        pin: &ReadPin,
+        kinds: crate::external_secrets::EsoKinds,
+    ) -> impl Future<Output = Result<crate::external_secrets::Inventory, PinnedReadError>> + Send + 'static
+    {
+        let client = self.pinned_read_client(cluster, pin);
+        let read = spawn_aborting(&self.runtime, async move {
+            let client = client.await?;
+            Ok(crate::external_secrets::read_kinds_within(
+                &client,
+                &kinds,
+                crate::external_secrets::READ_DEADLINE,
+            )
+            .await)
+        });
+        async move {
+            read.await
+                .unwrap_or_else(|| Err(PinnedReadError::stopped()))
+        }
+    }
+
+    /// Whether each of `targets` (namespace and name) exists, names only and never values (see
+    /// [`external_secrets`](crate::external_secrets)), on the terms of
+    /// [`Self::external_secrets`]. A target not checked within
+    /// [`TARGET_CHECKS_DEADLINE`](crate::external_secrets::TARGET_CHECKS_DEADLINE) is unknown.
+    pub fn external_secret_targets(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        targets: std::collections::BTreeSet<(String, String)>,
+    ) -> impl Future<Output = Result<crate::external_secrets::SecretPresence, PinnedReadError>>
+    + Send
+    + 'static {
+        let client = self.pinned_read_client(cluster, pin);
+        let read = spawn_aborting(&self.runtime, async move {
+            let client = client.await?;
+            Ok(crate::external_secrets::check_targets_within(
+                &client,
+                targets,
+                crate::external_secrets::READ_DEADLINE,
+                crate::external_secrets::TARGET_CHECKS_DEADLINE,
+            )
+            .await)
+        });
+        async move {
+            read.await
+                .unwrap_or_else(|| Err(PinnedReadError::stopped()))
+        }
+    }
+
+    /// The cluster's read client, only while it is not paused and is still the definition
+    /// `pin` was taken from, checked in the same step as the client is taken.
+    fn pinned_read_client(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+    ) -> impl Future<Output = Result<kube::Client, PinnedReadError>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = match self.read_binding(cluster) {
+            Err(why) => Err(why),
+            Ok(_) => self
+                .requests
+                .push(Request::PinnedClient {
+                    cluster: cluster.to_owned(),
+                    pin: pin.clone(),
+                    reply,
+                })
+                .map_err(|_| "the core is not running".to_owned()),
+        };
+        async move {
+            sent.map_err(PinnedReadError::Failed)?;
+            rx.await.unwrap_or_else(|_| Err(PinnedReadError::stopped()))
+        }
+    }
+
+    /// The newest Job of CronJob `cronjob` (UID `uid`) in `namespace`, read once with how many of
+    /// its pods are left, or `None` when it has created none (or they are gone). Read only while
+    /// `cluster` is still the definition `pin` was taken from (and, on a handle bound to a set's
+    /// member, still that member). Never blocks; the future works on any executor, fails if the
+    /// cluster is not connected or a list is refused, and stops the requests when dropped.
+    pub fn latest_cronjob_job(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        namespace: &str,
+        cronjob: &str,
+        uid: &str,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Option<crate::LatestJob>, String>> + Send + 'static {
+        let client = self.read_client_at(cluster, Some(pin.clone()));
+        let namespace = namespace.to_owned();
+        let cronjob = cronjob.to_owned();
+        let uid = uid.to_owned();
+        let found = spawn_aborting(&self.runtime, async move {
+            crate::logs::latest_cronjob_job(client.await?, &namespace, &cronjob, &uid, freshness)
+                .await
+                .map_err(|e| e.message)
+        });
+        async move {
+            found
+                .await
+                .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// The client for a one-off read of `cluster`, through the member this handle is bound to;
+    /// refused unless `cluster` is still on `pin` when one is given.
+    fn read_client_at(
+        &self,
+        cluster: &str,
+        pin: Option<ReadPin>,
     ) -> impl Future<Output = Result<kube::Client, String>> + Send + 'static {
         let requests = self.requests.clone();
         let binding = self.read_binding(cluster);
@@ -2012,15 +2243,44 @@ impl CoreHandle {
         async move {
             const STOPPED: &str = "the core stopped before answering";
             const NOT_RUNNING: &str = "the core is not running";
-            match binding? {
-                Some(member) => {
+            match (binding?, pin) {
+                (Some(member), pin) => {
+                    // The member's own pin, and the view's when it names one: a set's row was
+                    // drawn at the server it was admitted on.
+                    if let Some(pin) = pin
+                        && pin.server.as_deref() != Some(member.server())
+                    {
+                        return Err(format!("\"{cluster}\" changed since this view opened."));
+                    }
                     let (reply, rx) = oneshot::channel();
                     requests
                         .push(Request::MemberClient { member, reply })
                         .map_err(|_| NOT_RUNNING.to_owned())?;
                     rx.await.unwrap_or_else(|_| Err(STOPPED.to_owned()))
                 }
-                None => {
+                (None, Some(pin)) => {
+                    let (reply, rx) = oneshot::channel();
+                    requests
+                        .push(Request::PinnedClient {
+                            cluster: cluster.clone(),
+                            pin,
+                            reply,
+                        })
+                        .map_err(|_| NOT_RUNNING.to_owned())?;
+                    match rx.await {
+                        Ok(Ok(client)) => Ok(client),
+                        Ok(Err(PinnedReadError::Changed)) => {
+                            Err(format!("\"{cluster}\" changed since this view opened."))
+                        }
+                        // A paused context gives no client, as a disconnected one doesn't.
+                        Ok(Err(PinnedReadError::Paused)) => {
+                            Err(format!("\"{cluster}\" is not connected"))
+                        }
+                        Ok(Err(PinnedReadError::Failed(why))) => Err(why),
+                        Err(_) => Err(STOPPED.to_owned()),
+                    }
+                }
+                (None, None) => {
                     let (reply, rx) = oneshot::channel();
                     requests
                         .push(Request::Client {
@@ -2041,17 +2301,40 @@ impl CoreHandle {
     /// dropped.
     pub fn send(&self, command: Command) {
         // Ending a grant does not wait its turn behind a save the queue may be stuck on.
-        if let Command::RevokeBackgroundSignIn(cluster)
-        | Command::DisconnectCluster(cluster)
-        | Command::SetKeepWatching {
-            cluster,
-            definition: None,
-        } = &command
-        {
-            self.end_kept_grant(cluster);
+        let ends = match &command {
+            Command::RevokeBackgroundSignIn(cluster)
+            | Command::DisconnectCluster(cluster)
+            | Command::SetSessionKeepWatching {
+                cluster,
+                choice: crate::keep_watching::SessionKeepWatching::Off { .. },
+            } => Some(cluster.clone()),
+            // The saved choice off ends the sign-in at once; port-forwards of a cluster the
+            // session keeps watching go on (#962).
+            Command::SetKeepWatching {
+                cluster,
+                definition: None,
+            } => {
+                self.kept.saved_off(&self.forwards, cluster);
+                None
+            }
+            // Using the saved choice again is an Off for a cluster kept for the session alone
+            // (#962). A save still queued that turns it on finds its consent ended: the later
+            // choice wins, and nothing runs without being turned on again.
+            Command::SetSessionKeepWatching {
+                cluster,
+                choice: crate::keep_watching::SessionKeepWatching::UseSaved,
+            } if self.kept.kept_for_session_only(cluster) => Some(cluster.clone()),
+            _ => None,
+        };
+        if let Some(cluster) = ends {
+            self.end_kept_grant(&cluster);
         }
         if let Command::DisconnectCluster(cluster) = &command {
             self.disconnects.bump(cluster);
+        }
+        // A saved Off sent after it, before it is handled, leaves the port-forwards to it.
+        if let Command::SetSessionKeepWatching { cluster, .. } = &command {
+            self.kept.session_sent(cluster);
         }
         if self.commands.push(command).is_err() {
             tracing::warn!("core is not running; command dropped");
@@ -2554,6 +2837,50 @@ mod tests {
         assert_eq!(core.kept.revocations("dev"), revocations + 1);
         assert!(other.grant(CredentialSource::Plugin).allowed());
         let _ = save.await;
+    }
+
+    // covers UP-139: every Off for keep watching for the session ends the cluster's grant before
+    // the command is queued: off for the session, the saved choice off while the session keeps
+    // it on, and Use saved setting while it is on for the session alone. Use saved setting over
+    // a saved on ends nothing. An approval sent carries the revocations counted then.
+    #[tokio::test]
+    async fn every_session_off_ends_the_grant_before_it_is_queued() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        use crate::keep_watching::SessionKeepWatching;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path());
+        let sent = |command: Command, session_only: bool| {
+            let access = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+            let held = core.kept.hold_access("dev", &access);
+            let grant = access.grant(CredentialSource::Plugin);
+            assert!(grant.allowed());
+            let ids: std::collections::HashSet<_> =
+                session_only.then(|| "dev".to_owned()).into_iter().collect();
+            core.kept.set_session_choices(ids.clone(), ids);
+            core.send(command);
+            drop(held);
+            !grant.allowed()
+        };
+        let use_saved = || Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::UseSaved,
+        };
+        // The manager idle, so it can't share its own choices between the two steps.
+        let _ = core.keep_watching().await;
+        assert!(sent(use_saved(), true), "on for the session alone");
+        let _ = core.keep_watching().await;
+        assert!(!sent(use_saved(), false), "saved on too, it stays watched");
+        let off = Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::Off { route: None },
+        };
+        assert!(sent(off, false), "off for the session");
+        let saved_off = Command::SetKeepWatching {
+            cluster: "dev".into(),
+            definition: None,
+        };
+        assert!(sent(saved_off, true), "the saved choice off");
     }
 
     #[tokio::test]

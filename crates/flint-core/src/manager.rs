@@ -19,7 +19,7 @@ use crate::credential::{CredentialSource, WriteCredential};
 use crate::discovery::ClusterDiscovery;
 use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
-    Event, ReadPin, Request, SlotBinding,
+    Event, PinnedReadError, ReadPin, Request, SlotBinding,
 };
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
@@ -790,6 +790,9 @@ impl ClusterManager {
             } => self.set_keep_watching(cluster, definition).await,
             Command::ApproveKeepWatching(approval) => self.approve_keep_watching(approval).await,
             Command::RevokeBackgroundSignIn(cluster) => self.revoke_background_sign_in(&cluster),
+            Command::SetSessionKeepWatching { cluster, choice } => {
+                self.set_session_keep_watching(cluster, choice);
+            }
             Command::SetAiExposed {
                 cluster,
                 server,
@@ -900,9 +903,14 @@ impl ClusterManager {
             Request::OfferKeepWatching {
                 cluster,
                 shown,
+                origin,
+                revocations,
+                saved,
                 reply,
             } => {
-                let _ = reply.send(self.offer_keep_watching(&cluster, shown));
+                let offer =
+                    self.offer_keep_watching_at(&cluster, shown, (origin, saved), revocations);
+                let _ = reply.send(offer);
             }
             Request::OfferSettingsSignIn {
                 cluster,
@@ -1238,6 +1246,24 @@ impl ClusterManager {
                         }
                     }
                 });
+            }
+            Request::PinnedClient {
+                cluster,
+                pin,
+                reply,
+            } => {
+                let result = if self.cluster(&cluster).is_none()
+                    || self.read_pin_changed(&cluster, &pin).is_some()
+                {
+                    Err(PinnedReadError::Changed)
+                } else if self.paused(&cluster) {
+                    Err(PinnedReadError::Paused)
+                } else {
+                    self.client(&cluster).ok_or_else(|| {
+                        PinnedReadError::Failed(format!("\"{cluster}\" is not connected"))
+                    })
+                };
+                let _ = reply.send(result);
             }
             Request::FetchPinnedObject {
                 cluster,

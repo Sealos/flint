@@ -48,6 +48,19 @@ impl Place {
     fn is_overview(&self) -> bool {
         *self == Self::overview()
     }
+
+    /// The External Secrets screen: Go Back and Go Forward reach it like a list.
+    pub fn external_secrets() -> Self {
+        Place {
+            kind: KindId::new("flint.external-secrets", "external-secrets"),
+            object: None,
+            seen: None,
+        }
+    }
+
+    fn is_external_secrets(&self) -> bool {
+        *self == Self::external_secrets()
+    }
 }
 
 /// The same place whatever was known about its object.
@@ -221,7 +234,7 @@ impl Workspace {
         };
         let next = (at as isize + step).clamp(0, model.clusters.len() as isize - 1) as usize;
         self.sidebar_cursor = Some(model.clusters[next].info.name.clone());
-        // Into view, on the next layout: the rows follow the settings error card, if shown.
+        // Into view, on the next layout: the rows follow the settings error, collapsed or not.
         let before = usize::from(model.settings_error.is_some());
         self.sidebar_scroll.scroll_to_item(before + next);
         cx.notify();
@@ -243,11 +256,10 @@ impl Workspace {
     /// The panes shown now, in Tab order, with their focus.
     fn panes(&self, cx: &App) -> Vec<(Pane, FocusHandle)> {
         let mut panes = vec![(Pane::Sidebar, self.sidebar_focus.clone())];
-        if self.nav_shown(cx) {
+        if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
         }
-        // Home covers the overview, the list and the detail.
-        let covered = self.home.open;
+        let covered = self.home.open || self.dock_maximized;
         if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| !covered) {
             panes.push((Pane::Overview, overview.read(cx).focus_handle(cx)));
         }
@@ -298,9 +310,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Takes focus back after it was lost: to the overview when that is what the main area
-    /// shows.
+    /// Takes focus back after it was lost, using the visible view in the main area.
     pub(super) fn recover_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_maximized && self.dock.read(cx).is_visible() {
+            let focus = self.dock.read(cx).visible_focus(cx);
+            window.focus(&focus, cx);
+            release_unfocused_input(window, cx);
+            return;
+        }
         if self.settings_page.open {
             window.focus(&self.settings_page.focus, cx);
             return;
@@ -324,6 +341,9 @@ impl Workspace {
     /// Where the main area is: the open kind and its selected object.
     fn place(&self, cx: &App) -> Option<Place> {
         let Some(list) = self.list.as_ref() else {
+            if self.external_secrets.is_some() {
+                return Some(Place::external_secrets());
+            }
             return self.dashboard.as_ref().map(|_| Place::overview());
         };
         let list = list.read(cx);
@@ -378,6 +398,9 @@ impl Workspace {
     fn place_served(&self, place: &Place, cx: &App) -> bool {
         if place.is_overview() {
             return self.cluster.is_some() && self.generation.is_some();
+        }
+        if place.is_external_secrets() {
+            return self.can_open_external_secrets(cx);
         }
         self.view_entry(place.kind.as_str(), cx).is_some()
     }
@@ -462,8 +485,14 @@ impl Workspace {
             if let Some(leaving) = leaving {
                 self.history.push_leaving(forward, leaving, here_filter);
             }
+            // The place stepped to must be seen: it gives the main area back from a maximized dock.
+            self.dock_maximized = false;
             if place.is_overview() {
                 self.show_overview(false, window, cx);
+                return;
+            }
+            if place.is_external_secrets() {
+                self.show_external_secrets(false, window, cx);
                 return;
             }
             let Some(entry) = self.view_entry(place.kind.as_str(), cx) else {

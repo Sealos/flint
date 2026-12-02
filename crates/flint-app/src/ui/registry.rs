@@ -64,7 +64,7 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
+    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
     EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
     SaveSettings, ShowSettingsSection,
 };
@@ -103,8 +103,16 @@ actions!(
     [
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        /// Open the active cluster's External Secrets screen.
+        OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
-        OpenHome
+        OpenHome,
+        /// Collapse the cluster sidebar to its status markers or expand it.
+        ToggleClusterSidebar,
+        /// Hide or show the navigation pane.
+        ToggleNavigation,
+        /// Fill the main area with the visible dock or restore its height.
+        MaximizeDock
     ]
 );
 actions!(
@@ -382,6 +390,8 @@ actions!(
         ToggleWrap,
         /// Show or hide a workload line's pod and container.
         ToggleSources,
+        /// Show a workload's lines merged into one timeline, or grouped by pod.
+        ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
         /// Show only warnings and errors, or every line.
@@ -441,6 +451,31 @@ pub struct ExposeToAi {
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleKeepWatching {
+    pub cluster: String,
+}
+
+/// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
+/// [`ToggleKeepWatching`].
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingForSession {
+    pub cluster: String,
+}
+
+/// Stop watching a cluster until Flint quits, without saving it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingForSession {
+    pub cluster: String,
+}
+
+/// Drop a cluster's keep-watching choice for this session: its saved one applies again.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct UseSavedKeepWatching {
     pub cluster: String,
 }
 
@@ -696,12 +731,14 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
-/// Open or close a navigation section, by its title.
+/// Open or close a navigation section or its more row.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleNavSection {
     pub section: String,
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// Replace the active cluster's namespace filter (empty: all namespaces).
@@ -893,6 +930,69 @@ pub struct OpenContainerShell {
 pub struct OpenSelectorLogs {
     pub namespace: String,
     pub selector: String,
+}
+
+/// Put a row's name on the clipboard. A row's menu opens it, so it copies the row's own name
+/// whatever gets selected while the menu is open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRowName {
+    pub name: String,
+}
+
+/// Open the pods of one workload as a list, narrowed to them. Read-only. A row's menu opens it,
+/// bound to the row it was opened on: its cluster, as that cluster's `server` and confirmed
+/// `definition` were then, and its workload. Refused once the cluster is no longer on both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPods {
+    pub cluster: String,
+    pub server: String,
+    pub definition: u64,
+    /// `plural`, or `plural.group`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ShowPods {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+/// Open the merged logs of the pods of one Job, selected by the Job's UID: what a CronJob row's
+/// Logs opens, the Job being the CronJob's latest. Read-only. Bound, as [`ShowPods`] is, to the
+/// connection the row was read on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenJobLogs {
+    pub cluster: String,
+    pub server: String,
+    pub definition: u64,
+    pub namespace: String,
+    pub job: String,
+    pub job_uid: String,
+    /// One of [`flint_core::JOB_UID_LABELS`]: the label the Job's pods carry its UID under.
+    pub uid_label: String,
+}
+
+impl OpenJobLogs {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+fn read_pin(server: &str, definition: u64) -> flint_core::handle::ReadPin {
+    flint_core::handle::ReadPin {
+        definition,
+        server: Some(server.to_owned()),
+    }
 }
 
 /// Select the text of a shell tab's screen from one cell to another (inclusive), as dragging
@@ -1263,6 +1363,11 @@ impl fmt::Debug for ActionSpec {
 }
 
 impl ActionSpec {
+    /// A new action of this kind with no arguments, to bind a key to.
+    pub(super) fn new_action(&self) -> Box<dyn Action> {
+        (self.probe)()
+    }
+
     /// Whether the action needs arguments (a palette asks for them first).
     pub fn takes_args(&self) -> bool {
         !self.args.is_empty()
@@ -1373,6 +1478,47 @@ impl ActionSpec {
         self.own_hint(std::iter::once(fires), cx)
     }
 
+    /// The keys bound to the action under `context` that are not its own (a keymap's aliases),
+    /// as the OS writes them, for those that fire from `focus` with the precedence of
+    /// [`ActionSpec::shortcut_in`]: a deeper binding of another action that would run takes the key.
+    pub(super) fn aliases_in(
+        &self,
+        context: &str,
+        contexts: &[KeyContext],
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<String> {
+        let action = (self.probe)();
+        let predicate =
+            KeyBindingContextPredicate::parse(context).expect("static key context parses");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let is_own = |b: &KeyBinding| {
+            b.action().partial_eq(&*action) && b.predicate().as_deref() == Some(&predicate)
+        };
+        let os = cx.platform_info().os;
+        keymap
+            .bindings_for_action(&*action)
+            .filter(|b| is_own(b))
+            .filter(|binding| {
+                let (candidates, _) = keymap.bindings_for_input(binding.keystrokes(), contexts);
+                candidates
+                    .iter()
+                    .find(|c| is_own(c) || would_run(c.action(), focus, window, cx))
+                    .is_some_and(is_own)
+            })
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| keystroke_hint(k.modifiers(), k.key(), os))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
     /// Whether one of the action's own keys fires it from `focus` ([`ActionSpec::shortcut_in`]).
     pub fn bound_in(
         &self,
@@ -1430,7 +1576,7 @@ pub fn key_hint(keys: &str) -> String {
 }
 
 /// [`key_hint`] for `os`.
-fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
+pub(super) fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
     match Keystroke::parse_with_os(keys, os) {
         Ok(keystroke) => keystroke_hint(&keystroke.modifiers, &keystroke.key, os),
         Err(_) => keys.to_owned(),
@@ -1764,6 +1910,12 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // The pane toggles are the window's, not a text field's: typing in a field never collapses a
+    // pane, whichever keys the field's own editing binds.
+    let field = Some(parse(TEXT_FIELD));
+    for keys in PANE_TOGGLE_KEYS {
+        push(&mut bindings, keys, Box::new(NoAction), &field, cx);
+    }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
     // keys are off, and these answer for it.
     for keys in ["enter", "escape"] {
@@ -1773,6 +1925,8 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // The optional terminal-style keys come last, so they are the latest bindings of their actions.
+    super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
     cx.bind_keys(bindings);
 }
@@ -2255,6 +2409,11 @@ const EDIT_APPEARANCE: &[Arg] = &[arg(
     "system, light or dark",
     ArgKind::Choice(&["system", "light", "dark"]),
 )];
+const EDIT_KEYMAP: &[Arg] = &[arg(
+    "keymap",
+    "default or terminal",
+    ArgKind::Choice(&["default", "terminal"]),
+)];
 const EDIT_NOTIFICATIONS: &[Arg] = &[arg("enabled", "true or false", ArgKind::Bool)];
 const EDIT_LOG_LINES: &[Arg] = &[arg("lines", "from 1000 to 1000000", ArgKind::Number)];
 const EDIT_LOG_MIB: &[Arg] = &[arg("mib", "from 8 to 1024", ArgKind::Number)];
@@ -2382,11 +2541,19 @@ const SHORT_WORKLOAD_KIND: &[Arg] = &[arg(
     "which kind of short workload",
     ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
 )];
-const SECTION: &[Arg] = &[arg(
-    "section",
-    "section title, as shown: Workloads",
-    ArgKind::Text,
-)];
+const SECTION: &[Arg] = &[
+    arg(
+        "section",
+        "section title as shown, or empty or #empty-groups for the empty groups row",
+        ArgKind::Text,
+    ),
+    Arg {
+        name: "more",
+        description: "toggle the more row instead of the section header (default false)",
+        required: false,
+        kind: ArgKind::Bool,
+    },
+];
 const PANE: &[Arg] = &[
     arg(
         "pane",
@@ -2516,6 +2683,48 @@ const SELECTOR: &[Arg] = &[
         "selector",
         "label selector, as kubectl -l takes it: app=web,tier!=db",
         ArgKind::Text,
+    ),
+];
+const COPY_ROW_NAME: &[Arg] = &[arg("name", "the object's name", ArgKind::Text)];
+const SHOW_PODS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "the workload's kind, as plural or plural.group",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's name", ArgKind::Text),
+];
+const JOB_LOGS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("job", "the Job's name", ArgKind::Text),
+    arg("job_uid", "the Job's UID", ArgKind::Text),
+    arg(
+        "uid_label",
+        "the label the Job's pods carry its UID under",
+        ArgKind::Choice(&flint_core::JOB_UID_LABELS),
     ),
 ];
 const SHELL_CONTAINER: &[Arg] = &[
@@ -2655,6 +2864,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit Appearance…",
             "Set the appearance in the Settings draft.",
             EDIT_APPEARANCE,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditKeymap>(
+            "Edit Keymap…",
+            "Set the keymap in the Settings draft: Flint's own keys, or with the terminal-style keys added.",
+            EDIT_KEYMAP,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditDesktopNotifications>(
@@ -2958,6 +3173,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
+        Spec::with_args::<KeepWatchingForSession>(
+            "Keep Watching Cluster For This Session…",
+            "Keep watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingForSession>(
+            "Stop Watching Cluster For This Session…",
+            "Stop watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<UseSavedKeepWatching>(
+            "Use Saved Keep Watching Setting…",
+            "Drop a cluster's keep-watching choice for this session and use its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<CancelSignIn>(
             "Cancel Waiting Sign-in…",
             "Withdraw a cluster's sign-in while it waits for another sign-in to finish.",
@@ -3151,6 +3384,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show what needs attention on the active cluster.",
         )
         .of(C::View, S::Navigation),
+        Spec::unit::<OpenExternalSecrets>(
+            "Open External Secrets",
+            "Show the External Secrets operator's failing resources and stores on the active cluster, when it serves them.",
+        )
+        .of(C::View, S::Navigation),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",
@@ -3182,7 +3420,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ToggleNavSection>(
             "Toggle Navigation Section…",
-            "Open or close a section of the resource navigation.",
+            "Open or close a section of the resource navigation or toggle its more row.",
             SECTION,
         )
         .of(C::View, S::Navigation)
@@ -3232,6 +3470,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<GoForward>("Go Forward", "Go forward to the kind and object Go Back left.")
             .of(C::View, S::Workspace)
             .keys(&["secondary-]"], Some(WORKSPACE)),
+        Spec::unit::<ToggleClusterSidebar>(
+            "Toggle Cluster Sidebar",
+            "Collapse the cluster sidebar to status markers or expand it.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-b"], Some(WORKSPACE)),
+        Spec::unit::<ToggleNavigation>("Toggle Navigation Pane", "Hide or show the navigation pane.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-b"], Some(WORKSPACE)),
         Spec::unit::<BackToList>(
             "Back to List",
             "In a narrow window, return from the detail to the list, keeping the selection.",
@@ -3765,10 +4012,34 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SELECTOR,
         )
         .of(C::Logs, S::Workspace),
+        Spec::with_args::<CopyRowName>(
+            "Copy Name…",
+            "Copy a row's name to the clipboard.",
+            COPY_ROW_NAME,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowPods>(
+            "Show Pods…",
+            "Open the pods list narrowed to the pods of one workload. Read-only.",
+            SHOW_PODS,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenJobLogs>(
+            "Open Job Logs…",
+            "Open the merged logs of the pods of one Job, in the dock. Read-only.",
+            JOB_LOGS,
+        )
+        .of(C::Logs, S::Workspace)
+        .hidden(),
         // The dock.
         Spec::unit::<ToggleDock>("Toggle Dock", "Show or hide the bottom dock.")
             .of(C::View, S::Dock)
             .keys(&["secondary-j"], Some(WORKSPACE)),
+        Spec::unit::<MaximizeDock>("Maximize Dock", "Fill the main area with the dock or restore its height.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-j"], Some(WORKSPACE)),
         Spec::unit::<CloseActiveTab>(
             "Close Dock Tab",
             "Close the dock's active tab, ending its session. Its key, Cmd-W, closes the window \
@@ -3856,6 +4127,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["p"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleGrouped>(
+            "Toggle Group by Pod",
+            "Show a workload's lines grouped by pod, or merged into one timeline by timestamp, \
+             without reloading.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["g"], Some(LOG_PLAIN)),
         Spec::unit::<ToggleWrap>("Toggle Line Wrap", "Wrap long lines, or cut them at the edge.")
             .of(C::Logs, S::Logs)
             .keys(&["w"], Some(LOG_PLAIN)),
@@ -4123,6 +4401,10 @@ const fn terminal_close_tab_keys(mac: bool) -> &'static [&'static str] {
 pub(in crate::ui) const TERMINAL_CLOSE_TAB: &[&str] =
     terminal_close_tab_keys(cfg!(target_os = "macos"));
 
+/// The keys of Toggle Cluster Sidebar, Toggle Navigation Pane and Maximize Dock: refused in a
+/// text field, and passed to the shell in a shell tab on Linux (see [`TERMINAL_PASSTHROUGH`]).
+const PANE_TOGGLE_KEYS: &[&str] = &["secondary-b", "secondary-alt-b", "secondary-alt-j"];
+
 /// Keys a shell tab sends to its program even where the app or gpui-component bind them: Tab
 /// (focus traversal), Esc, Return and the arrows (lists, dialogs), and Ctrl with a letter or
 /// symbol (the app's shortcuts on Linux, where they use Ctrl, and gpui-component's Ctrl-C
@@ -4185,6 +4467,9 @@ pub const TERMINAL_PASSTHROUGH: &[&str] = &[
     "alt-down",
     "alt-left",
     "alt-right",
+    // Maximize Dock and Toggle Navigation Pane on Linux (Ctrl-Alt with a letter).
+    "ctrl-alt-b",
+    "ctrl-alt-j",
 ];
 
 #[cfg(test)]
@@ -4747,6 +5032,29 @@ pub mod tests {
             })
             .unwrap();
             assert_eq!(clicks.get(), 0, "the click went on to the parent");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pane_key_tests {
+    use super::{PANE_TOGGLE_KEYS, TERMINAL_PASSTHROUGH, find};
+
+    // covers UP-158: the pane toggles' Ctrl-Alt keys on Linux reach the shell in a shell tab,
+    // and the three actions bind exactly the keys the text-field guard covers.
+    #[test]
+    fn pane_toggle_keys_stay_out_of_shells_and_fields() {
+        for name in [
+            "workspace::ToggleClusterSidebar",
+            "workspace::ToggleNavigation",
+            "workspace::MaximizeDock",
+        ] {
+            for key in find(name).unwrap().keys {
+                assert!(PANE_TOGGLE_KEYS.contains(key), "{name} {key}");
+            }
+        }
+        for key in ["ctrl-alt-b", "ctrl-alt-j"] {
+            assert!(TERMINAL_PASSTHROUGH.contains(&key), "{key}");
         }
     }
 }

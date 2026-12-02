@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use flint_e2e::backend::{Backend, TestCluster};
-use flint_e2e::fake_api::{FakeApiServer, Options, WatchStep, write_kubeconfigs};
+use flint_e2e::fake_api::{FakeApiServer, Options, Verb, WatchStep, write_kubeconfigs};
 use flint_e2e::mcp::Mcp;
 use flint_e2e::scratch::Scratch;
 use serde_json::{Value, json};
@@ -262,6 +262,66 @@ fn up_17_there_is_no_cluster_summary_tool() -> Result<()> {
         Ok(result) => assert!(result.is_error, "{}", result.text),
         Err(error) => assert!(error.to_string().contains("tool not found"), "{error}"),
     }
+    Ok(())
+}
+
+// covers UP-58: an agent's `list_resources` for Deployments keeps the server's columns and asks for
+// metadata only: Flint's Ready column (a status dot and rollout marker for the app) is not there.
+#[test]
+fn up_58_agents_get_the_servers_deployment_columns() -> Result<()> {
+    let Some(on) = Inspected::start()? else {
+        return Ok(());
+    };
+    let Some(fake) = on.cluster.fake_server() else {
+        return Ok(());
+    };
+    on.expose()?;
+    let mut mcp = on.mcp()?;
+    let list = mcp.call_json(
+        "list_resources",
+        json!({"cluster": on.context(), "kind": "deployments", "namespace": "demo"}),
+    )?;
+    let columns: Vec<&str> = list["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &columns[..6],
+        [
+            "Name",
+            "Namespace",
+            "Ready",
+            "Up-to-date",
+            "Available",
+            "Age"
+        ],
+        "{list}"
+    );
+    assert_eq!(
+        columns.iter().filter(|c| **c == "Ready").count(),
+        1,
+        "{list}"
+    );
+    let text = list["rows"].to_string();
+    assert!(
+        !text.contains('\u{21bb}') && !text.contains("rolling out"),
+        "{text}"
+    );
+    let list_requests: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.is_about(&fake.gvr("deployments")) && r.verb == Verb::List)
+        .collect();
+    assert!(!list_requests.is_empty());
+    assert!(
+        list_requests
+            .iter()
+            .all(|r| r.query.contains("includeObject=Metadata")),
+        "{:?}",
+        list_requests.iter().map(|r| &r.query).collect::<Vec<_>>()
+    );
     Ok(())
 }
 

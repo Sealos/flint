@@ -21,6 +21,8 @@ pub struct AppState {
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
+    /// The keymap in use (the saved `keymap` setting): `default` or `terminal`.
+    pub keymap: &'static str,
     /// Where the contexts come from.
     pub kubeconfig: KubeconfigState,
     pub clusters: Vec<ClusterState>,
@@ -32,10 +34,14 @@ pub struct AppState {
     pub main: Main,
     pub header: Option<HeaderState>,
     pub nav: Option<NavState>,
+    /// The navigation pane's width in points, as shown (0 while it is hidden).
+    pub nav_width: f32,
     pub list: Option<ListState>,
     pub detail: Option<DetailState>,
     /// The cluster's own dashboard (the overview), while it is open.
     pub dashboard: Option<DashboardState>,
+    /// The External Secrets screen, while it is open.
+    pub external_secrets: Option<ExternalSecretsState>,
     /// The bottom dock and its tabs.
     pub dock: DockState,
     /// The open context menu, if any.
@@ -51,6 +57,83 @@ pub struct AppState {
     /// How many presses asked the system to move or zoom the window (a press on the bare top
     /// rows does; one on a control must not).
     pub window_move_requests: usize,
+    /// Which side panes are collapsed and whether the dock covers the main area.
+    pub panes: PanesState,
+}
+
+/// The pane layout choices that hide something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PanesState {
+    /// The cluster sidebar shows only its status markers.
+    pub clusters_collapsed: bool,
+    /// The navigation pane is hidden.
+    pub navigation_collapsed: bool,
+    /// The dock fills the main column.
+    pub dock_maximized: bool,
+    /// The list and detail are not on screen because the dock covers them.
+    pub main_covered: bool,
+}
+
+/// What the External Secrets screen is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSecretsStatus {
+    Loading,
+    Disconnected,
+    /// The cluster's kubeconfig entry changed since the screen opened: nothing more is read.
+    Changed,
+    /// The cluster's kubeconfig entry is paused until it is confirmed.
+    Paused,
+    Forbidden,
+    Unreadable,
+    Empty,
+    Ready,
+}
+
+/// The External Secrets screen (#941): counts, the needs-attention list and the stores. Never
+/// holds a Secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsState {
+    pub status: ExternalSecretsStatus,
+    /// Said when the lists may be out of date.
+    pub stale: Option<String>,
+    pub counts: Vec<ExternalSecretsCountState>,
+    pub attention: Vec<ExternalSecretsRowState>,
+    pub attention_more: usize,
+    pub stores: Vec<ExternalSecretsStoreState>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsCountState {
+    /// The resource name (`externalsecrets`).
+    pub kind: &'static str,
+    pub text: String,
+    pub failing: usize,
+}
+
+/// One failing resource. The element id is the button to click.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsRowState {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub failure: String,
+    pub message: String,
+    pub last_synced: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsStoreState {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub provider: String,
+    pub ready: &'static str,
+    /// `None` when the `ExternalSecret`s could not be listed.
+    pub readers: Option<usize>,
 }
 
 /// The open dashboard of one cluster.
@@ -98,6 +181,8 @@ pub struct SettingsState {
     pub edited: Vec<String>,
     /// The values shown: the file with the edits on top.
     pub appearance: &'static str,
+    /// The `keymap` setting: `default` or `terminal`.
+    pub keymap: &'static str,
     pub desktop_notifications: bool,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
@@ -566,12 +651,17 @@ pub struct HeaderState {
 }
 
 /// The resource navigation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NavState {
     /// `discovering`, `failed` or `ready`.
     pub status: &'static str,
     pub error: Option<String>,
+    /// How far the list is scrolled, in points (0 at the top).
+    pub scroll_offset: f32,
     pub sections: Vec<NavSectionState>,
+    /// API groups under the empty groups row.
+    pub empty_groups: usize,
+    pub empty_groups_expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -579,6 +669,9 @@ pub struct NavSectionState {
     pub title: String,
     pub collapsed: bool,
     pub count: usize,
+    /// Kinds under the section's more row.
+    pub more: usize,
+    pub more_expanded: bool,
     /// The navigation's keyboard cursor is on its header (shown with the focus ring while the
     /// navigation has focus).
     pub cursor: bool,
@@ -649,13 +742,22 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
-    /// An old ReplicaSet revision shown while its list hides old revisions.
+    /// a scaled-to-zero workload or an old ReplicaSet revision shown while old revisions are hidden.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dimmed: bool,
+    /// the dot and rollout of the flint ready cell, when shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.
     pub cells_by_column: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyState {
+    pub health: &'static str,
+    pub rollout: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -862,6 +964,8 @@ pub struct LogTabState {
     pub timestamps: bool,
     /// Workload lines show their `[pod/container]` prefix.
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged into one timeline.
+    pub grouped: bool,
     pub wrap: bool,
     pub search: SearchState,
     /// The filtered view (UP-48).

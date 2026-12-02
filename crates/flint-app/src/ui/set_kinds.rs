@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use flint_core::{ClusterDiscovery, ClusterId, KindId, KindInfo, NavEntry};
+use flint_core::{ClusterDiscovery, ClusterId, KindId, KindInfo, KindUse, NavEntry, UseTracker};
 
 /// What one member contributes.
 #[derive(Debug, Clone)]
@@ -215,6 +215,54 @@ impl SetKinds {
             .cloned()
     }
 
+    /// A member's own discovery, for tracking what its watches hold.
+    pub fn member_discovery(&self, member: &str) -> Option<&ClusterDiscovery> {
+        self.members
+            .iter()
+            .find(|m| m.cluster == member)?
+            .discovery
+            .as_deref()
+    }
+
+    /// Whether `kind` is in use in the set: on any member that serves it. Unknown while a
+    /// serving member's lists are, while a member can't be said to serve or lack it yet (still
+    /// discovering, or a discovery that can't vouch for the kind), and while no member is known
+    /// to serve it. A member that needs a sign-in can't settle, so it is left out.
+    pub fn combined_use(
+        &self,
+        kind: &KindId,
+        trackers: &HashMap<ClusterId, UseTracker>,
+    ) -> KindUse {
+        let mut result = KindUse::Unknown;
+        let mut settled = true;
+        let mut serving = false;
+        for member in &self.members {
+            let tracked = trackers.get(&member.cluster).map(|t| t.get(kind));
+            match member.presence(kind) {
+                Presence::Lacks => continue,
+                Presence::Unknown => {
+                    if tracked == Some(KindUse::InUse) {
+                        return KindUse::InUse;
+                    }
+                    if !member.signed_out {
+                        settled = false;
+                    }
+                    continue;
+                }
+                Presence::Serves => serving = true,
+            }
+            match tracked {
+                Some(KindUse::InUse) => return KindUse::InUse,
+                Some(KindUse::NotInUse) => {}
+                _ => settled = false,
+            }
+        }
+        if serving && settled {
+            result = KindUse::NotInUse;
+        }
+        result
+    }
+
     pub fn has_kinds(&self) -> bool {
         !self.discovery.navigation.sections.is_empty()
     }
@@ -287,6 +335,53 @@ mod tests {
             complete: false,
             signed_out: false,
         }
+    }
+
+    fn tracked_empty(found: &ClusterDiscovery) -> UseTracker {
+        let entries: Vec<&NavEntry> = found
+            .navigation
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .collect();
+        let states: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.clone(), flint_core::SyncState::Synced))
+            .collect();
+        let counts: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.clone(), flint_core::ObjectCount::default()))
+            .collect();
+        let mut tracker = UseTracker::default();
+        tracker.update(entries.into_iter(), &states, &counts);
+        tracker
+    }
+
+    // A kind one member listed empty stays unknown while another member is still discovering,
+    // and folds once that member lacks it or lists it empty too.
+    #[test]
+    fn a_member_still_discovering_keeps_the_kind_unsettled() {
+        let trackers: HashMap<ClusterId, UseTracker> =
+            [("a".into(), tracked_empty(&found(true)))].into();
+        let set = SetKinds::new(vec![member("a", found(true)), silent("b")]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::Unknown);
+
+        let mut stale = member("b", found(true));
+        stale.complete = false;
+        let set = SetKinds::new(vec![member("a", found(true)), stale.clone()]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::Unknown);
+
+        stale.signed_out = true;
+        let set = SetKinds::new(vec![member("a", found(true)), stale]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::NotInUse);
+
+        let set = SetKinds::new(vec![member("a", found(true)), member("b", found(false))]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::NotInUse);
+
+        let mut trackers = trackers;
+        trackers.insert("b".into(), tracked_empty(&found(true)));
+        let set = SetKinds::new(vec![member("a", found(true)), member("b", found(true))]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::NotInUse);
     }
 
     #[test]

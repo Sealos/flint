@@ -409,6 +409,7 @@ fn failing_lists(uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind: "pods",
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: "failing pods".to_owned(),
                 objects: Arc::new(counted),
             },
@@ -524,6 +525,7 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
             vec![ProblemList {
                 kind: "scaledobjects",
                 filter: ObjectFilter {
+                    found_by: Default::default(),
                     label: "ScaledObjects that cannot scale or sit at their maximum".to_owned(),
                     objects: Arc::new(counted),
                 },
@@ -561,6 +563,7 @@ async fn a_karpenter_count_opens_the_filtered_node_pools(cx: &mut TestAppContext
                 filter: ObjectFilter {
                     label: "NodePools that cannot launch nodes or sit at a limit".to_owned(),
                     objects: Arc::new(counted),
+                    found_by: Default::default(),
                 },
             }],
         )]);
@@ -757,6 +760,7 @@ fn short_lists(kind: &'static str, uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind,
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: format!("short {kind}"),
                 objects: Arc::new(counted),
             },
