@@ -271,15 +271,17 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
 }
 
 // covers UP-65: a click on the short-workloads count opens the Deployments that are short of
-// their replicas, not the ones that are whole.
+// their replicas, not the ones that are whole. With only one kind counted the tile opens its list
+// at once; the choice between kinds (`dashboard::OpenShortWorkloads`) appears only once a short
+// StatefulSet has outlasted its hold-down, which needs clock control (#129).
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_65_the_short_workloads_count_opens_the_short_deployments() -> Result<()> {
     let (cluster, app) = app_with_problems()?;
     let state = open_count(
         &app,
-        "dashboard::OpenShortWorkloads",
-        json!({"kind": "deployments"}),
+        "dashboard::OpenProblemList",
+        json!({"category": "short_workloads"}),
         "deployments",
         1,
     )?;
