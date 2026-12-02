@@ -415,15 +415,12 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
     );
 
     let results = core.handle.run_refresh(reviewed).await;
-    assert!(
-        matches!(
-            results.as_slice(),
-            [(
-                _,
-                RefreshResult::Failed(WriteError::Refused(WriteRefusal::Moved { .. }))
-            )]
-        ),
-        "{results:?}"
+    assert_eq!(
+        results,
+        [(
+            target("api"),
+            RefreshResult::Failed(WriteError::ConnectionChanged)
+        )]
     );
     assert_eq!(a.writes().len(), dry_runs, "only the review's dry run");
     assert!(b.writes().is_empty());
