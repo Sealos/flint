@@ -251,8 +251,19 @@ fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> 
         }
     }
     let state = app.state()?;
+    let actions = app.actions()?;
+    let dashboard_actions: Vec<_> = actions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| {
+            a["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("dashboard::"))
+        })
+        .collect();
     anyhow::bail!(
-        "{action} {args} did not open {kind}: {last}; focus {}, dashboard {}, list {}",
+        "{action} {args} did not open {kind}: {last}; focus {}, dashboard {}, list {}, {dashboard_actions:?}",
         state["focus"],
         state["dashboard"],
         state["list"]
