@@ -1522,7 +1522,7 @@ impl ResourceList {
     fn layout(&self, available: Option<f32>) -> (Vec<(usize, f32)>, usize) {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let bar_width = list_usage::BAR_CHARS as f32 * CHAR_WIDTH;
+        let bar_width = list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH;
         let (mut drawn, dropped) = list_model::fit_columns(
             columns,
             |i| width(self.widths.chars(i, &columns[i])),
@@ -1652,7 +1652,7 @@ impl ResourceList {
                         .usage
                         .bar_fits(column.role, width, CHAR_WIDTH, CELL_PADDING);
                 let bar_room = if with_bar {
-                    list_usage::BAR_CHARS as f32 * CHAR_WIDTH
+                    list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
                 } else {
                     0.
                 };
@@ -1718,26 +1718,41 @@ impl ResourceList {
                         el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
                     })
                     .when_some(bar, |el, bar| {
-                        el.child(usage_bar(bar, theme)).when_some(
-                            bar.level.marker(),
-                            |el, marker| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .font_semibold()
-                                        .text_color(theme.danger)
-                                        .child(marker),
-                                )
-                            },
-                        )
+                        el.child(usage_bar(
+                            bar,
+                            theme,
+                            format!("usage-bar-{}-{:?}", row.uid, column.role),
+                        ))
                     })
-                    .child(
-                        div()
+                    .map(|el| {
+                        let text = div()
                             .min_w_0()
                             .truncate()
                             .child(shown.clone())
-                            .test_text(shown),
-                    )
+                            .test_text(shown);
+                        if !with_bar {
+                            return el.child(text);
+                        }
+                        // The values sit right-aligned in a slot as wide as the column's widest,
+                        // and the Over marker in the room before the number, so neither moves
+                        // the bar.
+                        let marker = bar.and_then(|bar| bar.level.marker()).map(|marker| {
+                            div()
+                                .flex_none()
+                                .font_semibold()
+                                .text_color(theme.danger)
+                                .child(marker)
+                        });
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .justify_end()
+                                .w(px(self.usage.slot_chars(column.role) as f32 * CHAR_WIDTH))
+                                .children(marker)
+                                .child(text),
+                        )
+                    })
                     .when(column.role == ColumnRole::Name, |el| {
                         el.children(managed::marker(row, secrets, theme))
                     })
@@ -2521,9 +2536,11 @@ const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_GAP: f32 = 8.;
 
 /// A usage bar: the fill is the use, the tick the request, and the end the limit.
-fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme) -> impl IntoElement {
+fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
     let colour = bar.level.color(theme);
     div()
+        .id(SharedString::from(id))
+        .test_support()
         .relative()
         .flex_none()
         .w(px(USAGE_BAR_WIDTH))
