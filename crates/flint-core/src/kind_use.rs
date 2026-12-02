@@ -41,7 +41,9 @@ impl UseTracker {
     }
 
     /// Returns whether any entry's use changed. A kind listed namespace by namespace forgets
-    /// what it was when its namespaces change, since the objects counted came from others.
+    /// what it was when its namespaces change, since the objects counted came from others. A
+    /// kind with no count (no watch read, or an update with no counts at all, as after a
+    /// discovery refresh) keeps what it was: no count says nothing about its namespaces.
     pub fn update<'a>(
         &mut self,
         entries: impl Iterator<Item = &'a NavEntry>,
@@ -53,8 +55,10 @@ impl UseTracker {
         let mut changed = false;
         for entry in entries {
             let count = counts.get(&entry.id).copied();
-            let limit = count.and_then(|c| c.limited_to.clone());
-            if self.limits.get(&entry.id) != limit.as_ref() {
+            if let Some(count) = count
+                && self.limits.get(&entry.id) != count.limited_to.as_ref()
+            {
+                let limit = count.limited_to.clone();
                 match limit {
                     Some(limit) => self.limits.insert(entry.id.clone(), limit),
                     None => self.limits.remove(&entry.id),
@@ -254,5 +258,26 @@ mod tests {
         assert!(update(&mut tracker, &jobs, SyncState::Synced, 1));
         assert!(!update(&mut tracker, &jobs, SyncState::Synced, 0));
         assert_eq!(tracker.get(&jobs.id), KindUse::InUse);
+    }
+
+    // An update with no counts (a discovery refresh) is no change of namespaces: a folded
+    // namespace-limited kind stays folded, and the next count of the same namespaces keeps it so.
+    #[test]
+    fn an_update_without_counts_keeps_a_namespace_limited_kind() {
+        let empty_in_a = ObjectCount {
+            objects: 0,
+            ever_had: false,
+            limited_to: Some(std::sync::Arc::from(["a".to_owned()])),
+        };
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(update_with(&mut tracker, &pods, empty_in_a.clone()));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert!(!tracker.update(std::iter::once(&pods), &[], &[]));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        let loading = (pods.id.clone(), SyncState::Loading);
+        let counts = [(pods.id.clone(), empty_in_a)];
+        assert!(!tracker.update(std::iter::once(&pods), &[loading], &counts));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
     }
 }

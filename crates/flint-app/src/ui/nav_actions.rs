@@ -133,8 +133,10 @@ impl NavPanel {
             .map(|s| s.section.title.as_str())
     }
 
+    /// Opens or closes a more row, kept under the tree's key: the active cluster, or an open
+    /// set's first member while no cluster is active.
     fn toggle_more(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(cluster) = self.cluster.clone() else {
+        let Some(cluster) = self.tree().map(|(cluster, _)| cluster.clone()) else {
             return;
         };
         let mut expanded = self
@@ -323,6 +325,95 @@ mod tests {
             0,
             "gone with the set"
         );
+    }
+
+    // An open set with no active cluster keeps its more rows under its first member, as it
+    // shows them: they open and close like a cluster's.
+    #[gpui_kit::test]
+    fn a_set_with_no_active_cluster_opens_its_more_rows(cx: &mut TestAppContext) {
+        use crate::ui::set_kinds::MemberKinds;
+        use crate::ui::support_tests::{discovery, entry, section};
+        use flint_core::settings::EMPTY_GROUPS_KEY;
+        use flint_core::{KindId, ObjectCount, SyncState};
+
+        let found = discovery(vec![
+            section(
+                "Workloads",
+                SectionKind::BuiltIn,
+                vec![entry("", "pods", "Pod", "Pods", true)],
+            ),
+            section(
+                "Network",
+                SectionKind::BuiltIn,
+                vec![
+                    entry("", "services", "Service", "Services", true),
+                    entry("", "endpoints", "Endpoints", "Endpoints", true),
+                ],
+            ),
+            section(
+                "Storage",
+                SectionKind::BuiltIn,
+                vec![entry("", "configmaps", "ConfigMap", "ConfigMaps", true)],
+            ),
+        ]);
+        let found = Arc::new(ClusterDiscovery::new(found.kinds));
+        let member = |name: &str| MemberKinds {
+            cluster: name.into(),
+            shown: name.into(),
+            discovery: Some(found.clone()),
+            complete: true,
+            signed_out: false,
+        };
+        let ids: Vec<KindId> = found
+            .navigation
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .map(|e| e.id.clone())
+            .collect();
+        let used: Vec<&KindId> = ids
+            .iter()
+            .filter(|id| matches!(id.plural(), "pods" | "services"))
+            .collect();
+        let states: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), SyncState::Synced))
+            .collect();
+        let counts: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let objects = usize::from(used.contains(&id));
+                let count = ObjectCount {
+                    objects,
+                    ..ObjectCount::default()
+                };
+                (id.clone(), count)
+            })
+            .collect();
+        let nav = cx.new(NavPanel::new);
+        nav.update(cx, |nav, cx| {
+            nav.set_cluster_set(Some(vec![member("a"), member("b")]), None, cx);
+            nav.set_folding(true, cx);
+            nav.set_member_states("a", &states, &counts, cx);
+            nav.set_member_states("b", &states, &counts, cx);
+        });
+        let window = cx.add_empty_window();
+        for section in ["Network", ""] {
+            let toggle = ToggleNavSection {
+                section: section.into(),
+                more: true,
+            };
+            window.update(|window, cx| {
+                nav.update(cx, |nav, cx| {
+                    assert!(nav.check_section(&toggle).is_ok());
+                    nav.toggle_section(&toggle, window, cx);
+                })
+            });
+        }
+        nav.read_with(cx, |nav, _| {
+            assert!(nav.more_expanded("a", "Network"));
+            assert!(nav.more_expanded("a", EMPTY_GROUPS_KEY));
+        });
     }
 
     fn entries(group: &str, plurals: &[&str]) -> Vec<flint_core::NavEntry> {
