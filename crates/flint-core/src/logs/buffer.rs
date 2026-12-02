@@ -704,16 +704,17 @@ mod tests {
         tagged(&mut b, "a", "app", &format!("{} a-back", at(0)));
         let merged = b.view().ordered(LogOrder::Merged);
         let texts: Vec<String> = merged.iter().map(|(_, l)| l.text.to_string()).collect();
-        // Equal times keep arrival order; a trace stays right after its stream's line; a
-        // late line of the same stream takes its own place.
+        // Equal times keep arrival order; a trace stays right after its stream's line, ahead of
+        // another stream's line of the same time; a late line of the same stream takes its own
+        // place.
         assert_eq!(
             texts,
             [
                 "a-back",
                 "a-first",
-                "b-first",
                 "trace line one",
                 "trace line two",
+                "b-first",
                 "b-second"
             ]
         );
