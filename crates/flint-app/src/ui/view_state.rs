@@ -1088,7 +1088,8 @@ pub struct CursorState {
 /// An open context menu or drop-down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuState {
-    /// The element it opened on: `row-menu-<uid>` for a row's menu, `null` for another menu.
+    /// The element it opened on: `row-menu-<uid>` for a row's menu (`row-menu-<cluster>/<uid>`
+    /// on a cluster set's row), `null` for another menu.
     pub owner: Option<String>,
     /// What a row's menu says above its entries (why nothing can open).
     pub note: Option<String>,

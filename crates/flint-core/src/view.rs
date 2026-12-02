@@ -136,42 +136,92 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 /// Orders two rows by one column: numbers numerically, ages and times by age (youngest first),
 /// text with embedded numbers compared as numbers ("pod-9" before "pod-10"). Empty cells last.
 pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ordering {
-    let key = |r: &'r Row| -> SortKey<'r> {
-        match r.cells.get(column) {
+    SortKey::of_cell(a, column, now).compare(&SortKey::of_cell(b, column, now), false)
+}
+
+/// One cell reduced to what sorting compares. Integers stay exact, so values above 2^53 keep
+/// their order.
+pub(crate) enum SortKey<'a> {
+    Empty,
+    Int(i64),
+    Float(f64),
+    Replicas(&'a ReplicaFacts),
+    Text(&'a str),
+}
+
+impl<'a> SortKey<'a> {
+    /// The key of `row`'s cell at `column`; a missing column sorts as empty.
+    pub(crate) fn of_cell(row: &'a Row, column: usize, now: i64) -> Self {
+        match row.cells.get(column) {
             None | Some(Cell::Null) => SortKey::Empty,
-            Some(Cell::Name) => SortKey::Text(&r.name),
-            Some(Cell::Namespace) => r.namespace.as_deref().map_or(SortKey::Empty, SortKey::Text),
-            Some(Cell::Age) => r
-                .created
-                .map_or(SortKey::Empty, |c| SortKey::Num((now - c) as f64)),
-            Some(Cell::Time(t)) => SortKey::Num((now - t) as f64),
-            Some(Cell::Int(i)) => SortKey::Num(*i as f64),
+            Some(Cell::Name) => SortKey::Text(&row.name),
+            Some(Cell::Namespace) => row
+                .namespace
+                .as_deref()
+                .map_or(SortKey::Empty, SortKey::Text),
+            Some(Cell::Age) => row.created.map_or(SortKey::Empty, |created| {
+                SortKey::Int(now.saturating_sub(created))
+            }),
+            Some(Cell::Time(t)) => SortKey::Int(now.saturating_sub(*t)),
+            Some(Cell::Int(i)) => SortKey::Int(*i),
             Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
-            Some(Cell::Float(f)) => SortKey::Num(*f),
-            Some(Cell::Bool(b)) => SortKey::Num(f64::from(u8::from(*b))),
+            Some(Cell::Float(f)) => SortKey::Float(*f),
+            Some(Cell::Bool(b)) => SortKey::Int(i64::from(*b)),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
             Some(Cell::Text(s)) => SortKey::Text(s),
         }
-    };
-    match (key(a), key(b)) {
-        (SortKey::Empty, SortKey::Empty) => Ordering::Equal,
-        (SortKey::Empty, _) => Ordering::Greater,
-        (_, SortKey::Empty) => Ordering::Less,
-        (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(&y),
-        (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
-        (SortKey::Replicas(_), SortKey::Num(_)) => Ordering::Less,
-        (SortKey::Num(_), SortKey::Replicas(_)) => Ordering::Greater,
-        (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
-        (_, SortKey::Text(_)) => Ordering::Less,
-        (SortKey::Text(_), _) => Ordering::Greater,
+    }
+
+    pub(crate) fn compare(&self, other: &Self, descending: bool) -> Ordering {
+        let ord = match (self, other) {
+            (SortKey::Empty, SortKey::Empty) => return Ordering::Equal,
+            (SortKey::Empty, _) => return Ordering::Greater,
+            (_, SortKey::Empty) => return Ordering::Less,
+            (SortKey::Int(x), SortKey::Int(y)) => x.cmp(y),
+            (SortKey::Float(x), SortKey::Float(y)) => x.total_cmp(y),
+            (SortKey::Int(x), SortKey::Float(y)) => compare_int_float(*x, *y),
+            (SortKey::Float(x), SortKey::Int(y)) => compare_int_float(*y, *x).reverse(),
+            (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
+            (SortKey::Replicas(_), SortKey::Int(_) | SortKey::Float(_)) => Ordering::Less,
+            (SortKey::Int(_) | SortKey::Float(_), SortKey::Replicas(_)) => Ordering::Greater,
+            (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
+            (SortKey::Text(_), _) => Ordering::Greater,
+            (_, SortKey::Text(_)) => Ordering::Less,
+        };
+        if descending { ord.reverse() } else { ord }
     }
 }
 
-enum SortKey<'a> {
-    Empty,
-    Num(f64),
-    Replicas(&'a ReplicaFacts),
-    Text(&'a str),
+/// Compares exactly, with no rounding of `int`. Agrees with [`f64::total_cmp`] so that sorting
+/// sees one total order: a negative NaN is below every integer, a positive NaN above, and `-0.0`
+/// just below the integer 0.
+pub(crate) fn compare_int_float(int: i64, float: f64) -> Ordering {
+    /// 2^63, the first float above every `i64`.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if float.is_nan() {
+        return if float.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if float >= LIMIT {
+        return Ordering::Less;
+    }
+    if float < -LIMIT {
+        return Ordering::Greater;
+    }
+    let whole = float.trunc();
+    int.cmp(&(whole as i64)).then_with(|| {
+        let fraction = float - whole;
+        if fraction > 0.0 {
+            Ordering::Less
+        } else if fraction < 0.0 || (float == 0.0 && float.is_sign_negative()) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
 }
 
 /// Compares text with runs of digits compared by value, ignoring ASCII case.
@@ -591,6 +641,30 @@ mod tests {
         );
         // Ties keep namespace/name order.
         assert_eq!(sorted(2, false), ["x", "pod-9", "pod-10", "db-0"]);
+    }
+
+    #[test]
+    fn integers_above_two_to_the_53_compare_exactly() {
+        let at = |n: i64| {
+            let mut r = (*row("n", "p", "Running", n, 0)).clone();
+            r.cells = vec![Cell::Int(n)].into();
+            r
+        };
+        let (low, high) = (at(9_007_199_254_740_992), at(9_007_199_254_740_993));
+        assert_eq!(compare_cells(&low, &high, 0, 0), Ordering::Less);
+        assert_eq!(compare_cells(&high, &low, 0, 0), Ordering::Greater);
+        assert_eq!(compare_cells(&high, &high, 0, 0), Ordering::Equal);
+        let (min, max) = (at(i64::MIN), at(i64::MAX));
+        assert_eq!(compare_cells(&min, &max, 0, 0), Ordering::Less);
+        // Within f64's exact range, ints and floats still order by value.
+        let float = |f: f64| {
+            let mut r = at(0);
+            r.cells = vec![Cell::Float(f)].into();
+            r
+        };
+        assert_eq!(compare_cells(&at(9), &float(9.5), 0, 0), Ordering::Less);
+        assert_eq!(compare_cells(&at(10), &float(9.5), 0, 0), Ordering::Greater);
+        assert_eq!(compare_cells(&at(3), &float(3.0), 0, 0), Ordering::Equal);
     }
 
     #[test]

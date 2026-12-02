@@ -702,7 +702,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** I Cmd-click two to five clusters in the sidebar, open Pods, and sort by Status.
 - **Then** one list shows the pods of every selected cluster with a Cluster column (and each cluster's colour tag), the
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
-  detail from its own cluster.
+  detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
+  cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
 - Tests: unit (merging, union columns), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set

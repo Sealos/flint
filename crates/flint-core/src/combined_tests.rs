@@ -1,5 +1,6 @@
 use super::*;
-use crate::view::compare_cells;
+use crate::view::{compare_cells, compare_int_float};
+use std::cmp::Ordering;
 
 const NOW: i64 = 1_000;
 
@@ -486,6 +487,26 @@ fn sort_keys_order_like_a_single_cluster_list() {
             assert_eq!(ours, theirs, "{:?} vs {:?}", cells[a], cells[b]);
         }
     }
+}
+
+#[test]
+fn integers_above_two_to_the_53_sort_exactly() {
+    let columns = vec![name_col(), ns_col(), value("V")];
+    let ints = [9_007_199_254_740_993_i64, 9_007_199_254_740_992];
+    let rows: Vec<_> = ints
+        .iter()
+        .enumerate()
+        .map(|(i, n)| row("n", &format!("r{i}"), "x", &[Cell::Int(*n)]))
+        .collect();
+    let list = list(vec![snapshot("a", columns, rows)]);
+    let column = list.column_index(&key("V")).unwrap();
+    let at = |row: u32| RowRef { member: 0, row };
+    let (high, low) = (
+        list.sort_key(at(0), column, NOW),
+        list.sort_key(at(1), column, NOW),
+    );
+    assert_eq!(low.compare(&high, false), Ordering::Less);
+    assert_eq!(high.compare(&low, true), Ordering::Less);
 }
 
 #[test]
