@@ -14,7 +14,7 @@ use anyhow::Result;
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
 use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
-use flint_e2e::fake_api::{FakePod, Gvr, MetricsTarget, Options};
+use flint_e2e::fake_api::{FakePod, Gvr, MetricsTarget, Options, WatchStep};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -195,6 +195,11 @@ fn shown_pods(state: &Value) -> Vec<String> {
     names
 }
 
+/// The overview's tiles, by their element ids: `dashboard-tile-<category>`, in the order of
+/// `ProblemCategory` (failing pods first, short workloads sixth).
+const FAILING_PODS_TILE: &str = "dashboard-tile-0";
+const SHORT_WORKLOADS_TILE: &str = "dashboard-tile-5";
+
 /// A fake cluster with failing pods and short Deployments beside healthy ones, and the app on
 /// its overview.
 fn app_with_problems() -> Result<(TestCluster, App)> {
@@ -230,13 +235,13 @@ fn app_with_problems() -> Result<(TestCluster, App)> {
     Ok((cluster, app))
 }
 
-/// Dispatches `action` on the overview until the list of `kind` is open, and returns the state
+/// Clicks the overview's tile `tile` until the list of `kind` is open, and returns the state
 /// once it shows `rows` rows. The overview reads its counts and lists as the feed fills: a click
-/// on a count before then does nothing or only refreshes them, so the click is repeated.
-fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> Result<Value> {
+/// on a tile before then does nothing or only refreshes them, so the click is repeated.
+fn open_count(app: &App, tile: &str, kind: &str, rows: usize) -> Result<Value> {
     let mut last = String::new();
     for _ in 0..30 {
-        match app.dispatch(action, args.clone()) {
+        match app.click(tile) {
             Ok(_) => {
                 let opened =
                     app.wait_for_within("/list/kind", Equals(kind.into()), Duration::from_secs(2));
@@ -252,25 +257,19 @@ fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> 
     }
     let state = app.state()?;
     anyhow::bail!(
-        "{action} {args} did not open {kind}: {last}; the list is {}",
+        "clicking {tile} did not open {kind}: {last}; the list is {}",
         state["list"]
     )
 }
 
-// covers UP-65: a click on the failing-pods count opens the list of exactly the pods it counts,
+// covers UP-65: a click on the failing-pods tile opens the list of exactly the pods it counts,
 // without their healthy neighbours.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
     let (cluster, app) = app_with_problems()?;
     // The fixtures' own crash-looping pod and stuck image pull count beside the two added.
-    let state = open_count(
-        &app,
-        "dashboard::OpenProblemList",
-        json!({"category": "failing_pods"}),
-        "pods",
-        4,
-    )?;
+    let state = open_count(&app, FAILING_PODS_TILE, "pods", 4)?;
     let names = shown_pods(&state);
     for failing in ["failing-one", "failing-two", "crash-loop", "broken-image"] {
         assert!(names.iter().any(|n| n == failing), "{failing}: {names:?}");
@@ -288,7 +287,7 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
     Ok(())
 }
 
-// covers UP-65: a click on the short-workloads count opens the Deployments that are short of
+// covers UP-65: a click on the short-workloads tile opens the Deployments that are short of
 // their replicas, not the ones that are whole. With only one kind counted the tile opens its list
 // at once; the choice between kinds (`dashboard::OpenShortWorkloads`) appears only once a short
 // StatefulSet has outlasted its hold-down, which needs clock control (#129).
@@ -296,13 +295,7 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_65_the_short_workloads_count_opens_the_short_deployments() -> Result<()> {
     let (cluster, app) = app_with_problems()?;
-    let state = open_count(
-        &app,
-        "dashboard::OpenProblemList",
-        json!({"category": "short_workloads"}),
-        "deployments.apps",
-        1,
-    )?;
+    let state = open_count(&app, SHORT_WORKLOADS_TILE, "deployments.apps", 1)?;
     assert_eq!(row_names(&state), ["short-deploy"], "{}", state["list"]);
     assert!(
         cluster
@@ -380,6 +373,33 @@ fn up_68_rollouts_are_rows_in_the_activity_feed() -> Result<()> {
     }
     assert_eq!(rollout_row(&state, "long-done"), None);
     app.screenshot_themes("up68-rollout-rows")?;
+
+    // The rollout that was progressing finishes while the overview is open: the Deployment
+    // watch tells the app, and the same row moves to its new state instead of a second one
+    // appearing.
+    let rolling = rollout_row(&state, "rolling").expect("the rolling row")["id"].clone();
+    let finished = deployment(
+        "rolling",
+        complete,
+        vec![progressing("True", "NewReplicaSetAvailable", 1)],
+    );
+    fake.set_object(&deployments, finished);
+    let row = fake
+        .row(&deployments, Some("demo"), "rolling")
+        .expect("the Deployment's row");
+    assert!(fake.send_watch(&deployments, WatchStep::Modified(row)) >= 1);
+    let state = app.wait_for(
+        "/dashboard/warnings",
+        Any(json!({"name": "rolling", "rollout": "Rollout complete"})),
+    )?;
+    let rows: Vec<_> = state["dashboard"]["warnings"]
+        .as_array()
+        .expect("feed rows")
+        .iter()
+        .filter(|row| row["name"] == "rolling")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], rolling, "the row keeps its identity");
 
     // A click on a rollout's row opens its Deployment.
     let id = rollout_row(&state, "stalled").expect("the stalled row")["id"]
