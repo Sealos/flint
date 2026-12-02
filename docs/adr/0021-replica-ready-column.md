@@ -62,8 +62,6 @@ by default.
   extra bandwidth and memory must fit the warm-cluster budget ([ADR-0012](./0012-keep-recently-used-clusters-warm.md));
   the kwok measurements that would check it are still planned, and #27 proposes deferring the nightly memory soak
   (#126).
-- The MCP server keeps the server's columns and `includeObject=Metadata`: `list_resources` returns what it returns
-  today, and a test checks this.
 - A StatefulSet with a rolling-update partition, or a StatefulSet or DaemonSet with the `OnDelete` strategy, keeps
   fewer pods updated than desired on purpose. Its cell shows no rollout marker and says "partitioned" or "on delete"
   on hover.

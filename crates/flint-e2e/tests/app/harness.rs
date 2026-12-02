@@ -93,10 +93,10 @@ fn drop_panics(app: App) -> String {
 fn teardown_fails_a_test_that_left_a_dialog_open() -> Result<()> {
     let two = TwoClusters::start()?;
     let leave_dialog = || -> Result<App> {
-        let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+        let app = App::launch(AppOptions::new(two.kubeconfig()).settings(PROTECTED))?;
         app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
         app.dispatch(
-            "workspace::ExposeToAi",
+            "workspace::UnlockCluster",
             serde_json::json!({"cluster": TwoClusters::A}),
         )?;
         app.wait_for("/dialog/title", Exists(true))?;
@@ -169,7 +169,7 @@ fn teardown_with_a_dialog_ends_a_hanging_plugin() -> Result<()> {
     }))?);
     kubeconfig::write(&two.kubeconfig(), &config)?;
 
-    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()).settings(PROTECTED))?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
     app.select_cluster(TwoClusters::A)?;
     let pid = |name: &str| {
@@ -182,7 +182,7 @@ fn teardown_with_a_dialog_ends_a_hanging_plugin() -> Result<()> {
     let child =
         until("its child to start", || pid("child"), Option::is_some)?.context("the child's id")?;
     app.dispatch(
-        "workspace::ExposeToAi",
+        "workspace::UnlockCluster",
         serde_json::json!({"cluster": TwoClusters::A}),
     )?;
     app.wait_for("/dialog/title", Exists(true))?;

@@ -1,14 +1,12 @@
-//! What may be shown of Secrets and of error messages, shared by the app and the MCP server so
-//! both hide the same things (ADR-0009).
+//! What may be shown of Secrets and of error messages.
 //!
 //! Secret `data` and `stringData` values are hidden, and so is every annotation value outside a
 //! short allowlist: tools store whole objects in annotations (kubectl's last-applied
-//! configuration, kapp, Rancher), and those copies include the Secret's values. Each front end
-//! picks its own marker (the MCP server says `<redacted>`, the app shows dots).
+//! configuration, kapp, Rancher), and those copies include the Secret's values. The app shows dots
+//! in their place.
 //!
 //! [`redact_credentials`] hides credential-shaped values in free text (pod logs, event
-//! messages). The MCP server applies it to cluster text, and logging applies it to every line
-//! written to stderr or the log file; the app shows a cluster's logs and events as they are.
+//! messages). Logging applies it to every line written to stderr or the log file; the app shows a cluster's logs and events as they are.
 
 pub(crate) mod patterns;
 mod text;
@@ -356,7 +354,7 @@ pub const HIDDEN_SERVER_URL: &str = "<server URL not shown>";
 /// What may be shown of an API server URL: `scheme://host[:port][/path]`. User info, query and
 /// fragment are dropped, since a hand-written kubeconfig could put a credential there. A URL that
 /// does not parse, or that still holds an `@` after that (a password with a `/` or `?` in it),
-/// becomes [`HIDDEN_SERVER_URL`]. The rest is what kubeconfig, `settings.toml` (ADR-0009) and the
+/// becomes [`HIDDEN_SERVER_URL`]. The rest is what kubeconfig, `settings.toml` and the
 /// app's sidebar already show. A grant's `server via proxy` shows each part sanitized on its own.
 pub fn server_url(url: &str) -> String {
     match url.rsplit_once(" via ") {

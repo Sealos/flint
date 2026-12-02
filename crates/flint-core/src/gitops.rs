@@ -111,7 +111,7 @@ enum Tracking<'a> {
     Unreadable,
 }
 
-/// Whether `value` is what the app or the MCP server put in place of a hidden value.
+/// Whether `value` is a placeholder put in place of a hidden value, not the value itself.
 fn is_masked(value: &str) -> bool {
     value == "<redacted>" || value.starts_with("[REDACTED") || value.contains('\u{2022}')
 }

@@ -1,5 +1,8 @@
 # Agents get a scoped, redacted and recorded view of a cluster
 
+**Status:** superseded by [ADR-0024](./0024-remove-the-mcp-server.md). The MCP server, Expose to AI and the agent
+activity log were removed on 2026-12-02. `flint_core::redact` stays.
+
 [ADR-0009](./0009-read-only-mcp-server.md) made `flint mcp` read-only and opt-in per cluster, pinned to the
 cluster's API server URL. Read-only access and hiding Secrets are now common in other Kubernetes MCP servers, often
 as "best-effort guardrails". What none of them combines is consent the user can narrow, output that is redacted

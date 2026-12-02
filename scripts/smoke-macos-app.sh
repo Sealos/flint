@@ -6,8 +6,8 @@
 # Mounts the DMG read-only at a private mount point and checks that it holds Flint.app and an
 # Applications link; that the bundle has the bundle identifier se.redstack.flint, <version>, its
 # icon, LICENSE and LICENSE-LUCIDE; that its signature verifies and is the ad-hoc one for se.redstack.flint; that
-# `Flint.app/Contents/MacOS/flint --version` prints "flint <version>" and `flint mcp` answers
-# `initialize` and exits cleanly; and that the bundled binary has no automation channel. Detaches
+# `Flint.app/Contents/MacOS/flint --version` prints "flint <version>"; and that the bundled binary
+# has no automation channel. Detaches
 # the DMG on exit. Exits 1 when a check fails, 2 for bad arguments.
 #
 # scripts/smoke-macos-app-test.sh checks that it fails on a wrong bundle.
@@ -100,39 +100,3 @@ echo "--version: $got"
 
 # On the executable itself: the DMG is compressed, so its strings cannot be searched.
 "$repo/scripts/check-no-automation.sh" "$exe" || fail "check-no-automation.sh failed on $exe"
-
-mkdir -p "$scratch/config"
-# A fixed PATH, so no login shell runs.
-echo 'path = "/usr/bin:/bin"' >"$scratch/config/settings.toml"
-cat >"$scratch/kubeconfig" <<'EOF'
-apiVersion: v1
-kind: Config
-clusters:
-- name: c
-  cluster:
-    server: https://127.0.0.1:1
-users:
-- name: u
-  user: {}
-contexts:
-- name: dev
-  context:
-    cluster: c
-    user: u
-EOF
-init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
-# The server answers, then exits when stdin closes: both the answer and a clean exit are required,
-# so a crash or hang after a good answer still fails. All of stdout is kept (no `head` closing
-# the pipe early).
-status=0
-# HOME places the log file: never the real one when run locally.
-mkdir -p "$scratch/home"
-HOME=$scratch/home KUBECONFIG=$scratch/kubeconfig FLINT_CONFIG_DIR=$scratch/config FLINT_LOG=warn \
-  guard 60 "$exe" mcp <<<"$init" >"$scratch/mcp.out" 2>"$scratch/mcp.err" || status=$?
-answer=$(head -n 1 "$scratch/mcp.out")
-if [ "$status" != 0 ]; then
-  cat "$scratch/mcp.err" >&2
-  fail "flint mcp exited $status (142: killed after 60 s); first line of output: $answer"
-fi
-grep -q '"serverInfo":{[^}]*"name":"flint"' <<<"$answer" || fail "mcp did not answer initialize: $answer"
-echo "mcp: answered initialize and exited 0"
