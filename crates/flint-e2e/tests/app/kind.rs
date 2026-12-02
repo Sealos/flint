@@ -158,7 +158,7 @@ fn up_70_74_port_forward_panel_on_kind() -> Result<()> {
     app.dispatch("port_forward::StartPortForward", Value::Null)?;
     let refused = row_where(&app, 2, |r| r.contains("Failed"))?;
     assert!(
-        refused.contains(&format!("127.0.0.1:{taken_port} is already in use")),
+        refused.contains(&format!("port {taken_port} is already in use")),
         "{refused}"
     );
     drop(taken);
