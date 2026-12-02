@@ -23,7 +23,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use super::line::{LineId, LogLine};
+use super::line::{LineId, LineSource, LogLine};
 
 /// How a session's lines are ordered for display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -95,25 +95,48 @@ pub(crate) struct Place {
     time: i64,
     /// The pod's place in [`LogOrder::Grouped`]: the order the pods first showed a line.
     pod: u32,
-    /// The container's place within its pod.
-    container: u16,
-    /// How many lines before this one the line it follows stands: 0 for a line with a timestamp
+    /// The container's place within its pod in the top [`CONTAINER_BITS`] bits, and below them
+    /// how many lines before this one the line it follows stands: 0 for a line with a timestamp
     /// of its own, more for a continuation (a stack trace's frames), which keeps with the line
     /// before it in the merged order even when another stream has the same timestamp.
-    lead: u16,
+    slot: u32,
 }
 
+/// Bits of [`Place::slot`] that hold the container: a pod has a handful of containers, and
+/// those past the last number share it (their lines interleave in the grouped order).
+const CONTAINER_BITS: u32 = 8;
+
+/// Most lines a continuation can stand after the line it follows: far more than a buffer holds
+/// ([`crate::settings::LOG_BUFFER_LINES_RANGE`]), so a continuation is kept with its line however
+/// long the stack trace. A longer lead is counted as this, and still sorts the continuation
+/// before the other streams' later lines a buffer holds with it.
+const MAX_LEAD: u64 = (1 << (32 - CONTAINER_BITS)) - 1;
+
 impl Place {
+    fn new(time: i64, pod: u32, container: u16, lead: u64) -> Self {
+        let container = u32::from(container).min((1 << CONTAINER_BITS) - 1);
+        Place {
+            time,
+            pod,
+            slot: container << (32 - CONTAINER_BITS) | lead.min(MAX_LEAD) as u32,
+        }
+    }
+
+    fn container(self) -> u32 {
+        self.slot >> (32 - CONTAINER_BITS)
+    }
+
+    fn lead(self) -> u64 {
+        u64::from(self.slot) & MAX_LEAD
+    }
+
     /// The key of the line with this place and `id` in `order`.
     pub(crate) fn key(self, order: LogOrder, id: LineId) -> LineKey {
         let (major, minor) = match order {
             LogOrder::Arrival => (0, 0),
             // Flipping the sign bit makes the signed time sort as unsigned.
-            LogOrder::Merged => (
-                self.time as u64 ^ (1 << 63),
-                id.saturating_sub(u64::from(self.lead)),
-            ),
-            LogOrder::Grouped => (u64::from(self.pod) << 32 | u64::from(self.container), 0),
+            LogOrder::Merged => (self.time as u64 ^ (1 << 63), id.saturating_sub(self.lead())),
+            LogOrder::Grouped => (u64::from(self.pod) << 32 | u64::from(self.container()), 0),
         };
         LineKey { major, minor, id }
     }
@@ -121,6 +144,10 @@ impl Place {
 
 /// Works out the [`Place`] of each line as it arrives: the timestamp it is merged by, and the
 /// slots of its pod and container.
+///
+/// A stream's slot goes once the stream is no longer read ([`Sequencer::set_live`]) and none of
+/// its lines is left ([`Sequencer::reclaim`]), and a pod's with its last stream, so a tab that
+/// follows pod after pod for days keeps what it needs for the pods it still shows only.
 #[derive(Debug, Default)]
 pub(crate) struct Sequencer {
     pods: HashMap<Box<str>, PodSlot>,
@@ -130,16 +157,22 @@ pub(crate) struct Sequencer {
     newest: i64,
     /// Lines placed so far: the next line's number, which is its id.
     placed: u64,
+    /// The next pod's place: a pod whose slot went is never numbered again, so its number
+    /// cannot be given to a pod whose lines are still shown.
+    next_pod: u32,
 }
 
 #[derive(Debug)]
 struct PodSlot {
     index: u32,
     containers: u16,
+    /// Streams of the pod with a slot.
+    streams: u16,
 }
 
 #[derive(Debug)]
 struct StreamSlot {
+    source: Arc<LineSource>,
     pod: u32,
     container: u16,
     /// The time of the stream's last line, if it had one.
@@ -147,6 +180,10 @@ struct StreamSlot {
     /// The number of the stream's last line with a time of its own, which its lines without one
     /// follow.
     anchor: u64,
+    /// The number of the stream's last line.
+    last: u64,
+    /// The stream is still read, or may be again.
+    live: bool,
 }
 
 impl Sequencer {
@@ -174,18 +211,27 @@ impl Sequencer {
             };
         };
         if !self.streams.contains_key(source.label()) {
-            let pods = self.pods.len() as u32;
-            let pod = self.pods.entry(source.pod().into()).or_insert(PodSlot {
-                index: pods,
-                containers: 0,
+            let next_pod = &mut self.next_pod;
+            let pod = self.pods.entry(source.pod().into()).or_insert_with(|| {
+                let index = *next_pod;
+                *next_pod = next_pod.saturating_add(1);
+                PodSlot {
+                    index,
+                    containers: 0,
+                    streams: 0,
+                }
             });
             let slot = StreamSlot {
+                source: source.clone(),
                 pod: pod.index,
                 container: pod.containers,
                 time: None,
                 anchor: number,
+                last: number,
+                live: true,
             };
             pod.containers = pod.containers.saturating_add(1);
+            pod.streams = pod.streams.saturating_add(1);
             self.streams.insert(source.label().into(), slot);
         }
         let slot = self
@@ -201,15 +247,46 @@ impl Sequencer {
         if own.is_some() || slot.time.is_none() {
             slot.anchor = number;
         }
-        let lead = u16::try_from(number - slot.anchor).unwrap_or(u16::MAX);
         slot.time = Some(time);
+        slot.last = number;
+        // A line comes from a stream being read.
+        slot.live = true;
         self.newest = self.newest.max(time);
-        Place {
-            time,
-            pod: slot.pod,
-            container: slot.container,
-            lead,
+        Place::new(time, slot.pod, slot.container, number - slot.anchor)
+    }
+
+    /// Marks which streams are still read (or may be again), by `pod/container`: the others'
+    /// slots go once their lines do.
+    pub(crate) fn set_live(&mut self, live: impl Fn(&str) -> bool) {
+        for (label, slot) in &mut self.streams {
+            slot.live = live(label);
         }
+    }
+
+    /// Drops the slots of streams no longer read whose lines all come before `first`, and of
+    /// pods left without a stream.
+    pub(crate) fn reclaim(&mut self, first: LineId) {
+        let pods = &mut self.pods;
+        self.streams.retain(|_, slot| {
+            if slot.live || slot.last >= first {
+                return true;
+            }
+            let pod = slot.source.pod();
+            let emptied = pods.get_mut(pod).is_some_and(|p| {
+                p.streams = p.streams.saturating_sub(1);
+                p.streams == 0
+            });
+            if emptied {
+                pods.remove(pod);
+            }
+            false
+        });
+    }
+
+    /// How many streams and pods have a slot.
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> (usize, usize) {
+        (self.streams.len(), self.pods.len())
     }
 }
 
@@ -238,9 +315,23 @@ impl KeyBlock {
         self.keys.retain(|key| key.id() >= first);
         self.min_id = self.keys.iter().map(|key| key.id()).min().unwrap_or(first);
     }
+
+    /// A block with at most this many keys is merged with a small neighbour after a purge.
+    const SMALL: usize = MAX_BLOCK / 4;
+
+    /// Gives back what the block holds room for beyond twice its keys.
+    fn fit(&mut self) {
+        if self.keys.capacity() > 2 * self.keys.len().max(Self::SMALL) {
+            self.keys.shrink_to(self.keys.len().max(Self::SMALL));
+        }
+    }
 }
 
 /// The keys of one display order, growing and shrinking with the buffer.
+///
+/// A block holds room for at most twice its keys, or [`KeyBlock::SMALL`] of them, once a purge
+/// has gone through it: a trim that drops most keys gives their memory back, rather than leaving
+/// it allocated in blocks that hold a few keys each.
 #[derive(Debug, Default)]
 pub(crate) struct OrderIndex {
     blocks: Vec<Arc<KeyBlock>>,
@@ -272,16 +363,16 @@ impl OrderIndex {
                 }
             }
         }
-        let at = self
+        let mut at = self
             .blocks
             .partition_point(|block| block.last().is_some_and(|last| last < key));
-        let block = Arc::make_mut(&mut self.blocks[at]);
-        let place = block.keys.partition_point(|k| *k < key);
-        block.keys.insert(place, key);
-        block.min_id = block.min_id.min(id);
-        if block.keys.len() > MAX_BLOCK {
+        // A full block splits before the key goes in, so neither half holds room for more than
+        // twice its keys.
+        if self.blocks[at].keys.len() >= MAX_BLOCK {
+            let block = Arc::make_mut(&mut self.blocks[at]);
             let upper = block.keys.split_off(MAX_BLOCK / 2);
             let min_id = upper.iter().map(|key| key.id()).min().unwrap_or(id);
+            let lower_last = block.last();
             self.blocks.insert(
                 at + 1,
                 Arc::new(KeyBlock {
@@ -289,7 +380,14 @@ impl OrderIndex {
                     min_id,
                 }),
             );
+            if lower_last.is_some_and(|last| last < key) {
+                at += 1;
+            }
         }
+        let block = Arc::make_mut(&mut self.blocks[at]);
+        let place = block.keys.partition_point(|k| *k < key);
+        block.keys.insert(place, key);
+        block.min_id = block.min_id.min(id);
     }
 
     /// How many keys the index holds, evicted ones not yet purged included.
@@ -298,19 +396,47 @@ impl OrderIndex {
         self.blocks.iter().map(|block| block.keys.len()).sum()
     }
 
-    /// Drops the keys of lines before `first`.
+    /// How many keys the blocks hold room for.
+    #[cfg(test)]
+    pub(crate) fn key_capacity(&self) -> usize {
+        self.blocks.iter().map(|block| block.keys.capacity()).sum()
+    }
+
+    /// Drops the keys of lines before `first`. Blocks left small are merged with small
+    /// neighbours, and each block the purge went through gives back the room it no longer needs.
     pub(crate) fn purge(&mut self, first: LineId) {
-        let mut emptied = false;
+        let mut touched = false;
         for block in &mut self.blocks {
             if block.min_id < first {
                 let block = Arc::make_mut(block);
                 block.purge(first);
-                emptied |= block.keys.is_empty();
+                block.fit();
+                touched = true;
             }
         }
-        if emptied {
-            self.blocks.retain(|block| !block.keys.is_empty());
+        if !touched {
+            return;
         }
+        let small = |block: &KeyBlock| block.keys.len() <= KeyBlock::SMALL;
+        let mut blocks: Vec<Arc<KeyBlock>> = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.drain(..) {
+            if block.keys.is_empty() {
+                continue;
+            }
+            match blocks.last_mut() {
+                Some(last)
+                    if small(last)
+                        && small(&block)
+                        && last.keys.len() + block.keys.len() <= MAX_BLOCK / 2 =>
+                {
+                    let last = Arc::make_mut(last);
+                    last.keys.extend_from_slice(&block.keys);
+                    last.min_id = last.min_id.min(block.min_id);
+                }
+                _ => blocks.push(block),
+            }
+        }
+        self.blocks = blocks;
     }
 
     /// The keys as they are, without the lines before `first`, which are left out of the view
@@ -513,18 +639,8 @@ mod tests {
 
     #[test]
     fn a_key_sorts_by_its_order_and_holds_the_id() {
-        let early = Place {
-            time: -5,
-            pod: 1,
-            container: 0,
-            lead: 0,
-        };
-        let late = Place {
-            time: 5,
-            pod: 0,
-            container: 3,
-            lead: 0,
-        };
+        let early = Place::new(-5, 1, 0, 0);
+        let late = Place::new(5, 0, 3, 0);
         assert!(early.key(LogOrder::Merged, 9) < late.key(LogOrder::Merged, 1));
         assert!(late.key(LogOrder::Grouped, 9) < early.key(LogOrder::Grouped, 1));
         assert!(early.key(LogOrder::Merged, 1) < early.key(LogOrder::Merged, 2));
@@ -729,8 +845,8 @@ mod tests {
         assert!(other.time < first.time);
         assert_eq!((first.pod, other.pod), (0, 1), "by first line, not by name");
         let sidecar = seq.place(&line(Some(("pod-b", "sidecar")), "2026-01-01T00:00:11Z x"));
-        assert_eq!((sidecar.pod, sidecar.container), (0, 1));
-        assert_eq!(seq.place(&line(Some(a), "again")).container, 0);
+        assert_eq!((sidecar.pod, sidecar.container()), (0, 1));
+        assert_eq!(seq.place(&line(Some(a), "again")).container(), 0);
         // A first line without a timestamp goes where the newest line is.
         let orphan = seq.place(&line(Some(("pod-c", "app")), "no timestamp"));
         assert_eq!(orphan.time, sidecar.time);
@@ -765,5 +881,95 @@ mod tests {
         assert_eq!(future.time, before.time, "treated as having no timestamp");
         assert!(after.time > before.time && after.time < i64::MAX / 2);
         assert_eq!(seq.newest, after.time);
+    }
+
+    // #1001: a continuation more than 65,535 lines after the line it follows still keeps with
+    // it, ahead of another stream's line with the same time that came in between.
+    #[test]
+    fn a_far_continuation_stays_with_its_line() {
+        let mut seq = Sequencer::default();
+        let a = Some(("pod-a", "app"));
+        let start = seq.place(&line(a, "2026-01-01T00:00:10Z a start"));
+        let other = seq.place(&line(Some(("pod-b", "app")), "2026-01-01T00:00:10Z b"));
+        let far = 70_000u64;
+        let mut last = start;
+        for _ in 2..=far {
+            last = seq.place(&line(a, "  at frame"));
+        }
+        assert_eq!(last.lead(), far);
+        assert!(start.key(LogOrder::Merged, 0) < last.key(LogOrder::Merged, far));
+        assert!(last.key(LogOrder::Merged, far) < other.key(LogOrder::Merged, 1));
+        // Past the most a lead holds, it saturates rather than wraps.
+        let place = Place::new(0, 0, 300, u64::MAX);
+        assert_eq!((place.container(), place.lead()), (255, MAX_LEAD));
+        assert!(MAX_LEAD > u64::from(*crate::settings::LOG_BUFFER_LINES_RANGE.end()));
+    }
+
+    // #997: a stream's slot goes once it is no longer read and none of its lines is left; a pod's
+    // goes with its last stream, and a new pod never takes the number of an old one.
+    #[test]
+    fn slots_of_departed_streams_go_with_their_lines() {
+        let mut seq = Sequencer::default();
+        for n in 0..100u64 {
+            let pod = format!("pod-{n}");
+            seq.place(&line(Some((&pod, "app")), "2026-01-01T00:00:10Z x"));
+            seq.place(&line(Some((&pod, "sidecar")), "2026-01-01T00:00:10Z x"));
+        }
+        assert_eq!(seq.slots(), (200, 100));
+        // Nothing is read any more but pod-99; lines before 150 are gone.
+        seq.set_live(|label| label.starts_with("pod-99/"));
+        seq.reclaim(150);
+        // pod-75 to pod-99 keep a line (ids 150..200).
+        assert_eq!(seq.slots(), (50, 25));
+        // pod-99 is still read: it keeps its slots after its lines go.
+        seq.reclaim(1_000);
+        assert_eq!(seq.slots(), (2, 1));
+        let kept = seq.place(&line(Some(("pod-99", "app")), "2026-01-01T00:00:11Z x"));
+        assert_eq!((kept.pod, kept.container()), (99, 0));
+        let new = seq.place(&line(Some(("pod-0", "app")), "2026-01-01T00:00:11Z x"));
+        assert_eq!(
+            (new.pod, new.container()),
+            (100, 0),
+            "a number is never reused"
+        );
+    }
+
+    // #1001: a purge that leaves few keys gives their room back, wherever they were.
+    #[test]
+    fn a_purge_gives_back_the_room_of_the_keys_it_drops() {
+        let mut index = OrderIndex::default();
+        let n = 100_000u64;
+        // Interleaved: every hundredth key outlives the purge, spread over every block.
+        for i in 0..n {
+            let survivor = i % 100 == 0;
+            let id = if survivor { n + i } else { i };
+            index.insert(key(i, id));
+        }
+        index.purge(n);
+        let left = index.key_count();
+        assert_eq!(left, 1_000);
+        assert!(
+            index.key_capacity() <= 4 * MAX_BLOCK,
+            "{} keys of room for {left} keys",
+            index.key_capacity()
+        );
+        let all = keys(&index.view(0));
+        assert_eq!(all.len(), left);
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+        // Mid-order inserts into full blocks never leave a block holding room for more than
+        // twice its keys.
+        let mut index = OrderIndex::default();
+        for i in 0..4 * MAX_BLOCK as u64 {
+            index.insert(key(i * 2, i));
+        }
+        for i in 0..4 * MAX_BLOCK as u64 {
+            index.insert(key(i * 2 + 1, i));
+        }
+        assert!(
+            index
+                .blocks
+                .iter()
+                .all(|b| b.keys.capacity() <= 2 * b.keys.len().max(MAX_BLOCK / 2))
+        );
     }
 }
