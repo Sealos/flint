@@ -13,14 +13,17 @@ use flint_core::external_secrets::{
     SecretStore,
 };
 use flint_core::handle::ReadPin;
-use flint_core::{ConnectionState, Event, SectionKind, ServerVersion};
+use flint_core::{ConnectionState, Event, SectionKind, ServerVersion, SyncState};
 use gpui_kit::TestAppContext;
+use gpui_kit::test::TestAppContextExt as _;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::super::external_secrets::{Input, Loaded, OpenScope, Refused, ScreenModel};
+use super::super::nav::EXTERNAL_SECRETS_ID;
 use super::super::support_tests::{
-    CURRENT_GENERATION, TestWorkspace, discovery, entry, open_workspace, section, standard_sections,
+    CURRENT_GENERATION, TestWorkspace, WAIT, discovery, entry, objects, open_workspace, section,
+    standard_sections,
 };
 use super::*;
 use core::prelude::v1::test;
@@ -600,6 +603,32 @@ async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestApp
     );
 }
 
+#[gpui_kit::test]
+async fn an_empty_member_counts_zero_only_for_the_kinds_it_listed(cx: &mut TestAppContext) {
+    let (window, view) = open_screen(cx, vec![readable("alpha", "https://alpha.example", None)]);
+    feed(
+        cx,
+        &view,
+        "alpha",
+        Inventory {
+            external_secrets: KindRead::Listed(Vec::new()),
+            cluster_external_secrets: KindRead::NotServed,
+            secret_stores: KindRead::NotServed,
+            cluster_secret_stores: KindRead::NotServed,
+            secrets: SecretPresence::default(),
+        },
+    );
+
+    assert_eq!(state(cx, &view).members[0].state, "empty");
+    for kind in EsKind::ALL {
+        let expected = (kind == EsKind::ExternalSecret).then_some("External Secrets: 0");
+        assert_eq!(
+            label(cx, window, ("external-secrets-set-count", kind as usize)).as_deref(),
+            expected
+        );
+    }
+}
+
 // covers UP-129: a member that is no longer readable loses its rows, and one that stays on
 // the same definition and server keeps what it read.
 #[gpui_kit::test]
@@ -774,23 +803,16 @@ async fn the_screen_opens_in_a_set_and_names_the_member_without_the_operator(
     let server = t
         .workspace
         .read_with(cx, |ws, _| ws.set_member_server_for_test("kind-alpha"));
-    let open = view
+    let row = view
         .read_with(cx, |view, cx| view.model_at(now(), cx))
-        .attention[0]
-        .row
-        .open
-        .clone();
+        .attention
+        .remove(0);
+    let open = row.row.open;
     assert_eq!(open.cluster.as_deref(), Some("kind-alpha"));
     assert_eq!(open.server, server);
 
-    // A row opens its object in the combined list of the kind, narrowed to it.
-    t.dispatch(
-        cx,
-        "workspace::OpenObject",
-        json!({"kind": open.kind, "namespace": open.namespace, "name": open.name,
-            "cluster": open.cluster, "server": open.server}),
-    )
-    .unwrap();
+    // one click opens the narrowed list before its rows arrive.
+    t.click(cx, row.id);
     assert!(
         screen(cx, &t).is_none(),
         "the list takes the screen's place"
@@ -803,6 +825,39 @@ async fn the_screen_opens_in_a_set_and_names_the_member_without_the_operator(
         label.as_deref().is_some_and(|l| l.contains("kind-alpha")),
         "{label:?}"
     );
+    assert!(t.detail(cx).is_none());
+
+    let namespace = open.namespace.as_deref().unwrap();
+    let snapshot = objects(
+        EsKind::ExternalSecret.id(),
+        &[(namespace, &open.name, 0)],
+        SyncState::Synced,
+        1,
+    );
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.feed_set_rows_for_test(vec![snapshot], window, cx)
+        })
+    })
+    .unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).detail_view().is_some()
+    })
+    .await;
+    t.workspace.read_with(cx, |ws, cx| {
+        let list = ws.set_list_for_test().unwrap();
+        let selected = list.read(cx).selected_object().unwrap();
+        assert_eq!(selected.cluster, "kind-alpha");
+        assert_eq!(selected.namespace.as_deref(), Some(namespace));
+        assert_eq!(selected.name, open.name);
+        let detail = ws.detail_view().unwrap();
+        let detail = detail.read(cx);
+        assert_eq!(detail.object().cluster, selected.cluster);
+        assert_eq!(detail.object().namespace, selected.namespace);
+        assert_eq!(detail.object().name, selected.name);
+        assert_eq!(detail.row_server(), server.as_deref());
+    });
 }
 
 // covers UP-129: the screen follows each member's connection and discovery.
@@ -859,6 +914,42 @@ async fn show_list_returns_to_the_combined_list(cx: &mut TestAppContext) {
         .unwrap();
     assert!(screen(cx, &t).is_none());
     assert!(t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()));
+}
+
+#[gpui_kit::test]
+async fn refreshing_set_kinds_keeps_external_secrets_selected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
+    let selected = |cx: &mut TestAppContext| {
+        nav.read_with(cx, |nav, _| {
+            nav.view_state()
+                .unwrap()
+                .sections
+                .into_iter()
+                .flat_map(|section| section.entries)
+                .find(|entry| entry.selected)
+                .map(|entry| entry.kind)
+        })
+    };
+    assert_eq!(selected(cx).as_deref(), Some(EXTERNAL_SECRETS_ID));
+
+    t.workspace
+        .update(cx, |ws, cx| ws.refresh_set_kinds_for_test(cx));
+    assert!(screen(cx, &t).is_some());
+    assert_eq!(selected(cx).as_deref(), Some(EXTERNAL_SECRETS_ID));
+
+    t.click(cx, "nav-pods");
+    assert!(screen(cx, &t).is_none());
+    assert_eq!(selected(cx).as_deref(), Some("pods"));
+
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    t.click(cx, "nav-deployments.apps");
+    assert!(screen(cx, &t).is_none());
+    assert_eq!(selected(cx).as_deref(), Some("deployments.apps"));
 }
 
 // covers UP-129: a member the refresh finds changed is not read any more.

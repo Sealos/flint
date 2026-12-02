@@ -7,6 +7,8 @@
 //! The workspace opens it with [`CombinedResourceList::new`] and a [`CombinedSource`], then calls
 //! [`CombinedResourceList::set_source`] for each update.
 
+// module-tests: list_combined_tests.rs
+
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -116,6 +118,14 @@ pub struct CombinedObject {
     pub uid: Box<str>,
 }
 
+/// An object to select, with its uid if already known.
+pub(in crate::ui) struct ObjectIdentity {
+    pub cluster: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub uid: Option<String>,
+}
+
 /// A selection as it stood, to put back.
 struct CombinedSelectionBefore {
     selected: Option<CombinedRowId>,
@@ -185,6 +195,7 @@ pub struct CombinedResourceList {
     view_ready: bool,
     /// Down in the filter while rows were computing: select the first row once they land.
     select_first_in: Option<AnyWindowHandle>,
+    pending_object: Option<(ObjectIdentity, AnyWindowHandle)>,
     /// The widths of the newest list and namespace scope.
     measured: Option<MeasuredWidths>,
     computing: bool,
@@ -268,6 +279,7 @@ impl CombinedResourceList {
             selection_before: None,
             view_ready: false,
             select_first_in: None,
+            pending_object: None,
             measured: None,
             computing: false,
             dirty: false,
@@ -388,6 +400,7 @@ impl CombinedResourceList {
 
     /// Clears the selection, as Esc does.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.pending_object = None;
         let before = self.selection_now();
         self.selected_line = None;
         self.selected_seen = None;
@@ -395,6 +408,46 @@ impl CombinedResourceList {
             self.selection_before = Some(before);
             cx.emit(CombinedListEvent::Selected(None));
             cx.notify();
+        }
+    }
+
+    /// Selects the object when a view containing it is installed.
+    pub(in crate::ui) fn select_object(
+        &mut self,
+        identity: ObjectIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_first_in = None;
+        self.pending_object = Some((identity, window.window_handle()));
+        if self.view_ready && !self.computing {
+            self.select_pending_object(window, cx);
+        }
+    }
+
+    fn select_pending_object(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, _)) = &self.pending_object else {
+            return;
+        };
+        let list = &self.shown.list;
+        let line = if let Some(uid) = &target.uid {
+            let id = CombinedRowId {
+                cluster: target.cluster.as_str().into(),
+                uid: uid.as_str().into(),
+            };
+            model::line_of(list, &self.view, &id)
+        } else {
+            (0..self.view.line_count()).find(|&line| {
+                matches!(self.view.line(line), Some(CombinedLine::Row(at))
+                if list.members()[at.member()].cluster() == target.cluster
+                    && list.row_info(at).is_some_and(|row| {
+                        row.namespace == target.namespace.as_deref() && row.name == target.name
+                    }))
+            })
+        };
+        if let Some(line) = line {
+            self.pending_object = None;
+            self.select_line(line, window, cx);
         }
     }
 
@@ -543,6 +596,7 @@ impl CombinedResourceList {
 
     /// Ends a dashboard's narrowing and restores what it suspended. Whether there was one.
     fn end_objects(&mut self) -> bool {
+        self.pending_object = None;
         if self.query.objects.take().is_none() {
             return false;
         }
@@ -656,13 +710,15 @@ impl CombinedResourceList {
         });
         self._compute = cx.spawn(async move |this, cx| {
             let computed = job.await;
-            let select_first = this.update(cx, |list, cx| {
+            let select_in = this.update(cx, |list, cx| {
                 list.install_at(revision, computed, source, sort, restart, cx)
             });
-            if let Ok(Some(window)) = select_first {
+            if let Ok(Some(window)) = select_in {
                 let _ = window.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |list, cx| {
-                        if list.focus.is_focused(window) {
+                        if list.pending_object.is_some() {
+                            list.select_pending_object(window, cx);
+                        } else if list.focus.is_focused(window) {
                             list.select_first_if_none(window, cx);
                         }
                     });
@@ -718,7 +774,7 @@ impl CombinedResourceList {
 
     /// Publishes a finished computation: the source, its view and the selection's line
     /// together, so a key never steps from a line of another view. Returns the window to
-    /// select the first row in, once no further computation is due.
+    /// complete a pending selection in, once no further computation is due.
     fn install(
         &mut self,
         computed: Computed,
@@ -769,7 +825,10 @@ impl CombinedResourceList {
         if self.computing {
             None
         } else {
-            self.select_first_in.take()
+            self.pending_object
+                .as_ref()
+                .map(|(_, window)| *window)
+                .or(self.select_first_in.take())
         }
     }
 
