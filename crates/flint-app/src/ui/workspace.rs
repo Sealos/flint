@@ -59,8 +59,9 @@ use super::registry::{
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
     LockCluster, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView,
     RenameCluster, RetryConnection, SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces,
-    ShowHelmReleases, ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster,
-    UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    ShowHelmReleases, ShowRowMenu, ShowSettingsSection, ToggleKeepWatching, ToggleNamespace,
+    TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -4852,6 +4853,10 @@ impl Render for Workspace {
                 let right_click = std::mem::take(&mut this.right_press);
                 this.menu_row_pending = false;
                 this.right_selected = right_click && this.detail.is_none();
+            }))
+            // A menu the keys open is no right-click's: the detail it showed keeps its room.
+            .capture_action(cx.listener(|this, _: &ShowRowMenu, _, _| {
+                this.right_selected = false;
             }))
             .capture_action(cx.listener(|this, _: &OpenObject, _, _| {
                 this.list_in_front = false;

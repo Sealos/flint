@@ -282,5 +282,15 @@ async fn a_set_rows_menu_does_not_reflow_the_list_under_it(cx: &mut TestAppConte
     t.press(cx, "escape");
     draw(cx, &t);
     assert!(menu_state(cx, &t).is_none(), "the menu closed");
-    assert_ne!(bounds(cx), before, "the detail takes its room");
+    let beside = bounds(cx);
+    assert_ne!(beside, before, "the detail takes its room");
+
+    // A menu the keys open keeps the detail's room: it is no right-click's.
+    t.press(cx, "shift-f10");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    draw(cx, &t);
+    assert_eq!(bounds(cx), beside, "the detail stays beside the list");
 }
