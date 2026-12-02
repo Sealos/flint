@@ -51,10 +51,16 @@ fn reads_pod_objects_and_versions_from_tables_and_plain_responses() {
 
 #[test]
 fn a_table_with_only_pod_metadata_does_not_claim_to_know_requests() {
-    let wire: Wire = serde_json::from_value(json!({
+    let parsed = serde_json::from_value::<Wire>(json!({
         "kind": "Table",
         "rows": [{"object": {"kind": "PartialObjectMetadata", "metadata": {"namespace": "dev", "uid": "pod"}}}]
-    })).unwrap();
+    }));
+    assert!(parsed.is_err());
+    let wire: Wire = serde_json::from_value(json!({
+        "kind": "Table",
+        "rows": [{"object": {"metadata": {"namespace": "dev", "uid": "pod"}}}]
+    }))
+    .unwrap();
     let mut tally = Tally::default();
     assert!(tally.apply(wire.pods().unwrap().remove(0), false).is_err());
     assert!(tally.totals().is_empty());
