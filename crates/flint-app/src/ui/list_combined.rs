@@ -48,8 +48,8 @@ use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, RowPress, limited_text, list_tooltip, long_press_area,
-    notice, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
+    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, long_press_area, notice,
+    ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
     tabular_figures, unlisted_text,
 };
 
@@ -333,6 +333,11 @@ impl CombinedResourceList {
                 .selected
                 .as_ref()
                 .is_some_and(|id| self.is_listed_row(id))
+    }
+
+    /// Whether a row's context menu is open on this list.
+    pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
+        self.row_menus.is_open()
     }
 
     /// The row the open menu is on, by its cluster and uid.
@@ -1174,7 +1179,24 @@ impl CombinedResourceList {
                 cluster: member.cluster().into(),
                 uid: info.uid.into(),
             };
-            let press = row_press(id, self.focus.clone(), list_entity.clone());
+            let select = registry::on_click_in::<(), _>(
+                self.focus.clone(),
+                SelectCombinedRow {
+                    cluster: id.cluster.to_string(),
+                    uid: id.uid.to_string(),
+                },
+            );
+            let menu_list = list_entity.clone();
+            let press = row_menu::row_press(
+                move |event, window, cx| {
+                    // Before the selection, so the workspace knows the row is pressed for its menu
+                    // when the selection reaches it.
+                    let _ = menu_list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
+                    select(event, window, cx);
+                },
+                id,
+                list_entity.clone(),
+            );
             let on_right = press.clone();
             long_press = Some(press);
             // not-an-action: opens the menu; `row_press` selects through the registry.
@@ -1701,31 +1723,6 @@ pub(in super::super) fn row_id(cluster: &str, uid: &str) -> String {
 /// A header's element id, by column key, so two columns of one header stay apart.
 fn header_id(key: &ColumnKey) -> String {
     format!("sort-{}-{}", key.key, key.occurrence)
-}
-
-/// What pressing a set's row for its menu does: selects the row, by its cluster and uid, then
-/// opens the menu on it.
-fn row_press(
-    id: CombinedRowId,
-    focus: FocusHandle,
-    list: WeakEntity<CombinedResourceList>,
-) -> RowPress {
-    let select = registry::on_click_in::<(), _>(
-        focus,
-        SelectCombinedRow {
-            cluster: id.cluster.to_string(),
-            uid: id.uid.to_string(),
-        },
-    );
-    std::rc::Rc::new(move |position, window, cx| {
-        // Before the selection, so the workspace knows the row is pressed for its menu when the
-        // selection reaches it.
-        let _ = list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
-        select(&(), window, cx);
-        let _ = list.update(cx, |list, cx| {
-            row_menu::show_row_menu(list, id.clone(), position, window, cx)
-        });
-    })
 }
 
 impl RowMenuHost for CombinedResourceList {
