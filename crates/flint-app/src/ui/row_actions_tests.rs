@@ -2184,8 +2184,10 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
     press(cx, &t, "escape");
 
     // A failed list: Shell stays enabled, and the keys run it.
+    // (The relists so far came from the timer, so the delay is still backed off: 8 s.)
     change_web(cx, &t, "5").await;
-    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    cx.executor()
+        .advance_clock(crate::ui::detail::RELIST_DELAY * 4);
     draw(cx, &t);
     pods.answer(cx, &t, Err("the server is busy".into()));
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
