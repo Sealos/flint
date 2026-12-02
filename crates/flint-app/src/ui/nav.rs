@@ -19,6 +19,7 @@ use flint_core::{
     SyncState, UseTracker,
 };
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
@@ -204,6 +205,17 @@ pub struct NavPanel {
 impl EventEmitter<NavEvent> for NavPanel {}
 
 impl NavPanel {
+    /// The list's scrollbar, to fill a column beside the panel.
+    pub fn scrollbar(&self) -> impl IntoElement {
+        div().absolute().inset_0().child(
+            Scrollbar::vertical(&self.scroll)
+                .id("nav-scrollbar")
+                .mode(ScrollbarMode::Hover)
+                // Over its own column, not over the list the handle belongs to.
+                .viewport_from_layout(),
+        )
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         NavPanel {
             focus: cx.focus_handle(),

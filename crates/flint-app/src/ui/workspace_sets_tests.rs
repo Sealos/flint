@@ -2058,7 +2058,13 @@ async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppCo
     t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
         .await;
     // The results are the newest dialog; closing them must leave none, once any exit animation
-    // has ended: a plan left underneath would stay.
+    // has ended: a plan left underneath would stay. The closing plan's own "ok" can still be
+    // drawn for a frame, so click once the results' is the only one.
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+    })
+    .await;
     t.click(cx, "ok");
     cx.wait_for(t.window, WAIT, |window, cx| {
         window.render_frame(cx);

@@ -4,7 +4,7 @@
 //! carrying the buffer.
 
 use flint_core::logs::{FailedHop, LogLines};
-use flint_core::{LogState, PodSetStatus, Severity};
+use flint_core::{LogOrder, LogState, PodSetStatus, Severity};
 use gpui_kit::*;
 
 use super::super::log_model;
@@ -28,6 +28,7 @@ impl LogView {
             following: self.list.is_following_tail(),
             timestamps: self.timestamps,
             sources: self.format().source,
+            grouped: self.log_order() == LogOrder::Grouped,
             wrap: self.wrap,
             search: SearchState {
                 query: self.query.text.clone(),
@@ -45,12 +46,17 @@ impl LogView {
                 // A catch-up on the core's threads too: the rows shown are not up to date.
                 filtering: self.filtering || self.catching_up,
             },
-            selection: self.selection.map(|s| SelectionState {
-                first: s.start(),
-                last: s.end(),
-                // As the hint counts them: the selected lines still shown.
-                // The rows shown, in a filtered tab: what copy and save would write.
-                lines: self.selected_rows(),
+            selection: self.selection.map(|s| {
+                let (first, last) = s
+                    .first_last(&self.snapshot.lines)
+                    .unwrap_or((s.start(), s.end()));
+                SelectionState {
+                    first,
+                    last,
+                    // As the hint counts them: the selected lines still shown.
+                    // The rows shown, in a filtered tab: what copy and save would write.
+                    lines: self.selected_rows(),
+                }
             }),
             streams: self.snapshot.pods.as_deref().map(stream_counts),
             // The newest lines drawn: the newest rows while filtered.
@@ -59,11 +65,9 @@ impl LogView {
                 Some(rows) => rows
                     .iter()
                     .skip(rows.len().saturating_sub(LogTabState::LINE_LIMIT))
-                    .filter_map(|id| {
-                        self.snapshot
-                            .lines
-                            .get(*id)
-                            .map(|line| line_state(*id, line))
+                    .filter_map(|key| {
+                        let id = key.id();
+                        self.snapshot.lines.get(id).map(|line| line_state(id, line))
                     })
                     .collect(),
             },
@@ -187,11 +191,12 @@ pub fn stream_counts(status: &PodSetStatus) -> StreamCounts {
     }
 }
 
-/// The newest `limit` lines of `lines`, oldest first.
+/// The newest `limit` lines of `lines` as they are shown, first shown first: read by position,
+/// so `state` never walks the whole buffer (up to 100,000 lines) on every poll.
 pub fn last_lines(lines: &LogLines, limit: usize) -> Vec<LogLineState> {
-    let ids = tail_ids(lines, limit);
+    let end = lines.len();
     lines
-        .range(ids.start, ids.end)
+        .shown(end.saturating_sub(limit), end)
         .map(|(id, line)| line_state(id, line))
         .collect()
 }
@@ -203,13 +208,6 @@ fn line_state(id: u64, line: &flint_core::LogLine) -> LogLineState {
         severity: severity_word(line.severity),
         source: line.source.as_ref().map(|s| s.label().to_owned()),
     }
-}
-
-/// The ids of the newest `limit` lines of `lines`: a range read line by line, so `state` never
-/// walks the whole buffer (up to 100,000 lines) on every poll.
-pub fn tail_ids(lines: &LogLines, limit: usize) -> std::ops::Range<u64> {
-    let end = lines.end_id();
-    end.saturating_sub(limit as u64).max(lines.first_id())..end
 }
 
 fn severity_word(severity: Severity) -> &'static str {
@@ -337,14 +335,14 @@ mod tests {
         }
         let lines = buffer.view();
         assert!(lines.first_id() > 0, "older lines were evicted");
-        assert_eq!(super::tail_ids(&lines, 50), 200..250);
+        let last = last_lines(&lines, 50);
+        assert_eq!(last.len(), 50);
         assert_eq!(
-            super::tail_ids(&lines, 1000),
-            lines.first_id()..250,
+            last_lines(&lines, 1000).len(),
+            100,
             "never before the oldest line"
         );
-        assert_eq!(super::tail_ids(&LogBuffer::new(4).view(), 50), 0..0);
-        let last = last_lines(&lines, 50);
+        assert!(last_lines(&LogBuffer::new(4).view(), 50).is_empty());
         assert_eq!((last[0].id, last[49].id), (200, 249));
         assert_eq!(last[49].text, "line 249");
     }

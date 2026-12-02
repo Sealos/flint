@@ -708,7 +708,12 @@ impl ClusterManager {
                 continue;
             }
             let kept = self.keep_watching(&live.cluster);
-            let unneeded = !kept && (switched || live.kept || self.left_its_set(live));
+            // A forward that was kept ends with keep watching, not while a cluster still kept
+            // (the session's choice, #962) waits for its background sign-in: its own connection
+            // goes on until a switch away.
+            let still_kept = self.kept_by_choice(&live.cluster);
+            let unneeded =
+                !kept && (switched || (live.kept && !still_kept) || self.left_its_set(live));
             if let Some(revision) = live.rebinding {
                 // Its old connection is gone, so it asks no gate until it is bound again. Keep
                 // watching paused until the files under the new setting settle may still resume.

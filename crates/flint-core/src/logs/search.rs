@@ -19,6 +19,7 @@ use regex::Regex;
 
 use super::buffer::LogLines;
 use super::line::{LineId, LogLine};
+use super::order::{LineKey, LogOrder, merge_keys};
 use super::pattern::{self, LineRanges, PatternError, ScanCancel};
 
 /// What to look for: a plain substring of a line's text (timestamps are not searched), or a
@@ -295,10 +296,16 @@ impl FoldedPattern {
 pub struct LogSearch {
     query: SearchQuery,
     matcher: SearchMatcher,
-    /// Matching line ids, ascending.
-    matches: VecDeque<LineId>,
+    /// Matching lines, in the order shown ([`LogLines::order`]).
+    matches: VecDeque<LineKey>,
+    /// The order `matches` is in.
+    order: LogOrder,
     /// Lines below this id have been scanned.
     scanned_to: LineId,
+    /// Lines below this id were dropped from `matches`.
+    evicted_to: LineId,
+    /// Counts the changes to `matches`.
+    revision: u64,
     /// Ends the next scan early; each scan replaces it (see [`ScanCancel`]).
     cancel: ScanCancel,
 }
@@ -308,9 +315,7 @@ impl LogSearch {
         LogSearch {
             matcher: query.matcher(),
             query,
-            matches: VecDeque::new(),
-            scanned_to: 0,
-            cancel: ScanCancel::default(),
+            ..LogSearch::default()
         }
     }
 
@@ -326,55 +331,109 @@ impl LogSearch {
     }
 
     /// Catches up with `lines`: drops matches that were evicted and scans lines not seen yet.
-    /// Pass snapshots of one session only, in order.
+    /// Pass snapshots of one session only, in order. A new match takes its place in the order
+    /// `lines` shows, which may be before older matches (a late line in a merged timeline).
+    /// Snapshots shown in another order than the last one start the search over.
     pub fn update(&mut self, lines: &LogLines) {
+        if lines.order() != self.order {
+            self.matches.clear();
+            self.scanned_to = 0;
+            self.evicted_to = 0;
+            self.order = lines.order();
+            self.revision += 1;
+        }
         let first = lines.first_id();
-        let drop = self.matches.partition_point(|id| *id < first);
-        self.matches.drain(..drop);
+        self.evict(first);
         let from = self.scanned_to.max(first);
         let mut reached = lines.end_id();
         let cancel = std::mem::take(&mut self.cancel);
         if !self.query.text.is_empty() {
+            let mut found = Vec::new();
             for (id, line) in lines.range(from, lines.end_id()) {
                 if cancel.claim() {
                     reached = id;
                     break;
                 }
                 if self.matcher.matches_line(line) {
-                    self.matches.push_back(id);
+                    found.push(lines.key_of(id, line));
                 }
             }
+            if !found.is_empty() {
+                self.revision += 1;
+            }
+            merge_keys(&mut self.matches, &mut found);
         }
         self.scanned_to = self.scanned_to.max(reached);
+    }
+
+    /// Forgets the matches of lines before `first`.
+    fn evict(&mut self, first: LineId) {
+        if first <= self.evicted_to {
+            return;
+        }
+        self.evicted_to = first;
+        let before = self.matches.len();
+        if self.order == LogOrder::Arrival {
+            let drop = self.matches.partition_point(|key| key.id() < first);
+            self.matches.drain(..drop);
+        } else {
+            self.matches.retain(|key| key.id() >= first);
+        }
+        if self.matches.len() != before {
+            self.revision += 1;
+        }
+    }
+
+    /// Changes whenever the matches do: a front end that keeps something found from them can
+    /// tell it is out of date.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// How many lines of `lines` the next [`LogSearch::update`] would scan: a front end that
     /// put off scanning (for a hidden tab) can tell a short catch-up from a long one.
     pub fn pending(&self, lines: &LogLines) -> u64 {
-        lines
-            .end_id()
-            .saturating_sub(self.scanned_to.max(lines.first_id()))
+        let scanned = if lines.order() == self.order {
+            self.scanned_to
+        } else {
+            0
+        };
+        lines.end_id().saturating_sub(scanned.max(lines.first_id()))
+    }
+
+    /// Whether `key` is in `lines` at all.
+    fn present(key: LineKey, lines: &LogLines) -> bool {
+        (lines.first_id()..lines.end_id()).contains(&key.id())
     }
 
     /// Whether a match found so far is still in `lines`: what an action's guard asks between two
     /// updates. It tests no line, so polling it costs nothing however far behind the search is;
     /// [`LogSearch::update`] tests the rest, and [`LogSearch::pending`] says how many are left.
     pub fn has_match_in(&self, lines: &LogLines) -> bool {
-        let (first, end) = (lines.first_id(), lines.end_id());
-        let present = self.matches.partition_point(|id| *id < first);
-        self.matches.get(present).is_some_and(|id| *id < end)
+        if self.order == LogOrder::Arrival {
+            let (first, end) = (lines.first_id(), lines.end_id());
+            let present = self.matches.partition_point(|key| key.id() < first);
+            return self.matches.get(present).is_some_and(|key| key.id() < end);
+        }
+        self.matches.iter().any(|key| Self::present(*key, lines))
     }
 
     /// How many matches found so far are still in `lines`, as [`LogSearch::has_match_in`] sees
     /// them: a lower bound until the next update.
     pub fn count_in(&self, lines: &LogLines) -> usize {
-        let first = lines.first_id();
-        let present = self.matches.partition_point(|id| *id < first);
-        self.matches.len() - present
+        if self.order == LogOrder::Arrival {
+            let first = lines.first_id();
+            let present = self.matches.partition_point(|key| key.id() < first);
+            return self.matches.len() - present;
+        }
+        self.matches
+            .iter()
+            .filter(|key| Self::present(**key, lines))
+            .count()
     }
 
-    /// Matching line ids, oldest first.
-    pub fn matches(&self) -> &VecDeque<LineId> {
+    /// The matching lines, first shown first.
+    pub fn matches(&self) -> &VecDeque<LineKey> {
         &self.matches
     }
 
@@ -382,30 +441,36 @@ impl LogSearch {
         self.matches.len()
     }
 
-    pub fn is_match(&self, id: LineId) -> bool {
-        self.matches.binary_search(&id).is_ok()
+    pub fn is_match(&self, key: LineKey) -> bool {
+        self.matches.binary_search(&key).is_ok()
     }
 
-    /// The first match after `id` (or the first match at all, for `None`), for "next".
-    pub fn next_after(&self, id: Option<LineId>) -> Option<LineId> {
-        match id {
-            None => self.matches.front().copied(),
-            Some(id) => {
-                let at = self.matches.partition_point(|m| *m <= id);
-                self.matches.get(at).copied()
-            }
-        }
+    /// Where `id` stands among the lines of `lines`, for the matches before or after it. A line
+    /// that was evicted stands before all of them, one that has not arrived yet after all.
+    fn bound(id: LineId, lines: &LogLines) -> Result<LineKey, bool> {
+        lines.key(id).ok_or(id < lines.first_id())
     }
 
-    /// The last match before `id` (or the last match at all, for `None`), for "previous".
-    pub fn prev_before(&self, id: Option<LineId>) -> Option<LineId> {
-        match id {
-            None => self.matches.back().copied(),
-            Some(id) => {
-                let at = self.matches.partition_point(|m| *m < id);
-                at.checked_sub(1).and_then(|i| self.matches.get(i).copied())
-            }
-        }
+    /// The first match after line `id` (or the first match at all, for `None`), for "next".
+    pub fn next_after(&self, lines: &LogLines, id: Option<LineId>) -> Option<LineId> {
+        let at = match id.map(|id| Self::bound(id, lines)) {
+            None | Some(Err(true)) => 0,
+            Some(Err(false)) => self.matches.len(),
+            Some(Ok(key)) => self.matches.partition_point(|m| *m <= key),
+        };
+        self.matches.get(at).map(|key| key.id())
+    }
+
+    /// The last match before line `id` (or the last match at all, for `None`), for "previous".
+    pub fn prev_before(&self, lines: &LogLines, id: Option<LineId>) -> Option<LineId> {
+        let at = match id.map(|id| Self::bound(id, lines)) {
+            None | Some(Err(false)) => self.matches.len(),
+            Some(Err(true)) => 0,
+            Some(Ok(key)) => self.matches.partition_point(|m| *m < key),
+        };
+        at.checked_sub(1)
+            .and_then(|i| self.matches.get(i))
+            .map(|key| key.id())
     }
 }
 
@@ -437,18 +502,24 @@ mod tests {
         search.update(&buffer.view());
         assert_eq!(search.matches(), &[2, 3, 5]);
         assert_eq!(search.count(), 3);
-        assert!(search.is_match(3) && !search.is_match(4));
+        assert!(search.is_match(LineKey::arrival(3)) && !search.is_match(LineKey::arrival(4)));
 
         // Updating with the same snapshot again changes nothing.
         search.update(&buffer.view());
         assert_eq!(search.count(), 3);
 
-        assert_eq!(search.next_after(None), Some(2));
-        assert_eq!(search.next_after(Some(2)), Some(3));
-        assert_eq!(search.next_after(Some(5)), None);
-        assert_eq!(search.prev_before(None), Some(5));
-        assert_eq!(search.prev_before(Some(3)), Some(2));
-        assert_eq!(search.prev_before(Some(2)), None);
+        let lines = buffer.view();
+        assert_eq!(search.next_after(&lines, None), Some(2));
+        assert_eq!(search.next_after(&lines, Some(2)), Some(3));
+        assert_eq!(search.next_after(&lines, Some(5)), None);
+        assert_eq!(search.prev_before(&lines, None), Some(5));
+        assert_eq!(search.prev_before(&lines, Some(3)), Some(2));
+        assert_eq!(search.prev_before(&lines, Some(2)), None);
+        // A line that was evicted stands before every match, one not read yet after them.
+        assert_eq!(search.next_after(&lines, Some(0)), Some(2));
+        assert_eq!(search.prev_before(&lines, Some(0)), None);
+        assert_eq!(search.next_after(&lines, Some(99)), None);
+        assert_eq!(search.prev_before(&lines, Some(99)), Some(5));
     }
 
     #[test]
