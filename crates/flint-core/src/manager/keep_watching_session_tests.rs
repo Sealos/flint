@@ -5,9 +5,10 @@
 use std::path::Path;
 
 use super::settings_tests::{off, on, save as save_settings};
-use super::tests::{allow, land_kept, set_manager, sync};
+use super::tests::{allow, land_kept, open_set, set_manager, sync};
 use crate::ServerVersion;
 use crate::auth_plugin::tests::FakePlugin;
+use crate::connection::member::MemberState;
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::handle::ConnectionState;
 use crate::keep_watching::{
@@ -17,13 +18,33 @@ use crate::keep_watching::{
 use crate::manager::ClusterManager;
 use crate::settings::{Settings, SettingsWrite};
 
-/// Turns `id` on for the session, over the definition it has now.
+/// Turns `id` on for the session, over the definition and route it has now.
 fn session_on(manager: &mut ClusterManager, id: &str) {
-    let definition = manager.keep_watching_views()[id]
-        .definition
-        .expect("a definition");
-    manager.set_session_keep_watching(id.to_owned(), SessionKeepWatching::On { definition });
+    let choice = on_choice(manager, id);
+    manager.set_session_keep_watching(id.to_owned(), choice);
     sync(manager);
+}
+
+/// On for the session, as `id`'s view shows it now.
+fn on_choice(manager: &ClusterManager, id: &str) -> SessionKeepWatching {
+    let view = &manager.keep_watching_views()[id];
+    SessionKeepWatching::On {
+        definition: view.definition.expect("a definition"),
+        route: view.grant_route.clone().expect("a route"),
+    }
+}
+
+/// Off for the session, as `id`'s view shows it now.
+fn off_choice(manager: &ClusterManager, id: &str) -> SessionKeepWatching {
+    SessionKeepWatching::Off {
+        route: manager.keep_watching_views()[id].grant_route.clone(),
+    }
+}
+
+/// Turns `id` off for the session, on the route it has now.
+fn session_off(manager: &mut ClusterManager, id: &str) {
+    let choice = off_choice(manager, id);
+    session(manager, id, choice);
 }
 
 fn session(manager: &mut ClusterManager, id: &str, choice: SessionKeepWatching) {
@@ -80,7 +101,7 @@ async fn off_for_the_session_wins_until_the_saved_choice_is_used_again() {
     save(&mut manager, "other", true).await;
     land_kept(&mut manager, "other").await;
 
-    session(&mut manager, "other", SessionKeepWatching::Off);
+    session_off(&mut manager, "other");
     assert_eq!(manager.keep_status("other"), KeepWatching::Off);
     assert!(!manager.keep.feeds.contains_key("other"), "its feed stops");
     assert!(
@@ -100,7 +121,7 @@ async fn saving_does_not_clear_the_session_choice() {
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
 
-    session(&mut manager, "other", SessionKeepWatching::Off);
+    session_off(&mut manager, "other");
     save(&mut manager, "other", true).await;
     assert!(manager.settings.watched_cluster("other").is_some());
     assert_eq!(manager.keep_status("other"), KeepWatching::Off);
@@ -207,7 +228,7 @@ async fn off_for_the_session_ends_consent_for_good() {
     allow(&mut manager).await;
     assert!(manager.keep.consents.contains_key("dev"));
 
-    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_off(&mut manager, "dev");
     assert!(!manager.keep.consents.contains_key("dev"));
     session(&mut manager, "dev", SessionKeepWatching::UseSaved);
     assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
@@ -313,7 +334,7 @@ async fn a_forward_ends_on_a_switch_without_keep_watching() {
         .unwrap();
     manager.unlocks.unlock("other", &route);
     let grant = manager.bound_forward_for_tests("other", 8080);
-    session(&mut manager, "other", SessionKeepWatching::Off);
+    session_off(&mut manager, "other");
 
     manager.active = Some("dev".to_owned());
     manager.sync_roles();
@@ -549,7 +570,7 @@ async fn using_the_saved_choice_again_keeps_the_cap() {
         manager.settings.watched_clusters.len(),
         MAX_WATCHED_CLUSTERS
     );
-    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_off(&mut manager, "dev");
     session_on(&mut manager, "other");
     assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
 
@@ -574,7 +595,7 @@ async fn a_saved_on_masked_by_a_session_off_does_not_count_toward_the_cap() {
     let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
     fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 1).await;
     session_on(&mut manager, "other");
-    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_off(&mut manager, "dev");
     assert_eq!(manager.kept_clusters().len(), MAX_WATCHED_CLUSTERS);
     assert_eq!(manager.keep_watching_views()["dev"].refusal, None);
 
@@ -627,7 +648,7 @@ async fn a_saved_approval_under_a_session_choice_is_saved() {
     assert!(manager.keep_watching_views()["dev"].saved);
 
     // For the session it is refused once the session's choice is gone.
-    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_off(&mut manager, "dev");
     session(&mut manager, "dev", SessionKeepWatching::UseSaved);
     let approval = dev_approval_for(&mut manager, ApprovalOrigin::Session);
     manager.approve_keep_watching(approval).await;
@@ -681,7 +702,7 @@ async fn no_consent_is_held_for_a_cluster_off_for_the_session() {
     let plugin = FakePlugin::new("exit 1\n");
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
-    session(&mut manager, "dev", SessionKeepWatching::Off);
+    session_off(&mut manager, "dev");
     let shown = manager.keep_watching_views()["dev"]
         .shown_sign_in
         .expect("a plugin definition");
@@ -932,4 +953,317 @@ async fn a_saved_off_keeps_a_session_clusters_foreground_forward() {
     manager.sync_roles();
     manager.sync_forwards();
     assert!(grant.ended.borrow().is_some(), "a switch away ends it");
+}
+
+/// Where `id`'s slot is.
+fn slot_of(manager: &ClusterManager, id: &str) -> usize {
+    manager
+        .clusters
+        .iter()
+        .position(|slot| slot.info.name == id)
+        .unwrap()
+}
+
+// A choice for the session sent before a proxy change and handled after it was asked on another
+// route: On and Off are both refused, and neither is set for the route seen when they run.
+#[tokio::test]
+async fn a_session_choice_sent_before_a_proxy_change_is_refused() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    let at = slot_of(&manager, "other");
+    let proxy = "http://proxy.example:3128";
+
+    let queued = on_choice(&manager, "other");
+    manager.clusters[at].info.proxy_url = Some(proxy.to_owned());
+    session(&mut manager, "other", queued);
+    assert_eq!(manager.keep_watching_views()["other"].session, None);
+    assert_eq!(manager.keep_status("other"), KeepWatching::Off);
+    assert!(!manager.keep.feeds.contains_key("other"), "nothing runs");
+
+    session_on(&mut manager, "other");
+    assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
+    assert_eq!(
+        manager.keep_watching_views()["other"].route,
+        manager.keep_watching_views()["other"].grant_route,
+        "asked again, it is on for the route it has now"
+    );
+
+    session(&mut manager, "other", SessionKeepWatching::UseSaved);
+    manager.clusters[at].info.proxy_url = None;
+    save(&mut manager, "other", true).await;
+    let queued = off_choice(&manager, "other");
+    manager.clusters[at].info.proxy_url = Some(proxy.to_owned());
+    session(&mut manager, "other", queued);
+    assert_eq!(
+        manager.keep_watching_views()["other"].session,
+        None,
+        "no Off is set for a route it was not asked on"
+    );
+    assert!(!manager.keep.consents.contains_key("other"));
+    assert!(!manager.keep.offers.contains_key("other"));
+}
+
+// A saved Off sent while a choice for the session is still queued leaves the port-forwards to
+// it: an On handled then keeps them as for a cluster kept watching, and one refused ends them.
+#[tokio::test]
+async fn a_saved_off_after_a_queued_session_on_keeps_its_forwards() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    manager.sync_forwards();
+    connect(&mut manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    save(&mut manager, "other", true).await;
+    let grant = manager.bound_forward_for_tests("other", 8080);
+    let forwards = manager.forward_signals();
+
+    // What the handle does: the session's On is sent, then the saved Off, before either is
+    // handled.
+    let queued = on_choice(&manager, "other");
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    assert!(
+        grant.ended.borrow().is_none(),
+        "decided once the On is handled"
+    );
+    session(&mut manager, "other", queued);
+    save(&mut manager, "other", false).await;
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept for the session");
+
+    session(&mut manager, "other", SessionKeepWatching::UseSaved);
+    manager.active = Some("other".to_owned());
+    manager.sync_roles();
+    save(&mut manager, "other", true).await;
+    let grant = manager.bound_forward_for_tests("other", 8081);
+    let SessionKeepWatching::On { definition, route } = on_choice(&manager, "other") else {
+        unreachable!()
+    };
+    let stale = SessionKeepWatching::On {
+        definition: definition.wrapping_add(1),
+        route,
+    };
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    assert!(grant.ended.borrow().is_none());
+    session(&mut manager, "other", stale);
+    assert_eq!(manager.keep_watching_views()["other"].session, None);
+    assert!(grant.ended.borrow().is_some(), "refused, it keeps nothing");
+}
+
+// covers UP-139: past the cap after a settings reload, an unselected set member whose sign-in
+// runs a command joins signed out: its keep-watching consent is not used.
+#[tokio::test]
+async fn a_set_member_past_the_cap_after_a_reload_uses_no_consent() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    fill(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 1).await;
+    session_on(&mut manager, "dev");
+    approve_dev(&mut manager).await;
+    assert!(
+        manager.member_consent("dev").is_some(),
+        "32nd, it has a slot"
+    );
+
+    SettingsWrite::write_all(config.path(), &[extra(0, true)]).unwrap();
+    manager.reload_settings().await;
+    sync(&mut manager);
+    assert!(manager.member_consent("dev").is_none());
+
+    open_set(&mut manager);
+    assert!(matches!(
+        manager.members["dev"].state(),
+        MemberState::SignInNeeded { .. }
+    ));
+    let slot = manager.cluster("dev").unwrap();
+    assert!(slot.connect_task.is_none(), "no connection is made");
+    assert!(!slot.access.unattended(), "none under the consent");
+}
+
+// covers UP-139: on for the session, a cluster whose kubeconfig file becomes unreadable keeps
+// its choice and shows paused for the session, as the sidebar badge says.
+#[tokio::test]
+async fn an_unreadable_file_pauses_a_session_watch() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    session_on(&mut manager, "other");
+    let path = manager.kubeconfig_paths[0].clone();
+    let original = std::fs::read_to_string(&path).unwrap();
+
+    std::fs::write(&path, "not: [valid").unwrap();
+    manager.reload_kubeconfig().await;
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(
+        (view.status, view.session),
+        (KeepWatching::Paused, Some(true))
+    );
+
+    std::fs::write(&path, original).unwrap();
+    manager.reload_kubeconfig().await;
+    sync(&mut manager);
+    assert_eq!(manager.keep_watching_views()["other"].session, Some(true));
+}
+
+// A saved Off from a Settings save, on a queue of its own, may be handled before a choice for
+// the session sent earlier: a kept forward waits for that choice instead of ending with the
+// saved Off, and goes on when it keeps the cluster watching.
+#[tokio::test]
+async fn a_saved_off_handled_before_a_queued_session_on_keeps_its_forwards() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    manager.sync_forwards();
+    connect(&mut manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    save(&mut manager, "other", true).await;
+    let grant = manager.bound_forward_for_tests("other", 8080);
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept by the saved choice");
+
+    let queued = on_choice(&manager, "other");
+    let forwards = manager.forward_signals();
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    save_settings(&mut manager, vec![off("other")])
+        .await
+        .unwrap();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "the queued choice decides");
+
+    session(&mut manager, "other", queued);
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept for the session");
+    assert_eq!(manager.keep_status("other"), KeepWatching::Watching);
+}
+
+// covers UP-139: a background sign-in offer ends once the route keep watching applies to
+// changes. Use Saved Setting over a saved entry that a settings reload moved to another route
+// refuses the late approval: no consent is held, and the saved entry is not written back.
+#[tokio::test]
+async fn a_late_approval_after_the_saved_route_moved_is_refused() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    save(&mut manager, "dev", true).await;
+    session_on(&mut manager, "dev");
+    let approval = dev_approval_for(&mut manager, ApprovalOrigin::Saved);
+
+    let proxied = dev_route_with(&mut manager, Some("http://proxy.example:3128"));
+    let definition = manager.cluster("dev").unwrap().fingerprint.unwrap();
+    let moved = SettingsWrite::KeepWatching {
+        context: "dev".into(),
+        on: Some(KeepWatchingOn {
+            server: proxied.clone(),
+            definition,
+            sign_in: None,
+        }),
+    };
+    SettingsWrite::write_all(config.path(), &[moved]).unwrap();
+    manager.reload_settings().await;
+    sync(&mut manager);
+    session(&mut manager, "dev", SessionKeepWatching::UseSaved);
+
+    manager.approve_keep_watching(approval).await;
+    sync(&mut manager);
+    assert!(!manager.keep.consents.contains_key("dev"), "not held");
+    assert!(manager.keep.grants.live().consents.is_empty());
+    assert_eq!(
+        on_disk(config.path())
+            .watched_cluster("dev")
+            .map(|entry| entry.server.clone()),
+        Some(proxied),
+        "the moved entry is not written back"
+    );
+}
+
+/// `other` selected and connected, saved on, with a port-forward bound: the forward's grant.
+async fn forwarded_other(manager: &mut ClusterManager) -> crate::port_forward::ForwardGrant {
+    manager.sync_forwards();
+    connect(manager, "other");
+    let route = manager
+        .cluster("other")
+        .unwrap()
+        .info
+        .grant_server()
+        .unwrap();
+    manager.unlocks.unlock("other", &route);
+    save(manager, "other", true).await;
+    manager.bound_forward_for_tests("other", 8080)
+}
+
+// A saved Off is decided by the choices for the session sent before it alone: a refused On
+// sent before it ends the forward, though a valid On sent after it is still queued.
+#[tokio::test]
+async fn a_saved_off_is_decided_by_the_choices_sent_before_it() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let grant = forwarded_other(&mut manager).await;
+    let forwards = manager.forward_signals();
+    let SessionKeepWatching::On { definition, route } = on_choice(&manager, "other") else {
+        unreachable!()
+    };
+    let stale = SessionKeepWatching::On {
+        definition: definition.wrapping_add(1),
+        route: route.clone(),
+    };
+    let valid = SessionKeepWatching::On { definition, route };
+
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    manager.kept_grants().session_sent("other");
+    assert!(grant.ended.borrow().is_none());
+    session(&mut manager, "other", stale);
+    assert!(
+        grant.ended.borrow().is_some(),
+        "no choice sent before the Off kept it watching"
+    );
+    session(&mut manager, "other", valid);
+    assert_eq!(manager.keep_watching_views()["other"].session, Some(true));
+}
+
+// A forward waiting for a choice for the session queued before a saved Off is not ended by a
+// switch away meanwhile, with the Off from a Settings save handled first: the choice decides.
+#[tokio::test]
+async fn a_switch_before_a_queued_session_on_leaves_the_forward_to_it() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let grant = forwarded_other(&mut manager).await;
+    let forwards = manager.forward_signals();
+    let queued = on_choice(&manager, "other");
+
+    manager.kept_grants().session_sent("other");
+    manager.kept_grants().saved_off(&forwards, "other");
+    save_settings(&mut manager, vec![off("other")])
+        .await
+        .unwrap();
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "the queued choice decides");
+
+    session(&mut manager, "other", queued);
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "kept for the session");
 }

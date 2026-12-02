@@ -286,16 +286,8 @@ impl ClustersModel {
     fn send(&mut self, command: Command) {
         self.last_error = None;
         // An Off drops the background sign-in click still awaiting its offer.
-        if let Command::RevokeBackgroundSignIn(cluster)
-        | Command::DisconnectCluster(cluster)
-        | Command::SetKeepWatching {
-            cluster,
-            definition: None,
-        }
-        | Command::SetSessionKeepWatching {
-            cluster,
-            choice: SessionKeepWatching::Off | SessionKeepWatching::UseSaved,
-        } = &command
+        if let Some(cluster) =
+            super::keep_watching::ends_sign_in_ask(&command, &self.keep_watching, &self.settings)
         {
             self.sign_in_asks.off(cluster);
         }

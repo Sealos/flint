@@ -55,6 +55,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         session: None,
         saved: false,
         route: None,
+        grant_route: None,
     }
 }
 

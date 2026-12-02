@@ -707,6 +707,7 @@ mod tests {
             session: None,
             saved: false,
             route: None,
+            grant_route: None,
         }
     }
 
