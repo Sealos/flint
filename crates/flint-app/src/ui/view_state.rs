@@ -55,6 +55,21 @@ pub struct AppState {
     /// How many presses asked the system to move or zoom the window (a press on the bare top
     /// rows does; one on a control must not).
     pub window_move_requests: usize,
+    /// Which side panes are collapsed and whether the dock covers the main area.
+    pub panes: PanesState,
+}
+
+/// The pane layout choices that hide something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PanesState {
+    /// The cluster sidebar shows only its status markers.
+    pub clusters_collapsed: bool,
+    /// The navigation pane is hidden.
+    pub navigation_collapsed: bool,
+    /// The dock fills the main column.
+    pub dock_maximized: bool,
+    /// The list and detail are not on screen because the dock covers them.
+    pub main_covered: bool,
 }
 
 /// The open dashboard of one cluster.

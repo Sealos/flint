@@ -84,6 +84,9 @@ pub const HEADER_HEIGHT: f32 = 32.;
 /// context name.
 const HEADER_ONE_ROW_MIN_WIDTH: f32 = 640.;
 
+/// Width of the cluster sidebar when it shows only status markers.
+const COLLAPSED_SIDEBAR_WIDTH: f32 = 36.;
+
 /// The panes the user can resize by dragging their edge, with default and limit widths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -92,7 +95,26 @@ enum Pane {
     Detail,
 }
 
+impl From<registry::PaneName> for Pane {
+    fn from(name: registry::PaneName) -> Self {
+        match name {
+            registry::PaneName::Clusters => Self::Clusters,
+            registry::PaneName::Navigation => Self::Navigation,
+            registry::PaneName::Detail => Self::Detail,
+        }
+    }
+}
+
 impl Pane {
+    /// The shown width of a collapsed pane, if it is collapsed.
+    fn collapsed_width(self, panes: &PaneWidths) -> Option<f32> {
+        match self {
+            Pane::Clusters if panes.clusters_collapsed => Some(COLLAPSED_SIDEBAR_WIDTH),
+            Pane::Navigation if panes.navigation_collapsed => Some(0.),
+            _ => None,
+        }
+    }
+
     fn default_width(self) -> f32 {
         match self {
             Pane::Clusters => 200.,
@@ -109,7 +131,11 @@ impl Pane {
         }
     }
 
-    fn get(self, panes: &PaneWidths) -> f32 {
+    /// The width before accounting for the available space in the window.
+    fn shown_width(self, panes: &PaneWidths) -> f32 {
+        if let Some(width) = self.collapsed_width(panes) {
+            return width;
+        }
         let saved = match self {
             Pane::Clusters => panes.clusters,
             Pane::Navigation => panes.navigation,
@@ -153,10 +179,7 @@ impl Render for DockDrag {
 /// The list keeps at least this much room when the detail pane is dragged wider.
 /// 360 px fits Name, Namespace and a status column of a pods list.
 const MIN_LIST_WIDTH: f32 = 360.;
-/// The pane widths shown in a window `window_width` wide: as saved, but when the window is too
-/// narrow for them and the list's [`MIN_LIST_WIDTH`], the detail pane gives way first (down to
-/// its minimum), then the navigation, then the cluster sidebar. Saved widths are untouched, so a
-/// wider window gets them back.
+/// The shown pane widths, including any collapsed panes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
     clusters: f32,
@@ -164,17 +187,19 @@ struct Layout {
     detail: f32,
 }
 
+/// Lays out the pane widths using the saved sizes and collapse flags. To leave the list its
+/// [`MIN_LIST_WIDTH`], the detail gives way first, then expanded navigation, then the expanded
+/// sidebar, each down to its minimum.
 fn layout(panes: &PaneWidths, window_width: f32, nav_shown: bool, detail_open: bool) -> Layout {
     let mut widths = Layout {
-        clusters: Pane::Clusters.get(panes),
-        // Hidden (no active cluster): it takes no room.
+        clusters: Pane::Clusters.shown_width(panes),
         navigation: if nav_shown {
-            Pane::Navigation.get(panes)
+            Pane::Navigation.shown_width(panes)
         } else {
             0.
         },
         detail: if detail_open {
-            Pane::Detail.get(panes)
+            Pane::Detail.shown_width(panes)
         } else {
             0.
         },
@@ -205,11 +230,17 @@ const MIN_SPLIT_LIST_WIDTH: f32 = MIN_LIST_WIDTH;
 
 /// Whether a window this wide is too narrow for the list and the detail side by side, with every
 /// side pane at its minimum.
-fn too_narrow_for_split(window_width: f32) -> bool {
-    let side_panes: f32 = [Pane::Clusters, Pane::Navigation, Pane::Detail]
-        .map(|pane| pane.limits().0)
-        .iter()
-        .sum();
+fn too_narrow_for_split(panes: &PaneWidths, window_width: f32, nav_shown: bool) -> bool {
+    let min_width = |pane: Pane| {
+        pane.collapsed_width(panes)
+            .unwrap_or_else(|| pane.limits().0)
+    };
+    let navigation = if nav_shown {
+        min_width(Pane::Navigation)
+    } else {
+        0.
+    };
+    let side_panes = min_width(Pane::Clusters) + navigation + min_width(Pane::Detail);
     window_width < side_panes + MIN_SPLIT_LIST_WIDTH
 }
 
@@ -224,7 +255,7 @@ enum MainPanes {
     ListAlone,
 }
 
-/// Pane widths are written to `state.toml` once a drag has paused this long.
+/// Pane changes are written to `state.toml` once they have paused this long.
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// How long pane changes pause before they are saved: [`PANE_SAVE_DELAY`], or the test harness's.
@@ -311,6 +342,8 @@ pub struct Workspace {
     pane_focus: Option<(WeakFocusHandle, MainPanes)>,
     /// The bottom dock. It does not change with the active cluster.
     dock: Entity<Dock>,
+    /// The visible dock fills the main column until restored or hidden.
+    dock_maximized: bool,
     /// The command palette (or the resource switcher), while it is open.
     palette: Option<(Entity<CommandPalette>, Subscription)>,
     /// Reads the objects in memory for the resource switcher.
@@ -343,7 +376,7 @@ pub struct Workspace {
     namespace_focus_after_dialog: PickerDialogFocus,
     /// The picker's list of namespaces, scrolled to keep the focused row in view.
     namespace_list_scroll: ScrollHandle,
-    /// Pane widths, as dragged.
+    /// Pane sizes and which side panes are collapsed.
     panes: PaneWidths,
     /// `FLINT_VIEW`, until it has been opened.
     startup_view: Option<StartupView>,
@@ -371,7 +404,7 @@ pub struct Workspace {
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
     saving: Option<Task<()>>,
-    /// Writes the pane widths once a drag pauses.
+    /// Writes the pane state once changes pause.
     _save_panes: Task<()>,
     /// Focused when nothing inside is, so keys and registered actions reach the workspace. It is
     /// tracked by an element nothing can click, so clicks elsewhere keep focus where it was.
@@ -421,7 +454,7 @@ impl Workspace {
                 this.persist(save, cx);
             }
         });
-        // Quitting right after a drag (or another change) still saves state.toml.
+        // Quitting right after a pane change still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
             let save = this.ui_state.set_panes(this.panes);
             let pending = this.saving.take();
@@ -497,7 +530,18 @@ impl Workspace {
         });
         let dock = cx.new(Dock::new);
         let on_dock = cx.subscribe_in(&dock, window, |this, _, event, window, cx| match event {
-            DockEvent::Blurred => this.recover_focus(window, cx),
+            DockEvent::VisibilityChanged {
+                visible,
+                lost_focus,
+            } => {
+                if !visible {
+                    this.dock_maximized = false;
+                }
+                if *lost_focus {
+                    this.recover_focus(window, cx);
+                }
+                cx.notify();
+            }
             DockEvent::Restart(id) => this.restart_tab(*id, window, cx),
         });
         let focus = cx.focus_handle();
@@ -539,6 +583,7 @@ impl Workspace {
             held_edit: None,
             pane_focus: None,
             dock,
+            dock_maximized: false,
             palette: None,
             _switcher: Task::ready(()),
             switcher_key: None,
@@ -666,6 +711,9 @@ impl Workspace {
     /// pane leaves the list [`MIN_LIST_WIDTH`]), and saves the widths once changes pause.
     /// Dragging and `SetPaneWidth` both end here.
     fn resize_pane(&mut self, pane: Pane, width: f32, window_width: f32, cx: &mut Context<Self>) {
+        if pane.collapsed_width(&self.panes).is_some() {
+            return;
+        }
         let shown = self.layout(window_width, cx);
         let width = match pane {
             Pane::Detail => {
@@ -685,7 +733,7 @@ impl Workspace {
         self.save_panes_later(cx);
     }
 
-    /// Saves the pane sizes once changes pause for [`PANE_SAVE_DELAY`].
+    /// Saves pane sizes and collapse state once changes pause for [`PANE_SAVE_DELAY`].
     fn save_panes_later(&mut self, cx: &mut Context<Self>) {
         let panes = self.panes;
         self._save_panes = cx.spawn(async move |this, cx| {
@@ -704,12 +752,19 @@ impl Workspace {
 
     /// The dock's height as shown in a window `window_height` tall.
     pub(in crate::ui) fn dock_height(&self, window_height: f32) -> f32 {
-        dock::dock_height(self.panes.dock, window_height, self.two_row_header)
+        if self.dock_maximized {
+            window_height
+        } else {
+            dock::dock_height(self.panes.dock, window_height, self.two_row_header)
+        }
     }
 
     /// Sets the dock's height within its limits and saves it once changes pause. Dragging its
     /// edge and `SetDockHeight` both end here.
     fn resize_dock(&mut self, height: f32, window_height: f32, cx: &mut Context<Self>) {
+        if self.dock_maximized {
+            return;
+        }
         let shown = self.dock_height(window_height);
         let height = dock::dock_height(
             Some(height.max(0.).round() as u32),
@@ -1684,6 +1739,8 @@ impl Workspace {
 
     /// Opens `entry`'s list at the user's asking, in front of any detail in a narrow window.
     fn open_kind(&mut self, entry: &NavEntry, window: &mut Window, cx: &mut Context<Self>) {
+        // A list asked for must be seen: it gives the main area back from a maximized dock.
+        self.dock_maximized = false;
         self.list_in_front = true;
         self.show_kind(entry, true, true, window, cx);
         cx.notify();
@@ -1968,8 +2025,20 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let model = self.model.read(cx);
-        let active = model.active.clone();
-        let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
+        let sidebar = v_flex()
+            .id("cluster-sidebar")
+            .key_context(registry::SIDEBAR)
+            .track_focus(&self.sidebar_focus);
+        let sidebar = Self::bind_sidebar_actions(OnView::new(sidebar, cx))
+            .into_element()
+            .w(px(widths.clusters))
+            .h_full()
+            .flex_none()
+            .relative()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_r_1()
+            .border_color(theme.sidebar_border);
 
         // Scrolls by itself, so the keyboard cursor can bring a cluster row into view
         // (`Workspace::move_sidebar_cursor`): its rows are its children.
@@ -1982,6 +2051,36 @@ impl Workspace {
             .gap_px()
             .px_1p5()
             .py_1();
+        let cursor = focused.then(|| self.sidebar_cursor(cx)).flatten();
+        let names = model.names();
+        let states = self.nav.read(cx).states();
+        if self.panes.clusters_collapsed {
+            let picking = self.sets.picking();
+            return sidebar
+                .when(traffic_lights > px(0.), |el| {
+                    el.child(pane_title("", traffic_lights, theme))
+                })
+                .child(
+                    list.when_some(model.settings_error.as_ref(), |list, error| {
+                        list.child(settings_error_marker(error, theme))
+                    })
+                    .children(model.clusters.iter().map(|cluster| {
+                        let name = &cluster.info.name;
+                        let active = model.active.as_ref() == Some(name);
+                        self.render_cluster_dot(
+                            name,
+                            names.with_real(name),
+                            Presence::of(&cluster.state, active, states),
+                            (active, cursor.as_ref() == Some(name)),
+                            picking.then(|| self.sets.is_picked(name)),
+                            theme,
+                        )
+                    })),
+                )
+                .children(self.render_show_navigation(true, theme, cx));
+        }
+
+        let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
         if let Some(error) = &model.settings_error {
             list = list.child(sidebar_error(
                 "settings-error",
@@ -2001,12 +2100,8 @@ impl Workspace {
         } else if model.clusters.is_empty() {
             list = list.child(empty_state(model, self.copied_path.as_deref(), theme));
         }
-        // The keyboard cursor shows only while the sidebar has focus.
-        let cursor = focused.then(|| self.sidebar_cursor(cx)).flatten();
-        let names = model.names();
-        let states = self.nav.read(cx).states();
         for cluster in &model.clusters {
-            let is_active = active.as_deref() == Some(cluster.info.name.as_str());
+            let is_active = model.active.as_ref() == Some(&cluster.info.name);
             let set_member = open_members
                 .as_deref()
                 .is_some_and(|members| members.contains(&cluster.info.name.as_str()));
@@ -2097,24 +2192,12 @@ impl Workspace {
             );
         }
 
-        let sidebar = v_flex()
-            .id("cluster-sidebar")
-            .key_context(registry::SIDEBAR)
-            .track_focus(&self.sidebar_focus);
-        Self::bind_sidebar_actions(OnView::new(sidebar, cx))
-            .into_element()
-            .w(px(widths.clusters))
-            .h_full()
-            .flex_none()
-            .relative()
-            .bg(theme.sidebar)
-            .text_color(theme.sidebar_foreground)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
+        sidebar
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("CLUSTERS", traffic_lights, theme))
             .child(self.render_home_entry(theme, cx))
             .child(list)
+            .children(self.render_show_navigation(false, theme, cx))
             .child(self.render_sets_panel(open_members.as_ref().map(Vec::len), theme, cx))
             .child(self.render_settings_entry(theme))
             .child(pane_handle(
@@ -2122,6 +2205,95 @@ impl Workspace {
                 Pane::Clusters,
                 HandleEdge::Trailing,
             ))
+    }
+
+    /// The cue that brings a collapsed navigation pane back, at the sidebar's foot: shown only
+    /// while a cluster or set is open and the pane is hidden. A strip button when the sidebar is
+    /// collapsed too, a text row otherwise.
+    fn render_show_navigation(
+        &self,
+        compact: bool,
+        theme: &Theme,
+        cx: &App,
+    ) -> Option<impl IntoElement> {
+        (self.panes.navigation_collapsed && self.nav_shown(cx)).then(|| {
+            let hint = "Show Navigation Pane";
+            div()
+                .id("show-navigation")
+                .aria_label(hint)
+                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                .tooltip_show_delay(SHOW_DELAY)
+                .flex_none()
+                .flex()
+                .items_center()
+                .when(compact, |el| el.justify_center().w_full())
+                .mx_1p5()
+                .px_1p5()
+                .py_1()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .hover(|el| el.bg(theme.list_hover))
+                .on_click(registry::on_click(registry::ToggleNavigation))
+                .child(if compact { "»" } else { "» Show navigation" })
+                .test_support()
+        })
+    }
+
+    /// A status marker and its click target in the collapsed sidebar. Its tooltip is the row's:
+    /// the name, server and state. While clusters are being chosen for a set, a click chooses
+    /// (`picked` is whether this one is), as on the full row.
+    fn render_cluster_dot(
+        &self,
+        name: &str,
+        label: String,
+        presence: Presence<'_>,
+        (active, ring): (bool, bool),
+        picked: Option<bool>,
+        theme: &Theme,
+    ) -> impl IntoElement {
+        let tip = (name.to_owned(), self.model.clone(), self.nav.clone());
+        let picking = picked.is_some();
+        div()
+            .id(SharedString::from(format!("collapsed-cluster-dot-{name}")))
+            .aria_label(label)
+            .tooltip(move |_, cx| cluster_tooltip(tip.0.clone(), &tip.1, &tip.2, cx))
+            .tooltip_show_delay(SHOW_DELAY)
+            .w_full()
+            .h_6()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(super::theme::cursor_ring(
+                theme,
+                ring || picked == Some(true),
+            ))
+            .when(active || picked == Some(true), |el| {
+                el.bg(theme.list_active)
+            })
+            .when(!active, |el| el.hover(|el| el.bg(theme.list_hover)))
+            .on_click({
+                let choose = registry::on_click(registry::TogglePickedCluster {
+                    cluster: name.to_owned(),
+                });
+                let select = registry::on_click(SelectCluster {
+                    cluster: name.to_owned(),
+                });
+                move |event: &ClickEvent, window, cx| {
+                    if sets::click_chooses(picking, event.modifiers(), cx) {
+                        choose(event, window, cx);
+                    } else {
+                        select(event, window, cx);
+                    }
+                }
+            })
+            .child(presence.marker(theme))
+            .test_support()
     }
 
     fn render_cluster_row(
@@ -2493,7 +2665,13 @@ impl Workspace {
         }
     }
 
-    fn render_nav_column(&self, width: f32, theme: &Theme, cx: &App) -> impl IntoElement {
+    fn render_nav_column(
+        &self,
+        width: f32,
+        traffic_lights: Pixels,
+        theme: &Theme,
+        cx: &App,
+    ) -> impl IntoElement {
         v_flex()
             .w(px(width))
             .h_full()
@@ -2504,7 +2682,7 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .pr(px(HANDLE_GUTTER))
-            .child(pane_title("RESOURCES", px(0.), theme))
+            .child(pane_title("RESOURCES", px(0.), theme).ml(traffic_lights))
             .child(
                 // The scrollbar has a column of its own: clear of the rows, and of the resize
                 // handle's band at the pane's edge.
@@ -2526,6 +2704,43 @@ impl Workspace {
                 Pane::Navigation,
                 HandleEdge::Trailing,
             ))
+    }
+
+    /// The dock and its resize handle, with room for window controls when maximized beneath them.
+    fn render_dock(
+        &self,
+        window_height: f32,
+        under_traffic_lights: bool,
+        theme: &Theme,
+    ) -> impl IntoElement {
+        div()
+            .id("dock-pane")
+            .w_full()
+            .relative()
+            // Maximized, it takes what the strips above it leave, so its bottom stays in the
+            // window; otherwise it has the height it was given.
+            .when(self.dock_maximized, |el| el.flex_1().min_h_0())
+            .when(!self.dock_maximized, |el| {
+                el.h(px(self.dock_height(window_height))).flex_none()
+            })
+            .child(self.dock.clone())
+            .when(self.dock_maximized && under_traffic_lights, |el| {
+                el.pt(px(HEADER_HEIGHT))
+            })
+            .when(!self.dock_maximized, |el| {
+                el.border_t_1()
+                    .border_color(theme.border)
+                    .pt(px(HANDLE_GUTTER))
+                    .child(
+                        resize_handle::<DockDrag, DockDrag>("dock-edge", Axis::Vertical)
+                            .inside(HandleEdge::Leading)
+                            .on_drag(DockDrag, |drag, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.new(|_| *drag)
+                            }),
+                    )
+            })
+            .test_support()
     }
 
     /// The main area's header: where you are (cluster, kind, namespaces, object), the namespace
@@ -3130,8 +3345,8 @@ impl Workspace {
 
     /// The detail pane's width: as dragged, but narrower when the window is, so the list keeps
     /// [`MIN_LIST_WIDTH`] (a remembered width from a wider window would squeeze it).
-    fn detail_width(&self, window_width: f32) -> f32 {
-        layout(&self.panes, window_width, true, true).detail
+    fn detail_width(&self, window_width: f32, cx: &App) -> f32 {
+        layout(&self.panes, window_width, self.nav_shown(cx), true).detail
     }
 
     /// The pane widths as shown now, with the panes that are showing. Only a split has a detail
@@ -3149,7 +3364,8 @@ impl Workspace {
     /// Whether the detail takes room beside the list: not while a right-click's menu is open
     /// on the list, which would reflow under it.
     fn detail_beside(&self, cx: &App) -> bool {
-        self.detail.is_some()
+        !self.dock_maximized
+            && self.detail.is_some()
             && self.main_panes(cx) == MainPanes::Split
             && !self.detail_hidden_by_menu(cx)
     }
@@ -3163,8 +3379,7 @@ impl Workspace {
                 .is_some_and(|l| l.read(cx).has_open_row_menu())
     }
 
-    /// Whether the navigation is on screen: for the active cluster, or for an open set, which
-    /// needs its kinds even with nothing active.
+    /// Whether the active cluster or open set provides a navigation pane, which can be collapsed.
     fn nav_shown(&self, cx: &App) -> bool {
         self.model.read(cx).active_cluster().is_some() || self.sets.is_open()
     }
@@ -3223,13 +3438,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.narrow = too_narrow_for_split(window_width);
+        self.narrow = too_narrow_for_split(&self.panes, window_width, self.nav_shown(cx));
         self.right_press = false;
         if self.detail.is_some() {
             self.menu_row_pending = false;
         }
         if !self.narrow || (self.detail.is_none() && !self.menu_row_pending) {
             self.list_in_front = false;
+        }
+        if self.dock_maximized {
+            return;
         }
         let (Some(list), Some(detail)) = (&self.list, &self.detail) else {
             return;
@@ -3381,7 +3599,7 @@ impl Workspace {
                     |el, detail| {
                         el.child(
                             div()
-                                .w(px(self.detail_width(window_width)))
+                                .w(px(self.detail_width(window_width, cx)))
                                 .h_full()
                                 .flex_none()
                                 .relative()
@@ -3473,9 +3691,6 @@ impl Workspace {
     }
 }
 
-/// A side pane's title. On macOS it is the top row, as tall as the main header, and moves the
-/// window. A pane under the traffic lights (`traffic_lights` above zero) leaves the row to them
-/// and shows no title.
 /// Whether `kind` (`plural` or `plural.group`) is in a group `discovery` could not vouch for, so
 /// its absence proves nothing.
 fn may_still_be_discovered(discovery: &flint_core::ClusterDiscovery, kind: &str) -> bool {
@@ -3483,7 +3698,9 @@ fn may_still_be_discovered(discovery: &flint_core::ClusterDiscovery, kind: &str)
     discovery.incomplete_groups.iter().any(|g| g == group)
 }
 
-fn pane_title(title: &'static str, traffic_lights: Pixels, theme: &Theme) -> impl IntoElement {
+/// A side pane's title. On macOS it matches the height of the main header and moves the window.
+/// The sidebar leaves the row for the traffic lights when they are visible.
+fn pane_title(title: &'static str, traffic_lights: Pixels, theme: &Theme) -> Div {
     let row = div()
         .px_3()
         .text_xs()
@@ -4028,6 +4245,33 @@ fn expose_dialog(context: &str, server: &str, previous: Option<&str>) -> DialogT
 
 /// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
 /// card and its tooltip: parse errors can quote the file, which may hold credentials.
+/// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
+/// message and summary in its tooltip and for assistive technology.
+fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
+    let message = "settings.toml is invalid. Until it is fixed, nothing is exposed to AI or trusted, and clusters on this machine are protected too.";
+    let summary = safe_error_summary(error);
+    let tip = format!("{message}\n{summary}");
+    div()
+        .id("settings-error")
+        .aria_label(message)
+        .aria_description(summary)
+        .w_full()
+        .h_6()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.danger)
+        .bg(theme.danger.opacity(0.1))
+        .text_color(theme.danger)
+        .child("!")
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .test_support()
+        .into_any_element()
+}
+
 fn sidebar_error(
     id: &'static str,
     message: &'static str,
@@ -4491,10 +4735,17 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
+        let panes = super::app_menus::PaneMenu {
+            clusters_collapsed: self.panes.clusters_collapsed,
+            navigation_collapsed: self.panes.navigation_collapsed,
+            dock_visible: self.dock.read(cx).is_visible(),
+            dock_maximized: self.dock_maximized,
+        };
         cx.defer(move |cx| {
             super::app_menus::update(cx, |inputs| {
                 inputs.cluster = cluster;
                 inputs.clusters = clusters;
+                inputs.panes = panes;
             })
         });
     }
@@ -4530,6 +4781,8 @@ impl Render for Workspace {
         );
         let widths = self.layout(window_width, cx);
         let traffic_lights = super::theme::traffic_light_inset(window);
+        let nav_inset = px((f32::from(traffic_lights) - widths.clusters).max(0.));
+        let main_under_traffic_lights = nav_inset > px(widths.navigation);
         h_flex()
             .id("workspace")
             .key_context(super::keymap::workspace_context(
@@ -4587,8 +4840,8 @@ impl Render for Workspace {
                 self.sidebar_focus.is_focused(window),
                 cx,
             ))
-            .when(self.nav_shown(cx), |el| {
-                el.child(self.render_nav_column(widths.navigation, theme, cx))
+            .when(widths.navigation > 0., |el| {
+                el.child(self.render_nav_column(widths.navigation, nav_inset, theme, cx))
             })
             .child(
                 // The main area over the dock, which spans it whichever cluster is active.
@@ -4597,23 +4850,32 @@ impl Render for Workspace {
                     .min_w_0()
                     .h_full()
                     .relative()
-                    // With no cluster there is no header, and the window still needs a top to
-                    // drag it by.
-                    .when(strip_shown, |el| {
+                    // Reserve the title row where the side panes leave window controls over
+                    // the main area. Views without a header also need a strip to drag by.
+                    .when(
+                        main_under_traffic_lights || (strip_shown && !self.dock_maximized),
+                        |el| {
+                            el.child(
+                                super::theme::moves_window(div())
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w_full()
+                                    .h(px(HEADER_HEIGHT)),
+                            )
+                        },
+                    )
+                    .when(!self.dock_maximized, |el| {
                         el.child(
-                            super::theme::moves_window(div())
-                                .absolute()
-                                .top_0()
-                                .left_0()
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
                                 .w_full()
-                                .h(px(HEADER_HEIGHT)),
+                                .when(main_under_traffic_lights, |el| el.pt(px(HEADER_HEIGHT)))
+                                .child(self.render_main(window_width, theme, cx)),
                         )
                     })
-                    .child(h_flex().flex_1().min_h_0().w_full().child(self.render_main(
-                        window_width,
-                        theme,
-                        cx,
-                    )))
+                    // Over the dock too, so a refusal or a drain is seen with the dock maximized.
                     .children(resource_actions::drain_strips(
                         || self.cluster_names(cx),
                         theme,
@@ -4626,33 +4888,7 @@ impl Render for Workspace {
                         el.child(copied_strip(&name, theme))
                     })
                     .when(self.dock.read(cx).is_visible(), |el| {
-                        el.child(
-                            div()
-                                .id("dock-pane")
-                                .h(px(self.dock_height(window_height)))
-                                .flex_none()
-                                .w_full()
-                                .relative()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .pt(px(HANDLE_GUTTER))
-                                .child(self.dock.clone())
-                                .child(
-                                    resize_handle::<DockDrag, DockDrag>(
-                                        "dock-edge",
-                                        Axis::Vertical,
-                                    )
-                                    .inside(HandleEdge::Leading)
-                                    .on_drag(
-                                        DockDrag,
-                                        |drag, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.new(|_| *drag)
-                                        },
-                                    ),
-                                )
-                                .test_support(),
-                        )
+                        el.child(self.render_dock(window_height, main_under_traffic_lights, theme))
                     }),
             )
             .when_some(self.palette.as_ref(), |el, (palette, _)| {
@@ -5054,7 +5290,7 @@ mod tests {
         let saved = PaneWidths::default();
         for width in (760..=1700).step_by(10) {
             let width = width as f32;
-            if super::too_narrow_for_split(width) {
+            if super::too_narrow_for_split(&saved, width, true) {
                 continue;
             }
             let split = layout(&saved, width, true, true);
@@ -5064,8 +5300,8 @@ mod tests {
             );
         }
         // The smallest window that splits sits just where the minimum panes leave the list 360.
-        assert!(super::too_narrow_for_split(949.));
-        assert!(!super::too_narrow_for_split(950.));
+        assert!(super::too_narrow_for_split(&saved, 949., true));
+        assert!(!super::too_narrow_for_split(&saved, 950., true));
         // With the detail closed, the list has the rest of any window.
         let closed = layout(&saved, 800., true, false);
         assert_eq!(list_width(closed, 800.), 800. - 200. - 220.);

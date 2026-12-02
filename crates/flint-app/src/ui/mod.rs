@@ -336,7 +336,7 @@ fn all_menus(inputs: &app_menus::MenuInputs, enabled: app_menus::Enabled) -> Vec
         ]),
         app_menus::file_menu(enabled),
         edit_menu(),
-        view_menu(inputs.appearance),
+        view_menu(inputs.appearance, inputs.panes, enabled),
         app_menus::cluster_menu(inputs, enabled),
         app_menus::resource_menu(enabled),
         Menu::new("Window").items([
@@ -381,9 +381,13 @@ fn edit_menu() -> Menu {
     ])
 }
 
-/// View: Show Command Palette, Go to Resource, Go Back, Go Forward, and Appearance.
-fn view_menu(appearance: Appearance) -> Menu {
-    Menu::new("View").items([
+/// View: the palette, navigation history, appearance and pane controls.
+fn view_menu(
+    appearance: Appearance,
+    panes: app_menus::PaneMenu,
+    enabled: app_menus::Enabled,
+) -> Menu {
+    let mut items = vec![
         MenuItem::action(
             registry::label::<ToggleCommandPalette>(),
             ToggleCommandPalette,
@@ -396,7 +400,10 @@ fn view_menu(appearance: Appearance) -> Menu {
         MenuItem::action(registry::label::<GoForward>(), GoForward),
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
-    ])
+        MenuItem::separator(),
+    ];
+    items.extend(app_menus::pane_items(panes, enabled));
+    Menu::new("View").items(items)
 }
 
 /// View > Appearance: System, Light and Dark, with a check mark on the current setting.

@@ -265,7 +265,7 @@ impl ClusterSets {
         }
     }
 
-    fn is_picked(&self, cluster: &str) -> bool {
+    pub(super) fn is_picked(&self, cluster: &str) -> bool {
         self.picked.iter().any(|pin| pin.context == cluster)
     }
 }
@@ -1707,7 +1707,7 @@ impl Workspace {
                 .when_some(detail, |el, detail| {
                     el.child(
                         div()
-                            .w(px(self.detail_width(window_width)))
+                            .w(px(self.detail_width(window_width, cx)))
                             .h_full()
                             .flex_none()
                             .relative()

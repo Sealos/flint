@@ -198,6 +198,8 @@ impl Workspace {
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigated(cx);
+        // Home is a view of the main area: a maximized dock gives it back.
+        self.dock_maximized = false;
         // An activation still out moves the cluster later: not a reason to leave Home.
         self.home.adopt = self.home.activations_out > 0;
         self.home.open = true;
@@ -211,6 +213,9 @@ impl Workspace {
 
     /// Leaves the home screen for the view under it.
     pub(super) fn leave_home(&mut self) {
+        // Every way to the main area (a kind, an object, an overview) leaves home first, and
+        // asks to see it: a maximized dock gives it back.
+        self.dock_maximized = false;
         self.home.open = false;
         self.home.opened_over = None;
     }

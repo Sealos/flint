@@ -19,6 +19,7 @@ fn inputs(cluster: Option<&str>, clusters: &[&str]) -> MenuInputs {
             .iter()
             .map(|c| ((*c).to_owned(), format!("{c} shown")))
             .collect(),
+        panes: Default::default(),
     }
 }
 

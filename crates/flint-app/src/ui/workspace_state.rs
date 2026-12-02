@@ -14,8 +14,8 @@ use super::super::menu_record;
 use super::super::row_menu;
 use super::super::view_state::{
     ActionAvailability, AppState, Banner, ClusterState, DialogState, Focus, HeaderState,
-    KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, connection_error_text,
-    error_text,
+    KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, PanesState,
+    connection_error_text, error_text,
 };
 use super::{Workspace, header_controls, namespace_button_text, watch_mode_label};
 
@@ -210,6 +210,12 @@ impl Workspace {
             sets: self.sets_view_state(cx),
             settings: self.settings_view_state(cx),
             window_move_requests: super::theme::window_move_requests(),
+            panes: PanesState {
+                clusters_collapsed: self.panes.clusters_collapsed,
+                navigation_collapsed: self.panes.navigation_collapsed,
+                dock_maximized: self.dock_maximized,
+                main_covered: self.dock_maximized && self.dock.read(cx).is_visible(),
+            },
         }
     }
 

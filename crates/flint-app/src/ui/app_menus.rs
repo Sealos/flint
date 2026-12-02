@@ -17,15 +17,15 @@ use gpui_kit::*;
 use super::registry::{
     self, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
-    DisconnectCluster, DrainNode, EditYaml, ForwardPort, HoldReplicas, LockCluster,
+    DisconnectCluster, DrainNode, EditYaml, ForwardPort, HoldReplicas, LockCluster, MaximizeDock,
     OpenClusterOverview, OpenClusterSetDashboard, OpenLogs, OpenNamespaceFilter,
     OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler, ProtectNode, Refresh,
     RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler, RetryConnection, SaveLogs,
     SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject, SelectCluster,
     SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces, ShowDrainReport,
     ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml, ToggleClusterPicking,
-    ToggleKeepWatching, UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation, UncordonNode,
+    UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -37,6 +37,53 @@ pub(super) struct MenuInputs {
     /// Every cluster listed, as its context name and the name shown for it, for the Switch To
     /// submenu.
     pub clusters: Vec<(String, String)>,
+    /// Which panes are shown, for the View menu's Show and Hide items.
+    pub panes: PaneMenu,
+}
+
+/// What the View menu's pane items say: each reads Show or Hide by the pane's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct PaneMenu {
+    pub clusters_collapsed: bool,
+    pub navigation_collapsed: bool,
+    pub dock_visible: bool,
+    pub dock_maximized: bool,
+}
+
+/// View: the pane items, named for what they do now (Show or Hide, Maximize or Restore). The
+/// navigation item also works with no cluster open: it sets whether the pane shows once one is.
+pub(super) fn pane_items(panes: PaneMenu, enabled: Enabled) -> Vec<MenuItem> {
+    let verb = |hidden: bool| if hidden { "Show" } else { "Hide" };
+    vec![
+        named(
+            format!("{} Cluster Sidebar", verb(panes.clusters_collapsed)),
+            ToggleClusterSidebar,
+            enabled,
+            false,
+        ),
+        named(
+            format!("{} Navigation Pane", verb(panes.navigation_collapsed)),
+            ToggleNavigation,
+            enabled,
+            false,
+        ),
+        named(
+            format!("{} Dock", verb(!panes.dock_visible)),
+            ToggleDock,
+            enabled,
+            false,
+        ),
+        named(
+            if panes.dock_maximized {
+                "Restore Dock"
+            } else {
+                "Maximize Dock"
+            },
+            MaximizeDock,
+            enabled,
+            false,
+        ),
+    ]
 }
 
 /// What the menu bar shows now: its inputs and the enabled state of each item, in menu order.
@@ -61,7 +108,7 @@ actions!(
 pub(super) type Enabled<'a> = &'a mut dyn FnMut(&dyn Action) -> bool;
 
 /// A menu item for `action`, named by the registry and disabled unless `enabled` says so.
-fn item<A: Action>(action: A, enabled: Enabled) -> MenuItem {
+pub(super) fn item<A: Action>(action: A, enabled: Enabled) -> MenuItem {
     named(registry::label::<A>(), action, enabled, false)
 }
 
@@ -245,6 +292,7 @@ pub(super) fn update(cx: &mut App, change: impl FnOnce(&mut MenuInputs)) {
             appearance: Appearance::default(),
             cluster: None,
             clusters: Vec::new(),
+            panes: PaneMenu::default(),
         });
     change(&mut inputs);
     install(inputs, cx);
