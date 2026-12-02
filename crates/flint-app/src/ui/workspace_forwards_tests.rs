@@ -3,14 +3,15 @@
 
 use flint_core::ObjectDetail;
 use flint_core::access::Access;
-use flint_core::port_forward::{FakeForward, ForwardRequest, ForwardTarget};
+use flint_core::port_forward::{FakeForward, ForwardRequest, ForwardTarget, PortForward};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, ElementId, Entity, SharedString, TestAppContext};
 use serde_json::{Value, json};
 
 use crate::ui::closing::Quits;
 use crate::ui::detail::access::Gated;
+use crate::ui::dock::DockItem as _;
 use crate::ui::port_forward_view::PortForwardsView;
 use crate::ui::registry::ActionError;
 use crate::ui::support_tests::{
@@ -66,6 +67,144 @@ fn request() -> ForwardRequest {
         server: None,
         uid: None,
     }
+}
+
+fn adopt_forward(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    forward: PortForward,
+) -> u64 {
+    cx.update_window(t.window, |_, window, cx| {
+        view.update(cx, |v, cx| v.adopt_for_tests(forward, window, cx))
+    })
+    .unwrap()
+}
+
+fn click_menu_item(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
+    cx.update_window(t.window, |_, window, cx| {
+        window.within("popup-menu").click(ix, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn keys_select_a_forward_and_open_its_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (first, first_fake) = FakeForward::new(request());
+    let (second, second_fake) = FakeForward::new(request());
+    first_fake.listen(18081);
+    second_fake.listen(18082);
+    let first = adopt_forward(cx, &t, &view, first);
+    let second = adopt_forward(cx, &t, &view, second);
+
+    let panel_focus = view.read_with(cx, |v, _| v.tab_focus());
+    cx.update_window(t.window, |_, window, cx| {
+        window.focus(&panel_focus, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let action = "resource_list::ShowRowMenu";
+    assert!(!t.available(cx).contains(&action));
+    for key in ["shift-f10", "menu"] {
+        t.press(cx, key);
+        assert!(t.find(cx, "popup-menu").is_none());
+    }
+
+    for (key, selected) in [
+        ("down", first),
+        ("end", second),
+        ("home", first),
+        ("down", second),
+        ("up", first),
+        ("down", second),
+    ] {
+        t.press(cx, key);
+        let row = t.find(cx, ("forward-row", selected)).unwrap();
+        assert_eq!(row.selected(), Some(true), "{key} selects {selected}");
+        assert_eq!(row.focused(), Some(true));
+    }
+    assert_eq!(
+        t.find(cx, ("forward-row", first)).unwrap().selected(),
+        Some(false)
+    );
+    assert!(t.available(cx).contains(&action));
+
+    let menu_id = ElementId::from(SharedString::from(format!("forward-row-menu-{second}")));
+    for key in ["shift-f10", "menu"] {
+        t.press(cx, key);
+        let popup = t.find(cx, "popup-menu").expect("the row's menu is drawn");
+        assert!(popup.path().contains(&menu_id), "{key}: {popup:?}");
+        t.press(cx, "escape");
+        assert!(t.find(cx, "popup-menu").is_none());
+        assert_eq!(
+            t.find(cx, ("forward-row", second)).unwrap().focused(),
+            Some(true),
+            "Escape goes back to the row"
+        );
+    }
+
+    for field in ["forward-remote", "forward-local"] {
+        t.click(cx, field);
+        assert!(!t.available(cx).contains(&action));
+        for key in ["shift-f10", "menu"] {
+            t.press(cx, key);
+            assert!(t.find(cx, "popup-menu").is_none(), "{field} keeps focus");
+        }
+    }
+
+    t.click(cx, ("forward-row", first));
+    assert_eq!(
+        t.find(cx, ("forward-row", first)).unwrap().selected(),
+        Some(true)
+    );
+    t.press(cx, "end");
+    t.dispatch(cx, action, Value::Null).unwrap();
+    assert!(t.find(cx, "popup-menu").unwrap().path().contains(&menu_id));
+    click_menu_item(cx, &t, 0);
+    assert_eq!(cx.opened_url().as_deref(), Some("http://127.0.0.1:18082"));
+
+    t.press(cx, "menu");
+    t.find(cx, "popup-menu").expect("the row's menu reopened");
+    click_menu_item(cx, &t, 1);
+    assert!(t.find(cx, ("forward-row", second)).is_none());
+    assert!(!first_fake.is_stopped());
+    assert!(second_fake.is_stopped());
+}
+
+#[gpui_kit::test]
+async fn right_click_selects_the_forward_and_only_offers_live_urls(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    let id = adopt_forward(cx, &t, &view, forward);
+    t.wait_for_element(cx, ("forward-row", id)).await;
+    assert!(t.find(cx, ("forward-open", id)).is_none());
+    cx.update_window(t.window, |_, window, cx| {
+        window.right_click(("forward-row", id), cx)
+    })
+    .unwrap();
+    assert_eq!(
+        t.find(cx, ("forward-row", id)).unwrap().selected(),
+        Some(true)
+    );
+    cx.update_window(t.window, |_, window, _| {
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Stop"));
+        assert!(menu.try_find(1usize).is_none());
+    })
+    .unwrap();
+    click_menu_item(cx, &t, 0);
+    assert!(fake.is_stopped());
+    assert!(t.find(cx, ("forward-row", id)).is_none());
 }
 
 // covers UP-70: from the palette's action, the panel opens with the pod and its port.
@@ -131,7 +270,7 @@ async fn changing_cluster_leaves_the_decision_to_the_core(cx: &mut TestAppContex
     let view = panel(cx, &t).unwrap();
     let (forward, fake) = FakeForward::new(request());
     fake.listen(18080);
-    let id = view.update(cx, |v, cx| v.adopt_for_tests(forward, cx));
+    let id = adopt_forward(cx, &t, &view, forward);
     cx.run_until_parked();
     assert_eq!(
         view.read_with(cx, |v, _| v.url(id)).as_deref(),
@@ -221,8 +360,8 @@ async fn stop_ends_one_forward(cx: &mut TestAppContext) {
     let (second, second_fake) = FakeForward::new(request());
     first_fake.listen(18081);
     second_fake.listen(18082);
-    let id = view.update(cx, |v, cx| v.adopt_for_tests(first, cx));
-    view.update(cx, |v, cx| v.adopt_for_tests(second, cx));
+    let id = adopt_forward(cx, &t, &view, first);
+    adopt_forward(cx, &t, &view, second);
     t.dispatch(cx, "port_forward::StopPortForward", json!({"id": id}))
         .unwrap();
     assert!(first_fake.is_stopped());
@@ -230,12 +369,17 @@ async fn stop_ends_one_forward(cx: &mut TestAppContext) {
 }
 
 /// The panel open with `count` listening forwards, each with its fake.
-fn adopt(cx: &mut TestAppContext, view: &Entity<PortForwardsView>, count: u16) -> Vec<FakeForward> {
+fn adopt(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    count: u16,
+) -> Vec<FakeForward> {
     (0..count)
         .map(|n| {
             let (forward, fake) = FakeForward::new(request());
             fake.listen(18090 + n);
-            view.update(cx, |v, cx| v.adopt_for_tests(forward, cx));
+            adopt_forward(cx, t, view, forward);
             fake
         })
         .collect()
@@ -265,7 +409,7 @@ async fn quitting_with_forwards_running_asks_first(cx: &mut TestAppContext) {
     show_web(cx, &t).await;
     t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
     let view = panel(cx, &t).unwrap();
-    let fakes = adopt(cx, &view, 2);
+    let fakes = adopt(cx, &t, &view, 2);
 
     t.press_key_of(cx, "flint::Quit");
     let asked = shown_dialog(cx, &t).await;
@@ -299,7 +443,7 @@ async fn quitting_with_no_forward_running_asks_nothing(cx: &mut TestAppContext) 
     let view = panel(cx, &t).unwrap();
     let (forward, fake) = FakeForward::new(request());
     fake.listen(18095);
-    let id = view.update(cx, |v, cx| v.adopt_for_tests(forward, cx));
+    let id = adopt_forward(cx, &t, &view, forward);
     t.dispatch(cx, "port_forward::StopPortForward", json!({"id": id}))
         .unwrap();
     cx.run_until_parked();
@@ -317,7 +461,7 @@ async fn an_edit_and_a_forward_share_one_question(cx: &mut TestAppContext) {
     show_web(cx, &t).await;
     t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
     let view = panel(cx, &t).unwrap();
-    let fakes = adopt(cx, &view, 1);
+    let fakes = adopt(cx, &t, &view, 1);
     let detail = t.detail(cx).unwrap();
     super::super::unapplied_tests::type_edit(cx, &t, &detail, "demo", "web");
 
@@ -358,7 +502,7 @@ async fn closing_the_window_with_a_forward_running_asks_first(cx: &mut TestAppCo
     show_web(cx, &t).await;
     t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
     let view = panel(cx, &t).unwrap();
-    adopt(cx, &view, 1);
+    adopt(cx, &t, &view, 1);
 
     t.press_key_of(cx, "flint::CloseWindow");
     let asked = shown_dialog(cx, &t).await;
