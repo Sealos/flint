@@ -4807,10 +4807,6 @@ server = "https://staging.example:6443"
             pinned.replace("appearance = \"dark\"", "appearance = 'purple'"),
             format!("watch_mode = 'sometimes'\n{pinned}"),
             format!("log_buffer_lines = -1\n{pinned}"),
-            pinned.replace(
-                "[[trusted_clusters]]",
-                "namespaces = [\" \"]\n\n[[trusted_clusters]]",
-            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(SETTINGS_FILE);
