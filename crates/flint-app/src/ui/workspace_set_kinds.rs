@@ -83,9 +83,7 @@ impl Workspace {
     /// Reads what each member's watches hold, for the open set's tree. Only reads the core's
     /// stores: no request goes to a cluster.
     pub(in super::super) fn refresh_set_use(&mut self, cx: &mut Context<Self>) {
-        if !self.nav.read(cx).folding() {
-            return;
-        }
+        let folding = self.nav.read(cx).folding();
         let Some(run) = &self.sets.running else {
             return;
         };
@@ -93,7 +91,11 @@ impl Workspace {
         let core = self.model.read(cx).core().clone();
         for member in contexts {
             let states = core.sync_states(&member);
-            let counts = core.object_counts(&member);
+            let counts = if folding {
+                core.object_counts(&member)
+            } else {
+                Vec::new()
+            };
             self.nav.update(cx, |nav, cx| {
                 nav.set_member_states(&member, &states, &counts, cx)
             });
@@ -131,6 +133,9 @@ impl Workspace {
                     discovery: found.and_then(|d| d.discovery.clone()),
                     complete: connected && !down && found.is_some_and(|d| d.error.is_none()),
                     signed_out,
+                    invalid: self.sets.running.as_ref().is_some_and(|run| {
+                        run.disconnected.contains(cluster) || run.changed.contains(cluster)
+                    }),
                 }
             })
             .collect()
@@ -439,6 +444,7 @@ mod tests {
             discovery: None,
             complete: false,
             signed_out: false,
+            invalid: false,
         };
         let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
         nav.update(cx, |nav, cx| {
