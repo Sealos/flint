@@ -928,6 +928,21 @@ pub struct TabState {
     pub listing: Option<ListingTabState>,
     /// For compare tabs.
     pub compare: Option<CompareTabState>,
+    /// For Helm release tabs.
+    pub helm: Option<HelmTabState>,
+}
+
+/// The selected pane of a Helm release tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelmTabState {
+    /// The lowercase pane label (`details`, `history`, `values` or `manifest`).
+    pub pane: String,
+    /// The selected release as `namespace/name`.
+    pub release: Option<String>,
+    /// The lines shown in the pane, including any loading or error message.
+    pub lines: Vec<String>,
+    /// The pane has more lines than `lines` holds.
+    pub truncated: bool,
 }
 
 /// A compare tab: what it says of the object on each cluster.

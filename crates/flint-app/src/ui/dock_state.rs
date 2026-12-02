@@ -75,6 +75,10 @@ impl Dock {
                     }
                     _ => None,
                 };
+                let helm = match &tab.tab {
+                    DockTab::Helm(view) => Some(view.read(cx).view_state()),
+                    _ => None,
+                };
                 TabState {
                     id: tab.id,
                     kind: tab_kind(&item.tab_key()),
@@ -98,6 +102,7 @@ impl Dock {
                     shell,
                     listing,
                     compare,
+                    helm,
                 }
             })
             .collect();
