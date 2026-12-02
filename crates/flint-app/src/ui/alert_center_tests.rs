@@ -739,7 +739,13 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
     });
 
     center.update(cx, |center, cx| center.investigate(&tag, cx));
-    cx.run_until_parked();
+    // Copied once the core answers the activation, on its own runtime.
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text != "before")
+    })
+    .await;
 
     let copied = cx
         .read_from_clipboard()
