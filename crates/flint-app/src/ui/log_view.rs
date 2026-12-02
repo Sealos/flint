@@ -580,14 +580,18 @@ impl LogView {
         };
         let filtered_place = self.filter.is_some().then(|| {
             let (anchor, offset) = reader(self);
-            // A top row the trim drops gives way to the first row after it that stays.
+            // A top row the trim drops gives way to the first row after it that stays, or the
+            // last one before it when none after it does.
             let first = snapshot.lines.first_id();
             match anchor {
                 Some(id) if id < first => {
                     let top = self.list.logical_scroll_top().item_ix;
                     let kept = self.filter_rows().and_then(|rows| {
-                        rows.range(top.min(rows.len())..)
-                            .find(|key| key.id() >= first)
+                        let top = top.min(rows.len());
+                        let stays = |key: &&flint_core::LineKey| key.id() >= first;
+                        rows.range(top..)
+                            .find(stays)
+                            .or_else(|| rows.range(..top).rev().find(stays))
                             .map(|key| key.id())
                     });
                     (kept, px(0.))

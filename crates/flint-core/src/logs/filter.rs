@@ -62,8 +62,12 @@ pub struct LogFilter {
     /// Lines below this id were dropped from the rows.
     evicted_to: LineId,
     /// Rows evicted since the last update whose neighbours may change: the windows around where
-    /// they stood are found again. Empty without context.
+    /// they stood are found again. Empty without context, and at most [`MAX_GAPS`]: past it,
+    /// `whole` is set instead.
     gaps: Vec<LineKey>,
+    /// So many rows were evicted since the last update (a bulk trim) that every row is found
+    /// again, rather than keeping a gap for each.
+    whole: bool,
     /// The steps the rows took since a front end last took them.
     edits: Vec<RowEdit>,
     /// Counts the changes to `rows`.
@@ -73,7 +77,13 @@ pub struct LogFilter {
     /// Rows and passing lines the rebuilds looked at, for tests that bound the work.
     #[cfg(test)]
     touched: usize,
+    /// Rows the rebuilds moved or copied, for tests that bound the work.
+    #[cfg(test)]
+    moved: usize,
 }
+
+/// Most gaps an eviction keeps between updates; a bigger trim finds every row again.
+const MAX_GAPS: usize = 4096;
 
 /// Most new lines an update finds the rows around one by one; past it, the rows from the first
 /// position a new line takes to the end are found again in one pass.
@@ -142,14 +152,23 @@ impl LogFilter {
         // The rows that can change: `context` either side of where an evicted row stood, and of
         // each new line (which brings its window if it passes, and moves its neighbours apart
         // if it does not).
-        let mut spans: Vec<(usize, usize)> = self
-            .gaps
-            .drain(..)
-            .map(|key| {
-                let at = lines.position(key);
-                (at.saturating_sub(context), at + context)
-            })
-            .collect();
+        let mut spans: Vec<(usize, usize)> = if std::mem::take(&mut self.whole) {
+            vec![(0, lines.len())]
+        } else {
+            self.gaps
+                .iter()
+                .map(|key| {
+                    let at = lines.position(*key);
+                    (at.saturating_sub(context), at + context)
+                })
+                .collect()
+        };
+        // A trim's gaps are many: their room goes with them.
+        if self.gaps.capacity() > 256 {
+            self.gaps = Vec::new();
+        } else {
+            self.gaps.clear();
+        }
         match lowest {
             Some(low) if arrived.len() > NEW_WINDOWS => {
                 spans.push((lines.position(low).saturating_sub(context), lines.len()));
@@ -160,20 +179,14 @@ impl LogFilter {
             })),
         }
         spans.sort_unstable();
-        let mut joined: Option<(usize, usize)> = None;
+        let mut joined: Vec<(usize, usize)> = Vec::new();
         for (lo, hi) in spans {
-            match &mut joined {
+            match joined.last_mut() {
                 Some((_, end)) if lo <= *end => *end = (*end).max(hi),
-                _ => {
-                    if let Some((lo, hi)) = joined.replace((lo, hi)) {
-                        self.rebuild(lines, lo, hi);
-                    }
-                }
+                _ => joined.push((lo, hi)),
             }
         }
-        if let Some((lo, hi)) = joined {
-            self.rebuild(lines, lo, hi);
-        }
+        self.rebuild(lines, &joined);
     }
 
     /// Starts over, with nothing scanned, for lines in `order`.
@@ -190,13 +203,83 @@ impl LogFilter {
         self.scanned_to = 0;
         self.evicted_to = 0;
         self.gaps.clear();
+        self.whole = false;
         self.order = order;
     }
 
-    /// Finds the rows at positions `lo..hi` again, and keeps the steps from the old rows to the
-    /// new. The rows outside it are left as they are: a row depends on the lines `context`
-    /// positions either side of it only.
-    fn rebuild(&mut self, lines: &LogLines, lo: usize, hi: usize) {
+    /// Finds the rows at the positions of `spans` (ascending, apart) again, and keeps the steps
+    /// from the old rows to the new. The rows outside them are left as they are: a row depends
+    /// on the lines `context` positions either side of it only. The rows are changed in one
+    /// pass over them when splicing each span in turn would move more.
+    fn rebuild(&mut self, lines: &LogLines, spans: &[(usize, usize)]) {
+        // Each changed span: where its rows are, and the rows it has now.
+        let mut parts: Vec<(usize, usize, Vec<LineKey>)> = Vec::new();
+        // How far the rows of a span stand from where they stood, after the spans before it.
+        let mut shift: isize = 0;
+        for &(lo, hi) in spans {
+            let (cut, cut_end, new) = self.span_rows(lines, lo, hi);
+            let old: Vec<LineKey> = self.rows.range(cut..cut_end).copied().collect();
+            let steps = diff_rows(&old, &new, cut.saturating_add_signed(shift));
+            if steps.is_empty() {
+                continue;
+            }
+            self.edits.extend(steps);
+            shift += new.len() as isize - (cut_end - cut) as isize;
+            parts.push((cut, cut_end, new));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        let len = self.rows.len();
+        let spliced: usize = parts
+            .iter()
+            .map(|(cut, end, new)| {
+                let side = if end - cut == new.len() {
+                    0
+                } else {
+                    (*cut).min(len - end)
+                };
+                side + new.len()
+            })
+            .sum();
+        let added: usize = parts.iter().map(|(_, _, new)| new.len()).sum();
+        if spliced <= len + added {
+            // From the last span back, so the places of the ones before it stay.
+            for (cut, end, new) in parts.into_iter().rev() {
+                let moved = splice_rows(&mut self.rows, cut..end, new);
+                #[cfg(test)]
+                {
+                    self.moved += moved;
+                }
+                #[cfg(not(test))]
+                let _ = moved;
+            }
+            return;
+        }
+        let mut rows = VecDeque::with_capacity(len.saturating_add_signed(shift));
+        let mut from = 0;
+        for (cut, end, new) in parts {
+            rows.extend(self.rows.range(from..cut).copied());
+            rows.extend(new);
+            from = end;
+        }
+        rows.extend(self.rows.range(from..).copied());
+        #[cfg(test)]
+        {
+            self.moved += rows.len();
+        }
+        self.rows = rows;
+    }
+
+    /// The rows at positions `lo..hi` as they are now: where the rows there stand among the
+    /// rows kept (`cut..cut_end`), and the rows that belong there.
+    fn span_rows(
+        &mut self,
+        lines: &LogLines,
+        lo: usize,
+        hi: usize,
+    ) -> (usize, usize, Vec<LineKey>) {
         let context = self.spec.context;
         let len = lines.len();
         let hi = hi.min(len);
@@ -256,14 +339,7 @@ impl LogFilter {
         }
         #[cfg(not(test))]
         let _ = visited;
-        let old: Vec<LineKey> = self.rows.range(cut..cut_end).copied().collect();
-        let steps = diff_rows(&old, &new, cut);
-        if steps.is_empty() {
-            return;
-        }
-        self.revision += 1;
-        self.edits.extend(steps);
-        splice_rows(&mut self.rows, cut..cut_end, new);
+        (cut, cut_end, new)
     }
 
     /// Drops the rows before `first` (evicted from the buffer) without scanning anything, and
@@ -302,7 +378,11 @@ impl LogFilter {
                     // In a display order the oldest line is not the first row: an evicted row
                     // can leave a neighbour that was shown for it, or hidden because of it.
                     if context {
-                        self.gaps.push(key);
+                        if self.gaps.len() < MAX_GAPS {
+                            self.gaps.push(key);
+                        } else {
+                            self.whole = true;
+                        }
                     }
                     run += 1;
                     continue;
@@ -367,24 +447,32 @@ impl LogFilter {
 }
 
 /// Replaces the rows in `range` with `new`, moving the rows on the shorter side of it only.
-fn splice_rows(rows: &mut VecDeque<LineKey>, range: std::ops::Range<usize>, new: Vec<LineKey>) {
+/// Returns how many rows it wrote.
+fn splice_rows(
+    rows: &mut VecDeque<LineKey>,
+    range: std::ops::Range<usize>,
+    new: Vec<LineKey>,
+) -> usize {
+    let written = new.len();
     if range.len() == new.len() {
         for (row, key) in rows.range_mut(range).zip(new) {
             *row = key;
         }
-        return;
+        return written;
     }
     let at = range.start;
     rows.drain(range);
     if at <= rows.len() - at {
         let before: Vec<LineKey> = rows.drain(..at).collect();
-        for key in before.into_iter().chain(new).rev() {
+        for key in before.iter().copied().chain(new).rev() {
             rows.push_front(key);
         }
+        written + before.len()
     } else {
         let after: Vec<LineKey> = rows.drain(at..).collect();
         rows.extend(new);
-        rows.extend(after);
+        rows.extend(after.iter().copied());
+        written + after.len()
     }
 }
 
@@ -723,5 +811,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Late matching lines scattered over a large merged view: the rows are changed in one pass,
+    // not moved once per window.
+    #[test]
+    fn scattered_late_lines_move_the_rows_once() {
+        let n = 20_000u64;
+        for context in [0, 2] {
+            let mut buffer = LogBuffer::new(100_000);
+            for i in 0..n {
+                buffer.push(sourced("a", 2 * i, "hit"));
+            }
+            let spec = matching("hit", context);
+            let mut filter = LogFilter::new(spec.clone());
+            filter.update(&buffer.view().ordered(LogOrder::Merged));
+            // Each between two old lines, spread over the whole timeline.
+            for k in 0..200 {
+                buffer.push(sourced("b", 2 * (k * 97 + 13) + 1, "hit"));
+            }
+            let lines = buffer.view().ordered(LogOrder::Merged);
+            filter.moved = 0;
+            filter.update(&lines);
+            let count = filter.rows().len();
+            assert_eq!(count, n as usize + 200);
+            assert!(
+                filter.moved <= 2 * count,
+                "context {context}: {} rows moved for {count} rows",
+                filter.moved
+            );
+            assert_eq!(rows(&filter), fresh_rows(&spec, &lines));
+        }
+    }
+
+    // A bulk trim keeps no gap per evicted row: it finds every row again, and its room goes.
+    #[test]
+    fn a_bulk_trim_finds_every_row_again_without_a_gap_per_row() {
+        let mut buffer = LogBuffer::new(100_000);
+        // Two pods interleaved by time: a trim of the first leaves a gap at every other row.
+        for i in 0..10_000u64 {
+            buffer.push(sourced("a", 2 * i, if i % 5 == 0 { "hit" } else { "no" }));
+        }
+        for i in 0..10_000u64 {
+            buffer.push(sourced(
+                "b",
+                2 * i + 1,
+                if i % 7 == 0 { "hit" } else { "no" },
+            ));
+        }
+        let spec = matching("hit", 1);
+        let mut filter = LogFilter::new(spec.clone());
+        filter.update(&buffer.view().ordered(LogOrder::Merged));
+        let trimmed = buffer.view().ordered(LogOrder::Merged).trimmed(10_000);
+        filter.evict(trimmed.first_id());
+        assert!(filter.gaps.len() <= MAX_GAPS);
+        assert!(filter.whole);
+        filter.update(&trimmed);
+        assert_eq!(filter.gaps.capacity(), 0);
+        assert!(!filter.whole);
+        assert_eq!(rows(&filter), fresh_rows(&spec, &trimmed));
     }
 }

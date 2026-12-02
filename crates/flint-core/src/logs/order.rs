@@ -93,41 +93,51 @@ pub(crate) struct Place {
     /// the previous line of its stream's when it has none or one too far in the future to be
     /// believed.
     time: i64,
-    /// The pod's place in [`LogOrder::Grouped`]: the order the pods first showed a line.
-    pod: u32,
-    /// The container's place within its pod in the top [`CONTAINER_BITS`] bits, and below them
-    /// how many lines before this one the line it follows stands: 0 for a line with a timestamp
-    /// of its own, more for a continuation (a stack trace's frames), which keeps with the line
-    /// before it in the merged order even when another stream has the same timestamp.
-    slot: u32,
+    /// From the top: the pod's place in [`LogOrder::Grouped`] (the order the pods first showed
+    /// a line) in [`POD_BITS`], the container's place within its pod in 16 bits, and in
+    /// [`LEAD_BITS`] how many lines before this one the line it follows stands: 0 for a line
+    /// with a timestamp of its own, more for a continuation (a stack trace's frames), which keeps
+    /// with the line before it in the merged order even when another stream has the same
+    /// timestamp.
+    slot: u64,
 }
 
-/// Bits of [`Place::slot`] that hold the container: a pod has a handful of containers, and
-/// those past the last number share it (their lines interleave in the grouped order).
-const CONTAINER_BITS: u32 = 8;
+/// Bits of [`Place::slot`] that number the pods: 16 million pods in one tab. Later pods share
+/// the last number (their blocks merge in the grouped order).
+const POD_BITS: u32 = 24;
+
+/// Bits of [`Place::slot`] that hold the lead.
+const LEAD_BITS: u32 = 24;
 
 /// Most lines a continuation can stand after the line it follows: far more than a buffer holds
 /// ([`crate::settings::LOG_BUFFER_LINES_RANGE`]), so a continuation is kept with its line however
 /// long the stack trace. A longer lead is counted as this, and still sorts the continuation
 /// before the other streams' later lines a buffer holds with it.
-const MAX_LEAD: u64 = (1 << (32 - CONTAINER_BITS)) - 1;
+const MAX_LEAD: u64 = (1 << LEAD_BITS) - 1;
+
+/// The last pod number.
+const MAX_POD: u32 = (1 << POD_BITS) - 1;
 
 impl Place {
     fn new(time: i64, pod: u32, container: u16, lead: u64) -> Self {
-        let container = u32::from(container).min((1 << CONTAINER_BITS) - 1);
         Place {
             time,
-            pod,
-            slot: container << (32 - CONTAINER_BITS) | lead.min(MAX_LEAD) as u32,
+            slot: u64::from(pod.min(MAX_POD)) << (16 + LEAD_BITS)
+                | u64::from(container) << LEAD_BITS
+                | lead.min(MAX_LEAD),
         }
     }
 
+    fn pod(self) -> u32 {
+        (self.slot >> (16 + LEAD_BITS)) as u32
+    }
+
     fn container(self) -> u32 {
-        self.slot >> (32 - CONTAINER_BITS)
+        (self.slot >> LEAD_BITS) as u32 & 0xffff
     }
 
     fn lead(self) -> u64 {
-        u64::from(self.slot) & MAX_LEAD
+        self.slot & MAX_LEAD
     }
 
     /// The key of the line with this place and `id` in `order`.
@@ -136,7 +146,7 @@ impl Place {
             LogOrder::Arrival => (0, 0),
             // Flipping the sign bit makes the signed time sort as unsigned.
             LogOrder::Merged => (self.time as u64 ^ (1 << 63), id.saturating_sub(self.lead())),
-            LogOrder::Grouped => (u64::from(self.pod) << 32 | u64::from(self.container()), 0),
+            LogOrder::Grouped => (u64::from(self.pod()) << 32 | u64::from(self.container()), 0),
         };
         LineKey { major, minor, id }
     }
@@ -843,9 +853,13 @@ mod tests {
             "2026-01-01T00:00:07Z other pod",
         ));
         assert!(other.time < first.time);
-        assert_eq!((first.pod, other.pod), (0, 1), "by first line, not by name");
+        assert_eq!(
+            (first.pod(), other.pod()),
+            (0, 1),
+            "by first line, not by name"
+        );
         let sidecar = seq.place(&line(Some(("pod-b", "sidecar")), "2026-01-01T00:00:11Z x"));
-        assert_eq!((sidecar.pod, sidecar.container()), (0, 1));
+        assert_eq!((sidecar.pod(), sidecar.container()), (0, 1));
         assert_eq!(seq.place(&line(Some(a), "again")).container(), 0);
         // A first line without a timestamp goes where the newest line is.
         let orphan = seq.place(&line(Some(("pod-c", "app")), "no timestamp"));
@@ -900,8 +914,14 @@ mod tests {
         assert!(start.key(LogOrder::Merged, 0) < last.key(LogOrder::Merged, far));
         assert!(last.key(LogOrder::Merged, far) < other.key(LogOrder::Merged, 1));
         // Past the most a lead holds, it saturates rather than wraps.
-        let place = Place::new(0, 0, 300, u64::MAX);
-        assert_eq!((place.container(), place.lead()), (255, MAX_LEAD));
+        let place = Place::new(0, u32::MAX, 300, u64::MAX);
+        assert_eq!(
+            (place.pod(), place.container(), place.lead()),
+            (MAX_POD, 300, MAX_LEAD)
+        );
+        // Every container of a pod keeps its own block.
+        let grouped = |container| Place::new(0, 7, container, 0).key(LogOrder::Grouped, 0);
+        assert!(grouped(256) < grouped(257) && grouped(257) < grouped(u16::MAX));
         assert!(MAX_LEAD > u64::from(*crate::settings::LOG_BUFFER_LINES_RANGE.end()));
     }
 
@@ -925,10 +945,10 @@ mod tests {
         seq.reclaim(1_000);
         assert_eq!(seq.slots(), (2, 1));
         let kept = seq.place(&line(Some(("pod-99", "app")), "2026-01-01T00:00:11Z x"));
-        assert_eq!((kept.pod, kept.container()), (99, 0));
+        assert_eq!((kept.pod(), kept.container()), (99, 0));
         let new = seq.place(&line(Some(("pod-0", "app")), "2026-01-01T00:00:11Z x"));
         assert_eq!(
-            (new.pod, new.container()),
+            (new.pod(), new.container()),
             (100, 0),
             "a number is never reused"
         );

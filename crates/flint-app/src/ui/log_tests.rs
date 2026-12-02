@@ -4191,6 +4191,71 @@ async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
     assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
 }
 
+// #1001: when a trim takes the reader's top row and every row after it, the reader goes to the
+// last row that stays, not back to the first.
+#[gpui_kit::test]
+async fn a_trim_of_every_row_from_the_top_on_keeps_the_reader_near_the_end(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    // web-1 (ids 0..1100) at even seconds 0..2200; web-2 (ids 1100..1700) at odd seconds
+    // 1..1200: interleaved for the first 1200 rows, then web-1 alone.
+    for (pod, from, count, odd) in [("web-1", 0u64, 1100u64, 0u64), ("web-2", 1100, 600, 1)] {
+        for n in from..from + count {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z ERROR line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new(pod, "app")));
+            lines.buffer.push(line);
+        }
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 1700).await;
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 1500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let ix = v.list.logical_scroll_top().item_ix;
+            (ix, v.row_id(ix))
+        })
+    };
+    assert_eq!(top(cx).1, Some(900));
+    // The trim drops web-1: every row from the top on, and every other row before it.
+    view.update(cx, |v, cx| {
+        v.list_steps = 0;
+        v.set_trim_cutoff(1100);
+        let snapshot = v.snapshot.clone();
+        v.set_snapshot(snapshot, cx);
+        assert!(v.list_steps <= 512, "{} steps in one frame", v.list_steps);
+        assert_eq!(v.row_count(), 600);
+    });
+    draw(cx, window);
+    let (ix, id) = top(cx);
+    assert!(ix > 400, "the reader went back to row {ix}");
+    assert!(id.is_some_and(|id| id >= 1100));
+}
+
 // switching a workload tab from merged to grouped drops the selection: the lines between its
 // ends are other lines in the new order, and would be copied without having been selected.
 #[gpui_kit::test]
