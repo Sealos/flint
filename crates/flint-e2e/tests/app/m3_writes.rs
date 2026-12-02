@@ -57,9 +57,9 @@ fn add_copy(
 /// Unlock entry after it names the cluster.
 const PROTECTED_NOTE: &str = "Protected: read-only until unlocked";
 
-/// Right-clicks the row `name`, waits until its menu lists each of `labels` with `entry` (its
-/// `enabled` and `reason`), and closes the menu.
-fn assert_row_menu(app: &App, name: &str, labels: &[&str], entry: &Value) -> Result<()> {
+/// Right-clicks the row `name`, waits until the one open menu lists each of `entries` (the
+/// fields an entry must have: its `label`, `enabled` and `reason`), and closes it.
+fn assert_row_menu(app: &App, name: &str, entries: &[Value]) -> Result<()> {
     let state = app.state()?;
     let row = state["list"]["rows"]
         .as_array()
@@ -68,10 +68,8 @@ fn assert_row_menu(app: &App, name: &str, labels: &[&str], entry: &Value) -> Res
         .with_context(|| format!("no row {name}"))?
         .to_owned();
     app.right_click(&row)?;
-    for label in labels {
-        let mut wanted = entry.clone();
-        wanted["label"] = (*label).into();
-        app.wait_for("/menu/entries", Any(wanted))?;
+    for entry in entries {
+        app.wait_for("/menu/entries", Any(entry.clone()))?;
     }
     app.press_key("escape")?;
     app.wait_for("/menu", Equals(Value::Null))?;
@@ -79,16 +77,14 @@ fn assert_row_menu(app: &App, name: &str, labels: &[&str], entry: &Value) -> Res
 }
 
 /// [`assert_row_menu`] on a protected cluster: each of `labels` is disabled with
-/// [`PROTECTED_NOTE`], and the menu offers to unlock `context`.
+/// [`PROTECTED_NOTE`], and the same menu offers to unlock `context`.
 fn assert_protected_menu(app: &App, context: &str, name: &str, labels: &[&str]) -> Result<()> {
-    let unlock = format!("Unlock {context}\u{2026}");
-    assert_row_menu(
-        app,
-        name,
-        labels,
-        &json!({"enabled": false, "reason": PROTECTED_NOTE}),
-    )?;
-    assert_row_menu(app, name, &[unlock.as_str()], &json!({"enabled": true}))
+    let mut entries: Vec<Value> = labels
+        .iter()
+        .map(|label| json!({"label": label, "enabled": false, "reason": PROTECTED_NOTE}))
+        .collect();
+    entries.push(json!({"label": format!("Unlock {context}\u{2026}"), "enabled": true}));
+    assert_row_menu(app, name, &entries)
 }
 
 fn assert_names(text: &str, cluster: &TestCluster, name: &str) {
@@ -250,12 +246,11 @@ fn up_54_protected_cluster_is_read_only() -> Result<()> {
     ] {
         wait_offered(&app, action)?;
     }
-    assert_row_menu(
-        &app,
-        "web",
-        &DEPLOYMENT_WRITES,
-        &json!({"enabled": true, "reason": null}),
-    )?;
+    let enabled: Vec<Value> = DEPLOYMENT_WRITES
+        .iter()
+        .map(|label| json!({"label": label, "enabled": true, "reason": null}))
+        .collect();
+    assert_row_menu(&app, "web", &enabled)?;
     open_live(&app, "nodes", 2)?;
     select(&app, None, &node)?;
     for action in ["workspace::CordonNode", "workspace::DrainNode"] {
