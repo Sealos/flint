@@ -104,6 +104,13 @@ impl Workspace {
             return;
         }
         self.close_set_detail(cx);
+        // The two screens of a set never stand together.
+        if let Some(run) = &mut self.sets.running
+            && run.external_secrets.take().is_some()
+        {
+            self.nav
+                .update(cx, |nav, cx| nav.set_external_secrets_open(false, cx));
+        }
         let mut updates = self.model.read(cx).core().telemetry_updates();
         let workspace = cx.weak_entity();
         let view = cx.new(|cx| {
@@ -157,7 +164,9 @@ impl Workspace {
         let Some(run) = &mut self.sets.running else {
             return;
         };
-        if run.dashboard.take().is_none() {
+        // Either screen kept over the list: both are taken.
+        let (dashboard, external_secrets) = (run.dashboard.take(), run.external_secrets.take());
+        if dashboard.is_none() && external_secrets.is_none() {
             return;
         }
         let (kind, focus) = (run.kind.clone(), run.list.read(cx).focus_handle().clone());

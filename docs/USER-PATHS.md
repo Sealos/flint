@@ -934,6 +934,12 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
   gets one combined screen with a cluster column.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
