@@ -159,7 +159,7 @@ mod tests {
         scratch.write_settings("path = \"/bin\"\n").unwrap();
         assert_eq!(read(), "path = \"/bin\"\n");
         // A `path` inside a table is not the top-level key.
-        let nested = "[[ai_exposed_clusters]]\ncontext = \"a\"\npath = \"x\"\n";
+        let nested = "[[trusted_clusters]]\ncontext = \"a\"\npath = \"x\"\n";
         scratch.write_settings(nested).unwrap();
         assert_eq!(read(), format!("{BASE_SETTINGS}{nested}"));
         scratch.write_settings("pathological = 1\n").unwrap();

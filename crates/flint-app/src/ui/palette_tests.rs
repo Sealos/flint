@@ -422,17 +422,14 @@ async fn a_refusal_stays_in_the_palette(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     open_palette(cx, &t).await;
-    t.type_text(cx, "hide cluster from ai");
+    t.type_text(cx, "stop trusting cluster");
     t.press(cx, "enter");
     t.type_text(cx, "kind-alpha");
     t.press(cx, "enter");
     let palette = shown(cx, &t);
-    assert_eq!(
-        palette.error.as_deref(),
-        Some("The cluster is hidden already")
-    );
+    assert_eq!(palette.error.as_deref(), Some("The cluster is not trusted"));
     assert_eq!(palette.footer.as_deref(), palette.error.as_deref());
-    assert_eq!(palette.step.as_deref(), Some("Hide Cluster from AI…"));
+    assert_eq!(palette.step.as_deref(), Some("Stop Trusting Cluster…"));
     // Typing again clears it.
     t.type_text(cx, "x");
     assert_eq!(shown(cx, &t).error, None);

@@ -29,8 +29,6 @@ in [`docs/adr/`](./adr/). The journeys every release must keep working, with sta
 - Port-forwarding to pods and services, for the current session only, with open in browser for HTTP ports.
 - A resource diagram: the ownership tree of one namespace's workloads.
 - Helm releases: list, history, values, upgrade, rollback, uninstall ([ADR-0004](./adr/0004-helm-via-cli.md)).
-- A read-only MCP server (`flint mcp`) so AI agents can inspect clusters the user has opted in
-  ([ADR-0009](./adr/0009-read-only-mcp-server.md)).
 - A dense, keyboard-first look in the style of Zed, with orange accents, light and dark themes, a command palette and
   a resource switcher.
 - Open source under Apache-2.0.
@@ -46,8 +44,7 @@ in [`docs/adr/`](./adr/). The journeys every release must keep working, with sta
 - YAML schema autocomplete.
 - Saved port-forwards that come back after a restart.
 - An in-app auto-updater.
-- MCP tools beyond the six listed under [MCP server](#mcp-server), MCP write tools, an MCP server over HTTP, and a
-  built-in AI chat panel.
+- A server for AI agents ([ADR-0024](./adr/0024-remove-the-mcp-server.md)) or a built-in AI chat panel.
 - AI log analysis, which is not scheduled ([ADR-0011](./adr/0011-ai-log-analysis-through-local-cli.md)). The priority
   is multi-cluster management, watching and alerting.
 - LLM API keys or provider clients in Flint. AI features go through the user's own tools.
@@ -77,12 +74,7 @@ in [`docs/adr/`](./adr/). The journeys every release must keep working, with sta
 crates/
   flint-core/   Kubernetes logic: kubeconfig, connections, discovery, watches, stores, actions,
                 logs, exec, port-forward, metrics, Helm. Depends on tokio and kube. Never on GPUI.
-  flint-mcp/    The MCP server (stdio): tool definitions, cluster opt-in checks, output limits. Depends on flint-core.
-                Redaction rules live in `flint_core::redact`, shared with the app.
-                Its `flint-mcp` binary is the same server without GPUI: CI's MCP e2e tests run it, and releases
-                ship it for Linux as static musl binaries (ADR-0016).
   flint-app/    The `flint` binary: windows, views, the terminal widget, settings UI, the bridge to core.
-                `flint mcp` runs flint-mcp instead of starting the UI.
   flint-e2e/    Tests only (not published): the fake API server replaying fixtures recorded from kind, and
                 the e2e harness. See TESTING.md.
 ```
@@ -115,7 +107,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 - The UI talks to the core only through `CoreHandle`. Commands go in over a channel that works with any runtime.
   Events come back through a queue (`flint_core::events`, #255) that a GPUI task drains to update entities. It is
   bounded however slowly it is read: state events (the cluster list, the active cluster, settings, a cluster's
-  discovery, the activity log) keep only their latest form per kind and cluster, a connection its latest attempt
+  discovery) keep only their latest form per kind and cluster, a connection its latest attempt
   starting and where it settled, and errors the last 64 (older ones are dropped, counted and logged). The order of
   what is left is the order of the last changes, so reading it ends where reading every event would. A reader
   that skips lists cannot tell from them that a context started over (re-pointed, even and back; removed and added
@@ -198,13 +190,13 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
     any other cluster. So does a local cluster served on another address, such as minikube's Docker driver on Linux
     (`192.168.49.2`, a bridge address). `protect_local_clusters = true` in `settings.toml` protects the known local
     clusters too;
-  - clusters in `trusted_clusters` in `settings.toml`, pinned to the context and API server URL like AI exposure
+  - clusters in `trusted_clusters` in `settings.toml`, pinned to the context and API server URL
     (`settings::ClusterPin`), so a re-pointed context is protected again;
   - clusters unlocked for this session (`protection::SessionUnlocks`): one confirmation naming the context and its
     server, pinned to that server, until Flint quits or Lock Again. Nothing is written to disk.
 - **A `settings.toml` that does not parse** (or a symlink to one that is gone, which is not a fresh install, and
   whose target is watched so restoring it reloads) opens nothing up (`Settings::unreadable_fallback`), at launch and on a
-  reload alike: nothing is exposed or trusted, and known local clusters are protected too, since the file may
+  reload alike: nothing is trusted, and known local clusters are protected too, since the file may
   have asked for that. The sidebar's banner says so. Unknown keys are ignored so newer files load; one within two
   edits of a known key (`protect_local_cluster`) is named in the log, since it would otherwise fail open silently.
 - **One gate in the core.** Every action that changes a cluster or runs code in it gets its client from the cluster
@@ -221,7 +213,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   one (a reload that finds no pin, such as a file caught half-written, proves nothing). Lock Again also counts as a
   newer request, and revokes a Trust still being written. A failed write leaves the cluster protected, and the lock
   menu offers the removal again while a pin is on disk. Trust goes through
-  `Command::SetTrusted`, which, like exposure, writes nothing if the context moved since the user confirmed. `flint mcp` stays read-only either way.
+  `Command::SetTrusted`, which writes nothing if the context moved since you confirmed.
 - **In the app.** The sidebar shows a lock button per cluster (`lock-<context>`): a closed lock while protected, an
   open one (in the warning tone) while unlocked, a shield while trusted, nothing for a known local cluster. Its
   menu offers Unlock for This Session…, Lock Again, Trust This Cluster… and Stop Trusting (also Remove the Old Trust
@@ -290,8 +282,6 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
     place of the server's replica count columns (Desired, Current and Ready, or each kind's equivalents)
     ([ADR-0021](./adr/0021-replica-ready-column.md)). The replaced server columns are kept in the layout with a
     priority above 0, so the **Wide** toggle (which shows `priority > 0` columns) puts them back beside Ready.
-  - **MCP** reads lists through the same `table` code but keeps the server's columns and `includeObject=Metadata`, so
-    `list_resources` does not change.
 - **Old ReplicaSet revisions (planned, #197):** ReplicaSets with 0 desired and 0 observed replicas and a Deployment as
   controller owner are left out of the list by default, with a count and a Show toggle in the header, remembered per
   cluster in `state.toml`. The text filter still matches them and shows them dimmed.
@@ -542,7 +532,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   marked, with a tooltip saying so. A shell's toolbar shows the same chip, with the full context and server in its tooltip; both mark a
   re-pointed context alike. With the longest chip and title, about two and a half tabs fit in 860 points.
 - **Identity.** A tab is its `TabKey` (what it reads or runs) on a `TabCluster`: the context name and the API server
-  URL it pointed at when the tab opened, as AI exposure (ADR-0009) and trusted clusters (ADR-0015) pin a cluster.
+  URL it pointed at when the tab opened, as trusted clusters (ADR-0015) pin a cluster.
   Opening a request on the same cluster shows its tab while the tab answers for it (`dock_model::reopens`): while its
   session starts, runs or retries, and for previous logs read to their end. A tab that failed, or a stream or shell
   that ended, keeps its output, and a fresh tab opens beside it. When a context is re-pointed at another server, a
@@ -872,232 +862,74 @@ files Flint loaded, because `--kubeconfig` takes only one file.
 
 If `helm` is not on the resolved `PATH`, the Helm section shows an install hint ([ADR-0004](./adr/0004-helm-via-cli.md)).
 
-## MCP server
+## Redaction
 
-`flint mcp` runs a Model Context Protocol server over stdio for AI agents such as Claude Code and Claude Desktop
-([ADR-0009](./adr/0009-read-only-mcp-server.md)). It does not start GPUI. It resolves `PATH`, loads kubeconfig and
-settings the same way the app does, and serves these six read-only tools. The set is frozen: a new tool needs its
-own ADR.
+`flint_core::redact` holds the redaction rules. The app masks Secret `data` and `stringData` values with them, and
+the shared tracing subscriber applies the credential redactor to process diagnostics before they reach stderr or
+`flint.log`. The app's log viewer, events and object views show the cluster's text as written.
 
-| Tool | Returns |
-|---|---|
-| `list_clusters` | Clusters marked Expose to AI: name, server, whether a connection works, and the scope when one is set |
-| `list_resource_kinds` | Kinds found by discovery for a cluster, CRDs included |
-| `list_resources` | Objects of a kind as Table rows (the `kubectl get -o wide` columns, CRD printer columns included), with namespace and label selector filters |
-| `get_resource` | One object as YAML |
-| `get_events` | Events for a namespace or one object |
-| `get_pod_logs` | The last lines of a container's logs |
+- **Credentials in text:** `flint_core::redact::redact_credentials` replaces each value that looks like a credential
+  with `[REDACTED:<kind>]`, keeping the key, the scheme, the user and host of a URL, and the rest of the line. It
+  covers:
+  - `Authorization`/`Proxy-Authorization` header values (Basic, Bearer and other schemes, also in JSON and Go
+    header maps; a Digest value is hidden to the end of the header, its closing quote when quoted or else the end
+    of the line, so its `response` never shows however the parameters are separated or quoted; an AWS SigV4
+    value is hidden through its last parameter, so its `Signature` never shows) and bearer tokens (8 characters
+    or more, or shorter with a digit; a token that looks like a key with a quoted value, `Bearer password="x"`,
+    is hidden with that value; after a credential key, `token: Bearer abc`, the scheme and the word after it
+    are hidden together whatever its length, unless that word is the next field, a flag or `key=`);
+  - `Cookie` and `Set-Cookie` header values, every cookie with its name: to the closing quote when quoted, to the
+    closing bracket of a list (a JSON array, a Go header map, `[]string{...}`; a bracket inside a quoted cookie
+    does not end it; quoted items become one quoted marker, `["[REDACTED:cookie]"]`, so JSON still parses), to
+    the closing apostrophe of a single-quoted header or value (`curl -H 'Cookie: ...'`, `Cookie='sid=...'`), or
+    else to the end of the line; a quoted cookie value (`session="v"`) does not end it. A JSON array that opens
+    at the end of its line (pretty-printed) after a `"Cookie"` or `"Set-Cookie"` key is found over the whole
+    text, and each item becomes `"[REDACTED:cookie]"`; a list is skipped only when every item is already a
+    marker. This header rule and the `Authorization` one also match right after an escaped `\n`,
+    as in a request dumped into a JSON string, where the value (a Digest one too) ends at the next escaped `\n`;
+  - passwords in URLs (`scheme://user:pass@host`), up to the authority's last `@`; a password with an unencoded
+    `/`, `?` or `#` is caught too, unless the part after the colon is a port (`:8443/`); and in Go MySQL DSNs,
+    which have no `://` (`user:pass@tcp(host:3306)/db`, also `unix(` and `udp(`), from the DSN's first `:` to
+    the `@` before the protocol; what ends the DSN tells what opened it: a quote (with as many backslashes, in
+    escaped JSON) opens it at the last such quote before the `@`, so its password can hold spaces, brackets,
+    apostrophes and escaped quotes (a closed address, such as a socket path, can hold spaces too); a bare DSN
+    starts after the last space, comma or opening brace and a field name (`"dsn":`, `dsn=`), or after the
+    last quote before it when that gives a longer password; DSNs in a comma list are each found;
+  - registry `auth` values in docker config JSON (`"auth": "<base64 user:pass>"`, at any escape level, and the
+    same key in YAML, also `auth :`, or a Python dict), when the value decodes to `user:password`;
+  - AWS access key ids (`AKIA`/`ASIA`) and secret access keys (by key name, or a 40-character mixed-case value on
+    the same line as a key id), GCP API keys, GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`),
+    GitLab (`glpat-`, `glrt-`, `gldt-`) and Slack (`xox?-`, `xapp-`) tokens, Slack webhook paths, Stripe live keys
+    (`sk_live_`, `rk_live_`), OpenAI (`sk-proj-`) and Anthropic (`sk-ant-`) keys, Azure SAS `sig=` values, JWTs;
+  - private key blocks (PEM and PGP). The BEGIN and END lines are kept. A BEGIN with no END hides the rest of the
+    text; an END with no BEGIN (a block whose start the log tail cut off) hides only the key lines right before
+    it, so a message that merely names the END line is kept;
+  - the values of keys ending in `password`, `passwd`, `secret`, `token`, `api_key`/`apikey`/`api-key`,
+    `access_key`, `secret_key`, `secret_key_base`, `private_key`, `account_key`, `encryption_key`, `signing_key`,
+    `master_key`, `ssh_key` or `credentials`, and of keys that are or end in `_pass`/`_pwd` (`DB_PASS`; not
+    `bypass`), with `=`, `:`, `=>`, `:=` or a URL-encoded `=`, bare or quoted, as in logfmt,
+    JSON (escaped JSON at any level, with escaped quotes inside the value), YAML, Ruby and Go, plus command-line
+    flags such as `--password hunter2`. A quoted value runs to its closing quote. A bare password after `: ` (an
+    unquoted password key, a colon and a space, as in YAML, headers and prose) runs to the end of the line, or to
+    an unescaped double quote (other than one opening a value after `=`) or escaped `\n` before it, so
+    `password: correct horse battery` is hidden whole, also when an earlier rule already hid its first word; a
+    single-quoted header ends at its closing apostrophe. Any other bare value runs to the next space or quote,
+    so `oauth token: unexpected status: 401` keeps the error. When a value is left alone, the search goes on
+    right after its key, so `pass: 3 fail: 0 token=x` still hides the token. Masks a workload already wrote (`****`, `[REDACTED]`) are left alone, and so are a few values that
+    are not credentials: a path after `PWD`/`OLDPWD` or a `credentials` key (`PWD=/app`,
+    `GOOGLE_APPLICATION_CREDENTIALS=/var/run/key.json`), and a bare number after a bare `pass` key
+    (`pass=1 failed=0`, `pass: 3 fail: 0`; `DB_PASS=123456` and `pass="123 example phrase"` are still hidden).
 
-Rules:
-
-- **Opt-in:** a cluster is visible only if `ai_exposed_clusters` in `settings.toml` has an entry with its context
-  name **and** the API server URL that context pointed to when the user exposed it. If the context now points to a
-  different server, for example because `flint mcp` was started with a different `KUBECONFIG` or the context was
-  re-pointed, it is treated as not exposed, and the app shows the toggle as off with a "cluster changed" note. The
-  user toggles exposure from the cluster sidebar. The list is read again on every call, and calls naming any other
-  cluster fail as if it did not exist.
-- **Read-only:** there are no tools that create, change, or delete anything, and no exec or port-forward.
-- **Names:** object, pod, namespace and container names are validated as single path segments before any request
-  (DNS-1123 names, or for other objects letters, digits and `-._:@`; never `.`, `..`, `/`, `%`, `?` or `#`), so a
-  name cannot reach another API path. The check runs before discovery, so a name that fails sends no request at
-  all; it gets a not-found error (a bad container name, the server's "not valid for pod") shaped like the API
-  server's, naming only what the caller sent. Discovery likewise leaves out any resource whose group, version or
-  plural is not a valid single path segment. RBAC names that are not DNS-1123 and use other characters (spaces, `+`, `~`, non-ASCII)
-  cannot be read this way.
-- **Scope (#67):** an exposed cluster's entry may list the namespaces and kinds an agent may read
-  ([ADR-0013](./adr/0013-agent-trust-model.md)): `namespaces` and `kinds` (kind ids, `pods`, `deployments.apps`) on
-  its `ai_exposed_clusters` entry (`settings::AiExposure`, `settings::AiScope`). Missing or empty means everything,
-  so entries written before scopes load unchanged. The file is refused (nothing is exposed) rather than read as
-  everything when an entry has a key it does not know (`namespace` for `namespaces`; the error names it), when a list
-  names only blank entries, or when two entries name the same context and server (the first would decide). A Flint
-  older than this reads a scoped entry as the whole cluster: an agent configured with an old `flint mcp` binary is
-  not limited. The policy (`flint-mcp`'s `policy.rs`) applies it to every tool, after the names are checked (above),
-  so a name that is not valid gets the same not-found scoped or not:
-  - `list_clusters` reports a cluster's scope, so the agent asks within it, and its default namespace only when
-    the scope allows it;
-  - `list_resource_kinds` lists only kinds in scope; with a namespace scope, cluster-scoped kinds (nodes, namespaces,
-    CRDs) only when the kinds scope names them;
-  - `list_resources` and `get_resource` resolve kinds among those in scope only, and check the namespace; a list
-    across all namespaces on a namespace-scoped cluster lists each namespace of the scope in turn, with no continue
-    token (the agent pages one namespace at a time; a server token could name objects outside the scope); when the
-    namespaces' pages come with different columns, every row falls back to the plain layout (name, namespace, age);
-  - `get_events` follows the namespace scope the same way, and drops events about objects of kinds out of scope
-    (looked up in discovery by Kind and group; a kind discovery does not list is dropped on a scoped cluster); an
-    `object_kind` out of scope fails before anything is fetched, and `truncated` counts only events in scope. On a
-    scoped cluster, events are read only this way: the event kinds (`events`, `events.events.k8s.io`) are out of
-    scope for `list_resources` and `get_resource`, even when named, since an event in an allowed namespace can be
-    about a node or a Secret the scope hides;
-  - `get_pod_logs` needs pods and the pod's namespace in scope.
-
-  Anything outside the scope, including a kind that does not exist on a scoped cluster, fails with one
-  "outside the scope" error that names only the cluster (`policy::out_of_scope`), so an agent cannot tell what exists
-  beyond its scope. The
-  app edits the scope in the Expose to AI dialog and in Edit AI Scope (`workspace::EditAiScope`, from the sidebar's
-  "AI" badge, which reads "AI·" when the cluster is scoped, or the palette). Both show pickers
-  (`ui/scope_picker.rs`): the cluster's listable kinds from discovery and, for the active cluster, its namespaces,
-  plus whatever the scope already names, and a field to add a namespace by name (for another cluster, or one whose
-  namespaces cannot be listed). Exposing writes the entry and its scope in one rewrite of `settings.toml`
-  (`Command::SetAiExposed`, which, as before, writes nothing if the context moved since the dialog opened); exposing
-  a re-pointed context again starts from the scope its old entry had. Edit AI Scope saves through
-  `Command::SetAiScope` (`settings::set_ai_scope`), which changes the lists of an entry the file still holds for that
-  context and server, with the scope the dialog opened with: it never exposes a cluster hidden while the dialog was
-  open, nor overwrites a scope changed on disk meanwhile (it says to open the dialog again). A namespace still typed
-  in the field is added on confirming; text that is not a namespace name keeps the dialog open, saying why. The
-  kind picker does not offer the event kinds: events follow the namespaces and kinds chosen.
-  - What a scope cannot hide: text in objects the agent may read can still name things outside it, such as the node
-    a pod runs on (`spec.nodeName`, a scheduling event's message). Naming `namespaces` in the kinds scope shows every
-    namespace's name.
-- **Redaction:** Secret `data` and `stringData` values are replaced with a marker, and only the keys are kept. The
-  items of a `SecretList`, which carry no `kind`, and whatever is read as a Secret are redacted the same way.
-  `metadata.managedFields` is removed from all output.
-  - **Credentials in text** ([ADR-0013](./adr/0013-agent-trust-model.md)): `flint_core::redact::redact_credentials`
-    replaces each value that looks like a credential with `[REDACTED:<kind>]`, keeping the key, the scheme, the user
-    and host of a URL, and the rest of the line. It covers:
-    - `Authorization`/`Proxy-Authorization` header values (Basic, Bearer and other schemes, also in JSON and Go
-      header maps; a Digest value is hidden to the end of the header, its closing quote when quoted or else the end
-      of the line, so its `response` never shows however the parameters are separated or quoted; an AWS SigV4
-      value is hidden through its last parameter, so its `Signature` never shows) and bearer tokens (8 characters
-      or more, or shorter with a digit; a token that looks like a key with a quoted value, `Bearer password="x"`,
-      is hidden with that value; after a credential key, `token: Bearer abc`, the scheme and the word after it
-      are hidden together whatever its length, unless that word is the next field, a flag or `key=`);
-    - `Cookie` and `Set-Cookie` header values, every cookie with its name: to the closing quote when quoted, to the
-      closing bracket of a list (a JSON array, a Go header map, `[]string{...}`; a bracket inside a quoted cookie
-      does not end it; quoted items become one quoted marker, `["[REDACTED:cookie]"]`, so JSON still parses), to
-      the closing apostrophe of a single-quoted header or value (`curl -H 'Cookie: ...'`, `Cookie='sid=...'`), or
-      else to the end of the line; a quoted cookie value (`session="v"`) does not end it. A JSON array that opens
-      at the end of its line (pretty-printed) after a `"Cookie"` or `"Set-Cookie"` key is found over the whole
-      text, and each item becomes `"[REDACTED:cookie]"`; a list is skipped only when every item is already a
-      marker. This header rule and the `Authorization` one also match right after an escaped `\n`,
-      as in a request dumped into a JSON string, where the value (a Digest one too) ends at the next escaped `\n`;
-    - passwords in URLs (`scheme://user:pass@host`), up to the authority's last `@`; a password with an unencoded
-      `/`, `?` or `#` is caught too, unless the part after the colon is a port (`:8443/`); and in Go MySQL DSNs,
-      which have no `://` (`user:pass@tcp(host:3306)/db`, also `unix(` and `udp(`), from the DSN's first `:` to
-      the `@` before the protocol; what ends the DSN tells what opened it: a quote (with as many backslashes, in
-      escaped JSON) opens it at the last such quote before the `@`, so its password can hold spaces, brackets,
-      apostrophes and escaped quotes (a closed address, such as a socket path, can hold spaces too); a bare DSN
-      starts after the last space, comma or opening brace and a field name (`"dsn":`, `dsn=`), or after the
-      last quote before it when that gives a longer password; DSNs in a comma list are each found;
-    - registry `auth` values in docker config JSON (`"auth": "<base64 user:pass>"`, at any escape level, and the
-      same key in YAML, also `auth :`, or a Python dict), when the value decodes to `user:password`;
-    - AWS access key ids (`AKIA`/`ASIA`) and secret access keys (by key name, or a 40-character mixed-case value on
-      the same line as a key id), GCP API keys, GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`),
-      GitLab (`glpat-`, `glrt-`, `gldt-`) and Slack (`xox?-`, `xapp-`) tokens, Slack webhook paths, Stripe live keys
-      (`sk_live_`, `rk_live_`), OpenAI (`sk-proj-`) and Anthropic (`sk-ant-`) keys, Azure SAS `sig=` values, JWTs;
-    - private key blocks (PEM and PGP). The BEGIN and END lines are kept. A BEGIN with no END hides the rest of the
-      text; an END with no BEGIN (a block whose start the log tail cut off) hides only the key lines right before
-      it, so a message that merely names the END line is kept;
-    - the values of keys ending in `password`, `passwd`, `secret`, `token`, `api_key`/`apikey`/`api-key`,
-      `access_key`, `secret_key`, `secret_key_base`, `private_key`, `account_key`, `encryption_key`, `signing_key`,
-      `master_key`, `ssh_key` or `credentials`, and of keys that are or end in `_pass`/`_pwd` (`DB_PASS`; not
-      `bypass`), with `=`, `:`, `=>`, `:=` or a URL-encoded `=`, bare or quoted, as in logfmt,
-      JSON (escaped JSON at any level, with escaped quotes inside the value), YAML, Ruby and Go, plus command-line
-      flags such as `--password hunter2`. A quoted value runs to its closing quote. A bare password after `: ` (an
-      unquoted password key, a colon and a space, as in YAML, headers and prose) runs to the end of the line, or to
-      an unescaped double quote (other than one opening a value after `=`) or escaped `\n` before it, so
-      `password: correct horse battery` is hidden whole, also when an earlier rule already hid its first word; a
-      single-quoted header ends at its closing apostrophe. Any other bare value runs to the next space or quote,
-      so `oauth token: unexpected status: 401` keeps the error. When a value is left alone, the search goes on
-      right after its key, so `pass: 3 fail: 0 token=x` still hides the token. Masks a workload already wrote (`****`, `[REDACTED]`) are left alone, and so are a few values that
-      are not credentials: a path after `PWD`/`OLDPWD` or a `credentials` key (`PWD=/app`,
-      `GOOGLE_APPLICATION_CREDENTIALS=/var/run/key.json`), and a bare number after a bare `pass` key
-      (`pass=1 failed=0`, `pass: 3 fail: 0`; `DB_PASS=123456` and `pass="123 example phrase"` are still hidden).
-
-    The patterns err toward redacting. A test keeps the redactor as it was on master after #235 and checks, over
-    every unit-test input and each credential shape in each wrapper a log puts it in, that every byte it hid is
-    still hidden, apart from two intended narrowings: the quotes a quoted list keeps around its marker, and the
-    text after a single-quoted cookie value's closing apostrophe.
-  - **Where it applies:** every line `get_pod_logs` returns; every event message `get_events` returns; every
-    `list_resources` cell (printer columns show event, status and condition messages); every string, at any depth,
-    under a `note` key or a key ending in `message` or `messages` (also each string of a list there) in
-    `get_resource` (event messages and notes, status and condition messages, container termination messages, which
-    can be the last log lines, operators' `failureMessage` or `errorMessage`, and lists such as `messages`), every
-    annotation value, at any depth (tools keep whole objects there; kubectl's last-applied configuration is
-    parsed and redacted like the live object, so an argument after `--password` is hidden there too), and
-    container
-    `args` and `command` lists, where the element after a
-    flag such as `--password` is hidden whole; and tool error text. ConfigMaps are left as they are. Logs are
-    redacted before the 256 KiB cap, so each value is seen next to its label, and the cap drops a line it would cut
-    in the middle; when that leaves nothing, because the last line alone is longer than the cap, `get_pod_logs`
-    returns an empty `log` with a `note` that says so. Each result says how many values it returns replaced, not
-    counting markers the workload wrote itself (`"redacted"` in JSON, a `# redacted=N`
-    first line on YAML). The server's instructions and tool descriptions tell agents about the markers.
-  - **Speed:** one Aho-Corasick pass over the whole text finds trigger words; only lines holding one are matched,
-    and only against the rules those triggers start. Private key blocks are found first, over the whole text. The
-    `regex` crate runs in linear time, so no input backtracks catastrophically. No pattern captures a value of
-    open-ended length: a quoted value's or a rest-of-line value's end is found by one forward scan and the next
-    match starts after it, so a line costs time linear in its length. A test redacts 1 MiB lines packed with quoted pairs in well under the
-    2 s it allows.
-  - **Not redacted:** ConfigMap data, literal `env` values in pod specs, and custom resource fields other than
-    messages, annotations and argument lists reach the agent as the cluster returns them.
-  - **The app is unchanged:** its log viewer, events and object views show the cluster's text as written, since
-    people look at their own cluster there.
-- **Activity log (UP-16, `flint_core::activity`):** every call is recorded as one JSON line in
-  `agent-activity.jsonl` in the config directory: time, tool, cluster and the server it is exposed with, what the call
-  named (kind, namespace, object, container), how many items and bytes came back, whether it was cut short, and
-  whether it ended, failed or was denied (a cluster not exposed, where the agent reads "not found", or a request
-  outside its scope, where it reads one "outside the scope" error whatever it named). The count and the cut-short flag are read from the reply's own fields, so they are what the agent saw.
-  The returned content is never recorded. At 1 MiB the file is renamed to `agent-activity.1.jsonl` (replacing the one
-  before) and a new one starts. Writers hold an exclusive `flock` on `agent-activity.lock` while they check, rotate
-  and append, so several `flint mcp` processes (and concurrent calls in one) never rotate a file twice. Logging is
-  best-effort: a writer waits at most 1 s for the lock, then skips its record, so a stalled writer cannot hold up
-  other processes' replies; a write that fails is logged and does not fail the call. Readers take no lock: if the
-  log rotated while they read the two files (the previous file is then another one), they read both again. The
-  files, and the lock file, are the owner's only (0600: they name clusters and objects),
-  and a line cut off before its newline is ended before the next record, so it costs only itself. Text fields hold
-  what the agent wrote, so each is cut at 253 bytes: an agent cannot flush the log with a few huge names. Each record
-  also has keys of the full context and server, which the app matches by. The server is the one the call's own
-  settings and kubeconfig resolved; it is stored as shown (without credentials), and its key is of the endpoint the
-  cluster pin compares (the kubeconfig's URL without a trailing slash), so two servers that show alike are not taken
-  for one. That URL can hold a password or token, so the server key is an HMAC-SHA256 digest (ring, cut to 128 bits)
-  under a random 32-byte key in `activity.key` beside the log: owner-only, made on first use by whichever process
-  comes first (written to a file of its own, then linked into place without replacing one already there), and read
-  by the core with the log, off the UI thread, for the app to key the tab's own server. Without a usable key file, a record has no server key and its tab matches it
-  by context alone. The context key stays an unkeyed FNV-1a hash: context names are in the record anyway. Server
-  keys from before the keyed digest no longer match, so those calls no longer show in their cluster's tab. A server
-  key is never guessed from the shown server, which can drop a query or be a placeholder.
-  `list_clusters` names no cluster, so its record holds the keys of each cluster it probed (the first 256, and a
-  count of the rest, so one record stays far below the 1 MiB cap), and it shows in each of their tabs. When it
-  probed more than it lists, it also shows in the tab of every cluster it does not list, marked as one that may have
-  probed it, so no tab claims a call never happened. A call the router answers without running its tool (an unknown tool, arguments that do not fit) is
-  recorded as failed, with what its arguments name. A context re-pointed at another
-  server is another cluster: its activity tab shows the calls on the server it was opened for, newest first, and
-  offers Edit AI Scope only while the context still points there. The core watches both files beside `settings.toml` and sends
-  the log to the app (`Event::AgentActivity`) at start and whenever it changes. The cluster's "AI" badge, or Show
-  Agent Activity, opens a dock tab with the cluster's calls, newest first, and Edit AI Scope.
-- **Bounded output:** lists, events and logs have default and maximum sizes (for example 200 objects, 200 events
-  and 500 log lines), and lists, objects and logs are also capped at 256 KiB. When
-  output is cut short, the result says so, so a large cluster cannot flood an agent's context.
-- **Bounded work (`flint_mcp::Limits`, #252):** rmcp starts a task per request and per reply and limits neither, so
-  Flint does. At most 16 tool calls run at once and 48 more wait for a turn; past those a call is refused at once with
-  a tool error ("too many tool calls in flight"; retry). A running call holds its turn until it ends: when the client
-  cancels it (`notifications/cancelled`, which drops its Kubernetes requests, a connecting exec plugin included) or
-  after 60 s, with a timeout naming the cluster's server (redacted like every reply). A wrapping transport counts the
-  bytes of replies handed to it and not written yet, and the requests read and not answered: while the replies pass
-  8 MiB it reads nothing more, so a client that stops reading stdout gets nothing more run or answered (refusals and
-  replies to other requests included); a request read while 128 are unanswered is refused there at once, as is one
-  whose id is still in flight; notifications, a cancellation in particular, always pass. A request counts until its
-  reply reaches the transport, or, once cancelled, until nothing works on it (a tool call's handler has ended). When
-  the client closes its end, the stream ends once every request read is answered and every refusal written, or once
-  no reply has been written for the call deadline plus 5 s, so a client that stopped reading stdout cannot keep the
-  process alive. While replies pass the budget, input is read ahead, unacted on, to see stdin close. Reading stops at
-  128 messages or once 8 MiB is queued; the message that crosses 8 MiB is kept whole, and a line is at most 16 MiB, so
-  the queue holds under 24 MiB of JSON. With that queue full stdin's end cannot be seen, so the same wait with no reply written counts the
-  client as gone and ends the connection. Clusters connect through the
-  per-cluster client cache, each connection bounded by its own 30 s timeout; the admission limit bounds how many
-  connect at once. Every call is recorded in the activity log on its own path (refused, cancelled and timed-out calls
-  as failed, tool calls refused at the transport too; a call refused or cancelled before it is admitted is recorded by
-  its tool alone, since its arguments are unvalidated, and shows on no cluster's activity), waiting at most 2 s for the file; a record that cannot be
-  written in time is skipped and logged.
-- **stdout is the protocol channel.** Diagnostics go to stderr and Flint's own events also go to the rotating log
-  shared with the app. Both destinations use `FLINT_LOG` (else `RUST_LOG`) if set. Otherwise stderr shows warnings
-  and errors, adding info with `--verbose`, and the file records info (`flint_core::bootstrap::log_filter`). A
-  writer thread owns the file, so logging never blocks the thread that emits an event; when it falls behind, events
-  are dropped from the file but still reach stderr.
-
-The read functions (dynamic list, get, events, logs) live in `flint-core`, where the UI uses them as well. Only the
-tool layer and the policy (opt-in, limits) live in `flint-mcp`. The redaction rules live in `flint_core::redact`, so
-the app and the MCP server hide the same Secret values. The MCP server applies the credential redactor to text in
-tool results. The shared tracing subscriber also applies it to process diagnostics.
+  The patterns err toward redacting. A test keeps the redactor as it was on master after #235 and checks, over
+  every unit-test input and each credential shape in each wrapper a log puts it in, that every byte it hid is
+  still hidden, apart from two intended narrowings: the quotes a quoted list keeps around its marker, and the
+  text after a single-quoted cookie value's closing apostrophe.
+- **Speed:** one Aho-Corasick pass over the whole text finds trigger words; only lines holding one are matched,
+  and only against the rules those triggers start. Private key blocks are found first, over the whole text. The
+  `regex` crate runs in linear time, so no input backtracks catastrophically. No pattern captures a value of
+  open-ended length: a quoted value's or a rest-of-line value's end is found by one forward scan and the next
+  match starts after it, so a line costs time linear in its length. A test redacts 1 MiB lines packed with quoted pairs in well under the
+  2 s it allows.
 
 ## Look and keyboard
 
@@ -1169,8 +1001,8 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   - Speed: matching runs when the query changes, never while drawing, over labels prepared when the palette opens,
     with a cheap subsequence pass before the scoring; the rows are a virtual list, so long argument lists (thousands
     of namespaces) stay within a frame per keystroke.
-  - Later features register their actions and the palette lists them: change namespace, toggle watch mode, toggle
-    Expose to AI, disconnect a cluster, open the diagram.
+  - Later features register their actions and the palette lists them: change namespace, toggle watch mode,
+    disconnect a cluster, open the diagram.
 - **Action registry (`flint-app/src/ui/registry.rs`):** every interactive control is a named GPUI action with a Title
   Case label, a description, a category (Flint, Cluster, Namespace, View, List, Detail, Logs, Terminal), typed
   arguments (so a palette can offer pickers), default keys, and whether the palette shows it (automation-only actions
@@ -1266,7 +1098,7 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   on macOS and `$XDG_CONFIG_HOME/flint/` (default `~/.config/flint/`) on Linux. `state.toml` stays beside
   `settings.toml` on Linux too, so the same directory override covers both files
   ([ADR-0016](./adr/0016-linux-appimage.md)).
-- `settings.toml`: `appearance`, `ai_exposed_clusters`, `trusted_clusters`, `protect_local_clusters`, extra kubeconfig paths, watch mode (global plus per-cluster), log buffer size (`log_buffer_lines`, `log_buffer_mib`, and `log_total_mib` for all tabs together), a `path`
+- `settings.toml`: `appearance`, `trusted_clusters`, `protect_local_clusters`, extra kubeconfig paths, watch mode (global plus per-cluster), log buffer size (`log_buffer_lines`, `log_buffer_mib`, and `log_total_mib` for all tabs together), a `path`
   override, and a `helm` binary override. From M5.5 also `warm_clusters`,
   `log_analysis_clusters` (context, server URL, CLI, binary path, and whether to confirm each send), the log
   analysis line limit, and a `claude` binary override.
@@ -1282,11 +1114,8 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   A cluster entry's own `proxy-url` wins. Otherwise a set `url` replaces `HTTPS_PROXY` and `NO_PROXY` (only its own
   `no_proxy` list exempts servers from it); a `no_proxy` list without a `url` replaces `NO_PROXY` alone. `no_proxy`
   takes `NO_PROXY` entries: names, `.domain` or `*.domain` suffixes, IP addresses and CIDR ranges, each with an
-  optional `:port`, or `*`. It is read at startup (`bootstrap`, in the app and `flint mcp`); in the app, an edit to
-  the file applies after a restart. `flint mcp` reads `settings.toml` on every call and puts a changed `[proxy]` in
-  use as a fresh start would (`ProxySetting::follow_in_this_process`): kubeconfig is loaded again under it, so routes
-  and the AI exposure pinned to them are checked again, and its cached clients, keyed by the proxy generation, are
-  built again; a call already running finishes on the client it holds. `CoreHandle::apply_proxy` saves a new setting
+  optional `:port`, or `*`. It is read at startup (`bootstrap`); an edit to the file applies after a restart.
+  `CoreHandle::apply_proxy` saves a new setting
   and puts it in use at once
   (`manager/proxy_change.rs`): every kubeconfig load records the setting generation it chose routes under
   (`LoadedKubeconfig::proxy_generation`), a slot loaded under an older one is held (nothing new connects, no session
@@ -1320,7 +1149,7 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   a SOCKS one: client-go sends `socks5` names to the proxy and refuses `socks5h`, so a Helm run there is refused
   (`HelmError::SocksProxy`). The URL is shown, logged and saved in grants only
   as its address, with an opaque keyed digest of its account (`connection::proxy::route_identity`), so a changed
-  proxy or account voids trust, unlocks, AI exposure and keep watching like any other route change. `ProxySetting`'s
+  proxy or account voids trust, unlocks and keep watching like any other route change. `ProxySetting`'s
   `Debug` hides the credentials too.
 - `state.toml`: window layout (the widths of the cluster column, navigation and detail pane, and the dock's height,
   which the user drags), cluster order and pins in the sidebar, the last view open in each cluster, and the namespace
@@ -1328,9 +1157,7 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   direction). A column that is gone falls back to the kind's default order. The expanded "… N more" rows are saved
   per cluster in `[nav_more]`, keyed by context name, with section titles and `#empty-groups` for the empty groups
   row. The old-revisions toggle is planned.
-- `agent-activity.jsonl` and `agent-activity.1.jsonl`: the agent activity log, written by `flint mcp` and rotated at
-  1 MiB ([MCP server](#mcp-server)).
-- `flint.log`: process diagnostics from the app and MCP, in `~/Library/Logs/Flint/` on macOS and
+- `flint.log`: process diagnostics from the app, in `~/Library/Logs/Flint/` on macOS and
   `$XDG_STATE_HOME/flint/` on Linux (default `~/.local/state/flint/`). The file is owner-only and keeps three
   backups, rotating by size at 4 MiB. Its events come from Flint targets. If the file is unavailable, diagnostics
   still go to stderr.
@@ -1342,7 +1169,7 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
 
 | Milestone | Delivers |
 |---|---|
-| M0 | Cargo workspace, GPUI window, kubeconfig loading, cluster sidebar, connect and health check, PATH resolution, read-only `flint mcp` server with Expose to AI toggle |
+| M0 | Cargo workspace, GPUI window, kubeconfig loading, cluster sidebar, connect and health check, PATH resolution |
 | M1 | Discovery-driven navigation, Table lists (spike first), watch manager with both modes, generic detail and YAML view, namespace filter |
 | T | Test foundation: unit tests for every module, headless view tests, automation channel (test builds only), `flint-e2e` harness, recorded fake API server, Linux kind e2e, e2e screenshots ([TESTING.md](./TESTING.md)) |
 | M1.5 | Look and keyboard: Flint Light and Flint Dark themes with orange accents that follow macOS, command palette, resource switcher |

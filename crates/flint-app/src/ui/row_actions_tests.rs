@@ -2160,10 +2160,11 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
     cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
     draw(cx, &t);
     assert_eq!(pods.waiting(), [Freshness::Cached], "listed again, once");
-    // It changes again while that list runs: the list is out of date once it arrives.
+    // It changes again while that list runs: the next relist uses twice the initial delay.
     change_web(cx, &t, "4").await;
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));
-    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    cx.executor()
+        .advance_clock(crate::ui::detail::RELIST_DELAY * 2);
     draw(cx, &t);
     assert_eq!(pods.waiting(), [Freshness::Cached]);
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));
@@ -2183,8 +2184,10 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
     press(cx, &t, "escape");
 
     // A failed list: Shell stays enabled, and the keys run it.
+    // (The relists so far came from the timer, so the delay is still backed off: 8 s.)
     change_web(cx, &t, "5").await;
-    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    cx.executor()
+        .advance_clock(crate::ui::detail::RELIST_DELAY * 4);
     draw(cx, &t);
     pods.answer(cx, &t, Err("the server is busy".into()));
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
@@ -2197,6 +2200,39 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
         .advance_clock(crate::ui::detail::RELIST_DELAY * 10);
     draw(cx, &t);
     assert_eq!(pods.asked(), asked);
+}
+
+// covers UP-47: a workload that keeps changing has its pods relisted at a growing delay, but
+// one quiet for 30 s goes back to the first delay.
+#[gpui_kit::test]
+async fn a_quiet_workload_relists_soon_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    select_row(cx, &t, "web");
+    let_pods_list(cx, &t);
+    let ready = || Ok(vec![workload_pod("web-a", true, &["app"])]);
+    pods.answer(cx, &t, ready());
+    change_web(cx, &t, "2").await;
+    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    draw(cx, &t);
+    // It changes while that list runs: the next relist waits twice as long.
+    change_web(cx, &t, "3").await;
+    pods.answer(cx, &t, ready());
+    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    draw(cx, &t);
+    assert!(pods.waiting().is_empty(), "backed off");
+    // Quiet for 30 s: the relist that was due ran, and the delay starts over.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    draw(cx, &t);
+    pods.answer(cx, &t, ready());
+    change_web(cx, &t, "4").await;
+    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    draw(cx, &t);
+    assert_eq!(pods.waiting(), [Freshness::Cached], "the first delay again");
 }
 
 // covers UP-47: a Shell that gave up waiting drops its list: the next Shell lists again

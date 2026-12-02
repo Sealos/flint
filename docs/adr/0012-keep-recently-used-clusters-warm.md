@@ -33,8 +33,6 @@ time.
   sidebar, through `safe_error_summary`, never as toasts.
 - **Nothing on launch.** The warm set starts empty. A cluster connects only after the user selects it, as before.
   Kubeconfig changes that remove or re-point a warm context make it cold.
-- **MCP is not affected.** `flint mcp` is a separate process with its own connections. Warm stores in the app do not
-  widen what an agent can read.
 
 ## Amendment: keep watching a cluster (v0.6, #101)
 
@@ -49,8 +47,7 @@ launch**.
   the feed while it is neither. Alerts go through the existing alert center.
 - **Limit.** At most 32 clusters, the capacity of `TrendStore`. The 33rd is refused with a message.
 - **Read only.** The feed has its own connection with a read client and no write client. The slot's connection,
-  write credential and write gate are unchanged, so a background cluster gains no write path. `flint mcp` does not
-  read this setting.
+  write credential and write gate are unchanged, so a background cluster gains no write path.
 - **Switching.** Selecting a watched cluster hands its running feed over: the overview reads it, and the slot
   starts no feed of its own, so nothing is listed again. Leaving the cluster keeps the same feed running. Only a
   feed that is up, on the slot and whole definition it was started for, is handed over; a changed definition or
@@ -102,7 +99,7 @@ launch**.
   does not clear it. It is bound to the route it was made on like a saved entry, so a context pointed elsewhere drops
   it. It counts toward the limit of 32 and needs the same consent for an exec plugin, held under the same grant: every
   Off ends that grant at once, a saved Off included, and an approval sent before an Off or a quit is not held. It is
-  never written, so `flint mcp` and the next launch see only the saved choice. The sidebar badge, home card and
+  never written, so the next launch sees only the saved choice. The sidebar badge, home card and
   overview button add "· this session"; a cluster turned off for the session alone reads "paused · this session".
 
 ## Amendment: no memory budget (2026-11-25)

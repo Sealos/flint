@@ -27,6 +27,7 @@ impl ScreenModel {
             counts: self
                 .counts
                 .iter()
+                .filter(|_| self.status == Status::Ready)
                 .map(|count| ExternalSecretsCountState {
                     kind: count.kind.plural(),
                     text: count.text.clone(),

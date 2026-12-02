@@ -1442,6 +1442,7 @@ fn namespace_limit(listed: &[&str], denied: &[&str]) -> flint_core::NamespaceLim
         reason: "server text \"quoted-user\"".into(),
         revisions: vec![1; listed.len()],
         unlisted: 0,
+        ..Default::default()
     }
 }
 
@@ -1791,6 +1792,7 @@ async fn a_selection_outlives_its_namespace_leaving_a_limited_list(cx: &mut Test
             reason: "pods is forbidden".into(),
             revisions: vec![revision],
             unlisted: 0,
+            ..Default::default()
         }));
         Arc::new(snapshot)
     };
@@ -1840,6 +1842,7 @@ async fn banners_say_what_the_rows_cover(cx: &mut TestAppContext) {
         reason: "pods is forbidden".into(),
         revisions: vec![1, 1],
         unlisted: 0,
+        ..Default::default()
     }));
     list.update(cx, |list, cx| list.set_snapshot(Arc::new(limited), cx));
     cx.wait_for(window, WAIT, |window, _| {

@@ -221,7 +221,7 @@ fn installs_with_different_keys_have_different_digests() {
 #[test]
 fn one_install_keeps_its_identity_across_processes() {
     let dir = tempfile::tempdir().unwrap();
-    // A restart, or the other of the app and `flint mcp`: each opens the file afresh.
+    // A restart, or another Flint process: each opens the file afresh.
     let first = route_identity_with(ACCOUNT, || open_route_key(dir.path()));
     let second = route_identity_with(ACCOUNT, || open_route_key(dir.path()));
     assert!(first == second, "the identity survives a restart");

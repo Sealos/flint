@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::settings::AiExposureState;
 use flint_core::{ConnectionState, Event, KindId, ServerVersion, Settings, SyncState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -85,9 +84,9 @@ async fn the_sidebar_lists_every_context_once_without_connecting(cx: &mut TestAp
             .all(|(_, _, s)| *s == ConnectionState::Disconnected)
     );
 
-    // One row per context, in that order, each with its own AI toggle.
-    let rows = t.ids_with_prefix(cx, "expose-");
-    let expected: Vec<String> = names.iter().map(|n| format!("expose-{n}")).collect();
+    // One row per context, in that order, each with its own status dot.
+    let rows = t.ids_with_prefix(cx, "cluster-dot-");
+    let expected: Vec<String> = names.iter().map(|n| format!("cluster-dot-{n}")).collect();
     assert_eq!(rows, expected);
 
     // The ARN's row: its short name, and the full context, server and state in the tooltip.
@@ -189,7 +188,7 @@ async fn no_usable_kubeconfig_shows_what_was_searched(cx: &mut TestAppContext) {
     assert_eq!(clusters, 0);
     assert_eq!(paths, [(missing, false)]);
     assert_eq!(errors, 0);
-    assert!(t.ids_with_prefix(cx, "expose-").is_empty());
+    assert!(t.ids_with_prefix(cx, "cluster-dot-").is_empty());
     assert!(t.find(cx, "kubeconfig-empty").is_some());
     let env = match std::env::var_os("KUBECONFIG") {
         Some(v) if !v.is_empty() => v.to_string_lossy().into_owned(),
@@ -235,7 +234,7 @@ async fn no_usable_kubeconfig_shows_what_was_searched(cx: &mut TestAppContext) {
     assert_eq!(names, ["good"]);
     assert_eq!(errors.len(), 1);
     assert!(errors[0].0.ends_with("broken.yaml"), "{errors:?}");
-    assert_eq!(t.ids_with_prefix(cx, "expose-"), ["expose-good"]);
+    assert_eq!(t.ids_with_prefix(cx, "cluster-dot-"), ["cluster-dot-good"]);
     assert!(t.find(cx, "kubeconfig-empty").is_none());
     let error = t.find(cx, "kubeconfig-error-0").unwrap();
     assert!(
@@ -246,32 +245,24 @@ async fn no_usable_kubeconfig_shows_what_was_searched(cx: &mut TestAppContext) {
     assert!(tip.starts_with(&errors[0].0.display().to_string()), "{tip}");
 }
 
-// covers UP-04: a context whose connection failed can still be exposed: its AI toggle stays
-// enabled.
+// covers UP-04: a context whose connection failed keeps its row, and nothing is watched on it.
 #[gpui_kit::test]
-async fn a_failed_connection_leaves_the_toggles_enabled(cx: &mut TestAppContext) {
+async fn a_failed_connection_keeps_its_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.activate(cx, "kind-beta").await;
     t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
         .await;
-    let toggle = t.find(cx, "expose-kind-beta").unwrap();
-    assert_ne!(toggle.disabled(), Some(true));
-    assert!(
-        toggle
-            .description()
-            .unwrap()
-            .starts_with("Hidden from AI agents")
-    );
+    assert!(t.find(cx, "cluster-kind-beta").is_some());
     // Nothing is watched on a failed cluster, so the header's watch mode is off.
     assert_eq!(t.find(cx, "watch-mode").unwrap().disabled(), Some(true));
-    assert!(t.available(cx).contains(&"workspace::ExposeToAi"));
+    assert!(t.available(cx).contains(&"workspace::SelectCluster"));
     assert!(t.find(cx, "settings-error").is_none());
 }
 
-// covers UP-12: a malformed settings.toml shows a banner at the top of the sidebar, exposes
-// nothing, and disables every AI toggle and the watch mode, whose actions are refused. Once the
-// file is fixed, they work again.
+// covers UP-12: a malformed settings.toml shows a banner at the top of the sidebar, trusts
+// nothing, and disables the watch mode, whose actions are refused. Once the file is fixed, the
+// banner goes.
 #[gpui_kit::test]
 async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
     cx: &mut TestAppContext,
@@ -279,7 +270,7 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("settings.toml"),
-        "ai_exposed_clusters = [{ context = \"kind-alpha\" \n",
+        "trusted_clusters = [{ context = \"kind-alpha\" \n",
     )
     .unwrap();
     let t = open_workspace(cx, dir.path()).await;
@@ -288,32 +279,21 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
     assert_eq!(
         banner.label(),
         Some(
-            "settings.toml is invalid. Until it is fixed, nothing is exposed to AI or trusted, and clusters on this machine are protected too."
+            "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too."
         )
     );
     assert!(!banner.description().unwrap_or_default().is_empty());
     t.activate(cx, "kind-alpha").await;
-    for id in ["expose-kind-alpha", "expose-kind-beta", "watch-mode"] {
-        assert_eq!(t.find(cx, id).unwrap().disabled(), Some(true), "{id}");
-    }
+    assert_eq!(t.find(cx, "watch-mode").unwrap().disabled(), Some(true));
     let available = t.available(cx);
-    assert!(
-        !available.contains(&"workspace::ExposeToAi"),
-        "{available:?}"
-    );
     assert!(!available.contains(&"workspace::WatchAllKinds"));
     assert!(available.contains(&"workspace::SelectCluster"));
-    let exposure = t.model.read_with(cx, |m, _| {
-        let alpha = m
-            .clusters
-            .iter()
-            .find(|c| c.info.name == "kind-alpha")
-            .unwrap();
-        m.ai_exposure(alpha)
-    });
-    assert_eq!(exposure, AiExposureState::Hidden);
+    let trusted = t
+        .model
+        .read_with(cx, |m, _| m.settings.trusted_clusters.len());
+    assert_eq!(trusted, 0);
 
-    // Fixed on disk, as the core reports it: the banner goes and the toggles work again.
+    // Fixed on disk, as the core reports it: the banner goes.
     t.feed(
         cx,
         Event::SettingsChanged {
@@ -323,10 +303,6 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
         },
     );
     assert!(t.find(cx, "settings-error").is_none());
-    assert_ne!(
-        t.find(cx, "expose-kind-beta").unwrap().disabled(),
-        Some(true)
-    );
 }
 
 async fn open_tooltip_workspace(
