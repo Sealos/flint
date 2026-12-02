@@ -327,6 +327,9 @@ pub struct SecretStore {
     pub key: StoreKey,
     pub uid: Option<String>,
     pub ready: Readiness,
+    /// The backend it reads from: the one key of `spec.provider` (`aws`, `vault`), where it is a
+    /// plain identifier. `None` when absent or not one.
+    pub provider: Option<String>,
 }
 
 impl SecretStore {
@@ -343,8 +346,17 @@ impl SecretStore {
             key: StoreKey { scope, name },
             uid,
             ready: Readiness::of(object),
+            provider: provider_of(object),
         })
     }
+}
+
+/// The name of the store's backend: the only key of `spec.provider` (the operator allows one).
+fn provider_of(object: &Value) -> Option<String> {
+    let provider = object.pointer("/spec/provider")?.as_object()?;
+    let mut keys = provider.keys().filter(|k| is_identifier(k));
+    let first = keys.next()?;
+    keys.next().is_none().then(|| first.clone())
 }
 
 /// Namespace, name and uid. `None` without a name.
@@ -591,6 +603,26 @@ mod tests {
         let cluster = SecretStore::from_object(&json!({"metadata": {"name": "a"}}), true).unwrap();
         assert_eq!(cluster.key.kind(), EsKind::ClusterSecretStore);
         assert_eq!(cluster.key.namespace(), None);
+    }
+
+    #[test]
+    fn names_a_stores_provider_only_when_it_is_one_identifier() {
+        let provider = |spec: Value| {
+            SecretStore::from_object(&json!({"metadata": {"name": "a"}, "spec": spec}), true)
+                .unwrap()
+                .provider
+        };
+        assert_eq!(
+            provider(json!({"provider": {"vault": {"server": "https://v"}}})).as_deref(),
+            Some("vault")
+        );
+        assert_eq!(provider(json!({})), None);
+        assert_eq!(provider(json!({"provider": {}})), None);
+        assert_eq!(
+            provider(json!({"provider": {"aws": {}, "gcpsm": {}}})),
+            None
+        );
+        assert_eq!(provider(json!({"provider": {"has space": {}}})), None);
     }
 
     #[test]

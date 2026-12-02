@@ -15,8 +15,8 @@ use crate::ui::list::ResourceList;
 use crate::ui::nav::NavPanel;
 use crate::ui::registry::{self, ActionError};
 use crate::ui::support_tests::{
-    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_window_over,
-    open_workspace,
+    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_replicaset_workspace,
+    open_window_over, open_workspace, replicasets,
 };
 use crate::ui::view_state::Focus;
 
@@ -251,6 +251,121 @@ async fn clicks_keep_focus_and_keys_follow(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(t.workspace.read_with(cx, |ws, _| ws.detail.is_none()));
+}
+
+#[gpui_kit::test]
+async fn opening_an_old_revision_by_name_reveals_only_that_row(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("active", 1), ("old-a", 0), ("old-b", 0)])
+        .await;
+    let list = t.list(cx).unwrap();
+    let changes = Rc::new(Cell::new(0));
+    let recorded = changes.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&list, move |_, event, _| {
+            if matches!(
+                event,
+                crate::ui::list::ListEvent::ShowOldRevisionsChanged(_)
+            ) {
+                recorded.set(recorded.get() + 1);
+            }
+        })
+    });
+
+    t.click(cx, "list-filter");
+    t.type_text(cx, "active");
+    t.dispatch(
+        cx,
+        "workspace::OpenObject",
+        json!({"kind": "replicasets", "namespace": "demo", "name": "old-a"}),
+    )
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_some()
+    })
+    .await;
+
+    let name = t
+        .detail(cx)
+        .unwrap()
+        .read_with(cx, |detail, _| detail.object().name.clone());
+    assert_eq!(name, "old-a");
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.filter, "active");
+    assert_eq!(state.show_old_revisions, Some(false));
+    assert_eq!(state.old_revisions_hidden, Some(1));
+    assert_eq!(state.count, "2");
+    assert_eq!(state.rows.len(), 2);
+    assert!(
+        state
+            .rows
+            .iter()
+            .any(|row| row.name == "old-a" && row.selected && row.dimmed)
+    );
+
+    t.click(cx, "row-uid-active");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_none()
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.count, "1");
+    assert_eq!(state.old_revisions_hidden, Some(2));
+    assert_eq!(changes.get(), 0);
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.ui_state.show_old_revisions("kind-alpha"))
+    );
+}
+
+#[gpui_kit::test]
+async fn hiding_a_selected_revision_preserves_dock_focus_and_returns_detail_focus(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("revision", 1)]).await;
+    let list = t.list(cx).unwrap();
+    let (_id, _shell) = open_fake_shell(cx, &t);
+    let shell_focus = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock
+            .read(cx)
+            .active_terminal()
+            .unwrap()
+            .read(cx)
+            .tab_focus()
+    });
+    for (version, focus_detail) in [(2, false), (4, true)] {
+        t.feed_list(cx, replicasets(&[("revision", 1)], version))
+            .await;
+        t.click(cx, "row-uid-revision");
+        let detail = t.detail(cx).unwrap();
+        let focus = if focus_detail {
+            detail.read_with(cx, |detail, _| detail.focus_handle().clone())
+        } else {
+            shell_focus.clone()
+        };
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        t.feed_list(cx, replicasets(&[("revision", 0)], version + 1))
+            .await;
+        assert!(t.detail(cx).is_none());
+        assert_eq!(t.selected(cx), None);
+        assert_eq!(t.row_count(cx), 0);
+        cx.update_window(t.window, |_, window, cx| {
+            let expected = if focus_detail {
+                list.read(cx).focus_handle()
+            } else {
+                &shell_focus
+            };
+            assert!(
+                expected.is_focused(window),
+                "detail initially focused: {focus_detail}"
+            );
+        })
+        .unwrap();
+    }
 }
 
 // A cluster switch drops the focused list; focus comes back to the workspace, so its actions
@@ -517,7 +632,8 @@ fn click_compare_entry(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
 }
 
-// covers #449: the menu compares the row it opened on, even if the selection moved since.
+// covers #449: the menu compares the row it opened on; once the selection moves to another row
+// it closes rather than compare either row.
 #[gpui_kit::test]
 async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -533,6 +649,18 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     )
     .unwrap();
     cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_none(),
+            "the menu closes once another row is shown"
+        );
+    })
+    .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.dock.read(cx).active_compare().is_none());
+    });
+    right_click_row(cx, t.window, "web").await;
     click_compare_entry(cx, &t);
     let key = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -544,10 +672,10 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     assert_eq!(target.name, "web");
 }
 
-// covers #449: a read-only kind gets the entry when there is a cluster to compare with, and no
-// menu at all (keeping the focus) when there is none.
+// covers #449, #251: a read-only kind gets the Compare entry when there is a cluster to compare
+// with; with none, its menu has Copy Name alone.
 #[gpui_kit::test]
-async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
+async fn a_read_only_kind_is_offered_compare_and_copy_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     // Trust the origin so cluster protection does not add an Unlock entry.
     std::fs::write(
@@ -616,17 +744,16 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     right_click_row(cx, handle, "web").await;
-    let (shown, focus) = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            (
-                window.try_find("popup-menu").is_some(),
-                workspace.update(cx, |ws, cx| ws.view_state(window, cx).focus),
-            )
-        })
-        .unwrap();
-    assert!(!shown, "nothing to offer with no other cluster");
-    assert_eq!(focus, Focus::List);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.within("popup-menu");
+        let labels: Vec<_> = (0usize..)
+            .map_while(|ix| menu.try_find(ix))
+            .map(|item| item.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(labels, ["Copy Name"], "no other cluster to compare with");
+    })
+    .unwrap();
 
     model.update(cx, |model, cx| {
         model.feed(
@@ -645,7 +772,7 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
             .map_while(|ix| menu.try_find(ix))
             .map(|item| item.label().unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(labels, ["Compare Across Clusters"]);
+        assert_eq!(labels, ["Compare Across Clusters", "", "Copy Name"]);
         menu.click(0usize, cx);
     })
     .unwrap();
@@ -781,7 +908,7 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(labels(cx), ["web · app on kind-alpha"]);
+    assert_eq!(labels(cx), ["Logs: web · app on kind-alpha"]);
     t.focus_workspace(cx);
     t.dispatch(cx, "detail::OpenLogs", Value::Null).unwrap();
     cx.run_until_parked();
@@ -803,7 +930,10 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         labels(cx),
-        ["web · app on kind-alpha", "web · app #2 on kind-alpha"]
+        [
+            "Logs: web · app on kind-alpha",
+            "Logs: web · app #2 on kind-alpha"
+        ]
     );
     let active = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -842,10 +972,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     ));
     t.dispatch(cx, "detail::OpenShell", Value::Null).unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        dock_tabs(cx, &t),
-        (true, vec!["Shell: web · app".to_owned()])
-    );
+    assert_eq!(dock_tabs(cx, &t), (true, vec!["web · app".to_owned()]));
     let first = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
@@ -868,11 +995,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     cx.run_until_parked();
     assert_eq!(
         dock_tabs(cx, &t).1,
-        [
-            "Shell: web · app",
-            "Shell: web · app",
-            "Shell: web · sidecar"
-        ]
+        ["web · app", "web · app", "web · sidecar"]
     );
     let shell = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
@@ -913,10 +1036,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     t.dispatch(cx, "dock::CloseTab", json!({ "tab": id }))
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        dock_tabs(cx, &t).1,
-        ["Shell: web · app", "Shell: web · app"]
-    );
+    assert_eq!(dock_tabs(cx, &t).1, ["web · app", "web · app"]);
     assert!(shell.upgrade().is_none(), "closing a tab ends its session");
 }
 
@@ -998,11 +1118,11 @@ async fn the_tab_list_opens_from_the_keyboard(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert!(
-        entries[0].starts_with("web · app — kind-alpha · "),
+        entries[0].starts_with("Logs: web · app — kind-alpha · "),
         "{entries:?}"
     );
     assert!(
-        entries[1].starts_with("web · sidecar — kind-alpha · "),
+        entries[1].starts_with("Logs: web · sidecar — kind-alpha · "),
         "{entries:?}"
     );
     cx.update_window(t.window, |_, window, cx| {
@@ -1455,4 +1575,281 @@ async fn a_cluster_that_starts_over_closes_its_views(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(t.list(cx).is_none(), "the old slot's view closed");
+}
+
+/// Whether the collapsed sidebar's dot for `kind-alpha` is on screen.
+fn alpha_dot_shown(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, _| {
+        window
+            .try_find("collapsed-cluster-dot-kind-alpha")
+            .is_some()
+    })
+    .unwrap()
+}
+
+// covers UP-158: collapsing the cluster sidebar and the navigation pane gives the list their
+// width, the keys and menu actions do it, and collapsed panes cannot be resized.
+#[gpui_kit::test]
+async fn collapsing_both_side_panes_gives_the_list_their_width(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    let main_width =
+        |cx: &mut TestAppContext| t.workspace.read_with(cx, |ws, cx| ws.main_width(1280., cx));
+    let expanded = main_width(cx);
+    assert!(!alpha_dot_shown(cx, &t));
+
+    press(cx, &t, "secondary-b");
+    assert!(main_width(cx) > expanded + 100.);
+    assert!(alpha_dot_shown(cx, &t));
+    press(cx, &t, "secondary-alt-b");
+    assert!(main_width(cx) >= expanded + 200. + 220. - 36.);
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.panes.navigation_collapsed)
+    );
+    assert!(matches!(
+        t.dispatch(
+            cx,
+            "workspace::SetPaneWidth",
+            json!({"pane": "clusters", "width": 240})
+        ),
+        Err(ActionError::Rejected { .. })
+    ));
+
+    // The menu items and the palette dispatch the same actions, and toggle back.
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    assert_eq!(main_width(cx), expanded);
+    assert!(!alpha_dot_shown(cx, &t));
+}
+
+// covers UP-158: the collapsed state is kept in state.toml and read back at launch.
+#[gpui_kit::test]
+async fn collapsed_side_panes_survive_a_relaunch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let path = dir.path().join(flint_core::settings::STATE_FILE);
+    cx.wait_for(t.window, WAIT, |_, _| {
+        std::fs::read_to_string(&path).is_ok_and(|s| {
+            s.contains("clusters_collapsed = true") && s.contains("navigation_collapsed = true")
+        })
+    })
+    .await;
+    let panes = crate::ui::ui_state::UiState::load(dir.path().to_owned()).panes();
+    assert!(panes.clusters_collapsed && panes.navigation_collapsed);
+
+    let relaunched = open_workspace(cx, dir.path()).await;
+    relaunched.workspace.read_with(cx, |ws, _| {
+        assert!(ws.panes.clusters_collapsed && ws.panes.navigation_collapsed)
+    });
+}
+
+// covers UP-158: the maximise key fills the main column with the dock, is refused without a
+// dock, and is cleared when the dock hides.
+#[gpui_kit::test]
+async fn maximize_dock_needs_the_dock_and_resets_when_it_hides(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.focus_workspace(cx);
+    assert!(
+        t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
+            .is_err()
+    );
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    assert!((t.workspace.read_with(cx, |ws, _| ws.dock_height(700.)) - 700.).abs() < 1.);
+    press(cx, &t, "secondary-alt-j");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    press(cx, &t, "secondary-alt-j");
+    press(cx, &t, "secondary-j");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+}
+
+fn draw_now(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn is_shown(cx: &mut TestAppContext, t: &TestWorkspace, id: &'static str) -> bool {
+    draw_now(cx, t);
+    cx.update_window(t.window, |_, window, _| window.try_find(id).is_some())
+        .unwrap()
+}
+
+// covers UP-158: a click on a collapsed sidebar's dot selects its cluster, and while clusters
+// are being chosen for a set it chooses instead; a settings error still shows as a marker.
+#[gpui_kit::test]
+async fn the_collapsed_sidebar_keeps_selecting_choosing_and_the_settings_error(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    assert!(is_shown(cx, &t, "collapsed-cluster-dot-kind-beta"));
+    assert!(!is_shown(cx, &t, "settings-error"));
+    t.workspace.update(cx, |ws, cx| {
+        ws.model
+            .update(cx, |m, _| m.settings_error = Some("bad toml".into()));
+    });
+    assert!(is_shown(cx, &t, "settings-error"));
+
+    t.click(cx, "collapsed-cluster-dot-kind-beta");
+    cx.run_until_parked();
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.model.read(cx).active.clone()),
+        Some("kind-beta".to_owned())
+    );
+
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    t.click(cx, "collapsed-cluster-dot-kind-alpha");
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.sets.is_picked("kind-alpha"));
+        assert_eq!(ws.model.read(cx).active.as_deref(), Some("kind-beta"));
+    });
+}
+
+// covers UP-158: opening a kind shows the main area again while the dock is maximized, and a
+// refusal stays on screen over the maximized dock.
+#[gpui_kit::test]
+async fn opening_a_kind_reveals_the_main_area_from_a_maximized_dock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    let state = cx
+        .update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap();
+    assert!(state.panes.dock_maximized && state.panes.main_covered);
+
+    t.workspace
+        .update(cx, |ws, cx| ws.refuse("not now".into(), cx));
+    assert!(is_shown(cx, &t, "action-error"));
+
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "deployments"}))
+        .ok();
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "pods"}))
+        .unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+}
+
+// covers UP-158: Go Back and Home give the main area back from a maximized dock, as opening a
+// kind does.
+#[gpui_kit::test]
+async fn going_back_and_home_reveal_the_main_area_from_a_maximized_dock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "services"}))
+        .unwrap();
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    t.dispatch(cx, "workspace::GoBack", Value::Null).unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+
+    press(cx, &t, "secondary-alt-j");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.dock_maximized));
+    assert!(t.workspace.read_with(cx, |ws, _| ws.home.open));
+}
+
+// covers UP-158: the View menu's pane items say what they do now, the navigation one works with
+// no cluster open, and a hidden navigation leaves a way back on screen.
+#[gpui_kit::test]
+async fn pane_menu_items_follow_the_state_and_navigation_leaves_a_cue(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view_items = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.get_menus()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.name == "View")
+                .map(|m| {
+                    m.items
+                        .iter()
+                        .filter_map(|i| match i {
+                            gpui_kit::OwnedMenuItem::Action { name, .. } => Some(name.to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    };
+    t.dispatch(cx, "workspace::ToggleNavigation", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", Value::Null)
+        .unwrap();
+    draw_now(cx, &t);
+    let items = view_items(cx);
+    assert!(
+        items.contains(&"Show Navigation Pane".to_owned()),
+        "{items:?}"
+    );
+    assert!(
+        items.contains(&"Show Cluster Sidebar".to_owned()),
+        "{items:?}"
+    );
+    assert!(items.contains(&"Show Dock".to_owned()), "{items:?}");
+
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    assert!(is_shown(cx, &t, "show-navigation"));
+    t.click(cx, "show-navigation");
+    cx.run_until_parked();
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.panes.navigation_collapsed)
+    );
+    assert!(!is_shown(cx, &t, "show-navigation"));
+}
+
+// covers UP-158: hiding a maximized dock gives focus back to the window, not to nothing.
+#[gpui_kit::test]
+async fn hiding_a_maximized_dock_returns_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.focus_workspace(cx);
+    press(cx, &t, "secondary-j");
+    press(cx, &t, "secondary-alt-j");
+    press(cx, &t, "secondary-j");
+    draw_now(cx, &t);
+    let state = cx
+        .update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap();
+    assert!(!state.panes.dock_maximized);
+    assert_ne!(state.focus, Focus::None);
 }

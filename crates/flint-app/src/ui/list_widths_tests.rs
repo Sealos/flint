@@ -106,13 +106,13 @@ async fn saved_cpu_and_memory_columns_are_reserved_until_the_first_poll(cx: &mut
     };
     let first = chars(cx, &t);
     assert_eq!(&names(&first)[names(&first).len() - 2..], ["CPU", "Memory"]);
-    assert_eq!(chars_of(&first, "CPU"), 16);
+    assert_eq!(chars_of(&first, "CPU"), 17);
 
     // Rows arriving before the poll answers keep the columns, blank.
     t.feed_list(cx, pods(PODS)).await;
     let waiting = chars(cx, &t);
     assert_eq!(names(&waiting), names(&first));
-    assert_eq!(chars_of(&waiting, "CPU"), 16);
+    assert_eq!(chars_of(&waiting, "CPU"), 17);
 
     // Metrics turn out not to be installed: the columns go, once.
     list.update(cx, |list, cx| {

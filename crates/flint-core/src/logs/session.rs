@@ -23,7 +23,7 @@ use super::line::LogLine;
 use super::pods::{PodSource, WorkloadTarget};
 use super::source::{LogError, LogSource};
 use super::stream::{Backoff, Stream};
-use super::workload::{PodSetStatus, WorkloadFeed};
+use super::workload::{PodSetStatus, RetryReceiver, WorkloadFeed};
 use crate::recheck::{RECHECK_EVERY, Recheck};
 use crate::redact;
 
@@ -288,13 +288,16 @@ pub(crate) fn feed(
     logs: Arc<dyn LogSource>,
     pods: Arc<dyn PodSource>,
     route_changes: watch::Receiver<u64>,
+    retries: RetryReceiver,
 ) -> Box<dyn Feed> {
     match subject {
         LogSubject::Pod(target) => {
             Box::new(PodFeed::new(logs, target, options, config).rechecking(pods, route_changes))
         }
         LogSubject::Workload(target) => Box::new(
-            WorkloadFeed::new(logs, pods, target, options, *config).rechecking_on(route_changes),
+            WorkloadFeed::new(logs, pods, target, options, *config)
+                .rechecking_on(route_changes)
+                .retrying_on(retries),
         ),
     }
 }
@@ -418,6 +421,8 @@ impl Output {
         if detached.is_empty() {
             return Some(false);
         }
+        // Outside the budget's lock: the keys of the lines just given back go with them.
+        self.buffer.purge_evicted();
         self.trimmed = true;
         self.dirty = true;
         self.trim_frozen();
@@ -451,6 +456,8 @@ impl Output {
     }
 
     pub fn set_pods(&mut self, pods: Arc<PodSetStatus>) {
+        self.buffer
+            .set_live_sources(pods.streams.iter().map(|s| s.source.label()));
         self.pods = Some(pods);
         self.dirty = true;
     }
@@ -806,13 +813,15 @@ mod tests {
         // Tab 1 gave back what was needed; tab 2, viewed more recently, nothing.
         assert!(!snaps[1].trimmed, "tab 2 was not needed");
         assert!(
-            held(&snaps[1]) + 4 * block >= PER_SESSION,
+            // Blocks hold up to 1024 lines, more than a session's cap here, so how full a
+            // full tab sits depends on how many bytes a line takes.
+            held(&snaps[1]) >= PER_SESSION / 2,
             "tab 2 holds {} of {PER_SESSION}",
             held(&snaps[1])
         );
         assert!(!snaps[2].trimmed, "the shown tab keeps its own cap");
         assert!(
-            held(&snaps[2]) + 4 * block >= PER_SESSION,
+            held(&snaps[2]) >= PER_SESSION / 2,
             "the shown tab is full: {} of {PER_SESSION}",
             held(&snaps[2])
         );
@@ -899,6 +908,26 @@ mod tests {
         );
         assert_eq!(out.buffer.len(), held);
         assert!(!out.trimmed);
+    }
+
+    // covers #992: lines the shared budget takes back leave the display orders with them, though
+    // no line is pushed after the trim to purge them.
+    #[test]
+    fn a_budget_trim_drops_the_evicted_keys_of_a_quiet_workload() {
+        let budget = LogBudget::new(1);
+        budget.register(1);
+        let mut out = output_with(0);
+        for n in 0..crate::logs::CHUNK_LINES * 2 + 5 {
+            let mut line = LogLine::parse(&format!("2026-01-01T00:00:00Z line {n}"), false);
+            line.source = Some(Arc::new(crate::logs::LineSource::new("pod", "app")));
+            out.append(line);
+        }
+        assert_eq!(out.buffer.indexed_keys().0, out.buffer.len());
+        budget.report(1, out.buffer.bytes(), out.buffer.trimmable_bytes(), false);
+        assert_eq!(out.trim_for(&budget, 1), Some(true));
+        let kept = out.buffer.len();
+        assert!(kept < crate::logs::CHUNK_LINES * 2 + 5);
+        assert_eq!(out.buffer.indexed_keys(), (kept, kept));
     }
 
     // covers UP-42: a hidden tab gives its sealed blocks back, and says so.

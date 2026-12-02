@@ -103,6 +103,26 @@ impl ForwardSignals {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The forwards running on `cluster` now.
+    pub(crate) fn of_cluster(&self, cluster: &str) -> Vec<u64> {
+        self.lock()
+            .live
+            .iter()
+            .filter(|(_, signal)| signal.cluster == cluster)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Ends the forwards `ids` still running, now.
+    pub(crate) fn end(&self, ids: &[u64]) {
+        let signals = self.lock();
+        for id in ids {
+            if let Some(signal) = signals.live.get(id) {
+                signal.ended.send_replace(Some(ForwardState::Stopped));
+            }
+        }
+    }
+
     /// Ends every forward on `cluster`, now.
     pub(crate) fn end_cluster(&self, cluster: &str) {
         for signal in self.lock().live.values() {
@@ -699,6 +719,7 @@ impl ClusterManager {
             return;
         }
         self.reconnect_kept_slots();
+        let grants = self.kept_grants();
         let mut over = Vec::new();
         let mut now_kept = Vec::new();
         let mut rebound = Vec::new();
@@ -708,7 +729,18 @@ impl ClusterManager {
                 continue;
             }
             let kept = self.keep_watching(&live.cluster);
-            let unneeded = !kept && (switched || live.kept || self.left_its_set(live));
+            // A forward that was kept ends with keep watching, not while a cluster still kept
+            // (the session's choice, #962) waits for its background sign-in: its own connection
+            // goes on until a switch away.
+            let still_kept = self.kept_by_choice(&live.cluster);
+            // One running when the saved choice was turned off while a choice for the session
+            // was queued waits for it ([`KeptGrants::saved_off`]): a switch, the set left or the
+            // Off itself, which a Settings save may apply first, end it only once that choice
+            // is handled. Its gate is still asked below.
+            let undecided = grants.forward_undecided(&live.cluster, *id);
+            let unneeded = !kept
+                && !undecided
+                && (switched || (live.kept && !still_kept) || self.left_its_set(live));
             if let Some(revision) = live.rebinding {
                 // Its old connection is gone, so it asks no gate until it is bound again. Keep
                 // watching paused until the files under the new setting settle may still resume.

@@ -32,14 +32,19 @@ pub mod fleet;
 pub mod gitops;
 pub mod handle;
 pub mod helm;
+pub mod karpenter_protect;
 pub mod keep_watching;
+mod kind_use;
 pub mod kubeconfig;
 mod logging;
 pub mod logs;
 mod manager;
 pub mod metrics;
 pub mod metrics_trend;
+mod namespace_request_watch;
+pub mod namespace_summary;
 pub mod paging;
+mod pod_requests;
 pub mod port_forward;
 pub mod problem_list;
 pub mod problems;
@@ -49,6 +54,7 @@ mod read_only;
 mod recheck;
 pub mod recordings;
 pub mod redact;
+pub mod replicas;
 pub mod rollout;
 pub mod secret_edit;
 pub mod settings;
@@ -78,14 +84,15 @@ pub use exec::{
 pub use handle::{
     ClusterSummary, ClustersSnapshot, Command, ConnectionProgress, ConnectionState, CoreConfig,
     CoreHandle, Event, ForwardReconnect, LogSession, LogUpdates, OverviewInterest,
-    PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SlotBinding, Subscription,
-    WatchTiming,
+    PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
+    Subscription, WatchTiming,
 };
+pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
-    LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
-    LogTarget, PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind,
-    WorkloadPod, WorkloadTarget,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
+    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
+    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
+    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
@@ -95,12 +102,14 @@ pub use problems::{
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
 pub use read::{KindId, KindInfo, ObjectDetail};
 pub use recheck::DefinitionHolds;
-pub use settings::{Appearance, Settings, WatchMode};
+pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
+pub use settings::{Appearance, Keymap, Settings, WatchMode};
 pub use store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, SyncState};
-pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row};
+pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row, namespace_columns};
 pub use terminal::{TerminalSize, TerminalSnapshot};
 pub use thresholds::{
     ThresholdError, ThresholdIssue, ThresholdLevel, ThresholdMetric, ThresholdOverrides,
     ThresholdSettings, Thresholds,
 };
 pub use view::{SortBy, ViewQuery};
+pub use watch::left_out_of_all_mode;

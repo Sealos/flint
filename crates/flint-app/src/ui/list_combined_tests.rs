@@ -5,6 +5,7 @@ use std::sync::Arc;
 use flint_core::combined::{
     CLUSTER_COLUMN_KEY, ColumnKey, CombinedMember, CombinedObjects, CombinedQuery, CombinedRowId,
 };
+use flint_core::replicas::{ReplicaFacts, ReplicaKind};
 use flint_core::settings::{ClusterTag, SavedColumnWidths};
 use flint_core::{Cell, Column, ColumnRole, ColumnType, KindId, KindSnapshot, Row, SyncState};
 use gpui_kit::test::TestWindowExt as _;
@@ -51,6 +52,7 @@ fn snapshot(
                 namespace: Some("default".into()),
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: Box::new([Cell::Name, Cell::Namespace, Cell::Text((*value).into())]),
@@ -359,6 +361,115 @@ async fn sorts_by_cluster_and_keeps_blanks_last(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn ready_follows_each_members_rows_and_sorts_across_members(cx: &mut TestAppContext) {
+    use super::super::ready_tests::snapshot;
+    use super::super::tests::hover_cell;
+
+    let kind = ReplicaKind::Deployment;
+    let facts = |ready, desired| ReplicaFacts::from_cells(kind, ready, desired, desired);
+    let prod = snapshot(
+        "ctx-prod",
+        kind,
+        &[("demo", "api", facts(3, 3)), ("demo", "zero", facts(0, 0))],
+    );
+    let staging = snapshot(
+        "ctx-staging",
+        kind,
+        &[(
+            "demo",
+            "api",
+            ReplicaFacts {
+                updated: Some(0),
+                ..facts(0, 3)
+            },
+        )],
+    );
+    let mut fallback = snapshot("ctx-fallback", kind, &[("demo", "api", facts(0, 0))]);
+    let fallback_snapshot = Arc::make_mut(&mut fallback);
+    fallback_snapshot.columns = fallback_snapshot.columns[..2].to_vec().into();
+    Arc::make_mut(&mut fallback_snapshot.rows[0]).cells = Box::new([Cell::Name, Cell::Namespace]);
+
+    let source = CombinedSource::new(vec![
+        member(prod, "prod", None),
+        member(staging, "staging", None),
+        member(fallback, "fallback", None),
+    ])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    let shown = state(cx, &list);
+    for (cluster, name, text, ready, dimmed) in [
+        ("ctx-prod", "api", "3/3", Some(("green", "none")), false),
+        ("ctx-prod", "zero", "0/0", Some(("grey", "none")), true),
+        (
+            "ctx-staging",
+            "api",
+            "0/3 ↻ rolling out",
+            Some(("amber", "rolling out")),
+            false,
+        ),
+        ("ctx-fallback", "api", "", None, false),
+    ] {
+        let id = row_id(cluster, &format!("uid-{name}"));
+        let row = shown.rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.cells_by_column["Ready"], text);
+        assert_eq!(row.dimmed, dimmed);
+        assert_eq!(
+            row.ready
+                .as_ref()
+                .map(|state| (state.health, state.rollout)),
+            ready
+        );
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(
+                window.within(id).try_find("ready-dot").is_some(),
+                ready.is_some()
+            );
+        })
+        .unwrap();
+    }
+
+    click(cx, window, "sort-flint:ready-0");
+    let shown = state(cx, &list);
+    assert!(
+        shown
+            .sort
+            .is_some_and(|s| s.column == "Ready" && !s.descending)
+    );
+    assert_eq!(
+        order(&state(cx, &list)),
+        [
+            pair("staging", "api"),
+            pair("prod", "api"),
+            pair("prod", "zero"),
+            pair("fallback", "api")
+        ]
+    );
+    let tips = hover_cell(cx, window, "ctx-staging/uid-api", "flint:ready-0");
+    assert!(
+        tips.iter()
+            .any(|tip| tip == "0/3 ↻ rolling out\n0 up-to-date\nrolling out")
+    );
+
+    click(cx, window, "sort-flint:ready-0");
+    assert_eq!(
+        order(&state(cx, &list)),
+        [
+            pair("prod", "zero"),
+            pair("prod", "api"),
+            pair("staging", "api"),
+            pair("fallback", "api")
+        ]
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("list-filter", cx);
+        window.input("rolling out", cx);
+    })
+    .unwrap();
+    assert_eq!(order(&state(cx, &list)), [pair("staging", "api")]);
+}
+
+#[gpui_kit::test]
 async fn header_sort_cycles_start_with_the_columns_default(cx: &mut TestAppContext) {
     let pods = super::super::super::support_tests::pods(&[
         ("default", "api", 3),
@@ -617,6 +728,7 @@ fn limited(snapshot: Arc<KindSnapshot>, listed: &[&str], revision: u64) -> Arc<K
         reason: "pods is forbidden".into(),
         revisions: vec![revision; listed.len()],
         unlisted: 0,
+        ..Default::default()
     }));
     Arc::new(limited)
 }
@@ -1031,6 +1143,7 @@ fn a_limited_member_counts_the_namespaces_it_left_out() {
         reason: "pods is forbidden".into(),
         revisions: vec![1; listed.len()],
         unlisted: 4,
+        ..Default::default()
     };
     assert_eq!(
         limited_note(&limit(&["demo"])),

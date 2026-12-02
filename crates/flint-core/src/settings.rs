@@ -18,6 +18,8 @@ use crate::thresholds::{self, ThresholdMetric, ThresholdSettings, Thresholds};
 
 pub const SETTINGS_FILE: &str = "settings.toml";
 pub const STATE_FILE: &str = "state.toml";
+/// The expansion key for the navigation row holding empty API groups.
+pub const EMPTY_GROUPS_KEY: &str = "#empty-groups";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -83,6 +85,19 @@ pub enum Appearance {
     System,
     Light,
     Dark,
+}
+
+/// Which keys the app listens to. The default keymap is the app's own; `terminal` adds the keys of
+/// terminal Kubernetes navigators (`j` and `k` to move, `l` for logs) on top of it. Both run the
+/// same registered actions, so a write action keeps its confirmation either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keymap {
+    /// The app's own keys only.
+    #[default]
+    Default,
+    /// The terminal-style keys as well, outside text fields and shell tabs.
+    Terminal,
 }
 
 /// A cluster as the user chose it: the context name and the API server URL it pointed to when
@@ -529,6 +544,8 @@ pub(crate) fn set_proxy(
 pub struct Settings {
     /// Flint Light, Flint Dark, or whichever the system uses.
     pub appearance: Appearance,
+    /// The keymap in use. The app's own (`default`) unless chosen in Settings.
+    pub keymap: Keymap,
     /// Clusters the MCP server may see (ADR-0009), as context name plus API server URL. Empty by
     /// default: nothing is exposed.
     pub ai_exposed_clusters: Vec<AiExposure>,
@@ -679,6 +696,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             appearance: Appearance::default(),
+            keymap: Keymap::default(),
             ai_exposed_clusters: Vec::new(),
             trusted_clusters: Vec::new(),
             protect_local_clusters: false,
@@ -888,12 +906,19 @@ pub struct State {
     /// The kind last open per cluster (context name), as a kind id (`pods`,
     /// `deployments.apps`). Reopened when the cluster is selected again, after a restart too.
     pub last_views: BTreeMap<String, String>,
-    /// Pane sizes the user dragged, in points. Missing means the default.
+    /// Expanded navigation rows per cluster (context name), by section title or
+    /// [`EMPTY_GROUPS_KEY`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nav_more: BTreeMap<String, BTreeSet<String>>,
+    /// Pane sizes and collapse state. Missing means the default layout.
     pub panes: PaneWidths,
     /// The sort chosen per cluster (context name) and kind id, by column key
     /// ([`crate::Column::key`]). Missing means the kind's default order.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub list_sorts: BTreeMap<String, BTreeMap<String, ListSort>>,
+    /// Cluster context names whose Replica Sets list shows old revisions.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub show_old_revisions: BTreeSet<String>,
     /// The column widths of each list as last measured, per cluster (context name) and kind id,
     /// so a list opens at its final widths. Missing means measure from scratch.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -920,8 +945,8 @@ pub struct ListSort {
     pub descending: bool,
 }
 
-/// Sizes of the window's resizable panes, in points: the widths of the side panes and the
-/// height of the bottom dock (`[panes]` in `state.toml`).
+/// The window's pane sizes in points and which side panes are collapsed (`[panes]` in
+/// `state.toml`). The sizes are kept when panes are collapsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneWidths {
@@ -930,6 +955,10 @@ pub struct PaneWidths {
     pub detail: Option<u32>,
     /// The bottom dock's height (log and shell tabs).
     pub dock: Option<u32>,
+    /// Show the cluster sidebar as a strip of status markers.
+    pub clusters_collapsed: bool,
+    /// Hide the navigation pane when a cluster or set is open.
+    pub navigation_collapsed: bool,
 }
 
 /// Where an OS keeps per-user configuration, for [`config_dir_from`].
@@ -1079,6 +1108,7 @@ fn validate(settings: &Settings, path: &Path) -> Result<(), SettingsError> {
 /// The top-level keys of [`Settings`].
 const SETTINGS_KEYS: &[&str] = &[
     "appearance",
+    "keymap",
     "ai_exposed_clusters",
     "trusted_clusters",
     "protect_local_clusters",
@@ -1574,6 +1604,14 @@ pub fn set_appearance(dir: &Path, appearance: Appearance) -> Result<Settings, Se
     })
 }
 
+/// Sets the keymap and writes `settings.toml`. Returns the settings as written.
+pub fn set_keymap(dir: &Path, keymap: Keymap) -> Result<Settings, SettingsError> {
+    edit_settings(dir, |table, _| {
+        table.insert("keymap".into(), toml::Value::try_from(keymap)?);
+        Ok(())
+    })
+}
+
 /// Turns desktop notifications on or off and writes `settings.toml`. Returns the settings as
 /// written.
 pub fn set_desktop_notifications(dir: &Path, enabled: bool) -> Result<Settings, SettingsError> {
@@ -1593,6 +1631,7 @@ pub enum SettingsField {
     /// First, so a draft lists (and a log of a save names) the loosening of the write gate first.
     ProtectLocalClusters,
     Appearance,
+    Keymap,
     DesktopNotifications,
     WatchMode,
     /// A threshold: global (`cluster` is `None`) or one cluster's override.
@@ -1604,6 +1643,8 @@ pub enum SettingsField {
     ClusterAlerts(ClusterPin),
     /// A cluster's own watch mode, by context name.
     ClusterWatchMode(String),
+    /// Whether a cluster is kept watched in the background, by context name.
+    KeepWatching(String),
     LogBufferLines,
     LogBufferMib,
     LogTotalMib,
@@ -1632,6 +1673,7 @@ impl SettingsField {
     pub fn key(&self) -> String {
         match self {
             SettingsField::Appearance => "appearance".to_owned(),
+            SettingsField::Keymap => "keymap".to_owned(),
             SettingsField::DesktopNotifications => "desktop_notifications".to_owned(),
             SettingsField::WatchMode => "watch_mode".to_owned(),
             SettingsField::Threshold {
@@ -1644,6 +1686,7 @@ impl SettingsField {
             } => format!("thresholds.clusters.{}.{}", pin.context, metric.key()),
             SettingsField::ClusterAlerts(pin) => format!("cluster_alerts.{}", pin.context),
             SettingsField::ClusterWatchMode(context) => format!("cluster_watch_mode.{context}"),
+            SettingsField::KeepWatching(context) => format!("watched_clusters.{context}"),
             SettingsField::LogBufferLines => "log_buffer_lines".to_owned(),
             SettingsField::LogBufferMib => "log_buffer_mib".to_owned(),
             SettingsField::LogTotalMib => "log_total_mib".to_owned(),
@@ -1662,6 +1705,7 @@ impl SettingsField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsWrite {
     Appearance(Appearance),
+    Keymap(Keymap),
     DesktopNotifications(bool),
     /// The global watch mode, not a cluster's override.
     WatchMode(WatchMode),
@@ -1681,6 +1725,13 @@ pub enum SettingsWrite {
     ClusterWatchMode {
         context: String,
         mode: Option<WatchMode>,
+    },
+    /// Keeps a cluster watched in the background (ADR-0012), or stops (`on: None`). There is no
+    /// global default. The core checks it as it checks the overview's toggle, cap included, and
+    /// refuses the whole save if it does not hold; it never lets an exec plugin run.
+    KeepWatching {
+        context: String,
+        on: Option<crate::keep_watching::KeepWatchingOn>,
     },
     /// Lines each log session keeps, within [`LOG_BUFFER_LINES_RANGE`].
     LogBufferLines(u32),
@@ -1729,6 +1780,7 @@ impl SettingsWrite {
     pub fn field(&self) -> SettingsField {
         match self {
             SettingsWrite::Appearance(_) => SettingsField::Appearance,
+            SettingsWrite::Keymap(_) => SettingsField::Keymap,
             SettingsWrite::DesktopNotifications(_) => SettingsField::DesktopNotifications,
             SettingsWrite::WatchMode(_) => SettingsField::WatchMode,
             SettingsWrite::Threshold {
@@ -1737,6 +1789,9 @@ impl SettingsWrite {
             SettingsWrite::ClusterAlerts { cluster, .. } => SettingsField::cluster_alerts(cluster),
             SettingsWrite::ClusterWatchMode { context, .. } => {
                 SettingsField::ClusterWatchMode(context.clone())
+            }
+            SettingsWrite::KeepWatching { context, .. } => {
+                SettingsField::KeepWatching(context.clone())
             }
             SettingsWrite::LogBufferLines(_) => SettingsField::LogBufferLines,
             SettingsWrite::LogBufferMib(_) => SettingsField::LogBufferMib,
@@ -1752,11 +1807,13 @@ impl SettingsWrite {
     pub fn what(&self) -> &'static str {
         match self {
             SettingsWrite::Appearance(_) => "the appearance",
+            SettingsWrite::Keymap(_) => "the keymap",
             SettingsWrite::DesktopNotifications(_) => "desktop notifications",
             SettingsWrite::WatchMode(_) => "the watch mode",
             SettingsWrite::Threshold { .. } => "the threshold",
             SettingsWrite::ClusterAlerts { .. } => "the cluster's alerts",
             SettingsWrite::ClusterWatchMode { .. } => "the cluster's watch mode",
+            SettingsWrite::KeepWatching { .. } => "keep watching",
             SettingsWrite::LogBufferLines(_) => "the log buffer size",
             SettingsWrite::LogBufferMib(_) => "the log buffer memory",
             SettingsWrite::LogTotalMib(_) => "the total log memory",
@@ -1771,6 +1828,7 @@ impl SettingsWrite {
     pub fn holds_in(&self, settings: &Settings) -> bool {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance == *a,
+            SettingsWrite::Keymap(k) => settings.keymap == *k,
             SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications == *on,
             SettingsWrite::WatchMode(m) => settings.watch_mode == *m,
             SettingsWrite::Threshold {
@@ -1783,6 +1841,16 @@ impl SettingsWrite {
             }
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 settings.cluster_watch_mode.get(context) == mode.as_ref()
+            }
+            SettingsWrite::KeepWatching { context, on } => {
+                let mut entries = settings
+                    .watched_clusters
+                    .iter()
+                    .filter(|entry| entry.context == *context);
+                match on {
+                    Some(on) => entries.any(|entry| entry.server == on.server),
+                    None => entries.next().is_none(),
+                }
             }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines == *n,
             SettingsWrite::LogBufferMib(n) => settings.log_buffer_mib == *n,
@@ -1800,6 +1868,7 @@ impl SettingsWrite {
     pub fn apply(&self, settings: &mut Settings) {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance = *a,
+            SettingsWrite::Keymap(k) => settings.keymap = *k,
             SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications = *on,
             SettingsWrite::WatchMode(m) => settings.watch_mode = *m,
             SettingsWrite::Threshold {
@@ -1830,6 +1899,9 @@ impl SettingsWrite {
                     settings.cluster_watch_mode.remove(context);
                 }
             },
+            SettingsWrite::KeepWatching { context, on } => {
+                put_watched(&mut settings.watched_clusters, context, on.as_ref());
+            }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines = *n,
             SettingsWrite::LogBufferMib(n) => settings.log_buffer_mib = *n,
             SettingsWrite::LogTotalMib(n) => settings.log_total_mib = *n,
@@ -1848,6 +1920,9 @@ impl SettingsWrite {
             SettingsWrite::Appearance(a) => {
                 table.insert("appearance".into(), toml::Value::try_from(a)?);
             }
+            SettingsWrite::Keymap(k) => {
+                table.insert("keymap".into(), toml::Value::try_from(k)?);
+            }
             SettingsWrite::DesktopNotifications(on) => {
                 table.insert("desktop_notifications".into(), toml::Value::Boolean(*on));
             }
@@ -1862,6 +1937,23 @@ impl SettingsWrite {
             }
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 edit_watch_mode(table, Some(context), *mode)?;
+            }
+            SettingsWrite::KeepWatching { context, on } => {
+                let mut entries = table
+                    .get("watched_clusters")
+                    .cloned()
+                    .map(crate::keep_watching::watched_entries)
+                    .unwrap_or_default();
+                let before = entries.clone();
+                put_watched(&mut entries, context, on.as_ref());
+                if entries == before {
+                    return Ok(false);
+                }
+                if entries.is_empty() {
+                    table.remove("watched_clusters");
+                } else {
+                    table.insert("watched_clusters".into(), toml::Value::try_from(&entries)?);
+                }
             }
             SettingsWrite::LogBufferLines(n) => {
                 edit_bounded(table, path, "log_buffer_lines", *n, LOG_BUFFER_LINES_RANGE)?;
@@ -1915,6 +2007,7 @@ impl SettingsWrite {
             for write in writes {
                 changed |= write.edit(table, path)?;
             }
+            check_watched_cap(table, path, writes)?;
             Ok(changed)
         };
         if unprotect.is_some() {
@@ -1930,6 +2023,7 @@ impl SettingsWrite {
     pub fn write(&self, dir: &Path) -> Result<Settings, SettingsError> {
         match self {
             SettingsWrite::Appearance(a) => set_appearance(dir, *a),
+            SettingsWrite::Keymap(k) => set_keymap(dir, *k),
             SettingsWrite::DesktopNotifications(on) => set_desktop_notifications(dir, *on),
             SettingsWrite::WatchMode(m) => set_watch_mode(dir, None, Some(*m)),
             SettingsWrite::Threshold {
@@ -1943,7 +2037,8 @@ impl SettingsWrite {
             SettingsWrite::ClusterWatchMode { context, mode } => {
                 set_watch_mode(dir, Some(context), *mode)
             }
-            SettingsWrite::LogBufferLines(_)
+            SettingsWrite::KeepWatching { .. }
+            | SettingsWrite::LogBufferLines(_)
             | SettingsWrite::LogBufferMib(_)
             | SettingsWrite::LogTotalMib(_)
             | SettingsWrite::KubeconfigPaths(_)
@@ -1954,6 +2049,46 @@ impl SettingsWrite {
             }
         }
     }
+}
+
+/// Puts `context`'s keep-watching entry in `entries` (`on: None` removes it), kept in context
+/// order as [`set_watched_cluster`] keeps them.
+fn put_watched(
+    entries: &mut Vec<crate::keep_watching::WatchedCluster>,
+    context: &str,
+    on: Option<&crate::keep_watching::KeepWatchingOn>,
+) {
+    entries.retain(|entry| entry.context != context);
+    if let Some(on) = on {
+        entries.push(crate::keep_watching::WatchedCluster {
+            context: context.to_owned(),
+            server: on.server.clone(),
+        });
+    }
+    entries.sort_by(|a, b| a.context.cmp(&b.context));
+}
+
+/// Refuses a save that turns keep watching on for a cluster and leaves `table` with more than
+/// [`crate::keep_watching::MAX_WATCHED_CLUSTERS`] entries, checked once all of `writes` are in, so
+/// one turned off in the same save makes room. A save that turns none on is never refused here.
+fn check_watched_cap(
+    table: &toml::Table,
+    path: &Path,
+    writes: &[SettingsWrite],
+) -> Result<(), SettingsError> {
+    let turns_on = writes
+        .iter()
+        .any(|write| matches!(write, SettingsWrite::KeepWatching { on: Some(_), .. }));
+    let count = table.get("watched_clusters").cloned().map_or(0, |value| {
+        crate::keep_watching::watched_entries(value).len()
+    });
+    if turns_on && count > crate::keep_watching::MAX_WATCHED_CLUSTERS {
+        return Err(SettingsError::Invalid {
+            path: path.to_owned(),
+            reason: crate::keep_watching::too_many_watched(),
+        });
+    }
+    Ok(())
 }
 
 /// Refuses unless `table`, the file as read under the save lock, holds the settings `confirmed`
@@ -4006,6 +4141,30 @@ mod tests {
         assert!(toml::from_str::<Settings>("appearance = \"Dark\"").is_err());
     }
 
+    // covers UP-155
+    #[test]
+    fn the_keymap_is_off_until_chosen_and_is_one_typed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().keymap, Keymap::Default);
+        assert!(toml::from_str::<Settings>("keymap = \"vim\"").is_err());
+
+        let saved = SettingsWrite::Keymap(Keymap::Terminal)
+            .write(dir.path())
+            .unwrap();
+        assert_eq!(saved.keymap, Keymap::Terminal);
+        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert_eq!(text.trim(), "keymap = \"terminal\"");
+        assert_eq!(
+            SettingsWrite::Keymap(Keymap::Terminal).field().key(),
+            "keymap"
+        );
+
+        let mut settings = Settings::default();
+        assert!(!SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
+        SettingsWrite::Keymap(Keymap::Terminal).apply(&mut settings);
+        assert!(SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
+    }
+
     // covers UP-126
     #[test]
     fn a_settings_write_changes_its_own_key_only() {
@@ -4093,6 +4252,94 @@ mod tests {
             !empty.path().join(SETTINGS_FILE).exists(),
             "clearing what is not set writes nothing"
         );
+    }
+
+    // covers UP-138: Settings saves keep watching per context and server, reloads it, and a
+    // save past the cap is refused whole.
+    #[test]
+    fn keep_watching_is_saved_reloaded_and_capped() {
+        use crate::keep_watching::{KeepWatchingOn, MAX_WATCHED_CLUSTERS};
+        let on = |context: &str| SettingsWrite::KeepWatching {
+            context: context.to_owned(),
+            on: Some(KeepWatchingOn {
+                server: format!("https://{context}.example"),
+                definition: 1,
+                sign_in: None,
+            }),
+        };
+        let off = |context: &str| SettingsWrite::KeepWatching {
+            context: context.to_owned(),
+            on: None,
+        };
+        assert_apply_matches_write(
+            "future_key = 1\n",
+            &[on("beta"), on("alpha"), off("beta"), off("gamma")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let written =
+            SettingsWrite::write_all(dir.path(), &[on("beta"), on("alpha"), off("gamma")]).unwrap();
+        let reloaded = load_settings(dir.path()).unwrap();
+        assert_eq!(written, reloaded);
+        let contexts: Vec<_> = reloaded
+            .watched_clusters
+            .iter()
+            .map(|e| (e.context.as_str(), e.server.as_str()))
+            .collect();
+        assert_eq!(
+            contexts,
+            [
+                ("alpha", "https://alpha.example"),
+                ("beta", "https://beta.example")
+            ]
+        );
+        assert!(on("alpha").holds_in(&reloaded));
+        assert!(off("gamma").holds_in(&reloaded));
+        assert!(!off("beta").holds_in(&reloaded));
+        // The same context at another server is another entry.
+        let moved = SettingsWrite::KeepWatching {
+            context: "alpha".into(),
+            on: Some(KeepWatchingOn {
+                server: "https://elsewhere.example".into(),
+                definition: 2,
+                sign_in: None,
+            }),
+        };
+        assert!(!moved.holds_in(&reloaded));
+
+        let after = SettingsWrite::write_all(dir.path(), &[off("alpha"), off("beta")]).unwrap();
+        assert!(after.watched_clusters.is_empty());
+        assert!(
+            !std::fs::read_to_string(dir.path().join(SETTINGS_FILE))
+                .unwrap()
+                .contains("watched_clusters")
+        );
+
+        // Full: one more is refused with the toggle's words, and nothing of the save is written.
+        let full: Vec<_> = (0..MAX_WATCHED_CLUSTERS)
+            .map(|i| on(&format!("c{i:02}")))
+            .collect();
+        SettingsWrite::write_all(dir.path(), &full).unwrap();
+        let before = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        let refused = SettingsWrite::write_all(
+            dir.path(),
+            &[on("extra"), SettingsWrite::Appearance(Appearance::Dark)],
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains(&crate::keep_watching::too_many_watched()),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap(),
+            before
+        );
+        // One turned off in the same save makes room.
+        let swapped = SettingsWrite::write_all(dir.path(), &[off("c00"), on("extra")]).unwrap();
+        assert_eq!(swapped.watched_clusters.len(), MAX_WATCHED_CLUSTERS);
+        assert!(swapped.watched_cluster("extra").is_some());
+        assert!(swapped.watched_cluster("c00").is_none());
     }
 
     #[test]
@@ -4747,8 +4994,35 @@ mod tests {
                 navigation: None,
                 detail: Some(520),
                 dock: Some(300),
+                ..Default::default()
             },
             ..Default::default()
+        };
+        save_state(dir.path(), &state).unwrap();
+        assert_eq!(load_state(dir.path()).unwrap(), state);
+    }
+
+    #[test]
+    fn old_revision_preferences_round_trip_and_are_omitted_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = State::default();
+        save_state(dir.path(), &defaults).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(STATE_FILE)).unwrap();
+        assert!(!text.contains("show_old_revisions"), "{text}");
+        assert!(
+            load_state(dir.path())
+                .unwrap()
+                .show_old_revisions
+                .is_empty()
+        );
+
+        let state = State {
+            show_old_revisions: [
+                "kind-dev".to_owned(),
+                "arn:aws:eks:eu-north-1:123456789012:cluster/payments".to_owned(),
+            ]
+            .into(),
+            ..defaults
         };
         save_state(dir.path(), &state).unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), state);

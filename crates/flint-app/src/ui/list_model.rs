@@ -5,13 +5,112 @@
 use std::sync::Arc;
 
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::ReplicaFacts;
 use flint_core::settings::SavedColumnWidths;
-use flint_core::{Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, SortBy};
+use flint_core::{Cell, Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, Row, SortBy};
 
 /// The user's sort choice, by column key ([`Column::key`]), as `state.toml` keeps it per cluster
 /// and kind. Columns can change between snapshots (an edited CRD's printer columns), so the
 /// index is looked up again for every snapshot.
 pub type SortSpec = flint_core::settings::ListSort;
+
+pub const OLD_REVISION_KIND: &str = "replicasets.apps";
+
+/// Positions of the replica counts in a ReplicaSet server Table.
+#[derive(Debug, Clone, Copy)]
+pub struct OldRevisionColumns {
+    desired: usize,
+    current: usize,
+}
+
+impl OldRevisionColumns {
+    pub fn for_list(kind: &str, columns: &[Column]) -> Option<Self> {
+        if kind != OLD_REVISION_KIND {
+            return None;
+        }
+        Some(Self {
+            desired: columns.iter().position(|c| &*c.name == "Desired")?,
+            current: columns.iter().position(|c| &*c.name == "Current")?,
+        })
+    }
+
+    pub fn is_old(self, row: &Row) -> bool {
+        row.controller_owner
+            .as_ref()
+            .is_some_and(|owner| &*owner.kind == "Deployment" && &*owner.group == "apps")
+            && matches!(row.cells.get(self.desired), Some(Cell::Int(0)))
+            && matches!(row.cells.get(self.current), Some(Cell::Int(0)))
+    }
+
+    /// Applies the revision preference to the rows already matched by the list's filters.
+    pub fn filter(
+        self,
+        snapshot: &KindSnapshot,
+        rows: Arc<[u32]>,
+        namespaces: &[String],
+        show: bool,
+        searching: bool,
+        reveal: Option<u32>,
+    ) -> (Arc<[u32]>, OldRevisions) {
+        let total = snapshot.rows.iter().filter(|row| self.is_old(row)).count();
+        let in_scope = if namespaces.is_empty() || !snapshot.namespaced {
+            total
+        } else {
+            snapshot
+                .in_namespaces(namespaces)
+                .filter(|row| self.is_old(row))
+                .count()
+        };
+        let is_old = |index: u32| self.is_old(&snapshot.rows[index as usize]);
+        let rows = if !show && !searching && in_scope > 0 {
+            rows.iter()
+                .copied()
+                .filter(|&i| reveal == Some(i) || !is_old(i))
+                .collect()
+        } else {
+            rows
+        };
+        let revealed = if show {
+            0
+        } else if searching {
+            rows.iter().filter(|&&i| is_old(i)).count()
+        } else {
+            usize::from(reveal.is_some_and(|i| rows.contains(&i)))
+        };
+        (
+            rows,
+            OldRevisions {
+                in_scope,
+                hidden_in_scope: if show { 0 } else { in_scope - revealed },
+                hidden_total: if show { 0 } else { total - revealed },
+                dimmed: (!show).then_some(self),
+            },
+        )
+    }
+}
+
+/// Old revisions in the drawn snapshot, with search matches counted among the visible rows.
+#[derive(Default)]
+pub struct OldRevisions {
+    pub in_scope: usize,
+    pub hidden_in_scope: usize,
+    pub hidden_total: usize,
+    dimmed: Option<OldRevisionColumns>,
+}
+
+impl OldRevisions {
+    pub fn dims(&self, row: &Row) -> bool {
+        self.dimmed.is_some_and(|columns| columns.is_old(row))
+    }
+
+    pub fn hidden_text(&self) -> Option<String> {
+        match self.hidden_in_scope {
+            0 => None,
+            1 => Some("1 old revision hidden".to_owned()),
+            n => Some(format!("{n} old revisions hidden")),
+        }
+    }
+}
 
 /// Indexes of the columns to show: every default column, plus the `-o wide` ones (priority 1
 /// and up) when `show_wide` is set.
@@ -29,16 +128,35 @@ pub fn has_wide_columns(columns: &[Column]) -> bool {
     columns.iter().any(|c| c.priority > 0)
 }
 
+pub fn ready_column(columns: &[Column]) -> Option<usize> {
+    columns.iter().position(|c| c.role == ColumnRole::Ready)
+}
+
+pub fn ready_facts(row: &Row, column: usize) -> Option<&ReplicaFacts> {
+    match row.cells.get(column)? {
+        Cell::Replicas(facts) => Some(facts),
+        _ => None,
+    }
+}
+
 /// The index in `columns` of the column `spec` sorts by, looked up by key among the columns
 /// drawn (`drawn`, indexes into `columns`): a remembered sort on a column that is not drawn (a
 /// wide column with Wide off, or one a narrow pane leaves out) is suspended until it shows
 /// again, rather than sorting by a column nobody sees.
 pub fn sort_column(columns: &[Column], spec: Option<&SortSpec>, drawn: &[usize]) -> Option<usize> {
     let spec = spec?;
-    drawn
-        .iter()
-        .copied()
-        .find(|&i| columns[i].key() == spec.column)
+    let drawn_as = |key: &str| drawn.iter().copied().find(|&i| columns[i].key() == key);
+    // a sort saved on the server's Ready, while only Flint's Ready is drawn, follows Flint's
+    drawn_as(&spec.column).or_else(|| {
+        (spec.column == "server:Ready")
+            .then(|| {
+                drawn
+                    .iter()
+                    .copied()
+                    .find(|&i| columns[i].role == ColumnRole::Ready)
+            })
+            .flatten()
+    })
 }
 
 /// The indexes in `new` of the columns `drawn` (indexes into `old`): the same indexes when the
@@ -429,6 +547,9 @@ impl ColumnWidths {
         // room for the longest form `kubectl` prints ("5m30s", "3y45d").
         if column.role == ColumnRole::Age || column.ty == ColumnType::Date {
             chars.max(AGE_CHARS)
+        } else if column.role == ColumnRole::Ready {
+            // leave room for the dot and the gap beside it.
+            chars + 2
         } else {
             chars
         }
@@ -705,8 +826,8 @@ impl<T: CellText> CellStyle<T> {
             raw_text()
         };
         let chars = text.as_ref();
-        // Stale rows are already muted; masked secrets have no status.
-        let tone = if flags.stale || !flags.health {
+        // stale rows are already muted, and flint ready cells show health in the dot.
+        let tone = if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {
             cell_tone(&column.name, chars, flags.finished)
@@ -1317,7 +1438,7 @@ pub mod combined {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_core::{Cell, Row};
+    use flint_core::table::ControllerOwner;
 
     fn col(name: &str, priority: i32, role: ColumnRole, ty: ColumnType) -> Column {
         Column {
@@ -1475,6 +1596,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sort_saved_on_the_server_ready_follows_flints_ready_when_only_it_is_drawn() {
+        let columns = vec![
+            col("Name", 0, ColumnRole::Name, ColumnType::String),
+            col("Ready", 0, ColumnRole::Ready, ColumnType::Other),
+            col("Ready", 1, ColumnRole::Value, ColumnType::String),
+        ];
+        let server = SortSpec {
+            column: "server:Ready".into(),
+            descending: true,
+        };
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1]), Some(1));
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1, 2]), Some(2));
+        assert_eq!(sort_column(&columns, Some(&server), &[0]), None);
+        let other = SortSpec {
+            column: "server:Image".into(),
+            descending: false,
+        };
+        assert_eq!(sort_column(&columns, Some(&other), &[0, 1]), None);
+    }
+
+    #[test]
     fn numbers_and_ages_are_numeric() {
         let columns = pod_columns();
         let numeric: Vec<bool> = columns.iter().map(is_numeric).collect();
@@ -1488,10 +1630,110 @@ mod tests {
             namespace: Some("default".into()),
             resource_version: "1".into(),
             generation: None,
+            controller_owner: None,
             created: Some(0),
             labels: Box::new([]),
             cells: Box::new([Cell::Name, Cell::Namespace, Cell::Text(ready.into())]),
         })
+    }
+
+    #[test]
+    fn only_deployment_controlled_replica_sets_with_integer_zero_counts_are_old() {
+        let current = col("Current", 0, ColumnRole::Value, ColumnType::Integer);
+        let desired = col("Desired", 0, ColumnRole::Value, ColumnType::Integer);
+        let columns = [current, desired];
+        let counts = OldRevisionColumns::for_list("replicasets.apps", &columns).unwrap();
+        assert!(OldRevisionColumns::for_list("replicasets", &columns).is_none());
+        assert!(OldRevisionColumns::for_list("replicasets.example.com", &columns).is_none());
+        assert!(OldRevisionColumns::for_list("replicasets.apps", &columns[..1]).is_none());
+
+        for (name, owner_kind, cells, expected) in [
+            (
+                "random-name",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Int(0)],
+                true,
+            ),
+            (
+                "web-7b9c8d5f4",
+                None,
+                vec![Cell::Int(0), Cell::Int(0)],
+                false,
+            ),
+            (
+                "web-7b9c8d5f4",
+                Some("StatefulSet"),
+                vec![Cell::Int(0), Cell::Int(0)],
+                false,
+            ),
+            (
+                "scaling-down",
+                Some("Deployment"),
+                vec![Cell::Int(1), Cell::Int(0)],
+                false,
+            ),
+            (
+                "scaling-up",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Int(1)],
+                false,
+            ),
+            ("missing", Some("Deployment"), vec![Cell::Int(0)], false),
+            (
+                "null",
+                Some("Deployment"),
+                vec![Cell::Null, Cell::Int(0)],
+                false,
+            ),
+            (
+                "float",
+                Some("Deployment"),
+                vec![Cell::Float(0.), Cell::Int(0)],
+                false,
+            ),
+            (
+                "string",
+                Some("Deployment"),
+                vec![Cell::Int(0), Cell::Text("0".into())],
+                false,
+            ),
+        ] {
+            let mut row = Arc::unwrap_or_clone(row(name, ""));
+            row.controller_owner = owner_kind.map(|kind| ControllerOwner {
+                group: "apps".into(),
+                kind: kind.into(),
+                uid: "owner".into(),
+            });
+            row.cells = cells.into();
+            assert_eq!(counts.is_old(&row), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_replicaset_owned_by_a_custom_deployment_stays_visible() {
+        let mut snapshot =
+            Arc::unwrap_or_clone(crate::ui::support_tests::replicasets(&[("old", 0)], 1));
+        let row = Arc::make_mut(&mut snapshot.rows[0]);
+        row.controller_owner.as_mut().unwrap().group = "example.com".into();
+        let columns =
+            OldRevisionColumns::for_list(snapshot.kind.as_str(), &snapshot.columns).unwrap();
+        let (shown, revisions) = columns.filter(&snapshot, Arc::from([0]), &[], false, false, None);
+        assert_eq!(&*shown, [0]);
+        assert_eq!(revisions.hidden_text(), None);
+    }
+
+    #[test]
+    fn the_old_revision_header_uses_singular_and_plural() {
+        let text = |hidden_in_scope| {
+            OldRevisions {
+                hidden_in_scope,
+                ..Default::default()
+            }
+            .hidden_text()
+        };
+        assert_eq!(text(0), None);
+        assert_eq!(text(1).as_deref(), Some("1 old revision hidden"));
+        assert_eq!(text(2).as_deref(), Some("2 old revisions hidden"));
     }
 
     // covers UP-20, UP-21
@@ -1971,6 +2213,16 @@ mod tests {
         masked: false,
     };
 
+    #[test]
+    fn flint_ready_leaves_health_coloring_to_the_dot() {
+        let ready = Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready);
+        assert_eq!(style(&ready, "1/2", WIDE, HEALTHY).tone, Tone::Normal);
+        assert_eq!(
+            style(&value("Ready"), "1/2", WIDE, HEALTHY).tone,
+            Tone::Warning,
+        );
+    }
+
     fn token_snapshot(kind: flint_core::KindId, token: &str) -> KindSnapshot {
         KindSnapshot {
             kind,
@@ -1985,6 +2237,7 @@ mod tests {
                 namespace: None,
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: Some(0),
                 labels: Box::new([]),
                 cells: Box::new([Cell::Name, Cell::Text(token.into())]),

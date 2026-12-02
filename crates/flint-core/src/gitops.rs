@@ -644,7 +644,11 @@ mod tests {
             json!({ARGO_TRACKING_ID: "<redacted>"}),
         ] {
             let labelled = secret(json!({APP_INSTANCE: "shop"}), annotations);
-            assert_eq!(shown_secret(&labelled), None, "{labelled}");
+            assert_eq!(
+                shown_secret(&labelled),
+                None,
+                "an annotation value was shown for a Secret"
+            );
         }
         let credential = secret(
             json!({}),

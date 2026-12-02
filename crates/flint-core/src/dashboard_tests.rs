@@ -315,6 +315,7 @@ fn levels_use_the_warning_event_threshold() {
             Some(0),
             Some(0),
             Some(0),
+            Some(0),
         ])
         .level(ProblemCategory::WarningEvents, &thresholds)
     };
@@ -331,6 +332,7 @@ fn any_count_without_a_threshold_is_a_warning() {
         Some(0),
         Some(0),
         None,
+        Some(0),
         Some(0),
         Some(0),
         Some(0),
@@ -352,11 +354,12 @@ fn any_count_without_a_threshold_is_a_warning() {
 fn overall_level_never_reports_missing_data_as_healthy() {
     let thresholds = Thresholds::default();
     let level = |values| counts_of(values).overall_level(&thresholds);
-    assert_eq!(level([Some(0); 8]), ThresholdLevel::Healthy);
+    assert_eq!(level([Some(0); 9]), ThresholdLevel::Healthy);
     assert_eq!(
         level([
             Some(0),
             None,
+            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -370,6 +373,7 @@ fn overall_level_never_reports_missing_data_as_healthy() {
         level([
             Some(1),
             None,
+            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -393,12 +397,14 @@ fn totals_add_known_counts_and_name_the_gaps() {
             Some(0),
             Some(0),
             Some(0),
+            Some(0),
         ]),
         counts_of([
             Some(3),
             None,
             None,
             Some(1),
+            Some(0),
             Some(0),
             Some(0),
             Some(0),
@@ -416,7 +422,7 @@ fn totals_add_known_counts_and_name_the_gaps() {
 
 #[test]
 fn totals_saturate() {
-    let cluster = counts_of([Some(u32::MAX); 8]);
+    let cluster = counts_of([Some(u32::MAX); 9]);
     let totals: ProblemTotals = [&cluster, &cluster].into_iter().collect();
     assert_eq!(totals.known(ProblemCategory::FailingPods), u32::MAX);
     assert_eq!(cluster.known_total(), u32::MAX);
@@ -554,4 +560,73 @@ fn saturated_counts_rank_without_wrapping() {
         saturated.attention_rank(),
         ranked(u32::MAX, 0).attention_rank()
     );
+}
+
+fn in_namespace(mut problem: Problem, namespace: &str) -> Problem {
+    match &mut problem.id.subject {
+        ProblemSubject::Container { namespace: ns, .. }
+        | ProblemSubject::Pod { namespace: ns, .. }
+        | ProblemSubject::Workload { namespace: ns, .. } => *ns = namespace.to_owned(),
+        _ => {}
+    }
+    problem
+}
+
+#[test]
+fn namespace_problems_count_pods_pending_past_threshold_and_workloads_once() {
+    let problems = [
+        problem(ProblemKind::CrashLoop, container("a", "uid-a", "one")),
+        problem(ProblemKind::OomKilled, container("a", "uid-a", "two")),
+        in_namespace(
+            problem(ProblemKind::PodPending, container("late", "uid-late", "c")),
+            "other",
+        ),
+        workload(WorkloadKind::Deployment, "stalled"),
+        in_namespace(problem(ProblemKind::NodeNotReady, node("n1")), "other"),
+        problem(ProblemKind::JobFailed, job("j")),
+    ];
+    let by_namespace = namespace_problems(&problems, &[], &[]).unwrap();
+    assert_eq!(
+        by_namespace.get("ns"),
+        Some(&2),
+        "one pod with two containers, one Deployment"
+    );
+    assert_eq!(by_namespace.get("other"), Some(&1), "a Pending pod counts");
+    assert_eq!(
+        by_namespace.len(),
+        2,
+        "nodes and jobs are not in the column"
+    );
+    // The same counts the dashboard's two tiles add up.
+    let total: u32 = by_namespace.values().sum();
+    let dashboard = counts(&problems);
+    assert_eq!(
+        total,
+        dashboard.get(ProblemCategory::FailingPods).unwrap()
+            + dashboard.get(ProblemCategory::ShortWorkloads).unwrap()
+    );
+}
+
+#[test]
+fn namespace_problems_leave_out_a_shortfall_still_in_its_hold_down() {
+    let held = workload(WorkloadKind::StatefulSet, "held");
+    let settling = [held.id.clone()];
+    let counts = namespace_problems(&[held], &settling, &[]).unwrap();
+    assert!(counts.is_empty());
+}
+
+#[test]
+fn namespace_problems_are_unavailable_when_pods_or_workloads_could_not_be_checked() {
+    let problems = [workload(WorkloadKind::Deployment, "web")];
+    for kind in [
+        ProblemKind::CrashLoop,
+        ProblemKind::PodPending,
+        ProblemKind::WorkloadShort,
+    ] {
+        assert!(
+            namespace_problems(&problems, &[], &[kind]).is_none(),
+            "{kind:?}"
+        );
+    }
+    assert!(namespace_problems(&problems, &[], &[ProblemKind::JobFailed]).is_some());
 }

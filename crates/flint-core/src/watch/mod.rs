@@ -25,7 +25,7 @@ use crate::read::{KindId, KindInfo};
 use crate::settings::WatchMode;
 use crate::store::{Feed, KindSnapshot, SyncState};
 
-pub(crate) use engine::EngineConfig;
+pub(crate) use engine::{EngineConfig, lane_scope};
 pub(crate) use hub::{Hub, HubRegistry, MemberFeed};
 #[cfg(test)]
 pub(crate) use source::WatchRequest;
@@ -38,13 +38,16 @@ const CONCURRENT_LISTS: usize = 8;
 /// Kinds left out of All mode because another kind shows the same objects.
 const NOT_IN_ALL_MODE: &[(&str, &str)] = &[("events.k8s.io", "events")];
 
+/// Whether this kind is left out of All mode because another kind shows the same objects.
+pub fn left_out_of_all_mode(id: &KindId) -> bool {
+    NOT_IN_ALL_MODE
+        .iter()
+        .any(|(group, plural)| id.group() == *group && id.plural() == *plural)
+}
+
 /// Whether All mode watches this kind.
 pub(crate) fn in_all_mode(kind: &KindInfo) -> bool {
-    kind.is_listable()
-        && kind.is_watchable()
-        && !NOT_IN_ALL_MODE
-            .iter()
-            .any(|(g, p)| kind.group() == *g && kind.plural() == *p)
+    kind.is_listable() && kind.is_watchable() && !left_out_of_all_mode(&kind.id())
 }
 
 struct Running {
@@ -110,6 +113,10 @@ impl ClusterWatches {
                 true
             }
         });
+    }
+
+    pub(crate) fn scope_updates(&self) -> watch::Receiver<Arc<[String]>> {
+        self.scope.subscribe()
     }
 
     #[cfg(test)]

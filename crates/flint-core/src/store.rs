@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cluster::ClusterId;
 use crate::read::{KindId, KindInfo};
+use crate::replicas::ReplicaKind;
 use crate::table::{self, Column, Interner, Layout, ListFormat, Row, RowKind, WireObject};
 
 /// Why the server refused a list or watch.
@@ -136,12 +137,30 @@ pub struct NamespaceLimit {
     /// in. A merged list can be published again from rows that did not change; these tell a
     /// namespace listed anew (or changed) from one that was not.
     pub revisions: Vec<u64>,
+    /// For each of `listed`, whether its lane is current and its rows are merged into the list.
+    /// A lane that is reconnecting, or whose rows were left out for columns that differ, keeps
+    /// its revision but is `false` here.
+    pub current: Vec<bool>,
     /// Namespaces in scope left out: past the most a list lists one by one. They are listed
     /// once picked in the namespace filter.
     pub unlisted: usize,
 }
 
 impl NamespaceLimit {
+    /// Whether `namespace` is listed by a lane that is current with its rows merged in.
+    pub fn is_current(&self, namespace: &str) -> bool {
+        self.listed
+            .iter()
+            .position(|n| n == namespace)
+            .is_some_and(|at| {
+                self.current.get(at).copied().unwrap_or(false)
+                    && self
+                        .revisions
+                        .get(at)
+                        .is_some_and(|&revision| revision != 0)
+            })
+    }
+
     /// The revision of `namespace`'s rows merged in, if it is listed.
     pub fn revision_of(&self, namespace: &str) -> Option<u64> {
         let at = self.listed.iter().position(|n| n == namespace)?;
@@ -212,6 +231,8 @@ pub(crate) struct Store {
     /// The discovered group and kind of its rows; `None` and empty when unknown.
     group: Option<Box<str>>,
     kind: Box<str>,
+    replica: Option<ReplicaKind>,
+    namespace_totals: bool,
     layout: Option<Layout>,
     rows: HashMap<Box<str>, Arc<Row>>,
     /// Rows of a list in progress; swapped in when it completes, so a relist never shows a
@@ -228,10 +249,15 @@ pub(crate) struct Store {
     revision: u64,
 }
 
-/// The interned strings a row uses: its namespace, label keys and values, and text cells.
+/// The interned strings a row uses, including the controller owner and text cells.
 fn row_strings(row: &Row) -> impl Iterator<Item = &Arc<str>> {
     row.namespace
         .iter()
+        .chain(
+            row.controller_owner
+                .iter()
+                .flat_map(|owner| [&owner.group, &owner.kind, &owner.uid]),
+        )
         .chain(row.labels.iter().flat_map(|(k, v)| [k, v]))
         .chain(row.cells.iter().filter_map(|cell| match cell {
             crate::table::Cell::Text(s) => Some(s),
@@ -255,6 +281,8 @@ impl Store {
             namespaced,
             group: None,
             kind: Box::default(),
+            replica: None,
+            namespace_totals: false,
             layout: None,
             rows: HashMap::new(),
             pending: None,
@@ -269,6 +297,8 @@ impl Store {
     pub fn with_kind(mut self, kind: &KindInfo) -> Self {
         self.group = Some(kind.group().into());
         self.kind = kind.kind().into();
+        self.replica = ReplicaKind::detect(Some(kind.group()), kind.kind());
+        self.namespace_totals = kind.id() == KindId::namespaces();
         self
     }
 
@@ -277,7 +307,7 @@ impl Store {
         self.revision = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
-    #[cfg(test)]
+    /// The live rows, excluding an unfinished list.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -338,8 +368,19 @@ impl Store {
         } else {
             &mut self.pending_layout
         };
-        if let Some(next) = table::next_layout(&object, self.namespaced, slot.as_ref()) {
-            if visible && slot.is_some() && !self.rows.is_empty() {
+        if let Some(next) = table::next_layout(
+            &object,
+            self.namespaced,
+            self.replica,
+            self.namespace_totals,
+            slot.as_ref(),
+        ) {
+            if visible
+                && !self.rows.is_empty()
+                && slot
+                    .as_ref()
+                    .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+            {
                 return Applied {
                     changed: false,
                     relayout: true,
@@ -350,6 +391,7 @@ impl Store {
         let kind = RowKind {
             group: self.group.as_deref(),
             kind: &self.kind,
+            replica: self.replica,
         };
         let rows = table::rows_with(object, kind, slot.as_ref(), &mut self.interner, now);
         let target = self.pending.as_mut().unwrap_or(&mut self.rows);
@@ -414,10 +456,21 @@ impl Store {
         } else {
             &mut self.pending_layout
         };
-        let Some(next) = table::next_layout(object, self.namespaced, slot.as_ref()) else {
+        let Some(next) = table::next_layout(
+            object,
+            self.namespaced,
+            self.replica,
+            self.namespace_totals,
+            slot.as_ref(),
+        ) else {
             return false;
         };
-        if visible && slot.is_some() && !self.rows.is_empty() {
+        if visible
+            && !self.rows.is_empty()
+            && slot
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(&current.columns, &next.columns))
+        {
             return true;
         }
         *slot = Some(next);
@@ -435,7 +488,7 @@ impl Store {
         });
         let columns = match &self.layout {
             Some(l) => l.columns.clone(),
-            None => Layout::fallback(self.namespaced).columns,
+            None => Layout::fallback(self.namespaced, self.namespace_totals).columns,
         };
         KindSnapshot {
             namespaced: self.namespaced,

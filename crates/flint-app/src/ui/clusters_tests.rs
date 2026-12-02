@@ -414,7 +414,7 @@ async fn an_open_tooltip_follows_the_clusters_presence(cx: &mut TestAppContext) 
     let nav = workspace.read_with(cx, |w, _| w.nav_view());
     let mut shows = |state: SyncState, wanted: &str| {
         nav.update(cx, |nav, cx| {
-            nav.set_states(vec![(KindId::pods(), state)], cx);
+            nav.set_states(vec![(KindId::pods(), state)], Vec::new(), cx);
         });
         cx.run_until_parked();
         let tip = tooltip_label(cx, handle).unwrap();

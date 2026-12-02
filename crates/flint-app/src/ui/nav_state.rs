@@ -1,13 +1,19 @@
 //! The navigation's part of the visible view tree ([`crate::ui::view_state`]).
 
+use flint_core::settings::EMPTY_GROUPS_KEY;
+
 use super::super::view_state::{NavEntryState, NavSectionState, NavState, error_text};
-use super::{Marker, NavPanel, NavRow, marker};
+use super::{
+    CONFIG_AND_STORAGE, EXTERNAL_SECRETS_ID, EXTERNAL_SECRETS_LABEL, FoldedSection, Marker,
+    NavPanel, NavRow,
+};
 
 impl NavPanel {
     /// The sections, and the entries of the open ones. `None` with no cluster active.
     pub fn view_state(&self) -> Option<NavState> {
         // An open set's kinds are still coming; the active cluster's state is not theirs.
         let own = self.set.is_none();
+        let scroll_offset = -f32::from(self.scroll.offset().y);
         let error = self.error.as_deref().filter(|_| own).map(error_text);
         let Some((cluster, discovery)) = self.tree() else {
             if own {
@@ -23,48 +29,84 @@ impl NavPanel {
             return Some(NavState {
                 status,
                 error,
+                scroll_offset,
                 sections: Vec::new(),
+                empty_groups: 0,
+                empty_groups_expanded: false,
             });
         };
         let collapsed = self.collapsed.get(cluster).cloned().unwrap_or_default();
         let cursor = self.cursor();
-        let sections = discovery
-            .navigation
+        let folded = self.folded(&discovery.navigation.sections);
+        let empty_groups = folded.empty_groups.len();
+        let empty_groups_expanded =
+            empty_groups > 0 && self.more_expanded(cluster, EMPTY_GROUPS_KEY);
+        let sections = folded
             .sections
-            .iter()
-            .map(|section| {
+            .into_iter()
+            .chain(
+                folded
+                    .empty_groups
+                    .into_iter()
+                    .filter(|_| empty_groups_expanded)
+                    .map(|section| FoldedSection::plain(section, &|kind| self.use_of(kind))),
+            )
+            .map(|folded| {
+                let section = folded.section;
                 let is_collapsed = collapsed.is_collapsed(section);
+                let more = folded.hidden.len();
+                let more_expanded = more > 0 && self.more_expanded(cluster, &section.title);
                 NavSectionState {
                     title: section.title.clone(),
                     collapsed: is_collapsed,
-                    count: section.entries.len(),
+                    count: folded.count
+                        + usize::from(
+                            section.title == CONFIG_AND_STORAGE && self.has_external_secrets(),
+                        ),
+                    more,
+                    more_expanded,
                     cursor: cursor == Some(NavRow::Section(section.title.clone())),
                     entries: if is_collapsed {
                         Vec::new()
                     } else {
-                        section
-                            .entries
-                            .iter()
-                            .map(|entry| NavEntryState {
-                                kind: entry.id.to_string(),
-                                label: entry.label.clone(),
-                                selected: self.selected.as_ref() == Some(&entry.id),
-                                cursor: cursor == Some(NavRow::Kind(entry.id.clone())),
-                                marker: self
-                                    .states
-                                    .get(&entry.id)
-                                    .and_then(marker)
-                                    .map(marker_name),
-                                badge: self
-                                    .set
-                                    .as_ref()
-                                    .and_then(|set| set.coverage(&entry.id))
-                                    .and_then(|coverage| coverage.badge()),
-                                problems: self
-                                    .problems
-                                    .get(&entry.id)
-                                    .map(|badge| badge.text.clone()),
-                            })
+                        let external = (section.title == CONFIG_AND_STORAGE
+                            && self.has_external_secrets())
+                        .then(|| NavEntryState {
+                            kind: EXTERNAL_SECRETS_ID.to_owned(),
+                            label: EXTERNAL_SECRETS_LABEL.to_owned(),
+                            selected: self.external_secrets_open,
+                            cursor: cursor == Some(NavRow::ExternalSecrets),
+                            marker: None,
+                            badge: None,
+                            problems: None,
+                        });
+                        let kind = |entry: &flint_core::NavEntry| NavEntryState {
+                            kind: entry.id.to_string(),
+                            label: entry.label.clone(),
+                            selected: self.selected.as_ref() == Some(&entry.id),
+                            cursor: cursor == Some(NavRow::Kind(entry.id.clone())),
+                            marker: self.entry_marker(&entry.id).map(marker_name),
+                            badge: self
+                                .set
+                                .as_ref()
+                                .and_then(|set| set.coverage(&entry.id))
+                                .and_then(|coverage| coverage.badge()),
+                            problems: self.problems.get(&entry.id).map(|badge| badge.text.clone()),
+                        };
+                        // In the order the navigation draws them: the entry follows the kinds
+                        // shown, before the folded ones.
+                        folded
+                            .shown
+                            .into_iter()
+                            .map(kind)
+                            .chain(external)
+                            .chain(
+                                folded
+                                    .hidden
+                                    .into_iter()
+                                    .filter(|_| more_expanded)
+                                    .map(kind),
+                            )
                             .collect()
                     },
                 }
@@ -73,7 +115,10 @@ impl NavPanel {
         Some(NavState {
             status: "ready",
             error,
+            scroll_offset,
             sections,
+            empty_groups,
+            empty_groups_expanded,
         })
     }
 }

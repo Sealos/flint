@@ -49,7 +49,7 @@ use super::menu_record;
 use super::port_forward_view::PortForwardsView;
 use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
-    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock,
+    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
 use super::terminal_model::ShellRequest;
 use super::terminal_view::TerminalView;
@@ -121,6 +121,10 @@ impl TabKey {
 /// What the dock needs from a tab's view.
 pub trait DockItem {
     fn tab_key(&self) -> TabKey;
+    /// The icon and spoken name that distinguish session types with the same title.
+    fn tab_kind(&self) -> Option<(IconName, &'static str)> {
+        None
+    }
     fn tab_title(&self) -> SharedString;
     fn tab_tooltip(&self) -> SharedString;
     fn tab_status(&self) -> TabStatus;
@@ -207,9 +211,8 @@ fn tab_shown(tab: &DockTab, cx: &App) -> (SharedString, TabStatus) {
 }
 
 pub enum DockEvent {
-    /// The dock hid (or closed its last tab) while it had focus: focus should go back to the
-    /// main area.
-    Blurred,
+    /// The dock opened or closed. If it lost focus on close, the workspace takes focus back.
+    VisibilityChanged { visible: bool, lost_focus: bool },
     /// Reconnect Logs or Restart Shell asked for tab `0`'s session to start again: the
     /// workspace builds the new session, in a tab beside it ([`Dock::open_beside`]).
     Restart(u64),
@@ -519,6 +522,15 @@ impl Dock {
         }
     }
 
+    /// Shows or hides the full error text of the shown tab, when it has one.
+    fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab().filter(|_| self.visible).cloned() {
+            Some(DockTab::Shell(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            Some(DockTab::Logs(view)) => view.update(cx, |view, cx| view.toggle_error_details(cx)),
+            _ => {}
+        }
+    }
+
     /// Puts the shown tab's error on the clipboard, saying so in the tab.
     fn copy_error(&mut self, cx: &mut Context<Self>) {
         match self.active_tab().filter(|_| self.visible).cloned() {
@@ -580,8 +592,13 @@ impl Dock {
     #[cfg(test)]
     pub fn full_title(&self, id: u64, cx: &App) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
-        let title = dock_model::copy_title(&tab.tab.item(cx).tab_title(), tab.copy);
-        Some(dock_model::full_title(&title, &tab.cluster))
+        let item = tab.tab.item(cx);
+        let title = dock_model::copy_title(&item.tab_title(), tab.copy);
+        Some(dock_model::full_title(
+            item.tab_kind().map(|(_, kind)| kind),
+            &title,
+            &tab.cluster,
+        ))
     }
 
     /// What the tab list says of tab `id`: its title, its cluster's chip and its status.
@@ -589,6 +606,7 @@ impl Dock {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
+            item.tab_kind().map(|(_, kind)| kind),
             &item.tab_title(),
             tab.copy,
             &self.label(&tab.cluster.context),
@@ -770,7 +788,7 @@ impl Dock {
         self.tab_added(self.tabs.len() - 1, cx);
         if self.active.is_none() {
             self.active = Some(id);
-            self.visible = true;
+            self.set_visible(true, false, cx);
             self.reveal_active();
         }
         self.sync_shown_log(cx);
@@ -827,7 +845,7 @@ impl Dock {
             return;
         }
         self.active = Some(id);
-        self.visible = true;
+        self.set_visible(true, false, cx);
         self.reveal_active();
         self.focus_active(window, cx);
         self.sync_shown_log(cx);
@@ -838,6 +856,23 @@ impl Dock {
         if let Some(tab) = self.active_tab() {
             let focus = tab.item(cx).tab_focus();
             window.focus(&focus, cx);
+        }
+    }
+
+    /// The focus target of the visible dock, including when it is empty.
+    pub(super) fn visible_focus(&self, cx: &App) -> FocusHandle {
+        self.shown_tab_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
+    /// Reports visibility changes even when focus is elsewhere.
+    fn set_visible(&mut self, visible: bool, lost_focus: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
+            cx.emit(DockEvent::VisibilityChanged {
+                visible,
+                lost_focus,
+            });
         }
     }
 
@@ -860,11 +895,10 @@ impl Dock {
                     self.focus_active(window, cx);
                 }
             } else {
-                self.visible = false;
+                self.set_visible(false, had_focus, cx);
                 if had_focus {
                     // Not left on the closed tab: the dock holds it until its owner takes it.
                     window.focus(&self.focus, cx);
-                    cx.emit(DockEvent::Blurred);
                 }
             }
         }
@@ -877,14 +911,9 @@ impl Dock {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lost_focus = self.visible && self.has_focus(window, cx);
+        self.set_visible(!self.visible, lost_focus, cx);
         if self.visible {
-            let had_focus = self.focus.contains_focused(window, cx);
-            self.visible = false;
-            if had_focus {
-                cx.emit(DockEvent::Blurred);
-            }
-        } else {
-            self.visible = true;
             self.focus_active(window, cx);
         }
         // Hidden, the dock is not drawn, so it says so here.
@@ -915,7 +944,7 @@ impl Dock {
         if self.tabs.is_empty() {
             return;
         }
-        self.visible = true;
+        self.set_visible(true, false, cx);
         let entries: Vec<(u64, String, bool)> = self
             .tabs
             .iter()
@@ -1027,6 +1056,7 @@ impl Dock {
                 None => cx.propagate(),
             })
             .bind::<CopyTabError>(|dock, _, _, cx| dock.copy_error(cx))
+            .bind::<ToggleTabErrorDetails>(|dock, _, _, cx| dock.toggle_error_details(cx))
             .bind::<CloseTab>(|dock, action, window, cx| {
                 match dock.check_tab::<CloseTab>(action.tab) {
                     Ok(()) => dock.close(action.tab, window, cx),
@@ -1039,7 +1069,12 @@ impl Dock {
         let item = tab.tab.item(cx);
         let active = self.active == Some(tab.id);
         let title = item.tab_title();
-        let label = dock_model::full_title(&dock_model::copy_title(&title, tab.copy), &tab.cluster);
+        let kind = item.tab_kind();
+        let label = dock_model::full_title(
+            kind.as_ref().map(|(_, word)| *word),
+            &dock_model::copy_title(&title, tab.copy),
+            &tab.cluster,
+        );
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -1063,6 +1098,7 @@ impl Dock {
             .h_full()
             .flex_none()
             .pl_2()
+            .when(kind.is_some(), |el| el.pl(px(6.)))
             .pr_1()
             .gap_1()
             .text_xs()
@@ -1070,7 +1106,9 @@ impl Dock {
             .border_color(theme.border)
             .cursor_pointer()
             .relative()
+            .role(Role::Tab)
             .aria_label(label)
+            .aria_selected(active)
             .map(|el| {
                 if active {
                     el.bg(theme.tab_active)
@@ -1092,8 +1130,10 @@ impl Dock {
                 }
             })
             .on_click(registry::on_click(ActivateTab { tab: id }))
+            .when_some(kind, |el, (icon, _)| {
+                el.child(Icon::new(icon).xsmall().flex_none())
+            })
             .child(super::theme::status_dot(dot, true).flex_none())
-            // The cluster first: a shell on production must not pass for one on a dev cluster.
             // The tab's own tooltip names the context and server.
             .child(cluster_chip(
                 ("dock-tab-cluster", id as usize),
@@ -1107,7 +1147,10 @@ impl Dock {
                     .flex_none()
                     .whitespace_nowrap()
                     .font_family(theme.mono_font_family.clone())
-                    .child(dock_model::shown_copy_title(&title, tab.copy)),
+                    .map(|el| {
+                        let title = dock_model::shown_copy_title(&title, tab.copy);
+                        el.child(title.clone()).test_text(title)
+                    }),
             )
             .child(
                 Button::new(("dock-tab-close", id as usize))

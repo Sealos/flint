@@ -18,6 +18,7 @@ use flint_core::combined::{
     CLUSTER_COLUMN, ColumnKey, CombinedCell, CombinedGroup, CombinedLine, CombinedObjects,
     CombinedQuery, CombinedRowId, CombinedSort, CombinedView, RowRef,
 };
+use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::settings::SavedColumnWidths;
 use flint_core::table::unix_now;
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
@@ -39,14 +40,16 @@ use super::super::list_model::combined::{
 };
 use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths};
 use super::super::registry::{
-    self, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst, SelectFromFilter,
-    SelectLast, SelectNext, SelectPrev,
+    self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
+    SelectFromFilter, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
 };
+use super::super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip,
+    CONTEXT, NamespacePick, ROW_HEIGHT, RowPress, limited_text, list_tooltip, long_press_area,
+    notice, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
     tabular_figures, unlisted_text,
 };
 
@@ -121,6 +124,9 @@ struct CombinedSelectionBefore {
 }
 
 pub enum CombinedListEvent {
+    /// A row was pressed for its menu (a right-click or a long press), just before its selection
+    /// is asked for: the list hosts the menu, so it stays in front of the row's detail.
+    MenuPressed,
     /// A row was selected, with its own cluster, or the selection was cleared.
     Selected(Option<CombinedRowId>),
     /// The selected row was asked for again (Enter, or another click): show its detail.
@@ -143,6 +149,9 @@ pub struct CombinedResourceList {
     /// Members that need a sign-in: their chip says so, and a click signs in through this.
     signed_out: HashSet<ClusterId>,
     member_sign_in: Option<set_members::MemberSignIn>,
+    /// Members whose Sign in click waits for the sign-in slot, with what it waits for: their
+    /// chip says so, with a Cancel that withdraws the click.
+    sign_in_waits: std::collections::HashMap<ClusterId, String>,
     latest: CombinedSource,
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
@@ -187,6 +196,8 @@ pub struct CombinedResourceList {
     hscroll: ScrollHandle,
     focus: FocusHandle,
     filter: Entity<InputState>,
+    /// A row's context menu, and the one now open, on its row's cluster and uid.
+    row_menus: RowMenus<CombinedRowId>,
     _compute: Task<()>,
     _tick: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -234,6 +245,7 @@ impl CombinedResourceList {
             kind_note: None,
             signed_out: HashSet::new(),
             member_sign_in: None,
+            sign_in_waits: std::collections::HashMap::new(),
             shown: source.clone(),
             latest: source,
             view: Arc::new(CombinedView::default()),
@@ -266,6 +278,7 @@ impl CombinedResourceList {
             hscroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             filter,
+            row_menus: RowMenus::default(),
             _compute: Task::ready(()),
             _tick: tick,
             _subscriptions: vec![on_filter],
@@ -305,6 +318,50 @@ impl CombinedResourceList {
             .bind::<CloseDetail>(Self::on_close)
             .bind::<OpenSelectedRow>(Self::on_open_selected)
             .bind::<FocusFilter>(Self::on_focus_filter)
+            .bind::<ShowRowMenu>(Self::show_selected_row_menu)
+    }
+
+    /// Gives each row a context menu built by `menu`; right-clicking a row selects it first.
+    pub fn set_row_menu(&mut self, menu: RowMenu) {
+        self.row_menus.set_builder(menu);
+    }
+
+    /// Whether the selected row is listed and rows have a menu: what [`ShowRowMenu`] needs.
+    pub(in crate::ui) fn can_show_row_menu(&self) -> bool {
+        self.row_menus.has_builder()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.is_listed_row(id))
+    }
+
+    /// The row the open menu is on, by its cluster and uid.
+    #[cfg(test)]
+    pub(in crate::ui) fn open_row_menu(&self) -> Option<&CombinedRowId> {
+        self.row_menus.open_row()
+    }
+
+    /// Shift-F10 or the Menu key, or Show Row Menu from the palette: the selected row's menu, as
+    /// a right-click opens it. A dialog keeps the keys.
+    fn show_selected_row_menu(
+        &mut self,
+        _: &ShowRowMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let Some(id) = self.selected.clone().filter(|id| !self.problems_hide(id)) else {
+            return;
+        };
+        let Some(line) = model::line_of(&self.shown.list, &self.view, &id) else {
+            return;
+        };
+        let rows = self.scroll.0.borrow().base_handle.clone();
+        let position = row_menu_anchor(self.hscroll.bounds(), rows.bounds(), rows.offset().y, line);
+        row_menu::show_row_menu(self, id, position, window, cx);
     }
 
     /// The filter field's focus.
@@ -987,16 +1044,20 @@ impl CombinedResourceList {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let this = cx.weak_entity();
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let now = unix_now();
+        let ready_col = list_model::ready_column(&self.shown.columns);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             match self.view.line(ix) {
                 Some(CombinedLine::Header(group)) => {
                     elements.push(self.render_group(group, theme));
                 }
-                Some(CombinedLine::Row(at)) => elements.push(self.render_row(ix, at, now, theme)),
+                Some(CombinedLine::Row(at)) => {
+                    elements.push(self.render_row(&this, ix, at, ready_col, now, theme));
+                }
                 None => break,
             }
         }
@@ -1048,14 +1109,24 @@ impl CombinedResourceList {
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, at: RowRef, now: i64, theme: &Theme) -> AnyElement {
+    fn render_row(
+        &self,
+        list_entity: &WeakEntity<Self>,
+        ix: usize,
+        at: RowRef,
+        ready_col: Option<usize>,
+        now: i64,
+        theme: &Theme,
+    ) -> AnyElement {
         let list = &self.shown.list;
         let columns = &self.shown.columns;
         let member = &list.members()[at.member()];
         let Some(info) = list.row_info(at) else {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
-        let stale = !member.state().is_current();
+        let ready = ready_col.and_then(|col| list.ready_facts(at, col));
+        let ready_health = ready.map(ReplicaFacts::health);
+        let muted = !member.state().is_current() || ready_health == Some(Health::Grey);
         let is_selected = self
             .selected
             .as_ref()
@@ -1087,7 +1158,7 @@ impl CombinedResourceList {
                     ))
             })
             .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
-            .when(stale, |el| el.text_color(theme.muted_foreground))
+            .when(muted, |el| el.text_color(theme.muted_foreground))
             .on_click(registry::on_click_in(
                 self.focus.clone(),
                 SelectCombinedRow {
@@ -1095,8 +1166,27 @@ impl CombinedResourceList {
                     uid: info.uid.to_owned(),
                 },
             ));
+        let mut long_press = None;
+        if self.row_menus.has_builder() {
+            // A right-click selects the row (a mouse down, before the menu opens on it), so the
+            // menu acts on it, on the row's own cluster.
+            let id = CombinedRowId {
+                cluster: member.cluster().into(),
+                uid: info.uid.into(),
+            };
+            let press = row_press(id, self.focus.clone(), list_entity.clone());
+            let on_right = press.clone();
+            long_press = Some(press);
+            // not-an-action: opens the menu; `row_press` selects through the registry.
+            el = el.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                on_right(event.position, window, cx);
+                cx.stop_propagation();
+            });
+        }
         for &(col, width) in &self.drawn {
             let cell = list.cell(at, col, now);
+            let ready = ready.filter(|_| ready_col == Some(col));
+            let health_dot = ready.and(ready_health);
             let dot = match &cell {
                 CombinedCell::Cluster { tag, .. } => *tag,
                 _ => None,
@@ -1116,14 +1206,15 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width,
+                width - ready_room(health_dot),
                 list_model::RowFlags {
-                    stale,
+                    stale: muted,
                     health: health && col != CLUSTER_COLUMN,
                     finished,
                     masked,
                 },
             );
+            let tooltip = ready_tooltip(ready, &shown, tooltip);
             el = el.child(
                 div()
                     .id(("cell", ix * ncols + col))
@@ -1148,6 +1239,7 @@ impl CombinedResourceList {
                     .when_some(dot, |el, tag| {
                         el.child(tag_dot(member.cluster(), tag, theme))
                     })
+                    .when_some(health_dot, |el, health| el.child(ready_dot(health, theme)))
                     .child(
                         div()
                             .min_w_0()
@@ -1155,12 +1247,13 @@ impl CombinedResourceList {
                             .child(shown.clone())
                             .test_text(shown),
                     )
-                    .when_some(tooltip, |el, text| {
-                        el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    }),
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
             );
         }
-        el.child(div().flex_1()).test_support().into_any_element()
+        el.child(div().flex_1())
+            .children(long_press.map(long_press_area))
+            .test_support()
+            .into_any_element()
     }
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
@@ -1223,7 +1316,7 @@ impl CombinedResourceList {
                             .text_color(theme.foreground),
                         )
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(list_tooltip(tip.into()))
                     .test_support(),
             );
         }
@@ -1351,10 +1444,10 @@ impl CombinedResourceList {
                             .font_features(tabular_figures())
                             .child(member.row_count().to_string()),
                     )
-                    .child(if signed_out {
-                        self.render_member_sign_in(&cluster, theme)
-                    } else {
-                        state_chip(member.state(), self.shown.feeds[i], theme)
+                    .child(match self.sign_in_waits.get(&cluster) {
+                        Some(wait) => render_member_wait(&cluster, wait, theme),
+                        None if signed_out => self.render_member_sign_in(&cluster, theme),
+                        None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
                     .when_some(self.shown.coverage[i].limit.as_ref(), |el, limit| {
                         let note = SharedString::from(model::limited_note(limit));
@@ -1379,6 +1472,7 @@ impl CombinedResourceList {
 
     /// A signed-out member's "Sign-in needed", which signs it in when clicked: on its own, so
     /// the chip's name and count still toggle the filter.
+    /// (A member whose click waits for the sign-in slot shows [`render_member_wait`] instead.)
     fn render_member_sign_in(&self, cluster: &str, theme: &Theme) -> AnyElement {
         let chip = sign_in_chip(theme);
         match &self.member_sign_in {
@@ -1395,16 +1489,19 @@ impl CombinedResourceList {
         }
     }
 
-    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`.
+    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`, and
+    /// those whose Sign in waits for the sign-in slot (`waits`, with what each waits for).
     pub(in super::super) fn set_signed_out(
         &mut self,
         members: HashSet<ClusterId>,
         sign_in: set_members::MemberSignIn,
+        waits: std::collections::HashMap<ClusterId, String>,
         cx: &mut Context<Self>,
     ) {
         self.member_sign_in = Some(sign_in);
-        if self.signed_out != members {
+        if self.signed_out != members || self.sign_in_waits != waits {
             self.signed_out = members;
+            self.sign_in_waits = waits;
             cx.notify();
         }
     }
@@ -1545,6 +1642,39 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
         })
 }
 
+/// A member whose Sign in click waits for the sign-in slot: what it waits for (`wait`, "waiting
+/// for the sign-in of …"), and a Cancel that withdraws the click. The Cancel stops its click
+/// there, so it never also toggles the chip's filter.
+fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
+    let action = CancelSignIn {
+        cluster: cluster.to_owned(),
+    };
+    h_flex()
+        .gap_1()
+        .flex_none()
+        .child(
+            div()
+                .id(SharedString::from(format!("member-sign-in-wait-{cluster}")))
+                .text_color(theme.warning)
+                .child(wait.to_owned())
+                .aria_label(wait.to_owned())
+                .test_support(),
+        )
+        .child(
+            Button::new(SharedString::from(format!(
+                "member-cancel-sign-in-{cluster}"
+            )))
+            .xsmall()
+            .ghost()
+            .label("Cancel")
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                registry::on_click(action.clone())(event, window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
 /// What a limited member's rows cover, in full. The set's list has no namespace filter of its
 /// own, so namespaces left out are picked once the member's cluster is selected.
 pub(super) fn limit_detail(label: &str, limit: &flint_core::NamespaceLimit) -> String {
@@ -1573,6 +1703,60 @@ fn header_id(key: &ColumnKey) -> String {
     format!("sort-{}-{}", key.key, key.occurrence)
 }
 
+/// What pressing a set's row for its menu does: selects the row, by its cluster and uid, then
+/// opens the menu on it.
+fn row_press(
+    id: CombinedRowId,
+    focus: FocusHandle,
+    list: WeakEntity<CombinedResourceList>,
+) -> RowPress {
+    let select = registry::on_click_in::<(), _>(
+        focus,
+        SelectCombinedRow {
+            cluster: id.cluster.to_string(),
+            uid: id.uid.to_string(),
+        },
+    );
+    std::rc::Rc::new(move |position, window, cx| {
+        // Before the selection, so the workspace knows the row is pressed for its menu when the
+        // selection reaches it.
+        let _ = list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
+        select(&(), window, cx);
+        let _ = list.update(cx, |list, cx| {
+            row_menu::show_row_menu(list, id.clone(), position, window, cx)
+        });
+    })
+}
+
+impl RowMenuHost for CombinedResourceList {
+    /// The row's cluster and uid: two members can hold one uid.
+    type Row = CombinedRowId;
+
+    fn row_menus(&self) -> &RowMenus<CombinedRowId> {
+        &self.row_menus
+    }
+
+    fn row_menus_mut(&mut self) -> &mut RowMenus<CombinedRowId> {
+        &mut self.row_menus
+    }
+
+    fn is_selected_row(&self, row: &CombinedRowId) -> bool {
+        self.selected.as_ref() == Some(row)
+    }
+
+    fn is_listed_row(&self, row: &CombinedRowId) -> bool {
+        model::line_of(&self.shown.list, &self.view, row).is_some() && !self.problems_hide(row)
+    }
+
+    fn rows_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_menu_name(row: &CombinedRowId) -> String {
+        format!("row-menu-{}/{}", row.cluster, row.uid)
+    }
+}
+
 impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = self.hscroll.bounds().size.width;
@@ -1585,6 +1769,7 @@ impl Render for CombinedResourceList {
             });
         }
         self.drawn = self.layout(available);
+        let open_menu = row_menu::drawn_row_menu(self, window, cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
         let lines = self.view.line_count();
         let processor = cx.processor(Self::render_lines);
@@ -1646,6 +1831,7 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_group_by))
             .on_action(cx.listener(Self::on_wide))
             .on_action(cx.listener(Self::on_show_all))
+            .on_action(cx.listener(Self::show_selected_row_menu))
             .size_full()
             .min_w_0()
             .relative()
@@ -1682,6 +1868,7 @@ impl Render for CombinedResourceList {
                     .test_support()
             }))
             .child(body)
+            .children(open_menu)
     }
 }
 

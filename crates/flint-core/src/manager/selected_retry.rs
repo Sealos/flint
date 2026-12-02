@@ -257,7 +257,7 @@ impl ClusterManager {
 
     /// Stops `id`'s attempt and leaves it failed with `reason`. Returns the member attempt it
     /// carried, for the caller to finish.
-    fn stop_attempt(&mut self, id: &str, reason: SafeErrorText) -> Option<AttemptId> {
+    pub(super) fn stop_attempt(&mut self, id: &str, reason: SafeErrorText) -> Option<AttemptId> {
         let slot = self.cluster_mut(id)?;
         if let Some(task) = slot.connect_task.take() {
             task.abort();

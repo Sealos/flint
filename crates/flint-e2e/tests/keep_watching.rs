@@ -173,6 +173,26 @@ impl Fixture {
         .expect("a feed should have started");
     }
 
+    /// Waits until `b`'s feed has read the cluster: only values read are kept when it stops.
+    async fn until_read(&self) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let read = self.core.handle.telemetry("b").map(|t| t.snapshot);
+                if read.is_some_and(|s| {
+                    matches!(
+                        s.availability,
+                        Availability::Checked | Availability::Partial
+                    )
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the feed should have read the cluster");
+    }
+
     async fn rewrite(&self, user: serde_json::Value) {
         std::fs::write(&self.file, config(&self.a, &self.b, user)).unwrap();
         self.core.handle.reload_kubeconfig().await.unwrap();
@@ -299,22 +319,7 @@ async fn a_refused_login_keeps_the_last_values_with_their_age() {
     let f = fixture(TOKEN, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let read = f.core.handle.telemetry("b").map(|t| t.snapshot);
-            if read.is_some_and(|s| {
-                matches!(
-                    s.availability,
-                    Availability::Checked | Availability::Partial
-                )
-            }) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the feed should have read the cluster");
+    f.until_read().await;
     f.b.wait_for_watches(&Gvr::core("pods"), 1, WAIT)
         .await
         .unwrap();
@@ -585,6 +590,19 @@ fn discovery_requests(server: &FakeApiServer) -> usize {
         .count()
 }
 
+/// The number of discovery requests once it has not changed for a second.
+async fn discovery_settled(server: &FakeApiServer) -> usize {
+    let mut seen = discovery_requests(server);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = discovery_requests(server);
+        if now == seen {
+            return seen;
+        }
+        seen = now;
+    }
+}
+
 // covers #210
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_connection_discovers_on_the_token_it_holds() {
@@ -619,14 +637,40 @@ async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
     })
     .await
     .unwrap();
+    // Each add-on feed (KEDA, Karpenter, ...) asks discovery whether the cluster serves its kinds,
+    // on a new token like its other first reads; none is served, so each asks again only ten
+    // minutes later. How many ask is not this test's business: that each carried a token is.
+    f.b.wait_for_request(WAIT, |request| request.path == "/apis")
+        .await
+        .unwrap();
     let runs = runs_once_settled(&f).await;
-    // Past discovery's first retries: each would need a new token.
+    let asked = discovery_settled(&f.b).await;
+    // Past kept discovery's first retries: each would need a new token, so none is sent.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(run_lines(&f.runs).len(), runs, "discovery ran the plugin");
     assert_eq!(
         discovery_requests(&f.b),
-        0,
-        "nothing was sent without a token"
+        asked,
+        "kept discovery sent a request"
+    );
+    let tokenless: Vec<_> =
+        f.b.requests()
+            .into_iter()
+            .filter(|request| matches!(request.path.as_str(), "/api" | "/apis"))
+            .filter(|request| {
+                !request
+                    .authorization
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("Bearer ") && value.len() > 7)
+            })
+            .map(|request| request.path)
+            .collect();
+    assert!(tokenless.is_empty(), "sent without a token: {tokenless:?}");
+    // Kept discovery starts at the core group, which no add-on feed asks for: on a token that
+    // is due it sends nothing at all, not even at startup before the quiet period above.
+    assert!(
+        f.b.requests().iter().all(|request| request.path != "/api"),
+        "kept discovery sent a request on a due token"
     );
     assert!(vouches_for_none(&f));
     assert_eq!(
@@ -952,9 +996,13 @@ async fn lasting_503s_on_an_established_feed_stop_the_plugin() {
     let f = fixture(EXPIRED, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
+    // A feed stopped before it read anything keeps no values.
+    f.until_read().await;
     f.b.wait_for_watches(&Gvr::core("pods"), 1, WAIT)
         .await
         .unwrap();
+    // Past the feed's event: what it published is what is kept.
+    settle().await;
     f.b.inject(Fault::status(503));
     f.b.send_watch(&Gvr::core("pods"), WatchStep::End);
     f.until_status(KeepWatching::SignInNeeded).await;

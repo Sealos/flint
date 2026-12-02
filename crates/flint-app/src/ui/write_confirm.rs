@@ -6,8 +6,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use flint_core::CoreHandle;
-use flint_core::autoscaler_hold::{HoldChange, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
+use flint_core::autoscaler_hold::{
+    HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
+};
 use flint_core::display::{ClusterNames, single_line};
+use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
     WriteTarget, WriteWarning,
@@ -18,7 +21,7 @@ use gpui_kit::*;
 
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
-use super::resource_actions::hold_state_text;
+use super::resource_actions::{hold_state_text, range_text};
 use super::write_binding::ConnectionGuard;
 
 /// How a confirmation words its action, and whether only its button may confirm it.
@@ -72,6 +75,10 @@ fn change_wording(change: &ResourceChange) -> Wording {
             HoldChange::Pause => ("Pause", "Pause", false),
             HoldChange::Hold { .. } => ("Hold", "Hold", false),
             HoldChange::Resume => ("Resume", "Resume", false),
+        },
+        ResourceChange::Disruption { change, .. } => match change {
+            ProtectChange::Protect => ("Protect", "Protect", false),
+            ProtectChange::Unprotect => ("Allow disruption of", "Allow Disruption", false),
         },
         _ => return CAREFUL,
     };
@@ -131,14 +138,112 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
         }
         ResourceChange::Autoscaler { change, from } => {
             let mut lines = vec![format!("Now: {}.", hold_state_text(*from))];
-            lines.extend(hold_lines(*change));
+            match from {
+                HoldState::Range { now, saved } => {
+                    lines.extend(hpa_hold_lines(*change, *now, *saved))
+                }
+                _ => lines.extend(hold_lines(*change)),
+            }
             lines
         }
+        ResourceChange::Disruption {
+            change,
+            from,
+            disrupting,
+        } => protect_lines(*change, *from, *disrupting),
         _ => Vec::new(),
     }
 }
 
-/// What an autoscaler's pause, hold or resume does, and the annotations it writes.
+/// What an HPA's hold or resume does from `now` and `saved`: the range it sets and the
+/// annotation it writes. A resume says both the saved range and the current one, and which it
+/// keeps.
+fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold>) -> Vec<String> {
+    // The HPA moves its target to the count, unless the target is scaled to 0: Kubernetes keeps
+    // an HPA off while its target has no replicas, so the hold does not start it.
+    let target = |replicas: u32| {
+        format!(
+            "Its target moves to {replicas} replicas when the autoscaler next acts. A target \
+             scaled to 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up."
+        )
+    };
+    match (change, saved) {
+        (HoldChange::Hold { replicas }, None) => vec![
+            format!("Sets minReplicas and maxReplicas to {replicas}, so it stops scaling."),
+            target(replicas),
+            format!(
+                "Saves its range now, {}, in {HPA_HELD} for Resume.",
+                range_text(now)
+            ),
+        ],
+        (HoldChange::Hold { replicas }, Some(saved)) => vec![
+            format!("Sets minReplicas and maxReplicas to {replicas}, so it stays stopped."),
+            target(replicas),
+            format!(
+                "Keeps the range saved by the first hold, {}, in {HPA_HELD} for Resume.",
+                range_text(saved.range)
+            ),
+        ],
+        (HoldChange::Resume, Some(saved)) => {
+            let mut lines = vec![
+                format!("Saved before the hold: {}.", range_text(saved.range)),
+                format!("Current: {}.", range_text(now)),
+            ];
+            lines.push(if saved.restores(now) {
+                format!(
+                    "Restores minReplicas {} and maxReplicas {}, and removes {HPA_HELD}.",
+                    saved.range.min, saved.range.max
+                )
+            } else {
+                format!(
+                    "Its range changed during the hold: keeps the current one and only removes \
+                     {HPA_HELD}."
+                )
+            });
+            lines
+        }
+        // Refused at review: nothing to say.
+        _ => Vec::new(),
+    }
+}
+
+/// Said of a node Karpenter had already chosen to disrupt when it was read: it carried Karpenter's
+/// `disrupted` taint.
+const DISRUPTING_ALREADY: &str = "Karpenter is already replacing this node: protecting it now may \
+                                  not stop that.";
+
+/// What protecting a Karpenter node from disruption, or removing that, does, and the annotation
+/// it writes. A node Karpenter has already chosen to disrupt (`disrupting`) says first that the
+/// annotation may not stop that.
+fn protect_lines(change: ProtectChange, from: Protection, disrupting: bool) -> Vec<String> {
+    match change {
+        ProtectChange::Protect => {
+            let mut lines = Vec::new();
+            if disrupting {
+                lines.push(DISRUPTING_ALREADY.to_owned());
+            }
+            lines.extend([
+                "Karpenter stops consolidating this node and replacing it for drift.".to_owned(),
+                "Expiry, interruption and deletion still remove it.".to_owned(),
+                format!("Sets {DO_NOT_DISRUPT}: \"true\"."),
+            ]);
+            if from == Protection::Other {
+                lines.push(format!(
+                    "Replaces its {DO_NOT_DISRUPT} value, which Karpenter does not read as \
+                     protection."
+                ));
+            }
+            lines
+        }
+        ProtectChange::Unprotect => vec![
+            "Karpenter may consolidate this node or replace it for drift again, evicting its pods."
+                .to_owned(),
+            format!("Removes {DO_NOT_DISRUPT}."),
+        ],
+    }
+}
+
+/// What a KEDA scaler's pause, hold or resume does, and the annotations it writes.
 fn hold_lines(change: HoldChange) -> Vec<String> {
     match change {
         HoldChange::Pause => vec![
@@ -425,10 +530,31 @@ pub(in crate::ui) fn done_text(
     let name = format!("{name} on {}", single_line(target.cluster.as_str()));
     let done = match action {
         WriteAction::ApplyYaml(_) => format!("Applied changes to {name}."),
-        WriteAction::Resource(action) => change_done(action.change(), &name),
+        WriteAction::Resource(action) => return change_outcome(action.change(), &name, stored),
         _ => format!("Changed {name}."),
     };
     stored_text(&name, stored, done)
+}
+
+/// What a resource change to `name` that went through says, and whether as a warning: as
+/// [`stored_text`], except that protection set on a node Karpenter was already replacing at
+/// review is not called protected.
+fn change_outcome(change: &ResourceChange, name: &str, stored: &Stored) -> (String, bool) {
+    let (text, warning) = stored_text(name, stored, change_done(change, name));
+    match change {
+        ResourceChange::Disruption {
+            change: ProtectChange::Protect,
+            disrupting: true,
+            ..
+        } if !warning => (
+            format!(
+                "Set {DO_NOT_DISRUPT} on {name}, but Karpenter was already replacing it: that \
+                 may still go ahead."
+            ),
+            true,
+        ),
+        _ => (text, warning),
+    }
 }
 
 /// `done`, what a write to `name` did, unless the cluster stored it otherwise than sent: then
@@ -453,6 +579,10 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
             HoldChange::Pause => format!("Paused {name}."),
             HoldChange::Hold { replicas } => format!("Held {name} at {replicas} replicas."),
             HoldChange::Resume => format!("Resumed {name}."),
+        },
+        ResourceChange::Disruption { change, .. } => match change {
+            ProtectChange::Protect => format!("Protected {name} from Karpenter disruption."),
+            ProtectChange::Unprotect => format!("Allowed Karpenter disruption of {name}."),
         },
         _ => format!("Changed {name}."),
     }
@@ -908,6 +1038,72 @@ mod tests {
         );
     }
 
+    // covers UP-135: an HPA's hold says the range it sets and the one it saves, or keeps from the
+    // first hold; its resume says both the saved range and the current one, and restores the
+    // saved one only while the hold's range is set.
+    #[test]
+    fn an_hpa_hold_and_resume_say_the_saved_and_current_ranges() {
+        use flint_core::autoscaler_hold::{HoldChange, HoldState, ReplicaRange, SavedHold};
+        let range = |min, max| ReplicaRange { min, max };
+        let saved = Some(SavedHold {
+            range: range(2, 10),
+            held: 3,
+        });
+        let lines = |change, now, saved| {
+            change_lines(&ResourceChange::Autoscaler {
+                change,
+                from: HoldState::Range { now, saved },
+            })
+        };
+        let hold = HoldChange::Hold { replicas: 3 };
+        let text = dialog_text_saying(
+            &target(),
+            change_wording(&ResourceChange::Autoscaler {
+                change: hold,
+                from: HoldState::Range {
+                    now: range(2, 10),
+                    saved: None,
+                },
+            }),
+            &[],
+            &[],
+            "prod",
+        );
+        assert_eq!(text.title, "Hold web at 3 replicas on prod?");
+        assert_eq!(
+            lines(hold, range(2, 10), None),
+            [
+                "Now: scaling from 2 to 10 replicas.",
+                "Sets minReplicas and maxReplicas to 3, so it stops scaling.",
+                "Its target moves to 3 replicas when the autoscaler next acts. A target scaled to \
+                 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up.",
+                "Saves its range now, 2 to 10 replicas, in flint.dev/held-replicas for Resume.",
+            ]
+        );
+        let again = lines(HoldChange::Hold { replicas: 5 }, range(3, 3), saved).join("\n");
+        assert!(
+            again.contains("Keeps the range saved by the first hold, 2 to 10 replicas"),
+            "{again}"
+        );
+        assert_eq!(
+            lines(HoldChange::Resume, range(3, 3), saved)[1..],
+            [
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 3 to 3 replicas.",
+                "Restores minReplicas 2 and maxReplicas 10, and removes flint.dev/held-replicas.",
+            ]
+        );
+        assert_eq!(
+            lines(HoldChange::Resume, range(1, 4), saved)[1..],
+            [
+                "Saved before the hold: 2 to 10 replicas.",
+                "Current: 1 to 4 replicas.",
+                "Its range changed during the hold: keeps the current one and only removes \
+                 flint.dev/held-replicas.",
+            ]
+        );
+    }
+
     // covers UP-134: a pause, hold or resume says the state it starts from, what KEDA will do
     // and the annotations it writes; none of them takes the button, and each says what it did.
     #[test]
@@ -974,6 +1170,121 @@ mod tests {
         assert_eq!(
             say(change(HoldChange::Resume, HoldState::Paused)),
             "Resumed web."
+        );
+    }
+
+    // covers UP-140: protecting a node names it and its cluster, says what protection does and
+    // the annotation it writes; neither takes the button, each says what it did, and a node
+    // whose annotation the cluster dropped is not called protected.
+    #[test]
+    fn a_nodes_protection_is_worded_with_what_it_does() {
+        use flint_core::karpenter_protect::{ProtectChange, Protection};
+        use flint_core::write::Stored;
+
+        use super::{change_done, stored_text};
+        let change = |change, from| ResourceChange::Disruption {
+            change,
+            from,
+            disrupting: false,
+        };
+        let protect = change(ProtectChange::Protect, Protection::Unprotected);
+        let unprotect = change(ProtectChange::Unprotect, Protection::Protected);
+        for (change, ok, title) in [
+            (&protect, "Protect", "Protect web on prod?"),
+            (
+                &unprotect,
+                "Allow Disruption",
+                "Allow disruption of web on prod?",
+            ),
+        ] {
+            let wording = change_wording(change);
+            assert_eq!((wording.ok, wording.deliberate), (ok, false));
+            let text = dialog_text_saying(&target(), wording, &[], &change_lines(change), "prod");
+            assert_eq!(text.title, title);
+        }
+        assert_eq!(
+            change_lines(&protect),
+            [
+                "Karpenter stops consolidating this node and replacing it for drift.",
+                "Expiry, interruption and deletion still remove it.",
+                "Sets karpenter.sh/do-not-disrupt: \"true\".",
+            ]
+        );
+        let over = change_lines(&change(ProtectChange::Protect, Protection::Other)).join("\n");
+        assert!(over.contains("does not read as protection"), "{over}");
+        assert_eq!(
+            change_lines(&unprotect)[1],
+            "Removes karpenter.sh/do-not-disrupt."
+        );
+        let name = "ip-10-0-1-7 on prod";
+        assert_eq!(
+            change_done(&protect, name),
+            "Protected ip-10-0-1-7 on prod from Karpenter disruption."
+        );
+        assert_eq!(
+            change_done(&unprotect, name),
+            "Allowed Karpenter disruption of ip-10-0-1-7 on prod."
+        );
+        let altered = Stored::Altered(
+            "the cluster did not keep the karpenter.sh/do-not-disrupt annotation sent".to_owned(),
+        );
+        let (text, warning) = stored_text(name, &altered, change_done(&protect, name));
+        assert!(warning);
+        assert!(!text.contains("Protected"), "{text}");
+    }
+
+    // covers UP-140: protecting a node Karpenter had already chosen to disrupt is allowed, but
+    // its review says first that the annotation may not stop the replacement, and the outcome
+    // warns instead of calling it protected. Allowing disruption of such a node says nothing more.
+    #[test]
+    fn protecting_a_node_already_being_replaced_warns_at_review_and_after() {
+        use flint_core::karpenter_protect::{ProtectChange, Protection};
+        use flint_core::write::Stored;
+
+        use super::{DISRUPTING_ALREADY, change_outcome};
+        let disrupting = |change, from| ResourceChange::Disruption {
+            change,
+            from,
+            disrupting: true,
+        };
+        let protect = disrupting(ProtectChange::Protect, Protection::Unprotected);
+        let lines = change_lines(&protect);
+        assert_eq!(lines[0], DISRUPTING_ALREADY);
+        assert!(lines[0].contains("already replacing"), "{}", lines[0]);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let name = "ip-10-0-1-7 on prod";
+        for stored in [Stored::Generation(3), Stored::Unknown] {
+            let (text, warning) = change_outcome(&protect, name, &stored);
+            assert!(warning, "{text}");
+            assert!(!text.contains("Protected"), "{text}");
+            assert!(text.contains("already replacing"), "{text}");
+        }
+        let altered = Stored::Altered("the cluster did not keep it".to_owned());
+        let (text, warning) = change_outcome(&protect, name, &altered);
+        assert!(warning);
+        assert!(text.contains("did not keep it"), "{text}");
+
+        let calm = ResourceChange::Disruption {
+            change: ProtectChange::Protect,
+            from: Protection::Unprotected,
+            disrupting: false,
+        };
+        assert!(!change_lines(&calm).contains(&DISRUPTING_ALREADY.to_owned()));
+        assert_eq!(
+            change_outcome(&calm, name, &Stored::Unknown),
+            (
+                "Protected ip-10-0-1-7 on prod from Karpenter disruption.".to_owned(),
+                false
+            )
+        );
+        let unprotect = disrupting(ProtectChange::Unprotect, Protection::Protected);
+        assert!(!change_lines(&unprotect).contains(&DISRUPTING_ALREADY.to_owned()));
+        assert_eq!(
+            change_outcome(&unprotect, name, &Stored::Unknown),
+            (
+                "Allowed Karpenter disruption of ip-10-0-1-7 on prod.".to_owned(),
+                false
+            )
         );
     }
 

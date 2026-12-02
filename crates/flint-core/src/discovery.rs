@@ -99,6 +99,11 @@ pub struct NavEntry {
 }
 
 impl NavEntry {
+    /// Whether All mode starts a watch for this kind.
+    pub fn watched_in_all_mode(&self) -> bool {
+        self.listable && self.watchable && !crate::watch::left_out_of_all_mode(&self.id)
+    }
+
     fn new(kind: &KindInfo, label: &str) -> Self {
         NavEntry {
             id: kind.id(),
@@ -266,6 +271,11 @@ const BUILTIN_GROUPS: &[&str] = &[
     "storage.k8s.io",
     "storagemigration.k8s.io",
 ];
+
+/// The API group of an `apiVersion`, empty for the core group.
+pub(crate) fn api_group(api_version: &str) -> &str {
+    api_version.rsplit_once('/').map_or("", |(group, _)| group)
+}
 
 fn is_builtin_group(group: &str) -> bool {
     BUILTIN_GROUPS.contains(&group)

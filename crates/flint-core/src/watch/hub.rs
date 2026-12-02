@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::cluster::ClusterId;
+use crate::kind_use::ObjectCount;
 use crate::read::KindId;
 use crate::store::{Feed, KindSnapshot, SyncState};
 
@@ -22,6 +23,11 @@ pub(crate) struct Hub {
     /// The watch task's current state, kept even while nobody subscribes and so no snapshot is
     /// published. For status displays ([`HubRegistry::states`]).
     state: Mutex<SyncState>,
+    /// Live objects in the watch task's store (even when no rows are published), whether it
+    /// held one since the watch took the hub over (so a kind whose only object came and went
+    /// between two reads still counts as used), and the namespaces a namespace-limited list
+    /// reads. One lock, so a reader never pairs one scope's count with another scope.
+    count: Mutex<ObjectCount>,
     /// How the watch task actually feeds the kind: it falls back to polling when watching is
     /// refused. For [`crate::CoreHandle::watched_kinds`].
     feed: Mutex<Feed>,
@@ -88,6 +94,7 @@ impl Hub {
             wake: Notify::new(),
             owner: Mutex::new(0),
             state: Mutex::new(SyncState::Idle),
+            count: Mutex::new(ObjectCount::default()),
             feed: Mutex::new(Feed::Watch),
             on_publish: None,
             peeks: Mutex::new(Vec::new()),
@@ -311,6 +318,10 @@ impl Hub {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         if *owner == epoch {
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+            if crate::kind_use::settles(state) {
+                // The state now speaks for the namespaces counted.
+                self.count.lock().unwrap_or_else(|e| e.into_inner()).pending = false;
+            }
             self.end_outage_if_synced(state);
             #[cfg(test)]
             self.probe_state();
@@ -339,6 +350,65 @@ impl Hub {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Records the live object count if `epoch` still owns the hub.
+    pub fn set_objects(&self, epoch: u64, n: usize) {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner != epoch {
+            return;
+        }
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = count.objects != n;
+        if n > count.objects {
+            count.arrivals += 1;
+        }
+        count.objects = n;
+        count.ever_had |= n > 0;
+        drop(count);
+        if changed && let Some(notify) = &self.on_publish {
+            // A merger needs the count even when the state and published rows are unchanged.
+            notify.notify_one();
+        }
+    }
+
+    /// Records, in one step, the namespaces a list reads (`None`: the whole cluster), its live
+    /// object count, and whether it held an object since it started reading those namespaces,
+    /// if `epoch` still owns the hub. A change of namespaces forgets that an object was seen:
+    /// what was counted came from other namespaces.
+    pub fn set_listed(
+        &self,
+        epoch: u64,
+        namespaces: Option<&[String]>,
+        objects: usize,
+        ever_had: bool,
+    ) {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner != epoch {
+            return;
+        }
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if count.limited_to.as_deref() != namespaces {
+            count.limited_to = namespaces.map(Arc::from);
+            count.ever_had = false;
+            // Until the state settles again, it may still be the earlier namespaces'.
+            count.pending = true;
+        }
+        if objects > count.objects || (ever_had && !count.ever_had) {
+            count.arrivals += 1;
+        }
+        count.objects = objects;
+        count.ever_had |= ever_had || objects > 0;
+    }
+
+    #[cfg(test)]
+    pub fn objects(&self) -> usize {
+        self.object_count().objects
+    }
+
+    /// What the watch task holds of the kind, for [`HubRegistry::object_counts`].
+    pub fn object_count(&self) -> ObjectCount {
+        self.count.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Records how the watch task feeds the kind if `epoch` still owns the hub.
     pub fn set_feed(&self, epoch: u64, feed: Feed) {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,6 +426,11 @@ impl Hub {
     pub fn take_over(&self, snapshot: KindSnapshot) -> u64 {
         let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         *owner += 1;
+        {
+            let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+            count.objects = 0;
+            count.ever_had = false;
+        }
         self.send(snapshot);
         *owner
     }
@@ -665,6 +740,20 @@ impl HubRegistry {
         states
     }
 
+    /// The live object count of every kind of `cluster` that has a hub, sorted by kind.
+    pub fn object_counts(&self, cluster: &str) -> Vec<(KindId, ObjectCount)> {
+        let hubs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts: Vec<_> = hubs
+            .map
+            .iter()
+            .filter(|((c, _), _)| c == cluster)
+            .map(|((_, kind), hub)| (kind.clone(), hub.object_count()))
+            .collect();
+        drop(hubs);
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        counts
+    }
+
     /// What the in-memory stores of `cluster` hold now: one snapshot per kind whose watch has
     /// listed (synced, or reconnecting with its last rows), for a search over every object
     /// (the resource switcher).
@@ -750,6 +839,24 @@ fn entry(hubs: &mut Hubs, cluster: &str, kind: &KindId) -> Arc<Hub> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrivals_count_new_objects_and_survive_a_restart() {
+        let hub = Hub::new("c1".into(), KindId::pods());
+        let epoch = hub.take_over(KindSnapshot::empty(
+            "c1".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        hub.set_objects(epoch, 0);
+        assert_eq!(hub.object_count().arrivals, 0);
+        hub.set_objects(epoch, 1);
+        hub.set_objects(epoch, 0);
+        let count = hub.object_count();
+        assert_eq!((count.arrivals, count.ever_had), (1, true));
+        hub.set_objects(epoch, 2);
+        assert_eq!(hub.object_count().arrivals, 2);
+    }
 
     #[test]
     fn a_detached_member_feed_gets_nothing_more_and_reads_idle() {
@@ -866,6 +973,126 @@ mod tests {
         assert_eq!(registry.states("c1"), [(pods.clone(), SyncState::Idle)]);
         hub.set_state(next, &SyncState::Synced);
         assert_eq!(registry.states("c1"), [(pods, SyncState::Synced)]);
+    }
+
+    fn object_counts(registry: &HubRegistry, cluster: &str) -> Vec<(KindId, usize)> {
+        registry
+            .object_counts(cluster)
+            .into_iter()
+            .map(|(kind, count)| (kind, count.objects))
+            .collect()
+    }
+
+    #[test]
+    fn object_counts_report_live_store_sizes_without_subscribing() {
+        let registry = HubRegistry::default();
+        let pods = KindId::pods();
+        let namespaces = KindId::namespaces();
+        let hub = registry.get_or_create("c1", &pods);
+        registry.get_or_create("c1", &namespaces);
+        let other = registry.get_or_create("c2", &pods);
+        let loading =
+            |cluster: &str| KindSnapshot::empty(cluster.into(), pods.clone(), SyncState::Loading);
+        let epoch = hub.take_over(loading("c1"));
+        other.set_objects(other.take_over(loading("c2")), 3);
+        hub.set_objects(epoch, 2);
+        hub.set_state(epoch, &SyncState::Synced);
+
+        assert_eq!(
+            object_counts(&registry, "c1"),
+            [(namespaces.clone(), 0), (pods.clone(), 2)]
+        );
+        assert_eq!(object_counts(&registry, "c2"), [(pods.clone(), 3)]);
+        assert!(object_counts(&registry, "missing").is_empty());
+        assert_eq!(hub.listeners(), 0);
+        assert!(hub.latest().rows.is_empty());
+
+        let next = hub.take_over(loading("c1"));
+        hub.set_objects(epoch, 4);
+        assert_eq!(object_counts(&registry, "c1"), [(namespaces, 0), (pods, 0)]);
+        hub.set_objects(next, 1);
+        assert_eq!(hub.object_count().objects, 1);
+        hub.set_objects(next, 0);
+        assert_eq!(hub.object_count().objects, 0);
+    }
+
+    // A reader never pairs a count with the namespaces of another scope: moving from a
+    // populated namespace to an empty one never shows the empty one as used.
+    #[test]
+    fn a_count_is_read_together_with_its_namespaces() {
+        let hub = Arc::new(Hub::new("c1".into(), KindId::pods()));
+        let epoch = hub.take_over(KindSnapshot::empty(
+            "c1".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        let a: Arc<[String]> = Arc::from(["a".to_owned()]);
+        let b: Arc<[String]> = Arc::from(["b".to_owned()]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let writer = {
+            let (hub, stop, started) = (hub.clone(), stop.clone(), started.clone());
+            let (a, b) = (a.clone(), b.clone());
+            std::thread::spawn(move || {
+                let mut first = true;
+                loop {
+                    hub.set_listed(epoch, Some(&a), 5, true);
+                    hub.set_listed(epoch, Some(&b), 0, false);
+                    if std::mem::take(&mut first) {
+                        // The reader starts once a pair was written, so the end state is B's.
+                        started.wait();
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            })
+        };
+        started.wait();
+        for _ in 0..20_000 {
+            let count = hub.object_count();
+            if count.limited_to.as_deref() == Some(&*b) {
+                assert_eq!((count.objects, count.ever_had), (0, false));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let mut now = hub.object_count();
+        now.arrivals = 0;
+        assert_eq!(
+            now,
+            ObjectCount {
+                objects: 0,
+                ever_had: false,
+                arrivals: 0,
+                limited_to: Some(b),
+                pending: true,
+            }
+        );
+    }
+
+    // Moving to other namespaces leaves the count pending until a settled state speaks for
+    // them; a state that has not settled leaves it pending.
+    #[test]
+    fn a_namespace_change_is_pending_until_the_state_settles() {
+        let hub = Hub::new("c1".into(), KindId::pods());
+        let epoch = hub.take_over(KindSnapshot::empty(
+            "c1".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        let (a, b) = (["a".to_owned()], ["b".to_owned()]);
+        hub.set_listed(epoch, Some(&a), 2, false);
+        hub.set_state(epoch, &SyncState::Synced);
+        assert!(!hub.object_count().pending);
+        hub.set_listed(epoch, Some(&a), 3, false);
+        assert!(!hub.object_count().pending, "same namespaces");
+        hub.set_listed(epoch, Some(&b), 0, false);
+        assert!(hub.object_count().pending);
+        hub.set_state(epoch, &SyncState::Loading);
+        assert!(hub.object_count().pending);
+        hub.set_state(epoch, &SyncState::Synced);
+        assert!(!hub.object_count().pending);
     }
 
     // covers UP-31: reading the stores creates no hub, skips kinds that hold no rows, leaves

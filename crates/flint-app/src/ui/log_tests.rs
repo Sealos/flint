@@ -133,6 +133,16 @@ fn open_sized(
     request: LogRequest,
     width: f32,
 ) -> (AnyWindowHandle, Entity<LogView>) {
+    open_in(cx, core, request, width, 400.)
+}
+
+fn open_in(
+    cx: &mut TestAppContext,
+    core: CoreHandle,
+    request: LogRequest,
+    width: f32,
+    height: f32,
+) -> (AnyWindowHandle, Entity<LogView>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -143,7 +153,7 @@ fn open_sized(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(width), px(400.)),
+                    size: size(px(width), px(height)),
                 })),
                 ..Default::default()
             },
@@ -861,7 +871,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
     let (window, view) = open_request(cx, core, workload_request());
     assert_eq!(
         view.read_with(cx, |v, _| v.tab_title()),
-        "web (Deployment)".to_owned()
+        "Deployment/web".to_owned()
     );
     let mut buffer = LogBuffer::new(100);
     for (pod, text) in [
@@ -877,6 +887,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -1139,6 +1150,7 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
             source: Arc::new(LineSource::new(pod, "api")),
             uid: format!("uid-{pod}"),
             state: LogState::Streaming,
+            queued: false,
         };
         let pods = PodSetStatus {
             selector: Some("app=api".into()),
@@ -1263,15 +1275,69 @@ async fn an_ended_stream_has_no_pause(cx: &mut TestAppContext) {
     });
 }
 
-// covers UP-40: a 403 says so in plain words once, with the server's text under it, and the
-// status stays short; a previous instance whose log could not be read says that, with
-// Reconnect, instead of showing the kubelet's answer as a line.
+// covers #271: at the dock's least height, a log that failed before any line still lets the
+// expanded error be reached: the empty state scrolls.
 #[gpui_kit::test]
-async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) {
+async fn an_expanded_error_stays_reachable_at_the_least_dock_height(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_in(cx, core, request(), 470., 90.);
+    let mut lines = Feed::new(100);
+    let said = format!(
+        "Forbidden: pods is forbidden: User \"demo-viewer\" cannot get resource \"pods\" in API \
+         group \"\" in the namespace \"demo\"{}",
+        " and more words that make this message long".repeat(8)
+    );
+    feed(
+        cx,
+        &view,
+        lines.snapshot(
+            LogState::Ended {
+                hop: Default::default(),
+                error: Some(said.clone()),
+                pod_deleted: false,
+            },
+            false,
+            0,
+        ),
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-toggle-details").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.toggle_error_details(cx))
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "log-empty",
+            ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            cx,
+        )
+    })
+    .unwrap();
+    draw(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let pane = window.find("log-empty").bounds();
+        let detail = window.find("log-ended-detail").bounds();
+        assert!(
+            detail.bottom() <= pane.bottom() + px(1.),
+            "the end of the error is reachable: {detail:?} in {pane:?}"
+        );
+    })
+    .unwrap();
+    assert!(drawn_texts(cx, window).iter().any(|t| t.contains(&said)));
+}
+
+// covers UP-40 and #271: a 403 offers Copy error and expandable details. A previous
+// instance whose log could not be read can still be reconnected.
+#[gpui_kit::test]
+async fn errors_offer_reconnect_when_it_can_help(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, view) = open_sized(cx, core.clone(), request(), 470.);
     let mut lines = Feed::new(100);
-    let forbidden = "Forbidden: pods is forbidden: User \"flint-e2e\" cannot get resource \"pods\" \
+    let forbidden = "Forbidden: pods is forbidden: User \"demo-viewer\" cannot get resource \"pods\" \
                      in API group \"\" in the namespace \"demo\"";
     feed(
         cx,
@@ -1290,8 +1356,19 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         window.try_find("log-ended").is_some()
     })
     .await;
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("log-copy-error").is_some());
+        assert!(window.try_find("log-reconnect").is_none());
+        assert!(window.try_find("log-ended-detail").is_none());
+        assert_eq!(
+            window.find("log-toggle-details").label(),
+            Some("Show details")
+        );
+        view.update(cx, |v, cx| v.toggle_error_details(cx));
+    })
+    .unwrap();
+    draw(cx, window);
     cx.update_window(window, |_, window, _| {
-        // The server's text wraps in the banner rather than being cut.
         let detail = window.find("log-ended-detail").bounds();
         assert!(f32::from(detail.size.width) <= 470.);
         assert!(f32::from(detail.size.height) > 18., "wrapped: {detail:?}");
@@ -1301,13 +1378,7 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         crate::ui::log_model::state_text(&v.snapshot.state, true).text
     });
     assert_eq!(status, "Ended · no permission");
-    cx.update_window(window, |_, window, _| {
-        assert!(
-            window.try_find("log-reconnect").is_some(),
-            "a refused tab can be tried again"
-        );
-    })
-    .unwrap();
+    assert!(!view.read_with(cx, |v, _| v.can_restart()));
 
     let previous = LogRequest {
         previous: true,
@@ -1332,7 +1403,8 @@ async fn errors_are_said_in_plain_words_with_reconnect(cx: &mut TestAppContext) 
         ),
     );
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("log-reconnect").is_some() && window.try_find("log-empty-detail").is_some()
+        window.try_find("log-reconnect").is_some()
+            && window.try_find("log-toggle-details").is_some()
     })
     .await;
     assert!(view.read_with(cx, |v, _| v.has_ended() && v.can_restart()));
@@ -1464,8 +1536,13 @@ async fn a_waiting_tab_says_why_and_the_list_says_the_same(cx: &mut TestAppConte
             assert_eq!(v.status_state().1, text);
             assert_eq!(v.tab_status(), status);
             assert_eq!(v.tab_status_text(), text);
-            let listed =
-                crate::ui::dock_model::list_label("Logs: web", 1, "dev", &v.tab_status_text());
+            let listed = crate::ui::dock_model::list_label(
+                Some("Logs"),
+                "web",
+                1,
+                "dev",
+                &v.tab_status_text(),
+            );
             assert_eq!(listed, format!("Logs: web — dev · {text}"));
         });
     }
@@ -1803,6 +1880,7 @@ async fn the_state_reports_a_workloads_streams_and_sources(cx: &mut TestAppConte
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -2924,8 +3002,8 @@ async fn shown_matches_follow_new_and_evicted_lines(cx: &mut TestAppContext) {
     assert_eq!(now, generations, "lines only came and went");
     // Lines 162 to 201 are in the buffer: the errors 164 to 199 and a line either side, of
     // which those up to 199 say "line 1".
-    assert_eq!(shown.front(), Some(&163));
-    assert_eq!(shown.back(), Some(&199));
+    assert_eq!(shown.front().map(|k| k.id()), Some(163));
+    assert_eq!(shown.back().map(|k| k.id()), Some(199));
 }
 
 // covers UP-48: a refilter on its way is not lost to a long catch-up, and a context change
@@ -3142,6 +3220,7 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
         source: Arc::new(LineSource::new(pod, "app")),
         uid: format!("uid-{pod}"),
         state,
+        queued: false,
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -3152,7 +3231,11 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
                 "web-2",
                 LogState::Ended {
                     hop: Default::default(),
-                    error: Some("Forbidden: pods \"web-2\" is forbidden".into()),
+                    error: Some(
+                        "Forbidden: pods \"web-2\" is forbidden\nAuthorization: Bearer \
+                         abcdefghijklmnop0123456789"
+                            .into(),
+                    ),
                     pod_deleted: false,
                 },
             ),
@@ -3185,6 +3268,9 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
         entries,
         [
             "web-2/app · Failed · You don't have permission to read this pod's logs.",
+            // What the server said, on one line and without the credential it carried.
+            "Forbidden: pods \"web-2\" is forbidden Authorization: Bearer [REDACTED:authorization]",
+            "Retry web-2/app",
             "web-3/app · Container hasn't started: ImagePullBackOff",
             "web-1/app · Streaming",
             // The separator, then what the containers without a stream wait for.
@@ -3387,10 +3473,25 @@ fn on_fake_api(
     AnyWindowHandle,
     Entity<LogView>,
 ) {
+    on_fake_api_with(cx, subject, |_| {})
+}
+
+/// [`on_fake_api`], with `setup` run on the server before the session opens.
+fn on_fake_api_with(
+    cx: &mut TestAppContext,
+    subject: LogSubject,
+    setup: impl FnOnce(&flint_e2e::fake_api::FakeApiServer),
+) -> (
+    flint_e2e::fake_api::FakeApiServer,
+    tempfile::TempDir,
+    AnyWindowHandle,
+    Entity<LogView>,
+) {
     use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Options};
     let server = FakeApiServer::start_blocking(Options::default()).unwrap();
     server.add_pod(FakePod::new("demo", "talker", &["app"]).label("app", "talker"));
     server.append_log(&ContainerLog::new("demo", "talker"), "hello\n");
+    setup(&server);
     let dir = tempfile::tempdir().unwrap();
     let kubeconfig = dir.path().join("kubeconfig");
     server.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
@@ -3510,6 +3611,339 @@ async fn measure_frame_cost_with_a_fast_log_stream(cx: &mut TestAppContext) {
     );
 }
 
+// covers #268: Retry reads the failed pod's stream again and no other: the API server gets one
+// more log request for that pod, none for the one still reading, and a stream that is not failed
+// ignores it.
+#[gpui_kit::test]
+async fn retry_reads_only_the_failed_pods_stream_again(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Gvr};
+    let workload = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let (server, _dir, _window, view) = on_fake_api_with(cx, workload, |server| {
+        server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", "refused"), "late\n");
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::new("", "v1", "pods"))
+                .named("refused")
+                .subresource("log")
+                .times(1),
+        );
+    });
+    let asked = |pod: &str| {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains(&format!("/pods/{pod}/log")))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
+    let streams = view.read_with(cx, |v, _| v.session.peek().pods.clone().unwrap());
+    let uid = |pod: &str| {
+        streams
+            .streams
+            .iter()
+            .find(|s| s.source.pod() == pod)
+            .unwrap()
+            .uid
+            .clone()
+    };
+    let (talker_before, refused_before) = (asked("talker"), asked("refused"));
+    assert!(talker_before >= 1 && refused_before >= 1);
+
+    // The pod still reading, and a recreated one under the failed pod's name: nothing opens.
+    view.read_with(cx, |v, _| {
+        v.retry_stream("talker", &uid("talker"), "app");
+        v.retry_stream("refused", "another-uid", "app");
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        (asked("talker"), asked("refused")),
+        (talker_before, refused_before)
+    );
+
+    view.read_with(cx, |v, _| v.retry_stream("refused", &uid("refused"), "app"));
+    until_pods(cx, &view, |p| p.failed() == 0 && p.live() == 2).await;
+    assert_eq!(asked("refused"), refused_before + 1);
+    assert_eq!(asked("talker"), talker_before, "the other stream stayed");
+}
+
+// covers #268: a retry must confirm the pod is still the one listed, since the pod watch may be
+// behind. Where getting the pod is not allowed, the retry is refused, saying why, and the log is
+// never opened by name.
+#[gpui_kit::test]
+async fn a_retry_that_cannot_confirm_the_pod_is_refused(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Gvr, Verb};
+    let workload = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let (server, _dir, _window, view) = on_fake_api_with(cx, workload, |server| {
+        server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", "refused"), "late\n");
+        // Neither the pod nor its log may be read: the first open skips the pod check it may
+        // not make, and fails on the log.
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::new("", "v1", "pods"))
+                .named("refused")
+                .verb(Verb::Get),
+        );
+    });
+    let asked = || {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains("/pods/refused/log"))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
+    let before = asked();
+    assert!(before >= 1);
+    let uid = view.read_with(cx, |v, _| {
+        let pods = v.session.peek().pods.clone().unwrap();
+        let refused = pods.streams.iter().find(|s| s.source.pod() == "refused");
+        refused.unwrap().uid.clone()
+    });
+
+    view.read_with(cx, |v, _| v.retry_stream("refused", &uid, "app"));
+    until_pods(cx, &view, |p| {
+        p.streams.iter().any(|s| {
+            s.source.pod() == "refused"
+                && matches!(&s.state, LogState::Ended { error: Some(e), .. }
+                    if e.starts_with("Retry refused") && e.contains("Reopen the logs"))
+        })
+    })
+    .await;
+    assert_eq!(asked(), before, "the log was not opened by name");
+}
+
+/// A workspace whose only context is the fake API server's, shown, with a workload tab reading
+/// `app=talker`: `talker` streams, `refused`'s log is refused once, and `other`'s always.
+async fn workspace_on_fake_api(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (
+    flint_e2e::fake_api::FakeApiServer,
+    crate::ui::support_tests::TestWorkspace,
+    Entity<LogView>,
+) {
+    use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options};
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    for pod in ["talker", "refused", "other"] {
+        server.add_pod(FakePod::new("demo", pod, &["app"]).label("app", "talker"));
+        server.append_log(&ContainerLog::new("demo", pod), "hello\n");
+    }
+    let log = |pod: &str| {
+        Fault::forbidden()
+            .on(&Gvr::new("", "v1", "pods"))
+            .named(pod)
+            .subresource("log")
+    };
+    server.inject(log("refused").times(1));
+    server.inject(log("other"));
+    let t = crate::ui::support_tests::open_workspace_with(cx, dir, |dir, _| {
+        let path = dir.join("fake-kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.dispatch(
+        cx,
+        "logs::OpenSelectorLogs",
+        serde_json::json!({"namespace": "demo", "selector": "app=talker"}),
+    )
+    .unwrap();
+    let view = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_log().cloned())
+        .expect("the workload's tab");
+    (server, t, view)
+}
+
+// covers #268: Retry from the palette or the streams list goes through the workspace to the tab's
+// own session: the core reads exactly that pod's stream again, and no other. Once the tab's
+// session has ended (its cluster was disconnected, then connected again), Retry is no longer
+// offered and is refused, saying to reopen the logs.
+#[gpui_kit::test]
+async fn a_retry_through_the_workspace_reads_that_pod_until_the_session_ends(
+    cx: &mut TestAppContext,
+) {
+    use flint_e2e::fake_api::CONTEXT;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, t, view) = workspace_on_fake_api(cx, dir.path()).await;
+    let asked = |pod: &str| {
+        server
+            .log_requests()
+            .iter()
+            .filter(|r| r.path.contains(&format!("/pods/{pod}/log")))
+            .count()
+    };
+    until_pods(cx, &view, |p| p.failed() == 2 && p.live() == 1).await;
+    let uid = |pod: &str| {
+        view.read_with(cx, |v, _| {
+            let pods = v.session.peek().pods.clone().unwrap();
+            let stream = pods.streams.iter().find(|s| s.source.pod() == pod);
+            stream.unwrap().uid.clone()
+        })
+    };
+    let (refused_uid, other_uid) = (uid("refused"), uid("other"));
+    let before = ["talker", "refused", "other"].map(asked);
+    // The tab has drawn the streams the retry names (it checks them against what it shows).
+    let deadline = std::time::Instant::now() + WAIT;
+    while !view.read_with(cx, |v, _| {
+        v.reads_pod("refused", &refused_uid) && v.reads_pod("other", &other_uid)
+    }) {
+        assert!(std::time::Instant::now() < deadline, "never drawn");
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    t.dispatch(
+        cx,
+        "logs::RetryPodStream",
+        serde_json::json!({"pod": "refused", "container": "app", "uid": refused_uid}),
+    )
+    .unwrap();
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 2).await;
+    assert_eq!(
+        ["talker", "refused", "other"].map(asked),
+        [before[0], before[1] + 1, before[2]],
+        "only refused was read again"
+    );
+    let error = |t: &crate::ui::support_tests::TestWorkspace, cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    assert_eq!(error(&t, cx), "");
+
+    // Disconnected, then connected again: the tab keeps its ended session.
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        serde_json::json!({"cluster": CONTEXT}),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while view.read_with(cx, |v, _| v.can_retry()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session never ended"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    t.activate(cx, CONTEXT).await;
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, cx| window.click("log-streams", cx))
+        .unwrap();
+    let entries = menu_entries(cx, t.window);
+    assert!(
+        !entries.iter().any(|e| e.starts_with("Retry ")),
+        "{entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e == crate::ui::log_model::RETRY_ENDED_NOTE),
+        "{entries:?}"
+    );
+    press(cx, t.window, "escape");
+
+    let _ = t.dispatch(
+        cx,
+        "logs::RetryPodStream",
+        serde_json::json!({"pod": "other", "container": "app", "uid": other_uid}),
+    );
+    let why = error(&t, cx);
+    assert!(why.contains("reopen the logs"), "{why}");
+    assert_eq!(asked("other"), before[2], "nothing read");
+}
+
+/// Waits, in real time, until the tab's session has published a pod set that passes `pred`: a
+/// session on the fake API server answers on the core's threads, not on the test clock.
+async fn until_pods(
+    cx: &mut TestAppContext,
+    view: &Entity<LogView>,
+    pred: impl Fn(&flint_core::PodSetStatus) -> bool,
+) {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let pods = view.read_with(cx, |v, _| v.session.peek().pods.clone());
+        if pods.as_deref().is_some_and(&pred) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pods never matched: {pods:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// covers #268: the palette's Read Logs Since a Time… takes a time and reopens the stream from it;
+// something that is not a time is refused.
+#[gpui_kit::test]
+async fn reading_logs_since_a_time_reopens_the_stream_from_it(cx: &mut TestAppContext) {
+    use crate::ui::registry::SetLogSince;
+    let spec = registry::find("logs::SetLogSince").expect("registered");
+    assert_eq!(spec.visibility, registry::Visibility::Palette);
+    assert!(spec.args[0].required);
+    let since = |since: &str| {
+        LogView::check_since(&SetLogSince {
+            since: since.into(),
+        })
+    };
+    // The refusal says what is taken; a time to come has nothing to read yet.
+    let not_a_time = format!("{:?}", since("yesterday").unwrap_err());
+    assert!(not_a_time.contains("RFC 3339"), "{not_a_time}");
+    let future = format!("{:?}", since("2999-01-01T00:00:00Z").unwrap_err());
+    assert!(future.contains("in the future"), "{future}");
+    assert!(
+        since("2024-05-01T14:00:00+02:00").is_ok(),
+        "an offset is taken"
+    );
+    let pod = LogSubject::Pod(LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: Some("app".into()),
+    });
+    let (server, _dir, window, view) = on_fake_api(cx, pod);
+    run(
+        cx,
+        window,
+        "logs::SetLogSince",
+        serde_json::json!({"since": "2024-05-01T12:00:00Z"}),
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.range_text(), "Since 2024-05-01 12:00 UTC");
+    });
+    let deadline = std::time::Instant::now() + WAIT;
+    while !server
+        .log_requests()
+        .iter()
+        .any(|r| r.query.contains("sinceTime=2024-05-01T12"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream from the time: never asked for"
+        );
+        cx.background_executor
+            .timer(Duration::from_millis(20))
+            .await;
+        cx.run_until_parked();
+    }
+}
+
 /// The texts a window drew, for the headline checks below.
 fn drawn_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
     cx.update_window(window, |_, window, _| {
@@ -3522,8 +3956,7 @@ fn drawn_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> 
 }
 
 // covers UP-41, UP-40: every way a log session fails is said in plain words, in the empty tab
-// and over the lines a tab already read; the server's own text stays under it in full, and a
-// failed tab offers to copy it (Copy error).
+// and over the lines a tab already read. Expanding the details shows the full redacted text once.
 #[gpui_kit::test]
 async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestAppContext) {
     use flint_core::logs::FailedHop;
@@ -3559,7 +3992,7 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
             "The pod or container was not found.",
         ),
         (
-            "something nobody has seen before",
+            "unexpected log response with Authorization: Bearer abcdefghijklmnop0123",
             FailedHop::Unknown,
             "Couldn't read the logs.",
         ),
@@ -3590,14 +4023,410 @@ async fn every_log_failure_is_said_in_plain_words_with_copy_error(cx: &mut TestA
             })
             .await;
             let texts = drawn_texts(cx, window);
+            let detail = flint_core::redact::hide_server_credentials(error);
             assert!(
                 texts.iter().any(|t| t.contains(headline)),
                 "{error:?} (lines: {with_lines}) should say {headline:?}: {texts:?}"
             );
+            assert!(!texts.iter().any(|t| t.contains(&detail)), "{texts:?}");
             assert_eq!(
                 view.read_with(cx, |v, _| v.error_text()).as_deref(),
-                Some(error)
+                Some(detail.as_str())
             );
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(
+                    window.find("log-toggle-details").label(),
+                    Some("Show details")
+                );
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
+            })
+            .unwrap();
+            draw(cx, window);
+            let texts = drawn_texts(cx, window);
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|t| t.contains(&detail))
+                    .collect::<Vec<_>>(),
+                [&detail]
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("abcdefghijklmnop0123")),
+                "{texts:?}"
+            );
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(
+                    window.find("log-toggle-details").label(),
+                    Some("Hide details")
+                );
+                view.update(cx, |v, cx| v.toggle_error_details(cx));
+            })
+            .unwrap();
+            draw(cx, window);
+            assert!(!drawn_texts(cx, window).iter().any(|t| t.contains(&detail)));
         }
     }
+}
+
+// covers #349: grouping a filtered workload tab switches the lines and the rows to the new
+// order together, so a row is found by its line before and after the new rows land.
+#[gpui_kit::test]
+async fn grouping_a_filtered_tab_switches_the_rows_and_the_order_together(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    for n in 0..20u64 {
+        let pod = if n % 2 == 0 { "web-1" } else { "web-2" };
+        let error = if n % 5 == 4 { "ERROR " } else { "" };
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{n:02}Z {error}line {n}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 4).await;
+    assert_eq!(rows(cx, &view), [4, 9, 14, 19]);
+
+    run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
+    // The new rows are on their way: the lines are still in the order the rows are in.
+    let consistent = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let order = v.snapshot.lines.order();
+            let found: Vec<_> = (0..v.row_count())
+                .map(|ix| v.row_id(ix).and_then(|id| v.row_index(id)))
+                .collect();
+            (order, found)
+        })
+    };
+    let (order, found) = consistent(cx);
+    assert_eq!(order, flint_core::LogOrder::Merged);
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(3)]);
+
+    until_rows(cx, window, &view, 4).await;
+    let (order, found) = consistent(cx);
+    assert_eq!(order, flint_core::LogOrder::Grouped);
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(3)]);
+    // One block per pod: web-1's errors, then web-2's.
+    assert_eq!(rows(cx, &view), [4, 14, 9, 19]);
+}
+
+// covers #349: when so many lines arrive in the middle of a merged list that it starts over,
+// a reader who is not following the tail stays on the line at the top.
+#[gpui_kit::test]
+async fn a_merged_list_that_starts_over_keeps_the_readers_place(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    let push = |lines: &mut Feed, from: u64, to: u64, odd: u64| {
+        for n in from..to {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new("web-1", "app")));
+            lines.buffer.push(line);
+        }
+    };
+    push(&mut lines, 0, 1100, 0);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
+    };
+    assert_eq!(top(cx), Some(500));
+    // Every new line lands between two old ones: far more steps than the list takes at once.
+    push(&mut lines, 1100, 2200, 1);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    assert_eq!(top(cx), Some(500));
+    assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
+}
+
+// #1001: a trim that drops one of two interleaved pods from a filtered merged tab is far more
+// steps than the list takes at once: it starts over, and the reader stays where they were, on
+// the next row when the trim took the one at the top.
+#[gpui_kit::test]
+async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    // web-1's lines (ids 0..1100) at even seconds, web-2's (ids 1100..2200) at odd ones.
+    for (pod, from, odd) in [("web-1", 0u64, 0u64), ("web-2", 1100, 1)] {
+        for n in from..from + 1100 {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z ERROR line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new(pod, "app")));
+            lines.buffer.push(line);
+        }
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 2200).await;
+    // Row 500 is web-1's line 250, which the trim drops; web-2's line 250 comes after it.
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
+    };
+    assert_eq!(top(cx), Some(250));
+    // The shared budget trims web-1's lines: every other row goes, the top one with them.
+    view.update(cx, |v, cx| {
+        v.list_steps = 0;
+        v.set_trim_cutoff(1100);
+        let snapshot = v.snapshot.clone();
+        v.set_snapshot(snapshot, cx);
+        assert!(v.list_steps <= 512, "{} steps in one frame", v.list_steps);
+        assert_eq!(v.row_count(), 1100);
+        assert_eq!(v.list.item_count(), 1100);
+    });
+    draw(cx, window);
+    assert_eq!(top(cx), Some(1350));
+    assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
+}
+
+// #1001: when a trim takes the reader's top row and every row after it, the reader goes to the
+// last row that stays, not back to the first.
+#[gpui_kit::test]
+async fn a_trim_of_every_row_from_the_top_on_keeps_the_reader_near_the_end(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    // web-1 (ids 0..1100) at even seconds 0..2200; web-2 (ids 1100..1700) at odd seconds
+    // 1..1200: interleaved for the first 1200 rows, then web-1 alone.
+    for (pod, from, count, odd) in [("web-1", 0u64, 1100u64, 0u64), ("web-2", 1100, 600, 1)] {
+        for n in from..from + count {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z ERROR line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new(pod, "app")));
+            lines.buffer.push(line);
+        }
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 1700).await;
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 1500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let ix = v.list.logical_scroll_top().item_ix;
+            (ix, v.row_id(ix))
+        })
+    };
+    assert_eq!(top(cx).1, Some(900));
+    // The trim drops web-1: every row from the top on, and every other row before it.
+    view.update(cx, |v, cx| {
+        v.list_steps = 0;
+        v.set_trim_cutoff(1100);
+        let snapshot = v.snapshot.clone();
+        v.set_snapshot(snapshot, cx);
+        assert!(v.list_steps <= 512, "{} steps in one frame", v.list_steps);
+        assert_eq!(v.row_count(), 600);
+    });
+    draw(cx, window);
+    let (ix, id) = top(cx);
+    assert!(ix > 400, "the reader went back to row {ix}");
+    assert!(id.is_some_and(|id| id >= 1100));
+}
+
+// switching a workload tab from merged to grouped drops the selection: the lines between its
+// ends are other lines in the new order, and would be copied without having been selected.
+#[gpui_kit::test]
+async fn grouping_a_tab_drops_the_selection(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    // Merged: a1, b1, a2, b2. Grouped: a1, a2, b1, b2.
+    for (n, pod) in ["web-1", "web-2", "web-1", "web-2"].into_iter().enumerate() {
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{n:02}Z line {n}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    // From the first line to the second: in the grouped order that range also holds line 2.
+    view.update(cx, |v, _| v.selection = Some(LineSelection::new(0, 1)));
+    run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.snapshot.lines.order(), flint_core::LogOrder::Grouped);
+        assert_eq!(v.selection, None);
+        assert!(!v.selection_paused);
+    });
+}
+
+// a filtered merged tab that catches up on a batch of matches between the ones it shows keeps
+// the reader's place, and shows every row.
+#[gpui_kit::test]
+async fn a_filtered_merged_tab_catching_up_on_many_edits_keeps_the_readers_place(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    let push = |lines: &mut Feed, from: u64, to: u64, odd: u64| {
+        for n in from..to {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z ERROR line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new("web-1", "app")));
+            lines.buffer.push(line);
+        }
+    };
+    push(&mut lines, 0, 1100, 0);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 1100).await;
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 500,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
+    };
+    assert_eq!(top(cx), Some(500));
+    // Every new match lands between two old ones: far more steps than the list takes at once.
+    push(&mut lines, 1100, 2200, 1);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    assert_eq!(view.read_with(cx, |v, _| v.row_count()), 2200);
+    assert_eq!(view.read_with(cx, |v, _| v.list.item_count()), 2200);
+    assert_eq!(top(cx), Some(500));
+    assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
+}
+
+// a selection made on a filtered tab while its rows are still in the old order is dropped when
+// the new order is installed: its range would cover other lines.
+#[gpui_kit::test]
+async fn a_selection_made_while_the_order_is_pending_is_dropped(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    for n in 0..20u64 {
+        let pod = if n % 2 == 0 { "web-1" } else { "web-2" };
+        let error = if n % 5 == 4 { "ERROR " } else { "" };
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{n:02}Z {error}line {n}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 4).await;
+    run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
+    assert!(view.read_with(cx, |v, _| v.order_pending));
+    view.update(cx, |v, _| v.selection = Some(LineSelection::new(4, 9)));
+    until_rows(cx, window, &view, 4).await;
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.snapshot.lines.order(), flint_core::LogOrder::Grouped);
+        assert_eq!(v.selection, None);
+    });
+}
+
+// a line that arrives after a pause between the ends of a selection in a display order was never
+// selected: the selection ends instead of taking it in.
+#[gpui_kit::test]
+async fn a_selection_ends_when_a_line_lands_inside_it_in_merged_order(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    let push = |lines: &mut Feed, pod: &str, secs: u64| {
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{secs:02}Z line {secs}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    };
+    push(&mut lines, "web-1", 0);
+    push(&mut lines, "web-2", 10);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    view.update(cx, |v, _| v.selection = Some(LineSelection::new(0, 1)));
+    // Nothing new: the selection stays.
+    feed(cx, &view, lines.streaming());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selection),
+        Some(LineSelection::new(0, 1))
+    );
+    push(&mut lines, "web-1", 5);
+    feed(cx, &view, lines.streaming());
+    assert_eq!(view.read_with(cx, |v, _| v.selection), None);
 }

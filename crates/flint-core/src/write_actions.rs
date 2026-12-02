@@ -1,5 +1,6 @@
 //! The bodies of the resource actions (UP-53): delete, scale, rollout restart, cordon, uncordon,
-//! drain, and an autoscaler's pause, hold and resume.
+//! drain, an autoscaler's pause, hold and resume, and a node's protection from Karpenter
+//! disruption.
 //!
 //! Every request first asks the write gate ([`ActionGate::client`]) and never keeps the client,
 //! so a drain stops at its next request once its cluster is locked. Each action names the object
@@ -8,9 +9,9 @@
 //! to open again. Before an action runs, the live object is read again: another uid or GitOps
 //! manager than the review saw is a conflict too. A fleet action also holds its write to the
 //! `resourceVersion` of that read ([`Held`]), which a single-cluster action does not, for the
-//! reason above, except an autoscaler's pause: a merge patch of annotations has no test of its
-//! own, so it is bound to that version, and even a status update between the read and the write
-//! is a conflict. Nothing here retries.
+//! reason above, except an autoscaler's pause and a node's protection: a merge patch of
+//! annotations has no test of its own, so it is bound to that version, and even a status update
+//! between the read and the write is a conflict. Nothing here retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -30,6 +31,7 @@ use crate::api_path::{self, PathError};
 use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
 use crate::gitops::{self, Identity, ManagedBy};
+use crate::karpenter_protect::{self, ProtectChange};
 use crate::protection::WriteRefusal;
 use crate::read::{KindId, KindInfo};
 use crate::redact;
@@ -164,24 +166,30 @@ pub(crate) fn review(
             let Some(from) = autoscaler_hold::state(&kind.id(), live) else {
                 return refuse("paused or held");
             };
-            // KEDA reads the count as an `int32`: a larger one would not hold anything.
-            if let HoldChange::Hold { replicas } = change
-                && i32::try_from(replicas).is_err()
-            {
-                return Err(WriteError::Rejected(format!(
-                    "{replicas} replicas is more than Kubernetes can keep"
-                )));
-            }
             if let Some(why) = autoscaler_hold::no_change(change, from) {
                 return Err(WriteError::Rejected(format!("Nothing to change: {why}.")));
             }
-            if change == HoldChange::Pause && from == HoldState::Unreadable {
-                return Err(WriteError::Rejected(format!(
-                    "Can't pause it: it {}.",
-                    autoscaler_hold::UNREADABLE_PAUSE
-                )));
+            // A count past an `int32` or below the kind's least, a pause over an annotation whose
+            // effect is not known, or an HPA whose saved hold can't be read or that KEDA runs.
+            if let Some(why) = autoscaler_hold::invalid(&kind.id(), change, from) {
+                return Err(WriteError::Rejected(why));
             }
             Ok(ResourceChange::Autoscaler { change, from })
+        }
+        WriteProposal::Disruption(_) if !is_node(resource) => refuse("protected from disruption"),
+        WriteProposal::Disruption(change) => {
+            let from = karpenter_protect::state(live);
+            // A node Karpenter does not manage, or a change that does nothing.
+            if let Some(why) = karpenter_protect::invalid(change, from) {
+                return Err(WriteError::Rejected(why));
+            }
+            // Karpenter already replacing the node is said, not refused: the annotation is still
+            // set, and the review and the outcome say it may not stop that.
+            Ok(ResourceChange::Disruption {
+                change,
+                from,
+                disrupting: karpenter_protect::is_disrupting(live),
+            })
         }
         _ => refuse("changed this way"),
     }
@@ -209,6 +217,10 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
+    /// For an autoscaler's pause, hold or resume, or a node's protection: the fields it binds to,
+    /// exactly as reviewed ([`autoscaler_hold::binding`], [`karpenter_protect::binding`]). Any
+    /// other value of them by the run is a conflict.
+    pub(crate) bound: Option<Value>,
 }
 
 /// The `restartedAt` annotation of a workload's pod template.
@@ -262,6 +274,7 @@ impl std::fmt::Debug for ReviewedSpec {
 /// the paths its count was read at, which its write uses.
 pub(crate) async fn reviewed(
     gate: &mut impl ActionGate,
+    kind: &KindInfo,
     name: &str,
     live: &Value,
     change: &ResourceChange,
@@ -279,6 +292,13 @@ pub(crate) async fn reviewed(
         hold_spec: false,
         scale,
         restarted_at: (*change == ResourceChange::RolloutRestart).then(|| restarted_at(live)),
+        bound: match change {
+            ResourceChange::Autoscaler { change, .. } => {
+                autoscaler_hold::binding(&kind.id(), *change, live)
+            }
+            ResourceChange::Disruption { .. } => Some(karpenter_protect::binding(live)),
+            _ => None,
+        },
     })
 }
 
@@ -365,7 +385,7 @@ async fn recheck(
             .as_ref()
             .is_some_and(|at| *at != restarted_at(&live))
         || changed_before_delete
-        || pause_moved(kind, change, &live)
+        || binding_moved(kind, change, reviewed, &live)
     {
         return Err(WriteError::Conflict);
     }
@@ -385,18 +405,36 @@ async fn recheck(
     Ok(Rechecked { live, held })
 }
 
-/// Whether `live` is no longer in the pause state a pause or a hold was reviewed from.
-fn pause_moved(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
+/// Whether `live` no longer has what an autoscaler's change or a node's protection was reviewed
+/// from ([`Reviewed::bound`]). For an autoscaler: its scale target, and for a change that binds to
+/// its state ([`autoscaler_hold::binds_to_state`]) the exact pause annotations, saved hold and
+/// range read, or the state they read as. For a node: the exact `do-not-disrupt` annotation read
+/// and Karpenter managing it. A review without that binding fails closed.
+fn binding_moved(
+    kind: &KindInfo,
+    change: &ResourceChange,
+    reviewed: &Reviewed,
+    live: &Value,
+) -> bool {
     match change {
-        ResourceChange::Autoscaler { change, from } => {
-            change.binds_to_state() && autoscaler_hold::state(&kind.id(), live) != Some(*from)
+        ResourceChange::Autoscaler { change: hold, from } => {
+            let bound = autoscaler_hold::binding(&kind.id(), *hold, live);
+            bound.is_none()
+                || bound != reviewed.bound
+                || (autoscaler_hold::binds_to_state(&kind.id(), *hold)
+                    && autoscaler_hold::state(&kind.id(), live) != Some(*from))
+        }
+        ResourceChange::Disruption { from, .. } => {
+            reviewed.bound.as_ref() != Some(&karpenter_protect::binding(live))
+                || karpenter_protect::state(live) != *from
         }
         _ => false,
     }
 }
 
-/// Whether a resume finds `live` scaling already: resumed another way since its review, so it
-/// has nothing to write.
+/// Whether a KEDA resume finds `live` scaling already: resumed another way since its review, so it
+/// has nothing to write. An HPA's resume is bound to the saved hold it read, so a resume elsewhere
+/// is a conflict there ([`binding_moved`]).
 fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
     matches!(
         change,
@@ -447,6 +485,9 @@ pub(crate) async fn dry_run(
         ResourceChange::Autoscaler { change, .. } => {
             send_hold(gate, kind, &object, *change, &checked.live, mode).await?;
         }
+        ResourceChange::Disruption { change, .. } => {
+            send_protect(gate, kind, &object, *change, &checked.live, mode).await?;
+        }
         _ => {
             return Err(WriteError::Rejected(
                 "this action has no server dry run".to_owned(),
@@ -492,7 +533,18 @@ pub(crate) async fn run(
         }
         ResourceChange::Autoscaler { change, .. } => {
             let answer = send_hold(gate, kind, &object, *change, &checked.live, mode).await?;
-            stored = hold_stored(kind, *change, &answer);
+            stored = hold_stored(kind, *change, &checked.live, &answer);
+        }
+        ResourceChange::Disruption { change, .. } => {
+            let answer = send_protect(gate, kind, &object, *change, &checked.live, mode).await?;
+            stored = kept_stored(
+                karpenter_protect::kept(*change, &answer),
+                format!(
+                    "the cluster did not keep the {} annotation sent",
+                    karpenter_protect::DO_NOT_DISRUPT
+                ),
+                &answer,
+            );
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -543,11 +595,24 @@ fn restart_stored(answer: &Value, sent: &str) -> Stored {
     generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
 }
 
-/// What a pause, hold or resume stored, `answer` being the PATCH's answer: altered when the
-/// stored object is not in the state the change leaves (a webhook dropped an annotation, say).
-fn hold_stored(kind: &KindInfo, change: HoldChange, answer: &Value) -> Stored {
-    if !autoscaler_hold::kept(&kind.id(), change, answer) {
-        return Stored::Altered("the cluster did not keep the pause annotations sent".to_owned());
+/// What a pause, hold or resume of `live`, the object its patch was made from, stored, `answer`
+/// being the PATCH's answer: altered when the stored object is not in the state the change
+/// leaves (a webhook dropped an annotation or put a range back, say).
+fn hold_stored(kind: &KindInfo, change: HoldChange, live: &Value, answer: &Value) -> Stored {
+    let kept = autoscaler_hold::state(&kind.id(), live)
+        .is_some_and(|from| autoscaler_hold::kept(&kind.id(), change, from, answer));
+    kept_stored(
+        kept,
+        "the cluster did not keep the annotations or replica range sent".to_owned(),
+        answer,
+    )
+}
+
+/// What a write whose answer is `answer` stored: altered, saying `altered`, unless the cluster
+/// `kept` what was sent.
+fn kept_stored(kept: bool, altered: String, answer: &Value) -> Stored {
+    if !kept {
+        return Stored::Altered(altered);
     }
     generation_of(answer).map_or(Stored::Unknown, Stored::Generation)
 }
@@ -999,8 +1064,9 @@ fn restart_patch(uid: &str, held: Option<&Held>, metadata: &Value, now: &str) ->
     Value::Array(operations)
 }
 
-/// Pauses, holds or resumes an autoscaler: a JSON Merge Patch of its pause annotations alone,
-/// so nothing else changed since is written back, bound to its uid and to the `resourceVersion`
+/// Pauses, holds or resumes an autoscaler: a JSON Merge Patch of its pause annotations alone
+/// (and of an HPA's replica range), so nothing else changed since is written back, made from
+/// `live`'s state ([`autoscaler_hold::patch`]) and bound to its uid and to the `resourceVersion`
 /// of `live`, the recheck's read: an object changed after that read (another pause, say) is a
 /// conflict and a new review, never overwritten.
 async fn send_hold(
@@ -1020,8 +1086,42 @@ async fn send_hold(
     if kind.resource != object.resource {
         return Err(unsupported());
     }
-    let mut patch =
+    let patch =
         autoscaler_hold::patch(&kind.id(), &object.uid, change, live).ok_or_else(unsupported)?;
+    send_bound_merge(gate, object, patch, live, mode).await
+}
+
+/// Protects a node from Karpenter disruption, or removes that protection: a JSON Merge Patch of
+/// the `do-not-disrupt` annotation alone ([`karpenter_protect::patch`]), bound to the node's uid
+/// and to the `resourceVersion` of `live`, the recheck's read, as an autoscaler's pause is.
+async fn send_protect(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    object: &ActionObject,
+    change: ProtectChange,
+    live: &Value,
+    mode: PatchMode<'_>,
+) -> Result<Value, ActionError> {
+    if kind.resource != object.resource || !is_node(&object.resource) {
+        return Err(ActionError::Unsupported(format!(
+            "{} cannot be protected from disruption",
+            object.resource.plural
+        )));
+    }
+    let patch = karpenter_protect::patch(&object.uid, change);
+    send_bound_merge(gate, object, patch, live, mode).await
+}
+
+/// Sends `patch`, a JSON Merge Patch already bound to the object's uid, bound also to the
+/// `resourceVersion` of `live`, the recheck's read: an object changed after that read is a 409,
+/// a conflict and a new review, never overwritten. `live` without a version is a conflict.
+async fn send_bound_merge(
+    gate: &mut impl ActionGate,
+    object: &ActionObject,
+    mut patch: Value,
+    live: &Value,
+    mode: PatchMode<'_>,
+) -> Result<Value, ActionError> {
     let Some(version) = live
         .pointer("/metadata/resourceVersion")
         .and_then(Value::as_str)
@@ -1837,6 +1937,75 @@ mod tests {
         }
     }
 
+    // covers UP-140: protection from Karpenter disruption is for a node Karpenter manages only,
+    // from the protection its annotation says, and one that would change nothing is refused.
+    #[test]
+    fn a_review_of_a_nodes_protection_reads_it_and_checks_the_kind() {
+        use crate::karpenter_protect::{DO_NOT_DISRUPT, NODE_POOL_LABEL, Protection};
+        let nodes = kind_info(resource("", "v1", "Node", "nodes"));
+        let deployments = kind_info(resource("apps", "v1", "Deployment", "deployments"));
+        let karpenters = |annotations: Value| {
+            json!({"metadata": {"labels": {NODE_POOL_LABEL: "general"},
+                                "annotations": annotations}})
+        };
+        let protect = WriteProposal::Disruption(ProtectChange::Protect);
+        let unprotect = WriteProposal::Disruption(ProtectChange::Unprotect);
+        assert_eq!(
+            review(&nodes, &karpenters(json!({})), protect.clone()),
+            Ok(ResourceChange::Disruption {
+                change: ProtectChange::Protect,
+                from: Protection::Unprotected,
+                disrupting: false,
+            })
+        );
+        assert_eq!(
+            review(
+                &nodes,
+                &karpenters(json!({DO_NOT_DISRUPT: "true"})),
+                unprotect.clone()
+            ),
+            Ok(ResourceChange::Disruption {
+                change: ProtectChange::Unprotect,
+                from: Protection::Protected,
+                disrupting: false,
+            })
+        );
+        // A node Karpenter has chosen to disrupt is still offered, and the review says so.
+        let mut disrupted = karpenters(json!({}));
+        disrupted["spec"] = json!({"taints": [
+            {"key": crate::karpenter_protect::DISRUPTED_TAINT, "effect": "NoSchedule"}
+        ]});
+        assert_eq!(
+            review(&nodes, &disrupted, protect.clone()),
+            Ok(ResourceChange::Disruption {
+                change: ProtectChange::Protect,
+                from: Protection::Unprotected,
+                disrupting: true,
+            })
+        );
+        let rejected = |kind: &KindInfo, live: &Value, proposal: &WriteProposal| match review(
+            kind,
+            live,
+            proposal.clone(),
+        ) {
+            Err(WriteError::Rejected(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let why = rejected(
+            &nodes,
+            &karpenters(json!({DO_NOT_DISRUPT: "true"})),
+            &protect,
+        );
+        assert!(why.starts_with("Nothing to change"), "{why}");
+        let why = rejected(&nodes, &karpenters(json!({})), &unprotect);
+        assert!(why.starts_with("Nothing to change"), "{why}");
+        let other = json!({"metadata": {"name": "kind-worker"}});
+        let why = rejected(&nodes, &other, &protect);
+        assert_eq!(why, "Can't protect it: it is not managed by Karpenter.");
+        let why = rejected(&deployments, &karpenters(json!({})), &protect);
+        assert_eq!(why, "deployments cannot be protected from disruption");
+    }
+
     // covers UP-134: a pause, hold or resume is for a ScaledObject only, from the state its
     // annotations say, and one that would change nothing, a pause over a `paused: "false"`, or a
     // count past an int32, is refused.
@@ -1912,6 +2081,94 @@ mod tests {
                 "deployments cannot be paused or held".to_owned()
             ))
         );
+    }
+
+    // covers UP-135: an HPA's hold or resume is reviewed from its range and saved hold; one KEDA
+    // runs, one whose saved hold can't be read, a hold at 0 and a pause are refused.
+    #[test]
+    fn a_review_of_an_hpa_hold_reads_its_range_and_saved_hold() {
+        use crate::autoscaler_hold::{HPA_HELD, HoldState, ReplicaRange, SavedHold};
+        let hpas = kind_info(resource(
+            "autoscaling",
+            "v2",
+            "HorizontalPodAutoscaler",
+            "horizontalpodautoscalers",
+        ));
+        let hpa = |min: u32, max: u32, annotations: Value| {
+            json!({"metadata": {"name": "web", "annotations": annotations},
+                   "spec": {"minReplicas": min, "maxReplicas": max}})
+        };
+        let record = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        let scaling = hpa(2, 10, json!({}));
+        let held = hpa(3, 3, json!({HPA_HELD: record}));
+        let hold = |replicas| WriteProposal::Autoscaler(HoldChange::Hold { replicas });
+        let resume = WriteProposal::Autoscaler(HoldChange::Resume);
+        assert_eq!(
+            review(&hpas, &scaling, hold(4)),
+            Ok(ResourceChange::Autoscaler {
+                change: HoldChange::Hold { replicas: 4 },
+                from: HoldState::Range {
+                    now: ReplicaRange { min: 2, max: 10 },
+                    saved: None,
+                },
+            })
+        );
+        assert_eq!(
+            review(&hpas, &held, resume.clone()),
+            Ok(ResourceChange::Autoscaler {
+                change: HoldChange::Resume,
+                from: HoldState::Range {
+                    now: ReplicaRange { min: 3, max: 3 },
+                    saved: Some(SavedHold {
+                        range: ReplicaRange { min: 2, max: 10 },
+                        held: 3,
+                    }),
+                },
+            })
+        );
+        let mut keda = scaling.clone();
+        keda["metadata"]["ownerReferences"] =
+            json!([{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"}]);
+        let bad = hpa(3, 3, json!({HPA_HELD: "{}"}));
+        for (live, proposal, why) in [
+            (
+                &scaling,
+                resume.clone(),
+                "Nothing to change: it is not held.",
+            ),
+            (
+                &held,
+                hold(3),
+                "Nothing to change: it is held at 3 replicas already.",
+            ),
+            (
+                &scaling,
+                hold(0),
+                "Can't hold it: it holds at least 1 replica",
+            ),
+            (
+                &keda,
+                hold(2),
+                "Can't hold it: it is run by a KEDA ScaledObject",
+            ),
+            (
+                &bad,
+                resume.clone(),
+                "Can't resume it: it has a replica range or",
+            ),
+            (&bad, hold(2), "Can't hold it: it has a replica range or"),
+            (
+                &scaling,
+                WriteProposal::Autoscaler(HoldChange::Pause),
+                "Can't pause it: it has no pause",
+            ),
+        ] {
+            let result = review(&hpas, live, proposal.clone());
+            assert!(
+                matches!(&result, Err(WriteError::Rejected(text)) if text.starts_with(why)),
+                "{proposal:?} on {live}: {result:?}"
+            );
+        }
     }
 
     // covers UP-53: a review reads the count it changes from, and each action is for its kinds.

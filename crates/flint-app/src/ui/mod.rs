@@ -33,6 +33,8 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod external_secrets;
+mod external_secrets_set;
 mod fleet_plan;
 mod fleet_view;
 mod focus;
@@ -40,8 +42,10 @@ mod helm_view;
 mod home;
 mod icons;
 mod keep_watching;
+mod keymap;
 mod list;
 mod list_model;
+mod list_namespaces;
 #[cfg(test)]
 mod list_sort_tests;
 mod list_usage;
@@ -71,6 +75,9 @@ mod set_kinds;
 mod set_members;
 mod settings_draft;
 mod settings_field;
+mod settings_keep_watching;
+#[cfg(test)]
+mod settings_keep_watching_tests;
 mod settings_logs_paths;
 #[cfg(test)]
 mod settings_logs_paths_tests;
@@ -332,7 +339,7 @@ fn all_menus(inputs: &app_menus::MenuInputs, enabled: app_menus::Enabled) -> Vec
         ]),
         app_menus::file_menu(enabled),
         edit_menu(),
-        view_menu(inputs.appearance),
+        view_menu(inputs.appearance, inputs.panes, enabled),
         app_menus::cluster_menu(inputs, enabled),
         app_menus::resource_menu(enabled),
         Menu::new("Window").items([
@@ -377,9 +384,13 @@ fn edit_menu() -> Menu {
     ])
 }
 
-/// View: Show Command Palette, Go to Resource, Go Back, Go Forward, and Appearance.
-fn view_menu(appearance: Appearance) -> Menu {
-    Menu::new("View").items([
+/// View: the palette, navigation history, appearance and pane controls.
+fn view_menu(
+    appearance: Appearance,
+    panes: app_menus::PaneMenu,
+    enabled: app_menus::Enabled,
+) -> Menu {
+    let mut items = vec![
         MenuItem::action(
             registry::label::<ToggleCommandPalette>(),
             ToggleCommandPalette,
@@ -392,7 +403,10 @@ fn view_menu(appearance: Appearance) -> Menu {
         MenuItem::action(registry::label::<GoForward>(), GoForward),
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
-    ])
+        MenuItem::separator(),
+    ];
+    items.extend(app_menus::pane_items(panes, enabled));
+    Menu::new("View").items(items)
 }
 
 /// View > Appearance: System, Light and Dark, with a check mark on the current setting.

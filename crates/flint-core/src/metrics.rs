@@ -102,6 +102,17 @@ const MAX_EXPONENT: i32 = 40;
 /// for its unit. Accepts decimal (`n u m k M G T P E`) and binary (`Ki` to `Ei`) suffixes and
 /// decimal exponents (`1e3`, `1E-3`).
 fn parse_quantity(text: &str, unit_exponent: i32) -> Result<u64, InvalidQuantity> {
+    u64::try_from(parse_wide(text, unit_exponent)?).map_err(|_| InvalidQuantity)
+}
+
+/// Any non-negative quantity in billionths of its unit, wide enough for every resource a
+/// cluster counts, from nanocores to exabytes. Two such values compare as their quantities do.
+pub(crate) fn quantity_nanos(text: &str) -> Result<u128, InvalidQuantity> {
+    parse_wide(text, 9)
+}
+
+/// [`parse_quantity`] before it is narrowed to a `u64`.
+fn parse_wide(text: &str, unit_exponent: i32) -> Result<u128, InvalidQuantity> {
     let unsigned = text.strip_prefix('+').unwrap_or(text);
     let end = unsigned
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -139,7 +150,7 @@ fn parse_quantity(text: &str, unit_exponent: i32) -> Result<u64, InvalidQuantity
             None => u128::from(scaled > 0),
         }
     };
-    u64::try_from(value).map_err(|_| InvalidQuantity)
+    Ok(value)
 }
 
 /// A quantity suffix as a binary shift and a decimal exponent.
@@ -179,6 +190,13 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self {
+            cpu: Cpu(self.cpu.0.saturating_add(other.cpu.0)),
+            memory: Memory(self.memory.0.saturating_add(other.memory.0)),
+        }
+    }
+
     /// This usage as shares of `budget`.
     pub fn against(&self, budget: &Amounts) -> UsageShares {
         UsageShares {
@@ -212,9 +230,8 @@ impl PodMetrics {
     pub fn total(&self) -> Usage {
         self.containers
             .iter()
-            .fold(Usage::default(), |total, container| Usage {
-                cpu: Cpu(total.cpu.0.saturating_add(container.usage.cpu.0)),
-                memory: Memory(total.memory.0.saturating_add(container.usage.memory.0)),
+            .fold(Usage::default(), |total, container| {
+                total.saturating_add(container.usage)
             })
     }
 

@@ -52,6 +52,7 @@ use super::list::combined::{
     ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
 };
 pub use super::pending_threshold::SetPendingThreshold;
+pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
     AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
@@ -63,7 +64,7 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
+    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
     EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
     SaveSettings, ShowSettingsSection,
 };
@@ -102,8 +103,16 @@ actions!(
     [
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        /// Open the active cluster's External Secrets screen.
+        OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
-        OpenHome
+        OpenHome,
+        /// Collapse the cluster sidebar to its status markers or expand it.
+        ToggleClusterSidebar,
+        /// Hide or show the navigation pane.
+        ToggleNavigation,
+        /// Fill the main area with the visible dock or restore its height.
+        MaximizeDock
     ]
 );
 actions!(
@@ -203,6 +212,8 @@ actions!(
         CloseDetail,
         /// Show or hide the extra `-o wide` columns.
         ToggleWide,
+        /// Show or hide old ReplicaSet revisions on the active cluster.
+        ToggleOldRevisions,
         /// Show only the rows with problems.
         ToggleProblemsOnly,
         /// Move focus to the list's text filter.
@@ -315,7 +326,13 @@ actions!(
         /// and confirm it.
         HoldReplicas,
         /// Let the selected autoscaler scale again, after a review and a confirmation.
-        ResumeAutoscaler
+        ResumeAutoscaler,
+        /// Protect the selected Karpenter node from disruption, after a review and a
+        /// confirmation.
+        ProtectNode,
+        /// Remove the selected Karpenter node's protection from disruption, after a review and a
+        /// confirmation.
+        UnprotectNode
     ]
 );
 actions!(
@@ -353,7 +370,9 @@ actions!(
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Copy the full error text of the active shell or log tab that failed.
-        CopyTabError
+        CopyTabError,
+        /// Show or hide the full error text of the active shell or log tab that failed.
+        ToggleTabErrorDetails
     ]
 );
 actions!(
@@ -371,6 +390,8 @@ actions!(
         ToggleWrap,
         /// Show or hide a workload line's pod and container.
         ToggleSources,
+        /// Show a workload's lines merged into one timeline, or grouped by pod.
+        ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
         /// Show only warnings and errors, or every line.
@@ -430,6 +451,40 @@ pub struct ExposeToAi {
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleKeepWatching {
+    pub cluster: String,
+}
+
+/// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
+/// [`ToggleKeepWatching`].
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingForSession {
+    pub cluster: String,
+}
+
+/// Stop watching a cluster until Flint quits, without saving it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingForSession {
+    pub cluster: String,
+}
+
+/// Drop a cluster's keep-watching choice for this session: its saved one applies again.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct UseSavedKeepWatching {
+    pub cluster: String,
+}
+
+/// Withdraw a cluster's Sign in while it waits for another sign-in to finish. Nothing runs, and
+/// the cluster asks for a sign-in again. This never lets a sign-in command run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CancelSignIn {
     pub cluster: String,
 }
 
@@ -676,12 +731,14 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
-/// Open or close a navigation section, by its title.
+/// Open or close a navigation section or its more row.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleNavSection {
     pub section: String,
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// Replace the active cluster's namespace filter (empty: all namespaces).
@@ -875,6 +932,69 @@ pub struct OpenSelectorLogs {
     pub selector: String,
 }
 
+/// Put a row's name on the clipboard. A row's menu opens it, so it copies the row's own name
+/// whatever gets selected while the menu is open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRowName {
+    pub name: String,
+}
+
+/// Open the pods of one workload as a list, narrowed to them. Read-only. A row's menu opens it,
+/// bound to the row it was opened on: its cluster, as that cluster's `server` and confirmed
+/// `definition` were then, and its workload. Refused once the cluster is no longer on both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPods {
+    pub cluster: String,
+    pub server: String,
+    pub definition: u64,
+    /// `plural`, or `plural.group`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ShowPods {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+/// Open the merged logs of the pods of one Job, selected by the Job's UID: what a CronJob row's
+/// Logs opens, the Job being the CronJob's latest. Read-only. Bound, as [`ShowPods`] is, to the
+/// connection the row was read on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = row, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenJobLogs {
+    pub cluster: String,
+    pub server: String,
+    pub definition: u64,
+    pub namespace: String,
+    pub job: String,
+    pub job_uid: String,
+    /// One of [`flint_core::JOB_UID_LABELS`]: the label the Job's pods carry its UID under.
+    pub uid_label: String,
+}
+
+impl OpenJobLogs {
+    /// The connection the action is bound to.
+    pub fn pin(&self) -> flint_core::handle::ReadPin {
+        read_pin(&self.server, self.definition)
+    }
+}
+
+fn read_pin(server: &str, definition: u64) -> flint_core::handle::ReadPin {
+    flint_core::handle::ReadPin {
+        definition,
+        server: Some(server.to_owned()),
+    }
+}
+
 /// Select the text of a shell tab's screen from one cell to another (inclusive), as dragging
 /// over them does. Rows and columns count from the top-left cell, 0 and up.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -977,6 +1097,15 @@ pub struct SetLogRange {
     pub since: Option<String>,
 }
 
+/// Read the active log tab from a time on (an RFC 3339 time, as `2024-05-01T12:00:00Z`), and
+/// reopen its stream: the lines already shown are replaced.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetLogSince {
+    pub since: String,
+}
+
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
 /// ([`super::log_model::RANGE_CHOICES`]): what the palette's Set Log Range… asks for.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -997,6 +1126,18 @@ pub struct OpenPodLogs {
     pub container: String,
     #[serde(default)]
     pub uid: Option<String>,
+}
+
+/// Read one failed stream of the active workload log tab again, and no other: the pod's
+/// container as the tab's streams list shows it. Refused when the tab's context changed since it
+/// opened, or the pod listed was replaced by one of the same name (`uid` is the listed pod's).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPodStream {
+    pub pod: String,
+    pub container: String,
+    pub uid: String,
 }
 
 /// Run the palette entry shown in row `row` (a click on it). `rows` is the version of the
@@ -1222,6 +1363,11 @@ impl fmt::Debug for ActionSpec {
 }
 
 impl ActionSpec {
+    /// A new action of this kind with no arguments, to bind a key to.
+    pub(super) fn new_action(&self) -> Box<dyn Action> {
+        (self.probe)()
+    }
+
     /// Whether the action needs arguments (a palette asks for them first).
     pub fn takes_args(&self) -> bool {
         !self.args.is_empty()
@@ -1332,6 +1478,47 @@ impl ActionSpec {
         self.own_hint(std::iter::once(fires), cx)
     }
 
+    /// The keys bound to the action under `context` that are not its own (a keymap's aliases),
+    /// as the OS writes them, for those that fire from `focus` with the precedence of
+    /// [`ActionSpec::shortcut_in`]: a deeper binding of another action that would run takes the key.
+    pub(super) fn aliases_in(
+        &self,
+        context: &str,
+        contexts: &[KeyContext],
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<String> {
+        let action = (self.probe)();
+        let predicate =
+            KeyBindingContextPredicate::parse(context).expect("static key context parses");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let is_own = |b: &KeyBinding| {
+            b.action().partial_eq(&*action) && b.predicate().as_deref() == Some(&predicate)
+        };
+        let os = cx.platform_info().os;
+        keymap
+            .bindings_for_action(&*action)
+            .filter(|b| is_own(b))
+            .filter(|binding| {
+                let (candidates, _) = keymap.bindings_for_input(binding.keystrokes(), contexts);
+                candidates
+                    .iter()
+                    .find(|c| is_own(c) || would_run(c.action(), focus, window, cx))
+                    .is_some_and(is_own)
+            })
+            .map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| keystroke_hint(k.modifiers(), k.key(), os))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
     /// Whether one of the action's own keys fires it from `focus` ([`ActionSpec::shortcut_in`]).
     pub fn bound_in(
         &self,
@@ -1389,7 +1576,7 @@ pub fn key_hint(keys: &str) -> String {
 }
 
 /// [`key_hint`] for `os`.
-fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
+pub(super) fn key_hint_for(keys: &str, os: OperatingSystem) -> String {
     match Keystroke::parse_with_os(keys, os) {
         Ok(keystroke) => keystroke_hint(&keystroke.modifiers, &keystroke.key, os),
         Err(_) => keys.to_owned(),
@@ -1645,14 +1832,15 @@ pub fn on_click_or<E: ?Sized>(
 }
 
 /// [`on_click`] for a control inside another clickable element (a button on a row): the click
-/// stops there.
+/// stops there. It stops after the action ran: dispatching an action resets GPUI's
+/// propagation flag, which would undo a stop made before it.
 pub fn on_click_contained<E: ?Sized, A: Action>(
     action: A,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     let perform = on_click(action);
     move |event, window, cx| {
-        cx.stop_propagation();
         perform(event, window, cx);
+        cx.stop_propagation();
     }
 }
 
@@ -1722,6 +1910,12 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // The pane toggles are the window's, not a text field's: typing in a field never collapses a
+    // pane, whichever keys the field's own editing binds.
+    let field = Some(parse(TEXT_FIELD));
+    for keys in PANE_TOGGLE_KEYS {
+        push(&mut bindings, keys, Box::new(NoAction), &field, cx);
+    }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
     // keys are off, and these answer for it.
     for keys in ["enter", "escape"] {
@@ -1731,6 +1925,8 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // The optional terminal-style keys come last, so they are the latest bindings of their actions.
+    super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
     cx.bind_keys(bindings);
 }
@@ -2196,6 +2392,10 @@ const EDIT_CLUSTER_WATCH_MODE: &[Arg] = &[
         ArgKind::Choice(&["default", "all", "on_view"]),
     ),
 ];
+const EDIT_CLUSTER_KEEP_WATCHING: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg("enabled", "true or false", ArgKind::Bool),
+];
 const RESET_CLUSTER_OVERRIDES: &[Arg] =
     &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const ADD_CLUSTER_OVERRIDE: &[Arg] = &[Arg {
@@ -2208,6 +2408,11 @@ const EDIT_APPEARANCE: &[Arg] = &[arg(
     "appearance",
     "system, light or dark",
     ArgKind::Choice(&["system", "light", "dark"]),
+)];
+const EDIT_KEYMAP: &[Arg] = &[arg(
+    "keymap",
+    "default or terminal",
+    ArgKind::Choice(&["default", "terminal"]),
 )];
 const EDIT_NOTIFICATIONS: &[Arg] = &[arg("enabled", "true or false", ArgKind::Bool)];
 const EDIT_LOG_LINES: &[Arg] = &[arg("lines", "from 1000 to 1000000", ArgKind::Number)];
@@ -2336,11 +2541,19 @@ const SHORT_WORKLOAD_KIND: &[Arg] = &[arg(
     "which kind of short workload",
     ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
 )];
-const SECTION: &[Arg] = &[arg(
-    "section",
-    "section title, as shown: Workloads",
-    ArgKind::Text,
-)];
+const SECTION: &[Arg] = &[
+    arg(
+        "section",
+        "section title as shown, or empty or #empty-groups for the empty groups row",
+        ArgKind::Text,
+    ),
+    Arg {
+        name: "more",
+        description: "toggle the more row instead of the section header (default false)",
+        required: false,
+        kind: ArgKind::Bool,
+    },
+];
 const PANE: &[Arg] = &[
     arg(
         "pane",
@@ -2422,6 +2635,20 @@ const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "how far back to read",
     ArgKind::Choice(&super::log_model::RANGE_CHOICES),
 )];
+const LOG_SINCE: &[Arg] = &[arg(
+    "since",
+    "a past time to read from (RFC 3339), as 2024-05-01T12:00:00Z",
+    ArgKind::Text,
+)];
+const POD_STREAM: &[Arg] = &[
+    arg("pod", "pod name", ArgKind::Text),
+    arg("container", "container name", ArgKind::Text),
+    arg(
+        "uid",
+        "the pod's uid, as the streams list shows it",
+        ArgKind::Text,
+    ),
+];
 const POD_LOGS: &[Arg] = &[
     arg("pod", "pod name", ArgKind::Text),
     arg("container", "container name", ArgKind::Text),
@@ -2456,6 +2683,48 @@ const SELECTOR: &[Arg] = &[
         "selector",
         "label selector, as kubectl -l takes it: app=web,tier!=db",
         ArgKind::Text,
+    ),
+];
+const COPY_ROW_NAME: &[Arg] = &[arg("name", "the object's name", ArgKind::Text)];
+const SHOW_PODS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "the workload's kind, as plural or plural.group",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's name", ArgKind::Text),
+];
+const JOB_LOGS: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read",
+        ArgKind::Number,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("job", "the Job's name", ArgKind::Text),
+    arg("job_uid", "the Job's UID", ArgKind::Text),
+    arg(
+        "uid_label",
+        "the label the Job's pods carry its UID under",
+        ArgKind::Choice(&flint_core::JOB_UID_LABELS),
     ),
 ];
 const SHELL_CONTAINER: &[Arg] = &[
@@ -2597,6 +2866,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             EDIT_APPEARANCE,
         )
         .of(C::Flint, S::Settings),
+        Spec::with_args::<EditKeymap>(
+            "Edit Keymap…",
+            "Set the keymap in the Settings draft: Flint's own keys, or with the terminal-style keys added.",
+            EDIT_KEYMAP,
+        )
+        .of(C::Flint, S::Settings),
         Spec::with_args::<EditDesktopNotifications>(
             "Edit Desktop Notifications…",
             "Turn desktop notifications on or off in the Settings draft.",
@@ -2720,6 +2995,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit Cluster Watch Mode Override…",
             "Set one cluster's watch mode in the Settings draft.",
             EDIT_CLUSTER_WATCH_MODE,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditClusterKeepWatching>(
+            "Edit Cluster Keep Watching…",
+            "Keep one cluster watched in the background, or stop, in the Settings draft. A \
+             cluster whose sign-in runs a command also needs its background sign-in switch.",
+            EDIT_CLUSTER_KEEP_WATCHING,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<ResetClusterOverrides>(
@@ -2888,6 +3170,30 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<KeepWatchingForSession>(
+            "Keep Watching Cluster For This Session…",
+            "Keep watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingForSession>(
+            "Stop Watching Cluster For This Session…",
+            "Stop watching a cluster until Flint quits, without changing its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<UseSavedKeepWatching>(
+            "Use Saved Keep Watching Setting…",
+            "Drop a cluster's keep-watching choice for this session and use its saved setting.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<CancelSignIn>(
+            "Cancel Waiting Sign-in…",
+            "Withdraw a cluster's sign-in while it waits for another sign-in to finish.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -3078,6 +3384,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show what needs attention on the active cluster.",
         )
         .of(C::View, S::Navigation),
+        Spec::unit::<OpenExternalSecrets>(
+            "Open External Secrets",
+            "Show the External Secrets operator's failing resources and stores on the active cluster, when it serves them.",
+        )
+        .of(C::View, S::Navigation),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",
@@ -3109,7 +3420,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ToggleNavSection>(
             "Toggle Navigation Section…",
-            "Open or close a section of the resource navigation.",
+            "Open or close a section of the resource navigation or toggle its more row.",
             SECTION,
         )
         .of(C::View, S::Navigation)
@@ -3159,6 +3470,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<GoForward>("Go Forward", "Go forward to the kind and object Go Back left.")
             .of(C::View, S::Workspace)
             .keys(&["secondary-]"], Some(WORKSPACE)),
+        Spec::unit::<ToggleClusterSidebar>(
+            "Toggle Cluster Sidebar",
+            "Collapse the cluster sidebar to status markers or expand it.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-b"], Some(WORKSPACE)),
+        Spec::unit::<ToggleNavigation>("Toggle Navigation Pane", "Hide or show the navigation pane.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-b"], Some(WORKSPACE)),
         Spec::unit::<BackToList>(
             "Back to List",
             "In a narrow window, return from the detail to the list, keeping the selection.",
@@ -3262,6 +3582,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show or hide the extra columns of kubectl get -o wide.",
         )
         .of(C::List, S::List),
+        Spec::unit::<ToggleOldRevisions>(
+            "Toggle Old ReplicaSet Revisions",
+            "Show or hide old ReplicaSet revisions on the active cluster.",
+        )
+        .of(C::List, S::List)
+        .keys(&["secondary-shift-y"], Some(LIST_ALONE)),
         Spec::unit::<ToggleProblemsOnly>(
             "Toggle Problems Only",
             "Show only the rows with problems, in a list of pods, workloads or nodes.",
@@ -3617,13 +3943,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<HoldReplicas>(
             "Hold Selected Autoscaler's Replicas",
-            "Ask for a replica count to hold the selected KEDA ScaledObject's workload at, then \
-             review and confirm it.",
+            "Ask for a replica count to hold the selected KEDA ScaledObject's workload or \
+             HorizontalPodAutoscaler at, then review and confirm it.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<ResumeAutoscaler>(
             "Resume Selected Autoscaler",
-            "Let the selected KEDA ScaledObject scale again, after a confirmation.",
+            "Let the selected KEDA ScaledObject or held HorizontalPodAutoscaler scale again, \
+             after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ProtectNode>(
+            "Protect Selected Node from Disruption",
+            "Keep Karpenter from consolidating the selected node it manages or replacing it for \
+             drift, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<UnprotectNode>(
+            "Allow Disruption of Selected Node",
+            "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
@@ -3674,10 +4012,34 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SELECTOR,
         )
         .of(C::Logs, S::Workspace),
+        Spec::with_args::<CopyRowName>(
+            "Copy Name…",
+            "Copy a row's name to the clipboard.",
+            COPY_ROW_NAME,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowPods>(
+            "Show Pods…",
+            "Open the pods list narrowed to the pods of one workload. Read-only.",
+            SHOW_PODS,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenJobLogs>(
+            "Open Job Logs…",
+            "Open the merged logs of the pods of one Job, in the dock. Read-only.",
+            JOB_LOGS,
+        )
+        .of(C::Logs, S::Workspace)
+        .hidden(),
         // The dock.
         Spec::unit::<ToggleDock>("Toggle Dock", "Show or hide the bottom dock.")
             .of(C::View, S::Dock)
             .keys(&["secondary-j"], Some(WORKSPACE)),
+        Spec::unit::<MaximizeDock>("Maximize Dock", "Fill the main area with the dock or restore its height.")
+            .of(C::View, S::Workspace)
+            .keys(&["secondary-alt-j"], Some(WORKSPACE)),
         Spec::unit::<CloseActiveTab>(
             "Close Dock Tab",
             "Close the dock's active tab, ending its session. Its key, Cmd-W, closes the window \
@@ -3716,6 +4078,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
              it (anything hidden from the tab stays hidden).",
+        )
+        .of(C::View, S::Dock),
+        Spec::unit::<ToggleTabErrorDetails>(
+            "Toggle Tab Error Details",
+            "Show or hide the full error text the active shell or log tab that failed was given \
+             (the headline stays).",
         )
         .of(C::View, S::Dock),
         Spec::with_args::<ActivateTab>("Show Dock Tab…", "Show a dock tab by its id.", TAB)
@@ -3759,6 +4127,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["p"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleGrouped>(
+            "Toggle Group by Pod",
+            "Show a workload's lines grouped by pod, or merged into one timeline by timestamp, \
+             without reloading.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["g"], Some(LOG_PLAIN)),
         Spec::unit::<ToggleWrap>("Toggle Line Wrap", "Wrap long lines, or cut them at the edge.")
             .of(C::Logs, S::Logs)
             .keys(&["w"], Some(LOG_PLAIN)),
@@ -3792,6 +4167,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             LOG_RANGE_CHOICE,
         )
         .of(C::Logs, S::Logs),
+        Spec::with_args::<SetLogSince>(
+            "Read Logs Since a Time…",
+            "Read the log tab from a time on, as 2024-05-01T12:00:00Z. The stream reopens and the lines shown are replaced.",
+            LOG_SINCE,
+        )
+        .of(C::Logs, S::Logs),
         // The exact form, for automation: any line count, number of seconds or time.
         Spec::with_args::<SetLogRange>(
             "Set Exact Log Range…",
@@ -3804,6 +4185,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Pod Logs…",
             "Open one container's logs of a pod the workload log tab reads, in a tab of its own.",
             POD_LOGS,
+        )
+        .of(C::Logs, S::Workspace),
+        Spec::with_args::<RetryPodStream>(
+            "Retry Pod Stream…",
+            "Read one failed stream of the workload log tab again, and no other.",
+            POD_STREAM,
         )
         .of(C::Logs, S::Workspace),
         Spec::unit::<FocusSearch>("Search Logs", "Move focus to the log search field.")
@@ -4014,6 +4401,10 @@ const fn terminal_close_tab_keys(mac: bool) -> &'static [&'static str] {
 pub(in crate::ui) const TERMINAL_CLOSE_TAB: &[&str] =
     terminal_close_tab_keys(cfg!(target_os = "macos"));
 
+/// The keys of Toggle Cluster Sidebar, Toggle Navigation Pane and Maximize Dock: refused in a
+/// text field, and passed to the shell in a shell tab on Linux (see [`TERMINAL_PASSTHROUGH`]).
+const PANE_TOGGLE_KEYS: &[&str] = &["secondary-b", "secondary-alt-b", "secondary-alt-j"];
+
 /// Keys a shell tab sends to its program even where the app or gpui-component bind them: Tab
 /// (focus traversal), Esc, Return and the arrows (lists, dialogs), and Ctrl with a letter or
 /// symbol (the app's shortcuts on Linux, where they use Ctrl, and gpui-component's Ctrl-C
@@ -4076,6 +4467,9 @@ pub const TERMINAL_PASSTHROUGH: &[&str] = &[
     "alt-down",
     "alt-left",
     "alt-right",
+    // Maximize Dock and Toggle Navigation Pane on Linux (Ctrl-Alt with a letter).
+    "ctrl-alt-b",
+    "ctrl-alt-j",
 ];
 
 #[cfg(test)]
@@ -4576,5 +4970,91 @@ pub mod tests {
             ActionError::rejected::<OpenView>("no such kind").to_string(),
             "workspace::OpenView: no such kind"
         );
+    }
+    mod contained {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui_kit::test::{TestSupportExt as _, TestWindowExt as _};
+        use gpui_kit::{
+            AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
+            ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+            TestAppContext, Window, actions, div, px,
+        };
+
+        use crate::ui::registry::on_click_contained;
+
+        actions!(probe, [Press]);
+
+        /// A parent that counts clicks, around a control whose action hands the event on, as
+        /// GPUI's dispatch of an action can leave it.
+        struct Probe {
+            focus: FocusHandle,
+            parent_clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.parent_clicks.clone();
+                div()
+                    .id("parent")
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|_, _: &Press, _, cx| cx.propagate()))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(
+                        div()
+                            .id("child")
+                            .size(px(40.))
+                            .on_click(on_click_contained(Press))
+                            .test_support(),
+                    )
+            }
+        }
+
+        #[gpui_kit::test]
+        async fn a_contained_click_does_not_reach_the_parent_after_its_action_ran(
+            cx: &mut TestAppContext,
+        ) {
+            let clicks = Rc::new(Cell::new(0));
+            let seen = clicks.clone();
+            let window = cx.add_window(move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Probe {
+                    focus,
+                    parent_clicks: seen,
+                }
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("child", cx);
+            })
+            .unwrap();
+            assert_eq!(clicks.get(), 0, "the click went on to the parent");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pane_key_tests {
+    use super::{PANE_TOGGLE_KEYS, TERMINAL_PASSTHROUGH, find};
+
+    // covers UP-158: the pane toggles' Ctrl-Alt keys on Linux reach the shell in a shell tab,
+    // and the three actions bind exactly the keys the text-field guard covers.
+    #[test]
+    fn pane_toggle_keys_stay_out_of_shells_and_fields() {
+        for name in [
+            "workspace::ToggleClusterSidebar",
+            "workspace::ToggleNavigation",
+            "workspace::MaximizeDock",
+        ] {
+            for key in find(name).unwrap().keys {
+                assert!(PANE_TOGGLE_KEYS.contains(key), "{name} {key}");
+            }
+        }
+        for key in ["ctrl-alt-b", "ctrl-alt-j"] {
+            assert!(TERMINAL_PASSTHROUGH.contains(&key), "{key}");
+        }
     }
 }

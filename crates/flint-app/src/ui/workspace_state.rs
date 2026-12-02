@@ -14,8 +14,8 @@ use super::super::menu_record;
 use super::super::row_menu;
 use super::super::view_state::{
     ActionAvailability, AppState, Banner, ClusterState, DialogState, Focus, HeaderState,
-    KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, connection_error_text,
-    error_text,
+    KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, PanesState,
+    connection_error_text, error_text,
 };
 use super::{Workspace, header_controls, namespace_button_text, watch_mode_label};
 
@@ -68,6 +68,7 @@ impl Workspace {
                     protection: model.protection(cluster).name(),
                     kubeconfig_unreadable: model.writes_paused(cluster),
                     cursor: cursor.as_deref() == Some(cluster.info.name.as_str()),
+                    sign_in_wait: model.sign_in_waits_for(&cluster.info.name),
                 }
             })
             .collect();
@@ -95,6 +96,13 @@ impl Workspace {
                 "action-error",
                 Level::Danger,
                 error_text(error),
+            ));
+        }
+        if let Some(name) = &self.copied_name {
+            banners.push(Banner::new(
+                "copied-name",
+                Level::Info,
+                super::copied_text(name),
             ));
         }
 
@@ -172,6 +180,7 @@ impl Workspace {
                 Appearance::Light => "light",
                 Appearance::Dark => "dark",
             },
+            keymap: crate::ui::settings_view::keymap_name(model.settings.keymap),
             kubeconfig,
             clusters,
             banners,
@@ -179,6 +188,9 @@ impl Workspace {
             main,
             header,
             nav: self.nav.read(cx).view_state(),
+            nav_width: self
+                .layout(f32::from(window.viewport_size().width), cx)
+                .navigation,
             list: list.map(|l| l.view_state()),
             detail: detail.map(|d| {
                 let mut state = d.view_state();
@@ -189,6 +201,10 @@ impl Workspace {
                 .dashboard
                 .as_ref()
                 .map(|(view, _)| view.read(cx).view_state()),
+            external_secrets: self
+                .external_secrets
+                .as_ref()
+                .map(|view| view.read(cx).view_state()),
             dock,
             menu,
             palette: self.palette.as_ref().map(|(p, _)| p.read(cx).view_state()),
@@ -197,6 +213,13 @@ impl Workspace {
                 .map(|alerts| alerts.0.read(cx).view_state()),
             sets: self.sets_view_state(cx),
             settings: self.settings_view_state(cx),
+            window_move_requests: super::theme::window_move_requests(),
+            panes: PanesState {
+                clusters_collapsed: self.panes.clusters_collapsed,
+                navigation_collapsed: self.panes.navigation_collapsed,
+                dock_maximized: self.dock_maximized,
+                main_covered: self.dock_maximized && self.dock.read(cx).is_visible(),
+            },
         }
     }
 
@@ -305,8 +328,9 @@ fn row_action_states(ws: &Workspace, cx: &App) -> Vec<ActionAvailability> {
 }
 
 /// The context menu or drop-down drawn in the last frame, if any (read from the drawn
-/// elements: GPUI keeps a menu's items to itself). A row's menu is described from the row's
-/// actions, which it follows while open ([`row_menu::menu_state`]); a menu that recorded what
+/// elements: GPUI keeps a menu's items to itself). A row's menu is described from the actions
+/// it was last built with, which stay on its row ([`row_menu::shown_row_actions`],
+/// [`row_menu::menu_state`]); a menu that recorded what
 /// it was built with ([`menu_record`]: a log tab's toolbar menus, the detail pane's pickers, the
 /// dock's tab list) by that; any other by its drawn entries, where a note cannot be told from a
 /// disabled entry.
@@ -324,7 +348,8 @@ fn open_menu(ws: &Workspace, window: &Window, cx: &App) -> Option<MenuState> {
         _ => None,
     });
     if let Some(row) = row
-        && let Some(actions) = row_menu::row_actions(ws, cx)
+        && let Some(actions) =
+            row_menu::shown_row_actions(cx).or_else(|| row_menu::row_actions(ws, cx))
     {
         let (note, entries) = row_menu::menu_state(&actions);
         return Some(MenuState {

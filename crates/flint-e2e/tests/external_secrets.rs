@@ -7,11 +7,15 @@ use std::time::Duration;
 
 use flint_core::cluster;
 use flint_core::external_secrets::{
-    self, Detection, EsKind, Failure, KindCount, KindRead, ReadGap, read_inventory,
-    read_inventory_within,
+    self, Detection, EsKind, Failure, KindCount, KindRead, ReadGap, check_targets_within,
+    read_inventory, read_inventory_within, read_kinds_within, targets_to_check,
 };
-use flint_core::read;
+use flint_core::handle::{Command, Event, PinnedReadError, ReadPin};
+use flint_core::{Settings, read};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, fixtures};
+
+#[allow(dead_code)]
+mod core_support;
 use k8s_openapi::jiff::SignedDuration;
 use serde_json::{Value, json};
 
@@ -404,9 +408,12 @@ async fn up_129_an_answer_that_does_not_parse_is_neither_logged_nor_kept() {
     drop(guard);
 
     let KindRead::Unreadable(ReadGap::Failed(text)) = &inventory.cluster_secret_stores else {
-        panic!("{:?}", inventory.cluster_secret_stores);
+        panic!("ClusterSecretStores were not an unreadable failure");
     };
-    assert!(!text.as_str().contains(SENTINEL), "{text}");
+    assert!(
+        !text.as_str().contains(SENTINEL),
+        "the failure text carries the sentinel"
+    );
     let assessment = inventory.assess(k8s_openapi::jiff::Timestamp::now());
     assert_eq!(assessment.targets_unchecked.len(), 4);
     for kept in [format!("{inventory:?}"), format!("{assessment:?}")] {
@@ -450,4 +457,217 @@ async fn up_129_a_stalled_list_leaves_only_its_kind_unknown() {
     );
     // The targets were still checked.
     assert!(assessment.targets_unchecked.is_empty());
+}
+
+// covers UP-129: all the target checks of one read together stop at their own deadline, and
+// what was not checked by then is unknown rather than missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_129_target_checks_stop_at_their_total_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(dir.path()).await;
+    let (stall, hold) = Fault::hold();
+    server.inject(stall.on(&Gvr::core("secrets")).verb(Verb::List));
+    let client = connect(&server, dir.path()).await;
+    let kinds = detection(&client).await.kinds().cloned().unwrap();
+    let lists = read_kinds_within(&client, &kinds, WAIT).await;
+    let targets = targets_to_check(&lists.external_secrets);
+    assert!(!targets.is_empty());
+    let started = std::time::Instant::now();
+    let secrets =
+        check_targets_within(&client, targets.clone(), WAIT, Duration::from_secs(1)).await;
+    hold.release();
+    assert!(
+        started.elapsed() < WAIT,
+        "the total deadline ended the checks"
+    );
+    for (namespace, name) in &targets {
+        assert_eq!(secrets.exists(namespace, name), None, "{namespace}/{name}");
+    }
+    assert_eq!(secrets.unknown().count(), targets.len());
+}
+
+/// The core's pin for `CONTEXT`, from the cluster list a reload sends.
+async fn pin_of(core: &core_support::Core) -> ReadPin {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
+            {
+                break cluster.read_pin();
+            }
+        }
+    })
+    .await
+    .expect("the cluster list")
+}
+
+// covers UP-129 (ADR-0023): the screen's reads are pinned to the definition it opened on. Once the
+// context points at another server, they are refused before any request, so nothing of the new
+// server's is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_129_a_repointed_context_refuses_the_pinned_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(dir.path()).await;
+    let core = core_support::Core::start_with(&server, None, Settings::default()).await;
+    let pin = pin_of(&core).await;
+    let discovery = core.handle.discovery(CONTEXT).await.expect("discovery");
+    let kinds = external_secrets::detect(&discovery)
+        .kinds()
+        .cloned()
+        .unwrap();
+
+    let lists = core
+        .handle
+        .external_secrets(CONTEXT, &pin, kinds.clone())
+        .await
+        .unwrap();
+    assert_eq!(lists.external_secrets.items().len(), 4);
+    let targets = targets_to_check(&lists.external_secrets);
+    let secrets = core
+        .handle
+        .external_secret_targets(CONTEXT, &pin, targets.clone())
+        .await
+        .unwrap();
+    assert_eq!(secrets.unknown().count(), 0);
+
+    let other = start_with_operator(&dir.path().join("other")).await;
+    other
+        .write_kubeconfig(&core.dir.path().join("kubeconfig"), None)
+        .unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let operator = |server: &FakeApiServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains(GROUP) || r.path.ends_with("/secrets"))
+            .count()
+    };
+    let asked_before = operator(&server);
+    assert_eq!(
+        core.handle
+            .external_secrets(CONTEXT, &pin, kinds)
+            .await
+            .unwrap_err(),
+        PinnedReadError::Changed
+    );
+    assert_eq!(
+        core.handle
+            .external_secret_targets(CONTEXT, &pin, targets)
+            .await
+            .unwrap_err(),
+        PinnedReadError::Changed
+    );
+    assert_eq!(operator(&other), 0, "nothing was asked of the new server");
+    assert_eq!(operator(&server), asked_before);
+}
+
+/// The core's pin for `context`, from the cluster list a reload sends.
+async fn pin_for(core: &core_support::Core, context: &str) -> ReadPin {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == context)
+            {
+                break cluster.read_pin();
+            }
+        }
+    })
+    .await
+    .expect("the cluster list")
+}
+
+// covers UP-129 (ADR-0023, #943): each member of a set is read through its own pin, on the server
+// it was admitted on. One member repointed to another server is refused before any request is
+// sent, and the other member is still read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start_with_operator(&dir.path().join("a")).await;
+    let b = start_with_operator(&dir.path().join("b")).await;
+    let moved_to = start_with_operator(&dir.path().join("moved")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let path = config_dir.path().join("kubeconfig");
+    flint_e2e::fake_api::write_kubeconfigs(&path, &[(&a, "a", None), (&b, "b", None)]).unwrap();
+    let core = core_support::Core::start_on_context(
+        config_dir,
+        vec![path.clone()],
+        Settings::default(),
+        "a",
+    )
+    .await;
+    let client = connect(&a, dir.path()).await;
+    let kinds = detection(&client).await.kinds().cloned().unwrap();
+    core.handle
+        .send(Command::SetRunningSet(vec!["a".into(), "b".into()]));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let reports = core.handle.running_set().await;
+            if ["a", "b"].iter().all(|name| {
+                reports.iter().any(|r| {
+                    r.cluster == *name && r.status == flint_core::handle::MemberStatus::Live
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both members connect");
+    let (pin_a, pin_b) = (pin_for(&core, "a").await, pin_for(&core, "b").await);
+    assert_ne!(pin_a.server, pin_b.server, "each member has its own server");
+
+    let operator = |server: &FakeApiServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains(GROUP))
+            .count()
+    };
+    let read_a = core
+        .handle
+        .external_secrets("a", &pin_a, kinds.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_a.external_secrets.items().len(), 4);
+    assert!(operator(&a) > 0);
+    assert_eq!(operator(&b), 0, "a's read asked nothing of b");
+    let read_b = core
+        .handle
+        .external_secrets("b", &pin_b, kinds.clone())
+        .await
+        .unwrap();
+    assert_eq!(read_b.external_secrets.items().len(), 4);
+    assert!(operator(&b) > 0);
+
+    // b is repointed at another server: its pinned reads are refused, a's are not.
+    flint_e2e::fake_api::write_kubeconfigs(&path, &[(&a, "a", None), (&moved_to, "b", None)])
+        .unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let (asked_a, asked_b) = (operator(&a), operator(&b));
+    assert_eq!(
+        core.handle
+            .external_secrets("b", &pin_b, kinds.clone())
+            .await
+            .unwrap_err(),
+        PinnedReadError::Changed
+    );
+    assert_eq!(
+        operator(&moved_to),
+        0,
+        "nothing was asked of the new server"
+    );
+    assert_eq!(operator(&b), asked_b);
+    assert!(
+        core.handle
+            .external_secrets("a", &pin_a, kinds)
+            .await
+            .is_ok(),
+        "the other member is still read"
+    );
+    assert!(operator(&a) > asked_a);
 }

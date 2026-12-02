@@ -194,12 +194,13 @@ Flint is in early development.
   left out.
 - **Keep Watching Cluster…**, in a cluster's row menu, gathers overview data and alerts for that cluster while it is
   not selected. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), it asks for consent to sign in in
-  the background first.
+  the background first. The caret beside the button, or **Keep Watching Cluster For This Session…**, turns it on or
+  off until Flint quits without saving it; **Use Saved Keep Watching Setting…** goes back to the saved choice.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.
-- **Toggle Problems Only** in pod, workload, node, HPA and KEDA ScaledObject lists shows only rows with problems, by
-  the same rules as the overview and the alerts.
+- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject and Karpenter NodePool and NodeClaim lists
+  shows only rows with problems, by the same rules as the overview and the alerts.
 - CPU and memory usage from metrics-server: columns in pod, node and workload lists, drawn as bars against the
   row's request and limit (or the node's allocatable), and rings in the detail pane. A cluster overview and the set
   dashboard show CPU and memory sparklines over the metrics history, 1 to 24 hours (6 by default, a setting with a
@@ -522,7 +523,7 @@ watch_mode = "all"                # or "on_view"
 # restarts_last_hour = 5
 # warning_events_last_hour = 10
 # pending_pod_seconds = 300      # a pod Pending longer counts as a problem
-# at_limit_seconds = 900         # an autoscaler at its maximum longer counts as a problem
+# at_limit_seconds = 900         # an autoscaler or NodePool at its limit longer counts as a problem
 # history_hours = 6              # hours of CPU and memory history kept in memory
 
 # Named cluster sets of 2 to 5 clusters, written by Save Cluster Set…. Each member is pinned to its server.
@@ -737,6 +738,7 @@ The version lives in the workspace `Cargo.toml` (marked `x-release-please-versio
 
 - [Website](https://sealos.github.io/flint/): the static site in `site/`, published by `.github/workflows/pages.yml`
 - [Architecture](docs/ARCHITECTURE.md)
+- [Terminal-style keymap](docs/KEYMAP.md)
 - [Run `flint-mcp` in a Kubernetes pod](docs/FLINT-MCP-IN-POD.md)
 - [Release checklist](docs/RELEASING.md)
 - [Architecture decision records](docs/adr/)

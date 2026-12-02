@@ -1,7 +1,9 @@
 //! Keeps the navigation and the set's list header in step with what the members serve.
 
 use flint_core::handle::{AdmittedMember, MemberStatus};
-use flint_core::{ConnectionState, CoreHandle, KindId, Subscription as KindSubscription};
+use flint_core::{
+    ConnectionState, CoreHandle, KindId, Subscription as KindSubscription, WatchMode,
+};
 use gpui_kit::*;
 
 use super::super::super::set_kinds::MemberKinds;
@@ -16,6 +18,8 @@ impl Workspace {
         let Some(run) = &self.sets.running else {
             self.nav
                 .update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
+            self.load_nav_more(cx);
+            self.refresh_folding(cx);
             return;
         };
         let members = self.member_kinds(&run.members, cx);
@@ -29,15 +33,74 @@ impl Workspace {
             .collect();
         let signed_out = self.signed_out_members(run, cx);
         let sign_in = self.member_sign_in(run, cx);
+        let waits = {
+            let model = self.model.read(cx);
+            run.members
+                .iter()
+                .filter_map(|m| {
+                    let wait = model.sign_in_waits_for(m.context())?;
+                    Some((m.context().to_owned(), wait))
+                })
+                .collect()
+        };
         let note = self.nav.update(cx, |nav, cx| {
             nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
+        self.load_nav_more(cx);
+        self.refresh_folding(cx);
         list.update(cx, |list, cx| {
-            list.set_signed_out(signed_out, sign_in, cx);
+            list.set_signed_out(signed_out, sign_in, waits, cx);
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+        self.refresh_set_external_secrets(cx);
+    }
+
+    /// Gives the navigation the saved more rows of the name its tree is kept under: the active
+    /// cluster, or an open set's first member. What the navigation toggles is saved under that
+    /// same name, so the two never disagree.
+    pub(in super::super) fn load_nav_more(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.nav.read(cx).tree_key().cloned() else {
+            return;
+        };
+        let expanded = self.ui_state.nav_more(&key);
+        self.nav
+            .update(cx, |nav, cx| nav.set_expanded_more(&key, expanded, cx));
+    }
+
+    /// Folds the navigation when the cluster on screen is in watch mode All, or every member of
+    /// the open set is: with one member on On view, the full tree shows (ADR-0019).
+    pub(in super::super) fn refresh_folding(&mut self, cx: &mut Context<Self>) {
+        let settings = &self.model.read(cx).settings;
+        let all = |cluster: &str| settings.watch_mode_for(cluster) == WatchMode::All;
+        let folding = match &self.sets.running {
+            Some(run) => run.members.iter().all(|m| all(m.context())),
+            None => self.cluster.as_deref().is_some_and(all),
+        };
+        self.nav.update(cx, |nav, cx| nav.set_folding(folding, cx));
+    }
+
+    /// Reads what each member's watches hold, for the open set's tree. Only reads the core's
+    /// stores: no request goes to a cluster.
+    pub(in super::super) fn refresh_set_use(&mut self, cx: &mut Context<Self>) {
+        let folding = self.nav.read(cx).folding();
+        let Some(run) = &self.sets.running else {
+            return;
+        };
+        let contexts: Vec<String> = run.members.iter().map(|m| m.context().to_owned()).collect();
+        let core = self.model.read(cx).core().clone();
+        for member in contexts {
+            let states = core.sync_states(&member);
+            let counts = if folding {
+                core.object_counts(&member)
+            } else {
+                Vec::new()
+            };
+            self.nav.update(cx, |nav, cx| {
+                nav.set_member_states(&member, &states, &counts, cx)
+            });
+        }
     }
 
     /// What each of `members` can be said to serve now. Only a connected member's newest
@@ -71,6 +134,9 @@ impl Workspace {
                     discovery: found.and_then(|d| d.discovery.clone()),
                     complete: connected && !down && found.is_some_and(|d| d.error.is_none()),
                     signed_out,
+                    invalid: self.sets.running.as_ref().is_some_and(|run| {
+                        run.disconnected.contains(cluster) || run.changed.contains(cluster)
+                    }),
                 }
             })
             .collect()
@@ -379,6 +445,7 @@ mod tests {
             discovery: None,
             complete: false,
             signed_out: false,
+            invalid: false,
         };
         let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
         nav.update(cx, |nav, cx| {

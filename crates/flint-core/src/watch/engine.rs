@@ -611,6 +611,7 @@ impl Engine {
                     self.denials = 0;
                     // The merged rows go with the lanes; the full list loads afresh.
                     self.set_state(SyncState::Loading);
+                    self.hub.set_objects(self.epoch, 0);
                     continue 'sync;
                 }
                 Err(e) => {
@@ -751,8 +752,7 @@ impl Engine {
         let mut rv = String::new();
         let result = match self.consume(&mut stream, &mut rv, true).await {
             StreamEnd::InitialEnd => {
-                self.store.finish_resync();
-                self.dirty = true;
+                self.finish_resync();
                 if !self.store.has_layout() {
                     // An empty collection: no event carried the column definitions. One list
                     // of one row brings them, so even an empty list shows the right columns.
@@ -800,12 +800,23 @@ impl Engine {
             match next {
                 Some(t) => token = Some(t),
                 None => {
-                    self.store.finish_resync();
-                    self.dirty = true;
+                    self.finish_resync();
                     return Ok(rv);
                 }
             }
         }
+    }
+
+    fn finish_resync(&mut self) {
+        self.store.finish_resync();
+        if self.namespace.is_none() {
+            // Listed across the whole cluster, whatever a namespace-limited list read before.
+            self.hub
+                .set_listed(self.epoch, None, self.store.len(), false);
+        } else {
+            self.hub.set_objects(self.epoch, self.store.len());
+        }
+        self.dirty = true;
     }
 
     async fn consume(
@@ -847,7 +858,12 @@ impl Engine {
                         *rv = v;
                     }
                     let delete = event.ty == EventType::Deleted;
+                    let before = self.store.len();
                     let applied = self.store.apply(event.object, delete, unix_now());
+                    let objects = self.store.len();
+                    if before != objects {
+                        self.hub.set_objects(self.epoch, objects);
+                    }
                     if applied.changed {
                         self.dirty = true;
                     }
@@ -963,6 +979,11 @@ impl Engine {
                 None => merged,
             };
             let state = merged.state.clone();
+            // Read counts after the lane states, so a lane that has synced has recorded its list.
+            let limit: Vec<String> = lanes.keys().cloned().collect();
+            let (objects, ever_had) = lanes_count(&lanes);
+            self.hub
+                .set_listed(self.epoch, Some(&limit), objects, ever_had);
             if !listening {
                 // Before the state, so whoever reads a lost connection finds its rows.
                 self.unread_namespaced(&lanes, &reason, cause, unlisted, held.as_ref(), &state);
@@ -1239,7 +1260,7 @@ pub(crate) const MAX_LANES: usize = 100;
 
 /// The namespaces of `scope` that get a lane: the first [`MAX_LANES`] by name. Also how many
 /// were left out.
-fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
+pub(crate) fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
     let mut names: Vec<String> = scope.to_vec();
     names.sort();
     names.dedup();
@@ -1256,6 +1277,18 @@ fn with_unlisted(mut merged: KindSnapshot, unlisted: usize) -> KindSnapshot {
         Arc::make_mut(limit).unlisted = unlisted;
     }
     merged
+}
+
+/// The lanes' live objects summed, and whether any lane held an object since it started: a lane
+/// whose only object came and went before the merger read it still makes the kind used. Every
+/// lane reads a namespace of the current scope, so its history belongs to that scope.
+fn lanes_count(lanes: &BTreeMap<String, Lane>) -> (usize, bool) {
+    lanes
+        .values()
+        .fold((0, false), |(objects, ever_had), lane| {
+            let count = lane.hub.object_count();
+            (objects + count.objects, ever_had || count.ever_had)
+        })
 }
 
 /// The lanes' latest snapshots as one list, in namespace order (lanes are keyed by namespace and
@@ -1333,16 +1366,22 @@ fn merge_lanes(
     let mut rows = Vec::new();
     let mut format = ListFormat::default();
     let mut lagging = false;
-    if let Some(columns) = &columns {
-        for s in &snaps {
-            if Arc::ptr_eq(&s.columns, columns) || *s.columns == **columns {
-                rows.extend(s.rows.iter().cloned());
-                format = s.format;
-            } else if !s.rows.is_empty() {
-                lagging = true;
+    let merged: Vec<bool> = open
+        .iter()
+        .map(|v| match (&v.snap, &columns) {
+            (Some(s), Some(columns)) => {
+                let fits = Arc::ptr_eq(&s.columns, columns) || *s.columns == **columns;
+                if fits {
+                    rows.extend(s.rows.iter().cloned());
+                    format = s.format;
+                } else if !s.rows.is_empty() {
+                    lagging = true;
+                }
+                fits && v.state.is_current()
             }
-        }
-    }
+            _ => false,
+        })
+        .collect();
     let state = if open.is_empty() {
         SyncState::Failed {
             error: match denied.first() {
@@ -1398,6 +1437,7 @@ fn merge_lanes(
             denied: denied.iter().map(|v| v.ns.clone()).collect(),
             reason: reason.to_owned(),
             revisions: open.iter().map(|v| v.revision).collect(),
+            current: merged,
             unlisted: 0,
         })),
         ..Default::default()
@@ -1533,6 +1573,7 @@ mod tests {
                         namespace: Some(ns.into()),
                         resource_version: "1".into(),
                         generation: None,
+                        controller_owner: None,
                         created: None,
                         labels: Box::new([]),
                         cells: Box::new([crate::table::Cell::Name]),
@@ -1551,6 +1592,36 @@ mod tests {
             hub: Arc::new(hub),
             rx,
         }
+    }
+
+    // A lane whose only object was added and deleted before the merger read it still reports
+    // that the kind was used.
+    #[tokio::test]
+    async fn lanes_count_keeps_an_object_that_came_and_went() {
+        let cols = columns();
+        let mut lanes = BTreeMap::new();
+        lanes.insert("a".to_owned(), lane(SyncState::Synced, &[], &cols, "a"));
+        lanes.insert("b".to_owned(), lane(SyncState::Synced, &[], &cols, "b"));
+        assert_eq!(lanes_count(&lanes), (0, false));
+        let a = lanes["a"].hub.clone();
+        a.set_objects(1, 1);
+        a.set_objects(1, 0);
+        assert_eq!(lanes_count(&lanes), (0, true));
+        lanes["b"].hub.set_objects(1, 2);
+        assert_eq!(lanes_count(&lanes), (2, true));
+
+        let parent = super::super::hub::Hub::new("c".into(), KindId::pods());
+        let epoch = parent.take_over(KindSnapshot::empty(
+            "c".into(),
+            KindId::pods(),
+            SyncState::Loading,
+        ));
+        lanes.remove("b");
+        let limit = ["a".to_owned()];
+        let (objects, ever_had) = lanes_count(&lanes);
+        parent.set_listed(epoch, Some(&limit), objects, ever_had);
+        let count = parent.object_count();
+        assert_eq!((count.objects, count.ever_had), (0, true));
     }
 
     fn columns() -> Arc<[Column]> {
@@ -1632,6 +1703,34 @@ mod tests {
             merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None).state,
             SyncState::Loading
         );
+    }
+
+    // A lane that is reconnecting, or whose rows were left out for other columns, keeps its
+    // revision but is not certified as current.
+    #[tokio::test]
+    async fn only_current_lanes_with_their_rows_merged_in_are_certified() {
+        let cols = columns();
+        let other: Arc<[Column]> = Arc::new([Column {
+            name: "Other".into(),
+            ..columns()[0].clone()
+        }]);
+        let mut lanes = BTreeMap::new();
+        lanes.insert("a".to_owned(), lane(SyncState::Synced, &["x"], &cols, "a"));
+        lanes.insert(
+            "b".to_owned(),
+            lane(SyncState::Reconnecting { error: None }, &["y"], &cols, "b"),
+        );
+        lanes.insert("c".to_owned(), lane(SyncState::Synced, &["z"], &other, "c"));
+        let merged = merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None);
+        let limit = merged.limited_to.unwrap();
+        assert_eq!(limit.listed, ["a", "b", "c"]);
+        assert!(limit.is_current("a"));
+        assert!(!limit.is_current("b"), "reconnecting");
+        assert!(
+            !limit.is_current("c"),
+            "rows left out for different columns"
+        );
+        assert!(!limit.is_current("d"), "not listed");
     }
 
     // covers UP-27: a namespace's rows from before an outage stay until its own lane answers.

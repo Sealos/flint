@@ -19,7 +19,7 @@ use crate::credential::{CredentialSource, WriteCredential};
 use crate::discovery::ClusterDiscovery;
 use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
-    Event, ReadPin, Request, SlotBinding,
+    Event, PinnedReadError, ReadPin, Request, SlotBinding,
 };
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
@@ -133,6 +133,7 @@ pub(crate) struct Cluster {
     warm: Option<keep_watching_lists::WarmLists>,
     /// The telemetry feed on this slot's connection ([`ClusterManager::sync_telemetry`]).
     telemetry: Option<telemetry::SlotFeed>,
+    namespace_requests: crate::namespace_request_watch::RequestWatch,
     /// Follows the CRD list while the cluster is active.
     crd_task: Option<JoinHandle<()>>,
     /// Follows the namespace list while the cluster is active, for namespace-limited lists.
@@ -198,6 +199,7 @@ impl Cluster {
             watches,
             warm: None,
             telemetry: None,
+            namespace_requests: Default::default(),
             crd_task: None,
             namespaces_task: None,
             namespace_filter: Vec::new(),
@@ -207,6 +209,7 @@ impl Cluster {
 
     /// Ends the slot's connection and its permission to run a credential command.
     fn clear_connection(&mut self) {
+        self.namespace_requests.stop();
         self.telemetry = None;
         if self.warm.is_none() {
             self.watches.set_source(None);
@@ -361,6 +364,7 @@ enum Internal {
     /// Write settings, then say how ([`crate::CoreHandle::write_settings`]).
     WriteSettings {
         writes: Vec<settings::SettingsWrite>,
+        revoked: HashMap<ClusterId, u64>,
         reply: tokio::sync::oneshot::Sender<Result<Arc<Settings>, String>>,
     },
     Connected {
@@ -738,8 +742,13 @@ impl ClusterManager {
         self.reload_activity().await;
         self.reload_kubeconfig().await;
         self.sync_keep_watching();
+        let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         loop {
             tokio::select! {
+                Ok(()) = sign_in_waits.changed() => {
+                    let waits = sign_in_waits.borrow_and_update().clone();
+                    self.emit(Event::SignInWaits(Arc::new(waits)));
+                }
                 command = commands.recv() => match command {
                     Ok(command) => self.handle_command(command).await,
                     // Every CoreHandle is gone.
@@ -752,6 +761,7 @@ impl ClusterManager {
             self.sync_forwards();
             self.sync_selected_retry();
             self.sync_telemetry();
+            self.sync_namespace_requests();
             self.sync_proxy_report();
         }
     }
@@ -775,6 +785,7 @@ impl ClusterManager {
                 cluster,
                 generation,
             } => self.cancel_connection(&cluster, generation),
+            Command::CancelSignIn(cluster) => self.cancel_sign_in(&cluster),
             Command::DisconnectCluster(cluster) => self.disconnect_cluster(cluster).await,
             Command::SetRunningSet(ids) => self.set_running_set(ids),
             Command::SetKeepWatching {
@@ -783,6 +794,9 @@ impl ClusterManager {
             } => self.set_keep_watching(cluster, definition).await,
             Command::ApproveKeepWatching(approval) => self.approve_keep_watching(approval).await,
             Command::RevokeBackgroundSignIn(cluster) => self.revoke_background_sign_in(&cluster),
+            Command::SetSessionKeepWatching { cluster, choice } => {
+                self.set_session_keep_watching(cluster, choice);
+            }
             Command::SetAiExposed {
                 cluster,
                 server,
@@ -893,18 +907,36 @@ impl ClusterManager {
             Request::OfferKeepWatching {
                 cluster,
                 shown,
+                origin,
+                revocations,
+                saved,
                 reply,
             } => {
-                let _ = reply.send(self.offer_keep_watching(&cluster, shown));
+                let offer =
+                    self.offer_keep_watching_at(&cluster, shown, (origin, saved), revocations);
+                let _ = reply.send(offer);
+            }
+            Request::OfferSettingsSignIn {
+                cluster,
+                shown,
+                reply,
+            } => {
+                let _ = reply.send(self.offer_settings_sign_in(&cluster, shown));
             }
             // Requests are handled without waiting: the reload runs as an internal message.
             Request::ReloadKubeconfig { reply } => {
                 let _ = self.internal_tx.send(Internal::ReloadKubeconfig { reply });
             }
-            Request::WriteSettings { writes, reply } => {
-                let _ = self
-                    .internal_tx
-                    .send(Internal::WriteSettings { writes, reply });
+            Request::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
+                let _ = self.internal_tx.send(Internal::WriteSettings {
+                    writes,
+                    revoked,
+                    reply,
+                });
             }
             Request::ApplyProxy {
                 setting,
@@ -948,6 +980,12 @@ impl ClusterManager {
                     self.release_hub_if_unwatched(&cluster, &kind);
                 }
             }
+            Request::OpenNamespaceRequests { cluster, reply } => {
+                let updates = self
+                    .cluster(&cluster)
+                    .map(|slot| slot.namespace_requests.subscribe());
+                let _ = reply.send(updates);
+            }
             Request::OpenOverviewOn {
                 id,
                 cluster,
@@ -977,6 +1015,7 @@ impl ClusterManager {
                 snapshots,
                 paused,
                 budget,
+                retries,
             } => {
                 let internal = self.internal_tx.clone();
                 let context = cluster.clone();
@@ -1019,6 +1058,7 @@ impl ClusterManager {
                     Arc::new(KubeLogSource::new(lookup.clone())),
                     Arc::new(KubePodSource::new(lookup)),
                     self.route_changes.subscribe(),
+                    retries,
                 );
                 let sessions = &self.log_sessions;
                 let stop = self
@@ -1216,6 +1256,24 @@ impl ClusterManager {
                         }
                     }
                 });
+            }
+            Request::PinnedClient {
+                cluster,
+                pin,
+                reply,
+            } => {
+                let result = if self.cluster(&cluster).is_none()
+                    || self.read_pin_changed(&cluster, &pin).is_some()
+                {
+                    Err(PinnedReadError::Changed)
+                } else if self.paused(&cluster) {
+                    Err(PinnedReadError::Paused)
+                } else {
+                    self.client(&cluster).ok_or_else(|| {
+                        PinnedReadError::Failed(format!("\"{cluster}\" is not connected"))
+                    })
+                };
+                let _ = reply.send(result);
             }
             Request::FetchPinnedObject {
                 cluster,
@@ -1666,13 +1724,30 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Internal::ProxyReportDue { change } => self.proxy_report_due(change),
-            Internal::WriteSettings { writes, reply } => {
+            Internal::WriteSettings {
+                writes,
+                revoked,
+                reply,
+            } => {
                 let unprotect = writes.iter().any(|write| {
                     matches!(
                         write,
                         settings::SettingsWrite::ProtectLocalClusters { on: false, .. }
                     )
                 });
+                // Keep watching turned on is checked as the overview's toggle checks it, and the
+                // consent a row's switch gave is checked again against what runs now.
+                let consents = match self.check_keep_watching_writes(&writes, &revoked).await {
+                    Ok(consents) => consents,
+                    Err(why) => {
+                        // What it turned off stays off, its grant already ended by the handle.
+                        self.refused_keep_watching(&writes);
+                        let _ = reply.send(Err(why));
+                        return;
+                    }
+                };
+                self.writing_keep_watching(&writes);
+                let kept = writes.clone();
                 // One save for all of them: never some written without the others, and the
                 // settings applied once, so no in-between state takes effect.
                 let result = self
@@ -1680,6 +1755,7 @@ impl ClusterManager {
                         settings::SettingsWrite::write_all(dir, &writes)
                     })
                     .await;
+                self.wrote_keep_watching(&kept, consents, result.is_ok());
                 // Turning protection off refused, perhaps over a file changed since it was
                 // confirmed: read it now, so the confirmation asked again is over the file as is.
                 if unprotect && result.is_err() {
@@ -2826,11 +2902,18 @@ impl ClusterManager {
         }
         self.apply_member(&id, MemberEvent::Activated, Instant::now());
         // A member signed in once from the set view connects anew as the selected cluster: the
-        // click covered one start in the background, and nothing more.
-        if self
-            .cluster(&id)
-            .is_some_and(|slot| slot.access.signed_in_once_access())
-        {
+        // click covered one start in the background, and nothing more. So does a member whose
+        // background attempt under its consent has not started its program yet: the selected
+        // cluster's sign-in goes ahead of queued background runs, with the foreground deadline.
+        let runs_a_command = self.definition_runs_a_command(&id);
+        if self.cluster(&id).is_some_and(|slot| {
+            slot.access.signed_in_once_access()
+                || (runs_a_command
+                    && slot.access.unattended()
+                    && matches!(slot.state, ConnectionState::Connecting)
+                    // Decided with its start: either it started and goes on, or it never will.
+                    && slot.access.withdraw())
+        }) {
             self.reconnect_selected(&id);
         }
         self.ensure_connected(&id);
@@ -2936,7 +3019,13 @@ impl ClusterManager {
         let access = match (once, consent) {
             (Some(once), _) => once,
             (None, Some(consent)) => self.member_access(id, attempt, consent),
-            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role),
+            // The selected cluster's program may prompt: it waits for the app's sign-in slot, and
+            // then the files must still define the plugin this attempt started on.
+            (None, None) => CredentialAccess::new(Arc::new(ForegroundOnly), role).prompting(
+                self.kept_grants().runs().queue().clone(),
+                id.to_owned(),
+                self.selected_launch_check(id),
+            ),
         };
         // A kept connection's program and one signed in once from the set view get no input.
         let no_prompt = access.takes_no_input().then(|| {
@@ -8143,6 +8232,7 @@ users:
                 namespace: Some("default".into()),
                 resource_version: "1".into(),
                 generation: None,
+                controller_owner: None,
                 created: None,
                 labels: Box::new([]),
                 cells: Vec::new().into(),
@@ -9167,6 +9257,7 @@ users:
             snapshots,
             paused,
             budget: crate::logs::Budgeted::new(manager.log_budget(), 1),
+            retries: tokio::sync::mpsc::unbounded_channel().1,
         };
         if taken_late {
             rewrite_file(&mut manager, &path, &first).await;
@@ -9210,10 +9301,10 @@ users:
         std::fs::write(&path, yaml).unwrap();
         let (events, _rx) = crate::events::channel();
         let config = CoreConfig {
-            config_dir: PathBuf::from("/nonexistent"),
+            config_dir: plugin.dir.path().join("config"),
             settings: Settings::default(),
             settings_error: None,
-            kubeconfig_base: Vec::new(),
+            kubeconfig_base: vec![path.clone()],
             home: None,
             watch_files: false,
             watch_timing: Default::default(),
@@ -9221,10 +9312,13 @@ users:
         let hubs = HubRegistry::default();
         let mut manager =
             ClusterManager::new(config, events, hubs.clone(), SessionUnlocks::default());
+        // The selected cluster's launch check reads the files it was loaded from.
+        manager.kubeconfig_paths = vec![path.clone()];
         let loaded = kubeconfig::load(&[path]);
+        // Its definition as loaded, which the launch check compares the files with.
         let slot = Cluster::new(
             loaded.contexts[0].clone(),
-            None,
+            cluster::context_fingerprint(&loaded.merged, "dev"),
             &hubs,
             &manager.engine_config,
         );

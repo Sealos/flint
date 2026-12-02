@@ -1,5 +1,6 @@
-//! The resource actions of a selected row (UP-53, UP-54, UP-134): delete, scale, rollout
-//! restart, cordon, uncordon, drain, and an autoscaler's pause, hold and resume.
+//! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135, UP-140): delete, scale,
+//! rollout restart, cordon, uncordon, drain, an autoscaler's pause, hold and resume, and a
+//! Karpenter node's protection from disruption.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
 //! has the core review it ([`CoreHandle::review_write`](flint_core::CoreHandle::review_write)),
@@ -17,8 +18,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use flint_core::KindId;
 use flint_core::action_kinds;
-use flint_core::autoscaler_hold::{self, HoldAction, HoldChange, HoldState};
+use flint_core::autoscaler_hold::{
+    self, HPA_HELD, HoldAction, HoldChange, HoldState, ReplicaRange,
+};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
+use flint_core::karpenter_protect::{self, ProtectChange};
 use flint_core::redact::first_line;
 use flint_core::write::{
     BlockedReason, DrainProgress, DrainReport, PodName, ResourceChange, WriteAction, WriteError,
@@ -37,8 +41,8 @@ use super::detail::{DetailView, Opening, Subject, protected_reason, refused};
 use super::notice::{notice, notice_with};
 use super::registry::{
     self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
-    PauseAutoscaler, RestartObject, ResumeAutoscaler, ScaleObject, ShowDrainReport,
-    ToggleDrainOption, UncordonNode,
+    PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ScaleObject, ShowDrainReport,
+    ToggleDrainOption, UncordonNode, UnprotectNode,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -79,6 +83,9 @@ pub(in crate::ui) enum ResourceAction {
     Pause,
     HoldReplicas,
     Resume,
+    /// A Karpenter node's ([`karpenter_protect`]).
+    Protect,
+    Unprotect,
 }
 
 impl ResourceAction {
@@ -103,6 +110,8 @@ impl ResourceAction {
             ResourceAction::Pause => "Pause…",
             ResourceAction::HoldReplicas => "Hold Replicas…",
             ResourceAction::Resume => "Resume…",
+            ResourceAction::Protect => "Protect from Disruption…",
+            ResourceAction::Unprotect => "Allow Disruption…",
         }
     }
 
@@ -118,6 +127,8 @@ impl ResourceAction {
             ResourceAction::Pause => Box::new(PauseAutoscaler),
             ResourceAction::HoldReplicas => Box::new(HoldReplicas),
             ResourceAction::Resume => Box::new(ResumeAutoscaler),
+            ResourceAction::Protect => Box::new(ProtectNode),
+            ResourceAction::Unprotect => Box::new(UnprotectNode),
         }
     }
 
@@ -134,6 +145,8 @@ impl ResourceAction {
             (any.is::<PauseAutoscaler>(), ResourceAction::Pause),
             (any.is::<HoldReplicas>(), ResourceAction::HoldReplicas),
             (any.is::<ResumeAutoscaler>(), ResourceAction::Resume),
+            (any.is::<ProtectNode>(), ResourceAction::Protect),
+            (any.is::<UnprotectNode>(), ResourceAction::Unprotect),
         ]
         .into_iter()
         .find_map(|(is, resource)| is.then_some(resource))
@@ -151,6 +164,8 @@ impl ResourceAction {
             ResourceAction::Pause => "paused",
             ResourceAction::HoldReplicas => "held",
             ResourceAction::Resume => "resumed",
+            ResourceAction::Protect => "protected",
+            ResourceAction::Unprotect => "unprotected",
         }
     }
 
@@ -166,6 +181,8 @@ impl ResourceAction {
             ResourceAction::Pause => "Can't pause it",
             ResourceAction::HoldReplicas => "Can't hold it",
             ResourceAction::Resume => "Can't resume it",
+            ResourceAction::Protect => "Can't protect the node",
+            ResourceAction::Unprotect => "Can't unprotect the node",
         }
     }
 }
@@ -301,12 +318,15 @@ pub(in crate::ui) fn kind_has_actions(kind: &KindId, scalable: bool, deletable: 
 }
 
 /// The actions a row of `kind` offers, in menu order, the destructive one last. A node offers
-/// Uncordon when `cordoned`, else Cordon (also while that is not known yet, disabled).
+/// Uncordon when `cordoned`, else Cordon (also while that is not known yet, disabled); and on a
+/// cluster serving Karpenter, a node it manages offers Allow Disruption when `protected`, else
+/// Protect from Disruption (`None`: neither, as for a node not loaded yet).
 pub(in crate::ui) fn offered_for(
     kind: &KindId,
     scalable: bool,
     deletable: bool,
     cordoned: Option<bool>,
+    protected: Option<bool>,
 ) -> Vec<ResourceAction> {
     let mut actions = Vec::new();
     if scalable {
@@ -324,6 +344,13 @@ pub(in crate::ui) fn offered_for(
             ResourceAction::Cordon
         });
         actions.push(ResourceAction::Drain);
+        actions.extend(protected.map(|protected| {
+            if protected {
+                ResourceAction::Unprotect
+            } else {
+                ResourceAction::Protect
+            }
+        }));
     }
     if deletable {
         actions.push(ResourceAction::Delete);
@@ -338,10 +365,14 @@ pub(in crate::ui) fn offered(ws: &Workspace, detail: &DetailView, cx: &App) -> V
     let scalable = ws
         .kind_scale_paths(&object.cluster, &object.kind, cx)
         .is_some();
-    let cordoned = (object.kind.as_str() == "nodes")
-        .then(|| detail.node_cordoned().ok())
-        .flatten();
-    offered_for(&object.kind, scalable, deletable, cordoned)
+    let is_node = object.kind.as_str() == "nodes";
+    let cordoned = is_node.then(|| detail.node_cordoned().ok()).flatten();
+    // Only on a cluster serving Karpenter, and a node it manages, once loaded.
+    let protected = (is_node && ws.karpenter_served(&object.cluster, cx))
+        .then(|| detail.node_protection().ok())
+        .flatten()
+        .and_then(karpenter_protect::Protection::is_protected);
+    offered_for(&object.kind, scalable, deletable, cordoned, protected)
 }
 
 /// Whether `action` can run on the selected row now, and why not: what the menu shows, the
@@ -438,6 +469,24 @@ fn pause_refusal(action: ResourceAction, detail: &DetailView) -> Option<String> 
     }
 }
 
+/// Why a node does not offer Protect from Disruption or Allow Disruption: it is not a node, it is
+/// not loaded yet, Karpenter does not manage it or its cluster does not serve Karpenter, or
+/// ([`karpenter_protect::refused`]) the change would do nothing.
+fn protect_not_offered(action: ResourceAction, detail: &DetailView) -> String {
+    let name = &detail.object().name;
+    let change = match action {
+        ResourceAction::Unprotect => ProtectChange::Unprotect,
+        _ => ProtectChange::Protect,
+    };
+    match detail.node_protection() {
+        Err(why) => why,
+        Ok(state) => match karpenter_protect::refused(change, state) {
+            Some(why) => format!("{name} {why}"),
+            None => format!("{name}'s cluster does not serve Karpenter"),
+        },
+    }
+}
+
 /// Why the row does not offer `action`.
 fn not_offered(action: ResourceAction, detail: &DetailView) -> String {
     let name = &detail.object().name;
@@ -445,6 +494,9 @@ fn not_offered(action: ResourceAction, detail: &DetailView) -> String {
         (ResourceAction::Cordon, Ok(true)) => format!("{name} is cordoned already"),
         (ResourceAction::Uncordon, Ok(false)) => format!("{name} is not cordoned"),
         (ResourceAction::Uncordon, Err(why)) => why,
+        (ResourceAction::Protect | ResourceAction::Unprotect, _) => {
+            protect_not_offered(action, detail)
+        }
         _ => format!("{} does not apply to this kind", action.label()),
     }
 }
@@ -518,6 +570,8 @@ pub(in crate::ui) fn request(
         ResourceAction::HoldReplicas => return open_hold(ws, core, target, guard, window, cx),
         ResourceAction::Pause => WriteProposal::Autoscaler(HoldChange::Pause),
         ResourceAction::Resume => WriteProposal::Autoscaler(HoldChange::Resume),
+        ResourceAction::Protect => WriteProposal::Disruption(ProtectChange::Protect),
+        ResourceAction::Unprotect => WriteProposal::Disruption(ProtectChange::Unprotect),
         ResourceAction::Delete => WriteProposal::Delete,
         ResourceAction::RolloutRestart => WriteProposal::RolloutRestart,
         ResourceAction::Cordon => WriteProposal::Cordon,
@@ -1158,16 +1212,76 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             "marked by a pause annotation that does not say for certain whether KEDA pauses it"
                 .to_owned()
         }
+        HoldState::Range { now, saved: None } => {
+            format!("scaling from {}", range_text(now))
+        }
+        HoldState::Range {
+            now,
+            saved: Some(saved),
+        } if saved.restores(now) => format!(
+            "held at {} replicas; Resume restores {}",
+            saved.held,
+            range_text(saved.range)
+        ),
+        HoldState::Range {
+            now,
+            saved: Some(saved),
+        } => format!(
+            "held at {} replicas, but its range was changed to {} during the hold; the range \
+             before the hold was {}",
+            saved.held,
+            range_text(now),
+            range_text(saved.range)
+        ),
+        HoldState::UnreadableRange => format!(
+            "marked by a saved hold or a replica range that can't be read for certain \
+             ({HPA_HELD})"
+        ),
+        HoldState::ScaledByKeda => "run by a KEDA ScaledObject".to_owned(),
+    }
+}
+
+/// An HPA's range in a dialog: "2 to 10 replicas", "3 to 3 replicas".
+pub(in crate::ui) fn range_text(range: ReplicaRange) -> String {
+    format!("{} to {} replicas", range.min, range.max)
+}
+
+/// What a Hold does, for its count dialog, from the state it starts from.
+fn hold_does(state: Option<HoldState>) -> &'static str {
+    match state {
+        Some(HoldState::Range {
+            now,
+            saved: Some(saved),
+        }) if !saved.restores(now) => {
+            "Its range changed during the hold, so Resume would now only remove the saved hold. \
+             Holding again sets its minimum and maximum replicas to this count, and Resume then \
+             restores the range saved by the first hold."
+        }
+        Some(HoldState::Range { saved: Some(_), .. }) => {
+            "Sets its minimum and maximum replicas to this count; Resume still restores the \
+             range saved by the first hold."
+        }
+        Some(HoldState::Range { saved: None, .. }) => {
+            "Sets its minimum and maximum replicas to this count and saves the range it has \
+             now, which Resume restores."
+        }
+        Some(
+            HoldState::Scaling | HoldState::Paused | HoldState::Held(_) | HoldState::Unreadable,
+        ) => "KEDA scales its workload to this many replicas and stops scaling it until Resume.",
+        // Refused before the dialog opens; said plainly if it opens anyway.
+        Some(HoldState::UnreadableRange | HoldState::ScaledByKeda) | None => {
+            "The next step reviews whether it can be held."
+        }
     }
 }
 
 fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
     let now = state.map_or("not known yet".to_owned(), hold_state_text);
+    let does = hold_does(state);
     DialogText {
         title: format!("Hold {}", pre_review_title_name(target)),
         text: format!(
-            "Now: {now}. KEDA scales its workload to this many replicas and stops scaling it \
-             until Resume. The next step shows the change to confirm.\n\n{}",
+            "Now: {now}. {does} The next step shows the change to confirm.\n\n{}",
             object_lines(target)
         ),
         ok: "Continue".into(),
@@ -1191,6 +1305,7 @@ fn open_hold(
         .and_then(|detail| detail.read(cx).hold_state().ok().flatten());
     let held = match state {
         Some(HoldState::Held(n)) => n.to_string(),
+        Some(HoldState::Range { now, .. }) => now.fixed().map_or(String::new(), |n| n.to_string()),
         _ => String::new(),
     };
     let input = cx.new(|cx| {
@@ -1607,16 +1722,53 @@ mod tests {
         ] {
             let scalable = flint_core::action_kinds::scales_built_in(&kind);
             assert_eq!(
-                offered_for(&kind, scalable, deletable, cordoned),
+                offered_for(&kind, scalable, deletable, cordoned, None),
                 wanted,
                 "{kind}"
             );
         }
         // A custom resource has Scale where its cluster read the paths of its definition.
         assert_eq!(
-            offered_for(&KindId::new("example.com", "widgets"), true, true, None),
+            offered_for(
+                &KindId::new("example.com", "widgets"),
+                true,
+                true,
+                None,
+                None
+            ),
             [A::Scale, A::Delete]
         );
+    }
+
+    // covers UP-140: a node Karpenter manages, on a cluster serving it, offers Protect from
+    // Disruption, or Allow Disruption once protected, after Drain; any other node neither.
+    #[test]
+    fn a_karpenter_node_offers_protect_or_allow_disruption() {
+        let nodes = KindId::new("", "nodes");
+        assert_eq!(
+            offered_for(&nodes, false, true, Some(false), Some(false)),
+            [A::Cordon, A::Drain, A::Protect, A::Delete]
+        );
+        assert_eq!(
+            offered_for(&nodes, false, false, Some(true), Some(true)),
+            [A::Uncordon, A::Drain, A::Unprotect]
+        );
+        assert_eq!(
+            offered_for(&nodes, false, false, Some(false), None),
+            [A::Cordon, A::Drain]
+        );
+        let pods = KindId::pods();
+        assert_eq!(
+            offered_for(&pods, false, true, None, Some(false)),
+            [A::Delete]
+        );
+        assert_eq!(
+            [A::Protect, A::Unprotect].map(A::label),
+            ["Protect from Disruption…", "Allow Disruption…"]
+        );
+        for action in [A::Protect, A::Unprotect] {
+            assert_eq!(A::of(&*action.boxed()), Some(action));
+        }
     }
 
     // covers UP-134: a KEDA ScaledObject offers Pause, Hold Replicas and Resume, and has row
@@ -1625,7 +1777,7 @@ mod tests {
     fn a_scaled_object_offers_pause_hold_and_resume() {
         let scaled = KindId::new("keda.sh", "scaledobjects");
         assert_eq!(
-            offered_for(&scaled, false, true, None),
+            offered_for(&scaled, false, true, None, None),
             [A::Pause, A::HoldReplicas, A::Resume, A::Delete]
         );
         assert!(super::kind_has_actions(&scaled, false, false));
@@ -1633,19 +1785,63 @@ mod tests {
             [A::Pause, A::HoldReplicas, A::Resume].map(A::label),
             ["Pause…", "Hold Replicas…", "Resume…"]
         );
-        for other in [
-            KindId::new("keda.sh", "scaledjobs"),
-            KindId::new("autoscaling", "horizontalpodautoscalers"),
-        ] {
-            assert_eq!(
-                offered_for(&other, false, true, None),
-                [A::Delete],
-                "{other}"
-            );
-        }
+        let jobs = KindId::new("keda.sh", "scaledjobs");
+        assert_eq!(offered_for(&jobs, false, true, None, None), [A::Delete]);
         for action in [A::Pause, A::HoldReplicas, A::Resume] {
             assert_eq!(A::of(&*action.boxed()), Some(action));
         }
+    }
+
+    // covers UP-135: an HPA offers Hold Replicas and Resume, and no Pause; its state reads with
+    // its range, and a resume over a range changed during the hold says both.
+    #[test]
+    fn an_hpa_offers_hold_and_resume() {
+        use flint_core::autoscaler_hold::{HoldState, ReplicaRange, SavedHold};
+
+        use super::hold_state_text;
+        let hpas = KindId::new("autoscaling", "horizontalpodautoscalers");
+        assert_eq!(
+            offered_for(&hpas, false, true, None, None),
+            [A::HoldReplicas, A::Resume, A::Delete]
+        );
+        assert!(super::kind_has_actions(&hpas, false, false));
+        let range = |min, max| ReplicaRange { min, max };
+        let saved = Some(SavedHold {
+            range: range(2, 10),
+            held: 3,
+        });
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(2, 10),
+                saved: None
+            }),
+            "scaling from 2 to 10 replicas"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(3, 3),
+                saved
+            }),
+            "held at 3 replicas; Resume restores 2 to 10 replicas"
+        );
+        let changed = HoldState::Range {
+            now: range(1, 4),
+            saved,
+        };
+        assert_eq!(
+            hold_state_text(changed),
+            "held at 3 replicas, but its range was changed to 1 to 4 replicas during the hold; \
+             the range before the hold was 2 to 10 replicas"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::ScaledByKeda),
+            "run by a KEDA ScaledObject"
+        );
+        // A Hold over a range changed during the hold says Resume would only remove the saved
+        // hold now, and that holding again makes it restore the first saved range.
+        let does = super::hold_does(Some(changed));
+        assert!(does.contains("Resume would now only remove"), "{does}");
+        assert!(super::hold_does(Some(HoldState::Scaling)).starts_with("KEDA scales"));
     }
 
     // covers UP-53: the replica count is a non-negative whole number the API can hold.

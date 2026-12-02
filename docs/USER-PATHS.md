@@ -74,8 +74,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: cluster, ui (`FLINT_CLUSTER=kind-flint-dev`, `ui/workspace_home_tests.rs`).
 
 ### UP-04 Connection fails
-- **Given** a context that points at an unreachable server, uses an exec plugin that is missing, or uses a plugin that
-  hangs.
+- **Given** a context that points at an unreachable server, uses an exec plugin that is missing, not executable or a
+  directory, or uses a plugin that hangs.
 - **When** I select it.
 - **Then** within the timeout I see an error stating the cause in plain words, and I can retry. Other clusters and the
   rest of the UI keep working. A plugin that hangs is killed at the timeout, with anything it started; retrying while
@@ -225,7 +225,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's nine kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -303,6 +303,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ---
 
+### UP-150 Controls take my mouse presses
+- **When** I press a row while the list is updating, a button or tab in the top bar, the top edge of a dock tab or the
+  edge of the navigation, or Cmd-click a cluster and press Open Together.
+- **Then** the thing I pressed acts: the row is the one I pressed even if it moved, a press on a control never drags
+  the window, and the edges of the resizable panes do not take presses meant for what is under them.
+- Tests: ui, e2e (real press and release events).
+
 ## M2: Logs and exec
 
 ### UP-40 Read pod logs
@@ -313,8 +320,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Jump to Newest Line) follows again; while it does not follow, the toolbar says "Not following" beside Jump. The tab
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
-  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server) with the
-  server's text under them; an unreachable node is told apart from an unreachable API server. Once a stream has
+  to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
+  reveals the full error with credentials hidden, and Copy error copies it. A permission refusal offers Copy error
+  instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
   stays one row in a narrow dock (the toggles and Save move into a "⋯" menu), and one notice line at a time shows
@@ -334,11 +342,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cmd-V (Ctrl-Shift-C and Ctrl-Shift-V on Linux) copy the mouse selection and paste. The wheel scrolls back through
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
-  in this pod." or "Flint couldn't sign in to the cluster.", then what the server said in full), and the output
-  stays readable and copyable until I close the tab; Restart shell (Cmd-R; Ctrl+Shift+R on Linux) starts a new shell
-  in a tab beside it. The tab and its toolbar name the cluster the shell runs on, and two clusters never read the
-  same. Pasting several lines into a shell that would run each one as it arrives asks first, and a huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why.
+  in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
+  hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
+  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
+  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
+  API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
@@ -352,10 +361,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
   and loses any unapplied YAML edit. Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. With many tabs, the tab I open or show stays in view, also when the window is resized, and the tab list
-  (Shift-Cmd-J, or the button at the strip's end) shows every tab with its cluster and status. Opening the same logs
-  or shell again shows its tab while it runs; once it ended or failed, a fresh tab opens beside it, and Reconnect
-  (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's output. An empty dock says
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
+  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
+  strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
+  Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
+  beside it, and Reconnect (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's
+  output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
+  palette as Toggle Tab Error Details) and in Copy error. An empty dock says
   how to open logs or a shell. Log tabs share one memory budget (`log_total_mib`): over it, the tabs I looked at least
   recently drop their oldest lines first, never the one shown, keep streaming, and say "Older lines dropped to save
   memory". An ended tab can give back all its lines, and then says "All lines dropped to save memory."
@@ -381,8 +394,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open logs for a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job (Logs on its row or in its detail
   pane, or Cmd-L), or for a label selector (Open Logs by Label Selector in the palette, which asks for the namespace
   and then the selector).
-- **Then** one tab, titled with the kind and name, shows the lines of every pod and container merged in arrival order, each prefixed with its pod (the
-  part of its name that tells it from the others, and its container when it has several) in a colour of its own; the
+- **Then** one tab, titled `Deployment/web` for a workload or `-l app=web` for a selector, shows the lines of every
+  matching pod and container, merged into one timeline by timestamp (the default) or grouped by pod (Grouped, key G, or
+  Group by Pod in the view menu), switched at once without reopening. Merged follows the newest line; Grouped follows
+  the end of the view; a line that lands above what I am reading does not move it. If a container was named, the title adds it as ` · app`.
+  Each line is prefixed with the part of the pod's name that tells it from the others, and its container when it
+  has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
   live, failed or over the limit. Search, severity, timestamps and selection work as for one pod.
@@ -505,7 +522,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ---
 
 ### UP-56 See only the kinds in use
-- **Status:** planned (#194, After 1.0), not built yet.
+- **Status:** built (#194).
 - **Given** watch mode All, and a cluster where Replication Controllers, most of the Network section and two CRD groups
   have no objects.
 - **When** I connect, wait for the lists to load, and look at the resource tree.
@@ -516,10 +533,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   under "N more" with the dimmed "cannot be listed" text and red dot, and hovering says why. No counts appear next to
   names. Cmd-P still finds every hidden kind, and opening one keeps it visible until I navigate away. The expanded
   rows are remembered per cluster.
-- Tests: unit (in-use state, folding), ui, e2e (fake API server).
+- Tests: unit (`kind_use`, `nav_fold`), ui (`nav_tests`), e2e (`kinds_in_use`, fake API server).
 
 ### UP-57 The tree follows the cluster without jumping
-- **Status:** planned (#194, After 1.0), not built yet.
+- **Status:** built (#194).
 - **When** I connect and the lists are still loading, then create the first Job in a cluster that had none, and later
   delete the last Gadget while the tree is open.
 - **Then** while a kind's first list is loading or failing (other than forbidden), it stays shown; it folds at most
@@ -527,10 +544,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Gadgets stays where it is until I connect again or switch back to the cluster. A kind I may list only in some
   namespaces is in use when the namespaces my filter names have an object of it. In a cluster set, a kind shows when
   any member has an object. With watch mode On view, the full tree shows as before, and no extra requests are made.
-- Tests: unit, ui, e2e (fake API server: slow first lists, reconnects, request log).
+- Tests: unit (`kind_use`, hub and engine counts), ui (`nav_tests`), e2e (`kinds_in_use`, fake API server: slow
+  first lists, reconnects, request log).
 
 ### UP-58 Read workload health at a glance
-- **Status:** planned (#196, After 1.0), not built yet.
+- **Status:** built (#196).
 - **When** I open Deployments, StatefulSets, DaemonSets, ReplicaSets or Replication Controllers.
 - **Then** one Ready column shows "ready/desired" with a dot: green when all are ready (also "4/3" during a surge),
   amber when some are not or when none are yet while it rolls out, red when none are and it is not rolling out, grey
@@ -540,17 +558,24 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says "paused"; a Deployment past its progress deadline turns red with the condition's message on hover. Wide adds
   the server's raw columns next to Ready. Jobs and CronJobs keep their own columns. An agent's `list_resources` still
   gets the server's columns.
-- Tests: unit (status rules per kind), mcp, ui, e2e (fake API server with full objects and a rollout, #129).
+- Tests: unit (`replicas_tests.rs`: status rules per kind, rollout, paused, stuck, surge, sort order; `table_replica_tests.rs`,
+  `view.rs`, `combined_tests.rs`), mcp (`e2e/mcp.rs::up_58_agents_get_the_servers_deployment_columns`), ui (the dot,
+  dimming, sort, Wide and cluster sets), e2e (fake API server with full objects and a rollout:
+  `core.rs::ready_follows_a_deployment_through_a_rollout`, `app/workload_ready.rs`).
 
 ### UP-59 Old ReplicaSet revisions stay out of the way
-- **Status:** planned (#197, After 1.0), not built yet.
+- **Status:** built (#197).
 - **Given** Deployments that have rolled out many times, one rollout still scaling its old ReplicaSet down, and one
   orphan ReplicaSet scaled to 0.
 - **When** I open Replica Sets.
 - **Then** the header says how many old revisions are hidden (for example "84 old revisions hidden") with a Show
-  toggle. Only ReplicaSets with pods wanted or still running, and the orphan, are listed. A text filter that matches an
-  old revision shows it dimmed. Show is remembered per cluster.
-- Tests: unit (owner and replica rules), ui.
+  toggle, also reachable by keyboard. An old revision is a ReplicaSet whose controller owner is an `apps` Deployment
+  (by its owner reference, never its name) with 0 desired and 0 current replicas. Only ReplicaSets with pods wanted or
+  still running, and the orphan, are listed. A text filter that matches an old revision shows it dimmed. Opening one
+  by name (switcher, link) shows just that row without changing the setting. Show is remembered per cluster in
+  `state.toml`. Cluster set lists do not hide revisions.
+- Tests: unit (owner, group and replica rules, header text, remembered preference, core row owner), ui (hide, search,
+  toggle, keyboard, named open, unapplied edit, focus).
 
 M3 used every number in the 5x block, so its later paths continue at UP-121.
 
@@ -603,7 +628,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs and KEDA ScaledObjects with a problem when there are any (UP-133, UP-136). Clicking a count opens the
+  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
+  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
   list filtered to exactly those objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
@@ -758,7 +784,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** I Cmd-click two to five clusters in the sidebar, open Pods, and sort by Status.
 - **Then** one list shows the pods of every selected cluster with a Cluster column (and each cluster's colour tag), the
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
-  detail from its own cluster.
+  detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
+  cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
 - Tests: unit (merging, union columns), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
@@ -798,8 +826,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs or KEDA ScaledObjects (or in a
-  combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
+  NodePools or NodeClaims (or in a combined list).
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -809,8 +837,17 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
   definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits.
-- Tests: e2e (`flint-e2e/tests/keep_watching.rs`).
+  lasts until the app quits. One sign-in that may open a browser runs at a time, ahead of background sign-ins
+  still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
+  cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
+  click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
+  that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
+  the wait runs nothing.
+- Tests: e2e (`flint-e2e/tests/keep_watching.rs`), core (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`,
+  `manager/keep_watching_tests.rs`, `manager/watched_sign_in_tests.rs`), ui
+  (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`,
+  `ui/workspace_sets_tests.rs::a_waiting_members_chip_names_the_sign_in_and_offers_cancel`,
+  `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
 - **Given** desktop notifications turned on (they are off by default and need `Flint.app`), for all clusters or one.
@@ -897,6 +934,12 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
   gets one combined screen with a cluster column.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
+- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
+  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
+  cover. No member is shown as healthy for want of data.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
@@ -953,10 +996,11 @@ Deferred until cluster sets are scheduled (#199).
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
   changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler was paused another way since its review, or any change between that read and the write,
-  is a conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says
-  so and writes nothing. A cluster that does not keep the annotations sent (a mutating webhook) shows a warning, not
-  "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
+  conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
+  and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting
+  one back) shows a warning, not "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
   action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
   Resume on one that is not paused or held.
 - **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
@@ -967,6 +1011,34 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
   `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/autoscaler_hold.rs`).
+
+### UP-135 Hold an HPA's replicas and resume it
+- **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
+- **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
+  object, after any GitOps warning, and says its range now. Hold sets `minReplicas` and `maxReplicas` to the count and
+  saves the range it had in the `flint.dev/held-replicas` annotation, in the same write; holding a held HPA again keeps
+  the range saved first. Resume's confirmation shows both the saved range and the current one. While the range is the
+  one the hold set, Resume restores the saved range and removes the annotation; if `minReplicas` or `maxReplicas`
+  changed during the hold, it keeps the current range and only removes the annotation. The server dry-runs the change
+  at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range,
+  saved hold or `scaleTargetRef` other than the reviewed one (a saved hold removed since included), or any change
+  between that read and the write, is a conflict that opens a new review, and nothing is overwritten or retried. A
+  cluster that does not keep the range or the saved hold as sent shows a warning, not "Held". The confirmation says the
+  target moves to the count when the autoscaler next acts, and that a target scaled to 0 stays at 0, as Kubernetes keeps
+  the autoscaler off then. A protected cluster, a kubeconfig that can't be read or a refused permission disables or
+  refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled on an HPA that is not
+  held. An HPA has no Pause.
+- **Saved hold.** The annotation is read strictly, as server data: exactly a minimum, a maximum and the held count, each
+  a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
+  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML. A
+  hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
+- **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
+  writes its range back, so hold the ScaledObject instead (UP-134).
+- A held HPA's minimum equals its maximum, so it is never reported as at its maximum (UP-133).
+- The actions are for one object on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/hpa_hold.rs`).
 
 ### UP-136 See KEDA ScaledObjects that cannot scale or sit at their maximum
 - **When** a KEDA ScaledObject on a watched cluster is not ready (`Ready` false: an invalid spec or missing target,
@@ -993,6 +1065,157 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems/keda_tests.rs`, `telemetry/problems.rs`, `telemetry/kept_discovery.rs`), ui
   (`dashboard_tests.rs`, `list_problems_tests.rs`, `alert_center_tests.rs`), e2e (`dashboard_counts.rs`,
   `telemetry.rs`).
+
+### UP-155 Use a terminal-style keymap
+- **When** I choose "Flint and terminal-style" under Settings > Keyboard and save.
+- **Then** the keys in [`KEYMAP.md`](./KEYMAP.md) work at once, with no restart: `j` and `k` move over rows and panes,
+  `g` and `Shift-G` jump to the first and last row, `/` filters, `:` opens the resource switcher, `?` the command
+  palette, `l` opens the selected object's logs, `p` its previous logs, `s` a shell, `d` the overview, `y` the YAML and
+  `Ctrl-D` starts a delete. The command palette lists each key beside the action. I can open logs, open a shell and ask
+  to delete a pod without the mouse.
+- The keys are off until chosen. They run the registered actions through their handlers and guards, so a write keeps its
+  review and confirmation: `Ctrl-D` opens the delete confirmation and deletes nothing until I confirm. No other write
+  has a key in this keymap. `s` is a write too, because a shell runs code in the pod: a protected cluster refuses it
+  until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
+- A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
+  run as commands.
+- The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
+- Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/app/keymap.rs`).
+
+### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
+- **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready
+  or its validation failed) or `NodeRegistrationHealthy` false (Karpenter found the nodes it launches keep failing to
+  launch or register) for over two minutes; or has reached one of its non-zero `spec.limits` with what it has
+  provisioned (`status.resources`) for longer than the shared at-limit wait (15 minutes by default, UP-133); or a
+  NodeClaim's node registered but has not finished initializing ten minutes later, or Karpenter matched several nodes
+  to it for over two minutes.
+- **Then** the cluster dashboard and the set cards show one **Karpenter problems** count for NodePools and NodeClaims
+  together, apart from the HPA and KEDA counts, hidden while it is zero; clicking it opens NodePools filtered to those
+  with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
+  NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
+  and the problem lists name them (a NodeClaim grouped under its NodePool). A desktop alert follows the usual rules:
+  one per NodePool, which stays one alert while it switches between unable to launch and at its limit, and one per
+  NodePool for all of its stuck NodeClaims, however many there are.
+- Left out on purpose, so that a NodeClaim being replaced as designed is never a problem: one not yet launched or
+  registered (Karpenter deletes it after five or fifteen minutes and launches another, and the NodePool's
+  `NodeRegistrationHealthy` reports the pattern once), one waiting on a node that is not ready (that node's own
+  problem says so) or being rebooted, and one drifted (`Drifted` true) or deleting (its pace is set by disruption
+  budgets, `do-not-disrupt` and PodDisruptionBudgets). A deleting NodePool, a limit of zero, a static NodePool
+  (`spec.replicas`) and an `Unknown` condition are never problems either. `NodeRegistrationHealthy` stays false on a
+  NodePool that has launched nothing since, so it counts only while one of the pool's NodeClaims was seen on its way
+  in during the last 30 minutes. The two minutes count from the oldest failing condition's transition, and a failure
+  counts as over only after two minutes without it. Unable to launch and at a limit are judged apart, and the one that
+  has lasted longer is the NodePool's problem.
+- A limit counts as reached when what is provisioned is equal to it or more: a NodePool whose room left is smaller
+  than the next node it would launch is not seen as at its limit. Karpenter records no time for reaching a limit, so
+  its wait counts from the first time Flint saw it there, and starts over after NodePools could not be read.
+- Flint asks discovery whether a cluster serves `karpenter.sh/v1` NodePools and NodeClaims before reading them, and
+  asks again every ten minutes where it does not: without Karpenter there is nothing to check, the count is a hidden
+  zero, and they are never listed. When Flint may not read either of them on a cluster that serves Karpenter, the
+  count says it cannot be checked and is never zero, and so do that kind's badge and Problems toggle. Behaviour on a
+  real Karpenter cluster is not yet verified there. Older installs that serve only `karpenter.sh/v1beta1` count as not
+  serving Karpenter: their count is a hidden zero, not a check.
+- Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
+  `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
+  `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
+
+### UP-138 Keep clusters watched from Settings
+- **When** I open Settings > Cluster overrides.
+- **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
+  cluster kept watched has a row. There is no global default: a cluster without a row is off. Changing it waits in
+  the draft with the other overrides and is saved with them; Revert drops it, and Reset leaves it as it is. A
+  context saved for a server it no longer points to shows Off until turned on again.
+- A cluster the overview's toggle could not turn on now (disconnected, an unreadable kubeconfig, no server) can't be
+  turned on here either, by click, keyboard or action; turning one off always can, and ends what runs under its
+  background sign-in at once, as the toggle does.
+- A Save that would keep more than 32 clusters watched is refused whole, with the same message as the toggle. A
+  cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
+  the kubeconfig files at once.
+- Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
+  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
+  entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
+  (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
+- Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
+  (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
+
+### UP-139 Keep a cluster watched for this session only
+- **When** I open the caret beside a cluster's Keep Watching button (its overview or its sidebar menu) and choose
+  **Keep Watching Just This Session** or **Stop Watching Just This Session**, or run the matching "… for This
+  Session" palette action.
+- **Then** keep watching turns on or off until Flint quits, without changing the saved choice (UP-123, UP-138). While
+  it is set it wins everywhere: the background feed, alerts, the home card and whether a port-forward survives a
+  switch away from the cluster. The sidebar badge and the home card or row add `· this session` (a cluster off for
+  the session alone, or on for it while a kubeconfig file defining it can't be read, reads `paused · this session`),
+  the overview shows it beside its button, and their tooltip says
+  what a restart goes back to. The button and the sidebar menu entry name what a click does to the saved choice:
+  **Keep Watching** saves it on, **Stop Watching** saves it off, whatever the session shows.
+- Changing the saved choice, from the button or Settings, leaves the session's choice. **Use Saved Setting** (in the
+  caret, and the palette's **Use Saved Keep Watching Setting…**) or a restart drops it. Use Saved Setting that would
+  bring back a saved on past the cap of 32, counted over what is watched now, is refused and the session's choice
+  stays. Saving on a cluster off for the session, from the button or Settings, does not count toward the cap: the
+  session's Off keeps it unwatched.
+- Clusters on for this session count toward the cap of 32. A cluster whose sign-in runs a command still runs nothing
+  until its background sign-in switch is turned on, and that consent lasts until Flint quits at most. Every Off ends
+  the cluster's sign-in at once, before anything queued: Stop Watching Just This Session, Use Saved Setting when the
+  saved choice is off, turning the saved choice off from the button or Settings (the session's choice still decides
+  whether it is watched, but its sign-in has to be turned on again, and its port-forwards go on), and the background
+  sign-in switch. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
+  click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
+  written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
+  which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of
+  32 also stops a running background watch past it, after a reload: past it a cluster reads not watched, its
+  port-forwards no longer survive a switch and no background sign-in runs for it, while its session choice stays
+  and resumes once a slot frees. Turning the saved choice off for a cluster the
+  session keeps on leaves a port-forward on its own connection until a switch away. A home row off for the session
+  over a saved on offers **Stop Watching**, which saves it off. A context pointed at another server or proxy
+  drops the choice. `flint mcp` sees only the saved choice, which is all that is written.
+- Tests: unit (`manager/keep_watching_session_tests.rs`, `ui/keep_watching.rs`, `ui/home.rs`), ui
+  (`ui/header_tests.rs`).
+
+### UP-140 Protect a node from Karpenter disruption
+- **When** I select a node Karpenter manages, on a cluster that serves Karpenter, and choose Protect from Disruption…
+  from its row menu, or Allow Disruption… on a protected one.
+- **Then** a confirmation names the cluster, server and node, after any GitOps warning, and says what protection does:
+  Karpenter stops consolidating the node and replacing it for drift, while expiry, interruption and deletion still
+  remove it. Protect sets `karpenter.sh/do-not-disrupt: "true"`; Allow Disruption removes it. Nothing else of the node
+  is written. The server dry-runs the change at review, so RBAC or a webhook refusing it shows before the
+  confirmation. The write is one merge patch bound to the node's uid and to the version read just before it: an
+  annotation other than the reviewed one (even two values that read alike), a node Karpenter no longer manages, or any
+  change between that read and the write, is a conflict that opens a new review, and nothing is overwritten or
+  retried. A cluster that does not keep the annotation as sent shows a warning, not "Protected". A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Already being replaced.** A node Karpenter has already chosen to disrupt carries its `karpenter.sh/disrupted`
+  NoSchedule taint. Protect is still offered, but its confirmation says first that Karpenter is already replacing the
+  node and that protecting it now may not stop that, and once written it shows a warning that the replacement may
+  still go ahead, not "Protected". This is read from the node the review reads; the NodeClaim is not read.
+- **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
+  and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
+  only for the value `"true"`: a node with another value offers Protect, which replaces it.
+- The actions are for one node on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/karpenter_protect.rs`).
+
+### UP-158 Give the list more room
+- **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or
+  View > Hide Navigation Pane), or maximize the dock (Cmd-Alt-J, or View > Maximize Dock; Ctrl instead of Cmd on
+  Linux).
+- **Then** the sidebar shrinks to a strip with one status dot per cluster: its tooltip is the row's (name, server,
+  state), a click selects the cluster, or chooses it while I am choosing clusters for a set (the dot is ringed when
+  chosen), and a settings error shows as a marker with the same message. The navigation pane takes no room, and a
+  "Show navigation" cue at the sidebar's foot brings it back. The list and detail get the freed width.
+- Collapsed panes cannot be resized; expanding restores the widths I had. Both choices are kept in `state.toml` and
+  restored at launch. The menu items read Show or Hide (Maximize or Restore) by state; the navigation one also works
+  with no cluster open.
+- A maximized dock fills the main column (not saved): opening a kind, an object, an overview or Home shows the main
+  area again, hiding the dock ends it, and a refusal or drain notice stays visible over it. The keys do nothing while
+  I type in a field, and on Linux a shell tab keeps Ctrl-Alt-B and Ctrl-Alt-J for its program.
+- The automation state reports `panes` (sidebar and navigation collapsed, dock maximized, main covered).
+- Tests: ui (`ui/workspace_tests.rs`, `ui/palette_tests.rs`), unit (`ui/registry.rs`, `workspace.rs` layout).
 
 ## M6: Install
 

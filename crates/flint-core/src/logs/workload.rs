@@ -3,13 +3,21 @@
 //! start, restart and go. Every stream writes into the session's one buffer, so the line limit
 //! and byte budget hold for the session as a whole.
 //!
-//! **Ordering.** Lines interleave in arrival order: each stream's lines stay in order, and
-//! lines of different streams are appended as they are read. There is no global sort by
-//! timestamp. A reorder window would delay every line by the window, and a line that arrives
-//! later than the window (a slow node, a reconnect that replays from `since_time`) would still
-//! land out of order, while line ids must be assigned once and never change. The initial tails of
-//! several pods therefore show as one block per stream. Timestamps are always requested, so
-//! each line still shows when it was written.
+//! **Ordering.** Every stream writes into the one buffer in arrival order: each stream's lines
+//! stay in order, and lines of different streams are appended as they are read. Line ids follow
+//! that order, are assigned once and never change. There is no reorder window, so a line is
+//! shown as soon as it is read. What a front end shows is a display order over the same buffer
+//! (see [`super::LogOrder`]), switched on an open tab without reading anything again:
+//!
+//! - **Merged** (the default for a workload tab): all streams in one timeline by timestamp. A
+//!   late line (a slow node, a replay after a reconnect) takes its place in the timeline. A
+//!   line without a parseable timestamp stays with the previous line of its stream, so a stack
+//!   trace is never split; ties keep arrival order; a stream never goes backwards.
+//! - **Grouped**: one block per pod, in the order the pods first showed a line, with a pod's
+//!   containers together inside its block; a new line joins its stream's place in the block.
+//! - **Arrival**: the ids' order, what a pod session has.
+//!
+//! Timestamps are always requested, so each line also shows when it was written.
 //!
 //! **Limits.** At most [`SessionConfig::max_streams`] streams read at once; further containers
 //! wait in a queue (first come, first served) and start as others end. Without a `tail_lines`,
@@ -62,6 +70,9 @@ pub struct StreamStatus {
     /// `Streaming` while reading, `Reconnecting` while waiting to reopen (the container may be
     /// restarting), `Ended` when done (with an error when it failed).
     pub state: LogState,
+    /// It is to be read again (a retry, or its container restarted) but waits for a slot:
+    /// [`PodSetStatus::max_streams`] streams are reading. `state` is still how it ended.
+    pub queued: bool,
 }
 
 impl PodSetStatus {
@@ -136,6 +147,18 @@ struct Entry {
     stream: Stream,
 }
 
+/// A request to read one failed stream again: the pod container as the status listed it, so a
+/// pod recreated under the same name is not mistaken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamRetry {
+    pub pod: String,
+    pub uid: String,
+    pub container: String,
+}
+
+/// Where a session takes [`StreamRetry`] requests from.
+pub(crate) type RetryReceiver = tokio::sync::mpsc::UnboundedReceiver<StreamRetry>;
+
 /// Most outcomes taken from one ready stream in a row.
 const STEP_BATCH: usize = 256;
 
@@ -166,6 +189,8 @@ pub(crate) struct WorkloadFeed {
     status_dirty: bool,
     /// When to check the context next, and the check in flight (see [`PodSource::check`]).
     recheck: Recheck<Result<(), LogError>>,
+    /// Requests to read a failed stream again; `None` once the sender is gone.
+    retries: Option<RetryReceiver>,
 }
 
 impl WorkloadFeed {
@@ -195,6 +220,7 @@ impl WorkloadFeed {
             cursor: 0,
             status_dirty: true,
             recheck: Recheck::new(RECHECK_EVERY),
+            retries: None,
         };
         match &feed.target.pods {
             PodSet::Selector(selector) if selector.trim().is_empty() => {
@@ -512,6 +538,7 @@ impl WorkloadFeed {
                         .expect("workload streams are tagged"),
                     uid: e.key.uid.clone(),
                     state: e.stream.state().clone(),
+                    queued: self.queue.contains(&e.key),
                 };
                 (order, status)
             })
@@ -556,6 +583,55 @@ impl WorkloadFeed {
 }
 
 impl WorkloadFeed {
+    /// Also reads a failed stream again when `retries` asks for it.
+    pub fn retrying_on(mut self, retries: RetryReceiver) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+
+    /// Reads `retry`'s stream again, if it is still the one listed and it ended on an error:
+    /// only that stream restarts (waiting for a slot at the cap, like any revival). The pod
+    /// watch may be behind, so the reopen must confirm the pod by uid: when it cannot, the
+    /// stream ends again saying why, rather than read a pod recreated under the name.
+    fn retry_stream(&mut self, retry: StreamRetry) {
+        let key = Key {
+            pod: retry.pod,
+            uid: retry.uid,
+            container: retry.container,
+        };
+        if !self.known.get(&key.pod).is_some_and(|p| p.uid == key.uid) {
+            return;
+        }
+        let Some(entry) = self.streams.iter_mut().find(|e| {
+            e.key == key && matches!(e.stream.state(), LogState::Ended { error: Some(_), .. })
+        }) else {
+            return;
+        };
+        entry.stream.confirm_pod();
+        self.admit(key);
+        // A session that does not follow had ended with its last stream: it reads again.
+        if matches!(self.state, LogState::Ended { error: None, .. }) {
+            self.state = LogState::Streaming;
+        }
+        self.status_dirty = true;
+    }
+
+    /// Takes the retries asked for. Whether any was.
+    fn poll_retries(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut asked = false;
+        while let Some(retries) = &mut self.retries {
+            match retries.poll_recv(cx) {
+                Poll::Ready(Some(retry)) => {
+                    self.retry_stream(retry);
+                    asked = true;
+                }
+                Poll::Ready(None) => self.retries = None,
+                Poll::Pending => break,
+            }
+        }
+        asked
+    }
+
     /// Also checks the context as soon as `route_changes` moves.
     pub fn rechecking_on(mut self, route_changes: tokio::sync::watch::Receiver<u64>) -> Self {
         self.recheck = Recheck::new(RECHECK_EVERY).waking_on(route_changes);
@@ -579,6 +655,10 @@ impl WorkloadFeed {
 
 impl Feed for WorkloadFeed {
     fn poll(&mut self, cx: &mut Context<'_>, out: &mut Output) -> Poll<()> {
+        if self.poll_retries(cx) {
+            self.finish(out);
+            return Poll::Ready(());
+        }
         if let Poll::Ready(error) = self.poll_recheck(cx) {
             if let Some(error) = error {
                 self.release_held(out);
@@ -1054,6 +1134,176 @@ mod tests {
         run.until(|s| s.lines.len() == 1).await;
     }
 
+    /// A session over the fake pods and logs that takes retries from the returned sender.
+    fn start_retrying(
+        options: LogOptions,
+        max_streams: usize,
+    ) -> (Running, tokio::sync::mpsc::UnboundedSender<StreamRetry>) {
+        let pods = Arc::new(FakePods::default());
+        let logs = Arc::new(FakeLogs::default());
+        let (watch_tx, events) = mpsc::unbounded();
+        pods.watches.lock().unwrap().push_back(events);
+        let (tx, rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
+        let (paused, paused_rx) = watch::channel(false);
+        let (retry, retries) = tokio::sync::mpsc::unbounded_channel();
+        let config = config(1000, max_streams);
+        let feed = WorkloadFeed::new(
+            logs.clone(),
+            pods.clone(),
+            target(deployment(), None),
+            options,
+            config,
+        )
+        .retrying_on(retries);
+        tokio::spawn(run(Box::new(feed), config, tx, paused_rx, None));
+        let running = Running {
+            rx,
+            _paused: paused,
+            pods,
+            logs,
+            watch: watch_tx,
+        };
+        (running, retry)
+    }
+
+    /// Asks `retry` to read `pod`'s `container` (of pod uid `uid`) again.
+    fn ask(retry: &tokio::sync::mpsc::UnboundedSender<StreamRetry>, pod: &str, uid: &str) {
+        retry
+            .send(StreamRetry {
+                pod: pod.into(),
+                uid: uid.into(),
+                container: "app".into(),
+            })
+            .unwrap();
+    }
+
+    fn forbid(run: &Running, label: &str) {
+        run.logs.fail.lock().unwrap().insert(
+            label.into(),
+            LogError::fatal(format!("Forbidden: {label} is forbidden")),
+        );
+    }
+
+    fn stream_of<'a>(status: &'a PodSetStatus, pod: &str) -> &'a StreamStatus {
+        status
+            .streams
+            .iter()
+            .find(|s| s.source.pod() == pod)
+            .unwrap_or_else(|| panic!("no stream of {pod}"))
+    }
+
+    // covers #268: a retry reads only the failed stream asked for again; a stream that is not
+    // failed, or is another pod's of the same name, is left alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_reopens_only_that_failed_stream() {
+        let (mut run, retry) = start_retrying(LogOptions::default(), 32);
+        forbid(&run, "web-b/app");
+        forbid(&run, "web-c/app");
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+            pod("web-c", "c", &[("app", true)]),
+        ]);
+        run.opened("web-a/app").await;
+        run.until(|s| pods_of(s).failed() == 2).await;
+        let before = run.logs.opened();
+
+        // Not failed, or another pod's under the same name: nothing opens.
+        ask(&retry, "web-a", "a");
+        ask(&retry, "web-b", "recreated");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(run.logs.opened(), before);
+
+        // web-b, now readable: only it opens again.
+        run.logs.fail.lock().unwrap().remove("web-b/app");
+        ask(&retry, "web-b", "b");
+        run.opened("web-b/app").await;
+        let s = run
+            .until(|s| pods_of(s).failed() == 1 && pods_of(s).live() == 2)
+            .await;
+        assert_eq!(pods_of(&s).failed(), 1, "web-c stays failed");
+        let after = run.logs.opened();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after.last().map(String::as_str), Some("web-b/app"));
+        // The pod watch may be behind: the retry's open must confirm the pod by uid, where the
+        // first open could skip a check it may not make.
+        let requests = run.logs.requests.lock().unwrap();
+        let of_b: Vec<bool> = requests
+            .iter()
+            .filter(|r| r.target.pod == "web-b")
+            .map(|r| r.confirm_uid)
+            .collect();
+        assert_eq!(of_b, [false, true]);
+        assert_eq!(requests.last().and_then(|r| r.uid.as_deref()), Some("b"));
+    }
+
+    // covers #268: a session that does not follow ended with its last stream; a retry reads
+    // again, and the session says so until that stream ends too.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_reopens_a_session_that_had_ended() {
+        let options = LogOptions {
+            follow: false,
+            ..LogOptions::default()
+        };
+        let (mut run, retry) = start_retrying(options, 32);
+        forbid(&run, "web-b/app");
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+        ]);
+        run.opened("web-a/app").await;
+        run.logs.close("web-a/app");
+        let ended = |s: &LogSnapshot| matches!(s.state, LogState::Ended { error: None, .. });
+        let s = run.until(ended).await;
+        assert_eq!(pods_of(&s).failed(), 1);
+
+        run.logs.fail.lock().unwrap().remove("web-b/app");
+        ask(&retry, "web-b", "b");
+        run.opened("web-b/app").await;
+        let s = run.until(|s| pods_of(s).live() == 1).await;
+        assert_eq!(s.state, LogState::Streaming, "reading again");
+        run.logs.close("web-b/app");
+        let s = run.until(ended).await;
+        assert_eq!(pods_of(&s).failed(), 0);
+    }
+
+    // covers #268: at the stream cap a retry waits for a free stream, and the status says so
+    // until it reads.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_at_the_cap_is_shown_queued() {
+        let (mut run, retry) = start_retrying(LogOptions::default(), 1);
+        forbid(&run, "web-a/app");
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+        ]);
+        run.opened("web-b/app").await;
+        run.until(|s| pods_of(s).failed() == 1).await;
+        assert!(!stream_of(&pods_of(&run.rx.borrow()), "web-a").queued);
+
+        run.logs.fail.lock().unwrap().remove("web-a/app");
+        ask(&retry, "web-a", "a");
+        let s = run.until(|s| stream_of(&pods_of(s), "web-a").queued).await;
+        assert_eq!(pods_of(&s).capped, 1);
+        assert!(
+            matches!(
+                stream_of(&pods_of(&s), "web-a").state,
+                LogState::Ended { error: Some(_), .. }
+            ),
+            "still how it ended, while it waits"
+        );
+
+        run.logs.close("web-b/app");
+        run.opened("web-a/app").await;
+        let s = run
+            .until(|s| {
+                let a = stream_of(&pods_of(s), "web-a").clone();
+                !a.queued && a.state == LogState::Streaming
+            })
+            .await;
+        assert_eq!(pods_of(&s).capped, 0);
+    }
+
     // covers UP-45
     #[tokio::test(start_paused = true)]
     async fn a_broken_pod_watch_reconnects_and_relists_while_streams_go_on() {
@@ -1325,6 +1575,7 @@ mod tests {
             logs,
             pods.clone(),
             route_rx,
+            tokio::sync::mpsc::unbounded_channel().1,
         );
         tokio::spawn(run(feed, config, tx, paused_rx, None));
         rx.wait_for(|s| s.state == LogState::Streaming)
@@ -1460,6 +1711,7 @@ mod tests {
             logs.clone(),
             pods.clone(),
             tokio::sync::watch::channel(0).1,
+            tokio::sync::mpsc::unbounded_channel().1,
         );
         tokio::spawn(run(feed, config, tx, paused_rx, None));
         rx.wait_for(|s| s.state == LogState::Streaming)

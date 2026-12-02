@@ -1,5 +1,6 @@
 use super::*;
-use crate::view::compare_cells;
+use crate::view::{compare_cells, compare_int_float};
+use std::cmp::Ordering;
 
 const NOW: i64 = 1_000;
 
@@ -39,6 +40,7 @@ fn row(namespace: &str, name: &str, uid: &str, values: &[Cell]) -> Arc<Row> {
         namespace: Some(namespace.into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(100),
         labels: Box::new([]),
         cells: cells.into(),
@@ -93,6 +95,86 @@ fn two_clusters() -> CombinedList {
             ],
         ),
     ])
+}
+
+#[test]
+fn ready_columns_use_facts_from_each_member_and_sort_by_health() {
+    use crate::replicas::{Health, ReplicaKind};
+
+    let ready = || Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready);
+    let counts =
+        |ready, desired| ReplicaFacts::from_cells(ReplicaKind::Deployment, ready, desired, desired);
+    let red = counts(0, 3);
+    let starting = ReplicaFacts {
+        updated: Some(0),
+        ..red.clone()
+    };
+    let green = counts(3, 3);
+    let replica = |facts: &ReplicaFacts| Cell::Replicas(Box::new(facts.clone()));
+    let deployments = |cluster, columns, rows| {
+        let mut snapshot = snapshot(cluster, columns, rows);
+        Arc::make_mut(&mut snapshot).kind = KindId::new("apps", "deployments");
+        snapshot
+    };
+    let list = list(vec![
+        deployments(
+            "prod",
+            vec![name_col(), ns_col(), ready(), value("Ready")],
+            vec![
+                row("demo", "web", "web", &[replica(&green), text("3/3")]),
+                row(
+                    "demo",
+                    "a-starting",
+                    "starting",
+                    &[replica(&starting), text("0/3")],
+                ),
+            ],
+        ),
+        deployments(
+            "dev",
+            vec![name_col(), ns_col(), value("Ready"), ready()],
+            vec![row("demo", "web", "web", &[text("0/3"), replica(&red)])],
+        ),
+    ]);
+    let key = ColumnKey {
+        key: "flint:ready".into(),
+        occurrence: 0,
+    };
+    let column = list.column_index(&key).unwrap();
+    let raw = list
+        .column_index(&ColumnKey {
+            key: "server:Ready".into(),
+            occurrence: 0,
+        })
+        .unwrap();
+    let query = CombinedQuery {
+        sort: Some(CombinedSort {
+            column: key,
+            descending: false,
+        }),
+        ..Default::default()
+    };
+    let view = list.compute(&query, NOW);
+    let rows = view.rows();
+    assert_eq!(
+        rows.iter()
+            .map(|&at| list.ready_facts(at, column).unwrap().health())
+            .collect::<Vec<_>>(),
+        [Health::Red, Health::Amber, Health::Green]
+    );
+    assert_eq!(list.row_id(rows[0]).unwrap().cluster.as_ref(), "dev");
+    assert_eq!(list.row_id(rows[2]).unwrap().cluster.as_ref(), "prod");
+    assert_eq!(list.ready_facts(rows[0], column), Some(&red));
+    assert_eq!(list.ready_facts(rows[2], column), Some(&green));
+    assert_eq!(
+        list.cell(rows[1], column, NOW),
+        CombinedCell::Value("0/3 ↻ rolling out".into())
+    );
+    assert_eq!(
+        list.cell(rows[1], raw, NOW),
+        CombinedCell::Value("0/3".into())
+    );
+    assert!(list.ready_facts(rows[1], raw).is_none());
 }
 
 #[test]
@@ -405,6 +487,26 @@ fn sort_keys_order_like_a_single_cluster_list() {
             assert_eq!(ours, theirs, "{:?} vs {:?}", cells[a], cells[b]);
         }
     }
+}
+
+#[test]
+fn integers_above_two_to_the_53_sort_exactly() {
+    let columns = vec![name_col(), ns_col(), value("V")];
+    let ints = [9_007_199_254_740_993_i64, 9_007_199_254_740_992];
+    let rows: Vec<_> = ints
+        .iter()
+        .enumerate()
+        .map(|(i, n)| row("n", &format!("r{i}"), "x", &[Cell::Int(*n)]))
+        .collect();
+    let list = list(vec![snapshot("a", columns, rows)]);
+    let column = list.column_index(&key("V")).unwrap();
+    let at = |row: u32| RowRef { member: 0, row };
+    let (high, low) = (
+        list.sort_key(at(0), column, NOW),
+        list.sort_key(at(1), column, NOW),
+    );
+    assert_eq!(low.compare(&high, false), Ordering::Less);
+    assert_eq!(high.compare(&low, true), Ordering::Less);
 }
 
 #[test]

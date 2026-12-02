@@ -3,14 +3,14 @@
 //! ([`crate::ui::registry::OpenView`]) belongs to the workspace, which owns the open list: the
 //! keyboard's Enter on a kind asks it to ([`NavEvent::Open`]).
 
-use flint_core::NavSection;
+use flint_core::{NavSection, settings::EMPTY_GROUPS_KEY};
 use gpui_kit::*;
 
 use super::super::registry::{
     ActionError, Bind, CollapseSection, ExpandSection, OnView, OpenClusterOverview,
-    OpenSelectedKind, SelectNextKind, SelectPreviousKind, ToggleNavSection,
+    OpenExternalSecrets, OpenSelectedKind, SelectNextKind, SelectPreviousKind, ToggleNavSection,
 };
-use super::{NavEvent, NavPanel, NavRow};
+use super::{CONFIG_AND_STORAGE, NavEvent, NavPanel, NavRow};
 
 impl NavPanel {
     /// The navigation actions that work from anywhere in the window, and their handlers, for
@@ -18,6 +18,7 @@ impl NavPanel {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ToggleNavSection>(Self::toggle_section)
             .bind::<OpenClusterOverview>(|_, _, _, cx| cx.emit(NavEvent::OpenOverview))
+            .bind::<OpenExternalSecrets>(|_, _, _, cx| cx.emit(NavEvent::OpenExternalSecrets))
     }
 
     /// The keyboard cursor's actions: only while the navigation has focus, so they are bound
@@ -50,11 +51,13 @@ impl NavPanel {
         cx.notify();
     }
 
-    /// Enter: opens the kind under the cursor, or opens or closes its section.
+    /// Enter: opens the kind under the cursor, or toggles a section or more row.
     fn open_cursor(&mut self, cx: &mut Context<Self>) {
         match self.cursor() {
             Some(NavRow::Kind(kind)) => cx.emit(NavEvent::Open(kind)),
             Some(NavRow::Section(title)) => self.set_collapsed(&title, None, cx),
+            Some(NavRow::ExternalSecrets) => cx.emit(NavEvent::OpenExternalSecrets),
+            Some(NavRow::More(key)) => self.toggle_more(&key, cx),
             None => {}
         }
     }
@@ -75,7 +78,9 @@ impl NavPanel {
                 Some(section) => section.title.clone(),
                 None => return,
             },
-            None => return,
+            Some(NavRow::ExternalSecrets) => CONFIG_AND_STORAGE.to_owned(),
+            Some(NavRow::More(key)) if key != EMPTY_GROUPS_KEY => key,
+            _ => return,
         };
         self.cursor = Some(NavRow::Section(title.clone()));
         self.scroll_to_cursor = true;
@@ -118,38 +123,93 @@ impl NavPanel {
             .find(|s| s.title.eq_ignore_ascii_case(title))
     }
 
-    /// [`ToggleNavSection`] takes a section title as shown.
+    fn more_key(&self, title: &str) -> Option<&str> {
+        let (_, discovery) = self.tree()?;
+        let folded = self.folded(&discovery.navigation.sections);
+        if title.is_empty() || title == EMPTY_GROUPS_KEY {
+            return (!folded.empty_groups.is_empty()).then_some(EMPTY_GROUPS_KEY);
+        }
+        folded
+            .sections
+            .into_iter()
+            .find(|s| !s.hidden.is_empty() && s.section.title.eq_ignore_ascii_case(title))
+            .map(|s| s.section.title.as_str())
+    }
+
+    /// Opens or closes a more row, kept under the tree's key: the active cluster, or an open
+    /// set's first member while no cluster is active.
+    fn toggle_more(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(cluster) = self.tree().map(|(cluster, _)| cluster.clone()) else {
+            return;
+        };
+        let mut expanded = self
+            .expanded_more
+            .get(&cluster)
+            .cloned()
+            .unwrap_or_default();
+        if !expanded.remove(key) {
+            expanded.insert(key.to_owned());
+        }
+        self.set_expanded_more(&cluster, expanded.clone(), cx);
+        cx.emit(NavEvent::MoreToggled { cluster, expanded });
+    }
+
+    /// [`ToggleNavSection`] takes a section title as shown, or the key of a more row.
     pub(in crate::ui) fn check_section(
         &self,
         action: &ToggleNavSection,
     ) -> Result<(), ActionError> {
-        match self.section(&action.section) {
-            Some(_) => Ok(()),
-            None => Err(ActionError::rejected::<ToggleNavSection>(format!(
+        if action.more {
+            if self.more_key(&action.section).is_some() {
+                return Ok(());
+            }
+            return Err(ActionError::rejected::<ToggleNavSection>(format!(
+                "no more row for section {:?}",
+                action.section,
+            )));
+        }
+        if self.section(&action.section).is_some() {
+            Ok(())
+        } else {
+            Err(ActionError::rejected::<ToggleNavSection>(format!(
                 "no section {}",
                 action.section
-            ))),
+            )))
         }
     }
 
-    /// Opens or closes the section titled `action.section`.
+    /// Opens or closes a section or more row.
     fn toggle_section(
         &mut self,
         action: &ToggleNavSection,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some((cluster, _)), Some(section)) = (self.tree(), self.section(&action.section))
-        else {
-            tracing::warn!(
-                section = action.section,
-                "ToggleNavSection: no such section"
-            );
+        if action.more {
+            if let Some(key) = self.more_key(&action.section).map(str::to_owned) {
+                self.toggle_more(&key, cx);
+            }
             return;
-        };
-        let (cluster, section) = (cluster.clone(), section.clone());
-        self.collapsed.entry(cluster).or_default().toggle(&section);
-        cx.notify();
+        }
+        self.set_collapsed(&action.section, None, cx);
+    }
+
+    /// Opens the section titled `title`, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn open_section_for_tests(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.set_collapsed(title, Some(false), cx);
+    }
+
+    /// Puts the keyboard cursor on `row`, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn put_cursor_on_for_tests(&mut self, row: NavRow) {
+        self.cursor = Some(row);
+    }
+
+    /// Enter on the cursor's row, for tests outside this module.
+    #[cfg(test)]
+    pub(in crate::ui) fn press_enter_for_tests(&mut self, cx: &mut Context<Self>) {
+        self.open_cursor(cx);
     }
 
     /// Whether the section titled `title` is collapsed, for tests.
@@ -211,6 +271,7 @@ mod tests {
         assert_eq!(collapsed(cx), Some(true));
         let toggle = ToggleNavSection {
             section: "network".into(),
+            ..Default::default()
         };
         assert!(
             nav.read_with(cx, |nav, _| nav.check_section(&toggle))
@@ -222,6 +283,7 @@ mod tests {
         assert_eq!(collapsed(cx), Some(false));
         let missing = ToggleNavSection {
             section: "Nope".into(),
+            ..Default::default()
         };
         assert!(
             nav.read_with(cx, |nav, _| nav.check_section(&missing))
@@ -255,6 +317,7 @@ mod tests {
             discovery: Some(found.clone()),
             complete: true,
             signed_out: false,
+            invalid: false,
         };
         let nav = cx.new(NavPanel::new);
         nav.update(cx, |nav, cx| {
@@ -262,6 +325,7 @@ mod tests {
         });
         let toggle = ToggleNavSection {
             section: "Network".into(),
+            ..Default::default()
         };
         let window = cx.add_empty_window();
         window
@@ -283,6 +347,131 @@ mod tests {
             0,
             "gone with the set"
         );
+    }
+
+    // The first member of an open set keeps its open more rows as well as its sections when it
+    // leaves the kubeconfig.
+    #[gpui_kit::test]
+    fn an_open_sets_first_member_keeps_its_open_more_rows(cx: &mut TestAppContext) {
+        use crate::ui::set_kinds::MemberKinds;
+        use crate::ui::support_tests::{discovery, entry, section};
+        let found = discovery(vec![section(
+            "Workloads",
+            SectionKind::BuiltIn,
+            vec![entry("", "pods", "Pod", "Pods", true)],
+        )]);
+        let found = Arc::new(ClusterDiscovery::new(found.kinds));
+        let member = |name: &str| MemberKinds {
+            cluster: name.into(),
+            shown: name.into(),
+            discovery: Some(found.clone()),
+            complete: true,
+            signed_out: false,
+            invalid: false,
+        };
+        let nav = cx.new(NavPanel::new);
+        nav.update(cx, |nav, cx| {
+            nav.set_cluster_set(Some(vec![member("gone"), member("kept")]), None, cx);
+            nav.set_expanded_more("gone", ["Workloads".to_owned()].into(), cx);
+            nav.set_expanded_more("kept", ["Workloads".to_owned()].into(), cx);
+            nav.set_expanded_more("other", ["Workloads".to_owned()].into(), cx);
+            nav.retain_clusters(|cluster| cluster == "kept");
+        });
+        nav.read_with(cx, |nav, _| {
+            assert!(nav.more_expanded("gone", "Workloads"));
+            assert!(nav.more_expanded("kept", "Workloads"));
+            assert!(!nav.more_expanded("other", "Workloads"));
+        });
+    }
+
+    // An open set with no active cluster keeps its more rows under its first member, as it
+    // shows them: they open and close like a cluster's.
+    #[gpui_kit::test]
+    fn a_set_with_no_active_cluster_opens_its_more_rows(cx: &mut TestAppContext) {
+        use crate::ui::set_kinds::MemberKinds;
+        use crate::ui::support_tests::{discovery, entry, section};
+        use flint_core::settings::EMPTY_GROUPS_KEY;
+        use flint_core::{KindId, ObjectCount, SyncState};
+
+        let found = discovery(vec![
+            section(
+                "Workloads",
+                SectionKind::BuiltIn,
+                vec![entry("", "pods", "Pod", "Pods", true)],
+            ),
+            section(
+                "Network",
+                SectionKind::BuiltIn,
+                vec![
+                    entry("", "services", "Service", "Services", true),
+                    entry("", "endpoints", "Endpoints", "Endpoints", true),
+                ],
+            ),
+            section(
+                "example.com",
+                SectionKind::ApiGroup,
+                vec![entry("example.com", "widgets", "Widget", "Widgets", true)],
+            ),
+        ]);
+        let found = Arc::new(ClusterDiscovery::new(found.kinds));
+        let member = |name: &str| MemberKinds {
+            cluster: name.into(),
+            shown: name.into(),
+            discovery: Some(found.clone()),
+            complete: true,
+            signed_out: false,
+            invalid: false,
+        };
+        let ids: Vec<KindId> = found
+            .navigation
+            .sections
+            .iter()
+            .flat_map(|s| &s.entries)
+            .map(|e| e.id.clone())
+            .collect();
+        let used: Vec<&KindId> = ids
+            .iter()
+            .filter(|id| matches!(id.plural(), "pods" | "services"))
+            .collect();
+        let states: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), SyncState::Synced))
+            .collect();
+        let counts: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let objects = usize::from(used.contains(&id));
+                let count = ObjectCount {
+                    objects,
+                    ..ObjectCount::default()
+                };
+                (id.clone(), count)
+            })
+            .collect();
+        let nav = cx.new(NavPanel::new);
+        nav.update(cx, |nav, cx| {
+            nav.set_cluster_set(Some(vec![member("a"), member("b")]), None, cx);
+            nav.set_folding(true, cx);
+            nav.set_member_states("a", &states, &counts, cx);
+            nav.set_member_states("b", &states, &counts, cx);
+        });
+        let window = cx.add_empty_window();
+        for section in ["Network", ""] {
+            let toggle = ToggleNavSection {
+                section: section.into(),
+                more: true,
+            };
+            window.update(|window, cx| {
+                nav.update(cx, |nav, cx| {
+                    assert!(nav.check_section(&toggle).is_ok());
+                    nav.toggle_section(&toggle, window, cx);
+                })
+            });
+        }
+        nav.read_with(cx, |nav, _| {
+            assert!(nav.more_expanded("a", "Network"));
+            assert!(nav.more_expanded("a", EMPTY_GROUPS_KEY));
+        });
     }
 
     fn entries(group: &str, plurals: &[&str]) -> Vec<flint_core::NavEntry> {
@@ -388,6 +577,7 @@ mod tests {
                 nav.toggle_section(
                     &ToggleNavSection {
                         section: "Config & Storage".into(),
+                        ..Default::default()
                     },
                     window,
                     cx,

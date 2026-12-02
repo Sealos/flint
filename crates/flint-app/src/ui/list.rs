@@ -10,9 +10,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::detail::DetailView;
+use super::list_namespaces::{self, NamespaceCell};
 use super::list_usage::{self, ListUsage, UsageSource, UsageSubject};
 use super::list_usage_bar;
+use flint_core::namespace_summary::NamespaceSummary;
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::table::unix_now;
 use flint_core::{
     Cell, ClusterId, ColumnRole, CoreHandle, Feed, KindId, KindSnapshot, ListFormat, NavEntry, Row,
@@ -32,25 +36,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use list_model::{CELL_PADDING, CHAR_WIDTH};
 
-use super::list_model::{self, ColumnWidths, SortSpec};
+use super::list_model::{self, ColumnWidths, OldRevisionColumns, OldRevisions, SortSpec};
 use super::notice::notice;
-use super::row_menu::{OpenRowMenu, RowMenu};
+use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use flint_core::settings::SavedColumnWidths;
 
 use super::registry::{
     self, CloseDetail, SelectFirst, SelectLast, SelectNext, SelectPrev, SelectRow,
-    ShowAllNamespaces, SortBy, ToggleProblemsOnly, ToggleWide,
+    ShowAllNamespaces, SortBy, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
 };
 
 /// The list's key context; the registry binds the list's keys in it.
 pub const CONTEXT: &str = "ResourceList";
 pub const ROW_HEIGHT: f32 = 24.;
 
-// The kit's tooltips paint plain text that view tests cannot observe: this records what a cell's
-// tooltip was built with.
+// the kit's tooltips paint plain text that view tests cannot observe.
 #[cfg(test)]
 thread_local! {
-    static CELL_TOOLTIPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LIST_TOOLTIPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 /// How narrow Namespace gets in a tight list (characters), so status columns fit. It keeps room
 /// for its header and the sort arrow, as measured. Name stops at [`list_model::NAME_MIN_CHARS`].
@@ -68,7 +71,7 @@ pub struct Selected {
 /// A selection as it stood, to put back.
 struct SelectionBefore {
     selected: Option<Selected>,
-    ix: Option<usize>,
+    revealed_revision: Option<Box<str>>,
     seen: Option<u64>,
     gone: bool,
 }
@@ -76,6 +79,8 @@ struct SelectionBefore {
 pub enum ListEvent {
     /// The user selected an object (open its detail), or cleared the selection.
     Selected(Option<Selected>),
+    /// The selected ReplicaSet was hidden by the old-revision filter.
+    OldRevisionHidden,
     /// The selected object changed on the server: its resource version moved.
     SelectedChanged,
     /// The selected object is gone from a synced list (deleted).
@@ -83,6 +88,8 @@ pub enum ListEvent {
     /// The user changed the sort (`None`: back to the default order), to remember for the
     /// cluster and kind.
     SortChanged(Option<SortSpec>),
+    /// The user changed whether old ReplicaSet revisions show on this cluster.
+    ShowOldRevisionsChanged(bool),
     /// The columns' widths as last measured changed, to remember for the cluster and kind.
     WidthsChanged(SavedColumnWidths),
 }
@@ -94,6 +101,7 @@ impl EventEmitter<ListEvent> for ResourceList {}
 pub struct Remembered {
     pub sort: Option<SortSpec>,
     pub widths: SavedColumnWidths,
+    pub show_old_revisions: bool,
 }
 
 /// What the list is filtered and sorted by.
@@ -111,6 +119,8 @@ struct Query {
 pub struct ObjectFilter {
     /// What the objects are, for the notice: `failing pods`.
     pub label: String,
+    /// Who narrowed the list, for the notice.
+    pub found_by: FoundBy,
     pub objects: Arc<CountedObjects>,
 }
 
@@ -118,6 +128,16 @@ pub struct ObjectFilter {
 thread_local! {
     /// How many times this thread sorted a [`CountedObjects`]' namespaces.
     static NAMESPACE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Who narrowed a list to a fixed set of objects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FoundBy {
+    /// A problem tile of the overview.
+    #[default]
+    Overview,
+    /// The Show Pods entry of a workload's row: the workload's name.
+    Workload(String),
 }
 
 /// The objects a count was made of. An object is matched by UID, so one replaced under the same
@@ -215,6 +235,12 @@ pub struct ResourceList {
     query: Query,
     problems: problems::ProblemFilter,
     show_wide: bool,
+    show_old_revisions: bool,
+    old_revisions: OldRevisions,
+    /// The one old revision kept in view for a named open or an unapplied edit.
+    revealed_revision: Option<Box<str>>,
+    /// The open pane, checked before filtering out its old revision.
+    revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
@@ -297,11 +323,8 @@ pub struct ResourceList {
     computes_done: usize,
     focus: FocusHandle,
     filter: Entity<InputState>,
-    /// A row's context menu, for kinds that have one (pods and workloads: UP-47).
-    row_menu: Option<RowMenu>,
-    /// The row menu now open. The list holds it, not the row: opening the detail pane narrows
-    /// the row, which must not close the menu (#496).
-    open_row_menu: Option<OpenRowMenu>,
+    /// A row's context menu (UP-47), and the one now open.
+    row_menus: RowMenus<String>,
     _watch: Task<()>,
     _compute: Task<()>,
     _tick: Task<()>,
@@ -309,6 +332,9 @@ pub struct ResourceList {
     usage: ListUsage,
     /// Follows the cluster feed's metrics poll. Makes no request.
     _usage: Task<()>,
+    namespace_summary: Arc<NamespaceSummary>,
+    shown_namespace_summary: Arc<NamespaceSummary>,
+    _namespace_watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -400,9 +426,20 @@ impl ResourceList {
                 this.recompute(cx);
             }
         });
-        let Remembered { sort, widths } = remembered;
+        let Remembered {
+            sort,
+            widths,
+            show_old_revisions,
+        } = remembered;
+        let show_old_revisions =
+            show_old_revisions && kind.as_str() == list_model::OLD_REVISION_KIND;
         let mut usage = ListUsage::reserving(&kind, &widths);
         let shown_columns = usage.columns_for(&latest.columns);
+        let namespace_watch = if kind == KindId::namespaces() {
+            list_namespaces::follow(&core, &cluster, cx)
+        } else {
+            Task::ready(())
+        };
         let mut list = ResourceList {
             core,
             cluster,
@@ -421,6 +458,10 @@ impl ResourceList {
             },
             problems: Default::default(),
             show_wide: false,
+            show_old_revisions,
+            old_revisions: OldRevisions::default(),
+            revealed_revision: None,
+            revision_detail: None,
             saved_widths: widths,
             selected: None,
             selected_ix: None,
@@ -457,13 +498,15 @@ impl ResourceList {
             computes_done: 0,
             focus: cx.focus_handle(),
             filter,
-            row_menu: None,
-            open_row_menu: None,
+            row_menus: RowMenus::default(),
             _watch: watch,
             _compute: Task::ready(()),
             _tick: tick,
             usage,
             _usage: follow_usage,
+            namespace_summary: Arc::default(),
+            shown_namespace_summary: Arc::default(),
+            _namespace_watch: namespace_watch,
             _subscriptions: vec![on_filter],
         };
         list.recompute(cx);
@@ -504,11 +547,10 @@ impl ResourceList {
 
     /// Gives each row a context menu built by `menu`; right-clicking a row selects it first.
     pub fn set_row_menu(&mut self, menu: RowMenu) {
-        self.row_menu = Some(menu);
+        self.row_menus.set_builder(menu);
     }
 
-    /// Opens the row menu of `uid` at `position`, replacing one already open. Built after the
-    /// press has been handled, so the menu sees the row it selected.
+    /// Opens the row menu of `uid` at `position`, replacing one already open.
     fn show_row_menu(
         &mut self,
         uid: String,
@@ -516,21 +558,7 @@ impl ResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(build) = self.row_menu.clone() else {
-            return;
-        };
-        let back_to = OpenRowMenu::focus_before(self.open_row_menu.take(), window, cx)
-            .unwrap_or_else(|| self.focus.clone());
-        cx.defer_in(window, move |list, window, cx| {
-            // The selection did not move there (a question about an unapplied edit is open):
-            // the menu's actions would be another row's.
-            if list.selected.as_ref().map(|s| &*s.uid) != Some(uid.as_str()) {
-                return;
-            }
-            let open = OpenRowMenu::open(&build, uid, position, back_to, window, cx);
-            list.open_row_menu = Some(open);
-            cx.notify();
-        });
+        row_menu::show_row_menu(self, uid, position, window, cx);
     }
 
     /// A right-press on the row `uid`, after its selection was asked for.
@@ -548,7 +576,7 @@ impl ResourceList {
     ///
     /// [`ShowRowMenu`]: super::registry::ShowRowMenu
     pub(in crate::ui) fn can_show_row_menu(&self) -> bool {
-        self.row_menu.is_some()
+        self.row_menus.has_builder()
             && self
                 .selected
                 .as_ref()
@@ -569,31 +597,7 @@ impl ResourceList {
     }
 
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
-        self.open_row_menu.is_some()
-    }
-
-    /// Called by the open menu when it is dismissed.
-    pub(in crate::ui) fn row_menu_closed(&mut self, cx: &mut Context<Self>) {
-        self.open_row_menu = None;
-        cx.notify();
-    }
-
-    /// The open menu to draw. One whose row has left the list is dismissed instead: its entries
-    /// would act on something no longer shown.
-    fn drawn_row_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.open_row_menu.as_ref()?;
-        let listed = self
-            .rows
-            .iter()
-            .any(|&ix| &*self.shown.rows[ix as usize].uid == open.uid());
-        if !listed {
-            let menu = open.menu().clone();
-            cx.defer_in(window, move |_, _, cx| {
-                menu.update(cx, |_, cx| cx.emit(DismissEvent));
-            });
-            return None;
-        }
-        open.element(window, cx)
+        self.row_menus.is_open()
     }
 
     /// The namespaces the drawn list fell back to, when the account cannot list all of them.
@@ -626,6 +630,7 @@ impl ResourceList {
     #[cfg(test)]
     pub fn stop_watching(&mut self) {
         self._watch = Task::ready(());
+        self._namespace_watch = Task::ready(());
     }
 
     /// Narrows the list to `only`, or shows every object again with `None`.
@@ -739,13 +744,31 @@ impl ResourceList {
         cx.notify();
     }
 
+    pub(super) fn set_namespace_summary(
+        &mut self,
+        summary: NamespaceSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if *self.namespace_summary != summary {
+            self.namespace_summary = Arc::new(summary);
+            self.recompute(cx);
+        }
+    }
+
+    fn namespace_cell(&self, role: ColumnRole, row: &Row) -> Option<NamespaceCell> {
+        role.is_namespace_aggregate()
+            .then(|| NamespaceCell::of(role, self.shown_namespace_summary.row(&row.name)))
+            .flatten()
+    }
+
     /// The text of the cell at `col` for the row at `row_ix` of the snapshot drawn.
     pub(super) fn shown_cell(&self, row_ix: usize, col: usize, now: i64) -> SharedString {
         let role = self.shown_columns[col].role;
-        match self.usage.cell(role, row_ix) {
-            Some(text) => SharedString::from(text),
-            None => cell_text(&self.shown.rows[row_ix], col, now),
-        }
+        let row = &self.shown.rows[row_ix];
+        self.namespace_cell(role, row)
+            .map(|cell| cell.text)
+            .or_else(|| self.usage.cell(role, row_ix))
+            .map_or_else(|| cell_text(row, col, now), SharedString::from)
     }
 
     /// Selects the object with `name` in `namespace` as soon as it is listed, as a click would.
@@ -838,8 +861,6 @@ impl ResourceList {
             return;
         };
         self.missing = None;
-        self.selection_before = Some(self.selection_now());
-        self.selected_seen = rows_revision(&self.latest, namespace);
         let row = Arc::clone(&self.latest.rows[row]);
         if self.problems.hides(&self.kind, &self.cluster, &row) {
             // Named from outside the list: a row the filter hides is not a target.
@@ -849,13 +870,18 @@ impl ResourceList {
             return;
         }
         self.problems.clear_hidden_pick();
+        self.selection_before = Some(self.selection_now());
+        self.selected_seen = rows_revision(&self.latest, namespace);
+        self.revealed_revision = (self.revealed_revision.as_deref() == Some(&row.uid)
+            || self.old_revision_hidden(&self.latest, &row))
+        .then(|| row.uid.clone());
         self.selected = Some(Selected {
             uid: row.uid.clone(),
             name: row.name.to_string(),
             namespace: row.namespace.as_deref().map(str::to_owned),
             resource_version: row.resource_version.clone(),
         });
-        self.selected_ix = None;
+        self.selected_ix = self.position_of(&row.uid);
         self.selected_gone = false;
         self.reveal_selected = true;
         cx.emit(ListEvent::Selected(self.selected.clone()));
@@ -872,8 +898,19 @@ impl ResourceList {
         self.computing = true;
         self.dirty = false;
         let snapshot = self.latest.clone();
+        let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
+        let revealed_revision = self.revealed_revision.clone();
+        let reveal = revealed_revision.as_ref().and_then(|uid| {
+            let columns = revision_columns?;
+            let selected = self.selected.as_ref()?;
+            find_row(&snapshot, selected.namespace.as_deref(), &selected.name)
+                .filter(|&i| snapshot.rows[i].uid == *uid && columns.is_old(&snapshot.rows[i]))
+                .map(|i| i as u32)
+        });
         let columns = self.usage.columns_for(&snapshot.columns);
         let usage_source = self.usage.source().clone();
+        let namespace_summary = self.namespace_summary.clone();
+        let namespaces_list = self.kind == KindId::namespaces();
         let usage_generation = self.usage.generation();
         let job_text = self.query.text.clone();
         let namespaces = self.scope().to_vec();
@@ -882,11 +919,19 @@ impl ResourceList {
             self.query.sort.as_ref(),
             &self.sortable_in(&columns),
         );
-        // The core sorts by the cells rows hold. The usage columns are sorted below.
+        // The core sorts by the cells rows hold. The computed columns are sorted below.
         let query = ViewQuery {
             namespaces: namespaces.clone(),
-            text: self.query.text.clone(),
-            sort: job_sort.filter(|sort| sort.column < snapshot.columns.len()),
+            // With a revealed row, apply the text filter below so it can admit that row too.
+            text: if reveal.is_some() {
+                String::new()
+            } else {
+                job_text.clone()
+            },
+            sort: job_sort.filter(|sort| {
+                sort.column < snapshot.columns.len()
+                    && !columns[sort.column].role.is_namespace_aggregate()
+            }),
         };
         self.sort_drawn = job_sort.is_some();
         let job_columns = columns.clone();
@@ -900,6 +945,9 @@ impl ResourceList {
         let job_only = only.clone();
         let job_measured = self.measured.clone();
         let job_problems = self.problems.row_filter(&self.kind, &self.cluster);
+        let show_old_revisions = self.show_old_revisions;
+        let searching = !job_text.trim().is_empty();
+        let search_revealed = (searching && reveal.is_some()).then(|| job_text.clone());
         #[cfg(test)]
         let gate = self.compute_gate.clone();
         let job = cx.background_spawn(async move {
@@ -908,6 +956,15 @@ impl ResourceList {
                 let _ = gate.recv().await;
             }
             let rows = view.await;
+            let rows = if let Some(text) = search_revealed {
+                let matches = flint_core::view::text_filter(&job_snapshot, &text, unix_now());
+                rows.iter()
+                    .copied()
+                    .filter(|&i| reveal == Some(i) || matches(&job_snapshot.rows[i as usize]))
+                    .collect()
+            } else {
+                rows
+            };
             let rows: Arc<[u32]> = match &job_only {
                 Some(objects) => rows
                     .iter()
@@ -927,6 +984,18 @@ impl ResourceList {
                     .collect(),
                 None => rows,
             };
+            let (rows, old_revisions) = if let Some(columns) = revision_columns {
+                columns.filter(
+                    &job_snapshot,
+                    rows,
+                    &namespaces,
+                    show_old_revisions,
+                    searching,
+                    reveal,
+                )
+            } else {
+                (rows, OldRevisions::default())
+            };
             let awaiting = job_problems.as_ref().map_or(0, |filter| {
                 rows.iter()
                     .filter(|&&i| filter.awaits_check(&job_snapshot.rows[i as usize]))
@@ -936,7 +1005,17 @@ impl ResourceList {
             let rows = job_sort
                 .and_then(|sort| {
                     let role = job_columns[sort.column].role;
-                    usage.sorted(&rows, role, sort.descending)
+                    if role.is_namespace_aggregate() {
+                        Some(list_namespaces::sorted(
+                            &rows,
+                            &job_snapshot.rows,
+                            &namespace_summary,
+                            role,
+                            sort.descending,
+                        ))
+                    } else {
+                        usage.sorted(&rows, role, sort.descending)
+                    }
                 })
                 .unwrap_or(rows);
             let (mut widths, measured_now) = list_model::measured_widths(
@@ -949,14 +1028,23 @@ impl ResourceList {
                     list_model::measure_columns(&job_snapshot, &measured, unix_now())
                 },
             );
-            list_usage::fit_widths(&mut widths, &job_columns, &usage);
+            if namespaces_list {
+                list_namespaces::fit_widths(
+                    &mut widths,
+                    &job_columns,
+                    &job_snapshot.rows,
+                    &namespace_summary,
+                );
+            } else {
+                list_usage::fit_widths(&mut widths, &job_columns, &usage);
+            }
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
                     .position(|&i| job_snapshot.rows[i as usize].uid == *uid)
             });
             (
-                rows,
+                (rows, old_revisions),
                 widths,
                 scoped,
                 selected_uid,
@@ -964,10 +1052,22 @@ impl ResourceList {
                 usage,
                 awaiting,
                 measured_now,
+                namespace_summary,
             )
         });
         self._compute = cx.spawn(async move |this, cx| {
-            let (rows, widths, scoped, uid, position, usage, awaiting, measured_now) = job.await;
+            let (
+                rows,
+                widths,
+                scoped,
+                uid,
+                position,
+                usage,
+                awaiting,
+                measured_now,
+                namespace_summary,
+            ) = job.await;
+            let (rows, old_revisions) = rows;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -986,8 +1086,18 @@ impl ResourceList {
                 if now != job_sort
                     || usage_generation != list.usage.generation()
                     || only_now != only.as_ref()
+                    || revealed_revision != list.revealed_revision
                     || (list.restoring_filter && job_text != list.query.text)
+                    || (revision_columns.is_some()
+                        && (show_old_revisions != list.show_old_revisions
+                            || (!show_old_revisions && job_text != list.query.text)))
                 {
+                    list.remeasure |= restart;
+                    list.recompute(cx);
+                    return None;
+                }
+                if list.reconcile_revision_selection(&snapshot, cx) {
+                    // Keep the currently highlighted row while recomputing with its reveal.
                     list.remeasure |= restart;
                     list.recompute(cx);
                     return None;
@@ -998,9 +1108,11 @@ impl ResourceList {
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
                 list.scoped = scoped;
+                list.old_revisions = old_revisions;
                 list.remember_widths(&columns, &widths, cx);
                 list.rows_in_one_namespace = one_namespace;
                 list.usage.set_values(usage);
+                list.shown_namespace_summary = namespace_summary;
                 list.problems.set_awaiting(awaiting);
                 list.apply(snapshot, rows, uid, position, cx);
                 if list.dirty {
@@ -1141,13 +1253,80 @@ impl ResourceList {
         }
     }
 
+    fn old_revision_hidden(&self, snapshot: &KindSnapshot, row: &Row) -> bool {
+        !self.show_old_revisions
+            && OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns)
+                .is_some_and(|columns| columns.is_old(row))
+            && (self.query.text.trim().is_empty()
+                || !flint_core::view::text_filter(snapshot, &self.query.text, unix_now())(row))
+    }
+
+    fn hides_revision_selection(&self, snapshot: &KindSnapshot, selected: &Selected) -> bool {
+        if self.show_old_revisions
+            || self.kind.as_str() != list_model::OLD_REVISION_KIND
+            || self.revealed_revision.as_deref() == Some(&selected.uid)
+        {
+            return false;
+        }
+        find_row(snapshot, selected.namespace.as_deref(), &selected.name)
+            .map(|i| &snapshot.rows[i])
+            .filter(|row| row.uid == selected.uid)
+            .is_some_and(|row| self.old_revision_hidden(snapshot, row))
+    }
+
+    /// Keeps an edited revision visible before publishing rows that would hide it.
+    /// Returns true when the rows need recomputing with the reveal.
+    fn reconcile_revision_selection(
+        &mut self,
+        snapshot: &KindSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selected) = self
+            .selected
+            .as_ref()
+            .filter(|selected| self.hides_revision_selection(snapshot, selected))
+        else {
+            return false;
+        };
+        if self
+            .revision_detail
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|detail| {
+                let detail = detail.read(cx);
+                detail.object().uid == selected.uid && detail.has_unapplied_edit(cx)
+            })
+        {
+            self.revealed_revision = Some(selected.uid.clone());
+            return true;
+        }
+        self.hidden_selected = None;
+        self.clear_selection_as(ListEvent::OldRevisionHidden, cx);
+        false
+    }
+
+    pub(in crate::ui) fn track_revision_detail(&mut self, detail: &Entity<DetailView>) {
+        if self.kind.as_str() == list_model::OLD_REVISION_KIND {
+            self.revision_detail = Some(detail.downgrade());
+        }
+    }
+
+    pub(in crate::ui) fn has_old_revision_toggle(&self) -> bool {
+        self.old_revisions.in_scope > 0 || self.show_old_revisions
+    }
+
+    fn revision_excluded(&self, row: &Row) -> bool {
+        self.revealed_revision.as_deref() != Some(&row.uid)
+            && self.old_revision_hidden(&self.shown, row)
+    }
+
     fn select_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(&row_ix) = self.rows.get(ix) else {
             return;
         };
         let row = &self.shown.rows[row_ix as usize];
         // Drawn from an earlier filter, with the new rows still being computed.
-        if self.problems.hides(&self.kind, &self.cluster, row) {
+        if self.problems.hides(&self.kind, &self.cluster, row) || self.revision_excluded(row) {
             return;
         }
         self.problems.clear_hidden_pick();
@@ -1171,6 +1350,11 @@ impl ResourceList {
         if self.selected.as_ref() != Some(&selected) {
             self.selection_before = Some(before);
             self.selected = Some(selected.clone());
+            if self.revealed_revision.as_deref() != Some(&selected.uid)
+                && self.revealed_revision.take().is_some()
+            {
+                self.recompute(cx);
+            }
             cx.emit(ListEvent::Selected(Some(selected)));
         }
         cx.notify();
@@ -1184,6 +1368,10 @@ impl ResourceList {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection_as(ListEvent::Selected(None), cx);
+    }
+
+    fn clear_selection_as(&mut self, event: ListEvent, cx: &mut Context<Self>) {
         // An object still waited for would be selected later, out of the blue.
         self.pending_select = None;
         self.select_first_in = None;
@@ -1192,7 +1380,10 @@ impl ResourceList {
             self.selection_before = Some(self.selection_now());
             self.selected = None;
             self.selected_ix = None;
-            cx.emit(ListEvent::Selected(None));
+            cx.emit(event);
+            if self.revealed_revision.take().is_some() {
+                self.recompute(cx);
+            }
             cx.notify();
         }
     }
@@ -1204,7 +1395,7 @@ impl ResourceList {
     fn selection_now(&self) -> SelectionBefore {
         SelectionBefore {
             selected: self.selected.clone(),
-            ix: self.selected_ix,
+            revealed_revision: self.revealed_revision.clone(),
             seen: self.selected_seen,
             gone: self.selected_gone,
         }
@@ -1215,8 +1406,17 @@ impl ResourceList {
         let Some(before) = self.selection_before.take() else {
             return false;
         };
+        self.revealed_revision = before.revealed_revision;
+        if let Some(selected) = &before.selected
+            && self.hides_revision_selection(&self.shown, selected)
+        {
+            self.revealed_revision = Some(selected.uid.clone());
+        }
         self.selected = before.selected;
-        self.selected_ix = before.ix;
+        self.selected_ix = self
+            .selected
+            .as_ref()
+            .and_then(|s| self.position_of(&s.uid));
         self.selected_seen = before.seen;
         self.selected_gone = before.gone;
         self.reveal_selected = true;
@@ -1347,7 +1547,7 @@ impl ResourceList {
     fn layout(&self, available: Option<f32>) -> (Vec<(usize, f32)>, usize) {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let bar_width = list_usage::BAR_CHARS as f32 * CHAR_WIDTH;
+        let bar_width = list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH;
         let (mut drawn, dropped) = list_model::fit_columns(
             columns,
             |i| width(self.widths.chars(i, &columns[i])),
@@ -1410,6 +1610,8 @@ impl ResourceList {
         // Secret rows show only identity columns, as the MCP server does: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
+        let ready_col = list_model::ready_column(&self.shown_columns)
+            .filter(|&col| !is_masked_column(secrets, &self.shown_columns, col));
         let health = list_model::has_health_columns(self.kind.as_str());
         let selected_uid = self.selected.as_ref().map(|s| &*s.uid);
         let ncols = self.shown_columns.len().max(1);
@@ -1423,6 +1625,9 @@ impl ResourceList {
                 break;
             };
             let row = &self.shown.rows[row_ix as usize];
+            let ready = ready_col.and_then(|col| list_model::ready_facts(row, col));
+            let ready_health = ready.map(ReplicaFacts::health);
+            let muted = stale || self.old_revisions.dims(row) || ready_health == Some(Health::Grey);
             let is_selected = selected_uid == Some(&*row.uid);
             let select = SelectRow {
                 namespace: row.namespace.as_deref().map(str::to_owned),
@@ -1444,7 +1649,7 @@ impl ResourceList {
                         ))
                 })
                 .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
-                .when(stale, |el| el.text_color(theme.muted_foreground))
+                .when(muted, |el| el.text_color(theme.muted_foreground))
                 // By name, not position: rows may have been reordered by the time the press
                 // is handled. On the press, not the click: GPUI drops a click whose row is no
                 // longer under the pointer on release, and a live list moves rows (#753).
@@ -1454,13 +1659,15 @@ impl ResourceList {
                     cell_text(row, i, now).to_string()
                 });
             let flags = list_model::RowFlags {
-                stale,
+                stale: muted,
                 health,
                 finished,
                 masked: false,
             };
             for &(col, width) in &self.drawn {
                 let column = &self.shown_columns[col];
+                let ready = ready.filter(|_| ready_col == Some(col));
+                let dot = ready.and(ready_health);
                 let usage_column =
                     matches!(column.role, ColumnRole::CpuUsage | ColumnRole::MemoryUsage);
                 // A column too narrow for its bar (see `shed_usage`) shows the value alone, and a
@@ -1470,13 +1677,14 @@ impl ResourceList {
                         .usage
                         .bar_fits(column.role, width, CHAR_WIDTH, CELL_PADDING);
                 let bar_room = if with_bar {
-                    list_usage::BAR_CHARS as f32 * CHAR_WIDTH
+                    list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
                 } else {
                     0.
                 };
                 let bar = with_bar
                     .then(|| self.usage.bar(column.role, row_ix as usize))
                     .flatten();
+                let namespace = self.namespace_cell(column.role, row);
                 let list_model::CellStyle {
                     shown,
                     tooltip,
@@ -1485,13 +1693,22 @@ impl ResourceList {
                     mono,
                 } = list_model::CellStyle::of(
                     column,
-                    || self.shown_cell(row_ix as usize, col, now),
-                    list_model::text_width(column, row, secrets, width - bar_room),
+                    || match &namespace {
+                        Some(cell) => SharedString::from(cell.text.as_str()),
+                        None => self.shown_cell(row_ix as usize, col, now),
+                    },
+                    list_model::text_width(
+                        column,
+                        row,
+                        secrets,
+                        width - bar_room - ready_room(dot),
+                    ),
                     list_model::RowFlags {
                         masked: is_masked_column(secrets, &self.shown_columns, col),
                         ..flags
                     },
                 );
+                let tooltip = ready_tooltip(ready, &shown, tooltip);
                 // With its column hidden, the Name cell is where the namespace can be read.
                 let tooltip = match row.namespace.as_deref() {
                     Some(namespace) if namespace_hidden && column.role == ColumnRole::Name => {
@@ -1505,6 +1722,14 @@ impl ResourceList {
                 {
                     Some(hover) => Some(SharedString::from(hover)),
                     None => tooltip,
+                };
+                let tooltip = if column.role == ColumnRole::NamespaceProblems {
+                    Some(SharedString::from(column.description.as_ref()))
+                } else {
+                    namespace
+                        .and_then(|cell| cell.hover)
+                        .map(SharedString::from)
+                        .or(tooltip)
                 };
                 let cell = div()
                     .id(("cell", ix * ncols + col))
@@ -1526,44 +1751,56 @@ impl ResourceList {
                         el.justify_end().font_features(tabular_figures())
                     })
                     .gap(px(USAGE_BAR_GAP))
-                    .when_some(bar, |el, bar| {
-                        el.child(usage_bar(bar, theme)).when_some(
-                            bar.level.marker(),
-                            |el, marker| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .font_semibold()
-                                        .text_color(theme.danger)
-                                        .child(marker),
-                                )
-                            },
-                        )
+                    .when_some(dot, |el, health| {
+                        el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
                     })
-                    .child(
-                        div()
+                    .when_some(bar, |el, bar| {
+                        el.child(usage_bar(
+                            bar,
+                            theme,
+                            format!("usage-bar-{}-{:?}", row.uid, column.role),
+                        ))
+                    })
+                    .map(|el| {
+                        let text = div()
                             .min_w_0()
                             .truncate()
                             .child(shown.clone())
-                            .test_text(shown),
-                    )
+                            .test_text(shown);
+                        if !with_bar {
+                            return el.child(text);
+                        }
+                        // The values sit right-aligned in a slot as wide as the column's widest,
+                        // and the Over marker in the room before the number, so neither moves
+                        // the bar.
+                        let marker = bar.and_then(|bar| bar.level.marker()).map(|marker| {
+                            div()
+                                .flex_none()
+                                .font_semibold()
+                                .text_color(theme.danger)
+                                .child(marker)
+                        });
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .justify_end()
+                                .w(px(self.usage.slot_chars(column.role) as f32 * CHAR_WIDTH))
+                                .children(marker)
+                                .child(text),
+                        )
+                    })
                     .when(column.role == ColumnRole::Name, |el| {
                         el.children(managed::marker(row, secrets, theme))
                     })
-                    .when_some(tooltip, |el, text| {
-                        el.tooltip(move |window, cx| {
-                            #[cfg(test)]
-                            CELL_TOOLTIPS.with_borrow_mut(|tips| tips.push(text.to_string()));
-                            Tooltip::new(text.clone()).build(window, cx)
-                        })
-                    });
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 el = el.child(cell);
             }
             let el = el.child(div().flex_1()).test_support();
-            elements.push(match &self.row_menu {
+            elements.push(match self.row_menus.has_builder() {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
-                Some(_) => {
+                true => {
                     let press = row_press(select, row.uid.to_string(), cx.weak_entity());
                     let on_right = press.clone();
                     div()
@@ -1579,7 +1816,7 @@ impl ResourceList {
                         .child(long_press_area(press))
                         .into_any_element()
                 }
-                None => el.into_any_element(),
+                false => el.into_any_element(),
             });
         }
         elements
@@ -1643,7 +1880,7 @@ impl ResourceList {
                             .text_color(theme.foreground),
                         )
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(list_tooltip(tip.into()))
                     .test_support(),
             );
         }
@@ -1687,6 +1924,44 @@ impl ResourceList {
                     .tooltip(move |window, cx| Tooltip::new(count.tip.clone()).build(window, cx)),
             )
             .child(state_chip(&self.latest.state, self.latest.feed, theme))
+            .when(self.has_old_revision_toggle(), |el| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .when_some(self.old_revisions.hidden_text(), |el, text| {
+                            el.child(
+                                div()
+                                    .id("old-revisions-hidden")
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(text.clone())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(text.clone()).build(window, cx)
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("toggle-old-revisions")
+                                .xsmall()
+                                .ghost()
+                                .flex_none()
+                                .label(if self.show_old_revisions {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                })
+                                .tooltip(if self.show_old_revisions {
+                                    "Hide old ReplicaSet revisions"
+                                } else {
+                                    "Show old ReplicaSet revisions"
+                                })
+                                .on_click(registry::on_click(ToggleOldRevisions)),
+                        ),
+                )
+            })
             .when(self.usage.no_feed(), |el| {
                 el.child(
                     div()
@@ -1756,8 +2031,8 @@ impl ResourceList {
         };
         list_model::row_count(
             self.rows.len(),
-            self.scoped,
-            self.shown.rows.len(),
+            self.scoped - self.old_revisions.hidden_in_scope,
+            self.shown.rows.len() - self.old_revisions.hidden_total,
             namespaces,
         )
     }
@@ -1939,12 +2214,11 @@ impl ResourceList {
                         .test_support()
                         .into_any_element()
                 } else if filtered {
+                    let hidden = snapshot.rows.len() - self.old_revisions.hidden_total;
                     message(
                         format!("No {label} match the filters"),
-                        Some(format!(
-                            "{} hidden by the namespace or text filter.",
-                            snapshot.rows.len()
-                        )),
+                        (hidden > 0)
+                            .then(|| format!("{hidden} hidden by the namespace or text filter.")),
                         theme.muted_foreground,
                     )
                 } else {
@@ -2018,10 +2292,16 @@ impl ResourceList {
             } else {
                 ", in any namespace"
             };
-            let text = format!(
-                "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
-                only.label, self.label
-            );
+            let text = match &only.found_by {
+                FoundBy::Overview => format!(
+                    "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+                FoundBy::Workload(name) => format!(
+                    "Showing the {} of {name}{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+            };
             banners.push(
                 notice("list-problem-filter", text.clone(), theme.info)
                     .aria_label(text)
@@ -2216,6 +2496,55 @@ fn cell_text(row: &Row, col: usize, now: i64) -> SharedString {
     }
 }
 
+const READY_DOT_SIZE: f32 = 6.;
+const READY_DOT_GAP: f32 = 4.;
+
+fn ready_room(health: Option<Health>) -> f32 {
+    if health.is_some() {
+        READY_DOT_SIZE + READY_DOT_GAP
+    } else {
+        0.
+    }
+}
+
+fn ready_dot(health: Health, theme: &Theme) -> impl IntoElement {
+    let color = match health {
+        Health::Red => theme.danger,
+        Health::Amber => theme.warning,
+        Health::Green => theme.success,
+        Health::Grey => theme.muted_foreground,
+    };
+    let dot = div()
+        .flex_none()
+        .size(px(READY_DOT_SIZE))
+        .rounded_full()
+        .bg(color);
+    #[cfg(test)]
+    let dot = dot.id("ready-dot").test_support();
+    dot
+}
+
+fn ready_tooltip(
+    facts: Option<&ReplicaFacts>,
+    shown: &SharedString,
+    tooltip: Option<SharedString>,
+) -> Option<SharedString> {
+    if let Some(details) = facts.map(ReplicaFacts::details)
+        && !details.is_empty()
+    {
+        return Some(format!("{shown}\n{details}").into());
+    }
+    tooltip
+}
+
+fn list_tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        #[cfg(test)]
+        LIST_TOOLTIPS.with_borrow_mut(|tips| tips.push(text.to_string()));
+        Tooltip::new(text.clone()).build(window, cx)
+    }
+}
+
 /// The element id of column `col`'s header: `sort-<header>`, with the column's index appended
 /// when another column has the same header.
 fn header_id(columns: &[flint_core::Column], col: usize) -> String {
@@ -2244,9 +2573,11 @@ const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_GAP: f32 = 8.;
 
 /// A usage bar: the fill is the use, the tick the request, and the end the limit.
-fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme) -> impl IntoElement {
+fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
     let colour = bar.level.color(theme);
     div()
+        .id(SharedString::from(id))
+        .test_support()
         .relative()
         .flex_none()
         .w(px(USAGE_BAR_WIDTH))
@@ -2352,6 +2683,37 @@ pub(super) fn row_menu_anchor(
     point(shown.left() + px(32.), row + px(ROW_HEIGHT))
 }
 
+impl RowMenuHost for ResourceList {
+    /// The row's uid.
+    type Row = String;
+
+    fn row_menus(&self) -> &RowMenus<String> {
+        &self.row_menus
+    }
+
+    fn row_menus_mut(&mut self) -> &mut RowMenus<String> {
+        &mut self.row_menus
+    }
+
+    fn is_selected_row(&self, uid: &String) -> bool {
+        self.selected.as_ref().map(|s| &*s.uid) == Some(uid.as_str())
+    }
+
+    fn is_listed_row(&self, uid: &String) -> bool {
+        self.rows
+            .iter()
+            .any(|&ix| &*self.shown.rows[ix as usize].uid == uid.as_str())
+    }
+
+    fn rows_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_menu_name(uid: &String) -> String {
+        format!("row-menu-{uid}")
+    }
+}
+
 impl Render for ResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The pane width from the last layout decides which wide columns fit. While it keeps
@@ -2372,7 +2734,7 @@ impl Render for ResourceList {
         self.dropped_wide = dropped;
         self.resort_if_drawn_changed(cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
-        let row_menu = self.drawn_row_menu(window, cx);
+        let open_menu = row_menu::drawn_row_menu(self, window, cx);
 
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
@@ -2441,12 +2803,12 @@ impl Render for ResourceList {
                         .test_support(),
                 )
             })
-            .children(row_menu)
+            .children(open_menu)
     }
 }
 
 /// Pressing a row for its menu, at a window position.
-type RowPress = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+pub(super) type RowPress = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// What pressing a row for its menu does: selects the row, then opens the menu on it.
 fn row_press(select: SelectRow, uid: String, list: WeakEntity<ResourceList>) -> RowPress {
@@ -2460,7 +2822,7 @@ fn row_press(select: SelectRow, uid: String, list: WeakEntity<ResourceList>) -> 
 }
 
 /// A finger has no right button: a long press on the row opens its menu too.
-fn long_press_area(press: RowPress) -> impl IntoElement {
+pub(super) fn long_press_area(press: RowPress) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
@@ -2507,3 +2869,11 @@ mod state;
 #[cfg(test)]
 #[path = "list_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "list_ready_tests.rs"]
+mod ready_tests;
+
+#[cfg(test)]
+#[path = "list_namespace_tests.rs"]
+mod namespace_tests;

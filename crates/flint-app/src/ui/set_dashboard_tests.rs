@@ -322,15 +322,20 @@ fn every_problem_list_kind_has_an_entry() {
         "daemonsets",
         "horizontalpodautoscalers",
         "scaledobjects",
+        "nodepools.karpenter.sh",
+        "nodeclaims.karpenter.sh",
     ] {
         assert!(kind_entry(kind).is_some(), "{kind}");
     }
-    // Every autoscaler's list, as its problems name it.
+    // Every autoscaler's list, as its count opens it.
     for scaler in flint_core::Scaler::ALL {
-        let (id, _) = kind_entry(scaler.resource()).expect("an entry");
+        let kind = super::super::feed::scaler_list_kind(scaler);
+        let (id, _) = kind_entry(kind).expect("an entry");
         assert_eq!(id, KindId::new(scaler.group(), scaler.resource()));
     }
     assert!(kind_entry("configmaps").is_none());
+    // Another add-on serves a `nodepools` too: Karpenter's is named only with its group.
+    assert!(kind_entry("nodepools").is_none());
 }
 
 #[test]
@@ -404,6 +409,7 @@ fn failing_lists(uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind: "pods",
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: "failing pods".to_owned(),
                 objects: Arc::new(counted),
             },
@@ -519,6 +525,7 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
             vec![ProblemList {
                 kind: "scaledobjects",
                 filter: ObjectFilter {
+                    found_by: Default::default(),
                     label: "ScaledObjects that cannot scale or sit at their maximum".to_owned(),
                     objects: Arc::new(counted),
                 },
@@ -537,6 +544,42 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
     assert!(!dashboard_open(cx, &t), "the KEDA link opened nothing");
     let label = shown_label(cx, &t).expect("a filtered list");
     assert!(label.contains("ScaledObjects"), "{label}");
+    assert!(label.contains("kind-beta"), "{label}");
+}
+
+// covers UP-137: a member's Karpenter count opens NodePools, by group, filtered to what it
+// counted.
+#[gpui_kit::test]
+async fn a_karpenter_count_opens_the_filtered_node_pools(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    view.update(cx, |view, _| {
+        let mut counted = CountedObjects::default();
+        counted.insert(None, "gpu", Some("uid-gpu"));
+        let lists = ProblemLists::from([(
+            ProblemCategory::Karpenter,
+            vec![ProblemList {
+                kind: "nodepools.karpenter.sh",
+                filter: ObjectFilter {
+                    label: "NodePools that cannot launch nodes or sit at a limit".to_owned(),
+                    objects: Arc::new(counted),
+                    found_by: Default::default(),
+                },
+            }],
+        )]);
+        let test = view.test_feeds.as_mut().unwrap();
+        test.lists.insert("kind-beta".to_owned(), lists);
+    });
+    t.dispatch(
+        cx,
+        OPEN_PROBLEM,
+        json!({ "category": "karpenter", "cluster": "kind-beta" }),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t), "the Karpenter link opened nothing");
+    let label = shown_label(cx, &t).expect("a filtered list");
+    assert!(label.contains("NodePools"), "{label}");
     assert!(label.contains("kind-beta"), "{label}");
 }
 
@@ -717,6 +760,7 @@ fn short_lists(kind: &'static str, uid: &str) -> ProblemLists {
         vec![ProblemList {
             kind,
             filter: ObjectFilter {
+                found_by: Default::default(),
                 label: format!("short {kind}"),
                 objects: Arc::new(counted),
             },

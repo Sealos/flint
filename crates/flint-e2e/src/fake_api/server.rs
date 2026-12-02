@@ -130,7 +130,7 @@ impl Default for Options {
 }
 
 /// One request the server received.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RequestRecord {
     pub method: Method,
     pub path: String,
@@ -141,6 +141,8 @@ pub struct RequestRecord {
     /// requests (`as=PartialObjectMetadataList`) with whole objects, as one that ignores the
     /// header would, so a test can tell what the client asked for from what it parsed.
     pub accept: String,
+    /// The `Authorization` header, `None` when there was none. Left out of `Debug` output.
+    pub authorization: Option<String>,
     /// `None` when the connection was dropped instead of answered.
     pub status: Option<u16>,
     /// The connection it came on: connections are numbered from 1, in the order the server
@@ -156,6 +158,21 @@ impl RequestRecord {
     /// Whether this request was about `gvr` (in any namespace).
     pub fn is_about(&self, gvr: &Gvr) -> bool {
         Route::parse(&self.path).gvr() == Some(gvr)
+    }
+}
+
+impl std::fmt::Debug for RequestRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestRecord")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("verb", &self.verb)
+            .field("accept", &self.accept)
+            .field("has_authorization", &self.authorization.is_some())
+            .field("status", &self.status)
+            .field("connection", &self.connection)
+            .finish()
     }
 }
 
@@ -547,7 +564,7 @@ impl FakeApiServer {
     fn require(&self, gvr: &Gvr) {
         assert!(
             !self.inner.options.hidden.contains(gvr),
-            "this fake API server hides {gvr} (Options::hidden)"
+            "this fake API server hides a requested resource (Options::hidden)"
         );
         let resources = &self.inner.fixtures.resources;
         if resources.get(gvr).is_some() {
@@ -557,7 +574,7 @@ impl FakeApiServer {
             .suggest(&gvr.resource)
             .map(|r| format!("; did you mean {}?", r.gvr))
             .unwrap_or_default();
-        panic!("the fake API server does not serve {gvr}{hint}");
+        panic!("the fake API server does not serve a requested resource{hint}");
     }
 
     /// The listable resource with this plural, as this server's discovery lists it (`"deployments"`
@@ -931,6 +948,11 @@ async fn handle(
         query: req.uri().query().unwrap_or("").to_owned(),
         verb,
         accept: accept.clone(),
+        authorization: req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|a| a.to_str().ok())
+            .map(str::to_owned),
         status: None,
         connection,
     };
@@ -1454,6 +1476,9 @@ fn opening_events(
                     resource_version: state.resource_version(),
                     ty: "ADDED",
                     object: state.object_of(gvr, &row),
+                    has_full_object: state
+                        .held_object(gvr, row.namespace(), row.name())
+                        .is_some(),
                     row,
                     previous: None,
                 }))

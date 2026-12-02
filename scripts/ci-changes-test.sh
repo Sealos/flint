@@ -17,9 +17,11 @@ expect() {
 expect "" README.md docs/ARCHITECTURE.md site/index.html CHANGELOG.md
 expect "rust appimage macos" crates/flint-core/src/logs/stream.rs
 expect "rust app appimage macos" crates/flint-app/src/ui/sidebar.rs
-expect "rust appimage macos deps" crates/flint-mcp/Cargo.toml
-expect "rust appimage macos deps" Cargo.lock
-expect "deps" deny.toml
+expect "rust appimage macos deps notices" crates/flint-mcp/Cargo.toml
+expect "rust appimage macos deps notices" Cargo.lock
+expect "deps notices" deny.toml
+expect "notices" packaging/notices/overrides.tsv packaging/notices/embedded.tsv
+expect "notices scripts" scripts/notices.py scripts/generate-notices.sh
 expect "rust appimage macos workflows" .github/actions/gpui-linux-deps/action.yml
 expect "appimage scripts" scripts/package-appimage.sh
 expect "appimage" packaging/linux/ubuntu-runtime-packages.txt
@@ -28,8 +30,8 @@ expect "appimage scripts" scripts/smoke-mcp-linux.sh scripts/test-mcp-linux.sh
 expect "appimage macos scripts" scripts/check-no-automation.sh
 expect "scripts" scripts/check-theme-colors.sh
 expect "workflows" .github/workflows/pages.yml
-expect "rust app appimage macos deps scripts workflows" .github/workflows/ci.yml
-expect "rust app appimage macos deps scripts workflows" docs/TESTING.md scripts/ci-changes.sh
+expect "rust app appimage macos deps notices scripts workflows" .github/workflows/ci.yml
+expect "rust app appimage macos deps notices scripts workflows" docs/TESTING.md scripts/ci-changes.sh
 expect "" ""
 
 expect "rust appimage macos" rust-toolchain.toml
@@ -94,7 +96,7 @@ moved=$(cd "$repo" && git -c core.quotePath=false diff --name-only --no-renames 
 [ "$moved" = 2 ] || { echo "FAIL: expected the old path and the non-ASCII path under crates/, got $moved"; fail=1; }
 
 all=$(scripts/ci-changes.sh --all | grep -c '=true')
-[ "$all" = 7 ] || { echo "FAIL: --all turned on $all groups, want 7"; fail=1; }
+[ "$all" = 8 ] || { echo "FAIL: --all turned on $all groups, want 8"; fail=1; }
 
 if scripts/ci-changes.sh >/dev/null 2>&1; then
   echo "FAIL: no arguments must be a usage error"

@@ -24,11 +24,12 @@ use crate::connection::policy::{CredentialAccess, PluginRuns, Role};
 use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
-    BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, OfferTicket,
-    PluginApproval, PluginConsent, PluginOffer, SignIn, ViewKey, WatchedCluster, sign_in_of,
-    too_many_watched,
+    ApprovalOrigin, BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn,
+    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer, ProgramProblem,
+    SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
+use crate::settings::SettingsWrite;
 use crate::telemetry::{DiscoveryPace, KeptDiscovery, Telemetry};
 
 /// How long a connection that failed for a reason worth retrying waits before the next.
@@ -44,6 +45,63 @@ struct PendingOffer {
     consent: PluginConsent,
     fingerprint: Option<u64>,
     server: String,
+    /// What its approval is for. A Settings row's is saved with its Save.
+    origin: ApprovalOrigin,
+    /// [`KeptGrants::revocations`] when the offer was asked for: an Off since refuses its
+    /// approval. A Settings row's is counted when its Save is asked for instead.
+    revocations: u64,
+    /// Whether the view clicked showed the choice saved on, if known: an approval for the saved
+    /// choice made from a view that has changed since is refused, and writes nothing.
+    saved: Option<bool>,
+    /// The route keep watching applied to, and the saved entry's, when it was asked for
+    /// ([`OfferRoutes::of`]): the offer ends once either changes, a choice for the session used
+    /// or dropped, or a save or reload of the settings included, so a late approval never
+    /// carries over to another route.
+    routes: OfferRoutes,
+}
+
+/// What [`PendingOffer::routes`] holds.
+#[derive(Clone, PartialEq, Eq)]
+struct OfferRoutes {
+    kept: Option<String>,
+    saved: Option<String>,
+}
+
+impl OfferRoutes {
+    fn of(manager: &ClusterManager, id: &str) -> Self {
+        OfferRoutes {
+            kept: manager.kept_route(id).map(str::to_owned),
+            saved: manager
+                .settings
+                .watched_cluster(id)
+                .map(|entry| entry.server.clone()),
+        }
+    }
+}
+
+/// The consent a Settings save carries for a cluster it turns on, checked and sealed, to give
+/// once the save writes its entry.
+pub(super) struct SettingsConsent {
+    entry: WatchedCluster,
+    consent: PluginConsent,
+    /// The switch's offer it came from.
+    ticket: OfferTicket,
+    /// [`KeptGrants::revocations`] when the save was asked for: a grant ended since, before the
+    /// check or during it, is not brought back.
+    revocations: u64,
+    /// The kubeconfig files it was checked against.
+    paths: Vec<PathBuf>,
+}
+
+/// Why a choice for the session is refused: the context's route changed since it was asked on,
+/// such as by a proxy change.
+fn route_changed(id: &str) -> String {
+    format!("\"{id}\" now connects through another route. Check it and try again.")
+}
+
+/// Why a Settings row's background sign-in switch no longer counts.
+fn sign_in_again(id: &str) -> String {
+    format!("\"{id}\" changed. Turn its background sign-in on again, then save.")
 }
 
 /// The grants in force, shared with [`crate::CoreHandle`] so that ending one never waits for the
@@ -71,6 +129,25 @@ struct LiveGrants {
     /// own, while their [`HeldAccess`] lives.
     held: HashMap<u64, (ClusterId, CredentialAccess)>,
     next_held: u64,
+    /// Clusters whose background sign-in ended at its deadline still waiting for its turn, as
+    /// the manager handled it, for tests that tell that end from a run that started.
+    #[cfg(any(test, feature = "test-support"))]
+    waited_out: std::collections::HashSet<ClusterId>,
+    /// The clusters kept watching by a choice for the session (#962), as the manager last set
+    /// them: the saved choice turned off leaves their port-forwards.
+    session_on: HashSet<ClusterId>,
+    /// Of those, the ones without a saved entry: using the saved choice again turns them off.
+    session_only: HashSet<ClusterId>,
+    /// The number given to the last choice for the session sent.
+    last_session_sent: u64,
+    /// The choices for the session of each cluster sent and not yet handled, by number, in the
+    /// order sent, which is the order the manager handles them in.
+    session_queued: HashMap<ClusterId, std::collections::VecDeque<u64>>,
+    /// For each saved Off of a cluster sent while choices for the session were queued: the last
+    /// of those, and the port-forwards running then. Whether they end is decided once that one
+    /// is handled, by what the session's choices make of the cluster then. One started after
+    /// the Off is not among them, and a choice sent after it does not decide it.
+    forwards_undecided: HashMap<ClusterId, Vec<(u64, HashSet<u64>)>>,
 }
 
 /// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
@@ -151,17 +228,135 @@ impl KeptGrants {
         self.live().quitting
     }
 
+    /// Whether `id` is kept watching by a choice for the session alone, as the manager last
+    /// handled: using the saved choice again turns it off.
+    pub(crate) fn kept_for_session_only(&self, id: &str) -> bool {
+        self.live().session_only.contains(id)
+    }
+
+    /// Sets the clusters kept watching by a choice for the session (`on`), and of those, the
+    /// ones without a saved entry (`only`).
+    pub(crate) fn set_session_choices(&self, on: HashSet<ClusterId>, only: HashSet<ClusterId>) {
+        let mut live = self.live();
+        live.session_on = on;
+        live.session_only = only;
+    }
+
+    /// The saved choice of `id` turned off, before it is queued: its sign-in ends now. Its
+    /// port-forwards end too, unless a choice for the session keeps it watching (#962): they
+    /// survive as for a cluster kept watching. While a choice for the session sent before is
+    /// still queued, that is decided once it is handled
+    /// ([`ClusterManager::set_session_keep_watching`]), so one that turns it on keeps them.
+    pub(crate) fn saved_off(&self, forwards: &super::ForwardSignals, id: &str) {
+        self.revoke(id);
+        let ends = {
+            let mut live = self.live();
+            match live.session_queued.get(id).and_then(|queued| queued.back()) {
+                Some(&last) => {
+                    let running = forwards.of_cluster(id).into_iter().collect();
+                    live.forwards_undecided
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push((last, running));
+                    false
+                }
+                None => !live.session_on.contains(id),
+            }
+        };
+        if ends {
+            forwards.end_cluster(id);
+        }
+    }
+
+    /// A choice for the session of `id` is sent, before it is queued.
+    pub(crate) fn session_sent(&self, id: &str) {
+        let mut live = self.live();
+        live.last_session_sent += 1;
+        let sent = live.last_session_sent;
+        live.session_queued
+            .entry(id.to_owned())
+            .or_default()
+            .push_back(sent);
+    }
+
+    /// Whether port-forward `forward` of `cluster` waits for the choices for the session queued
+    /// before a saved Off ([`Self::saved_off`]): until they are handled, only that decides
+    /// whether it ends for keep watching.
+    pub(crate) fn forward_undecided(&self, cluster: &str, forward: u64) -> bool {
+        self.live()
+            .forwards_undecided
+            .get(cluster)
+            .is_some_and(|offs| offs.iter().any(|(_, ids)| ids.contains(&forward)))
+    }
+
+    /// The oldest choice for the session of `id` still queued was handled, and shared
+    /// ([`Self::set_session_choices`]). The port-forwards of each saved Off that waited for it
+    /// and nothing sent after it: whether they end is decided now.
+    fn session_applied(&self, id: &str) -> Vec<u64> {
+        let mut live = self.live();
+        let Some(queued) = live.session_queued.get_mut(id) else {
+            return Vec::new();
+        };
+        let Some(handled) = queued.pop_front() else {
+            return Vec::new();
+        };
+        if queued.is_empty() {
+            live.session_queued.remove(id);
+        }
+        let Some(offs) = live.forwards_undecided.get_mut(id) else {
+            return Vec::new();
+        };
+        let mut decided = HashSet::new();
+        offs.retain(|(waits_for, ids)| {
+            let due = *waits_for <= handled;
+            if due {
+                decided.extend(ids.iter().copied());
+            }
+            !due
+        });
+        if offs.is_empty() {
+            live.forwards_undecided.remove(id);
+        }
+        decided.into_iter().collect()
+    }
+
     /// How many times `id`'s grant was ended so far.
     pub(crate) fn revocations(&self, id: &str) -> u64 {
         self.live().revocations.get(id).copied().unwrap_or_default()
     }
 
-    fn hold(&self, id: &str, consent: &Arc<PluginConsent>) {
+    /// Holds `consent` for `id` only if its grant was ended exactly `revocations` times so far,
+    /// checked and held under one lock: an end that comes after finds it held. Whether it did.
+    fn hold_if_current(&self, id: &str, consent: &Arc<PluginConsent>, revocations: u64) -> bool {
         let mut live = self.live();
-        if live.quitting {
-            consent.void();
+        if live.quitting || live.revocations.get(id).copied().unwrap_or_default() != revocations {
+            return false;
         }
         live.consents.insert(id.to_owned(), Arc::clone(consent));
+        true
+    }
+
+    /// Each cluster `writes` turn on with a Settings row's sign-in switch, and how many times its
+    /// grant was ended so far: taken when the save is asked for, so an Off sent after it, while
+    /// it waits or is checked, refuses that consent.
+    pub(crate) fn signed_revocations(&self, writes: &[SettingsWrite]) -> HashMap<ClusterId, u64> {
+        let live = self.live();
+        writes
+            .iter()
+            .filter_map(|write| match write {
+                SettingsWrite::KeepWatching {
+                    context,
+                    on:
+                        Some(KeepWatchingOn {
+                            sign_in: Some(_), ..
+                        }),
+                } => Some((
+                    context.clone(),
+                    live.revocations.get(context).copied().unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Forgets every consent but those the manager still has.
@@ -209,6 +404,19 @@ impl KeptGrants {
     pub(crate) fn track_for_tests(&self) -> crate::connection::policy::PluginRun {
         self.0.runs.track()
     }
+
+    /// Notes that `id`'s background sign-in ended still waiting for its turn.
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_waited_out(&self, id: &str) {
+        self.live().waited_out.insert(id.to_owned());
+    }
+
+    /// Whether the manager has handled a background sign-in of `id` that ended at its deadline
+    /// still waiting for its turn, so its plugin never started.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn waited_out_for_tests(&self, id: &str) -> bool {
+        self.live().waited_out.contains(id)
+    }
 }
 
 /// What a launch found in the files as they are now.
@@ -236,6 +444,42 @@ fn launch_verdict(config: &LaunchFiles, context: &str, consent: &PluginConsent) 
     }
     match &sign_in_of(&loaded.merged, context) {
         SignIn::Plugin(definition) if consent.verify(definition) => LaunchVerdict::Same,
+        _ => LaunchVerdict::Changed,
+    }
+}
+
+/// What the files the saved settings name give `context` now, for the selected cluster's run:
+/// [`LaunchVerdict::Same`] only for the whole context definition `fingerprint` and the plugin
+/// definition and program `seal` was made over. Unlike a consent's check, another file list is no
+/// change by itself: only what defines the context counts. A file that could not be read is no
+/// reason to refuse only when it comes after every file that loaded, so it can't shadow any part
+/// of the definition; otherwise nothing is confirmed.
+fn selected_verdict(
+    config: &LaunchFiles,
+    context: &str,
+    fingerprint: u64,
+    seal: &PluginConsent,
+) -> LaunchVerdict {
+    let Ok(settings) = crate::settings::load_settings(&config.settings_dir) else {
+        return LaunchVerdict::Unconfirmed;
+    };
+    let listed =
+        crate::kubeconfig::paths_for_settings(&config.base, &settings, config.home.as_deref());
+    let loaded = crate::kubeconfig::load(&listed);
+    let at = |path: &PathBuf| listed.iter().position(|p| p == path);
+    let last_loaded = loaded.defines.iter().filter_map(|(path, _)| at(path)).max();
+    let shadows = loaded
+        .errors
+        .iter()
+        .any(|(path, _)| at(path).is_none_or(|at| last_loaded.is_some_and(|last| at < last)));
+    if shadows {
+        return LaunchVerdict::Unconfirmed;
+    }
+    if cluster::context_fingerprint(&loaded.merged, context) != Some(fingerprint) {
+        return LaunchVerdict::Changed;
+    }
+    match &sign_in_of(&loaded.merged, context) {
+        SignIn::Plugin(definition) if seal.verify(definition) => LaunchVerdict::Same,
         _ => LaunchVerdict::Changed,
     }
 }
@@ -284,6 +528,24 @@ impl Drop for KeptFeed {
     }
 }
 
+/// A choice of keep watching for the running session only (#962), with the route it was made
+/// for: like a saved entry, it holds for that route alone, and a context pointed elsewhere drops
+/// it. Never written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionChoice {
+    On(String),
+    Off(Option<String>),
+}
+
+impl SessionChoice {
+    fn route(&self) -> Option<&str> {
+        match self {
+            SessionChoice::On(route) => Some(route),
+            SessionChoice::Off(route) => route.as_deref(),
+        }
+    }
+}
+
 /// What the manager keeps for watched clusters.
 pub(super) struct KeepWatch {
     feeds: HashMap<ClusterId, KeptFeed>,
@@ -297,6 +559,12 @@ pub(super) struct KeepWatch {
     consents: HashMap<ClusterId, Arc<PluginConsent>>,
     /// The newest offer of each cluster.
     offers: HashMap<ClusterId, PendingOffer>,
+    /// The newest offer of each Settings row's background sign-in switch, used up by the Save
+    /// that carries it ([`ClusterManager::check_keep_watching_writes`]).
+    settings_offers: HashMap<ClusterId, PendingOffer>,
+    /// The offer each consent given by a Settings save came from, while that consent holds: the
+    /// same save asked again gets the same answer, not a refusal for an offer used up.
+    settings_given: HashMap<ClusterId, OfferTicket>,
     /// Names definitions in views. Without one, no toggle can be turned on.
     view_key: Option<ViewKey>,
     /// Consent a confirmed change broke. It stays void even if the change is undone later.
@@ -304,6 +572,10 @@ pub(super) struct KeepWatch {
     /// Stopped by the person while the settings still list them, because the write failed or
     /// the settings could not be read.
     turned_off: HashSet<ClusterId>,
+    /// Choices for the running session only, which win over the saved ones. Gone on quit.
+    session: HashMap<ClusterId, SessionChoice>,
+    /// The route each consent was given on ([`ClusterManager::hold_consent`]).
+    consent_routes: HashMap<ClusterId, String>,
     grants: KeptGrants,
     retry_at: HashMap<ClusterId, Instant>,
     next_attempt: u64,
@@ -326,9 +598,13 @@ impl Default for KeepWatch {
             out_of_time: HashSet::new(),
             consents: HashMap::new(),
             offers: HashMap::new(),
+            settings_offers: HashMap::new(),
+            settings_given: HashMap::new(),
             view_key: ViewKey::new(),
             voided: HashSet::new(),
             turned_off: HashSet::new(),
+            session: HashMap::new(),
+            consent_routes: HashMap::new(),
             grants: KeptGrants::default(),
             retry_at: HashMap::new(),
             next_attempt: 1,
@@ -408,14 +684,21 @@ impl ClusterManager {
         self.keep.sign_ins = Some((Arc::clone(&self.kubeconfig), known));
     }
 
-    /// The toggle's state for `id` now.
+    /// The toggle's state for `id` now. One kept watching past [`MAX_WATCHED_CLUSTERS`] is off
+    /// until a slot frees ([`Self::admitted`]): nothing runs for it, so nothing says it does.
     pub(super) fn keep_status(&self, id: &str) -> KeepWatching {
-        let Some(entry) = self.settings.watched_cluster(id) else {
-            return KeepWatching::Off;
-        };
-        if self.keep.turned_off.contains(id) {
+        if self.is_kept(id) && !self.admitted(id) {
             return KeepWatching::Off;
         }
+        self.uncapped_status(id)
+    }
+
+    /// [`Self::keep_status`] leaving out the cap: what a change of definition is judged by, so a
+    /// consent it broke stays void whether or not the cluster has a slot now.
+    fn uncapped_status(&self, id: &str) -> KeepWatching {
+        let Some(route) = self.kept_route(id) else {
+            return KeepWatching::Off;
+        };
         let Some(slot) = self.cluster(id) else {
             // Missing from a load that could not read every file says nothing about it.
             return if self.contexts.removed(id) {
@@ -428,7 +711,7 @@ impl ClusterManager {
         if self.paused(id) || self.unsettled(id) || !self.contexts.shown(id, shown).confirmed {
             return KeepWatching::Paused;
         }
-        if slot.info.grant_server().as_deref() != Some(entry.server.as_str()) {
+        if slot.info.grant_server().as_deref() != Some(route) {
             return KeepWatching::NeedsConfirming;
         }
         // Signed in once from its home card: watching on that connection alone, until it ends.
@@ -442,9 +725,7 @@ impl ClusterManager {
         let agreed = match &*self.sign_in(id) {
             SignIn::Static => !self.keep.consents.contains_key(id),
             SignIn::Plugin(definition) => self
-                .keep
-                .consents
-                .get(id)
+                .consent_on(id, route)
                 .is_some_and(|consent| consent.holds(definition)),
             SignIn::Provider | SignIn::Unknown => false,
         };
@@ -610,6 +891,9 @@ impl ClusterManager {
         self.refresh_sign_ins();
         self.void_broken_consents();
         self.end_unconsented_members();
+        // Over the cap, a file edited by hand or a reload keeps and starts only the first ones.
+        let mut watched = self.kept_clusters();
+        watched.truncate(MAX_WATCHED_CLUSTERS);
         let running: Vec<ClusterId> = self.keep.feeds.keys().cloned().collect();
         for id in running {
             let slot = self.cluster(&id);
@@ -619,7 +903,7 @@ impl ClusterManager {
                 self.keep.feeds.get(&id).is_some_and(|kept| {
                     kept.fingerprint == current && kept.generation == generation
                 });
-            if !same || !self.wants_kept_feed(&id) {
+            if !same || !self.wants_kept_feed(&id) || !watched.contains(&id) {
                 self.keep.feeds.remove(&id);
             }
         }
@@ -638,14 +922,6 @@ impl ClusterManager {
                 }
             }
         }
-        // Over the cap, a file edited by hand starts only the first ones.
-        let watched: Vec<ClusterId> = self
-            .settings
-            .watched_clusters
-            .iter()
-            .take(MAX_WATCHED_CLUSTERS)
-            .map(|entry| entry.context.clone())
-            .collect();
         self.keep
             .stopped
             .retain(|id, _| watched.iter().any(|name| name == id));
@@ -664,10 +940,20 @@ impl ClusterManager {
     /// Removes consent a confirmed definition no longer matches, or whose entry is gone, for
     /// good. A paused context is not judged: what it shows may only be a fallback.
     fn void_broken_consents(&mut self) {
-        let settings = &self.settings;
-        self.keep
+        self.drop_moved_session_choices();
+        // What is saved may have changed since: a save, a reload or a file edited by hand.
+        self.share_session_choices();
+        let unkept: Vec<ClusterId> = self
+            .keep
             .consents
-            .retain(|id, _| settings.watched_cluster(id).is_some());
+            .keys()
+            .filter(|id| !self.is_kept(id))
+            .cloned()
+            .collect();
+        for id in unkept {
+            self.keep.consents.remove(&id);
+        }
+        let settings = &self.settings;
         // Unreadable settings hide every entry: what was turned off stays off once they are back.
         if self.settings_error.is_none() {
             self.keep
@@ -675,15 +961,32 @@ impl ClusterManager {
                 .retain(|id| settings.watched_cluster(id).is_some());
         }
         let clusters = &self.clusters;
+        let moved: Vec<ClusterId> = self
+            .keep
+            .offers
+            .iter()
+            .filter(|(id, offer)| offer.routes != OfferRoutes::of(self, id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in moved {
+            self.keep.offers.remove(&id);
+        }
         self.keep
             .offers
             .retain(|id, _| clusters.iter().any(|slot| slot.info.name == *id));
+        self.keep
+            .settings_offers
+            .retain(|id, _| clusters.iter().any(|slot| slot.info.name == *id));
+        let consents = &self.keep.consents;
+        self.keep
+            .settings_given
+            .retain(|id, _| consents.contains_key(id));
         let broken: Vec<ClusterId> = self
             .keep
             .consents
             .iter()
             .filter(|(id, consent)| {
-                consent.is_void() || self.keep_status(id) == KeepWatching::NeedsConfirming
+                consent.is_void() || self.uncapped_status(id) == KeepWatching::NeedsConfirming
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -699,12 +1002,7 @@ impl ClusterManager {
     /// are now must still define what was agreed to, whether or not a change has been noticed.
     /// A confirmed difference ends the consent at once, so undoing it later brings nothing back.
     pub(super) fn launch_check(&self, id: &str, consent: Arc<PluginConsent>) -> cluster::SendCheck {
-        let files = LaunchFiles {
-            paths: self.kubeconfig_paths.clone(),
-            base: self.config.kubeconfig_base.clone(),
-            home: self.config.home.clone(),
-            settings_dir: self.config.config_dir.clone(),
-        };
+        let files = self.launch_files();
         let context = id.to_owned();
         let wake = self.internal_tx.clone();
         cluster::SendCheck::new(move || {
@@ -729,16 +1027,92 @@ impl ClusterManager {
         })
     }
 
+    /// Where a launch check reads the current definition from.
+    fn launch_files(&self) -> LaunchFiles {
+        LaunchFiles {
+            paths: self.kubeconfig_paths.clone(),
+            base: self.config.kubeconfig_base.clone(),
+            home: self.config.home.clone(),
+            settings_dir: self.config.config_dir.clone(),
+        }
+    }
+
+    /// The check the selected cluster's plugin run asks once the sign-in slot came, right before
+    /// it starts: the files as they are then must still give the context the whole definition
+    /// (`fingerprint`) its attempt started on, and the same plugin definition and program
+    /// ([`selected_verdict`]). A slot wait can be long, and the definition may change during it.
+    /// Files that define something else do not matter. `None` for a cluster whose credential
+    /// runs no plugin; anything that can't be confirmed refuses the start.
+    pub(super) fn selected_launch_check(&self, id: &str) -> Option<cluster::SendCheck> {
+        let SignIn::Plugin(definition) = &*self.sign_in(id) else {
+            return None;
+        };
+        let refuse = |why: String| {
+            cluster::SendCheck::new(move || {
+                let why = why.clone();
+                Box::pin(async move { Err(why) })
+            })
+        };
+        // Nothing to seal, and nothing would start: the error says why, naming the plugin. A
+        // retry makes a new check, so one installed or made executable since then is sealed and
+        // run.
+        match definition.program_problem() {
+            Some(ProgramProblem::Missing) => {
+                return Some(refuse(crate::auth_plugin::PROGRAM_MISSING.to_owned()));
+            }
+            Some(ProgramProblem::NotExecutable) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::not_executable(command)));
+            }
+            Some(ProgramProblem::Directory) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::directory(command)));
+            }
+            None => {}
+        }
+        let (Some(seal), Some(fingerprint)) = (
+            PluginConsent::seal(definition),
+            self.cluster(id).and_then(|slot| slot.fingerprint),
+        ) else {
+            return Some(refuse(
+                "Flint could not check its sign-in command before running it".to_owned(),
+            ));
+        };
+        let (files, seal) = (self.launch_files(), Arc::new(seal));
+        let context = id.to_owned();
+        Some(cluster::SendCheck::new(move || {
+            let (files, context, seal) = (files.clone(), context.clone(), Arc::clone(&seal));
+            Box::pin(async move {
+                let verdict = tokio::task::spawn_blocking(move || {
+                    selected_verdict(&files, &context, fingerprint, &seal)
+                })
+                .await
+                .unwrap_or(LaunchVerdict::Unconfirmed);
+                match verdict {
+                    LaunchVerdict::Same => Ok(()),
+                    _ => Err("its definition changed while it waited; try again".to_owned()),
+                }
+            })
+        }))
+    }
+
     /// `id`'s background sign-in consent, if it holds for the definition shown now. A pause does
     /// not end it: a paused connection runs nothing anyway.
     pub(super) fn member_consent(&self, id: &str) -> Option<Arc<PluginConsent>> {
         let consent = self.keep.consents.get(id).filter(|c| !c.is_void())?;
-        // Given for the route keep watching was turned on for: another proxy is another route,
-        // even before a pass of `sync_keep_watching` voids it.
-        let entry = self.settings.watched_cluster(id)?;
-        if self.cluster(id)?.info.grant_server().as_deref() != Some(entry.server.as_str()) {
+        // Past the cap nothing runs in the background, a member's connection included.
+        if !self.admitted(id) {
             return None;
         }
+        // Given for the route keep watching was turned on for: another proxy is another route,
+        // even before a pass of `sync_keep_watching` voids it.
+        let route = self.kept_route(id)?;
+        if self.cluster(id)?.info.grant_server().as_deref() != Some(route) {
+            return None;
+        }
+        // And the route it was given on: one given for the saved route does not carry over to
+        // the session's choice on another, nor back.
+        self.consent_on(id, route)?;
         match &*self.sign_in(id) {
             SignIn::Plugin(definition) if consent.holds(definition) => Some(Arc::clone(consent)),
             _ => None,
@@ -817,9 +1191,8 @@ impl ClusterManager {
         let attempt = self.next_kept_attempt();
         let runs_plugin = matches!(&*self.sign_in(id), SignIn::Plugin(_));
         let check = self
-            .keep
-            .consents
-            .get(id)
+            .kept_route(id)
+            .and_then(|route| self.consent_on(id, route))
             .filter(|_| runs_plugin)
             .map(|consent| self.launch_check(id, Arc::clone(consent)));
         let failed = self.internal_tx.clone();
@@ -865,11 +1238,17 @@ impl ClusterManager {
         let shown = self.cluster(id).and_then(|slot| slot.info.server.clone());
         let pin = self.contexts.pin(id, shown.as_deref());
         let (name, task_access) = (id.to_owned(), access.clone());
-        let connects = Arc::clone(&self.keep.connects);
+        // A Sign in click's connection takes no permit: queued behind kept connections waiting
+        // for theirs, it would not reach the sign-in slot, which goes ahead of them.
+        let connects = (!access.signed_in_once_access()).then(|| Arc::clone(&self.keep.connects));
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
-            let Ok(_turn) = connects.acquire_owned().await else {
-                return;
+            let _turn = match connects {
+                Some(connects) => match connects.acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return,
+                },
+                None => None,
             };
             // Under the proxy setting this load chose its routes with.
             let result = crate::connection::proxy::pinned_to(
@@ -988,6 +1367,10 @@ impl ClusterManager {
                 self.stop_kept(id, out_of_time);
             }
             Err(_) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if kept.access.waited_out() {
+                    self.keep.grants.note_waited_out(id);
+                }
                 self.keep.feeds.remove(id);
                 self.keep
                     .retry_at
@@ -1026,6 +1409,25 @@ impl ClusterManager {
         }
     }
 
+    /// Ends `id`'s kept feed signed in once from its home card if its program has not started
+    /// (its run still waits for the sign-in slot), and leaves the cluster waiting for a sign-in,
+    /// with nothing counted as failed. `Some(true)` if it did, `Some(false)` if its program had
+    /// already started (decided with the start, [`CredentialAccess::withdraw`]), `None` without
+    /// such a feed.
+    pub(super) fn cancel_kept_sign_in(&mut self, id: &str) -> Option<bool> {
+        let kept = self.keep.feeds.get(id).filter(|kept| kept.once.is_some())?;
+        if !kept.access.withdraw() {
+            return Some(false);
+        }
+        kept.access.revoke();
+        if self.keep.stopped.contains_key(id) {
+            self.keep.feeds.remove(id);
+        } else {
+            self.stop_kept(id, false);
+        }
+        Some(true)
+    }
+
     /// Stops `id` until the person acts, keeping its last values in memory, marked with their age.
     /// `out_of_time`: the access that failed ran out of time in a background sign-in, read from
     /// that access alone, so an older one's says nothing of this failure.
@@ -1057,25 +1459,17 @@ impl ClusterManager {
     /// for a credential that runs nothing, on the definition `shown`.
     pub(super) async fn set_keep_watching(&mut self, id: ClusterId, shown: Option<u64>) {
         let Some(shown) = shown else {
-            self.keep.consents.remove(&id);
-            self.keep.offers.remove(&id);
-            self.keep.feeds.remove(&id);
             // Before the settings write below: nothing reads through the kept connection after.
-            self.drop_stale_warm_lists(&id);
-            self.keep_watching_acted_on(&id);
-            self.keep.voided.remove(&id);
-            self.keep.turned_off.insert(id.clone());
+            self.stop_keep_watching_now(&id);
             let name = id.clone();
             self.write_settings("keep watching", move |dir| {
                 crate::settings::set_watched_cluster(dir, &name, None)
             })
             .await;
-            if self.settings.watched_cluster(&id).is_none() {
-                self.keep.turned_off.remove(&id);
-            }
+            self.stopped_keep_watching_written(&id);
             return;
         };
-        let entry = match self.watch_entry(&id, shown) {
+        let entry = match self.watch_entry(&id, shown, true) {
             Ok(entry) => entry,
             Err(why) => {
                 self.emit(Event::Error(why));
@@ -1085,19 +1479,337 @@ impl ClusterManager {
         self.save_watched(id, entry, None).await;
     }
 
-    /// Writes `id`'s entry, and holds `consent` only if the entry is there afterwards.
+    /// Stops `id`'s watch at once, whether or not its entry can then be removed: no feed, offer
+    /// or consent is left, and it stays off until [`Self::stopped_keep_watching_written`]. A
+    /// choice for the session still decides whether it is kept watching, but its consent ended
+    /// with the grant ([`crate::CoreHandle::send`]): a sign-in command runs again only once its
+    /// background sign-in is turned on again.
+    fn stop_keep_watching_now(&mut self, id: &ClusterId) {
+        self.end_kept_now(id);
+        self.keep.turned_off.insert(id.clone());
+    }
+
+    /// Ends `id`'s feed, offer and consent at once.
+    fn end_kept_now(&mut self, id: &str) {
+        self.keep.consents.remove(id);
+        self.keep.offers.remove(id);
+        self.keep.settings_offers.remove(id);
+        self.keep.settings_given.remove(id);
+        self.keep.feeds.remove(id);
+        self.drop_stale_warm_lists(id);
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+    }
+
+    /// After the write that removes `id`'s entry: once it is gone, nothing holds it off.
+    fn stopped_keep_watching_written(&mut self, id: &str) {
+        if self.settings.watched_cluster(id).is_none() {
+            self.keep.turned_off.remove(id);
+        }
+    }
+
+    /// Before the write that adds `id`'s entry: a stop or a turn-off before it no longer counts.
+    fn starting_keep_watching(&mut self, id: &str) {
+        self.keep_watching_acted_on(id);
+        self.keep.voided.remove(id);
+        self.keep.turned_off.remove(id);
+    }
+
+    /// Checks the keep-watching writes of a Settings save ([`SettingsWrite::KeepWatching`]) as
+    /// the overview's toggle is checked: each turned on must still be the definition and server
+    /// it was asked on and be one Flint can watch, and the clusters watched once the save is in
+    /// may not pass [`MAX_WATCHED_CLUSTERS`]. A save that turns one on may not also change the
+    /// kubeconfig files, since it was checked against the definitions the files give now. A
+    /// row's background sign-in switch ([`KeepWatchingOn::sign_in`]) must still be the newest
+    /// offer, over the same definition, server and program: the program is read again here, so
+    /// a replaced one refuses. Its grant may not have been ended since the save was asked for:
+    /// `revoked` holds [`KeptGrants::revocations`] then ([`KeptGrants::signed_revocations`]).
+    /// The same consent asked again once given, by a save retried, is answered as before. `Err`
+    /// refuses the whole save, and has no other effect; `Ok` holds the consents to give once it
+    /// is written ([`Self::wrote_keep_watching`]), the offers they came from used up.
+    pub(super) async fn check_keep_watching_writes(
+        &mut self,
+        writes: &[SettingsWrite],
+        revoked: &HashMap<ClusterId, u64>,
+    ) -> Result<Vec<SettingsConsent>, String> {
+        self.void_broken_consents();
+        let mut kept: HashSet<&str> = self
+            .settings
+            .watched_clusters
+            .iter()
+            .map(|entry| entry.context.as_str())
+            .collect();
+        let mut turns_on = false;
+        let mut signs_in = Vec::new();
+        for write in writes {
+            let SettingsWrite::KeepWatching { context, on } = write else {
+                continue;
+            };
+            match on {
+                None => {
+                    kept.remove(context.as_str());
+                }
+                Some(on) => {
+                    turns_on = true;
+                    let entry = self.settings_entry(context, on)?;
+                    if let Some(approval) = &on.sign_in {
+                        let asked = revoked
+                            .get(context)
+                            .copied()
+                            .filter(|asked| *asked == self.keep.grants.revocations(context))
+                            .ok_or_else(|| sign_in_again(context))?;
+                        if self.settings_offer_holds(context, on, approval)? {
+                            signs_in.push((entry, asked));
+                        }
+                    }
+                    kept.insert(context.as_str());
+                }
+            }
+        }
+        // The session's choices win over what is saved, and count toward the cap too.
+        for (id, choice) in &self.keep.session {
+            match choice {
+                SessionChoice::On(_) => kept.insert(id.as_str()),
+                SessionChoice::Off(_) => kept.remove(id.as_str()),
+            };
+        }
+        if turns_on && kept.len() > MAX_WATCHED_CLUSTERS {
+            return Err(too_many_watched());
+        }
+        if turns_on && self.moves_kubeconfig(writes) {
+            return Err("Save the kubeconfig files first, then turn on Keep watching.".to_owned());
+        }
+        if signs_in.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Nothing is used up until every check above passed: a refused save changes nothing.
+        let mut sealed = Vec::new();
+        for (entry, asked) in signs_in {
+            let Some(offer) = self.keep.settings_offers.remove(&entry.context) else {
+                return Err(sign_in_again(&entry.context));
+            };
+            let sign_in = self.sign_in(&entry.context);
+            sealed.push((entry, asked, offer, sign_in));
+        }
+        // The program is read off the manager's thread; an unchanged one is not read again.
+        let verified = tokio::task::spawn_blocking(move || {
+            sealed
+                .into_iter()
+                .map(|(entry, asked, offer, sign_in)| {
+                    let same = matches!(
+                        &*sign_in,
+                        SignIn::Plugin(definition) if offer.consent.verify(definition)
+                    );
+                    (entry, asked, offer, same)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| "Flint could not check the sign-in command.".to_owned())?;
+        let mut consents = Vec::new();
+        for (entry, asked, offer, same) in verified {
+            // Ended while the program was read: the later choice wins.
+            if !same || self.keep.grants.revocations(&entry.context) != asked {
+                return Err(sign_in_again(&entry.context));
+            }
+            consents.push(SettingsConsent {
+                revocations: asked,
+                paths: self.kubeconfig_paths.clone(),
+                ticket: offer.ticket,
+                entry,
+                consent: offer.consent,
+            });
+        }
+        Ok(consents)
+    }
+
+    /// Whether the newest offer of `id`'s Settings switch is `approval`, over the definition and
+    /// server `on` was asked on, and its seal still holds for the definition shown now: `true`.
+    /// `false` when that offer was already given by a save written before, whose consent and
+    /// entry still hold: a save asked again gets the same answer.
+    fn settings_offer_holds(
+        &self,
+        id: &str,
+        on: &KeepWatchingOn,
+        approval: &PluginApproval,
+    ) -> Result<bool, String> {
+        if approval.context != id {
+            return Err(sign_in_again(id));
+        }
+        let Some(offer) = self
+            .keep
+            .settings_offers
+            .get(id)
+            .filter(|offer| offer.ticket == approval.ticket)
+        else {
+            let given = self.keep.settings_given.get(id) == Some(&approval.ticket)
+                && self.keep.consents.contains_key(id)
+                && self
+                    .settings
+                    .watched_cluster(id)
+                    .is_some_and(|entry| entry.server == on.server);
+            return if given {
+                Ok(false)
+            } else {
+                Err(sign_in_again(id))
+            };
+        };
+        if offer.fingerprint != Some(on.definition) || offer.server != on.server {
+            return Err(sign_in_again(id));
+        }
+        match &*self.sign_in(id) {
+            SignIn::Plugin(definition) if offer.consent.holds(definition) => Ok(true),
+            _ => Err(sign_in_again(id)),
+        }
+    }
+
+    /// A Settings save refused before anything of it was written: what it turned off is still
+    /// turned off, as the toggle's Off is whether or not its write lands. Its grant was already
+    /// ended ([`crate::CoreHandle::write_settings`]); its feed stops too, and it stays off until
+    /// its entry is gone.
+    pub(super) fn refused_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on: None } = write {
+                self.stop_keep_watching_now(context);
+                self.stopped_keep_watching_written(context);
+            }
+        }
+    }
+
+    /// Whether saving `writes` would change the kubeconfig files read.
+    fn moves_kubeconfig(&self, writes: &[SettingsWrite]) -> bool {
+        let mut after = (*self.settings).clone();
+        for write in writes {
+            write.apply(&mut after);
+        }
+        crate::kubeconfig::paths_for_settings(
+            &self.config.kubeconfig_base,
+            &after,
+            self.config.home.as_deref(),
+        ) != self.kubeconfig_paths
+    }
+
+    /// An offer for `id`'s background sign-in from a Settings row's switch, if `shown` still
+    /// names its definition and nothing but the cap refuses it, which its Save counts. It seals
+    /// the definition and the program it runs now, as the overview's toggle does; nothing runs
+    /// until a Save carrying it writes the entry. Replaces any earlier one.
+    pub(super) fn offer_settings_sign_in(
+        &mut self,
+        id: &str,
+        shown: u64,
+    ) -> Result<PluginOffer, String> {
+        self.void_broken_consents();
+        self.keep.settings_offers.remove(id);
+        let Some(slot) = self.cluster(id) else {
+            return Err(format!("cluster \"{id}\" no longer exists"));
+        };
+        let fingerprint = slot.fingerprint;
+        let Some(server) = slot.info.grant_server() else {
+            return Err(format!("\"{id}\" names no server."));
+        };
+        if let Some(why) = self.watch_refusal(id) {
+            return Err(why);
+        }
+        let consent = self.seal_shown_plugin(id, shown)?;
+        let ticket =
+            OfferTicket::new().ok_or_else(|| "Flint could not record this choice.".to_owned())?;
+        self.keep.settings_offers.insert(
+            id.to_owned(),
+            PendingOffer {
+                ticket: ticket.clone(),
+                consent,
+                fingerprint,
+                server,
+                origin: ApprovalOrigin::Saved,
+                revocations: self.keep.grants.revocations(id),
+                saved: None,
+                routes: OfferRoutes::of(self, id),
+            },
+        );
+        Ok(PluginOffer {
+            context: id.to_owned(),
+            ticket,
+        })
+    }
+
+    /// Before a checked Settings save is written: clusters it turns off stop at once, as the
+    /// toggle stops them, and those it turns on may start once their entry is in.
+    pub(super) fn writing_keep_watching(&mut self, writes: &[SettingsWrite]) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on } = write {
+                match on {
+                    None => self.stop_keep_watching_now(context),
+                    Some(_) => self.starting_keep_watching(context),
+                }
+            }
+        }
+    }
+
+    /// After a Settings save, `written` or not: a cluster it turned off stays off until its
+    /// entry is gone, and each of `consents` is given only if the save wrote its entry, its grant
+    /// was not ended meanwhile, and the kubeconfig files are the ones it was checked against.
+    pub(super) fn wrote_keep_watching(
+        &mut self,
+        writes: &[SettingsWrite],
+        consents: Vec<SettingsConsent>,
+        written: bool,
+    ) {
+        for write in writes {
+            if let SettingsWrite::KeepWatching { context, on: None } = write {
+                self.stopped_keep_watching_written(context);
+            }
+        }
+        if !written {
+            return;
+        }
+        for given in consents {
+            let saved = self.settings.watched_cluster(&given.entry.context) == Some(&given.entry);
+            // Off for the session wins over the saved choice: nothing is held for it.
+            if !saved || self.kubeconfig_paths != given.paths || !self.is_kept(&given.entry.context)
+            {
+                continue;
+            }
+            // Checked under the grants' lock, so an Off sent from now on finds it held and ends it.
+            let id = given.entry.context;
+            if self.hold_consent(&id, &given.entry.server, given.consent, given.revocations) {
+                self.keep.settings_given.insert(id, given.ticket);
+            }
+        }
+    }
+
+    /// The entry for turning `id` on from Settings, if it still has exactly the definition and
+    /// server `on` was asked on and nothing but the cap refuses it, which the caller counts.
+    fn settings_entry(&self, id: &str, on: &KeepWatchingOn) -> Result<WatchedCluster, String> {
+        let Some(slot) = self.cluster(id) else {
+            return Err(format!("cluster \"{id}\" no longer exists"));
+        };
+        if slot.fingerprint != Some(on.definition)
+            || slot.info.grant_server().as_deref() != Some(on.server.as_str())
+        {
+            return Err(format!(
+                "\"{id}\" changed since Keep watching was turned on. Turn it on again."
+            ));
+        }
+        if let Some(why) = self.watch_refusal(id) {
+            return Err(why);
+        }
+        Ok(WatchedCluster {
+            context: id.to_owned(),
+            server: on.server.clone(),
+        })
+    }
+
+    /// Writes `id`'s entry, and holds `consent` only if the entry is there afterwards and its
+    /// grant was ended exactly the count it carries so far ([`KeptGrants::hold_if_current`]).
     async fn save_watched(
         &mut self,
         id: ClusterId,
         entry: WatchedCluster,
-        consent: Option<PluginConsent>,
+        consent: Option<(PluginConsent, u64)>,
     ) {
-        self.keep_watching_acted_on(&id);
-        self.keep.voided.remove(&id);
-        self.keep.turned_off.remove(&id);
+        self.starting_keep_watching(&id);
         let server = entry.server.clone();
         let name = id.clone();
-        let revocations = self.keep.grants.revocations(&id);
         self.write_settings("keep watching", move |dir| {
             crate::settings::set_watched_cluster(dir, &name, Some(entry))
         })
@@ -1106,36 +1818,292 @@ impl ClusterManager {
             .settings
             .watched_cluster(&id)
             .is_some_and(|entry| entry.server == server);
-        // Turned off while this was being saved: the later choice wins.
-        let current = self.keep.grants.revocations(&id) == revocations;
-        if let (true, true, Some(consent)) = (saved, current, consent) {
-            let consent = Arc::new(consent);
-            self.keep.grants.hold(&id, &consent);
-            self.keep.consents.insert(id, consent);
+        let Some((consent, revocations)) = consent.filter(|_| saved) else {
+            return;
+        };
+        // Turned off since the offer was asked for, or off for the session: nothing is held.
+        self.hold_consent(&id, &server, consent, revocations);
+    }
+
+    /// Whether a choice for the session keeps `id` watching, whatever its sign-in waits for, and
+    /// it has a slot under the cap ([`Self::admitted`]).
+    pub(super) fn kept_by_choice(&self, id: &str) -> bool {
+        matches!(self.keep.session.get(id), Some(SessionChoice::On(_))) && self.admitted(id)
+    }
+
+    /// Whether `id` is among the first [`MAX_WATCHED_CLUSTERS`] kept watching
+    /// ([`Self::kept_clusters`]): only those run, keep their port-forwards across a switch and
+    /// use a background sign-in consent. One past it keeps its choice and resumes once a slot
+    /// frees.
+    pub(super) fn admitted(&self, id: &str) -> bool {
+        self.kept_clusters()
+            .iter()
+            .take(MAX_WATCHED_CLUSTERS)
+            .any(|kept| kept == id)
+    }
+
+    /// Whether `id` is kept watching: by the session's choice if one is set, else by its saved
+    /// entry, unless it was turned off.
+    fn is_kept(&self, id: &str) -> bool {
+        self.kept_route(id).is_some()
+    }
+
+    /// The route `id` is kept watching for, if it is ([`Self::is_kept`]). A choice for the
+    /// session wins over the saved one.
+    pub(super) fn kept_route(&self, id: &str) -> Option<&str> {
+        match self.keep.session.get(id) {
+            Some(SessionChoice::On(route)) => Some(route),
+            Some(SessionChoice::Off(_)) => None,
+            None if self.keep.turned_off.contains(id) => None,
+            None => self
+                .settings
+                .watched_cluster(id)
+                .map(|entry| entry.server.as_str()),
         }
     }
 
-    /// Whether `id` is on the list of clusters to keep watching and was not turned off.
-    fn is_kept(&self, id: &str) -> bool {
-        self.settings.watched_cluster(id).is_some() && !self.keep.turned_off.contains(id)
+    /// The clusters kept watching, saved ones first in their saved order, then those on for the
+    /// session alone. Uncapped: a caller takes the first [`MAX_WATCHED_CLUSTERS`].
+    pub(super) fn kept_clusters(&self) -> Vec<ClusterId> {
+        let mut kept: Vec<ClusterId> = self
+            .settings
+            .watched_clusters
+            .iter()
+            .map(|entry| entry.context.clone())
+            .filter(|id| !matches!(self.keep.session.get(id), Some(SessionChoice::Off(_))))
+            .collect();
+        let mut session: Vec<ClusterId> = self
+            .keep
+            .session
+            .iter()
+            .filter(|(id, choice)| matches!(choice, SessionChoice::On(_)) && !kept.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        session.sort();
+        kept.extend(session);
+        kept
+    }
+
+    /// Sets `id`'s keep watching for the running session only, or drops that choice, as a
+    /// command sent through the handle ([`KeptGrants::session_sent`]). Nothing is written.
+    /// Turning it on is checked as the saved toggle is, over the definition and route `On` was
+    /// asked on, and lets no exec plugin run: that takes the background sign-in toggle. Once no
+    /// other choice for the session is queued for `id`, a saved Off sent meanwhile ends its
+    /// port-forwards unless the session keeps it watching ([`KeptGrants::saved_off`]).
+    pub(super) fn set_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
+        self.apply_session_keep_watching(id.clone(), choice);
+        let undecided = self.keep.grants.session_applied(&id);
+        if !undecided.is_empty() && !self.kept_by_choice(&id) {
+            self.forward_signals().end(&undecided);
+        }
+    }
+
+    fn apply_session_keep_watching(&mut self, id: ClusterId, choice: SessionKeepWatching) {
+        match choice {
+            SessionKeepWatching::On { definition, route } => {
+                match self.watch_entry(&id, definition, false) {
+                    // Sent before a proxy change and handled after it: not the route it was
+                    // asked on.
+                    Ok(entry) if entry.server != route => {
+                        self.emit(Event::Error(route_changed(&id)));
+                    }
+                    Ok(entry) => {
+                        self.keep_watching_acted_on(&id);
+                        self.keep.voided.remove(&id);
+                        self.keep
+                            .session
+                            .insert(id, SessionChoice::On(entry.server));
+                    }
+                    Err(why) => self.emit(Event::Error(why)),
+                }
+            }
+            SessionKeepWatching::Off { route } => {
+                // Its grant was ended when it was sent, whatever the route now, and so is all
+                // it held: a refused Off leaves no consent, offer or feed of the grant behind.
+                self.keep.grants_revoke(&id);
+                self.end_kept_now(&id);
+                if self.cluster(&id).and_then(|slot| slot.info.grant_server()) != route {
+                    self.emit(Event::Error(route_changed(&id)));
+                    return;
+                }
+                self.keep.session.insert(id, SessionChoice::Off(route));
+            }
+            SessionKeepWatching::UseSaved => {
+                let was_kept = self.is_kept(&id);
+                let Some(choice) = self.keep.session.remove(&id) else {
+                    return;
+                };
+                // A saved on coming back counts toward the cap as a turn on does, over what is
+                // kept watching now, the session's alone included.
+                if !was_kept
+                    && self.is_kept(&id)
+                    && self.kept_clusters().len() > MAX_WATCHED_CLUSTERS
+                {
+                    self.keep.session.insert(id, choice);
+                    self.emit(Event::Error(too_many_watched()));
+                    return;
+                }
+                if was_kept && !self.is_kept(&id) {
+                    self.keep.grants_revoke(&id);
+                    self.end_kept_now(&id);
+                } else if !was_kept && self.is_kept(&id) {
+                    self.keep_watching_acted_on(&id);
+                }
+            }
+        }
+        self.share_session_choices();
+    }
+
+    /// Tells the grants which clusters a choice for the session keeps watching with a slot under
+    /// the cap, so their port-forwards survive a saved Off, and which are on for the session alone.
+    fn share_session_choices(&self) {
+        let on: HashSet<ClusterId> = self
+            .keep
+            .session
+            .keys()
+            .filter(|id| self.kept_by_choice(id))
+            .cloned()
+            .collect();
+        let only = self
+            .keep
+            .session
+            .iter()
+            .filter(|(_, choice)| matches!(choice, SessionChoice::On(_)))
+            .map(|(id, _)| id)
+            .filter(|id| {
+                self.settings.watched_cluster(id).is_none() || self.keep.turned_off.contains(*id)
+            })
+            .cloned()
+            .collect();
+        self.keep.grants.set_session_choices(on, only);
+    }
+
+    /// Forgets `id`'s choice for the session, as a disconnect does.
+    pub(super) fn forget_session_keep_watching(&mut self, id: &str) {
+        if self.keep.session.remove(id).is_some() {
+            self.share_session_choices();
+        }
+    }
+
+    /// Drops the session's choices for contexts now confirmed on another route, or removed: a
+    /// context pointed elsewhere does not inherit them. One whose definition can't be confirmed
+    /// now is kept, as a saved entry is.
+    fn drop_moved_session_choices(&mut self) {
+        let moved: Vec<ClusterId> = self
+            .keep
+            .session
+            .iter()
+            .filter(|(id, choice)| self.session_choice_moved(id, choice))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        for id in moved {
+            self.keep.session.remove(&id);
+        }
+    }
+
+    fn session_choice_moved(&self, id: &str, choice: &SessionChoice) -> bool {
+        let Some(slot) = self.cluster(id) else {
+            return self.contexts.removed(id);
+        };
+        let shown = slot.info.server.as_deref();
+        if self.paused(id) || self.unsettled(id) || !self.contexts.shown(id, shown).confirmed {
+            return false;
+        }
+        slot.info.grant_server().as_deref() != choice.route()
+    }
+
+    /// Holds `consent` for `id`, on for the session alone on `route`, if its grant was ended
+    /// exactly `revocations` times so far: nothing is written. An Off sent after the approval, or
+    /// a quit under way, leaves it unheld.
+    fn hold_session_consent(
+        &mut self,
+        id: ClusterId,
+        route: &str,
+        consent: PluginConsent,
+        revocations: u64,
+    ) {
+        if !matches!(self.keep.session.get(&id), Some(SessionChoice::On(on)) if on == route) {
+            self.emit(Event::Error(format!(
+                "\"{id}\" changed. Check its sign-in and try again."
+            )));
+            return;
+        }
+        if !self.hold_consent(&id, route, consent, revocations) {
+            return;
+        }
+        self.keep_watching_acted_on(&id);
+        self.keep.voided.remove(&id);
+    }
+
+    /// `id`'s consent, if it was given on `route` ([`Self::hold_consent`]): a consent is used only
+    /// on the route it was given on.
+    fn consent_on(&self, id: &str, route: &str) -> Option<&Arc<PluginConsent>> {
+        let consent = self.keep.consents.get(id)?;
+        (self.keep.consent_routes.get(id).map(String::as_str) == Some(route)).then_some(consent)
+    }
+
+    /// Holds `consent` for `id` on `route` (its server with its proxy), if `id` is kept watching
+    /// on that route and its grant was ended exactly `revocations` times so far, under the
+    /// grants' lock ([`KeptGrants::hold_if_current`]). Whether it did. It is then used only
+    /// while `id` still has that route ([`Self::member_consent`]).
+    fn hold_consent(
+        &mut self,
+        id: &str,
+        route: &str,
+        consent: PluginConsent,
+        revocations: u64,
+    ) -> bool {
+        if self.kept_route(id) != Some(route) {
+            return false;
+        }
+        let consent = Arc::new(consent);
+        if !self.keep.grants.hold_if_current(id, &consent, revocations) {
+            return false;
+        }
+        self.keep.consents.insert(id.to_owned(), consent);
+        self.keep
+            .consent_routes
+            .insert(id.to_owned(), route.to_owned());
+        true
     }
 
     /// The background sign-in toggle was turned off: no new launch, and the watch stops.
     pub(super) fn revoke_background_sign_in(&mut self, id: &str) {
         self.keep.consents.remove(id);
         self.keep.offers.remove(id);
+        self.keep.settings_offers.remove(id);
+        self.keep.settings_given.remove(id);
         self.keep.feeds.remove(id);
         self.drop_stale_warm_lists(id);
         self.keep.stopped.remove(id);
         self.keep.retry_at.remove(id);
     }
 
-    /// An offer to turn on `id`'s background sign-in, if `shown` still names its definition.
-    /// Replaces any earlier offer. A refused one leaves nothing that could be approved later.
+    /// [`Self::offer_keep_watching_at`] for the saved choice, counted now.
+    #[cfg(test)]
     pub(super) fn offer_keep_watching(
         &mut self,
         id: &str,
         shown: u64,
+    ) -> Result<PluginOffer, String> {
+        let revocations = self.keep.grants.revocations(id);
+        self.offer_keep_watching_at(id, shown, (ApprovalOrigin::Saved, None), revocations)
+    }
+
+    /// An offer to turn on `id`'s background sign-in, if `shown` still names its definition, for
+    /// `origin`, clicked on a view that showed the choice `saved` on, if known. Its approval is
+    /// refused if `id`'s grant was ended since it was asked for, when it had been ended
+    /// `revocations` times, or for the saved choice once that is no longer `saved`. Replaces any earlier offer. A refused one leaves
+    /// nothing that could be approved later.
+    pub(super) fn offer_keep_watching_at(
+        &mut self,
+        id: &str,
+        shown: u64,
+        (origin, saved): (ApprovalOrigin, Option<bool>),
+        revocations: u64,
     ) -> Result<PluginOffer, String> {
         self.void_broken_consents();
         self.keep.offers.remove(id);
@@ -1163,6 +2131,10 @@ impl ClusterManager {
                 consent,
                 fingerprint,
                 server,
+                origin,
+                revocations,
+                saved,
+                routes: OfferRoutes::of(self, id),
             },
         );
         Ok(PluginOffer {
@@ -1189,11 +2161,32 @@ impl ClusterManager {
         let Some(offer) = self.keep.offers.remove(&context) else {
             return;
         };
-        match self.approved_entry(&context, &offer) {
-            Ok(entry) => {
-                self.save_watched(context, entry, Some(offer.consent)).await;
+        // Counted when the offer was asked for: an Off after the click wins, before anything is
+        // written. An approval for the saved choice asked over a saved state changed since (a
+        // saved Off handled meanwhile, the session still on) writes nothing back.
+        let revocations = offer.revocations;
+        let stale = self.keep.grants.revocations(&context) != revocations
+            || (offer.origin == ApprovalOrigin::Saved
+                && offer.saved.is_some_and(|saved| {
+                    saved != self.settings.watched_cluster(&context).is_some()
+                }));
+        if stale {
+            self.emit(Event::Error(format!(
+                "\"{context}\" changed. Check its sign-in and try again."
+            )));
+            return;
+        }
+        match (offer.origin, self.approved_entry(&context, &offer)) {
+            // For the session: held as the saved toggle's is, and nothing is written.
+            (ApprovalOrigin::Session, Ok(entry)) => {
+                self.hold_session_consent(context, &entry.server, offer.consent, revocations);
             }
-            Err(why) => self.emit(Event::Error(why)),
+            // For the saved choice: written, a choice for the session set or not.
+            (ApprovalOrigin::Saved, Ok(entry)) => {
+                self.save_watched(context, entry, Some((offer.consent, revocations)))
+                    .await;
+            }
+            (_, Err(why)) => self.emit(Event::Error(why)),
         }
     }
 
@@ -1225,7 +2218,9 @@ impl ClusterManager {
 
     /// The entry for watching `id`, if the definition is still the one the request was made on.
     /// For an exec plugin this runs nothing until its background sign-in toggle is turned on.
-    fn watch_entry(&self, id: &str, shown: u64) -> Result<WatchedCluster, String> {
+    /// `saved`: the entry is for the saved choice ([`Self::saved_refusal`]), else for the
+    /// session's ([`Self::keep_refusal`]).
+    fn watch_entry(&self, id: &str, shown: u64, saved: bool) -> Result<WatchedCluster, String> {
         let Some(slot) = self.cluster(id) else {
             return Err(format!("cluster \"{id}\" no longer exists"));
         };
@@ -1234,7 +2229,12 @@ impl ClusterManager {
                 "\"{id}\" changed since this was confirmed. Confirm it again."
             ));
         }
-        if let Some(why) = self.keep_refusal(id) {
+        let refusal = if saved {
+            self.saved_refusal(id)
+        } else {
+            self.keep_refusal(id)
+        };
+        if let Some(why) = refusal {
             return Err(why);
         }
         let Some(server) = slot.info.grant_server() else {
@@ -1246,8 +2246,33 @@ impl ClusterManager {
         })
     }
 
+    /// Why `id`'s saved choice cannot be turned on now, if so: [`Self::keep_refusal`], except
+    /// that while the session keeps `id` off, saving it on starts nothing, so the cap leaves it
+    /// out, as a Settings save counts it ([`Self::check_keep_watching_writes`]). Using the saved
+    /// choice again later is checked against the cap then.
+    fn saved_refusal(&self, id: &str) -> Option<String> {
+        if matches!(self.keep.session.get(id), Some(SessionChoice::Off(_))) {
+            return self.watch_refusal(id);
+        }
+        self.keep_refusal(id)
+    }
+
     /// Why `id` cannot be turned on now, if so.
     fn keep_refusal(&self, id: &str) -> Option<String> {
+        if let Some(why) = self.watch_refusal(id) {
+            return Some(why);
+        }
+        self.cluster(id)?;
+        let others = self
+            .kept_clusters()
+            .iter()
+            .filter(|kept| *kept != id)
+            .count();
+        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
+    }
+
+    /// Why `id` cannot be turned on now, if so, leaving out the cap.
+    fn watch_refusal(&self, id: &str) -> Option<String> {
         let slot = self.cluster(id)?;
         if slot.info.server.is_none() {
             return Some(format!("\"{id}\" names no server."));
@@ -1269,24 +2294,13 @@ impl ClusterManager {
             ));
         }
         match &*self.sign_in(id) {
-            SignIn::Provider => {
-                return Some(format!(
-                    "\"{id}\" signs in through an auth provider, which Flint runs only for the \
-                     selected cluster."
-                ));
-            }
-            SignIn::Unknown => {
-                return Some(format!("\"{id}\" has a user Flint can't read."));
-            }
-            SignIn::Static | SignIn::Plugin(_) => {}
+            SignIn::Provider => Some(format!(
+                "\"{id}\" signs in through an auth provider, which Flint runs only for the \
+                 selected cluster."
+            )),
+            SignIn::Unknown => Some(format!("\"{id}\" has a user Flint can't read.")),
+            SignIn::Static | SignIn::Plugin(_) => None,
         }
-        let others = self
-            .settings
-            .watched_clusters
-            .iter()
-            .filter(|entry| entry.context != id)
-            .count();
-        (others >= MAX_WATCHED_CLUSTERS).then(too_many_watched)
     }
 
     /// Every cluster's toggle as it stands.
@@ -1327,7 +2341,16 @@ impl ClusterManager {
                     command,
                     shown_sign_in,
                     definition: slot.fingerprint,
-                    refusal: self.keep_refusal(&id),
+                    // What the keep-watching button checks: it saves.
+                    refusal: self.saved_refusal(&id),
+                    session: self
+                        .keep
+                        .session
+                        .get(&id)
+                        .map(|choice| matches!(choice, SessionChoice::On(_))),
+                    saved: self.settings.watched_cluster(&id).is_some(),
+                    route: self.kept_route(&id).map(str::to_owned),
+                    grant_route: slot.info.grant_server(),
                 };
                 (id, view)
             })
@@ -1351,3 +2374,13 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "watched_sign_in_tests.rs"]
 mod watched_sign_in_tests;
+
+// Keep watching saved from the Settings view.
+#[cfg(test)]
+#[path = "keep_watching_settings_tests.rs"]
+mod settings_tests;
+
+// Keep watching for the running session only (#962).
+#[cfg(test)]
+#[path = "keep_watching_session_tests.rs"]
+mod session_tests;

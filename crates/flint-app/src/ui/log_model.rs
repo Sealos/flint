@@ -14,8 +14,8 @@ use std::ops::Range;
 
 use flint_core::logs::{ContainerWait, FailedHop, LineRanges, NETWORK_FAILURES};
 use flint_core::{
-    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogRange, LogState,
-    LogSubject, PodSet, PodSetStatus, SearchQuery, WorkloadTarget,
+    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogOrder, LogRange, LogState,
+    LogSubject, PodSet, PodSetStatus, RowEdit, SearchQuery, WorkloadTarget,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -24,7 +24,7 @@ use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
 /// leave at the oldest end (the ring buffer evicted them) and arrive at the newest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListChange {
     Unchanged,
     /// `evicted` items left the front and `appended` items arrived at the back.
@@ -32,8 +32,31 @@ pub enum ListChange {
         evicted: usize,
         appended: usize,
     },
+    /// Items leave and arrive in the middle of the list (lines of a merged or grouped view, or
+    /// the rows of a filter), in these steps.
+    Edits(Vec<RowEdit>),
     /// Start over with this many items (no lines in common, or ids went backwards).
     Reset(usize),
+}
+
+/// Most steps a list takes at once before it starts over instead.
+const MAX_EDITS: usize = 512;
+
+/// Whether `edits` are too many steps for the list to take at once: it starts over instead.
+fn too_many_edits(edits: &[RowEdit]) -> bool {
+    edits.len() > MAX_EDITS
+}
+
+/// The change that takes a list through `edits` of its rows, `rows` of them after: none, the
+/// steps, or a start over when they are too many for one frame.
+pub fn edits_change(edits: Vec<RowEdit>, rows: usize) -> ListChange {
+    if edits.is_empty() {
+        ListChange::Unchanged
+    } else if too_many_edits(&edits) {
+        ListChange::Reset(rows)
+    } else {
+        ListChange::Edits(edits)
+    }
 }
 
 /// The change from lines `old` (`first_id..end_id`) to lines `new`. Ids never change, so
@@ -50,6 +73,68 @@ pub fn list_change(old: Range<LineId>, new: Range<LineId>) -> ListChange {
         evicted: (new.start - old.start) as usize,
         appended: (new.end - old.end) as usize,
     }
+}
+
+/// The change from the lines `old` to the lines `new` of one session, shown in the same order.
+/// In arrival order that is [`list_change`]. In a merged or grouped order, lines leave from
+/// wherever they stood and arrive where they belong, as steps ([`ListChange::Edits`]) that keep
+/// every item that stays, so the list's scroll position and its measured heights stay with their
+/// lines.
+pub fn lines_change(old: &LogLines, new: &LogLines) -> ListChange {
+    if old.order() == LogOrder::Arrival && new.order() == LogOrder::Arrival {
+        return list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id());
+    }
+    if old.first_id() == new.first_id() && old.end_id() == new.end_id() {
+        return ListChange::Unchanged;
+    }
+    if old.order() != new.order()
+        || old.is_empty()
+        || new.end_id() < old.end_id()
+        || new.first_id() < old.first_id()
+        || new.first_id() >= old.end_id()
+    {
+        return ListChange::Reset(new.len());
+    }
+    // Where the lines that left stood, and where the new lines stand now.
+    let left = old.first_id()..new.first_id();
+    let came = old.end_id()..new.end_id();
+    if left.end - left.start + (came.end - came.start) > (MAX_EDITS * 64) as u64 {
+        return ListChange::Reset(new.len());
+    }
+    let mut gone: Vec<usize> = left.filter_map(|id| old.index_of(id)).collect();
+    let mut arrived: Vec<usize> = came.filter_map(|id| new.index_of(id)).collect();
+    gone.sort_unstable();
+    arrived.sort_unstable();
+    let mut edits = Vec::new();
+    // Highest first, so the places of the ones still to go do not move.
+    for run in runs(&gone).into_iter().rev() {
+        edits.push(RowEdit::Remove {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    for run in runs(&arrived) {
+        edits.push(RowEdit::Insert {
+            at: run.0,
+            count: run.1,
+        });
+    }
+    if too_many_edits(&edits) {
+        return ListChange::Reset(new.len());
+    }
+    ListChange::Edits(edits)
+}
+
+/// The runs of consecutive numbers in `sorted`, as where each starts and how long it is.
+fn runs(sorted: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in sorted {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count == at => *count += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    runs
 }
 
 /// Lines longer than this are cut when lines are not wrapped: the rest would never be seen,
@@ -133,14 +218,20 @@ pub fn day_separator<'a>(
     }
 }
 
-/// Who said why a previous instance's log is not available: the API server, when it found no
-/// previous terminated container, else the kubelet (its one-line answer instead of the log).
-pub fn previous_speaker(detail: &str) -> &'static str {
-    if detail.contains("previous terminated container") {
-        "The API server"
-    } else {
-        "The kubelet"
-    }
+/// [`day_separator`] for lines grouped by pod: a block of one stream's lines is its own timeline,
+/// so the comparison starts again at each block, with only the lines of `line`'s stream before it
+/// counted.
+pub fn day_separator_in_stream<'a>(
+    before: impl Iterator<Item = &'a LogLine>,
+    line: &LogLine,
+    tz: &TimeZone,
+) -> Option<String> {
+    let stream = line.source.as_ref().map(|source| source.label());
+    day_separator(
+        before.take_while(|prev| prev.source.as_ref().map(|source| source.label()) == stream),
+        line,
+        tz,
+    )
 }
 
 /// The time zone timestamps show in, and its name for the toolbar: the system's, or UTC said as
@@ -747,27 +838,26 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
     Explained {
         short,
         headline: headline.to_owned(),
-        detail: Some(error.to_owned()),
+        detail: Some(flint_core::redact::hide_server_credentials(error)),
     }
 }
 
-/// Whether a session in `state` can be opened again: it ended and its pod is not deleted.
-pub fn can_reconnect(state: &LogState) -> bool {
+/// Whether an ended session can be opened again with its pod and permissions as they are.
+pub fn can_reconnect(state: &LogState, pod: bool) -> bool {
     matches!(state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
+        && !reconnect_is_pointless(state, pod)
 }
 
-/// The label of the button that opens the session again. After a permission refusal it is "Try
-/// again" (it fails the same way until the permission is granted, but the tab is never a dead
-/// end); a sign-in problem and any other error keep "Reconnect".
-pub fn reconnect_label(state: &LogState, pod: bool) -> &'static str {
-    match state {
+/// Whether opening the session again would fail until the cluster grants permission.
+pub fn reconnect_is_pointless(state: &LogState, pod: bool) -> bool {
+    matches!(
+        state,
         LogState::Ended {
             error: Some(error),
             hop,
             ..
-        } if explain(error, *hop, pod).short == "no permission" => "Try again",
-        _ => "Reconnect",
-    }
+        } if explain(error, *hop, pod).short == "no permission"
+    )
 }
 
 /// What the status line says: a few words in a tone, and the full story for its tooltip.
@@ -801,7 +891,7 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
             tone: Tone::Warning,
             text: BACK_OFF.to_owned(),
             tooltip: Some(match error {
-                Some(e) => format!("The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.\n{e}"),
+                Some(e) => format!("The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.\n{}", flint_core::redact::hide_server_credentials(e)),
                 None => "The container is in CrashLoopBackOff: the kubelet restarts it after a delay that grows with each crash.".to_owned(),
             }),
         },
@@ -816,7 +906,7 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
                 StatusText {
                     tone: Tone::Warning,
                     text: match ex.short {
-                        "error" => format!("Reconnecting (attempt {attempt}) · {}", gist(e)),
+                        "error" => format!("Reconnecting (attempt {attempt}) · {}", gist(ex.detail.as_deref().unwrap_or_default())),
                         short => format!("Reconnecting (attempt {attempt}) · {short}"),
                     },
                     tooltip: Some(tooltip),
@@ -825,19 +915,18 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
             None => status(Tone::Warning, &format!("Reconnecting (attempt {attempt})")),
         },
         LogState::Ended { .. } if state.previous_not_available().is_some() => {
-            let kubelet = state.previous_not_available().unwrap_or_default();
             StatusText {
                 tone: Tone::Warning,
                 text: "Ended · not available".to_owned(),
-                tooltip: Some(format!("{PREVIOUS_NOT_AVAILABLE}\n{kubelet}")),
+                tooltip: Some(PREVIOUS_NOT_AVAILABLE.to_owned()),
             }
         }
         LogState::Ended { error: Some(e), hop, .. } => {
-            let (ex, tooltip) = explained(e, *hop);
+            let ex = explain(e, *hop, pod);
             StatusText {
                 tone: Tone::Danger,
                 text: format!("Ended · {}", ex.short),
-                tooltip: Some(tooltip),
+                tooltip: Some(ex.headline),
             }
         }
         // An ordinary end, not a failure: the pod went after everything it logged was read.
@@ -1034,7 +1123,12 @@ pub fn shown_count(shown: Option<usize>, total: usize) -> String {
 /// "3 of 17" when `current` is a match, "17 matches" otherwise, "No matches" for none.
 #[cfg(test)]
 pub fn match_text(search: &flint_core::LogSearch, current: Option<LineId>) -> String {
-    let at = current.and_then(|id| search.matches().binary_search(&id).ok());
+    let at = current.and_then(|id| {
+        search
+            .matches()
+            .binary_search(&flint_core::LineKey::arrival(id))
+            .ok()
+    });
     match_count_text(search.count(), at)
 }
 
@@ -1053,6 +1147,8 @@ pub fn match_count_text(count: usize, at: Option<usize>) -> String {
 pub enum Toggle {
     Timestamps,
     Sources,
+    /// A workload's lines grouped by pod (or merged into one timeline).
+    Grouped,
     Wrap,
     ErrorsOnly,
     Regex,
@@ -1091,6 +1187,8 @@ pub struct MenuFacts {
     pub timestamps: bool,
     pub workload: bool,
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged.
+    pub grouped: bool,
     pub wrap: bool,
     pub has_lines: bool,
     pub has_matches: bool,
@@ -1150,6 +1248,7 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
     if f.workload {
         rows.push(toggle("Pod Prefix", f.sources, Toggle::Sources));
+        rows.push(toggle("Group by Pod", f.grouped, Toggle::Grouped));
     }
     rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
     rows.push(toggle(
@@ -1219,9 +1318,65 @@ pub struct StreamRow {
     /// The stream's state in words: `Streaming`, `Failed · You don't have permission …`.
     pub state: String,
     pub tone: Tone,
+    /// What the server said when the stream failed, with credentials hidden: the row's state
+    /// says what it means, this says what it was. `Some` only for a failed stream, which Retry
+    /// can read again.
+    pub error: Option<String>,
+    /// The pod was deleted: there is nothing to read again.
+    pub pod_deleted: bool,
+    /// It is to be read again but waits for a free stream (at the cap).
+    pub queued: bool,
 }
 
+/// What the streams list says under a failed row about reading it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryEntry {
+    /// Retry, with this label.
+    Offer(String),
+    /// Why there is no Retry now.
+    Note(String),
+}
+
+/// The note the streams list adds once the tab's session can no longer take a retry (its
+/// cluster was disconnected).
+pub const RETRY_ENDED_NOTE: &str =
+    "This tab's stream has ended: reopen the logs to read a failed stream again.";
+
 impl StreamRow {
+    /// The most of the error the list shows; the stream's tab banner has all of it.
+    const ERROR_SHOWN: usize = 200;
+
+    /// The error as the list shows it: one line, cut short.
+    pub fn error_shown(&self) -> Option<String> {
+        let error = self.error.as_deref()?;
+        let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(match line.char_indices().nth(Self::ERROR_SHOWN) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line,
+        })
+    }
+
+    /// What the list's Retry entry for this row says.
+    pub fn retry_label(&self) -> String {
+        format!("Retry {}", self.label)
+    }
+
+    /// What the list offers under this row to read it again, if anything: Retry for a failed
+    /// stream while the tab's session can take it (`session_open`), a note while a retry waits
+    /// for a free stream, nothing for a stream that did not fail or whose pod was deleted.
+    pub fn retry_entry(&self, session_open: bool) -> Option<RetryEntry> {
+        if self.error.is_none() || self.pod_deleted {
+            return None;
+        }
+        if self.queued {
+            return Some(RetryEntry::Note(format!(
+                "Retry of {} queued: it reads once a stream is free.",
+                self.label
+            )));
+        }
+        session_open.then(|| RetryEntry::Offer(self.retry_label()))
+    }
+
     /// The entry the list shows: the stream, then its state.
     pub fn entry(&self) -> String {
         format!("{} · {}", self.label, self.state)
@@ -1261,7 +1416,24 @@ pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
         .into_iter()
         .map(|s| {
             let text = stream_state_text(&s.state);
+            let error = match &s.state {
+                LogState::Ended {
+                    error: Some(error), ..
+                } if s.state.previous_not_available().is_none() => {
+                    Some(flint_core::redact::hide_server_credentials(error))
+                }
+                _ => None,
+            };
             StreamRow {
+                error,
+                pod_deleted: matches!(
+                    s.state,
+                    LogState::Ended {
+                        pod_deleted: true,
+                        ..
+                    }
+                ),
+                queued: s.queued,
                 pod: s.source.pod().to_owned(),
                 uid: s.uid.clone(),
                 container: s.source.container().to_owned(),
@@ -1380,12 +1552,11 @@ fn subject_name(subject: &LogSubject) -> (String, Option<&str>) {
 /// terminated instance.
 pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
     let (name, container) = match subject {
-        // `web (Deployment)`: the name first, as for a pod; the kind after it.
         LogSubject::Workload(WorkloadTarget {
             pods: PodSet::Workload { kind, name },
             container,
             ..
-        }) => (format!("{name} ({})", kind.name()), container.as_deref()),
+        }) => (format!("{}/{name}", kind.name()), container.as_deref()),
         _ => subject_name(subject),
     };
     let mut title = match container {
@@ -1518,6 +1689,20 @@ mod tests {
 
     use super::*;
     use flint_core::LogSearch;
+
+    // A list takes a few steps at once, and starts over past MAX_EDITS of them.
+    #[test]
+    fn a_list_starts_over_past_the_most_steps() {
+        let steps = |n: usize| vec![RowEdit::Insert { at: 0, count: 1 }; n];
+        assert!(!too_many_edits(&steps(MAX_EDITS)));
+        assert!(too_many_edits(&steps(MAX_EDITS + 1)));
+        assert_eq!(edits_change(Vec::new(), 7), ListChange::Unchanged);
+        assert_eq!(
+            edits_change(steps(MAX_EDITS), 7),
+            ListChange::Edits(steps(MAX_EDITS))
+        );
+        assert_eq!(edits_change(steps(MAX_EDITS + 1), 7), ListChange::Reset(7));
+    }
 
     /// Timestamps on or off, no source prefix.
     fn ts(timestamps: bool) -> LineFormat {
@@ -1653,6 +1838,7 @@ mod tests {
             source: Arc::new(LineSource::new("web-1", "app")),
             uid: "uid-web-1".into(),
             state,
+            queued: false,
         };
         let mut status = PodSetStatus {
             pods: 3,
@@ -1684,6 +1870,7 @@ mod tests {
             source: Arc::new(LineSource::new(pod, "app")),
             uid: format!("uid-{pod}"),
             state,
+            queued: false,
         };
         let ended = |error: Option<&str>| LogState::Ended {
             hop: Default::default(),
@@ -1722,6 +1909,40 @@ mod tests {
             ]
         );
         assert!(stream_notes(&PodSetStatus::default()).is_empty());
+    }
+
+    // covers #268: Retry is offered for a failed stream only while the session can take it; a
+    // retry that waits for a free stream says so instead, and a deleted pod has none.
+    #[test]
+    fn retry_is_offered_only_where_it_can_read() {
+        let row = |state, queued| {
+            let status = PodSetStatus {
+                streams: vec![StreamStatus {
+                    source: Arc::new(LineSource::new("web-1", "app")),
+                    uid: "uid-web-1".into(),
+                    state,
+                    queued,
+                }],
+                ..Default::default()
+            };
+            stream_rows(&status).remove(0)
+        };
+        let failed = |pod_deleted| LogState::Ended {
+            hop: Default::default(),
+            error: Some("Forbidden".into()),
+            pod_deleted,
+        };
+        let offer = Some(RetryEntry::Offer("Retry web-1/app".into()));
+        assert_eq!(row(failed(false), false).retry_entry(true), offer);
+        assert_eq!(row(failed(false), false).retry_entry(false), None);
+        assert_eq!(
+            row(failed(false), true).retry_entry(true),
+            Some(RetryEntry::Note(
+                "Retry of web-1/app queued: it reads once a stream is free.".into()
+            ))
+        );
+        assert_eq!(row(failed(true), false).retry_entry(true), None);
+        assert_eq!(row(LogState::Streaming, false).retry_entry(true), None);
     }
 
     // covers #265: a range reads in a few words; a workload tab's newest lines are per
@@ -1863,30 +2084,36 @@ mod tests {
         assert_eq!(thousands(1_000), "1,000");
     }
 
-    // covers UP-40: an ended tab can always be opened again; after a 403 the button says "Try
-    // again", after a 401 or any other error it says "Reconnect".
+    // covers UP-40: an ended session can be reconnected unless its pod was deleted or the
+    // server refused permission to read logs.
     #[test]
-    fn an_ended_tab_always_offers_a_way_out() {
+    fn reconnecting_requires_a_pod_and_permission() {
         let ended = |error: Option<&str>, pod_deleted| LogState::Ended {
             hop: Default::default(),
             error: error.map(str::to_owned),
             pod_deleted,
         };
-        assert!(can_reconnect(&ended(None, false)));
-        assert!(can_reconnect(&ended(
-            Some("Forbidden: pods is forbidden"),
-            false
-        )));
-        assert!(!can_reconnect(&ended(None, true)));
-        assert!(!can_reconnect(&LogState::Streaming));
-        let label = |error: Option<&str>| reconnect_label(&ended(error, false), true);
-        assert_eq!(label(Some("Forbidden: pods is forbidden")), "Try again");
-        assert_eq!(
-            label(Some("Unauthorized: the server rejected the credentials")),
-            "Reconnect"
-        );
-        assert_eq!(label(Some("EOF")), "Reconnect");
-        assert_eq!(label(None), "Reconnect");
+        for pod in [true, false] {
+            for error in [
+                "Forbidden: pods is forbidden",
+                "the API server denied access (403 Forbidden)",
+            ] {
+                let state = ended(Some(error), false);
+                assert!(reconnect_is_pointless(&state, pod));
+                assert!(!can_reconnect(&state, pod));
+            }
+            for error in [
+                Some("Unauthorized: the server rejected the credentials"),
+                Some("EOF"),
+                None,
+            ] {
+                let state = ended(error, false);
+                assert!(!reconnect_is_pointless(&state, pod));
+                assert!(can_reconnect(&state, pod));
+            }
+            assert!(!can_reconnect(&ended(None, true), pod));
+            assert!(!can_reconnect(&LogState::Streaming, pod));
+        }
     }
 
     // covers UP-40: a 403 or an unreachable server is said in plain words, once, with the
@@ -1993,6 +2220,27 @@ mod tests {
         assert_eq!(shown.text, format!("{} no stamp", " ".repeat(TIME_WIDTH)));
     }
 
+    #[test]
+    fn grouped_blocks_each_start_their_own_day_comparison() {
+        let tz = TimeZone::UTC;
+        let line = |pod: &str, text: &str| {
+            let mut l = LogLine::parse(text, false);
+            l.source = Some(std::sync::Arc::new(flint_core::LineSource::new(pod, "app")));
+            l
+        };
+        let a1 = line("web-1", "2026-11-19T10:00:00Z a1");
+        let a2 = line("web-1", "2026-11-20T10:00:00Z a2");
+        let b1 = line("web-2", "2026-11-19T11:00:00Z b1");
+        // The second block starts its day, though the block before it ended on a later one.
+        let before = [&a1, &a2];
+        assert!(day_separator(before.iter().rev().copied(), &b1, &tz).is_none());
+        assert!(day_separator_in_stream(before.iter().rev().copied(), &b1, &tz).is_some());
+        // Inside a block it is the same.
+        assert!(day_separator_in_stream([&a1].into_iter(), &a2, &tz).is_some());
+        let a3 = line("web-1", "2026-11-20T11:00:00Z a3");
+        assert!(day_separator_in_stream([&a2, &a1].into_iter(), &a3, &tz).is_none());
+    }
+
     // covers UP-43: the view shows no date in a line, so a dated separator starts each day, and
     // the hour a fall-back repeats, where the UTC offset changes.
     #[test]
@@ -2048,17 +2296,6 @@ mod tests {
             sep(&[&summer], &winter, &rome).as_deref(),
             Some("Sunday 25 October 2026 · CET (UTC+01:00)")
         );
-        // Who said the previous instance's log is not available.
-        assert_eq!(
-            previous_speaker(
-                "BadRequest: previous terminated container \"app\" in pod \"p\" not found"
-            ),
-            "The API server"
-        );
-        assert_eq!(
-            previous_speaker("unable to retrieve container logs for containerd://c54f"),
-            "The kubelet"
-        );
     }
 
     fn ts_on() -> LineFormat {
@@ -2074,6 +2311,7 @@ mod tests {
                     source: Arc::new(LineSource::new(pod, container)),
                     uid: format!("uid-{pod}"),
                     state: LogState::Streaming,
+                    queued: false,
                 })
                 .collect(),
             ..Default::default()
@@ -2400,12 +2638,28 @@ mod tests {
             },
             container: None,
         });
-        assert_eq!(tab_title(&workload, false), "web (Deployment)");
+        assert_eq!(tab_title(&workload, false), "Deployment/web");
         assert_eq!(suggested_file_name(&workload, false), "deployment_web.log");
+        let LogSubject::Workload(workload) = workload else {
+            unreachable!();
+        };
+        let workload = LogSubject::Workload(WorkloadTarget {
+            container: Some("app".into()),
+            ..workload
+        });
+        assert_eq!(tab_title(&workload, false), "Deployment/web · app");
         let selector = LogSubject::Workload(WorkloadTarget {
             namespace: "demo".into(),
             pods: PodSet::Selector("app=web".into()),
+            container: None,
+        });
+        assert_eq!(tab_title(&selector, false), "-l app=web");
+        let LogSubject::Workload(selector) = selector else {
+            unreachable!();
+        };
+        let selector = LogSubject::Workload(WorkloadTarget {
             container: Some("app".into()),
+            ..selector
         });
         assert_eq!(tab_title(&selector, false), "-l app=web · app");
         assert_eq!(suggested_file_name(&selector, false), "app_web_app.log");

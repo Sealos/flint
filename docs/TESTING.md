@@ -138,6 +138,18 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     then draws twice, since a context menu is built a frame after the click. A row's id is in `list.rows[].id`
     (`row-<uid>`); right-clicking it selects the row and opens its menu, which `state.menu` then lists. `rejected`
     when no element, or more than one, is drawn with that id, or it is out of view (rows are virtualized).
+  - `mouse_down {id, dx?, dy?, modifiers?}` / `mouse_down {x, y, modifiers?}` and `mouse_up {x, y, modifiers?}`: a real
+    pointer press and release, so a test can change the screen in between (a list re-sorting) or press a spot of an
+    element (`dx`, `dy` from its top-left corner, from the far edge when negative; `dock-tab#3` names the element with
+    the name `dock-tab` and the number 3). `modifiers` are `shift`, `control`, `alt`, `secondary`. `mouse_down` answers
+    the window point pressed, which `mouse_up` takes. `state.window_move_requests` counts presses that asked the
+    system to move the window.
+  - `mouse_move {x, y, pressed?, modifiers?}` (or with an `id` as `mouse_down`): moves the pointer, holding the left
+    button when `pressed` (a drag after `mouse_down`, ended by `mouse_up`). `state.nav.scroll_offset` is how far the
+    navigation is scrolled and `state.nav_width` the navigation pane's width, both in points.
+  - `scroll {id, by}` / `scroll {x, y, by}`: a real mouse wheel turn of `by` points over that element's center (or
+    point), taken by whatever scrolls there: positive scrolls down, negative up. For a test to bring an element drawn
+    out of view into view before it clicks it, as a person scrolls to it.
   - `resize_window {width, height}`: resizes the window, in points (100 to 8000), to check narrow and short layouts.
   - The app also appends `window-closed` and `quit-hooks` to `automation-lifecycle.log` in its config directory, so a
     test can read the order of its exit after the socket is gone.
@@ -157,7 +169,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     renamed or removed without updating the tests that read them.
   - `state.dock`: `{visible, height, focused, active, tabs}`. `height` is in points (what the dock gets when shown,
     if hidden); `active` is the shown tab's id, which `dock::ActivateTab` and `dock::CloseTab` take. Each tab:
-    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`), `title` (in full), `active`, `focused`;
+    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`, `agent_activity`, `compare`,
+      `port_forwards`, `helm_releases`), `title` (in full), `active`, `focused`.
     - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials;
     - `status`, by `state`: `connecting`; `streaming`; `reconnecting {attempt, back_off, reason}`; `ended {reason,
       pod_deleted}` (all read, the pod deleted, or a shell the tab ended); `failed {reason}`; `running {command}`;
@@ -173,6 +186,11 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     - `shell` (shell tabs): `{cols, rows, live, exit_code, cursor: {row, col}, scrolled_back, screen}`, where `screen`
       is the screen's rows as drawn, as text (trailing blanks and the blank rows at the bottom left out, at most 200):
       the newest output, or history while `scrolled_back`.
+    - `helm` holds `{pane, release, lines, truncated}` for Helm release tabs and is null for other tabs.
+      `pane` is `details`, `history`, `values` or `manifest`.
+      `release` is the selected `namespace/name`, or null with no selection. `lines` holds the pane's text in order,
+      with the same masking as the Values and Manifest panes. It contains one message while loading or on a pane
+      error, and is empty with no selection. At most 2000 lines are held; `truncated` says there were more. The release list is in `activity.rows`.
   - `state.menu`: the open context menu or drop-down, or null: `{owner, note, entries: [{label, enabled, reason,
     checked, submenu: [{label, enabled}]}]}`. Entries are what can be chosen: notes and separators are left out.
     - A row's menu has `owner` `row-menu-<uid>`, `note` (why nothing can open: the cluster is not connected) and each
@@ -246,7 +264,7 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
 
   It waits for the socket, and fails at once with the app's log if the channel refuses to start (exit code 3).
   Typed calls, one connection each: `select_cluster`, `open_view`, `select_row`, `dispatch` (an action by name),
-  `type_text`, `press_key`, `right_click`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
+  `type_text`, `press_key`, `right_click`, `mouse_down`, `mouse_up`, `mouse_move_at`, `mouse_down_at`, `click_with`, `scroll`, `scroll_into_view`, `bounds`, `wait_for_stable_bounds`, `state`, `actions`, `wait_for(pointer, Test::…)` (20 s) and `wait_for_within`,
   `screenshot(name)` and `screenshot_themes(name)` (light and dark, through the View > Appearance actions). A failed
   call's error shows the channel's message, the last state (trimmed) and the end of the app's log, so a test that
   fails through `?` explains itself.
@@ -584,7 +602,7 @@ Rust's ownership rules make classic leaks rare, so Flint checks for the kinds th
 
 **Required checks.** Merging into master requires `fmt`, `clippy`, `test (flint-core)`, `test (flint-mcp)`, `docs`,
 `cargo-deny (bans licenses sources)`, `unused-deps`, `module-tests`, `typos`, `actionlint`, `conventional` and
-`linux (flint-app)`. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
+`linux (flint-app)`. `notices` (Lint) runs `scripts/generate-notices.sh` when the lockfile, a manifest, `deny.toml` or `packaging/notices/` changes, so a dependency update without notice texts fails on its PR; it is not required. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
 included, on every PR (its tests are the smoke set on a smoke PR). `macos (flint-app)` is not required, since GitHub's
 macOS runners can queue for a long time; a PR whose macOS job has failed is held until it passes.
 

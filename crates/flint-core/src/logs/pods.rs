@@ -336,6 +336,8 @@ impl PodSource for KubePodSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadPod {
     pub name: String,
+    /// Its UID, which tells it from a pod created later under the same name.
+    pub uid: Option<String>,
     /// Its `Ready` condition is true and it is not being deleted.
     pub ready: bool,
     /// The containers a shell can open in, in spec order: its native sidecars (init containers
@@ -378,6 +380,7 @@ impl WorkloadPod {
                 .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
         WorkloadPod {
             name: pod.metadata.name.clone().unwrap_or_default(),
+            uid: pod.metadata.uid.clone(),
             ready,
             default_container: annotated.or_else(|| apps.first().cloned()),
             containers,
@@ -440,6 +443,110 @@ pub(crate) async fn list_workload_pods(
     let mut pods: Vec<WorkloadPod> = list.items.iter().map(WorkloadPod::from_pod).collect();
     pods.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(pods)
+}
+
+/// The newest Job of a CronJob, as its row menu's Logs opens it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestJob {
+    pub name: String,
+    pub uid: String,
+    /// The label the Job controller puts the Job's UID under on its pods, as the Job's own
+    /// selector names it: `batch.kubernetes.io/controller-uid`, or `controller-uid` on older
+    /// clusters. Selecting by it leaves out pods of an earlier Job of the same name.
+    pub uid_label: String,
+    /// How many of its pods are still there.
+    pub pods: usize,
+}
+
+/// The labels a Job's pods carry its UID under, newest first.
+pub const JOB_UID_LABELS: [&str; 2] = ["batch.kubernetes.io/controller-uid", "controller-uid"];
+
+/// The newest Job CronJob `cronjob` (UID `uid`) created in `namespace`, by creation time then
+/// name, if any, and how many of its pods are left. A Job counts only when its controller
+/// reference is that CronJob, by UID, so a Job of an earlier CronJob of the same name does not.
+///
+/// The Job controller labels a CronJob's Jobs with nothing that names the CronJob (they carry
+/// its job template's labels, which can change between runs), so every Job of the namespace is
+/// listed and the owner references pick them out.
+pub(crate) async fn latest_cronjob_job(
+    client: kube::Client,
+    namespace: &str,
+    cronjob: &str,
+    uid: &str,
+    freshness: Freshness,
+) -> Result<Option<LatestJob>, LogError> {
+    api_path::validate_names(Some(namespace), Some(cronjob))?;
+    if uid.is_empty() {
+        return Err(LogError::fatal("the CronJob's UID is not known"));
+    }
+    let match_any = |params: kube::api::ListParams| match freshness {
+        Freshness::Cached => params.match_any(),
+        Freshness::Current => params,
+    };
+    let jobs: Api<Job> = Api::namespaced(client.clone(), namespace);
+    let list = jobs
+        .list(&match_any(kube::api::ListParams::default()))
+        .await
+        .map_err(LogError::from_kube)?;
+    let Some(job) = newest_job_of(&list.items, cronjob, uid) else {
+        return Ok(None);
+    };
+    let name = job.metadata.name.clone().unwrap_or_default();
+    let job_uid = job.metadata.uid.clone().unwrap_or_default();
+    let Some(uid_label) = job_uid_label(job) else {
+        return Err(LogError::fatal(format!(
+            "job {name} does not select its pods by its UID"
+        )));
+    };
+    let pods: Api<Pod> = Api::namespaced(client, namespace);
+    let selector = format!("{uid_label}={job_uid}");
+    let listed = pods
+        .list(&match_any(
+            kube::api::ListParams::default().labels(&selector),
+        ))
+        .await
+        .map_err(LogError::from_kube)?;
+    Ok(Some(LatestJob {
+        name,
+        uid: job_uid,
+        uid_label: uid_label.to_owned(),
+        pods: listed.items.len(),
+    }))
+}
+
+/// The newest of `jobs` whose controller is CronJob `cronjob` with UID `uid`.
+fn newest_job_of<'a>(jobs: &'a [Job], cronjob: &str, uid: &str) -> Option<&'a Job> {
+    jobs.iter()
+        .filter(|job| {
+            job.metadata.owner_references.iter().flatten().any(|owner| {
+                owner.controller == Some(true)
+                    && owner.kind == "CronJob"
+                    && owner.name == cronjob
+                    && owner.uid == uid
+            })
+        })
+        .filter(|job| job.metadata.name.is_some() && job.metadata.uid.is_some())
+        .max_by_key(|job| {
+            (
+                job.metadata.creation_timestamp.as_ref().map(|t| t.0),
+                job.metadata.name.clone(),
+            )
+        })
+}
+
+/// The label `job`'s own selector requires its UID under, if it does.
+fn job_uid_label(job: &Job) -> Option<&'static str> {
+    let uid = job.metadata.uid.as_deref().filter(|uid| !uid.is_empty())?;
+    let labels = job
+        .spec
+        .as_ref()?
+        .selector
+        .as_ref()?
+        .match_labels
+        .as_ref()?;
+    JOB_UID_LABELS
+        .into_iter()
+        .find(|label| labels.get(*label).map(String::as_str) == Some(uid))
 }
 
 fn pod_event(event: watcher::Event<Pod>) -> PodEvent {
@@ -626,6 +733,51 @@ mod tests {
             "spec": spec
         })));
         assert_eq!(annotated.default_container.as_deref(), Some("mesh"));
+    }
+
+    // covers #251: a CronJob's latest job is the newest one it controls, by UID: not another
+    // CronJob's, not one it only owns, not one of an earlier CronJob of the same name.
+    #[test]
+    fn a_cronjobs_latest_job_is_the_newest_it_controls() {
+        let job = |name: &str, owner: &str, uid: &str, controller: bool, at: &str| -> Job {
+            serde_json::from_value(json!({
+                "metadata": {"name": name, "uid": format!("uid-{name}"), "creationTimestamp": at,
+                    "ownerReferences": [{"apiVersion": "batch/v1", "kind": "CronJob",
+                        "name": owner, "uid": uid, "controller": controller}]},
+                "spec": {"template": {}, "selector": {"matchLabels": {
+                    "batch.kubernetes.io/controller-uid": format!("uid-{name}")}}}
+            }))
+            .unwrap()
+        };
+        let jobs = [
+            job("nightly-1", "nightly", "u1", true, "2026-11-28T00:00:00Z"),
+            job("nightly-3", "nightly", "u1", true, "2026-11-30T00:00:00Z"),
+            job("other-9", "other", "u2", true, "2026-12-01T00:00:00Z"),
+            job("nightly-2", "nightly", "old", true, "2026-12-02T00:00:00Z"),
+            job("nightly-4", "nightly", "u1", false, "2026-12-03T00:00:00Z"),
+        ];
+        let newest = |cronjob: &str, uid: &str| {
+            newest_job_of(&jobs, cronjob, uid).and_then(|j| j.metadata.name.clone())
+        };
+        assert_eq!(newest("nightly", "u1").as_deref(), Some("nightly-3"));
+        assert_eq!(newest("nightly", "old").as_deref(), Some("nightly-2"));
+        assert_eq!(newest("missing", "u1"), None);
+        assert_eq!(
+            job_uid_label(&jobs[1]),
+            Some("batch.kubernetes.io/controller-uid")
+        );
+        let legacy: Job = serde_json::from_value(json!({
+            "metadata": {"name": "j", "uid": "u"},
+            "spec": {"template": {}, "selector": {"matchLabels": {"controller-uid": "u"}}}
+        }))
+        .unwrap();
+        assert_eq!(job_uid_label(&legacy), Some("controller-uid"));
+        let by_name: Job = serde_json::from_value(json!({
+            "metadata": {"name": "j", "uid": "u"},
+            "spec": {"template": {}, "selector": {"matchLabels": {"job-name": "j"}}}
+        }))
+        .unwrap();
+        assert_eq!(job_uid_label(&by_name), None, "a selector without the UID");
     }
 
     // covers UP-47: an empty selector would list every pod in the namespace, so it is refused
