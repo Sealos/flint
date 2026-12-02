@@ -236,6 +236,9 @@ pub struct LogView {
     _subscriptions: Vec<Subscription>,
     #[cfg(test)]
     test_trim_cutoff: Option<u64>,
+    /// Steps the list took one by one, for tests that bound them.
+    #[cfg(test)]
+    pub(super) list_steps: usize,
 }
 
 impl LogView {
@@ -408,6 +411,8 @@ impl LogView {
             _subscriptions: vec![on_search],
             #[cfg(test)]
             test_trim_cutoff: None,
+            #[cfg(test)]
+            list_steps: 0,
         }
     }
 
@@ -565,27 +570,35 @@ impl LogView {
                 ..(*snapshot).clone()
             })
         };
+        // Where the reader is, found before the rows change: a list that starts over keeps a
+        // reader who is not following the tail there.
+        let reader = |view: &Self| {
+            (
+                view.scroll_anchor(),
+                view.list.logical_scroll_top().offset_in_item,
+            )
+        };
+        let filtered_place = self.filter.is_some().then(|| reader(self));
         let old = &self.snapshot.lines;
         let new = &snapshot.lines;
         // A filtered list follows its rows instead ([`LogView::catch_up_filter`]); rows of
         // lines that left the buffer go at once, so the list never starts with a missing row.
+        // Too many steps for one frame (a trim of one of two interleaved pods), and it starts
+        // over instead.
         let change = if let Some(filter) = &mut self.filter {
             filter.evict(new.first_id());
             match filter.take_edits() {
                 edits if edits.is_empty() => ListChange::Unchanged,
+                edits if log_model::too_many_edits(&edits) => {
+                    ListChange::Reset(filter.rows().len())
+                }
                 edits => ListChange::Edits(edits),
             }
         } else {
             log_model::lines_change(old, new)
         };
-        // A list that starts over keeps a reader who is not following the tail where they were.
         let place = (matches!(change, ListChange::Reset(_)) && !self.snapshot.lines.is_empty())
-            .then(|| {
-                (
-                    self.scroll_anchor(),
-                    self.list.logical_scroll_top().offset_in_item,
-                )
-            });
+            .then(|| filtered_place.unwrap_or_else(|| reader(self)));
         match change {
             ListChange::Unchanged => {}
             ListChange::Splice { evicted, appended } => {

@@ -4128,6 +4128,68 @@ async fn a_merged_list_that_starts_over_keeps_the_readers_place(cx: &mut TestApp
     assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
 }
 
+// #1001: a trim that drops one of two interleaved pods from a filtered merged tab is far more
+// steps than the list takes at once: it starts over, and the reader stays on the line at the top.
+#[gpui_kit::test]
+async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(5000);
+    // web-1's lines (ids 0..1100) at even seconds, web-2's (ids 1100..2200) at odd ones.
+    for (pod, from, odd) in [("web-1", 0u64, 0u64), ("web-2", 1100, 1)] {
+        for n in from..from + 1100 {
+            let secs = 2 * (n - from) + odd;
+            let mut line = LogLine::parse(
+                &format!(
+                    "2024-05-01T{:02}:{:02}:{:02}Z ERROR line {n}",
+                    secs / 3600,
+                    secs / 60 % 60,
+                    secs % 60
+                ),
+                false,
+            );
+            line.source = Some(Arc::new(LineSource::new(pod, "app")));
+            lines.buffer.push(line);
+        }
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 2200).await;
+    // Row 501 is web-2's line 250.
+    view.update(cx, |v, _| {
+        v.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 501,
+            offset_in_item: px(0.),
+        })
+    });
+    draw(cx, window);
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
+    };
+    assert_eq!(top(cx), Some(1350));
+    // The shared budget trims web-1's lines: every other row goes.
+    view.update(cx, |v, cx| {
+        v.list_steps = 0;
+        v.set_trim_cutoff(1100);
+        let snapshot = v.snapshot.clone();
+        v.set_snapshot(snapshot, cx);
+        assert!(v.list_steps <= 512, "{} steps in one frame", v.list_steps);
+        assert_eq!(v.row_count(), 1100);
+        assert_eq!(v.list.item_count(), 1100);
+    });
+    draw(cx, window);
+    assert_eq!(top(cx), Some(1350));
+    assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
+}
+
 // switching a workload tab from merged to grouped drops the selection: the lines between its
 // ends are other lines in the new order, and would be copied without having been selected.
 #[gpui_kit::test]
