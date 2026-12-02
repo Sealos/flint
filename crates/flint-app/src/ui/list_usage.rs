@@ -424,6 +424,9 @@ pub(in crate::ui) struct UsageValues {
     memory_scale: Box<[Scale]>,
     /// The rows are nodes: the bar's wording differs.
     nodes: bool,
+    /// The characters of the widest known CPU and memory value, worked out once with the values
+    /// so that drawing a cell does not scan the rows.
+    widest: [usize; 2],
 }
 
 impl UsageValues {
@@ -442,14 +445,24 @@ impl UsageValues {
             cpu_scale.push(row.cpu);
             memory_scale.push(row.memory);
         }
-        Self {
+        let mut values = Self {
             known: known.into(),
             cpu: cpu.into(),
             memory: memory.into(),
             cpu_scale: cpu_scale.into(),
             memory_scale: memory_scale.into(),
             nodes,
-        }
+            widest: [0; 2],
+        };
+        values.widest = [ColumnRole::CpuUsage, ColumnRole::MemoryUsage].map(|role| {
+            values.of_role(role).map_or(0, |(amounts, _)| {
+                (0..amounts.len())
+                    .filter_map(|row| values.known_value(amounts, row))
+                    .max()
+                    .map_or(0, |value| display(role, value).len())
+            })
+        });
+        values
     }
 
     fn of_role(&self, role: ColumnRole) -> Option<(&[u64], &[Scale])> {
@@ -515,14 +528,12 @@ impl UsageValues {
 
     /// The characters the widest value of the usage column `role` needs, without the bar.
     fn chars(&self, role: ColumnRole) -> usize {
-        let widest = self.of_role(role).and_then(|(values, _)| {
-            (0..values.len())
-                .filter_map(|row| self.known_value(values, row))
-                .max()
-        });
-        widest.map_or(USAGE_CHARS, |value| {
-            display(role, value).len().max(USAGE_CHARS)
-        })
+        let widest = match role {
+            ColumnRole::CpuUsage => self.widest[0],
+            ColumnRole::MemoryUsage => self.widest[1],
+            _ => 0,
+        };
+        widest.max(USAGE_CHARS)
     }
 
     /// Orders `rows` by the usage column `role`: by share of the limit, else of the request, then
@@ -1521,6 +1532,23 @@ mod tests {
             None
         );
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "2000m");
+    }
+
+    #[test]
+    fn the_widest_value_follows_the_values() {
+        assert_eq!(
+            UsageValues::default().chars(ColumnRole::CpuUsage),
+            USAGE_CHARS
+        );
+        let small = collect(&[Some(usage(3, 1))]);
+        assert_eq!(small.chars(ColumnRole::MemoryUsage), USAGE_CHARS);
+        let huge = Usage {
+            cpu: Cpu::from_nanos(1),
+            memory: "5Pi".parse().unwrap(),
+        };
+        let big = collect(&[Some(usage(3, 1)), Some(huge)]);
+        assert_eq!(big.chars(ColumnRole::MemoryUsage), "5368709120Mi".len());
+        assert_eq!(big.chars(ColumnRole::CpuUsage), USAGE_CHARS);
     }
 
     #[test]
