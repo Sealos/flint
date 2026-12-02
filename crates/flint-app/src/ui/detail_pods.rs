@@ -8,8 +8,8 @@
 //!   shell opens in a pod of that list, never in one listed before.
 //!
 //! Automatic relists after workload changes or retries of failed lists back off from
-//! [`RELIST_DELAY`] to [`RELIST_MAX_DELAY`]. A new selection, or a list from a menu or Shell
-//! that ran without a workload change, starts the schedule over.
+//! [`RELIST_DELAY`] to [`RELIST_MAX_DELAY`]. A new selection, a workload quiet for [`RELIST_MAX_DELAY`], or a list from a menu or
+//! Shell that ran without a workload change, starts the schedule over.
 //!
 //! One list runs at a time: asking while one runs joins it, and a current list asked for while
 //! a cached one runs starts when that one ends. Dropping the view drops the request, which
@@ -43,7 +43,7 @@ pub(in crate::ui) enum Pods {
 pub(in crate::ui) const RELIST_DELAY: Duration = Duration::from_secs(2);
 
 /// The longest delay before an automatic pod relist.
-const RELIST_MAX_DELAY: Duration = Duration::from_secs(30);
+pub(super) const RELIST_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// Tracks the delay for the next automatic pod relist.
 pub(super) struct RelistBackoff {
@@ -119,6 +119,16 @@ impl DetailView {
     /// Records a workload change and schedules a relist if a list is already shown.
     pub(super) fn pods_changed(&mut self, cx: &mut Context<Self>) {
         self.pods_generation += 1;
+        // Each change restarts the quiet period; a workload quiet for the cap starts over at
+        // the initial delay, while a flapping one keeps backing off.
+        let quiet = cx.background_executor().timer(RELIST_MAX_DELAY);
+        self._quiet = Some(cx.spawn(async move |this, cx| {
+            quiet.await;
+            let _ = this.update(cx, |view, _| {
+                view._quiet = None;
+                view.relist_backoff.reset();
+            });
+        }));
         if !matches!(self.pods, Pods::NotListed) {
             self.pods_stale = true;
             self.relist_soon(cx);

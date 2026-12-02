@@ -214,6 +214,8 @@ pub struct DetailView {
     pods_generation: u64,
     /// The delay for the next automatic relist of this selection's pods.
     relist_backoff: pods::RelistBackoff,
+    /// Resets the backoff once the workload has been quiet for [`pods::RELIST_MAX_DELAY`].
+    _quiet: Option<Task<()>>,
     /// A relist of the stale pods is scheduled.
     _relist: Option<Task<()>>,
     /// The pod list running.
@@ -367,6 +369,7 @@ impl DetailView {
             pods_stale: false,
             pods_generation: 0,
             relist_backoff: pods::RelistBackoff::default(),
+            _quiet: None,
             _relist: None,
             listing: None,
             current_wanted: false,
