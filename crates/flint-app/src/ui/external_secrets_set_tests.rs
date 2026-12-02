@@ -1,0 +1,884 @@
+//! The External Secrets screen of a cluster set: what each kind of member says (with the
+//! operator, without it, still connecting, forbidden, not readable), that no member is ever
+//! shown as healthy for want of data, and the screen in a running set. Covers UP-129.
+//!
+//! The issue asks for a check on two kind clusters. Kind cannot run on the test hosts, so the
+//! members are covered here with view tests, and their pinned reads with the fake API server in
+//! `flint-e2e/tests/external_secrets.rs`.
+
+use std::sync::Arc;
+
+use flint_core::external_secrets::{
+    self, Detection, EsKind, ExternalSecret, GROUP, Inventory, KindRead, ReadGap, SecretPresence,
+    SecretStore,
+};
+use flint_core::handle::ReadPin;
+use flint_core::{ConnectionState, Event, SectionKind, ServerVersion};
+use gpui_kit::TestAppContext;
+use jiff::Timestamp;
+use serde_json::{Value, json};
+
+use super::super::external_secrets::{Input, Loaded, OpenScope, Refused, ScreenModel};
+use super::super::support_tests::{
+    CURRENT_GENERATION, TestWorkspace, discovery, entry, open_workspace, section, standard_sections,
+};
+use super::*;
+use core::prelude::v1::test;
+
+fn now() -> Timestamp {
+    "2026-11-30T12:00:00Z".parse().unwrap()
+}
+
+fn ago(seconds: i64) -> String {
+    Timestamp::from_second(now().as_second() - seconds)
+        .unwrap()
+        .to_string()
+}
+
+fn es(name: &str, store: &str, ok: bool) -> ExternalSecret {
+    ExternalSecret::from_object(&json!({
+        "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")},
+        "spec": {"secretStoreRef": {"name": store}, "refreshInterval": "1h"},
+        "status": {"refreshTime": ago(600), "conditions": [
+            {"type": "Ready", "status": if ok { "True" } else { "False" },
+             "reason": if ok { "SecretSynced" } else { "SecretSyncedError" }}]},
+    }))
+    .unwrap()
+}
+
+fn store(name: &str, ready: bool) -> SecretStore {
+    SecretStore::from_object(
+        &json!({"metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")},
+            "spec": {"provider": {"vault": {}}},
+            "status": {"conditions": [{"type": "Ready",
+                "status": if ready { "True" } else { "False" }, "reason": "x"}]}}),
+        false,
+    )
+    .unwrap()
+}
+
+fn inventory(external: Vec<ExternalSecret>, stores: Vec<SecretStore>) -> Inventory {
+    let mut secrets = SecretPresence::default();
+    for target in external.iter().filter(|e| e.checks_target()) {
+        secrets.set("shop", target.target.clone(), true);
+    }
+    Inventory {
+        external_secrets: KindRead::Listed(external),
+        cluster_external_secrets: KindRead::Listed(Vec::new()),
+        secret_stores: KindRead::Listed(stores),
+        cluster_secret_stores: KindRead::Listed(Vec::new()),
+        secrets,
+    }
+}
+
+/// Two failing `ExternalSecret`s and a healthy one behind a store that is not ready.
+fn failing() -> Inventory {
+    inventory(
+        vec![
+            es("db", "vault", false),
+            es("api", "vault", false),
+            es("fine", "good", true),
+        ],
+        vec![store("vault", false), store("good", true)],
+    )
+}
+
+fn healthy() -> Inventory {
+    inventory(vec![es("web", "good", true)], vec![store("good", true)])
+}
+
+fn denied() -> Inventory {
+    Inventory {
+        external_secrets: KindRead::Unreadable(ReadGap::Forbidden),
+        cluster_external_secrets: KindRead::Unreadable(ReadGap::Forbidden),
+        secret_stores: KindRead::Unreadable(ReadGap::Forbidden),
+        cluster_secret_stores: KindRead::Unreadable(ReadGap::Forbidden),
+        secrets: SecretPresence::default(),
+    }
+}
+
+fn scope(cluster: &str) -> OpenScope {
+    OpenScope {
+        cluster: cluster.into(),
+        server: Some(format!("https://{cluster}.example")),
+    }
+}
+
+/// What a member's own screen says of `loaded`, with `change` on its input.
+fn screen_of<'a>(
+    cluster: &str,
+    loaded: Option<&'a Loaded>,
+    change: impl FnOnce(&mut Input<'a>),
+) -> ScreenModel {
+    let scope: &'static OpenScope = Box::leak(Box::new(scope(cluster)));
+    let mut input = Input {
+        loaded,
+        read_error: None,
+        refused: None,
+        targets_pending: false,
+        targets_error: None,
+        connected: true,
+        now: now(),
+        scope,
+    };
+    change(&mut input);
+    ScreenModel::build(&input)
+}
+
+fn read(cluster: &str, inventory: Inventory) -> Source {
+    let loaded = Loaded::new(inventory, now());
+    Source::Screen {
+        model: screen_of(cluster, Some(&loaded), |_| {}),
+        down: None,
+    }
+}
+
+fn fact(cluster: &str, source: Source) -> MemberFacts {
+    MemberFacts {
+        cluster: cluster.into(),
+        shown: cluster.into(),
+        source,
+    }
+}
+
+fn state_of(model: &SetModel, cluster: &str) -> MemberState {
+    model
+        .members
+        .iter()
+        .find(|m| m.cluster == cluster)
+        .unwrap()
+        .state
+}
+
+fn count(model: &SetModel, kind: EsKind) -> &SetCount {
+    model.counts.iter().find(|c| c.kind == kind).unwrap()
+}
+
+/// Members of every kind: with the operator and failures, without it, still connecting,
+/// forbidden, changed, and one whose discovery cannot say.
+fn mixed_members() -> Vec<MemberFacts> {
+    let denied = Loaded::new(denied(), now());
+    vec![
+        fact("with-operator", read("with-operator", failing())),
+        fact("no-operator", Source::Closed(Closed::NoOperator)),
+        fact(
+            "connecting",
+            Source::Closed(Closed::Waiting("Connecting…".into())),
+        ),
+        fact(
+            "forbidden",
+            Source::Screen {
+                model: screen_of("forbidden", Some(&denied), |_| {}),
+                down: None,
+            },
+        ),
+        fact(
+            "changed",
+            Source::Closed(Closed::Blocked("changed since this set opened".into())),
+        ),
+        fact(
+            "unsure",
+            Source::Closed(Closed::NotConfirmed(String::new())),
+        ),
+    ]
+}
+
+// covers UP-129: a member without the operator, still connecting, forbidden, changed or
+// unconfirmed is shown as such and adds nothing: it is never counted as healthy.
+#[test]
+fn members_that_cannot_be_read_are_shown_as_such_and_never_as_healthy() {
+    let model = SetModel::build(&mixed_members());
+    let states: Vec<_> = model.members.iter().map(|m| m.state).collect();
+    assert_eq!(
+        states,
+        [
+            MemberState::Counted,
+            MemberState::NoOperator,
+            MemberState::Waiting,
+            MemberState::Forbidden,
+            MemberState::Blocked,
+            MemberState::NotConfirmed,
+        ]
+    );
+    assert_eq!(model.counted(), 1);
+    // Only the member that was read has rows.
+    assert!(
+        model
+            .attention
+            .iter()
+            .all(|row| row.cluster == "with-operator")
+    );
+    assert!(
+        model
+            .stores
+            .iter()
+            .all(|row| row.cluster == "with-operator")
+    );
+    assert_eq!(model.attention.len(), 3, "two failing syncs and the store");
+    // The numbers say how many clusters they cover.
+    let externals = count(&model, EsKind::ExternalSecret);
+    assert_eq!(externals.text, "3, 2 failing on 1 of 6 clusters");
+    assert_eq!((externals.covered, externals.of), (1, 6));
+    assert_eq!(externals.failing, 2);
+    // Each excluded member says why.
+    let detail = |cluster: &str| {
+        model
+            .members
+            .iter()
+            .find(|m| m.cluster == cluster)
+            .unwrap()
+            .detail
+            .clone()
+    };
+    assert_eq!(detail("no-operator"), NO_OPERATOR);
+    assert_eq!(detail("connecting"), "Connecting…");
+    assert_eq!(detail("forbidden"), FORBIDDEN);
+    assert_eq!(detail("changed"), "changed since this set opened");
+    assert_eq!(detail("unsure"), NOT_CONFIRMED);
+}
+
+// covers UP-129
+#[test]
+fn a_set_where_no_member_can_be_read_counts_nothing() {
+    let members = vec![
+        fact("a", Source::Closed(Closed::NoOperator)),
+        fact(
+            "b",
+            Source::Closed(Closed::Waiting("Not connected.".into())),
+        ),
+    ];
+    let model = SetModel::build(&members);
+    assert_eq!(model.counted(), 0);
+    assert!(model.counts.is_empty(), "no zero is shown as a count");
+    assert!(model.attention.is_empty() && model.stores.is_empty());
+}
+
+// covers UP-129
+#[test]
+fn counts_add_up_across_the_members_read_and_failures_carry_their_cluster() {
+    let model = SetModel::build(&[
+        fact("one", read("one", failing())),
+        fact("two", read("two", healthy())),
+    ]);
+    let externals = count(&model, EsKind::ExternalSecret);
+    assert_eq!(externals.text, "4, 2 failing");
+    assert_eq!((externals.covered, externals.of), (2, 2));
+    let stores = count(&model, EsKind::SecretStore);
+    assert_eq!(stores.text, "3, 1 failing");
+    // The same names on two clusters keep their own rows and element ids.
+    let ids: Vec<_> = model.stores.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(ids.len(), 3);
+    let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), 3, "{ids:?}");
+    assert_eq!(
+        model
+            .stores
+            .iter()
+            .filter(|s| s.row.name == "good")
+            .map(|s| s.cluster.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    // A row opens its object on its own cluster, on the server it was read on.
+    let open = &model.attention[0].row.open;
+    assert_eq!(open.cluster.as_deref(), Some("one"));
+    assert_eq!(open.server.as_deref(), Some("https://one.example"));
+}
+
+// covers UP-129: the operator is installed and has nothing: zero of everything, still
+// said to be a cluster of the count.
+#[test]
+fn a_member_with_the_operator_and_nothing_in_it_counts_zero() {
+    let model = SetModel::build(&[
+        fact("one", read("one", failing())),
+        fact("empty", read("empty", inventory(Vec::new(), Vec::new()))),
+    ]);
+    assert_eq!(state_of(&model, "empty"), MemberState::Empty);
+    assert_eq!(model.counted(), 2);
+    assert_eq!(count(&model, EsKind::ExternalSecret).text, "3, 2 failing");
+    assert_eq!(count(&model, EsKind::ExternalSecret).covered, 2);
+}
+
+// covers UP-129: a kind one member cannot list is not folded into the sum as zero.
+#[test]
+fn a_kind_a_member_cannot_list_is_not_counted_as_zero() {
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let model = SetModel::build(&[
+        fact("one", read("one", failing())),
+        fact("two", read("two", partial)),
+    ]);
+    assert_eq!(
+        count(&model, EsKind::SecretStore).text,
+        "2, 1 failing on 1 of 2 clusters; 1 cluster cannot be read"
+    );
+    assert_eq!(count(&model, EsKind::ExternalSecret).text, "4, 2 failing");
+}
+
+// covers UP-129: a member that was read and then lost keeps its rows, marked out of date.
+#[test]
+fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
+    let loaded = Loaded::new(failing(), now());
+    let model = screen_of("one", Some(&loaded), |input| input.connected = false);
+    let set = SetModel::build(&[fact(
+        "one",
+        Source::Screen {
+            model,
+            down: Some("Reconnecting: boom".into()),
+        },
+    )]);
+    assert_eq!(set.members[0].state, MemberState::Counted);
+    assert!(
+        set.members[0]
+            .detail
+            .contains("The cluster is not connected")
+    );
+    assert!(set.attention.iter().all(|row| row.out_of_date));
+    assert!(set.stores.iter().all(|row| row.out_of_date));
+    // Nothing read before: the reason it is down.
+    let nothing = screen_of("two", None, |input| input.connected = false);
+    let set = SetModel::build(&[fact(
+        "two",
+        Source::Screen {
+            model: nothing,
+            down: Some("Sign-in needed: expired".into()),
+        },
+    )]);
+    assert_eq!(set.members[0].state, MemberState::Waiting);
+    assert_eq!(set.members[0].detail, "Sign-in needed: expired");
+}
+
+// covers UP-129
+#[test]
+fn before_the_first_read_and_after_a_refused_or_failed_one_the_member_says_so() {
+    let first = screen_of("one", None, |_| {});
+    let refused = screen_of("two", None, |input| input.refused = Some(Refused::Changed));
+    let failed = screen_of("three", None, |input| input.read_error = Some("boom"));
+    let set = SetModel::build(&[
+        fact(
+            "one",
+            Source::Screen {
+                model: first,
+                down: None,
+            },
+        ),
+        fact(
+            "two",
+            Source::Screen {
+                model: refused,
+                down: None,
+            },
+        ),
+        fact(
+            "three",
+            Source::Screen {
+                model: failed,
+                down: None,
+            },
+        ),
+    ]);
+    assert_eq!(state_of(&set, "one"), MemberState::Loading);
+    assert_eq!(state_of(&set, "two"), MemberState::Blocked);
+    assert_eq!(state_of(&set, "three"), MemberState::Unreadable);
+    assert_eq!(set.counted(), 0);
+}
+
+// covers UP-129
+#[test]
+fn the_lists_are_capped_across_the_set() {
+    let many: Vec<ExternalSecret> = (0..80)
+        .map(|n| es(&format!("es{n:03}"), "vault", false))
+        .collect();
+    let big = inventory(many, vec![store("vault", true)]);
+    let model = SetModel::build(&[
+        fact("one", read("one", big.clone())),
+        fact("two", read("two", big)),
+    ]);
+    assert_eq!(model.attention.len(), MAX_ROWS);
+    assert_eq!(model.attention_more, 160 - MAX_ROWS);
+}
+
+// Views
+
+fn pin(server: &str) -> ReadPin {
+    ReadPin {
+        definition: 1,
+        server: Some(server.into()),
+    }
+}
+
+fn operator_kinds() -> flint_core::external_secrets::EsoKinds {
+    match external_secrets::detect(&discovery(vec![operator_group()])) {
+        Detection::Served(kinds) => kinds,
+        other => panic!("not served: {other:?}"),
+    }
+}
+
+fn operator_group() -> flint_core::NavSection {
+    let kind = |plural: &str, kind: &str, label: &str, namespaced| {
+        entry(GROUP, plural, kind, label, namespaced)
+    };
+    section(
+        GROUP,
+        SectionKind::ApiGroup,
+        vec![
+            kind(
+                "externalsecrets",
+                "ExternalSecret",
+                "External Secrets",
+                true,
+            ),
+            kind(
+                "clusterexternalsecrets",
+                "ClusterExternalSecret",
+                "Cluster External Secrets",
+                false,
+            ),
+            kind("secretstores", "SecretStore", "Secret Stores", true),
+            kind(
+                "clustersecretstores",
+                "ClusterSecretStore",
+                "Cluster Secret Stores",
+                false,
+            ),
+        ],
+    )
+}
+
+fn readable(cluster: &str, server: &str, down: Option<&str>) -> MemberInput {
+    MemberInput {
+        cluster: cluster.into(),
+        shown: cluster.into(),
+        access: Access::Readable {
+            pin: pin(server),
+            kinds: operator_kinds(),
+            down: down.map(str::to_owned),
+        },
+    }
+}
+
+fn closed(cluster: &str, why: Closed) -> MemberInput {
+    MemberInput {
+        cluster: cluster.into(),
+        shown: cluster.into(),
+        access: Access::Closed(why),
+    }
+}
+
+fn open_screen(
+    cx: &mut TestAppContext,
+    members: Vec<MemberInput>,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<ExternalSecretsSetView>,
+) {
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let window = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                        origin: gpui_kit::Point::default(),
+                        size: gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(900.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    let entity = cx.new(|cx| {
+                        let mut v = ExternalSecretsSetView::new("prod regions".into(), None, cx);
+                        v.set_members(members, cx);
+                        v
+                    });
+                    view = Some(entity.clone());
+                    entity
+                },
+            )
+        })
+        .unwrap()
+        .0;
+    cx.run_until_parked();
+    (window, view.unwrap())
+}
+
+fn feed(
+    cx: &mut TestAppContext,
+    view: &gpui_kit::Entity<ExternalSecretsSetView>,
+    cluster: &str,
+    inventory: Inventory,
+) {
+    let child = view
+        .read_with(cx, |view, _| view.member_view(cluster))
+        .expect("the member is read");
+    child.update(cx, |child, cx| child.apply(Ok(inventory), now(), cx));
+}
+
+fn state(
+    cx: &mut TestAppContext,
+    view: &gpui_kit::Entity<ExternalSecretsSetView>,
+) -> super::super::view_state::ExternalSecretsSetState {
+    view.read_with(cx, |view, cx| view.model_at(now(), cx).view_state())
+}
+
+fn label(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    id: impl Into<gpui_kit::ElementId>,
+) -> Option<String> {
+    use gpui_kit::test::TestWindowExt as _;
+    let id = id.into();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .map(|found| found.label().unwrap_or_default().to_owned())
+    })
+    .unwrap()
+}
+
+// covers UP-129: the screen draws a line per member and a cluster on every row.
+#[gpui_kit::test]
+async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestAppContext) {
+    let (window, view) = open_screen(
+        cx,
+        vec![
+            readable("alpha", "https://alpha.example", None),
+            readable("beta", "https://beta.example", None),
+            closed("gamma", Closed::NoOperator),
+            closed("delta", Closed::Waiting("Connecting…".into())),
+        ],
+    );
+    feed(cx, &view, "alpha", failing());
+    feed(cx, &view, "beta", denied());
+    cx.run_until_parked();
+
+    let state = state(cx, &view);
+    let names: Vec<_> = state
+        .members
+        .iter()
+        .map(|m| (m.cluster.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("alpha", "counted"),
+            ("beta", "forbidden"),
+            ("gamma", "no_operator"),
+            ("delta", "waiting"),
+        ]
+    );
+    assert!(state.attention.iter().all(|row| row.cluster == "alpha"));
+    assert_eq!(
+        state.counts[0].text, "3, 2 failing on 1 of 4 clusters",
+        "the count says how many clusters it covers"
+    );
+    // Each member has its line, and a failing row is a button with its cluster in the label.
+    for (index, expected) in [
+        (0, "alpha: Read"),
+        (
+            1,
+            "beta: No access. Not allowed to list External Secrets resources.",
+        ),
+        (
+            2,
+            "gamma: No operator. The External Secrets operator is not installed.",
+        ),
+        (3, "delta: Not available. Connecting…"),
+    ] {
+        assert_eq!(
+            label(cx, window, format!("external-secrets-set-member-{index}")).as_deref(),
+            Some(expected)
+        );
+    }
+    let row = state.attention[0].id.clone();
+    assert!(
+        label(cx, window, row)
+            .unwrap()
+            .starts_with("Open alpha: ExternalSecret"),
+        "the row names its cluster"
+    );
+}
+
+// covers UP-129: a member that is no longer readable loses its rows, and one that stays on
+// the same definition and server keeps what it read.
+#[gpui_kit::test]
+async fn a_member_that_stops_being_readable_loses_its_rows(cx: &mut TestAppContext) {
+    let (_, view) = open_screen(
+        cx,
+        vec![
+            readable("alpha", "https://alpha.example", None),
+            readable("beta", "https://beta.example", None),
+        ],
+    );
+    feed(cx, &view, "alpha", failing());
+    feed(cx, &view, "beta", failing());
+    assert_eq!(state(cx, &view).attention.len(), 6);
+
+    // The same pin: a refresh of the members keeps what was read. A member that is down says so
+    // and keeps its rows, out of date.
+    view.update(cx, |view, cx| {
+        view.set_members(
+            vec![
+                readable("alpha", "https://alpha.example", None),
+                readable("beta", "https://beta.example", Some("Reconnecting: boom")),
+            ],
+            cx,
+        )
+    });
+    let kept = state(cx, &view);
+    assert_eq!(kept.attention.len(), 6);
+    assert!(
+        kept.attention
+            .iter()
+            .filter(|row| row.cluster == "beta")
+            .all(|row| row.out_of_date)
+    );
+    assert!(
+        kept.attention
+            .iter()
+            .filter(|row| row.cluster == "alpha")
+            .all(|row| !row.out_of_date)
+    );
+
+    // Another server for alpha, and beta changed: neither keeps anything it read before.
+    view.update(cx, |view, cx| {
+        view.set_members(
+            vec![
+                readable("alpha", "https://elsewhere.example", None),
+                closed(
+                    "beta",
+                    Closed::Blocked("beta changed since this set opened.".into()),
+                ),
+            ],
+            cx,
+        )
+    });
+    let after = state(cx, &view);
+    assert!(after.attention.is_empty(), "{:?}", after.attention);
+    assert_eq!(after.members[0].state, "loading");
+    assert_eq!(after.members[1].state, "blocked");
+    assert!(after.counts.is_empty());
+}
+
+// covers UP-129: the screen reads only while it is shown.
+#[gpui_kit::test]
+async fn the_screen_tells_its_members_whether_it_is_shown(cx: &mut TestAppContext) {
+    let (_, view) = open_screen(cx, vec![readable("alpha", "https://alpha.example", None)]);
+    view.update(cx, |view, cx| view.set_shown(false, cx));
+    let child = view
+        .read_with(cx, |view, _| view.member_view("alpha"))
+        .unwrap();
+    let shown = |cx: &mut TestAppContext| child.read_with(cx, |child, _| child.is_shown());
+    assert!(!shown(cx));
+    view.update(cx, |view, cx| view.set_shown(true, cx));
+    assert!(shown(cx));
+}
+
+// In a running set
+
+fn connected() -> ConnectionState {
+    ConnectionState::Connected(ServerVersion {
+        git_version: "v1.33.1".into(),
+        platform: "linux/arm64".into(),
+    })
+}
+
+fn discovered(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, operator: bool) {
+    t.feed(
+        cx,
+        Event::ConnectionChanged {
+            cluster: cluster.into(),
+            state: connected(),
+        },
+    );
+    let mut sections = standard_sections();
+    for section in &mut sections {
+        if section.title == "Config" {
+            section.title = "Config & Storage".into();
+        }
+    }
+    if operator {
+        sections.push(operator_group());
+    }
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: cluster.into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+}
+
+async fn open_set(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+}
+
+const OPEN: &str = "workspace::OpenExternalSecrets";
+
+fn screen(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> Option<gpui_kit::Entity<ExternalSecretsSetView>> {
+    t.workspace.read_with(cx, |ws, _| ws.set_external_secrets())
+}
+
+// covers UP-129: with the operator on one member only, the screen opens, says which member
+// lacks it, and reads the one that has it, on the server the set admitted it on.
+#[gpui_kit::test]
+async fn the_screen_opens_in_a_set_and_names_the_member_without_the_operator(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    assert!(!t.available(cx).contains(&OPEN), "no member serves it yet");
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", false);
+    cx.run_until_parked();
+    assert!(t.available(cx).contains(&OPEN));
+
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).expect("the screen is open in the set");
+    let first = state(cx, &view);
+    let by: Vec<_> = first
+        .members
+        .iter()
+        .map(|m| (m.cluster.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        by,
+        [("kind-alpha", "loading"), ("kind-beta", "no_operator")],
+        "the member without the operator is not read and not healthy"
+    );
+
+    feed(cx, &view, "kind-alpha", failing());
+    let read = state(cx, &view);
+    assert_eq!(read.members[0].state, "counted");
+    assert!(read.attention.iter().all(|row| row.cluster == "kind-alpha"));
+    // The member was admitted on its own server, which its rows are opened on.
+    let server = t
+        .workspace
+        .read_with(cx, |ws, _| ws.set_member_server_for_test("kind-alpha"));
+    let open = view
+        .read_with(cx, |view, cx| view.model_at(now(), cx))
+        .attention[0]
+        .row
+        .open
+        .clone();
+    assert_eq!(open.cluster.as_deref(), Some("kind-alpha"));
+    assert_eq!(open.server, server);
+
+    // A row opens its object in the combined list of the kind, narrowed to it.
+    t.dispatch(
+        cx,
+        "workspace::OpenObject",
+        json!({"kind": open.kind, "namespace": open.namespace, "name": open.name,
+            "cluster": open.cluster, "server": open.server}),
+    )
+    .unwrap();
+    assert!(
+        screen(cx, &t).is_none(),
+        "the list takes the screen's place"
+    );
+    let label = t.workspace.read_with(cx, |ws, cx| {
+        ws.set_list_for_test()
+            .and_then(|list| list.read(cx).objects_label().map(str::to_owned))
+    });
+    assert!(
+        label.as_deref().is_some_and(|l| l.contains("kind-alpha")),
+        "{label:?}"
+    );
+}
+
+// covers UP-129: the screen follows each member's connection and discovery.
+#[gpui_kit::test]
+async fn a_member_connecting_or_losing_its_connection_is_shown_as_such(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).unwrap();
+    feed(cx, &view, "kind-alpha", failing());
+    feed(cx, &view, "kind-beta", healthy());
+    assert_eq!(state(cx, &view).members[1].state, "counted");
+
+    // beta drops: it keeps what it read, marked out of date, and says so.
+    t.feed(
+        cx,
+        Event::ConnectionChanged {
+            cluster: "kind-beta".into(),
+            state: ConnectionState::Connecting,
+        },
+    );
+    cx.run_until_parked();
+    let down = state(cx, &view);
+    assert_eq!(down.members[1].state, "counted");
+    assert!(down.members[1].detail.contains("not connected"));
+    assert!(
+        down.stores
+            .iter()
+            .filter(|s| s.cluster == "kind-beta")
+            .all(|s| s.out_of_date)
+    );
+    assert!(
+        down.stores
+            .iter()
+            .filter(|s| s.cluster == "kind-alpha")
+            .all(|s| !s.out_of_date)
+    );
+}
+
+// covers UP-129: Show List and closing the set end the screen.
+#[gpui_kit::test]
+async fn show_list_returns_to_the_combined_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    assert!(screen(cx, &t).is_some());
+    t.dispatch(cx, "cluster_sets::ShowClusterSetList", Value::Null)
+        .unwrap();
+    assert!(screen(cx, &t).is_none());
+    assert!(t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()));
+}
+
+// covers UP-129: a member the refresh finds changed is not read any more.
+#[gpui_kit::test]
+async fn a_member_that_left_its_server_is_not_read(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).unwrap();
+    feed(cx, &view, "kind-beta", failing());
+    t.workspace.update(cx, |ws, cx| {
+        ws.discard_member_for_test("kind-beta", cx);
+        ws.refresh_set_external_secrets_for_test(cx);
+    });
+    cx.run_until_parked();
+    let after = state(cx, &view);
+    assert_eq!(after.members[1].state, "blocked");
+    assert!(after.attention.iter().all(|row| row.cluster != "kind-beta"));
+    assert!(view.read_with(cx, |view, _| view.member_view("kind-beta").is_none()));
+}

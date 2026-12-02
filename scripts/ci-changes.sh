@@ -16,6 +16,7 @@
 #   appimage  rust, or the Linux release packaging and smoke scripts: the AppImage
 #   macos     rust, or the release-binary automation check the macOS job runs
 #   deps      manifests, the lockfile and deny.toml: cargo-deny
+#   notices   manifests, the lockfile, deny.toml and the notices inputs: the third-party notices
 #   scripts   scripts/: shellcheck and the scripts' self-tests
 #   workflows .github/: actionlint
 # A change to CI itself (this script, ci.yml, lint.yml) turns every group on, so a broken filter
@@ -26,7 +27,7 @@
 #   packaging the Linux release packaging: a smoke run still builds the packages for these
 set -euo pipefail
 
-CHECKS="rust app appimage macos deps scripts workflows"
+CHECKS="rust app appimage macos deps notices scripts workflows"
 # The groups turned on so far, space separated (no associative arrays: macOS ships bash 3.2).
 on=" "
 
@@ -171,6 +172,12 @@ while IFS= read -r -d '' path; do
   case "$path" in crates/flint-app/*) turn_on app ;; esac
   case "$path" in
     Cargo.toml | Cargo.lock | crates/*/Cargo.toml | deny.toml) turn_on deps ;;
+  esac
+  case "$path" in
+    Cargo.toml | Cargo.lock | crates/*/Cargo.toml | deny.toml | packaging/notices/* | \
+      scripts/notices.py | scripts/generate-notices.sh)
+      turn_on notices
+      ;;
   esac
   case "$path" in
     scripts/package-appimage.sh | scripts/smoke-appimage.sh | packaging/linux/*)

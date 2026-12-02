@@ -526,6 +526,13 @@ impl Workspace {
         if action.name.trim().is_empty() {
             return Err(ActionError::rejected::<OpenObject>("empty object name"));
         }
+        if self.sets.is_open() && action.cluster.is_some() {
+            // A row of a set's screen names its member and the server it was read on.
+            return match self.check_set_object(action, cx) {
+                Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
+                None => Ok(()),
+            };
+        }
         self.check_listed_on::<OpenObject>(
             action.cluster.as_deref(),
             action.server.as_deref(),
@@ -550,6 +557,10 @@ impl Workspace {
     ) {
         if let Err(e) = self.check_open_object(action, cx) {
             tracing::warn!("{e}");
+            return;
+        }
+        if self.sets.is_open() && action.cluster.is_some() {
+            self.open_set_object(action, window, cx);
             return;
         }
         let Some(entry) = self.nav_entry(&action.kind, cx) else {

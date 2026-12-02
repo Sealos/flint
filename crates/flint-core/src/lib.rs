@@ -41,7 +41,10 @@ pub mod logs;
 mod manager;
 pub mod metrics;
 pub mod metrics_trend;
+mod namespace_request_watch;
+pub mod namespace_summary;
 pub mod paging;
+mod pod_requests;
 pub mod port_forward;
 pub mod problem_list;
 pub mod problems;
@@ -102,7 +105,7 @@ pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
 pub use settings::{Appearance, Keymap, Settings, WatchMode};
 pub use store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, SyncState};
-pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row};
+pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row, namespace_columns};
 pub use terminal::{TerminalSize, TerminalSnapshot};
 pub use thresholds::{
     ThresholdError, ThresholdIssue, ThresholdLevel, ThresholdMetric, ThresholdOverrides,

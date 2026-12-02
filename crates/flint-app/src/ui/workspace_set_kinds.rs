@@ -54,6 +54,7 @@ impl Workspace {
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+        self.refresh_set_external_secrets(cx);
     }
 
     /// Gives the navigation the saved more rows of the name its tree is kept under: the active

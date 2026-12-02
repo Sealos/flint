@@ -1209,29 +1209,50 @@ pub fn declared_ports(object: &Value) -> Vec<DeclaredPort> {
             .is_none_or(|p| p.eq_ignore_ascii_case("TCP"))
     };
     let spec = object.get("spec");
-    let mut ports: Vec<DeclaredPort> =
-        if object.get("kind").and_then(Value::as_str) == Some("Service") {
-            spec.and_then(|s| s.get("ports"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(tcp)
-                .filter_map(|p| read(p, "port"))
-                .collect()
-        } else {
-            spec.and_then(|s| s.get("containers"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.get("ports").and_then(Value::as_array))
-                .flatten()
-                .filter(tcp)
-                .filter_map(|p| read(p, "containerPort"))
-                .collect()
-        };
-    let mut seen = std::collections::HashSet::new();
-    ports.retain(|p| seen.insert(p.port));
-    ports
+    let ports: Vec<DeclaredPort> = if object.get("kind").and_then(Value::as_str) == Some("Service")
+    {
+        spec.and_then(|s| s.get("ports"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(tcp)
+            .filter_map(|p| read(p, "port"))
+            .collect()
+    } else {
+        spec.and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("ports").and_then(Value::as_array))
+            .flatten()
+            .filter(tcp)
+            .filter_map(|p| read(p, "containerPort"))
+            .collect()
+    };
+    // The first declaration of a port number stands, unless a later one says HTTP.
+    let mut kept: Vec<DeclaredPort> = Vec::new();
+    for port in ports {
+        match kept.iter_mut().find(|k| k.port == port.port) {
+            None => kept.push(port),
+            Some(k)
+                if !is_http_port(k.name.as_deref(), k.app_protocol.as_deref())
+                    && is_http_port(port.name.as_deref(), port.app_protocol.as_deref()) =>
+            {
+                *k = port;
+            }
+            Some(_) => {}
+        }
+    }
+    kept
+}
+
+/// Whether a port says it speaks HTTP: named `http`, `https` or `web`, or with `appProtocol` `http`
+/// or `https`. Only these get an Open in Browser button; any other port offers it from the menu.
+pub fn is_http_port(name: Option<&str>, app_protocol: Option<&str>) -> bool {
+    let is = |text: Option<&str>, words: &[&str]| {
+        text.is_some_and(|t| words.iter().any(|w| t.eq_ignore_ascii_case(w)))
+    };
+    is(name, &["http", "https", "web"]) || is(app_protocol, &["http", "https"])
 }
 
 /// The address to open a forwarded port at, by its name or `appProtocol`: `https` for a port
@@ -1745,6 +1766,30 @@ mod tests {
             browser_url(8443, Some("web"), Some("HTTPS")),
             "https://127.0.0.1:8443"
         );
+    }
+
+    // covers UP-74.
+    #[test]
+    fn only_ports_that_say_http_are_http_ports() {
+        assert!(is_http_port(Some("http"), None));
+        assert!(is_http_port(Some("Web"), None));
+        assert!(is_http_port(Some("https"), None));
+        assert!(is_http_port(Some("metrics"), Some("http")));
+        assert!(is_http_port(None, Some("HTTPS")));
+        assert!(!is_http_port(None, None));
+        assert!(!is_http_port(Some("postgres"), None));
+        assert!(!is_http_port(Some("grpc"), Some("h2c")));
+    }
+
+    #[test]
+    fn a_later_http_declaration_of_a_port_wins() {
+        let pod = json!({"kind": "Pod", "spec": {"containers": [
+            {"ports": [{"containerPort": 8080}]},
+            {"ports": [{"containerPort": 8080, "name": "http"}, {"containerPort": 9090}]},
+        ]}});
+        let ports = declared_ports(&pod);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].name.as_deref(), Some("http"));
     }
 
     // An endpoint without a uid can't be checked against the pod it names.
