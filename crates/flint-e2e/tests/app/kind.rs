@@ -218,6 +218,8 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
         "workspace::ShowHelmReleases",
         json!({"cluster": cluster.context}),
     )?;
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    eprintln!("DIAG {}", app.state()?["dock"]);
     let listed = |rows: &Option<Vec<String>>| {
         rows.as_ref()
             .is_some_and(|r| r.iter().any(|l| l.starts_with("podinfo in demo, revision")))
