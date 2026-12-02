@@ -702,6 +702,10 @@ fn union_columns(members: &[CombinedMember]) -> Vec<CombinedColumn> {
         let mut cursor = 0;
         let mut new_here: Vec<CombinedColumn> = Vec::new();
         for (key, column) in keys.into_iter().zip(columns.iter()) {
+            // The namespace aggregates belong to the single-cluster list.
+            if column.role.is_namespace_aggregate() {
+                continue;
+            }
             match positions.get(&key) {
                 Some(&at) if at >= cursor => {
                     merged.extend(old[cursor..at].iter_mut().filter_map(Option::take));

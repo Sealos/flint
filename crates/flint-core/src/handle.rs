@@ -439,6 +439,12 @@ pub(crate) enum Request {
     Unsubscribe {
         id: u64,
     },
+    OpenNamespaceRequests {
+        cluster: ClusterId,
+        reply: oneshot::Sender<
+            Option<watch::Receiver<Arc<crate::namespace_summary::NamespaceRequests>>>,
+        >,
+    },
     /// An overview of `cluster` is showing, only if `cluster` is still the slot `generation`.
     OpenOverviewOn {
         id: u64,
@@ -1147,6 +1153,24 @@ impl CoreHandle {
             rx: Some(rx),
             requests: self.requests.clone(),
         }
+    }
+
+    /// Views share the slot's requests watch. Dropping the last receiver starts its idle timer.
+    pub(crate) async fn open_namespace_requests(
+        &self,
+        cluster: &str,
+    ) -> Option<watch::Receiver<Arc<crate::namespace_summary::NamespaceRequests>>> {
+        if !matches!(self.read_binding(cluster), Ok(None)) {
+            return None;
+        }
+        let (reply, received) = oneshot::channel();
+        self.requests
+            .push(Request::OpenNamespaceRequests {
+                cluster: cluster.to_owned(),
+                reply,
+            })
+            .ok()?;
+        received.await.ok().flatten()
     }
 
     /// Marks the overview of the slot `generation` of `cluster` as showing until the result is
