@@ -25,7 +25,7 @@ use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
     ApprovalOrigin, BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn,
-    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer,
+    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer, ProgramProblem,
     SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
@@ -913,20 +913,35 @@ impl ClusterManager {
         let SignIn::Plugin(definition) = &*self.sign_in(id) else {
             return None;
         };
-        let refuse = |why: &'static str| {
-            cluster::SendCheck::new(move || Box::pin(async move { Err(why.to_owned()) }))
+        let refuse = |why: String| {
+            cluster::SendCheck::new(move || {
+                let why = why.clone();
+                Box::pin(async move { Err(why) })
+            })
         };
-        // Nothing to seal, and nothing would start: the error names the missing plugin. A retry
-        // makes a new check, so one installed since then is sealed and run.
-        if definition.program_missing() {
-            return Some(refuse(crate::auth_plugin::PROGRAM_MISSING));
+        // Nothing to seal, and nothing would start: the error says why, naming the plugin. A
+        // retry makes a new check, so one installed or made executable since then is sealed and
+        // run.
+        match definition.program_problem() {
+            Some(ProgramProblem::Missing) => {
+                return Some(refuse(crate::auth_plugin::PROGRAM_MISSING.to_owned()));
+            }
+            Some(ProgramProblem::NotExecutable) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::not_executable(command)));
+            }
+            Some(ProgramProblem::Directory) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::directory(command)));
+            }
+            None => {}
         }
         let (Some(seal), Some(fingerprint)) = (
             PluginConsent::seal(definition),
             self.cluster(id).and_then(|slot| slot.fingerprint),
         ) else {
             return Some(refuse(
-                "Flint could not check its sign-in command before running it",
+                "Flint could not check its sign-in command before running it".to_owned(),
             ));
         };
         let (files, seal) = (self.launch_files(), Arc::new(seal));

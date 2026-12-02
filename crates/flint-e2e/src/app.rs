@@ -800,25 +800,38 @@ impl App {
             .map(drop)
     }
 
-    /// Scrolls `container` down with the wheel, a step at a time, until the drawn element `id`
-    /// is in view, as a person scrolls to what they want to click.
+    /// Scrolls `container` with the wheel until the point of the drawn element `id` that
+    /// [`App::click`] presses (its center) is inside `container`'s visible area, as a person
+    /// scrolls to what they want to click. While `id` is drawn out of view it scrolls down a
+    /// step at a time; once drawn, by what brings that point to the area's middle.
     pub fn scroll_into_view(&self, container: &str, id: &str) -> Result<(), AppError> {
         const STEP: f32 = 120.;
         const STEPS: usize = 50;
         let mut last = None;
         for _ in 0..STEPS {
-            match self.bounds(id) {
-                Ok(_) => return Ok(()),
+            let by = match self.bounds(id) {
+                Ok([x, y, width, height]) => {
+                    let (center_x, center_y) = (x + width / 2., y + height / 2.);
+                    let [left, top, area_width, area_height] = self.bounds(container)?;
+                    let across = left < center_x && center_x < left + area_width;
+                    if across && top < center_y && center_y < top + area_height {
+                        return Ok(());
+                    }
+                    last = None;
+                    // Within the turn `scroll` takes.
+                    (center_y - (top + area_height / 2.)).clamp(-10_000., 10_000.)
+                }
                 Err(error) if error.message.contains("drawn out of view") => {
                     last = Some(error);
-                    self.scroll(container, STEP)?;
+                    STEP
                 }
                 Err(error) => return Err(error),
-            }
+            };
+            self.scroll(container, by)?;
         }
         Err(last.unwrap_or_else(|| AppError {
             code: "rejected".into(),
-            message: format!("{id} stayed out of view"),
+            message: format!("{id}'s center stayed outside {container}'s visible area"),
             data: None,
             log_tail: String::new(),
         }))
