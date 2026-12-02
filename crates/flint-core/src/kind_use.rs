@@ -21,7 +21,7 @@ pub struct ObjectCount {
     pub ever_had: bool,
     /// The namespaces a namespace-limited list reads, `None` for a list of the whole cluster.
     pub limited_to: Option<std::sync::Arc<[String]>>,
-    /// Whether the namespaces changed since the watch's state last settled ([`settles`]): a
+    /// Whether the namespaces changed since the watch's state last settled: a
     /// settled state read beside this count may belong to the namespaces read before.
     pub pending: bool,
 }
