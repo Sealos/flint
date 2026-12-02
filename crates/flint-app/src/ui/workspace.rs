@@ -444,6 +444,10 @@ impl Workspace {
                 this.open_view(&open, window, cx);
             }
             NavEvent::OpenOverview => this.open_overview(window, cx),
+            NavEvent::MoreToggled { cluster, expanded } => {
+                let save = this.ui_state.set_nav_more(cluster, expanded.clone());
+                this.persist(save, cx);
+            }
         });
         // Quitting right after a pane change still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -491,6 +495,8 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.refresh_problems(cx);
+                    this.refresh_folding(cx);
+                    this.refresh_set_use(cx);
                     let Some(cluster) = this.cluster.clone() else {
                         return;
                     };
@@ -498,8 +504,17 @@ impl Workspace {
                     if this.model.read(cx).can_cancel_connection() {
                         cx.notify();
                     }
-                    let states = this.model.read(cx).core().sync_states(&cluster);
-                    if this.nav.update(cx, |nav, cx| nav.set_states(states, cx)) {
+                    let core = this.model.read(cx).core();
+                    let states = core.sync_states(&cluster);
+                    let counts = if this.nav.read(cx).folding() {
+                        core.object_counts(&cluster)
+                    } else {
+                        Vec::new()
+                    };
+                    if this
+                        .nav
+                        .update(cx, |nav, cx| nav.set_states(states, counts, cx))
+                    {
                         cx.notify();
                     }
                 });
@@ -1414,9 +1429,10 @@ impl Workspace {
                 cx,
             );
             if cluster_changed {
-                nav.set_states(Vec::new(), cx);
+                nav.set_states(Vec::new(), Vec::new(), cx);
             }
         });
+        self.load_nav_more(cx);
         // The overview first: opening it closes a set, whose held members then need no feed.
         self.show_alert_overview(cluster_changed, window, cx);
         self.refresh_set_kinds(cx);
@@ -3282,7 +3298,7 @@ impl Workspace {
             .disabled(!settings_ok || !enabled)
             .tab_stop(false)
             .tooltip(format!(
-                "{label}\nAll kinds: every kind is watched. On view: the kinds of open views and the problem kinds are watched"
+                "{label}\nAll kinds watches every kind and folds unused kinds in the navigation. On view shows the full navigation and watches open views and problem kinds."
             ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let settings = model.read(cx).settings.clone();

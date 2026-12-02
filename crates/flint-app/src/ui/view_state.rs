@@ -595,6 +595,9 @@ pub struct NavState {
     /// How far the list is scrolled, in points (0 at the top).
     pub scroll_offset: f32,
     pub sections: Vec<NavSectionState>,
+    /// API groups under the empty groups row.
+    pub empty_groups: usize,
+    pub empty_groups_expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -602,6 +605,9 @@ pub struct NavSectionState {
     pub title: String,
     pub collapsed: bool,
     pub count: usize,
+    /// Kinds under the section's more row.
+    pub more: usize,
+    pub more_expanded: bool,
     /// The navigation's keyboard cursor is on its header (shown with the focus ring while the
     /// navigation has focus).
     pub cursor: bool,
@@ -672,13 +678,22 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
-    /// An old ReplicaSet revision shown while its list hides old revisions.
+    /// a scaled-to-zero workload or an old ReplicaSet revision shown while old revisions are hidden.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dimmed: bool,
+    /// the dot and rollout of the flint ready cell, when shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.
     pub cells_by_column: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyState {
+    pub health: &'static str,
+    pub rollout: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

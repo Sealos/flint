@@ -1,7 +1,9 @@
 //! The navigation's part of the visible view tree ([`crate::ui::view_state`]).
 
+use flint_core::settings::EMPTY_GROUPS_KEY;
+
 use super::super::view_state::{NavEntryState, NavSectionState, NavState, error_text};
-use super::{Marker, NavPanel, NavRow, marker};
+use super::{FoldedSection, Marker, NavPanel, NavRow};
 
 impl NavPanel {
     /// The sections, and the entries of the open ones. `None` with no cluster active.
@@ -26,37 +28,51 @@ impl NavPanel {
                 error,
                 scroll_offset,
                 sections: Vec::new(),
+                empty_groups: 0,
+                empty_groups_expanded: false,
             });
         };
         let collapsed = self.collapsed.get(cluster).cloned().unwrap_or_default();
         let cursor = self.cursor();
-        let sections = discovery
-            .navigation
+        let folded = self.folded(&discovery.navigation.sections);
+        let empty_groups = folded.empty_groups.len();
+        let empty_groups_expanded =
+            empty_groups > 0 && self.more_expanded(cluster, EMPTY_GROUPS_KEY);
+        let sections = folded
             .sections
-            .iter()
-            .map(|section| {
+            .into_iter()
+            .chain(
+                folded
+                    .empty_groups
+                    .into_iter()
+                    .filter(|_| empty_groups_expanded)
+                    .map(|section| FoldedSection::plain(section, &|kind| self.use_of(kind))),
+            )
+            .map(|folded| {
+                let section = folded.section;
                 let is_collapsed = collapsed.is_collapsed(section);
+                let more = folded.hidden.len();
+                let more_expanded = more > 0 && self.more_expanded(cluster, &section.title);
                 NavSectionState {
                     title: section.title.clone(),
                     collapsed: is_collapsed,
-                    count: section.entries.len(),
+                    count: folded.count,
+                    more,
+                    more_expanded,
                     cursor: cursor == Some(NavRow::Section(section.title.clone())),
                     entries: if is_collapsed {
                         Vec::new()
                     } else {
-                        section
-                            .entries
-                            .iter()
+                        folded
+                            .shown
+                            .into_iter()
+                            .chain(folded.hidden.into_iter().filter(|_| more_expanded))
                             .map(|entry| NavEntryState {
                                 kind: entry.id.to_string(),
                                 label: entry.label.clone(),
                                 selected: self.selected.as_ref() == Some(&entry.id),
                                 cursor: cursor == Some(NavRow::Kind(entry.id.clone())),
-                                marker: self
-                                    .states
-                                    .get(&entry.id)
-                                    .and_then(marker)
-                                    .map(marker_name),
+                                marker: self.entry_marker(&entry.id).map(marker_name),
                                 badge: self
                                     .set
                                     .as_ref()
@@ -77,6 +93,8 @@ impl NavPanel {
             error,
             scroll_offset,
             sections,
+            empty_groups,
+            empty_groups_expanded,
         })
     }
 }

@@ -1,9 +1,11 @@
 //! UI state kept in `state.toml`: the namespace filter and the last open kind of each cluster,
-//! list sorts and column widths, the ReplicaSet revision preference, and pane sizes.
+//! expanded navigation rows, list sorts and column widths, the ReplicaSet revision preference, and
+//! pane sizes.
 //!
 //! The file is read once at startup and written whole after each change, off the UI thread.
 //! The app is its only writer.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use flint_core::redact::safe_error_summary;
@@ -73,6 +75,32 @@ impl UiState {
         self.state
             .last_views
             .insert(cluster.to_owned(), kind.to_owned());
+        Some(self.to_save())
+    }
+
+    /// The navigation's expanded more rows on `cluster`.
+    pub fn nav_more(&self, cluster: &str) -> BTreeSet<String> {
+        self.state
+            .nav_more
+            .get(cluster)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remembers the expanded more rows. Returns what to save, or `None` if nothing changed.
+    pub fn set_nav_more(
+        &mut self,
+        cluster: &str,
+        expanded: BTreeSet<String>,
+    ) -> Option<(PathBuf, State)> {
+        if expanded.is_empty() {
+            self.state.nav_more.remove(cluster)?;
+        } else {
+            if self.state.nav_more.get(cluster) == Some(&expanded) {
+                return None;
+            }
+            self.state.nav_more.insert(cluster.to_owned(), expanded);
+        }
         Some(self.to_save())
     }
 
@@ -354,6 +382,35 @@ mod tests {
         );
         assert_eq!(reloaded.last_view("other"), None);
         assert_eq!(reloaded.panes(), panes);
+    }
+
+    #[test]
+    fn nav_more_is_remembered_per_cluster_and_empty_expansions_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        let cluster = "kind-dev";
+        let expanded = BTreeSet::from([
+            "Workloads".to_owned(),
+            settings::EMPTY_GROUPS_KEY.to_owned(),
+        ]);
+        assert!(ui.nav_more(cluster).is_empty());
+        save(ui.set_nav_more(cluster, expanded.clone()).unwrap());
+
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert_eq!(ui.nav_more(cluster), expanded);
+        assert!(ui.nav_more("other").is_empty());
+        assert!(ui.set_nav_more(cluster, expanded).is_none());
+        save(ui.set_nav_more(cluster, BTreeSet::new()).unwrap());
+        assert!(
+            UiState::load(dir.path().to_owned())
+                .nav_more(cluster)
+                .is_empty()
+        );
+        assert!(
+            !std::fs::read_to_string(dir.path().join(settings::STATE_FILE))
+                .unwrap()
+                .contains("nav_more")
+        );
     }
 
     #[test]

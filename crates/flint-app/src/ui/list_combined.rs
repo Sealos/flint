@@ -18,6 +18,7 @@ use flint_core::combined::{
     CLUSTER_COLUMN, ColumnKey, CombinedCell, CombinedGroup, CombinedLine, CombinedObjects,
     CombinedQuery, CombinedRowId, CombinedSort, CombinedView, RowRef,
 };
+use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::settings::SavedColumnWidths;
 use flint_core::table::unix_now;
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
@@ -46,8 +47,8 @@ use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip,
-    tabular_figures, unlisted_text,
+    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, notice, ready_dot, ready_room,
+    ready_tooltip, sign_in_chip, state_chip, tabular_figures, unlisted_text,
 };
 
 /// Selects a row by its cluster and uid, as clicking it does.
@@ -994,13 +995,16 @@ impl CombinedResourceList {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let now = unix_now();
+        let ready_col = list_model::ready_column(&self.shown.columns);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             match self.view.line(ix) {
                 Some(CombinedLine::Header(group)) => {
                     elements.push(self.render_group(group, theme));
                 }
-                Some(CombinedLine::Row(at)) => elements.push(self.render_row(ix, at, now, theme)),
+                Some(CombinedLine::Row(at)) => {
+                    elements.push(self.render_row(ix, at, ready_col, now, theme));
+                }
                 None => break,
             }
         }
@@ -1052,14 +1056,23 @@ impl CombinedResourceList {
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, at: RowRef, now: i64, theme: &Theme) -> AnyElement {
+    fn render_row(
+        &self,
+        ix: usize,
+        at: RowRef,
+        ready_col: Option<usize>,
+        now: i64,
+        theme: &Theme,
+    ) -> AnyElement {
         let list = &self.shown.list;
         let columns = &self.shown.columns;
         let member = &list.members()[at.member()];
         let Some(info) = list.row_info(at) else {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
-        let stale = !member.state().is_current();
+        let ready = ready_col.and_then(|col| list.ready_facts(at, col));
+        let ready_health = ready.map(ReplicaFacts::health);
+        let muted = !member.state().is_current() || ready_health == Some(Health::Grey);
         let is_selected = self
             .selected
             .as_ref()
@@ -1091,7 +1104,7 @@ impl CombinedResourceList {
                     ))
             })
             .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
-            .when(stale, |el| el.text_color(theme.muted_foreground))
+            .when(muted, |el| el.text_color(theme.muted_foreground))
             .on_click(registry::on_click_in(
                 self.focus.clone(),
                 SelectCombinedRow {
@@ -1101,6 +1114,8 @@ impl CombinedResourceList {
             ));
         for &(col, width) in &self.drawn {
             let cell = list.cell(at, col, now);
+            let ready = ready.filter(|_| ready_col == Some(col));
+            let health_dot = ready.and(ready_health);
             let dot = match &cell {
                 CombinedCell::Cluster { tag, .. } => *tag,
                 _ => None,
@@ -1120,14 +1135,15 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width,
+                width - ready_room(health_dot),
                 list_model::RowFlags {
-                    stale,
+                    stale: muted,
                     health: health && col != CLUSTER_COLUMN,
                     finished,
                     masked,
                 },
             );
+            let tooltip = ready_tooltip(ready, &shown, tooltip);
             el = el.child(
                 div()
                     .id(("cell", ix * ncols + col))
@@ -1152,6 +1168,7 @@ impl CombinedResourceList {
                     .when_some(dot, |el, tag| {
                         el.child(tag_dot(member.cluster(), tag, theme))
                     })
+                    .when_some(health_dot, |el, health| el.child(ready_dot(health, theme)))
                     .child(
                         div()
                             .min_w_0()
@@ -1159,9 +1176,7 @@ impl CombinedResourceList {
                             .child(shown.clone())
                             .test_text(shown),
                     )
-                    .when_some(tooltip, |el, text| {
-                        el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    }),
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
             );
         }
         el.child(div().flex_1()).test_support().into_any_element()
@@ -1227,7 +1242,7 @@ impl CombinedResourceList {
                             .text_color(theme.foreground),
                         )
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(list_tooltip(tip.into()))
                     .test_support(),
             );
         }

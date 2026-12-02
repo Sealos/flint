@@ -121,14 +121,16 @@ impl Filter {
 pub(crate) struct Encoder {
     gvr: Gvr,
     plain: bool,
+    include_object: bool,
     sent_columns: bool,
 }
 
 impl Encoder {
-    pub fn new(gvr: Gvr, plain: bool) -> Self {
+    pub fn new(gvr: Gvr, plain: bool, include_object: bool) -> Self {
         Encoder {
             gvr,
             plain,
+            include_object,
             sent_columns: false,
         }
     }
@@ -139,8 +141,8 @@ impl Encoder {
         Bytes::from(text)
     }
 
-    /// One event about `row`. Plain events send `object` (the object as of the change), or
-    /// the current object when there is none.
+    /// One event about `row`. Plain events send `object`, or the current object if absent.
+    /// Table events receive `object` only if a full object was held when the change was made.
     pub fn event(
         &mut self,
         state: &State,
@@ -156,9 +158,10 @@ impl Encoder {
                 .unwrap_or_else(|| state.object_of(&self.gvr, row))
         } else {
             let meta = json!({"resourceVersion": row.resource_version()});
+            let object = if self.include_object { object } else { None };
             let table = state.table(
                 &self.gvr,
-                vec![row.as_json().clone()],
+                vec![row.table_json(object)],
                 meta,
                 !self.sent_columns,
             );
@@ -232,7 +235,11 @@ pub(crate) struct Stream {
 
 /// Runs one watch stream until it ends, the client goes away or the server stops.
 pub(crate) async fn run(mut stream: Stream) {
-    let mut encoder = Encoder::new(stream.filter.gvr.clone(), stream.filter.plain);
+    let mut encoder = Encoder::new(
+        stream.filter.gvr.clone(),
+        stream.filter.plain,
+        stream.filter.query.include_object,
+    );
     let deadline = stream
         .filter
         .query
@@ -277,9 +284,10 @@ fn encode(stream: &Stream, encoder: &mut Encoder, outgoing: Outgoing) -> (Option
     let filter = &stream.filter;
     let mut state = stream.state.lock().expect("state lock");
     let send = |encoder: &mut Encoder, state: &State, change: &Change| {
+        let object = (filter.plain || change.has_full_object).then_some(&change.object);
         filter
             .event_type(change)
-            .map(|ty| encoder.event(state, &stream.clock, ty, &change.row, Some(&change.object)))
+            .map(|ty| encoder.event(state, &stream.clock, ty, &change.row, object))
     };
     match outgoing {
         Outgoing::Event(change) => (send(encoder, &state, &change), Next::Continue),
@@ -357,6 +365,7 @@ mod tests {
             resource_version: 1,
             ty,
             object: json!({"metadata": row.metadata()}),
+            has_full_object: false,
             row,
             previous,
         }
@@ -366,7 +375,7 @@ mod tests {
     fn only_the_first_event_carries_columns() {
         let state = state();
         let clock = Clock::new(SystemTime::now());
-        let mut encoder = Encoder::new(Gvr::core("configmaps"), false);
+        let mut encoder = Encoder::new(Gvr::core("configmaps"), false, false);
         let first = parse(&encoder.event(&state, &clock, "ADDED", &row("a"), None));
         let second = parse(&encoder.bookmark(&state, false));
         assert_eq!(first["type"], "ADDED");
@@ -381,7 +390,7 @@ mod tests {
         let cells = second["object"]["rows"][0]["cells"].as_array().unwrap();
         assert_eq!(cells[0], "");
         assert!(cells[1..].iter().all(Value::is_null));
-        let end = parse(&Encoder::new(Gvr::core("pods"), false).bookmark(&state, true));
+        let end = parse(&Encoder::new(Gvr::core("pods"), false, false).bookmark(&state, true));
         assert!(end["object"]["columnDefinitions"].is_array());
         assert_eq!(
             end["object"]["rows"][0]["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"],
@@ -392,7 +401,7 @@ mod tests {
             (expired["type"].as_str(), expired["object"]["code"].as_u64()),
             (Some("ERROR"), Some(410))
         );
-        let mut plain = Encoder::new(Gvr::core("configmaps"), true);
+        let mut plain = Encoder::new(Gvr::core("configmaps"), true, false);
         let event = parse(&plain.event(&state, &clock, "ADDED", &row("a"), None));
         assert_eq!(event["object"]["kind"], "ConfigMap");
         let bookmark = parse(&plain.bookmark(&state, false));

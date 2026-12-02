@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use flint_core::redact::{is_masked_column, is_secret_list};
+use flint_core::replicas::ReplicaFacts;
 use flint_core::settings::SavedColumnWidths;
 use flint_core::{Cell, Column, ColumnRole, ColumnType, KindSnapshot, NamespaceLimit, Row, SortBy};
 
@@ -127,16 +128,35 @@ pub fn has_wide_columns(columns: &[Column]) -> bool {
     columns.iter().any(|c| c.priority > 0)
 }
 
+pub fn ready_column(columns: &[Column]) -> Option<usize> {
+    columns.iter().position(|c| c.role == ColumnRole::Ready)
+}
+
+pub fn ready_facts(row: &Row, column: usize) -> Option<&ReplicaFacts> {
+    match row.cells.get(column)? {
+        Cell::Replicas(facts) => Some(facts),
+        _ => None,
+    }
+}
+
 /// The index in `columns` of the column `spec` sorts by, looked up by key among the columns
 /// drawn (`drawn`, indexes into `columns`): a remembered sort on a column that is not drawn (a
 /// wide column with Wide off, or one a narrow pane leaves out) is suspended until it shows
 /// again, rather than sorting by a column nobody sees.
 pub fn sort_column(columns: &[Column], spec: Option<&SortSpec>, drawn: &[usize]) -> Option<usize> {
     let spec = spec?;
-    drawn
-        .iter()
-        .copied()
-        .find(|&i| columns[i].key() == spec.column)
+    let drawn_as = |key: &str| drawn.iter().copied().find(|&i| columns[i].key() == key);
+    // a sort saved on the server's Ready, while only Flint's Ready is drawn, follows Flint's
+    drawn_as(&spec.column).or_else(|| {
+        (spec.column == "server:Ready")
+            .then(|| {
+                drawn
+                    .iter()
+                    .copied()
+                    .find(|&i| columns[i].role == ColumnRole::Ready)
+            })
+            .flatten()
+    })
 }
 
 /// The indexes in `new` of the columns `drawn` (indexes into `old`): the same indexes when the
@@ -527,6 +547,9 @@ impl ColumnWidths {
         // room for the longest form `kubectl` prints ("5m30s", "3y45d").
         if column.role == ColumnRole::Age || column.ty == ColumnType::Date {
             chars.max(AGE_CHARS)
+        } else if column.role == ColumnRole::Ready {
+            // leave room for the dot and the gap beside it.
+            chars + 2
         } else {
             chars
         }
@@ -803,8 +826,8 @@ impl<T: CellText> CellStyle<T> {
             raw_text()
         };
         let chars = text.as_ref();
-        // Stale rows are already muted; masked secrets have no status.
-        let tone = if flags.stale || !flags.health {
+        // stale rows are already muted, and flint ready cells show health in the dot.
+        let tone = if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {
             cell_tone(&column.name, chars, flags.finished)
@@ -1573,6 +1596,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sort_saved_on_the_server_ready_follows_flints_ready_when_only_it_is_drawn() {
+        let columns = vec![
+            col("Name", 0, ColumnRole::Name, ColumnType::String),
+            col("Ready", 0, ColumnRole::Ready, ColumnType::Other),
+            col("Ready", 1, ColumnRole::Value, ColumnType::String),
+        ];
+        let server = SortSpec {
+            column: "server:Ready".into(),
+            descending: true,
+        };
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1]), Some(1));
+        assert_eq!(sort_column(&columns, Some(&server), &[0, 1, 2]), Some(2));
+        assert_eq!(sort_column(&columns, Some(&server), &[0]), None);
+        let other = SortSpec {
+            column: "server:Image".into(),
+            descending: false,
+        };
+        assert_eq!(sort_column(&columns, Some(&other), &[0, 1]), None);
+    }
+
+    #[test]
     fn numbers_and_ages_are_numeric() {
         let columns = pod_columns();
         let numeric: Vec<bool> = columns.iter().map(is_numeric).collect();
@@ -2168,6 +2212,16 @@ mod tests {
         finished: false,
         masked: false,
     };
+
+    #[test]
+    fn flint_ready_leaves_health_coloring_to_the_dot() {
+        let ready = Column::synthetic("Ready", ColumnType::Other, ColumnRole::Ready);
+        assert_eq!(style(&ready, "1/2", WIDE, HEALTHY).tone, Tone::Normal);
+        assert_eq!(
+            style(&value("Ready"), "1/2", WIDE, HEALTHY).tone,
+            Tone::Warning,
+        );
+    }
 
     fn token_snapshot(kind: flint_core::KindId, token: &str) -> KindSnapshot {
         KindSnapshot {
