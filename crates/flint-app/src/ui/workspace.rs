@@ -362,6 +362,11 @@ pub struct Workspace {
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
     pub(super) _copied_path: Task<()>,
+    /// The name last copied from a row's menu, shown as "Copied" for a moment.
+    pub(super) copied_name: Option<String>,
+    pub(super) _copied_name: Task<()>,
+    /// Lists the pods Show Pods opens a list of.
+    pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
@@ -557,6 +562,9 @@ impl Workspace {
             _action_error: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
+            copied_name: None,
+            _copied_name: Task::ready(()),
+            _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             startup_view,
             saving: None,
@@ -4614,6 +4622,9 @@ impl Render for Workspace {
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
+                    .when_some(self.copied_name.clone(), |el, name| {
+                        el.child(copied_strip(&name, theme))
+                    })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(
                             div()
@@ -4664,38 +4675,67 @@ impl Render for Workspace {
     }
 }
 
+/// What a row's Copy Name copied, as its strip and the window's state say it.
+pub(in crate::ui) fn copied_text(name: &str) -> String {
+    format!("Copied {name}")
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
+fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
+    status_strip(
+        "copied-name",
+        IconName::Check,
+        theme.info,
+        copied_text(name),
+        theme,
+    )
+    .test_support()
+}
+
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
 /// it covers neither the list nor the pane (they give up its height while it shows), one line
 /// high whatever it says (the full sentence is in its tooltip), with a warning icon.
 fn refusal_strip(why: String, theme: &Theme) -> impl IntoElement {
     let full: SharedString = why.clone().into();
+    status_strip(
+        "action-error",
+        IconName::TriangleAlert,
+        theme.warning,
+        why,
+        theme,
+    )
+    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+    .test_support()
+}
+
+/// A one-line strip between the main area and the dock: an icon in `color`, then `text`.
+fn status_strip(
+    id: &'static str,
+    icon: IconName,
+    color: Hsla,
+    text: String,
+    theme: &Theme,
+) -> Stateful<Div> {
     h_flex()
-        .id("action-error")
+        .id(id)
         .flex_none()
         .w_full()
         .gap_2()
         .px_3()
         .py_1()
         .text_xs()
-        .bg(theme.warning.opacity(0.1))
+        .bg(color.opacity(0.1))
         .border_t_1()
         .border_color(theme.border)
-        .child(
-            Icon::new(IconName::TriangleAlert)
-                .xsmall()
-                .flex_none()
-                .text_color(theme.warning),
-        )
+        .child(Icon::new(icon).xsmall().flex_none().text_color(color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(theme.foreground)
-                .child(why),
+                .child(text),
         )
-        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        .test_support()
 }
 
 /// How long the reason a Logs or Shell did not open stays shown.
@@ -4740,6 +4780,9 @@ mod settings_logs_paths;
 
 #[path = "workspace_settings_network.rs"]
 mod settings_network;
+
+#[path = "workspace_row_actions.rs"]
+mod row_actions;
 
 #[path = "workspace_sets.rs"]
 mod sets;

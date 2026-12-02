@@ -512,6 +512,13 @@ pub(crate) enum Request {
         cluster: ClusterId,
         reply: oneshot::Sender<Option<kube::Client>>,
     },
+    /// [`Self::Client`] for a one-off read on behalf of a view, refused unless the context is
+    /// still the definition and server `pin` was taken from, checked in the same step.
+    PinnedClient {
+        cluster: ClusterId,
+        pin: ReadPin,
+        reply: oneshot::Sender<Result<kube::Client, String>>,
+    },
     /// The cluster's client for an action that changes the cluster or runs code in it, if the
     /// cluster is connected and not protected (ADR-0015). Every such action asks through this.
     /// Answered with the context's pin, read in the same step as the client, which a session
@@ -2042,7 +2049,31 @@ impl CoreHandle {
         pods: PodSet,
         freshness: Freshness,
     ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
-        let client = self.read_client(cluster);
+        self.list_workload_pods(cluster, None, namespace, pods, freshness)
+    }
+
+    /// [`Self::workload_pods`], only while `cluster` is still the definition `pin` was taken
+    /// from: the core checks that as it hands over the client, so a refused read sends nothing.
+    pub fn workload_pods_at(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        namespace: &str,
+        pods: PodSet,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
+        self.list_workload_pods(cluster, Some(pin.clone()), namespace, pods, freshness)
+    }
+
+    fn list_workload_pods(
+        &self,
+        cluster: &str,
+        pin: Option<ReadPin>,
+        namespace: &str,
+        pods: PodSet,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Vec<WorkloadPod>, String>> + Send + 'static {
+        let client = self.read_client_at(cluster, pin);
         let namespace = namespace.to_owned();
         let listed = spawn_aborting(&self.runtime, async move {
             crate::logs::list_workload_pods(client.await?, &namespace, &pods, freshness)
@@ -2056,10 +2087,42 @@ impl CoreHandle {
         }
     }
 
-    /// The client for a one-off read of `cluster`, through the member this handle is bound to.
-    fn read_client(
+    /// The newest Job of CronJob `cronjob` (UID `uid`) in `namespace`, read once with how many of
+    /// its pods are left, or `None` when it has created none (or they are gone). Read only while
+    /// `cluster` is still the definition `pin` was taken from (and, on a handle bound to a set's
+    /// member, still that member). Never blocks; the future works on any executor, fails if the
+    /// cluster is not connected or a list is refused, and stops the requests when dropped.
+    pub fn latest_cronjob_job(
         &self,
         cluster: &str,
+        pin: &ReadPin,
+        namespace: &str,
+        cronjob: &str,
+        uid: &str,
+        freshness: Freshness,
+    ) -> impl Future<Output = Result<Option<crate::LatestJob>, String>> + Send + 'static {
+        let client = self.read_client_at(cluster, Some(pin.clone()));
+        let namespace = namespace.to_owned();
+        let cronjob = cronjob.to_owned();
+        let uid = uid.to_owned();
+        let found = spawn_aborting(&self.runtime, async move {
+            crate::logs::latest_cronjob_job(client.await?, &namespace, &cronjob, &uid, freshness)
+                .await
+                .map_err(|e| e.message)
+        });
+        async move {
+            found
+                .await
+                .unwrap_or_else(|| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// The client for a one-off read of `cluster`, through the member this handle is bound to;
+    /// refused unless `cluster` is still on `pin` when one is given.
+    fn read_client_at(
+        &self,
+        cluster: &str,
+        pin: Option<ReadPin>,
     ) -> impl Future<Output = Result<kube::Client, String>> + Send + 'static {
         let requests = self.requests.clone();
         let binding = self.read_binding(cluster);
@@ -2067,15 +2130,33 @@ impl CoreHandle {
         async move {
             const STOPPED: &str = "the core stopped before answering";
             const NOT_RUNNING: &str = "the core is not running";
-            match binding? {
-                Some(member) => {
+            match (binding?, pin) {
+                (Some(member), pin) => {
+                    // The member's own pin, and the view's when it names one: a set's row was
+                    // drawn at the server it was admitted on.
+                    if let Some(pin) = pin
+                        && pin.server.as_deref() != Some(member.server())
+                    {
+                        return Err(format!("\"{cluster}\" changed since this view opened."));
+                    }
                     let (reply, rx) = oneshot::channel();
                     requests
                         .push(Request::MemberClient { member, reply })
                         .map_err(|_| NOT_RUNNING.to_owned())?;
                     rx.await.unwrap_or_else(|_| Err(STOPPED.to_owned()))
                 }
-                None => {
+                (None, Some(pin)) => {
+                    let (reply, rx) = oneshot::channel();
+                    requests
+                        .push(Request::PinnedClient {
+                            cluster: cluster.clone(),
+                            pin,
+                            reply,
+                        })
+                        .map_err(|_| NOT_RUNNING.to_owned())?;
+                    rx.await.unwrap_or_else(|_| Err(STOPPED.to_owned()))
+                }
+                (None, None) => {
                     let (reply, rx) = oneshot::channel();
                     requests
                         .push(Request::Client {

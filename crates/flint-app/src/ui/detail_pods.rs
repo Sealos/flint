@@ -122,6 +122,12 @@ impl DetailView {
         }
     }
 
+    /// Whether the object is a workload, whose row menu has Show Pods. Show Pods reads the pods
+    /// when it runs, so what was last listed here neither enables nor disables it.
+    pub(in crate::ui) fn is_workload(&self) -> bool {
+        matches!(self.subject, Subject::Workload(_))
+    }
+
     /// Lists the workload's pods, unless a list that will do runs already.
     pub(super) fn list_pods(&mut self, freshness: Freshness, cx: &mut Context<Self>) {
         let Subject::Workload(kind) = self.subject else {

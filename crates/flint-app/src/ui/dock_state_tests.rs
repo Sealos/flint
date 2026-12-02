@@ -194,6 +194,8 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
         .flatten()
         .map(str::to_owned)
         .collect();
+    // The state lists entries and notes, not the separators between them.
+    let drawn: Vec<String> = drawn.into_iter().filter(|row| !row.is_empty()).collect();
     assert_eq!(rows, drawn);
     press(cx, &t, "escape");
     draw(cx, &t);

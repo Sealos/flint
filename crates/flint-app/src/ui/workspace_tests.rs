@@ -632,7 +632,8 @@ fn click_compare_entry(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
 }
 
-// covers #449: the menu compares the row it opened on, even if the selection moved since.
+// covers #449: the menu compares the row it opened on; once the selection moves to another row
+// it closes rather than compare either row.
 #[gpui_kit::test]
 async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -648,6 +649,18 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     )
     .unwrap();
     cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_none(),
+            "the menu closes once another row is shown"
+        );
+    })
+    .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.dock.read(cx).active_compare().is_none());
+    });
+    right_click_row(cx, t.window, "web").await;
     click_compare_entry(cx, &t);
     let key = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -659,10 +672,10 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     assert_eq!(target.name, "web");
 }
 
-// covers #449: a read-only kind gets the entry when there is a cluster to compare with, and no
-// menu at all (keeping the focus) when there is none.
+// covers #449, #251: a read-only kind gets the Compare entry when there is a cluster to compare
+// with; with none, its menu has Copy Name alone.
 #[gpui_kit::test]
-async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
+async fn a_read_only_kind_is_offered_compare_and_copy_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     // Trust the origin so cluster protection does not add an Unlock entry.
     std::fs::write(
@@ -731,17 +744,16 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     right_click_row(cx, handle, "web").await;
-    let (shown, focus) = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            (
-                window.try_find("popup-menu").is_some(),
-                workspace.update(cx, |ws, cx| ws.view_state(window, cx).focus),
-            )
-        })
-        .unwrap();
-    assert!(!shown, "nothing to offer with no other cluster");
-    assert_eq!(focus, Focus::List);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.within("popup-menu");
+        let labels: Vec<_> = (0usize..)
+            .map_while(|ix| menu.try_find(ix))
+            .map(|item| item.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(labels, ["Copy Name"], "no other cluster to compare with");
+    })
+    .unwrap();
 
     model.update(cx, |model, cx| {
         model.feed(
@@ -760,7 +772,7 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
             .map_while(|ix| menu.try_find(ix))
             .map(|item| item.label().unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(labels, ["Compare Across Clusters"]);
+        assert_eq!(labels, ["Compare Across Clusters", "", "Copy Name"]);
         menu.click(0usize, cx);
     })
     .unwrap();
