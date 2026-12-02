@@ -43,6 +43,8 @@ pub struct UseTracker {
     /// `ever_had` is from before the window (a warm watch the tracker came back to), so it
     /// is not read as use here.
     carried: HashSet<KindId>,
+    /// Whether this window began with a [`UseTracker::reset`], on watches that may be older.
+    restarted: bool,
 }
 
 impl UseTracker {
@@ -50,7 +52,10 @@ impl UseTracker {
         self.kinds.get(id).copied().unwrap_or_default()
     }
 
+    /// Starts a new window: what a watch held before it is not use. The next count read of a
+    /// kind is its starting point.
     pub fn reset(&mut self) {
+        self.restarted = true;
         self.kinds.clear();
         self.limits.clear();
         self.seen.clear();
@@ -96,6 +101,7 @@ impl UseTracker {
                 changed |= self.kinds.remove(&entry.id).is_some();
             }
             if let Some(count) = count
+                && self.restarted
                 && self.seen.insert(entry.id.clone())
                 && count.ever_had
                 && count.objects == 0
@@ -224,8 +230,16 @@ mod tests {
         let mut tracker = UseTracker::default();
         let pods = entry(KindId::pods());
         let namespaces = entry(KindId::namespaces());
-        assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 0));
-        assert!(update(&mut tracker, &namespaces, SyncState::Unavailable, 0));
+        let both = [&pods, &namespaces];
+        let states = [
+            (pods.id.clone(), failed(RefusalCause::Denied)),
+            (namespaces.id.clone(), SyncState::Unavailable),
+        ];
+        let counts: Vec<_> = both
+            .iter()
+            .map(|e| (e.id.clone(), ObjectCount::default()))
+            .collect();
+        assert!(tracker.update(both.into_iter(), &states, &counts));
         assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
         assert_eq!(tracker.get(&namespaces.id), KindUse::NotInUse);
         assert!(update(&mut tracker, &pods, failed(RefusalCause::Denied), 1));
@@ -256,6 +270,7 @@ mod tests {
             ..ObjectCount::default()
         };
         let mut tracker = UseTracker::default();
+        tracker.reset();
         let pods = entry(KindId::pods());
         assert!(update_with(&mut tracker, &pods, warm(0)));
         assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
@@ -274,9 +289,17 @@ mod tests {
         let mut tracker = UseTracker::default();
         let pods = entry(KindId::pods());
         let gadgets = entry(KindId::new("example.com", "gadgets"));
-        for e in [&pods, &gadgets] {
-            assert!(update(&mut tracker, e, SyncState::Synced, 1));
-        }
+        let both = [&pods, &gadgets];
+        let states: Vec<_> = both
+            .iter()
+            .map(|e| (e.id.clone(), SyncState::Synced))
+            .collect();
+        let used = ObjectCount {
+            objects: 1,
+            ..ObjectCount::default()
+        };
+        let counts: Vec<_> = both.iter().map(|e| (e.id.clone(), used.clone())).collect();
+        assert!(tracker.update(both.into_iter(), &states, &counts));
         assert!(tracker.update(std::iter::once(&pods), &[], &[]));
         assert_eq!(tracker.get(&gadgets.id), KindUse::Unknown);
         assert_eq!(tracker.get(&pods.id), KindUse::InUse);

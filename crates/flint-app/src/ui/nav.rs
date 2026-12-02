@@ -463,7 +463,12 @@ impl NavPanel {
         let changed = self
             .member_use
             .entry(member.to_owned())
-            .or_default()
+            .or_insert_with(|| {
+                // A member's watches may be older than its tracker.
+                let mut tracker = UseTracker::default();
+                tracker.reset();
+                tracker
+            })
             .update(
                 discovery
                     .navigation
