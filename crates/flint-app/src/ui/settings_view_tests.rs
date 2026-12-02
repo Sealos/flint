@@ -84,6 +84,15 @@ fn modal_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     let open = state(cx, t).settings.open;
+    // A closed modal stays drawn until its exit animation, which runs on the real clock, ends.
+    let ended = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !open
+        && (t.has_dialog(cx) || t.find(cx, "settings-modal").is_some())
+        && std::time::Instant::now() < ended
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
     assert_eq!(open, t.has_dialog(cx), "the modal and the view agree");
     assert_eq!(open, t.find(cx, "settings-modal").is_some());
     open
