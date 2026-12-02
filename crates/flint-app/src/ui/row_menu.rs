@@ -44,6 +44,7 @@ use super::detail::{
 };
 use super::fleet_plan::FleetChoice;
 use super::fleet_view;
+use super::list::RowPress;
 use super::menu_fit::{
     dismiss_when_shrunk, fit_menu, fit_picker, note_width, picker_item, pod_name_chars,
     wrapped_label,
@@ -155,6 +156,20 @@ pub(in crate::ui) fn show_row_menu<V: RowMenuHost>(
         list.row_menus_mut().open = Some(open);
         cx.notify();
     });
+}
+
+/// What pressing a row for its menu does: selects the row, then opens the menu on it.
+pub(super) fn row_press<V: RowMenuHost>(
+    select: impl Fn(&(), &mut Window, &mut App) + 'static,
+    row: V::Row,
+    list: WeakEntity<V>,
+) -> RowPress {
+    Rc::new(move |position, window, cx| {
+        select(&(), window, cx);
+        let _ = list.update(cx, |list, cx| {
+            show_row_menu(list, row.clone(), position, window, cx)
+        });
+    })
 }
 
 /// Called by the open menu when it is dismissed.

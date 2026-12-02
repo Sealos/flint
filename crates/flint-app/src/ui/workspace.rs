@@ -57,9 +57,9 @@ use super::registry::{
     self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
     OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
-    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowSettingsSection,
-    ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowRowMenu,
+    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
+    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -3251,13 +3251,20 @@ impl Workspace {
             && !self.detail_hidden_by_menu(cx)
     }
 
-    /// Whether a right-click's open menu keeps the detail it opened out of the layout.
+    /// Whether a right-click's open menu keeps the detail it opened out of the layout, on the
+    /// running set's list or the active cluster's list.
     fn detail_hidden_by_menu(&self, cx: &App) -> bool {
         self.right_selected
             && self
-                .list
+                .sets
+                .running
                 .as_ref()
-                .is_some_and(|l| l.read(cx).has_open_row_menu())
+                .map(|r| r.list.read(cx).has_open_row_menu())
+                .unwrap_or_else(|| {
+                    self.list
+                        .as_ref()
+                        .is_some_and(|l| l.read(cx).has_open_row_menu())
+                })
     }
 
     /// Whether the active cluster or open set provides a navigation pane, which can be collapsed.
@@ -4567,9 +4574,16 @@ impl Render for Workspace {
                 this.right_selected = right_click && this.detail.is_none();
             }))
             // A set's row: only a press for its menu (`CombinedListEvent::MenuPressed`, which
-            // comes after this) keeps the list in front.
+            // comes after this) keeps the list in front, and a detail opened by a right-click
+            // stays out of the layout while the menu is open.
             .capture_action(cx.listener(|this, _: &SelectCombinedRow, _, _| {
+                let right_click = std::mem::take(&mut this.right_press);
                 this.menu_row_pending = false;
+                this.right_selected = right_click && this.detail.is_none();
+            }))
+            // A menu the keys open is no right-click's: the detail it showed keeps its room.
+            .capture_action(cx.listener(|this, _: &ShowRowMenu, _, _| {
+                this.right_selected = false;
             }))
             .capture_action(cx.listener(|this, _: &OpenObject, _, _| {
                 this.list_in_front = false;
