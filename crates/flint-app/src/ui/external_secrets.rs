@@ -352,14 +352,17 @@ impl ScreenModel {
         };
         model.status = status_of(loaded);
         model.stale = stale_text(input, loaded);
-        if !matches!(model.status, Status::Ready) {
+        if !matches!(model.status, Status::Ready | Status::Empty) {
             return model;
         }
-        let assessment = &loaded.assessment;
         model.counts = EsKind::ALL
             .into_iter()
             .filter_map(|kind| count_row(kind, loaded))
             .collect();
+        if model.status == Status::Empty {
+            return model;
+        }
+        let assessment = &loaded.assessment;
         let findings = &assessment.findings;
         model.attention = findings
             .iter()

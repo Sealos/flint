@@ -96,30 +96,9 @@ pub enum Command {
     /// and ends its keep-watching consent. Nothing connects it again until it is selected or a
     /// set with it is opened. Shells are the front end's to end.
     DisconnectCluster(ClusterId),
-    /// Expose a cluster to AI agents at `server` (`Some`), limited to `scope` (ADR-0013), or hide
-    /// it (`None`), in `settings.toml`. `server` is the URL the user confirmed; if the context
-    /// no longer points there, nothing is written and an error is reported. Exposing an exposed
-    /// cluster again rewrites its entry with the new scope in one write.
-    SetAiExposed {
-        cluster: ClusterId,
-        server: Option<String>,
-        scope: crate::settings::AiScope,
-    },
-    /// Change what agents may read of a cluster exposed at `server` to `scope` (Edit AI Scope),
-    /// in `settings.toml`. Never exposes anything: if the context no longer points at
-    /// `server`, or the file no longer exposes it there (hidden meanwhile), nothing is written
-    /// and an error is reported.
-    SetAiScope {
-        cluster: ClusterId,
-        server: String,
-        /// The scope the user started editing: if it changed on disk since, nothing is
-        /// written.
-        from: crate::settings::AiScope,
-        scope: crate::settings::AiScope,
-    },
     /// Trust a cluster at `server` (`Some`), or stop trusting it (`None`), in `settings.toml`
-    /// (ADR-0015). As with [`Command::SetAiExposed`], `server` is the URL the user confirmed; if
-    /// the context no longer points there, nothing is written and an error is reported.
+    /// (ADR-0015). `server` is the URL the user confirmed; if the context no longer points there,
+    /// nothing is written and an error is reported.
     ///
     /// `request` numbers the request among the context's Trust and Stop Trusting requests;
     /// [`CoreHandle::trust`] and [`CoreHandle::untrust`] take it from the session's state, so
@@ -791,7 +770,7 @@ pub struct ProxyApplied {
     pub reconnecting: Vec<ClusterId>,
     /// The clusters the new setting reaches another way (another proxy, or none). What was pinned
     /// to the old route no longer holds for them: their log streams and shells end, and trust,
-    /// unlocks, AI exposure and keep watching given on it must be given again. Known once the
+    /// unlocks and keep watching given on it must be given again. Known once the
     /// files were read under the new setting (`loaded`); [`ProxyReconnectReport::rerouted`]
     /// always has them.
     pub rerouted: Vec<ClusterId>,
@@ -872,8 +851,7 @@ pub enum Event {
     /// sign-in runs at a time. Sent whole whenever it changes.
     SignInWaits(Arc<std::collections::BTreeMap<ClusterId, SignInWait>>),
     /// Settings were loaded, reloaded, or written. When `settings.toml` cannot be read, `error`
-    /// says why and `settings` are the defaults (nothing exposed), as the MCP server also treats
-    /// an unreadable file as nothing exposed.
+    /// says why and `settings` are what applies meanwhile (nothing trusted).
     SettingsChanged {
         settings: Arc<Settings>,
         error: Option<String>,
@@ -891,13 +869,6 @@ pub enum Event {
         discovery: Option<Arc<ClusterDiscovery>>,
         error: Option<String>,
     },
-    /// The agent activity log ([`crate::activity`]), at start and whenever `flint mcp` adds to
-    /// it: every record kept, oldest first, for all clusters, with the keys its servers are keyed
-    /// by (read with it, off the UI thread).
-    AgentActivity(
-        Arc<Vec<crate::activity::ActivityRecord>>,
-        crate::activity::ServerKeys,
-    ),
     /// A problem worth showing that is not tied to one cluster's connection.
     Error(String),
 }
@@ -2799,10 +2770,10 @@ mod tests {
             }
         };
         // Refused with an error naming the cluster: a marker in the event order.
-        let marker = |cluster: &str| Command::SetAiExposed {
+        let marker = |cluster: &str| Command::SetTrusted {
             cluster: cluster.into(),
             server: Some("https://elsewhere".into()),
-            scope: Default::default(),
+            request: 0,
         };
         flood(&core);
         core.send(marker("one"));

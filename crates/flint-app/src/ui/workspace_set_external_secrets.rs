@@ -21,6 +21,7 @@ use super::super::super::external_secrets_set::{
     Access, Closed, ExternalSecretsSetView, MakeReads, MemberInput,
 };
 use super::super::super::focus::release_unfocused_input;
+use super::super::super::list::combined::ObjectIdentity;
 use super::super::super::registry::OpenObject;
 use super::Workspace;
 
@@ -243,7 +244,7 @@ impl Workspace {
         discovery.nav_entry(kind).ok().cloned()
     }
 
-    /// Shows the combined list of the object's kind, narrowed to the object on its cluster.
+    /// Shows and selects the object in the combined list of its kind.
     pub(in crate::ui) fn open_set_object(
         &mut self,
         action: &OpenObject,
@@ -260,10 +261,12 @@ impl Workspace {
             return;
         };
         let name = action.name.trim();
-        let key = match action.namespace.as_deref().filter(|ns| !ns.is_empty()) {
-            Some(namespace) if entry.namespaced => format!("{namespace}/{name}"),
-            _ => name.to_owned(),
-        };
+        let namespace = action
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|ns| entry.namespaced && !ns.is_empty());
+        let key = namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}/{name}"));
         let mut objects = CombinedObjects::default();
         objects.extend(cluster, [], [key]);
         let label = format!(
@@ -276,7 +279,17 @@ impl Workspace {
         self.show_set_kind(id, kind_label, window, cx);
         if let Some(run) = &self.sets.running {
             run.list.update(cx, |list, cx| {
-                list.show_objects(label, Arc::new(objects), cx)
+                list.show_objects(label, Arc::new(objects), cx);
+                list.select_object(
+                    ObjectIdentity {
+                        cluster: cluster.to_owned(),
+                        namespace: namespace.map(str::to_owned),
+                        name: name.to_owned(),
+                        uid: None,
+                    },
+                    window,
+                    cx,
+                );
             });
         }
     }

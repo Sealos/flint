@@ -12,7 +12,6 @@ use kube::Client;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::activity;
 use crate::cluster::{self, CONNECT_TIMEOUT, ClusterId, ServerVersion};
 use crate::connection::member::{Member, ServerIdentity};
 use crate::credential::{CredentialSource, WriteCredential};
@@ -31,7 +30,7 @@ use crate::recheck::{
     ContextHistory, ContextPin, DefinitionHolds, EMPTY_SETTLE, EmptiedFiles, FreshDefinition,
     Pinned, SettledDefinitions,
 };
-use crate::settings::{self, AiScope, Settings, server_identity};
+use crate::settings::{self, Settings, server_identity};
 use crate::store::{KindSnapshot, SyncState};
 use crate::watch::{ClusterWatches, EngineConfig, HubRegistry, KubeSource};
 use crate::write::WriteError;
@@ -486,60 +485,11 @@ enum Internal {
     },
 }
 
-/// A list of pinned clusters in `settings.toml` ([`crate::settings::ClusterPin`]).
-#[derive(Debug, Clone)]
-enum Pins {
-    /// `ai_exposed_clusters` (ADR-0009), with what agents may read (ADR-0013).
-    AiExposure(AiScope),
-    /// `trusted_clusters` (ADR-0015).
-    Trust,
-}
-
-impl Pins {
-    /// What the list is, in errors.
-    fn what(&self) -> &'static str {
-        match self {
-            Pins::AiExposure(_) => "exposure",
-            Pins::Trust => "trust",
-        }
-    }
-
-    /// What pinning a cluster did, in errors.
-    fn done(&self) -> &'static str {
-        match self {
-            Pins::AiExposure(_) => "exposed",
-            Pins::Trust => "trusted",
-        }
-    }
-}
-
-/// Whether `to` could let agents read anything `from` does not. A scope that is not in its clean
-/// form ([`AiScope::new`]) can't be compared, so it counts as widening.
-///
-/// Under a namespace scope with no kinds, cluster-scoped kinds are closed, and naming any kind
-/// could open one: a kind id alone does not say whether it is cluster-scoped, so that counts too.
-fn scope_widens(from: &AiScope, to: &AiScope) -> bool {
-    let clean = |s: &AiScope| *s == AiScope::new(s.namespaces.clone(), s.kinds.clone());
-    if !clean(from) || !clean(to) {
-        return true;
-    }
-    let within = |to: &[String], from: &[String]| {
-        from.is_empty() || (!to.is_empty() && to.iter().all(|name| from.contains(name)))
-    };
-    let opens_cluster_kinds =
-        !from.namespaces.is_empty() && from.kinds.is_empty() && !to.kinds.is_empty();
-    !within(&to.namespaces, &from.namespaces)
-        || !within(&to.kinds, &from.kinds)
-        || opens_cluster_kinds
-}
-
 /// Which watched files changed.
 #[derive(Debug, Clone, Copy, Default)]
 struct Changed {
     kubeconfig: bool,
     settings: bool,
-    /// The agent activity log (UP-16).
-    activity: bool,
     /// A missing directory of a watched file was created: watch it now (UP-02: `~/.kube`
     /// created after launch).
     rearm: bool,
@@ -741,10 +691,8 @@ impl ClusterManager {
     ) {
         let mut internal_rx = self.internal_rx.take().expect("run is called once");
         self.emit_settings();
-        // Watching first, so a change after the first reads (an agent's call landing meanwhile)
-        // is noticed.
+        // Watching first, so a change after the first reads is noticed.
         self.arm_watcher();
-        self.reload_activity().await;
         self.reload_kubeconfig().await;
         self.sync_keep_watching();
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
@@ -803,19 +751,6 @@ impl ClusterManager {
             Command::SetSessionKeepWatching { cluster, choice } => {
                 self.set_session_keep_watching(cluster, choice);
             }
-            Command::SetAiExposed {
-                cluster,
-                server,
-                scope,
-            } => {
-                self.set_pin(Pins::AiExposure(scope), cluster, server).await;
-            }
-            Command::SetAiScope {
-                cluster,
-                server,
-                from,
-                scope,
-            } => self.set_ai_scope(cluster, server, from, scope).await,
             Command::SetTrusted {
                 cluster,
                 server,
@@ -1537,7 +1472,7 @@ impl ClusterManager {
     /// its write went, which lifts an earlier Stop Trusting only if no request was made since.
     async fn set_trusted(&mut self, cluster: ClusterId, server: Option<String>, request: u64) {
         let trusting = server.is_some();
-        let saved = self.set_pin(Pins::Trust, cluster.clone(), server).await;
+        let saved = self.set_pin(cluster.clone(), server).await;
         if trusting {
             self.unlocks.trust_written(&cluster, request, saved);
         } else if saved {
@@ -1549,43 +1484,6 @@ impl ClusterManager {
             // anyway, so the front end shows the protection that holds now.
             self.emit_settings();
         }
-    }
-
-    /// Changes what agents may read of `cluster`, exposed at `server`, to `scope`; never
-    /// exposes it ([`settings::set_ai_scope`]).
-    async fn set_ai_scope(
-        &mut self,
-        cluster: ClusterId,
-        server: String,
-        from: AiScope,
-        scope: AiScope,
-    ) {
-        // Until a load settles the definition, a scope can only shrink.
-        if self.unsettled(&cluster) && scope_widens(&from, &scope) {
-            self.emit(Event::Error(format!(
-                "The AI scope of \"{cluster}\" was not widened: a kubeconfig file that could \
-                 define it can't be read. Fix the file and try again."
-            )));
-            return;
-        }
-        let Some(address) = self.address_of_grant(&cluster, &server) else {
-            self.emit(Event::Error(format!(
-                "\"{cluster}\" now points to a different server; its AI scope was not changed. \
-                 Review it and try again."
-            )));
-            return;
-        };
-        if scope_widens(&from, &scope) && !self.files_still_show(&cluster, &address).await {
-            self.emit(Event::Error(format!(
-                "The AI scope of \"{cluster}\" was not widened: its kubeconfig files can't be \
-                 read or no longer match what is shown. Check them and try again."
-            )));
-            return;
-        }
-        self.write_settings("the AI scope", move |dir| {
-            settings::set_ai_scope(dir, &cluster, &server, &from, &scope)
-        })
-        .await;
     }
 
     /// `cluster`'s API server address, if `grant` is the server and proxy it shows now.
@@ -1600,17 +1498,16 @@ impl ClusterManager {
             .flatten()
     }
 
-    /// Pins `cluster` at `server` in a list of pins (`Some`), or removes it (`None`), in
-    /// `settings.toml`. Returns whether the change was saved.
-    async fn set_pin(&mut self, pins: Pins, cluster: ClusterId, server: Option<String>) -> bool {
+    /// Trusts `cluster` at `server` (`Some`), or stops trusting it (`None`), in `settings.toml`
+    /// (`trusted_clusters`, ADR-0015). Returns whether the change was saved.
+    async fn set_pin(&mut self, cluster: ClusterId, server: Option<String>) -> bool {
         let mut address = None;
         if let Some(server) = &server {
             // No load shows a settled definition, so there is nothing to pin yet.
             if self.unsettled(&cluster) {
                 self.emit(Event::Error(format!(
-                    "\"{cluster}\" was not {}: a kubeconfig file that could define it can't be \
-                     read. Fix the file and try again.",
-                    pins.done()
+                    "\"{cluster}\" was not trusted: a kubeconfig file that could define it \
+                     can't be read. Fix the file and try again."
                 )));
                 return false;
             }
@@ -1619,8 +1516,7 @@ impl ClusterManager {
             address = self.address_of_grant(&cluster, server);
             if address.is_none() {
                 self.emit(Event::Error(format!(
-                    "\"{cluster}\" now points to a different server; it was not {}. Review it and try again.",
-                    pins.done()
+                    "\"{cluster}\" now points to a different server; it was not trusted. Review it and try again."
                 )));
                 return false;
             }
@@ -1628,8 +1524,7 @@ impl ClusterManager {
         if let Some(error) = &self.settings_error {
             // Rewriting a file that does not parse would fail anyway; say why.
             self.emit(Event::Error(format!(
-                "settings.toml must be fixed before {} can change: {}",
-                pins.what(),
+                "settings.toml must be fixed before trust can change: {}",
                 crate::redact::safe_error_summary(error)
             )));
             return false;
@@ -1638,18 +1533,14 @@ impl ClusterManager {
             && !self.files_still_show(&cluster, at).await
         {
             self.emit(Event::Error(format!(
-                "\"{cluster}\" was not {}: its kubeconfig files can't be read or no longer match \
-                 what is shown. Check them and try again.",
-                pins.done()
+                "\"{cluster}\" was not trusted: its kubeconfig files can't be read or no longer \
+                 match what is shown. Check them and try again."
             )));
             return false;
         }
         let dir = self.config.config_dir.clone();
-        let result = tokio::task::spawn_blocking(move || match pins {
-            Pins::AiExposure(scope) => {
-                settings::set_ai_exposed(&dir, &cluster, server.as_deref(), &scope)
-            }
-            Pins::Trust => settings::set_trusted(&dir, &cluster, server.as_deref()),
+        let result = tokio::task::spawn_blocking(move || {
+            settings::set_trusted(&dir, &cluster, server.as_deref())
         })
         .await;
         match result {
@@ -1681,7 +1572,7 @@ impl ClusterManager {
         }
     }
 
-    /// Takes new settings (or the error loading them, which means nothing is exposed), emits them
+    /// Takes new settings (or the error loading them, which means nothing is trusted), emits them
     /// if they changed, and reloads kubeconfig if the file list changed.
     async fn apply_settings(&mut self, result: Result<Settings, String>) {
         let (settings, error) = settings_in_force(
@@ -2243,7 +2134,6 @@ impl ClusterManager {
                 self.reload_changed(Changed {
                     kubeconfig: true,
                     settings: true,
-                    activity: true,
                     rearm: false,
                     kubeconfig_rewritten: false,
                 })
@@ -2262,9 +2152,6 @@ impl ClusterManager {
             self.suspend_kept_plugins();
             self.marks.changed(self.read_seq);
             self.reload_kubeconfig().await;
-        }
-        if changed.activity {
-            self.reload_activity().await;
         }
     }
 
@@ -3158,17 +3045,6 @@ impl ClusterManager {
         self.reconcile(id);
     }
 
-    /// Reads the agent activity log and sends it to the front end.
-    async fn reload_activity(&mut self) {
-        let dir = self.config.config_dir.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            (activity::read(&dir), activity::ServerKeys::read(&dir))
-        });
-        if let Ok((records, keys)) = read.await {
-            self.emit(Event::AgentActivity(Arc::new(records), keys));
-        }
-    }
-
     /// A new slot generation.
     fn next_generation(&mut self) -> u64 {
         self.generation += 1;
@@ -3702,13 +3578,12 @@ fn settings_in_force(
         ),
         Ok(s) => (s, None),
         Err(e) => {
-            // Expose nothing (as the MCP server does), trust nothing and protect local clusters
-            // too (as at startup), but keep the other settings, so a typo does not make
+            // Trust nothing and protect local clusters too (as at startup), but keep the other settings, so a typo does not make
             // clusters from extra kubeconfig files disappear. An entry removed by hand behind
             // the typo must not stay in force.
             tracing::warn!(
-                "settings.toml unreadable; nothing is exposed to AI or trusted, and local \
-                 clusters are protected: {}",
+                "settings.toml unreadable; nothing is trusted, and local clusters are \
+                 protected: {}",
                 crate::redact::safe_error_summary(&e)
             );
             (
@@ -4222,7 +4097,7 @@ mod tests {
         let pin = manager.contexts.pin_confirmed("dev");
 
         let at = Some("https://dev".to_owned());
-        assert!(!manager.set_pin(Pins::Trust, "dev".into(), at).await);
+        assert!(!manager.set_pin("dev".into(), at).await);
         assert!(manager.held("dev") && manager.unsettled("dev"));
         assert_eq!(
             manager.write_pin_gate("dev", &pin),
@@ -4412,8 +4287,8 @@ mod tests {
         kubeconfig::load(paths)
     }
 
-    // covers UP-54, UP-55: a write check on a hung read leaves the loop free, so Stop Trusting and
-    // Hide from AI save meanwhile, and it is refused when the read's timeout passes.
+    // covers UP-54, UP-55: a write check on a hung read leaves the loop free, so Stop Trusting
+    // saves meanwhile, and it is refused when the read's timeout passes.
     #[tokio::test]
     async fn a_hung_read_refuses_the_write_and_leaves_the_loop_free() {
         // Only the paused clock below reaches this, so no save can have waited it out.
@@ -4423,9 +4298,7 @@ mod tests {
         let mut manager = manager_reading_two(dir.path(), &yaml, &yaml).await;
         manager.config.config_dir = dir.path().join("config");
         let at = Some("https://dev".to_owned());
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-        let expose = Pins::AiExposure(AiScope::default());
-        assert!(manager.set_pin(expose, "dev".into(), at).await);
+        assert!(manager.set_pin("dev".into(), at).await);
         manager.unlocks.unlock("dev", "https://dev");
         let pin = manager.contexts.pin_confirmed("dev");
         let hold = ReadHold::on(&dir.path().join("second"));
@@ -4433,15 +4306,13 @@ mod tests {
 
         let mut answer = ask_write(&mut manager, &pin);
         hold.until_holding().await;
-        let hide = Pins::AiExposure(AiScope::default());
-        assert!(manager.set_pin(hide, "dev".into(), None).await);
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), None).await);
-        assert!(hold.holding(), "the saves did not wait for the read");
+        assert!(manager.set_pin("dev".into(), None).await);
+        assert!(hold.holding(), "the save did not wait for the read");
         assert!(answer.try_recv().is_err(), "no answer before the read");
         let internal = manager.internal_rx.as_mut().unwrap();
         assert!(internal.try_recv().is_err(), "the read has not ended");
         let kept = saved(dir.path());
-        assert!(kept.ai_exposed_clusters.is_empty() && kept.trusted_clusters.is_empty());
+        assert!(kept.trusted_clusters.is_empty());
 
         tokio::time::pause();
         tokio::time::advance(TIMEOUT).await;
@@ -5135,7 +5006,7 @@ mod tests {
         until_parsed(dir.path()).await;
         let at = Some("https://dev".to_owned());
         assert!(
-            !manager.set_pin(Pins::Trust, "dev".into(), at).await,
+            !manager.set_pin("dev".into(), at).await,
             "the files could not be confirmed"
         );
         assert!(saved(dir.path()).trusted_clusters.is_empty());
@@ -5634,7 +5505,7 @@ mod tests {
     }
 
     // covers UP-06, UP-54: with a kubeconfig read hung, the context is held and nothing widens,
-    // while Hide from AI and Stop Trusting still save. When the read ends, a reload is asked for
+    // while Stop Trusting still saves. When the read ends, a reload is asked for
     // and the files apply again.
     #[tokio::test]
     async fn a_hung_read_holds_contexts_and_still_saves_revocations() {
@@ -5643,9 +5514,7 @@ mod tests {
         let mut manager = manager_reading_two(dir.path(), &yaml, &yaml).await;
         manager.config.config_dir = dir.path().join("config");
         let at = Some("https://dev".to_owned());
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-        let expose = Pins::AiExposure(AiScope::default());
-        assert!(manager.set_pin(expose, "dev".into(), at.clone()).await);
+        assert!(manager.set_pin("dev".into(), at.clone()).await);
 
         let second = dir.path().join("second");
         std::fs::remove_file(&second).unwrap();
@@ -5658,16 +5527,14 @@ mod tests {
         );
         assert!(manager.cluster("dev").is_some(), "the last state stays");
         assert!(manager.held("dev") && manager.unsettled("dev"));
-        assert!(!manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
+        assert!(!manager.set_pin("dev".into(), at.clone()).await);
 
         let started = std::time::Instant::now();
         assert!(!manager.reload_kubeconfig().await, "still stuck");
         assert!(started.elapsed() < Duration::from_millis(50), "no new wait");
-        let hide = Pins::AiExposure(AiScope::default());
-        assert!(manager.set_pin(hide, "dev".into(), None).await);
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), None).await);
+        assert!(manager.set_pin("dev".into(), None).await);
         let kept = saved(dir.path());
-        assert!(kept.ai_exposed_clusters.is_empty() && kept.trusted_clusters.is_empty());
+        assert!(kept.trusted_clusters.is_empty());
 
         // A writer that opens and closes the FIFO ends the blocked read.
         drop(
@@ -6076,53 +5943,11 @@ mod tests {
         assert!(!manager.unlocks.is_unlocked("dev", "https://dev"));
     }
 
-    // covers UP-55: every way a scope can let agents read more, cluster-scoped kinds included.
-    #[test]
-    fn a_scope_change_is_widening_unless_it_only_shrinks() {
-        let scope = |namespaces: &[&str], kinds: &[&str]| {
-            let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect();
-            AiScope::new(names(namespaces), names(kinds))
-        };
-        let shrinks = [
-            (scope(&[], &[]), scope(&[], &[])),
-            (scope(&[], &[]), scope(&["a"], &[])),
-            (scope(&[], &[]), scope(&[], &["pods"])),
-            (scope(&[], &[]), scope(&["a"], &["nodes"])),
-            (scope(&["a", "b"], &[]), scope(&["a"], &[])),
-            (scope(&[], &["nodes", "pods"]), scope(&["a"], &["nodes"])),
-            (scope(&["a"], &["nodes", "pods"]), scope(&["a"], &["pods"])),
-        ];
-        for (from, to) in shrinks {
-            assert!(!scope_widens(&from, &to), "{from:?} to {to:?}");
-        }
-        let widens = [
-            (scope(&["a"], &[]), scope(&[], &[])),
-            (scope(&["a"], &[]), scope(&["a", "b"], &[])),
-            (scope(&["a"], &[]), scope(&["b"], &[])),
-            (scope(&[], &["pods"]), scope(&[], &[])),
-            (scope(&[], &["pods"]), scope(&["a"], &[])),
-            (scope(&[], &["pods"]), scope(&[], &["pods", "nodes"])),
-            (scope(&["a"], &["pods"]), scope(&["a"], &[])),
-            // Closed to cluster-scoped kinds; a named kind may be one.
-            (scope(&["a"], &[]), scope(&["a"], &["nodes"])),
-            (scope(&["a"], &[]), scope(&["a"], &["pods"])),
-        ];
-        for (from, to) in widens {
-            assert!(scope_widens(&from, &to), "{from:?} to {to:?}");
-        }
-        let raw = AiScope {
-            namespaces: vec![" a".into()],
-            kinds: vec![],
-        };
-        assert!(scope_widens(&scope(&["a"], &[]), &raw), "not comparable");
-        assert!(scope_widens(&raw, &scope(&["a"], &[])), "not comparable");
-    }
-
     fn saved(dir: &Path) -> Settings {
         settings::load_settings(&dir.join("config")).unwrap()
     }
 
-    // covers UP-06, UP-55: a later file's fallback takes no new Trust or exposure, at its own
+    // covers UP-06, UP-55: a later file's fallback takes no new Trust, at its own
     // server or any other, and a pin it already has can go. With the file back, pins work again.
     #[tokio::test]
     async fn a_fallback_definition_takes_no_new_pin() {
@@ -6133,84 +5958,29 @@ mod tests {
         manager.config.config_dir = dir.path().join("config");
         let first = dir.path().join("first");
         let at = Some("https://dev".to_owned());
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), at).await);
+        assert!(manager.set_pin("dev".into(), at).await);
         rewrite_file(&mut manager, &first, UNREADABLE).await;
         assert!(!manager.held("dev") && manager.unsettled("dev"));
 
         let at = Some("https://fallback".to_owned());
-        assert!(!manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-        let expose = Pins::AiExposure(AiScope::default());
-        assert!(!manager.set_pin(expose, "dev".into(), at).await);
+        assert!(!manager.set_pin("dev".into(), at).await);
         let kept = saved(dir.path());
         assert_eq!(kept.trusted_clusters.len(), 1, "only the earlier pin");
         assert_eq!(kept.trusted_clusters[0].server, "https://dev");
-        assert!(kept.ai_exposed_clusters.is_empty());
 
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), None).await);
+        assert!(manager.set_pin("dev".into(), None).await);
         assert!(saved(dir.path()).trusted_clusters.is_empty());
 
         rewrite_file(&mut manager, &first, &yaml).await;
         assert!(!manager.unsettled("dev"));
         let at = Some("https://dev".to_owned());
-        assert!(manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-        let expose = Pins::AiExposure(AiScope::default());
-        assert!(manager.set_pin(expose, "dev".into(), at).await);
+        assert!(manager.set_pin("dev".into(), at).await);
         let back = saved(dir.path());
         assert_eq!(back.trusted_clusters.len(), 1);
-        assert_eq!(back.ai_exposed_clusters.len(), 1);
-    }
-
-    // covers UP-06, UP-55: on a same-server fallback a scope can shrink and not grow; with the
-    // file back it can grow again.
-    #[tokio::test]
-    async fn a_fallback_definition_only_narrows_its_ai_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let yaml = kubeconfig_with("https://dev");
-        let fallback = yaml.replace("user: {}", "user: {token: fallback}");
-        let mut manager = manager_reading_two(dir.path(), &yaml, &fallback).await;
-        manager.config.config_dir = dir.path().join("config");
-        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        let wide = AiScope::new(names(&["a", "b"]), Vec::new());
-        let narrow = AiScope::new(names(&["a"]), Vec::new());
-        let server = "https://dev".to_owned();
-        let expose = Pins::AiExposure(wide.clone());
-        assert!(
-            manager
-                .set_pin(expose, "dev".into(), Some(server.clone()))
-                .await
-        );
-        let first = dir.path().join("first");
-        rewrite_file(&mut manager, &first, UNREADABLE).await;
-        assert!(!manager.held("dev") && manager.unsettled("dev"));
-
-        let everything = AiScope::default();
-        manager
-            .set_ai_scope("dev".into(), server.clone(), wide.clone(), everything)
-            .await;
-        assert_eq!(saved(dir.path()).ai_exposed_clusters[0].scope(), wide);
-
-        manager
-            .set_ai_scope("dev".into(), server.clone(), wide.clone(), narrow.clone())
-            .await;
-        assert_eq!(saved(dir.path()).ai_exposed_clusters[0].scope(), narrow);
-
-        rewrite_file(&mut manager, &first, &yaml).await;
-        manager
-            .set_ai_scope("dev".into(), server, narrow, wide.clone())
-            .await;
-        assert_eq!(saved(dir.path()).ai_exposed_clusters[0].scope(), wide);
-
-        rewrite_file(&mut manager, &first, UNREADABLE).await;
-        assert!(
-            manager
-                .set_pin(Pins::AiExposure(wide), "dev".into(), None)
-                .await
-        );
-        assert!(saved(dir.path()).ai_exposed_clusters.is_empty());
     }
 
     // covers UP-06, UP-55: what gives access reads the files as they are now, before any reload
-    // has seen them. Narrowing and removing need no read. An unchanged file allows it all.
+    // has seen them. Removing needs no read. An unchanged file allows it all.
     #[tokio::test]
     async fn an_access_increase_reads_the_files_first() {
         let yaml = kubeconfig_with("https://dev");
@@ -6220,63 +5990,28 @@ mod tests {
             yaml.replace("user: {}", "user: {token: another}"),
             NO_CONTEXTS.to_owned(),
         ];
-        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        let wide = AiScope::new(names(&["a", "b"]), Vec::new());
-        let narrow = AiScope::new(names(&["a"]), Vec::new());
-        let server = "https://dev".to_owned();
         for changed in changes {
             let dir = tempfile::tempdir().unwrap();
             let mut manager = manager_reading_two(dir.path(), &yaml, NO_CONTEXTS).await;
             manager.config.config_dir = dir.path().join("config");
             let other = Some("https://other".to_owned());
-            assert!(manager.set_pin(Pins::Trust, "other".into(), other).await);
-            let expose = Pins::AiExposure(wide.clone());
-            let at = Some(server.clone());
-            assert!(manager.set_pin(expose, "dev".into(), at.clone()).await);
+            assert!(manager.set_pin("other".into(), other).await);
             let before = saved(dir.path());
 
             let first = dir.path().join("first");
             std::fs::write(&first, &changed).unwrap();
             assert!(!manager.unsettled("dev"), "no load has seen the change");
 
-            assert!(!manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-            let everything = Pins::AiExposure(AiScope::default());
-            assert!(!manager.set_pin(everything, "dev".into(), at.clone()).await);
-            manager
-                .set_ai_scope(
-                    "dev".into(),
-                    server.clone(),
-                    wide.clone(),
-                    AiScope::default(),
-                )
-                .await;
+            let at = Some("https://dev".to_owned());
+            assert!(!manager.set_pin("dev".into(), at.clone()).await);
             assert_eq!(saved(dir.path()), before, "nothing saved");
 
-            manager
-                .set_ai_scope("dev".into(), server.clone(), wide.clone(), narrow.clone())
-                .await;
-            assert_eq!(saved(dir.path()).ai_exposed_clusters[0].scope(), narrow);
-            let exposure = Pins::AiExposure(narrow.clone());
-            assert!(manager.set_pin(exposure, "dev".into(), None).await);
-            assert!(manager.set_pin(Pins::Trust, "other".into(), None).await);
-            let cleared = saved(dir.path());
-            assert!(cleared.ai_exposed_clusters.is_empty());
-            assert!(cleared.trusted_clusters.is_empty());
-
-            let new_pin = Pins::AiExposure(narrow.clone());
-            assert!(!manager.set_pin(new_pin, "dev".into(), at.clone()).await);
-            assert!(saved(dir.path()).ai_exposed_clusters.is_empty());
+            assert!(manager.set_pin("other".into(), None).await);
+            assert!(saved(dir.path()).trusted_clusters.is_empty());
 
             std::fs::write(&first, &yaml).unwrap();
-            assert!(manager.set_pin(Pins::Trust, "dev".into(), at.clone()).await);
-            let new_pin = Pins::AiExposure(narrow.clone());
-            assert!(manager.set_pin(new_pin, "dev".into(), at).await);
-            manager
-                .set_ai_scope("dev".into(), server.clone(), narrow.clone(), wide.clone())
-                .await;
-            let allowed = saved(dir.path());
-            assert_eq!(allowed.trusted_clusters.len(), 1);
-            assert_eq!(allowed.ai_exposed_clusters[0].scope(), wide);
+            assert!(manager.set_pin("dev".into(), at).await);
+            assert_eq!(saved(dir.path()).trusted_clusters.len(), 1);
         }
     }
 
@@ -9756,25 +9491,17 @@ users:
             pending: HashSet::from([PathBuf::from("/cfg/dotfiles")]),
             kube: HashSet::from([PathBuf::from("/k/config")]),
             settings: HashSet::from([PathBuf::from("/cfg/dotfiles/flint.toml")]),
-            activity: HashSet::from([PathBuf::from("/cfg/agent-activity.jsonl")]),
         };
         let changed = classify(&[PathBuf::from("/cfg/dotfiles")], false, &watched);
-        assert!(changed.rearm && changed.settings && changed.kubeconfig && changed.activity);
+        assert!(changed.rearm && changed.settings && changed.kubeconfig);
         let changed = classify(&[PathBuf::from("/k/config")], false, &watched);
-        assert!(!changed.rearm && !changed.settings && changed.kubeconfig && !changed.activity);
+        assert!(!changed.rearm && !changed.settings && changed.kubeconfig);
         let changed = classify(
             &[PathBuf::from("/cfg/dotfiles/flint.toml")],
             false,
             &watched,
         );
-        assert!(!changed.rearm && changed.settings && !changed.kubeconfig && !changed.activity);
-        // covers UP-16: an agent's call reloads only the activity log.
-        let changed = classify(
-            &[PathBuf::from("/cfg/agent-activity.jsonl")],
-            false,
-            &watched,
-        );
-        assert!(!changed.rearm && !changed.settings && !changed.kubeconfig && changed.activity);
+        assert!(!changed.rearm && changed.settings && !changed.kubeconfig);
     }
 
     // covers UP-12: settings.toml as a symlink to a file that is gone is watched at its

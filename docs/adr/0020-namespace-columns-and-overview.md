@@ -34,8 +34,6 @@ itself, and a row opens a dashboard scoped to that namespace.
 - **Sequencing:** the columns ship first. They need only the workload watches, the Pods list, and the metrics-server
   poll. The overview lands right after the cluster dashboard, built from its components. Until then a row click keeps
   opening the detail pane.
-- **Agents:** nothing. The MCP server stays at its six read-only tools
-  ([ADR-0009](./0009-read-only-mcp-server.md)).
 - **Cluster sets (deferred until cluster sets are scheduled)** ([ADR-0014](./0014-cluster-sets-and-combined-views.md)):
   namespaces with the same name merge into one row. Its columns are summed across members, and a member count shows
   ("3 clusters"). The status shown is the worst across members (Terminating beats Active), and the age is the oldest.
@@ -57,8 +55,6 @@ itself, and a row opens a dashboard scoped to that namespace.
 - **Sort by problems first:** puts the broken namespaces on top, but the list would reorder under the user as
   problems come and go. A click on Problems gives the same order on purpose.
 - **Ship everything with the dashboards:** one release, but delays columns that need nothing from the dashboard.
-- **A namespace MCP tool:** agents can already list pods and events per namespace, and the tool set is frozen
-  ([ADR-0009](./0009-read-only-mcp-server.md)).
 - **Always sample every namespace:** every overview would open with a full hour, but a cluster with hundreds of
   namespaces would keep hundreds of series nobody reads.
 - **Keep the top N namespaces:** bounds the memory, but which namespaces have history would depend on a ranking the
@@ -75,7 +71,7 @@ itself, and a row opens a dashboard scoped to that namespace.
   does. The overview also needs Events, ResourceQuotas and
   LimitRanges.
 - Pod problems come from the Pod Table's cells (Status, Ready, Restarts), which Flint already keeps. Pod requests
-  are not in the Table, and Pods stay on `includeObject=Metadata` for every other view and for the MCP server. Flint
+  are not in the Table, and Pods stay on `includeObject=Metadata` for every other view. Flint
   reads pod specs through a second Pods watch with `includeObject=Object`, only while the Namespaces list or a
   namespace overview is open, and keeps only the summed requests. Each start re-lists every pod in full (tens of MB
   on a cluster with 10,000 pods), so the watch stays alive for 2 minutes after the last of them closes, which keeps

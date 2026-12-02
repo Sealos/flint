@@ -10,7 +10,7 @@ one view, which this document calls a **cluster set**, and the UI calls super mo
 
 - **Choosing clusters:** Cmd-click clusters in the sidebar to combine them now, or open a **named set** saved from a
   selection (for example "prod regions"). Sets are a typed `cluster_sets` setting: a name and its members, each
-  member pinned to its context name and API server URL, as AI exposure is. A member whose context was re-pointed is
+  member pinned to its context name and API server URL. A member whose context was re-pointed is
   left out, and the set shows it as changed.
 - **One table:** rows from every member are interleaved in one virtualized list with a **Cluster** column that sorts
   and filters like any other, so sorting by Status puts every crashing pod first. A **group by cluster** toggle

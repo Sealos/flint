@@ -1,12 +1,11 @@
 //! Flint's Kubernetes core: kubeconfig, connections, reads, and the runtime bridge to front ends.
 //!
 //! This crate must never depend on GPUI (ADR-0001). Front ends talk to the long-running core
-//! through [`CoreHandle`] (ADR-0002); one-shot callers such as the MCP server use the functions
-//! in [`cluster`] and [`read`] directly on their own tokio runtime.
+//! through [`CoreHandle`] (ADR-0002); one-shot callers use the functions in [`cluster`] and
+//! [`read`] directly on their own tokio runtime.
 
 pub mod access;
 pub mod action_kinds;
-pub mod activity;
 pub mod alerts;
 pub mod api_error;
 mod api_path;
@@ -34,6 +33,7 @@ pub mod handle;
 pub mod helm;
 pub mod karpenter_protect;
 pub mod keep_watching;
+pub mod keyfile;
 mod kind_use;
 pub mod kubeconfig;
 mod logging;
