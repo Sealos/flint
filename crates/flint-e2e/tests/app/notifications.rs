@@ -55,13 +55,10 @@ fn an_alert_reports_delivery_and_opens_only_its_own_cluster() -> Result<()> {
     app.dispatch("workspace::OpenAlert", json!({"tag": tag}))?;
     app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
 
-    // Investigating a cluster not exposed to AI is refused: nothing opens and nothing is written.
+    // Investigating opens the cluster that raised it and copies a prompt: nothing is written.
     connect(&app, TwoClusters::B)?;
     app.dispatch("workspace::InvestigateAlert", json!({"tag": tag}))?;
-    let state = app.wait_for("/banners", Test::at_least(1))?;
-    let banners = state["banners"].to_string();
-    anyhow::ensure!(banners.contains("not exposed"), "{banners}");
-    anyhow::ensure!(state["active_cluster"] == TwoClusters::B, "{state}");
+    app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
     anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
 
     // Once that context is gone, it is refused and the active cluster stays.

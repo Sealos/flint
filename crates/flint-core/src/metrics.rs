@@ -190,6 +190,13 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self {
+            cpu: Cpu(self.cpu.0.saturating_add(other.cpu.0)),
+            memory: Memory(self.memory.0.saturating_add(other.memory.0)),
+        }
+    }
+
     /// This usage as shares of `budget`.
     pub fn against(&self, budget: &Amounts) -> UsageShares {
         UsageShares {
@@ -223,9 +230,8 @@ impl PodMetrics {
     pub fn total(&self) -> Usage {
         self.containers
             .iter()
-            .fold(Usage::default(), |total, container| Usage {
-                cpu: Cpu(total.cpu.0.saturating_add(container.usage.cpu.0)),
-                memory: Memory(total.memory.0.saturating_add(container.usage.memory.0)),
+            .fold(Usage::default(), |total, container| {
+                total.saturating_add(container.usage)
             })
     }
 

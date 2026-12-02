@@ -94,7 +94,7 @@ pub enum Refused {
 }
 
 impl Refused {
-    fn text(self) -> &'static str {
+    pub(in crate::ui) fn text(self) -> &'static str {
         match self {
             Refused::Changed => CHANGED,
             Refused::Paused => PAUSED,
@@ -242,6 +242,8 @@ pub struct CountRow {
     pub failing: usize,
     /// The count as shown (`12, 2 failing`, `No access`).
     pub text: String,
+    /// The rows counted are from an earlier read, as the latest could not list the kind.
+    pub out_of_date: bool,
 }
 
 impl CountRow {
@@ -362,14 +364,17 @@ impl ScreenModel {
         };
         model.status = status_of(loaded);
         model.stale = stale_text(input, loaded);
-        if !matches!(model.status, Status::Ready) {
+        if !matches!(model.status, Status::Ready | Status::Empty) {
             return model;
         }
-        let assessment = &loaded.assessment;
         model.counts = EsKind::ALL
             .into_iter()
             .filter_map(|kind| count_row(kind, loaded))
             .collect();
+        if model.status == Status::Empty {
+            return model;
+        }
+        let assessment = &loaded.assessment;
         let findings = &assessment.findings;
         let refreshes = input.refused.is_none() && input.connected;
         model.attention = findings
@@ -463,7 +468,7 @@ fn gap_text(gap: &ReadGap) -> String {
     }
 }
 
-fn kind_label(kind: EsKind) -> &'static str {
+pub(in crate::ui) fn kind_label(kind: EsKind) -> &'static str {
     match kind {
         EsKind::ExternalSecret => "External Secrets",
         EsKind::ClusterExternalSecret => "Cluster External Secrets",
@@ -487,7 +492,8 @@ fn count_row(kind: EsKind, loaded: &Loaded) -> Option<CountRow> {
         KindCount::Unreadable(ReadGap::Forbidden) => (None, 0, "No access".to_owned()),
         KindCount::Unreadable(_) => (None, 0, "Cannot be read".to_owned()),
     };
-    if loaded.kept.contains_key(&kind) {
+    let out_of_date = loaded.kept.contains_key(&kind);
+    if out_of_date {
         text.push_str(" (out of date)");
     }
     Some(CountRow {
@@ -496,6 +502,7 @@ fn count_row(kind: EsKind, loaded: &Loaded) -> Option<CountRow> {
         total,
         failing,
         text,
+        out_of_date,
     })
 }
 
@@ -779,6 +786,16 @@ impl Reads for CoreReads {
     }
 }
 
+/// Reads through `core`, pinned to `pin`: what a member of a cluster set is read through, on the
+/// server the set admitted it on.
+pub(in crate::ui) fn core_reads(
+    core: CoreHandle,
+    cluster: ClusterId,
+    pin: ReadPin,
+) -> Rc<dyn Reads> {
+    Rc::new(CoreReads { core, cluster, pin })
+}
+
 /// What the read loop does after a list read.
 enum Next {
     /// Check these target Secrets.
@@ -1045,6 +1062,12 @@ impl ExternalSecretsView {
         }
         self.shown = shown;
         self.restart(cx);
+    }
+
+    /// Whether the main area shows the screen.
+    #[cfg(test)]
+    pub(in crate::ui) fn is_shown(&self) -> bool {
+        self.shown
     }
 
     /// The kinds as discovery serves them now, for the next read (a new preferred version).

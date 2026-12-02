@@ -43,8 +43,20 @@ pub enum ListChange {
 const MAX_EDITS: usize = 512;
 
 /// Whether `edits` are too many steps for the list to take at once: it starts over instead.
-pub fn too_many_edits(edits: &[RowEdit]) -> bool {
+fn too_many_edits(edits: &[RowEdit]) -> bool {
     edits.len() > MAX_EDITS
+}
+
+/// The change that takes a list through `edits` of its rows, `rows` of them after: none, the
+/// steps, or a start over when they are too many for one frame.
+pub fn edits_change(edits: Vec<RowEdit>, rows: usize) -> ListChange {
+    if edits.is_empty() {
+        ListChange::Unchanged
+    } else if too_many_edits(&edits) {
+        ListChange::Reset(rows)
+    } else {
+        ListChange::Edits(edits)
+    }
 }
 
 /// The change from lines `old` (`first_id..end_id`) to lines `new`. Ids never change, so
@@ -1684,6 +1696,12 @@ mod tests {
         let steps = |n: usize| vec![RowEdit::Insert { at: 0, count: 1 }; n];
         assert!(!too_many_edits(&steps(MAX_EDITS)));
         assert!(too_many_edits(&steps(MAX_EDITS + 1)));
+        assert_eq!(edits_change(Vec::new(), 7), ListChange::Unchanged);
+        assert_eq!(
+            edits_change(steps(MAX_EDITS), 7),
+            ListChange::Edits(steps(MAX_EDITS))
+        );
+        assert_eq!(edits_change(steps(MAX_EDITS + 1), 7), ListChange::Reset(7));
     }
 
     /// Timestamps on or off, no source prefix.

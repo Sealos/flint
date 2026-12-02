@@ -10,7 +10,7 @@
 //!   unchecked: it neither raises nor resolves.
 //! - **Pinned.** An alert keeps the identity of the cluster that raised it. Opening it after that
 //!   context was removed or re-pointed is refused, whichever cluster is active now.
-//! - **Investigate** only copies a prompt, through the exposure and scope checks in
+//! - **Investigate** only copies a plain-text prompt for any agent, through the name checks in
 //!   [`event_prompt`]. It writes nothing and starts no agent. It is in the app's menu for every
 //!   alert kept, because a banner has no action button without a signed app, and is disabled
 //!   there with its reason when no prompt can be made.
@@ -28,8 +28,6 @@ use flint_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ClusterSnapshot};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::problems::ProblemKind;
-use flint_core::read::DiscoveredKinds;
-use flint_core::settings::{Settings, load_settings};
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,7 +39,6 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
-use super::workspace::SettingsDir;
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
@@ -1135,79 +1132,31 @@ impl AlertCenter {
         .detach();
     }
 
-    /// The prompt for `recent`, or why Investigate is unavailable. Checks the alert's identity,
-    /// exposure and scope as they are now, so the menu and the click cannot disagree.
+    /// The prompt for `recent`, or why Investigate is unavailable. Checks the alert's identity as
+    /// it is now, so the menu and the click cannot disagree.
     fn investigation(&self, recent: &RecentAlert, cx: &App) -> Result<String, String> {
-        self.prompt_under(recent, &self.model.read(cx).settings, cx)
-    }
-
-    /// Copies `recent`'s prompt if the alert's identity and both the settings the app holds and
-    /// those saved on disk still allow it. A scope narrowed meanwhile may not have reached the
-    /// app yet, so what is saved decides too, and a file that cannot be read allows nothing.
-    fn copy_prompt(&mut self, recent: RecentAlert, cx: &mut Context<Self>) {
-        const UNCONFIRMED: &str = "Flint could not confirm this cluster's AI access scope.";
-        let Some(dir) = cx.try_global::<SettingsDir>().map(|dir| dir.0.clone()) else {
-            self.refuse(UNCONFIRMED.to_owned(), cx);
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move { load_settings(&dir) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let prompt = match saved {
-                    Ok(saved) => this
-                        .investigation(&recent, cx)
-                        .and_then(|_| this.prompt_under(&recent, &saved, cx)),
-                    Err(_) => Err(UNCONFIRMED.to_owned()),
-                };
-                match prompt {
-                    Ok(prompt) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
-                        this.show_note("Prompt copied", cx);
-                    }
-                    Err(why) => this.refuse(why, cx),
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// The prompt for `recent` under `settings`, or why there is none.
-    fn prompt_under(
-        &self,
-        recent: &RecentAlert,
-        settings: &Settings,
-        cx: &App,
-    ) -> Result<String, String> {
         let context = &*recent.notification.cluster;
         let model = self.model.read(cx);
         let label = model.names().exact(context);
         check_origin_for(context, &recent.origin, &model.clusters, &label, true)?;
-        let discovered = verified_discovery(model.discovery.get(context), recent.origin.generation)
-            .map(|d| DiscoveredKinds {
-                kinds: d.kinds.clone(),
-                skipped_groups: d.incomplete_groups.clone(),
-                stale_groups: Vec::new(),
-            });
-        // Exposure is pinned to the server and its proxy, as the context shows them now.
-        let granted = model
-            .clusters
-            .iter()
-            .find(|c| c.info.name == context && c.info.server == recent.origin.pin.server)
-            .and_then(|c| c.info.grant_server());
-        match event_prompt(
-            &recent.event,
-            settings,
-            granted.as_deref(),
-            discovered.as_ref(),
-        ) {
+        match event_prompt(&recent.event) {
             InvestigatePrompt::Ready(prompt) => Ok(prompt),
             InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
         }
     }
 
-    /// Opens the alert's cluster and copies a read-only prompt, when its exposure allows one.
+    /// Copies `recent`'s prompt if the alert's identity still allows it.
+    fn copy_prompt(&mut self, recent: RecentAlert, cx: &mut Context<Self>) {
+        match self.investigation(&recent, cx) {
+            Ok(prompt) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                self.show_note("Prompt copied", cx);
+            }
+            Err(why) => self.refuse(why, cx),
+        }
+    }
+
+    /// Opens the alert's cluster and copies a read-only prompt, when the alert's names allow one.
     pub fn investigate(&mut self, tag: &str, cx: &mut Context<Self>) {
         let Some((recent, context)) = self.checked_cluster(tag, cx) else {
             return;

@@ -1,5 +1,7 @@
 //! Keeps the navigation and the set's list header in step with what the members serve.
 
+// module-tests: external_secrets_set_tests.rs
+
 use flint_core::handle::{AdmittedMember, MemberStatus};
 use flint_core::{
     ConnectionState, CoreHandle, KindId, Subscription as KindSubscription, WatchMode,
@@ -24,6 +26,7 @@ impl Workspace {
         };
         let members = self.member_kinds(&run.members, cx);
         let (kind, list) = (run.kind.clone(), run.list.clone());
+        let selected = run.external_secrets.is_none().then(|| kind.clone());
         let ready: Vec<AdmittedMember> = run
             .members
             .iter()
@@ -44,7 +47,7 @@ impl Workspace {
                 .collect()
         };
         let note = self.nav.update(cx, |nav, cx| {
-            nav.set_cluster_set(Some(members), Some(kind.clone()), cx);
+            nav.set_cluster_set(Some(members), selected, cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
         });
         self.load_nav_more(cx);
@@ -54,6 +57,12 @@ impl Workspace {
             list.set_kind_note(note, cx)
         });
         self.release_held(ready, &kind, cx);
+        self.refresh_set_external_secrets(cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn refresh_set_kinds_for_test(&mut self, cx: &mut Context<Self>) {
+        self.refresh_set_kinds(cx);
     }
 
     /// Gives the navigation the saved more rows of the name its tree is kept under: the active
@@ -83,9 +92,7 @@ impl Workspace {
     /// Reads what each member's watches hold, for the open set's tree. Only reads the core's
     /// stores: no request goes to a cluster.
     pub(in super::super) fn refresh_set_use(&mut self, cx: &mut Context<Self>) {
-        if !self.nav.read(cx).folding() {
-            return;
-        }
+        let folding = self.nav.read(cx).folding();
         let Some(run) = &self.sets.running else {
             return;
         };
@@ -93,7 +100,11 @@ impl Workspace {
         let core = self.model.read(cx).core().clone();
         for member in contexts {
             let states = core.sync_states(&member);
-            let counts = core.object_counts(&member);
+            let counts = if folding {
+                core.object_counts(&member)
+            } else {
+                Vec::new()
+            };
             self.nav.update(cx, |nav, cx| {
                 nav.set_member_states(&member, &states, &counts, cx)
             });
@@ -131,6 +142,9 @@ impl Workspace {
                     discovery: found.and_then(|d| d.discovery.clone()),
                     complete: connected && !down && found.is_some_and(|d| d.error.is_none()),
                     signed_out,
+                    invalid: self.sets.running.as_ref().is_some_and(|run| {
+                        run.disconnected.contains(cluster) || run.changed.contains(cluster)
+                    }),
                 }
             })
             .collect()
@@ -439,6 +453,7 @@ mod tests {
             discovery: None,
             complete: false,
             signed_out: false,
+            invalid: false,
         };
         let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
         nav.update(cx, |nav, cx| {

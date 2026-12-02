@@ -1,26 +1,22 @@
 name: Cluster e2e
 
-# flint-core and flint-mcp against a real API server: kind on Linux (docs/TESTING.md). macOS
-# runners have no Docker, so this is the only CI job that talks to a cluster. The MCP e2e tests
-# drive the GPUI-free `flint-mcp` binary, the same server as `flint mcp`. flint-e2e's UP-09 and
-# UP-10 run here on kind too, so the fake API server's answers are checked against a real one,
-# and nightly the fixtures are re-recorded and compared with the committed set (#128).
+# flint-core against a real API server: kind on Linux (docs/TESTING.md). macOS runners have no
+# Docker, so this is the only CI job that talks to a cluster. Nightly the fixtures are re-recorded
+# and compared with the committed set (#128), so the fake API server's answers are checked
+# against a real one.
 on:
   pull_request:
     paths:
       - crates/flint-core/**
-      - crates/flint-mcp/**
-      # The fake API server, the harness and fixtures the kind-run MCP tests and the drift
-      # check use; app-test-only changes stay off kind.
+      # The fake API server, the harness and fixtures the drift check uses; app-test-only
+      # changes stay off kind.
       - crates/flint-e2e/src/lib.rs
       - crates/flint-e2e/src/backend.rs
       - crates/flint-e2e/src/binaries.rs
-      - crates/flint-e2e/src/mcp.rs
       - crates/flint-e2e/src/scratch.rs
       - crates/flint-e2e/src/fake_api/**
       - crates/flint-e2e/src/record/**
       - crates/flint-e2e/src/bin/**
-      - crates/flint-e2e/tests/mcp.rs
       - crates/flint-e2e/fixtures/**
       - crates/flint-e2e/Cargo.toml
       - Cargo.toml
@@ -65,9 +61,7 @@ jobs:
       # Compile before the cluster exists, so a build failure doesn't wait on kind.
       - name: Build tests
         run: |
-          cargo test -p flint-core -p flint-mcp --locked --no-run
-          cargo test -p flint-e2e --test mcp --locked --no-run
-          cargo build -p flint-mcp --bin flint-mcp --locked
+          cargo test -p flint-core --locked --no-run
       - name: Pinned kind node image
         id: node
         run: echo "image=$(scripts/dev-cluster.sh node-image)" >> "$GITHUB_OUTPUT"
@@ -102,19 +96,6 @@ jobs:
           ls -ld "$HOME" "$HOME/helm-bin" "$HOME/helm-bin/helm"
       - name: flint-core tests
         run: cargo test -p flint-core --locked --no-fail-fast -- --include-ignored
-      - name: flint-mcp e2e
-        if: ${{ !cancelled() && steps.kind.outcome == 'success' }}
-        run: cargo test -p flint-mcp --locked --no-fail-fast -- --include-ignored
-      # The fake-backed MCP paths, on kind: the same assertions on both backends.
-      - name: flint-e2e MCP on kind (UP-09, UP-10)
-        if: ${{ !cancelled() && steps.kind.outcome == 'success' }}
-        env:
-          FLINT_E2E_BACKEND: kind
-          FLINT_E2E_MCP_BIN: ${{ github.workspace }}/target/debug/flint-mcp
-        run: >-
-          cargo test -p flint-e2e --test mcp --locked --no-fail-fast --
-          --exact up_09_agent_lists_only_exposed_clusters up_10_agent_inspects_a_cluster
-          up_10_unsupported_arguments_are_refused
       # UP-26, the core under load (crates/flint-core/tests/watch_load.rs): a namespace of its own
       # with 3,000 ConfigMaps and a Deployment of 200 pods (about 100 stay Pending on kind's
       # 110-pod node), so the lists are big. Not part of the earlier steps: the other tests count

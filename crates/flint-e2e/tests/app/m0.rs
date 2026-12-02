@@ -1,12 +1,8 @@
-//! M0 user paths: clusters, connections, Expose to AI, settings (docs/USER-PATHS.md).
+//! M0 user paths: clusters, connections, settings (docs/USER-PATHS.md).
 //!
 //! Not here:
 //! - UP-05 (exec-plugin auth when launched from Finder): needs a real cloud cluster and a Finder
 //!   launch; manual at release. PATH resolution is unit-tested in flint-core.
-//! - UP-09, UP-10, UP-11, UP-15: MCP only, no app; in tests/mcp.rs (they run on Linux too).
-//!   UP-15's "the app shows logs and events as written" is in tests/core.rs.
-//! - UP-14, UP-16 (scoped exposure, agent activity): not built yet (planned in #70); they get
-//!   tests when they land.
 //! - UP-13's "follows macOS live" needs the system appearance to change, which a test must not
 //!   do to the user's Mac. Dark mode working (M0's bar) is checked here through the View >
 //!   Appearance actions.
@@ -17,7 +13,6 @@ use anyhow::Result;
 use flint_e2e::app::{App, AppOptions, WAIT};
 use flint_e2e::backend::{Backend, TestCluster};
 use flint_e2e::fake_api::{Fault, Options};
-use flint_e2e::mcp::Mcp;
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -324,140 +319,39 @@ fn up_06_kubeconfig_changes_on_disk() -> Result<()> {
     Ok(())
 }
 
-// covers UP-07
+// covers UP-12
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn up_07_expose_a_cluster_to_ai() -> Result<()> {
-    let cluster = TestCluster::fake(Options::default())?;
-    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
-    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
-    let settings = app.config_dir().join("settings.toml");
-
-    // The confirmation names the context and its server; nothing is stored before confirming.
-    app.dispatch("workspace::ExposeToAi", json!({"cluster": cluster.context}))?;
-    let state = app.wait_for("/dialog/title", Exists(true))?;
-    let text = state["dialog"]["text"].as_str().unwrap_or_default();
-    assert!(text.contains(&cluster.context), "{state}");
-    assert!(text.contains(&cluster.server), "{state}");
-    assert_eq!(sidebar(&state, &cluster.context)["ai"], "hidden");
-    app.screenshot_themes("up07-expose-dialog")?;
-
-    // Cancel (Escape) leaves it hidden.
-    app.press_key("escape")?;
-    app.wait_for("/dialog", Equals(Value::Null))?;
-    assert_eq!(sidebar(&app.state()?, &cluster.context)["ai"], "hidden");
-    assert!(!std::fs::read_to_string(&settings)?.contains("ai_exposed_clusters"));
-
-    // Confirm: the badge, and settings.toml stores the context and server.
-    app.dispatch("workspace::ExposeToAi", json!({"cluster": cluster.context}))?;
-    app.wait_for("/dialog/title", Exists(true))?;
-    app.dispatch("ui::Confirm", Value::Null)?;
-    let state = app.wait_for(
-        "/clusters",
-        Any(json!({"name": cluster.context, "ai": "exposed"})),
-    )?;
-    assert_eq!(state["dialog"], Value::Null);
-    let stored = std::fs::read_to_string(&settings)?;
-    assert!(
-        stored.contains(&cluster.context) && stored.contains(&cluster.server),
-        "{stored}"
-    );
-    app.screenshot_themes("up07-exposed")?;
-
-    // A stray key press on the selected row toggles nothing.
-    connect(&app, &cluster.context)?;
-    let state = app.state()?;
-    assert_eq!(sidebar(&state, &cluster.context)["active"], true);
-    // The overview panel holds focus, not a link or a row: the keys below have nothing to press.
-    assert_eq!(state["focus"], "overview", "{}", state["focus"]);
-    for key in ["space", "enter", "a"] {
-        app.press_key(key)?;
-    }
-    std::thread::sleep(Duration::from_millis(300));
-    let state = app.state()?;
-    assert_eq!(sidebar(&state, &cluster.context)["ai"], "exposed");
-    assert_eq!(state["dialog"], Value::Null);
-
-    // Turning it off needs no confirmation.
-    app.dispatch("workspace::HideFromAi", json!({"cluster": cluster.context}))?;
-    let state = app.wait_for(
-        "/clusters",
-        Any(json!({"name": cluster.context, "ai": "hidden"})),
-    )?;
-    assert_eq!(state["dialog"], Value::Null);
-    Ok(())
-}
-
-// covers UP-08, UP-12
-#[test]
-#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn up_08_up_12_app_and_flint_mcp_agree_on_exposure() -> Result<()> {
+fn up_12_settings_change_outside_the_app() -> Result<()> {
     let two = TwoClusters::start()?;
     let app = App::launch(AppOptions::new(two.kubeconfig()))?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
-    let config_dir = app.config_dir();
     let settings = |extra: &str| app.write_settings(extra);
-    let mut mcp = Mcp::flint(app.binary(), two.kubeconfig(), &config_dir)?;
-    let listed = |mcp: &mut Mcp| -> Result<Vec<String>> {
-        let clusters = mcp.call_json("list_clusters", json!({}))?;
-        Ok(clusters["clusters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .collect())
-    };
 
-    // Exposed by hand in settings.toml: the app shows it, and `flint mcp` lists it. Exposed,
-    // kind-fake-a may be contacted from here on (UP-91).
-    app.mark_selected(TwoClusters::A);
+    // Written by hand, beside a key this version no longer reads (the retired AI exposure list):
+    // the app takes the change and shows no error.
     settings(&format!(
-        "[[ai_exposed_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
+        "appearance = \"dark\"\n[[ai_exposed_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
         TwoClusters::A,
         two.a.url()
     ))?;
-    app.wait_for(
-        "/clusters",
-        Any(json!({"name": TwoClusters::A, "ai": "exposed"})),
-    )?;
-    assert_eq!(listed(&mut mcp)?, [TwoClusters::A]);
-
-    // Re-pointed: kind-fake-b exposed at kind-fake-a's server. The app says "cluster changed" and
-    // `flint mcp` treats it as unknown.
-    settings(&format!(
-        "[[ai_exposed_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
-        TwoClusters::B,
-        two.a.url()
-    ))?;
-    let state = app.wait_for(
-        "/clusters",
-        Any(json!({"name": TwoClusters::B, "ai": "server_changed"})),
-    )?;
-    assert_eq!(sidebar(&state, TwoClusters::A)["ai"], "hidden");
-    assert!(listed(&mut mcp)?.is_empty());
-    let pods = mcp.call(
-        "list_resources",
-        json!({"cluster": TwoClusters::B, "kind": "pods"}),
-    )?;
+    let state = app.wait_for("/appearance", Equals("dark".into()))?;
     assert!(
-        pods.is_error && pods.text.contains("not found"),
-        "{}",
-        pods.text
+        !state["banners"].to_string().contains("settings-error"),
+        "{state}"
     );
-    app.screenshot_themes("up08-server-changed")?;
 
-    // Malformed: a banner in the app, and `flint mcp` exposes nothing.
-    settings("ai_exposed_clusters = [\n")?;
+    // Malformed: a banner in the app.
+    settings("appearance = [\n")?;
     let state = app.wait_for("/banners", Any(json!({"id": "settings-error"})))?;
     assert!(
         state["banners"].to_string().contains("settings.toml"),
         "{state}"
     );
-    let broken = mcp.call("list_clusters", json!({}))?;
-    assert!(broken.is_error, "{}", broken.text);
     // The appearance actions would write settings.toml, which the app won't overwrite while
     // it is malformed: one screenshot, in the current theme.
     app.screenshot("up12-settings-error")?;
+    assert!(two.a.requests().is_empty(), "{:?}", two.a.requests());
     assert!(two.b.requests().is_empty(), "{:?}", two.b.requests());
     Ok(())
 }

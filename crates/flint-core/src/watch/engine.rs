@@ -1260,7 +1260,7 @@ pub(crate) const MAX_LANES: usize = 100;
 
 /// The namespaces of `scope` that get a lane: the first [`MAX_LANES`] by name. Also how many
 /// were left out.
-fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
+pub(crate) fn lane_scope(scope: &[String]) -> (Vec<String>, usize) {
     let mut names: Vec<String> = scope.to_vec();
     names.sort();
     names.dedup();
@@ -1366,16 +1366,22 @@ fn merge_lanes(
     let mut rows = Vec::new();
     let mut format = ListFormat::default();
     let mut lagging = false;
-    if let Some(columns) = &columns {
-        for s in &snaps {
-            if Arc::ptr_eq(&s.columns, columns) || *s.columns == **columns {
-                rows.extend(s.rows.iter().cloned());
-                format = s.format;
-            } else if !s.rows.is_empty() {
-                lagging = true;
+    let merged: Vec<bool> = open
+        .iter()
+        .map(|v| match (&v.snap, &columns) {
+            (Some(s), Some(columns)) => {
+                let fits = Arc::ptr_eq(&s.columns, columns) || *s.columns == **columns;
+                if fits {
+                    rows.extend(s.rows.iter().cloned());
+                    format = s.format;
+                } else if !s.rows.is_empty() {
+                    lagging = true;
+                }
+                fits && v.state.is_current()
             }
-        }
-    }
+            _ => false,
+        })
+        .collect();
     let state = if open.is_empty() {
         SyncState::Failed {
             error: match denied.first() {
@@ -1431,6 +1437,7 @@ fn merge_lanes(
             denied: denied.iter().map(|v| v.ns.clone()).collect(),
             reason: reason.to_owned(),
             revisions: open.iter().map(|v| v.revision).collect(),
+            current: merged,
             unlisted: 0,
         })),
         ..Default::default()
@@ -1696,6 +1703,34 @@ mod tests {
             merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None).state,
             SyncState::Loading
         );
+    }
+
+    // A lane that is reconnecting, or whose rows were left out for other columns, keeps its
+    // revision but is not certified as current.
+    #[tokio::test]
+    async fn only_current_lanes_with_their_rows_merged_in_are_certified() {
+        let cols = columns();
+        let other: Arc<[Column]> = Arc::new([Column {
+            name: "Other".into(),
+            ..columns()[0].clone()
+        }]);
+        let mut lanes = BTreeMap::new();
+        lanes.insert("a".to_owned(), lane(SyncState::Synced, &["x"], &cols, "a"));
+        lanes.insert(
+            "b".to_owned(),
+            lane(SyncState::Reconnecting { error: None }, &["y"], &cols, "b"),
+        );
+        lanes.insert("c".to_owned(), lane(SyncState::Synced, &["z"], &other, "c"));
+        let merged = merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None);
+        let limit = merged.limited_to.unwrap();
+        assert_eq!(limit.listed, ["a", "b", "c"]);
+        assert!(limit.is_current("a"));
+        assert!(!limit.is_current("b"), "reconnecting");
+        assert!(
+            !limit.is_current("c"),
+            "rows left out for different columns"
+        );
+        assert!(!limit.is_current("d"), "not listed");
     }
 
     // covers UP-27: a namespace's rows from before an outage stay until its own lane answers.

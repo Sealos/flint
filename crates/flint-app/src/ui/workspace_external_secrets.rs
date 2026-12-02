@@ -29,7 +29,10 @@ impl Workspace {
     /// Whether the External Secrets screen can open: a cluster serving the kinds is active, and
     /// no set is.
     pub(in crate::ui) fn can_open_external_secrets(&self, cx: &App) -> bool {
-        self.cluster.is_some() && !self.sets.is_open() && self.external_secrets_kinds(cx).is_some()
+        if self.sets.is_open() {
+            return self.set_serves_external_secrets(cx);
+        }
+        self.cluster.is_some() && self.external_secrets_kinds(cx).is_some()
     }
 
     /// The navigation's External Secrets entry. Go Back returns to what was shown before.
@@ -50,6 +53,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.can_open_external_secrets(cx) {
+            return;
+        }
+        if self.sets.is_open() {
+            self.show_set_external_secrets(window, cx);
             return;
         }
         let (Some(cluster), Some(kinds)) = (self.cluster.clone(), self.external_secrets_kinds(cx))
@@ -139,10 +146,15 @@ impl Workspace {
     /// Tells the open screen whether the main area shows it, so it reads only while it does.
     /// Called as the workspace draws.
     pub(in crate::ui) fn external_secrets_follow_main(&mut self, cx: &mut Context<Self>) {
+        let main_shown = !self.home_shown(cx) && !self.settings_page.open && !self.dock_maximized;
+        self.set_external_secrets_follow_main(main_shown, cx);
         let Some(view) = self.external_secrets.clone() else {
             return;
         };
-        let shown = !self.home_shown(cx) && !self.sets.is_open() && !self.settings_page.open;
+        let shown = !self.home_shown(cx)
+            && !self.sets.is_open()
+            && !self.settings_page.open
+            && !self.dock_maximized;
         view.update(cx, |view, cx| view.set_shown(shown, cx));
     }
 }

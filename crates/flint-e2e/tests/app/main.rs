@@ -12,10 +12,11 @@
 #![cfg(target_os = "macos")]
 
 mod access;
-mod activity;
+mod ai_tools;
 mod cluster_sets;
 mod compare;
 mod exec_plugins;
+mod glance;
 mod harness;
 mod helm;
 mod keyboard_palette;

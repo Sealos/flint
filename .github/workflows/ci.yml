@@ -106,7 +106,7 @@ jobs:
       - run: cargo fmt --all --check
 
   # macOS runners cost about ten times as much as Linux ones, so only the app's macOS checks run
-  # on macOS. flint-core, flint-mcp and flint-e2e (the fake API server, no GPUI) build and test
+  # on macOS. flint-core and flint-e2e (the fake API server, no GPUI) build and test
   # on Linux, and so does the app (linux-app).
   clippy:
     needs: changes
@@ -123,7 +123,7 @@ jobs:
           shared-key: linux
           # A queue branch's cache is never restored by master; it would only use up the budget.
           save-if: ${{ github.event_name != 'merge_group' }}
-      - run: cargo clippy -p flint-core -p flint-mcp -p flint-e2e --all-targets --locked -- -D warnings
+      - run: cargo clippy -p flint-core -p flint-e2e --all-targets --locked -- -D warnings
 
   # One job per crate, so a failure points at the module that broke. flint-app's tests run in
   # the macOS jobs below.
@@ -141,15 +141,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [flint-core, flint-mcp, flint-e2e]
+        crate: [flint-core, flint-e2e]
         # The smoke set of each crate, and the fewest passes that prove its filters still match.
         include:
           - crate: flint-core
             smoke: "--lib -- --color never protection:: read_only:: redact::tests::"
             smoke-min: 37
-          - crate: flint-mcp
-            smoke: --test mcp_stdio -- --color never
-            smoke-min: 5
           - crate: flint-e2e
             smoke: --test write_gate --test protected_cluster -- --color never
             smoke-min: 10
@@ -159,20 +156,15 @@ jobs:
       - if: env.RUN == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       # Read-only, from the cache cluster-e2e.yml saves on master: it holds the compiled test
-      # dependencies of these three crates. The `linux` cache is saved by clippy and holds only
+      # dependencies of these two crates. The `linux` cache is saved by clippy and holds only
       # check metadata, so restoring it here rebuilt about 200 dependencies in every job.
       - if: env.RUN == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-cluster-e2e
           save-if: false
-      # The MCP e2e tests run flint-mcp; build it here rather than inside the tests.
-      - if: env.RUN == 'true' && (matrix.crate == 'flint-e2e')
-        run: cargo build -p flint-mcp --bin flint-mcp --locked
       - if: env.RUN == 'true' && env.FULL == 'true'
         run: cargo test -p ${{ matrix.crate }} --locked
-        env:
-          FLINT_E2E_MCP_BIN: ${{ matrix.crate == 'flint-e2e' && format('{0}/target/debug/flint-mcp', github.workspace) || '' }}
       - name: Build every test, run the smoke set
         if: env.RUN == 'true' && env.FULL != 'true'
         shell: bash
@@ -180,7 +172,6 @@ jobs:
           CRATE: ${{ matrix.crate }}
           SMOKE: ${{ matrix.smoke }}
           SMOKE_MIN: ${{ matrix.smoke-min }}
-          FLINT_E2E_MCP_BIN: ${{ matrix.crate == 'flint-e2e' && format('{0}/target/debug/flint-mcp', github.workspace) || '' }}
         run: |
           cargo test -p "$CRATE" --locked --no-run
           # shellcheck disable=SC2086 # one argument per word
@@ -203,7 +194,7 @@ jobs:
         with:
           shared-key: linux
           save-if: false
-      - run: cargo doc -p flint-core -p flint-mcp -p flint-e2e --no-deps --document-private-items --locked
+      - run: cargo doc -p flint-core -p flint-e2e --no-deps --document-private-items --locked
         # On the step, not the job: rust-cache hashes RUST* variables into its key, so a job-level
         # value here never matched the `linux` cache and every run rebuilt the dependencies.
         env:
@@ -257,7 +248,7 @@ jobs:
           fi
 
   # The release build packaged as an AppImage, as release-please does, then run without FUSE:
-  # `--version` and `mcp` through the AppImage. x86_64 only; the release also builds aarch64. On
+  # `--version` through the AppImage. x86_64 only; the release also builds aarch64. On
   # Ubuntu 24.04 like the release, whose glibc sets the AppImage's floor.
   appimage:
     name: appimage (x86_64)
@@ -295,42 +286,6 @@ jobs:
               grep -v "^#" packaging/linux/ubuntu-runtime-packages.txt |
                 xargs apt-get install -y -qq --no-install-recommends >/dev/null &&
               scripts/smoke-appimage.sh "flint-v$VERSION-linux-x86_64.AppImage" "$VERSION"'
-
-  # The static musl `flint-mcp` the release ships for Linux, built and checked as release-please
-  # does: in a bare Ubuntu 22.04, `--version`, `initialize` and the MCP e2e tests on the fake API
-  # server. x86_64 only; the release also builds aarch64.
-  mcp-linux:
-    name: mcp-linux (x86_64)
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.appimage == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install musl-tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-mcp-musl
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Build and package
-        # bash -eo pipefail, so a failing build before `| tee` fails the step.
-        shell: bash
-        run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)" # x-release-please-version$/\1/p' Cargo.toml)
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          scripts/package-mcp-linux.sh x86_64 "$VERSION" | tee package.log
-          echo "ARCHIVE=$(basename "$(tail -n 1 package.log)")" >> "$GITHUB_ENV"
-      - name: Smoke test in a clean Ubuntu 22.04
-        run: |
-          docker run --rm -v "$PWD:/w:ro" -w /w -e ARCHIVE -e VERSION \
-            ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6 \
-            scripts/smoke-mcp-linux.sh "$ARCHIVE" "$VERSION"
-      - name: MCP e2e in a clean Ubuntu 22.04
-        run: scripts/test-mcp-linux.sh x86_64 "$ARCHIVE"
 
   # The app's macOS checks, in two parallel jobs so a failure shows early and a slow stage can be
   # rerun alone: macos-build (clippy, docs, release build) and macos-tests (view tests, app e2e).
@@ -422,8 +377,10 @@ jobs:
         env:
           GPUI_LEAK_DETECTION: "1"
         run: cargo test -p flint-app --features automation --locked
-      # The step above built target/debug/flint with the automation channel (the `flint mcp`
-      # integration test needs the binary). Reuse it rather than building again, but check it.
+      # The app e2e below runs target/debug/flint with the automation channel. Tests build no
+      # binary of their own, so build it here, with the features the tests just compiled.
+      - name: Build the app binary (with the automation channel)
+        run: cargo build -p flint-app --features automation --bin flint --locked
       - name: App binary has the automation channel
         run: |
           if ! strings -a target/debug/flint | grep -c 'automation\.sock' > /dev/null; then

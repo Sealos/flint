@@ -35,6 +35,13 @@ const USAGE_CHARS: usize = 9;
 /// Room, in characters, for the bar before the value.
 pub(in crate::ui) const BAR_CHARS: usize = 7;
 
+/// Room, in characters, kept before every value for the Over marker, so that it never moves the
+/// bar.
+pub(in crate::ui) const MARKER_CHARS: usize = 1;
+
+/// What a usage column with bars takes beyond its widest value: the bar, and the marker's room.
+pub(in crate::ui) const BAR_ROOM_CHARS: usize = BAR_CHARS + MARKER_CHARS;
+
 const MIB: u64 = 1024 * 1024;
 
 /// CPU in the list cells, as `kubectl top` prints it, with any non-zero use at least `1m`.
@@ -417,6 +424,9 @@ pub(in crate::ui) struct UsageValues {
     memory_scale: Box<[Scale]>,
     /// The rows are nodes: the bar's wording differs.
     nodes: bool,
+    /// The characters of the widest known CPU and memory value, worked out once with the values
+    /// so that drawing a cell does not scan the rows.
+    widest: [usize; 2],
 }
 
 impl UsageValues {
@@ -435,14 +445,24 @@ impl UsageValues {
             cpu_scale.push(row.cpu);
             memory_scale.push(row.memory);
         }
-        Self {
+        let mut values = Self {
             known: known.into(),
             cpu: cpu.into(),
             memory: memory.into(),
             cpu_scale: cpu_scale.into(),
             memory_scale: memory_scale.into(),
             nodes,
-        }
+            widest: [0; 2],
+        };
+        values.widest = [ColumnRole::CpuUsage, ColumnRole::MemoryUsage].map(|role| {
+            values.of_role(role).map_or(0, |(amounts, _)| {
+                (0..amounts.len())
+                    .filter_map(|row| values.known_value(amounts, row))
+                    .max()
+                    .map_or(0, |value| display(role, value).len())
+            })
+        });
+        values
     }
 
     fn of_role(&self, role: ColumnRole) -> Option<(&[u64], &[Scale])> {
@@ -508,14 +528,12 @@ impl UsageValues {
 
     /// The characters the widest value of the usage column `role` needs, without the bar.
     fn chars(&self, role: ColumnRole) -> usize {
-        let widest = self.of_role(role).and_then(|(values, _)| {
-            (0..values.len())
-                .filter_map(|row| self.known_value(values, row))
-                .max()
-        });
-        widest.map_or(USAGE_CHARS, |value| {
-            display(role, value).len().max(USAGE_CHARS)
-        })
+        let widest = match role {
+            ColumnRole::CpuUsage => self.widest[0],
+            ColumnRole::MemoryUsage => self.widest[1],
+            _ => 0,
+        };
+        widest.max(USAGE_CHARS)
     }
 
     /// Orders `rows` by the usage column `role`: by share of the limit, else of the request, then
@@ -559,7 +577,7 @@ pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usa
     widths.resize(columns.len(), 0);
     for (width, column) in widths.iter_mut().zip(columns) {
         if is_usage(column.role) {
-            *width = usage.chars(column.role) + BAR_CHARS;
+            *width = usage.chars(column.role) + BAR_ROOM_CHARS;
         }
     }
 }
@@ -697,8 +715,14 @@ impl ListUsage {
         char_width: f32,
         padding: f32,
     ) -> bool {
-        let full = (self.values.chars(role) + BAR_CHARS) as f32 * char_width + padding;
+        let full = (self.values.chars(role) + BAR_ROOM_CHARS) as f32 * char_width + padding;
         width + 0.5 >= full
+    }
+
+    /// The width, in characters, of the slot a usage column's values are right-aligned in: its
+    /// widest value and the marker's room. The bar sits directly before it.
+    pub(in crate::ui) fn slot_chars(&self, role: ColumnRole) -> usize {
+        self.values.chars(role) + MARKER_CHARS
     }
 
     /// What hovering a usage column's cell says for the row at `row` of the snapshot drawn.
@@ -1511,6 +1535,23 @@ mod tests {
     }
 
     #[test]
+    fn the_widest_value_follows_the_values() {
+        assert_eq!(
+            UsageValues::default().chars(ColumnRole::CpuUsage),
+            USAGE_CHARS
+        );
+        let small = collect(&[Some(usage(3, 1))]);
+        assert_eq!(small.chars(ColumnRole::MemoryUsage), USAGE_CHARS);
+        let huge = Usage {
+            cpu: Cpu::from_nanos(1),
+            memory: "5Pi".parse().unwrap(),
+        };
+        let big = collect(&[Some(usage(3, 1)), Some(huge)]);
+        assert_eq!(big.chars(ColumnRole::MemoryUsage), "5368709120Mi".len());
+        assert_eq!(big.chars(ColumnRole::CpuUsage), USAGE_CHARS);
+    }
+
+    #[test]
     fn usage_columns_are_wide_enough_for_their_values() {
         let columns = [
             Column::synthetic("Name", ColumnType::String, ColumnRole::Name),
@@ -1521,7 +1562,11 @@ mod tests {
         fit_widths(&mut widths, &columns, &UsageValues::default());
         assert_eq!(
             widths,
-            [20, USAGE_CHARS + BAR_CHARS, USAGE_CHARS + BAR_CHARS]
+            [
+                20,
+                USAGE_CHARS + BAR_ROOM_CHARS,
+                USAGE_CHARS + BAR_ROOM_CHARS
+            ]
         );
 
         let huge = Usage {
@@ -1535,8 +1580,8 @@ mod tests {
             widths,
             [
                 20,
-                USAGE_CHARS + BAR_CHARS,
-                "5368709120Mi".len() + BAR_CHARS
+                USAGE_CHARS + BAR_ROOM_CHARS,
+                "5368709120Mi".len() + BAR_ROOM_CHARS
             ]
         );
     }

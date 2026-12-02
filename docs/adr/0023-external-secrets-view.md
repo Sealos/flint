@@ -54,14 +54,13 @@ rules, a refresh action and a "Synced by" line on Secrets. It amends the dashboa
 - A "Synced from" column in lists.
 - Refresh across a cluster set.
 - A staleness setting.
-- New MCP tools and AI features.
+- AI features.
 
 ## Constraints
 
 - No Secret values are read for this feature, shown on the screen or put in alerts. Everything comes from the
   operator's own resources and the existence of the target Secret.
 - Built in, with no extension API ([ADR-0007](./0007-no-extension-api-in-v1.md)).
-- The MCP server stays at its read-only tools ([ADR-0009](./0009-read-only-mcp-server.md)).
 
 ## Consequences
 

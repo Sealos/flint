@@ -437,14 +437,6 @@ pub struct SelectCluster {
     pub cluster: String,
 }
 
-/// Ask to expose a cluster to AI agents: opens the confirmation naming its server.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ExposeToAi {
-    pub cluster: String,
-}
-
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
 /// run: that is the cluster's own toggle, which is deliberately not a registered action.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -497,32 +489,6 @@ pub struct DisconnectCluster {
     pub cluster: String,
 }
 
-/// Hide a cluster from AI agents, or remove a stale exposure.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct HideFromAi {
-    pub cluster: String,
-}
-
-/// Change which namespaces and kinds AI agents may read of an exposed cluster: opens the
-/// dialog with its pickers (ADR-0013).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct EditAiScope {
-    pub cluster: String,
-}
-
-/// Show what AI agents asked Flint's MCP server for on a cluster: its agent activity, in a dock
-/// tab that updates while they work (UP-16).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ShowAgentActivity {
-    pub cluster: String,
-}
-
 /// Show a cluster's Helm releases, read-only, in a dock tab: details, history, values with
 /// secrets masked, and the manifest.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -556,36 +522,6 @@ actions!(
         ShowHelmManifest,
     ]
 );
-
-actions!(
-    ai_scope,
-    [
-        /// In the AI scope pickers: let agents read every namespace.
-        ScopeAllNamespaces,
-        /// In the AI scope pickers: let agents read every kind.
-        ScopeAllKinds,
-        /// In the AI scope pickers: let agents read only the namespaces selected.
-        ScopeSelectedNamespaces,
-        /// In the AI scope pickers: let agents read only the kinds selected.
-        ScopeSelectedKinds
-    ]
-);
-
-/// In the AI scope pickers: add a namespace to the scope, or take it out.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = ai_scope, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleScopeNamespace {
-    pub namespace: String,
-}
-
-/// In the AI scope pickers: add a kind (`pods`, `deployments.apps`) to the scope, or take it out.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = ai_scope, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleScopeKind {
-    pub kind: String,
-}
 
 /// Ask to unlock a protected cluster until Flint quits: opens the confirmation naming its
 /// server (ADR-0015).
@@ -1209,7 +1145,7 @@ pub enum Scope {
     Dashboard,
     /// The Settings view and its draft (opening it, too).
     Settings,
-    /// An open dialog (the Expose to AI confirmation).
+    /// An open dialog (a confirmation).
     Dialog,
     /// The bottom dock and its tabs.
     Dock,
@@ -2553,12 +2489,6 @@ const DRAIN_OPTION: &[Arg] = &[arg(
     "what the drain may also evict",
     ArgKind::Choice(&["delete_emptydir_data", "force"]),
 )];
-const SCOPE_NAMESPACE: &[Arg] = &[arg("namespace", "namespace name", ArgKind::Text)];
-const SCOPE_KIND: &[Arg] = &[arg(
-    "kind",
-    "kind id: plural or plural.group",
-    ArgKind::Text,
-)];
 const NAMESPACE: &[Arg] = &[arg("namespace", "namespace name", ArgKind::Namespace)];
 const KIND: &[Arg] = &[arg(
     "kind",
@@ -3217,12 +3147,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["enter"], Some(SIDEBAR_PLAIN)),
-        Spec::with_args::<ExposeToAi>(
-            "Expose Cluster to AI…",
-            "Let Flint's MCP server read a cluster, after a confirmation naming its server.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
@@ -3259,24 +3183,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
-        Spec::with_args::<HideFromAi>(
-            "Hide Cluster from AI…",
-            "Stop exposing a cluster to Flint's MCP server, or remove a stale exposure.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::with_args::<EditAiScope>(
-            "Edit AI Scope…",
-            "Choose which namespaces and kinds AI agents may read of an exposed cluster.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::with_args::<ShowAgentActivity>(
-            "Show Agent Activity…",
-            "See every call AI agents made to Flint's MCP server on a cluster, as they make them.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ShowHelmReleases>(
             "Show Helm Releases…",
             "See a cluster's Helm releases: details, history, masked values and manifest.",
@@ -3309,44 +3215,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the selected release's manifest, with secrets masked.",
         )
         .of(C::Cluster, S::Workspace),
-        Spec::unit::<ScopeAllNamespaces>(
-            "Scope All Namespaces",
-            "In the AI scope pickers, let agents read every namespace.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeAllKinds>(
-            "Scope All Kinds",
-            "In the AI scope pickers, let agents read every kind.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeSelectedNamespaces>(
-            "Scope Selected Namespaces",
-            "In the AI scope pickers, let agents read only the namespaces selected.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeSelectedKinds>(
-            "Scope Selected Kinds",
-            "In the AI scope pickers, let agents read only the kinds selected.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::with_args::<ToggleScopeNamespace>(
-            "Toggle Scope Namespace…",
-            "In the AI scope pickers, add a namespace to the scope or take it out.",
-            SCOPE_NAMESPACE,
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::with_args::<ToggleScopeKind>(
-            "Toggle Scope Kind…",
-            "In the AI scope pickers, add a kind (pods, deployments.apps) to the scope or take it out.",
-            SCOPE_KIND,
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \
@@ -3356,15 +3224,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<RenameCluster>(
             "Rename Cluster…",
-            "Choose the name Flint shows for a cluster. kubeconfig is not changed, and AI agents \
-             and shells keep the context name.",
+            "Choose the name Flint shows for a cluster. kubeconfig is not changed, and shells \
+             keep the context name.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SetClusterTag>(
             "Set Cluster Colour Tag…",
             "Mark a cluster with a colour, for the server it points at now. Cosmetic: it changes \
-             nothing about protection, trust or AI exposure.",
+             nothing about protection or trust.",
             CLUSTER_TAG,
         )
         .of(C::Cluster, S::Workspace),
@@ -4621,7 +4489,6 @@ pub mod tests {
                     spec.label
                 );
             }
-            assert!(!spec.description.contains("flint mcp"), "{}", spec.name);
         }
         assert_eq!(find("workspace::OpenView").unwrap().label, "Open Kind…");
         assert_eq!(

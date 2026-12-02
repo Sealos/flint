@@ -208,12 +208,15 @@ pub struct DetailView {
     show_managed_fields: bool,
     /// A workload's pods, for Shell ([`pods`]).
     pods: Pods,
-    /// The workload changed since its pods were listed (or the list failed): what they show
-    /// is not to be trusted, and they are listed again soon.
+    /// The workload changed since its pods were listed, or the list failed.
     pods_stale: bool,
     /// Counts the workload's changes, so a list that ran across one stays stale.
     pods_generation: u64,
-    /// A list of the stale pods is due ([`pods::RELIST_DELAY`]).
+    /// The delay for the next automatic relist of this selection's pods.
+    relist_backoff: pods::RelistBackoff,
+    /// Resets the backoff once the workload has been quiet for [`pods::RELIST_MAX_DELAY`].
+    _quiet: Option<Task<()>>,
+    /// A relist of the stale pods is scheduled.
     _relist: Option<Task<()>>,
     /// The pod list running.
     listing: Option<pods::Listing>,
@@ -365,6 +368,8 @@ impl DetailView {
             pods: Pods::NotListed,
             pods_stale: false,
             pods_generation: 0,
+            relist_backoff: pods::RelistBackoff::default(),
+            _quiet: None,
             _relist: None,
             listing: None,
             current_wanted: false,
@@ -519,8 +524,7 @@ impl DetailView {
 
     /// Fetches the object again. Calls while a fetch runs coalesce into one more fetch.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The workload changed: the pods listed may be out of date. They are listed again
-        // soon, at most once per `pods::RELIST_DELAY` (see `pods`).
+        // The workload changed: any listed pods are stale and are relisted with backoff.
         self.pods_changed(cx);
         if self.fetching {
             self.refetch = true;

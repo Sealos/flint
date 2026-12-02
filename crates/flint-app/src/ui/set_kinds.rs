@@ -25,6 +25,10 @@ pub struct MemberKinds {
     /// Whether the member needs a sign-in. Its chip says so: the kind is not "not confirmed" on
     /// it as well.
     pub signed_out: bool,
+    /// Whether the member is out of the set for good: disconnected, or no longer the server it
+    /// was admitted on (ADR-0014). What it held says nothing of the set; a member that is only
+    /// reconnecting is not this.
+    pub invalid: bool,
 }
 
 impl MemberKinds {
@@ -37,6 +41,7 @@ impl MemberKinds {
         same_discovery
             && self.complete == other.complete
             && self.signed_out == other.signed_out
+            && self.invalid == other.invalid
             && self.cluster == other.cluster
             && self.shown == other.shown
     }
@@ -227,7 +232,8 @@ impl SetKinds {
     /// Whether `kind` is in use in the set: on any member that serves it. Unknown while a
     /// serving member's lists are, while a member can't be said to serve or lack it yet (still
     /// discovering, or a discovery that can't vouch for the kind), and while no member is known
-    /// to serve it. A member that needs a sign-in can't settle, so it is left out.
+    /// to serve it. A member that needs a sign-in can't settle, so it is left out, as is one removed for good
+    /// (`invalid`).
     pub fn combined_use(
         &self,
         kind: &KindId,
@@ -236,7 +242,7 @@ impl SetKinds {
         let mut result = KindUse::Unknown;
         let mut settled = true;
         let mut serving = false;
-        for member in &self.members {
+        for member in self.members.iter().filter(|m| !m.invalid) {
             let tracked = trackers.get(&member.cluster).map(|t| t.get(kind));
             match member.presence(kind) {
                 Presence::Lacks => continue,
@@ -261,6 +267,24 @@ impl SetKinds {
             result = KindUse::NotInUse;
         }
         result
+    }
+
+    /// The members whose discovery shows they can list `kind`.
+    pub fn serving_members(&self, kind: &KindId) -> Vec<&ClusterId> {
+        self.members
+            .iter()
+            .filter(|m| m.presence(kind) == Presence::Serves)
+            .map(|m| &m.cluster)
+            .collect()
+    }
+
+    /// The members whose discovery can't say whether they serve `kind`.
+    pub fn unconfirmed_members(&self, kind: &KindId) -> Vec<&ClusterId> {
+        self.members
+            .iter()
+            .filter(|m| !m.invalid && m.presence(kind) == Presence::Unknown)
+            .map(|m| &m.cluster)
+            .collect()
     }
 
     pub fn has_kinds(&self) -> bool {
@@ -294,7 +318,7 @@ impl SetKinds {
 mod tests {
     use super::*;
     use crate::ui::support_tests::{discovery, entry, section};
-    use flint_core::SectionKind;
+    use flint_core::{ObjectCount, SectionKind};
 
     fn widgets() -> KindId {
         KindId::new("example.com", "widgets")
@@ -324,6 +348,7 @@ mod tests {
             discovery: Some(Arc::new(found)),
             complete: true,
             signed_out: false,
+            invalid: false,
         }
     }
 
@@ -334,6 +359,7 @@ mod tests {
             discovery: None,
             complete: false,
             signed_out: false,
+            invalid: false,
         }
     }
 
@@ -381,6 +407,45 @@ mod tests {
         let mut trackers = trackers;
         trackers.insert("b".into(), tracked_empty(&found(true)));
         let set = SetKinds::new(vec![member("a", found(true)), member("b", found(true))]);
+        assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::NotInUse);
+    }
+
+    // A member repointed or disconnected for good no longer counts: its tracker's history does
+    // not keep the kind in use, nor hold it unsettled. One that is only reconnecting keeps both.
+    #[test]
+    fn a_member_removed_for_good_leaves_the_combined_use() {
+        let mut used = UseTracker::default();
+        let entries: Vec<NavEntry> = found(true)
+            .navigation
+            .sections
+            .iter()
+            .flat_map(|s| s.entries.clone())
+            .collect();
+        let counts: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                let objects = ObjectCount {
+                    objects: 1,
+                    ..ObjectCount::default()
+                };
+                (e.id.clone(), objects)
+            })
+            .collect();
+        used.update(entries.iter(), &[], &counts);
+        let trackers: HashMap<ClusterId, UseTracker> = [
+            ("a".into(), tracked_empty(&found(true))),
+            ("b".into(), used),
+        ]
+        .into();
+        let mut gone = silent("b");
+        let set = SetKinds::new(vec![member("a", found(true)), gone.clone()]);
+        assert_eq!(
+            set.combined_use(&widgets(), &trackers),
+            KindUse::InUse,
+            "reconnecting: its history stands"
+        );
+        gone.invalid = true;
+        let set = SetKinds::new(vec![member("a", found(true)), gone]);
         assert_eq!(set.combined_use(&widgets(), &trackers), KindUse::NotInUse);
     }
 

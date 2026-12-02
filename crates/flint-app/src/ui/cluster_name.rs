@@ -1,6 +1,6 @@
 //! Custom cluster names (#259): the Rename Cluster dialog and what it accepts. A name is only
-//! what Flint shows: it lives in `settings.toml`, kubeconfig is never written (UP-90), and MCP,
-//! `FLINT_CLUSTER`, exposure and trust keep the context name.
+//! what Flint shows: it lives in `settings.toml`, kubeconfig is never written (UP-90), and
+//! `FLINT_CLUSTER` and trust keep the context name.
 
 use std::collections::BTreeMap;
 
@@ -66,9 +66,8 @@ fn dialog(shown: &str, context: &str, server: Option<&str>) -> DialogText {
     DialogText {
         title: format!("Rename {shown}"),
         text: format!(
-            "Shown instead of the context name, in Flint only. kubeconfig is not changed, and AI \
-             agents and shells keep the context name. Leave it empty to use the context name \
-             again.\n\nContext: {context}\nServer: {}",
+            "Shown instead of the context name, in Flint only. kubeconfig is not changed, and \
+             shells keep the context name. Leave it empty to use the context name again.\n\nContext: {context}\nServer: {}",
             super::workspace::server_text(server)
         ),
         ok: "Rename".into(),

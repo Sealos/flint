@@ -1735,3 +1735,81 @@ fn details_take_the_chart_from_helm_get_metadata() {
         ("own", "9")
     );
 }
+
+const V3_STATUS: &str = r#"{"name":"web","info":{"first_deployed":"a","last_deployed":"b","description":"Upgrade complete","status":"deployed"},"chart":{"metadata":{"name":"web","version":"0.1.0","appVersion":"1.0"}},"version":2,"namespace":"apps"}"#;
+const LIST: &str = r#"[{"name":"web","namespace":"apps","revision":"2","updated":"2026-11-30 10:01:00 +0000 UTC","status":"deployed","chart":"web-0.1.0","app_version":"1.0"}]"#;
+const HISTORY: &str = r#"[{"revision":1,"updated":"a","status":"superseded","chart":"web-0.1.0","app_version":"1.0","description":"Install complete"},{"revision":2,"updated":"b","status":"deployed","chart":"web-0.1.0","app_version":"1.0","description":"Upgrade complete"}]"#;
+
+/// A fake `helm` for a release with no values of its own (`get values` prints `null`). With
+/// `major` 3 the chart is in `status` and `get metadata` fails, as in a Helm without that command;
+/// otherwise `status` has no chart and `get metadata` has it. These are shapes Flint must read,
+/// not captured output of a pinned version.
+fn versioned_helm(dir: &Path, major: u8) -> PathBuf {
+    let (status, metadata) = if major == 3 {
+        (
+            V3_STATUS,
+            "echo 'Error: unknown command \"metadata\"' >&2; exit 1".to_owned(),
+        )
+    } else {
+        (STATUS_WITHOUT_CHART, format!("printf '%s' '{METADATA}'"))
+    };
+    fake_helm(
+        dir,
+        &format!(
+            "case \"$1 $2\" in\n\"list --all-namespaces\") printf '%s' '{LIST}' ;;\n\"history web\") printf '%s' '{HISTORY}' ;;\n\"status web\") printf '%s' '{status}' ;;\n\"get values\") printf null ;;\n\"get metadata\") {metadata} ;;\n\"get manifest\") printf 'kind: ConfigMap\\n' ;;\n*) exit 2 ;;\nesac"
+        ),
+    )
+}
+
+// Every read of a release comes out the same whichever way Helm gives the chart: the list's text revision,
+// the history's number, the chart from wherever this version prints it, no values as empty text,
+// and a manifest as written.
+#[tokio::test]
+async fn both_chart_shapes_and_empty_values_read_the_same() {
+    for major in [3, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let helm = versioned_helm(dir.path(), major);
+        let target = target(dir.path());
+        let read = async |query: HelmQuery| run_at(&helm, &target, &query).await.unwrap();
+
+        let HelmOutput::Releases { releases, .. } = read(HelmQuery::List).await else {
+            panic!("a list");
+        };
+        assert_eq!(
+            (releases[0].revision, releases[0].chart.as_str()),
+            (2, "web-0.1.0")
+        );
+
+        let HelmOutput::History(history) = read(HelmQuery::History(release())).await else {
+            panic!("a history");
+        };
+        assert_eq!(
+            history.iter().map(|r| r.revision).collect::<Vec<_>>(),
+            [2, 1]
+        );
+
+        let HelmOutput::Details(details) = read(HelmQuery::Details(release())).await else {
+            panic!("details");
+        };
+        assert_eq!(
+            (
+                details.revision,
+                details.status.as_str(),
+                details.chart.as_str()
+            ),
+            (2, "deployed", "web"),
+            "Helm {major}"
+        );
+        assert_eq!(details.chart_version, "0.1.0", "Helm {major}");
+
+        let HelmOutput::Text(values) = read(HelmQuery::Values(release())).await else {
+            panic!("values");
+        };
+        assert!(values.is_empty(), "Helm {major}: no values, no text");
+
+        let HelmOutput::Text(manifest) = read(HelmQuery::Manifest(release())).await else {
+            panic!("a manifest");
+        };
+        assert!(manifest.contains("kind: ConfigMap"), "Helm {major}");
+    }
+}
