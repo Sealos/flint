@@ -3443,11 +3443,14 @@ fn edit_web(cx: &mut TestAppContext, t: &TestWorkspace) {
                 "resourceVersion": "1"},
         })),
     );
-    dispatch(cx, t, "detail::EditYaml", Value::Null).unwrap();
-    cx.run_until_parked();
     let detail = t
         .workspace
         .read_with(cx, |ws, _| ws.detail.clone().unwrap());
+    if let Err(e) = dispatch(cx, t, "detail::EditYaml", Value::Null) {
+        let why = detail.read_with(cx, |d, _| d.edit_blocked());
+        panic!("{e:?}: {why:?}");
+    }
+    cx.run_until_parked();
     cx.update_window(t.window, |_, window, cx| {
         detail.update(cx, |d, cx| {
             d.replace_in_edit("name: web", "name: web # typed", window, cx)
@@ -3481,7 +3484,20 @@ async fn show_pods_after_discarding_an_edit_stays_on_the_rows_connection(cx: &mu
         })
     };
 
+    // Asked and discarded on the same connection: the pods are shown.
+    edit_web(cx, &t);
+    let pin = row_pin(cx, &t, "kind-alpha");
+    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
+    pods.answer_newest(cx, &t, listed());
+    asked(cx, &t).await;
+    t.click(cx, "ok");
+    answered(cx, &t).await;
+    draw(cx, &t);
+    assert_eq!(shown_list(cx, &t).0, KindId::pods());
+    assert!(narrowed(cx), "the list is narrowed to the workload's pods");
+
     // Re-pointed while the question is open: Discard opens nothing.
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
     edit_web(cx, &t);
     let pin = row_pin(cx, &t, "kind-alpha");
     dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
@@ -3493,19 +3509,6 @@ async fn show_pods_after_discarding_an_edit_stays_on_the_rows_connection(cx: &mu
     draw(cx, &t);
     assert_ne!(shown_list(cx, &t).0, KindId::pods(), "the list stays");
     assert!(!narrowed(cx), "nothing is narrowed");
-
-    // Asked and discarded on the same connection: the pods are shown.
-    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
-    edit_web(cx, &t);
-    let pin = row_pin(cx, &t, "kind-alpha");
-    dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();
-    pods.answer_newest(cx, &t, listed());
-    asked(cx, &t).await;
-    t.click(cx, "ok");
-    answered(cx, &t).await;
-    draw(cx, &t);
-    assert_eq!(shown_list(cx, &t).0, KindId::pods());
-    assert!(narrowed(cx), "the list is narrowed to the workload's pods");
 }
 
 // covers #251: a CronJob row's Logs open the logs of its latest Job's pods, selected by the
