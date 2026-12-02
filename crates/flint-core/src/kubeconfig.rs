@@ -149,14 +149,14 @@ pub fn default_base_paths() -> Vec<PathBuf> {
 
 /// A one-line summary of a kubeconfig load error: its first non-empty line, at most 200
 /// characters. Parse errors span several lines and can quote the file, which may hold
-/// credentials, so callers show this and keep the full text out of agent output.
+/// credentials, so callers show this and keep the full text out of what they show.
 pub fn error_summary(error: &str) -> String {
     crate::redact::first_line(error, 200)
 }
 
 /// What [`load`] depends on: each file's modification time and size, or `None` if it does not
 /// exist, and whether it can be read now. When the stamps of two loads are equal, so are the
-/// results, which lets callers that load often (the MCP server) skip re-parsing. Losing read
+/// results, which lets callers that load often skip re-parsing. Losing read
 /// access changes neither the time nor the size, so it is checked on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStamps(Vec<(PathBuf, Option<ModifiedAndSize>, SourceAccess)>);
@@ -731,11 +731,6 @@ impl KubeconfigRead {
             load_counting_dangling_links,
             deadline,
         ))
-    }
-
-    /// What was read, to adjust before it is judged.
-    pub fn loaded_mut(&mut self) -> &mut LoadedKubeconfig {
-        &mut self.0.loaded
     }
 }
 

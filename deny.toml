@@ -25,7 +25,6 @@ allow = [
   "Unlicense",
   "CC0-1.0",
   "BSL-1.0",
-  "NCSA",
   "CDLA-Permissive-2.0", # webpki-root-certs (Mozilla's CA list)
   "MPL-2.0",             # weak copyleft per file: fine for unmodified dependencies
 ]

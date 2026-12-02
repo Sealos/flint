@@ -338,7 +338,6 @@ pub struct App {
     socket: PathBuf,
     log: PathBuf,
     screenshots: PathBuf,
-    binary: PathBuf,
     next_id: std::sync::atomic::AtomicU64,
     spawned_at: Instant,
     /// The test said it is failing ([`App::mark_failing`]): the teardown prints its report
@@ -442,7 +441,6 @@ impl App {
             socket,
             log,
             screenshots,
-            binary,
             next_id: Default::default(),
             spawned_at,
             failing: Default::default(),
@@ -485,11 +483,6 @@ impl App {
 
     fn child_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("the app is running")
-    }
-
-    /// The `flint` binary running, for `flint mcp` ([`crate::mcp::Mcp::flint`]).
-    pub fn binary(&self) -> &Path {
-        &self.binary
     }
 
     /// When the app's process was spawned: the start of a start-up measurement.
@@ -611,7 +604,7 @@ impl App {
     }
 
     /// Tells the teardown that the test selects `context` another way (the switcher, the
-    /// palette), exposes it to AI, or contacts it itself, now: nothing must have contacted it
+    /// palette), or contacts it itself, now: nothing must have contacted it
     /// yet, and anything may from here on (UP-91).
     pub fn mark_selected(&self, context: &str) {
         self.teardown().selecting(context);

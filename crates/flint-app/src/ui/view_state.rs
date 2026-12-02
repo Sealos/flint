@@ -17,7 +17,7 @@ use serde::Serialize;
 pub struct AppState {
     /// What has keyboard focus.
     pub focus: Focus,
-    /// The dialog open over the window (the Expose to AI confirmation), if any.
+    /// The dialog open over the window (a confirmation), if any.
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
@@ -623,8 +623,6 @@ pub struct ClusterState {
     pub presence: &'static str,
     /// Why the connection failed (a sanitized summary).
     pub error: Option<String>,
-    /// `hidden`, `exposed` or `server_changed`.
-    pub ai: &'static str,
     /// `protected`, `local` (a known local cluster), `unlocked` (for this session) or `trusted`
     /// (ADR-0015).
     pub protection: &'static str,
@@ -910,8 +908,8 @@ pub struct DockState {
 pub struct TabState {
     /// What `dock::ActivateTab` and `dock::CloseTab` take.
     pub id: u64,
-    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell`, `agent_activity`, `compare`,
-    /// `port_forwards` or `helm_releases`.
+    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`, `port_forwards` or
+    /// `helm_releases`.
     pub kind: &'static str,
     /// The title in full (the tab cuts it in the middle).
     pub title: String,
@@ -926,8 +924,8 @@ pub struct TabState {
     pub logs: Option<LogTabState>,
     /// For shell tabs.
     pub shell: Option<ShellTabState>,
-    /// The rows in agent activity, port-forward and Helm release tabs.
-    pub activity: Option<ActivityTabState>,
+    /// For port-forward and Helm release tabs.
+    pub listing: Option<ListingTabState>,
     /// For compare tabs.
     pub compare: Option<CompareTabState>,
     /// For Helm release tabs.
@@ -966,10 +964,10 @@ pub struct CompareSideState {
     pub status: String,
 }
 
-/// An agent activity tab (UP-16), and the rows of the port-forward and Helm release tabs.
+/// The rows of a port-forward or Helm release tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ActivityTabState {
-    /// Each call in one line, newest first.
+pub struct ListingTabState {
+    /// Each row in one line.
     pub rows: Vec<String>,
 }
 
@@ -1018,7 +1016,8 @@ pub enum TabStatusState {
     Exited { code: Option<i32> },
     /// The shell's session was closed.
     Closed,
-    /// An agent activity tab: it shows the activity log as it grows.
+    /// A tab with no session that shows what it lists as it changes (port-forwards, a
+    /// comparison).
     Watching,
 }
 

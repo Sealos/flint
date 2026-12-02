@@ -44,11 +44,11 @@ secrecy.workspace = true
 jiff.workspace = true
 # Already in the tree through kube; names TLS handshake failures (`api_error`).
 rustls.workspace = true
-# Already in the tree through rustls; keys the activity log's server URLs (`activity::ServerKeys`).
+# Already in the tree through rustls; keyed digests under key files (`keyfile`).
 ring.workspace = true
 rusqlite.workspace = true
 serde-saphyr.workspace = true
-# `bootstrap::init_logging`, shared by the app and the MCP server.
+# `bootstrap::init_logging`.
 tracing-subscriber.workspace = true
 alacritty_terminal.workspace = true
 # The private kubeconfig of a `helm` run (`helm`).
