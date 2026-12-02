@@ -44,7 +44,7 @@ use super::super::registry::{
     self, ActionError, Bind, CloseClusterSet, CloseDetail, DeleteClusterSet, FocusFilter, Forward,
     Guards, OpenClusterSet, OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow,
     RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    ShowClusterSetList, ToggleClusterPicking, TogglePickedCluster,
+    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
@@ -378,6 +378,18 @@ impl Workspace {
             .when::<SelectLast>(list_open)
             .when::<CloseDetail>(list_open)
             .when::<OpenSelectedRow>(list_open)
+            // A single cluster's list, or the set's while it is in front.
+            .when::<ShowRowMenu>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).can_show_row_menu())
+                    || ws
+                        .sets
+                        .running
+                        .as_ref()
+                        .filter(|run| run.dashboard.is_none())
+                        .is_some_and(|run| run.list.read(cx).can_show_row_menu())
+            })
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
             .when::<OpenPickedClusters>(|ws, _| {
                 (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&ws.sets.picked.len())
@@ -1065,9 +1077,17 @@ impl Workspace {
                 });
                 list
             }
-            None => cx.new(|cx| {
-                CombinedResourceList::new(title, source, Vec::new(), saved_widths, window, cx)
-            }),
+            None => {
+                let list = cx.new(|cx| {
+                    CombinedResourceList::new(title, source, Vec::new(), saved_widths, window, cx)
+                });
+                // The same menu as a single cluster's rows: it acts on the selected row's detail,
+                // which reads through the row's member, and binds its reads to the member's
+                // admitted server (`Workspace::row_pin`).
+                let menu = super::super::row_menu::row_menu(cx.weak_entity());
+                list.update(cx, |list, _| list.set_row_menu(menu));
+                list
+            }
         };
         let events = cx.subscribe_in(&list, window, Self::on_combined_event);
         let feeds = subscriptions
@@ -1553,8 +1573,9 @@ impl Workspace {
                 return;
             }
             // The edited object itself, whatever its label says now or however its member
-            // stands: it comes back in front, and the write gate still judges the edit.
-            self.list_in_front = false;
+            // stands: it comes back in front, and the write gate still judges the edit. A
+            // right-click keeps the list in front, as it hosts the row's menu.
+            self.list_in_front = std::mem::take(&mut self.menu_row_pending);
             release_unfocused_input(window, cx);
             cx.notify();
             return;
@@ -1588,8 +1609,9 @@ impl Workspace {
             .as_ref()
             .is_some_and(|d| *d.read(cx).object() == object)
         {
-            // Asked for again: a narrow window brings it back in front of the list.
-            self.list_in_front = false;
+            // Asked for again: a narrow window brings it back in front of the list, unless a
+            // right-click asked, whose menu the list hosts.
+            self.list_in_front = std::mem::take(&mut self.menu_row_pending);
             release_unfocused_input(window, cx);
             cx.notify();
             return;
@@ -1634,7 +1656,8 @@ impl Workspace {
             ),
         ];
         self.detail = Some(detail);
-        self.list_in_front = false;
+        // A right-click keeps the list in front: it hosts the row's menu.
+        self.list_in_front = std::mem::take(&mut self.menu_row_pending);
         release_unfocused_input(window, cx);
         self.tell_detail_sessions_blocked(cx);
         cx.notify();

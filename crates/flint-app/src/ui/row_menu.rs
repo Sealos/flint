@@ -21,7 +21,9 @@
 //!
 //! The list holds and draws the open menu ([`OpenRowMenu`]) from its root, so the menu outlives
 //! a change to the row's size; the workspace hands it the builder ([`row_menu`]) for the kinds
-//! that have these actions, so the list stays generic.
+//! that have these actions, so the list stays generic. A single cluster's list and a cluster
+//! set's both hold one ([`RowMenuHost`]); a set's row is named by its cluster and uid, and its
+//! menu reads the row's member on the connection it was admitted on ([`Workspace::row_pin`]).
 
 // module-tests: row_actions_tests.rs
 
@@ -42,7 +44,6 @@ use super::detail::{
 };
 use super::fleet_plan::FleetChoice;
 use super::fleet_view;
-use super::list::ResourceList;
 use super::menu_fit::{
     dismiss_when_shrunk, fit_menu, fit_picker, note_width, picker_item, pod_name_chars,
     wrapped_label,
@@ -66,25 +67,141 @@ const SELECT_UP: &str = "ui::SelectUp";
 /// Builds a row's context menu (gpui-component's `context_menu` builder).
 pub type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
+/// A list whose rows have the menu: a single cluster's ([`ResourceList`]) or a cluster set's
+/// ([`CombinedResourceList`]). Each names its rows its own way (a uid, or a cluster and a uid);
+/// opening, drawing and dismissing the menu are the same for both ([`RowMenus`]).
+///
+/// [`ResourceList`]: super::list::ResourceList
+/// [`CombinedResourceList`]: super::list::combined::CombinedResourceList
+pub(in crate::ui) trait RowMenuHost: Sized + 'static {
+    /// How the list names a row.
+    type Row: Clone + 'static;
+
+    fn row_menus(&self) -> &RowMenus<Self::Row>;
+    fn row_menus_mut(&mut self) -> &mut RowMenus<Self::Row>;
+    /// Whether `row` is the selected row: a menu opens only on it, as its entries act on the
+    /// selected row's detail.
+    fn is_selected_row(&self, row: &Self::Row) -> bool;
+    /// Whether `row` is among the rows shown: a menu whose row left is dismissed.
+    fn is_listed_row(&self, row: &Self::Row) -> bool;
+    /// Where focus goes when a menu closes, if nothing else had it.
+    fn rows_focus(&self) -> &FocusHandle;
+    /// The name of the menu's element for `row`: it says whose menu is open (`row-menu-…`), so it
+    /// holds the cluster where the list has rows of several.
+    fn row_menu_name(row: &Self::Row) -> String;
+}
+
+/// A list's row menu: the builder the workspace gives it, and the menu now open. The list holds
+/// the open menu, not the row: opening the detail pane narrows the row, which must not close the
+/// menu (#496).
+pub(in crate::ui) struct RowMenus<R> {
+    build: Option<RowMenu>,
+    open: Option<OpenRowMenu<R>>,
+}
+
+impl<R> Default for RowMenus<R> {
+    fn default() -> Self {
+        Self {
+            build: None,
+            open: None,
+        }
+    }
+}
+
+impl<R: Clone + 'static> RowMenus<R> {
+    /// Gives each row a context menu built by `build`.
+    pub(in crate::ui) fn set_builder(&mut self, build: RowMenu) {
+        self.build = Some(build);
+    }
+
+    /// Whether rows have a menu.
+    pub(in crate::ui) fn has_builder(&self) -> bool {
+        self.build.is_some()
+    }
+
+    pub(in crate::ui) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// The open menu's row.
+    #[cfg(test)]
+    pub(in crate::ui) fn open_row(&self) -> Option<&R> {
+        self.open.as_ref().map(|open| &open.row)
+    }
+}
+
+/// Opens the menu of `row` at `position`, replacing one already open. Built after the press has
+/// been handled, so the menu sees the row it selected; not at all if the selection did not move
+/// there (a question about an unapplied edit is open, or the row was refused), as the menu's
+/// actions would be another row's.
+pub(in crate::ui) fn show_row_menu<V: RowMenuHost>(
+    list: &mut V,
+    row: V::Row,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(build) = list.row_menus().build.clone() else {
+        return;
+    };
+    let replaced = list.row_menus_mut().open.take();
+    let back_to = OpenRowMenu::focus_before(replaced, window, cx)
+        .unwrap_or_else(|| list.rows_focus().clone());
+    cx.defer_in(window, move |list, window, cx| {
+        if !list.is_selected_row(&row) {
+            return;
+        }
+        let open = OpenRowMenu::open(&build, row, position, back_to, window, cx);
+        list.row_menus_mut().open = Some(open);
+        cx.notify();
+    });
+}
+
+/// Called by the open menu when it is dismissed.
+pub(in crate::ui) fn row_menu_closed<V: RowMenuHost>(list: &mut V, cx: &mut Context<V>) {
+    list.row_menus_mut().open = None;
+    cx.notify();
+}
+
+/// The open menu to draw. One whose row has left the list is dismissed instead: its entries
+/// would act on something no longer shown.
+pub(in crate::ui) fn drawn_row_menu<V: RowMenuHost>(
+    list: &V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    let open = list.row_menus().open.as_ref()?;
+    if !list.is_listed_row(&open.row) {
+        let menu = open.menu.clone();
+        cx.defer_in(window, move |_, _, cx| {
+            menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        });
+        return None;
+    }
+    open.element(window, cx)
+}
+
 /// A row's open context menu, held by the list.
-pub(in crate::ui) struct OpenRowMenu {
-    uid: String,
+pub(in crate::ui) struct OpenRowMenu<R> {
+    row: R,
+    /// The menu element's name, from its row.
+    name: String,
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
     back_to: FocusHandle,
     _dismissed: Subscription,
 }
 
-impl OpenRowMenu {
-    /// Builds the menu of row `uid` at `position` and focuses it. `back_to` gets focus when it
+impl<R: Clone + 'static> OpenRowMenu<R> {
+    /// Builds the menu of `row` at `position` and focuses it. `back_to` gets focus when it
     /// closes, unless what closed it moved focus elsewhere.
-    pub(in crate::ui) fn open(
+    pub(in crate::ui) fn open<V: RowMenuHost<Row = R>>(
         build: &RowMenu,
-        uid: String,
+        row: R,
         position: Point<Pixels>,
         back_to: FocusHandle,
         window: &mut Window,
-        cx: &mut Context<ResourceList>,
+        cx: &mut Context<V>,
     ) -> Self {
         let context = back_to.clone();
         let menu = PopupMenu::build(window, cx, |menu, window, cx| {
@@ -102,7 +219,7 @@ impl OpenRowMenu {
             &menu,
             window,
             move |list, _, _: &DismissEvent, window, cx| {
-                list.row_menu_closed(cx);
+                row_menu_closed(list, cx);
                 // After the click that dismissed it has run, so what it focused is known.
                 let (back, own) = (back.clone(), own.clone());
                 cx.defer_in(window, move |_, window, cx| {
@@ -120,7 +237,8 @@ impl OpenRowMenu {
             menu.update(cx, |_, cx| cx.emit(DismissEvent));
         }
         OpenRowMenu {
-            uid,
+            name: V::row_menu_name(&row),
+            row,
             position,
             menu,
             back_to,
@@ -149,17 +267,14 @@ impl OpenRowMenu {
         }
     }
 
-    pub(in crate::ui) fn uid(&self) -> &str {
-        &self.uid
-    }
-
+    #[cfg(test)]
     pub(in crate::ui) fn menu(&self) -> &Entity<PopupMenu> {
         &self.menu
     }
 
-    /// The menu over the whole window, keeping its row's id so the window's state can tell whose
-    /// it is. Nothing while it has no entries. The layer keeps the wheel from scrolling the list
-    /// under an open menu.
+    /// The menu over the whole window, keeping its row's name so the window's state can tell
+    /// whose it is. Nothing while it has no entries. The layer keeps the wheel from scrolling the
+    /// list under an open menu.
     pub(in crate::ui) fn element(&self, window: &Window, cx: &App) -> Option<AnyElement> {
         if self.menu.read(cx).is_empty() {
             return None;
@@ -169,7 +284,7 @@ impl OpenRowMenu {
             deferred(
                 anchored().position(point(px(0.), px(0.))).child(
                     div()
-                        .id(SharedString::from(format!("row-menu-{}", self.uid)))
+                        .id(SharedString::from(self.name.clone()))
                         .w(size.width)
                         .h(size.height)
                         .on_scroll(|_, _, cx| cx.stop_propagation())

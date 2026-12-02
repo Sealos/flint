@@ -1,0 +1,199 @@
+//! View tests for the row menu on a cluster set's rows (#1000): opened by a right-click or the
+//! keys on the row's own cluster, closed when the row leaves, and bound to the member's
+//! connection.
+
+use std::sync::atomic::Ordering;
+
+use gpui_kit::SharedString;
+use gpui_kit::TestAppContext;
+
+use super::*;
+use crate::ui::row_menu::{RowActions, shown_row_actions};
+use crate::ui::view_state::MenuState;
+
+/// Right-clicks the set's row of `cluster` and waits for its menu.
+async fn right_click_set_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+    let row = SharedString::from(row_id(cluster, "uid-web"));
+    cx.update_window(t.window, |_, window, cx| window.right_click(row, cx))
+        .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    draw(cx, t);
+}
+
+fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The open menu, as the window's state reports it.
+fn menu_state(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<MenuState> {
+    draw(cx, t);
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.view_state(window, cx).menu)
+    })
+    .unwrap()
+}
+
+/// The row the set's open menu is on, as `cluster/uid`.
+fn open_menu_row(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.workspace.read_with(cx, |ws, cx| {
+        let list = ws.sets.running.as_ref()?.list.read(cx);
+        list.open_row_menu()
+            .map(|id| format!("{}/{}", id.cluster, id.uid))
+    })
+}
+
+fn shown(cx: &mut TestAppContext) -> RowActions {
+    cx.update(|cx| shown_row_actions(cx))
+        .expect("a row menu was built")
+}
+
+// A right-click on a set's row selects that row, on its own cluster, and opens its menu there:
+// the menu is named by cluster and uid, its reads are bound to the member's admitted server,
+// and what a set's row cannot do stays disabled with the reason.
+#[gpui_kit::test]
+async fn a_right_click_opens_a_set_rows_menu_on_its_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    // Another row first: the right-click moves the selection, as on a single cluster's list.
+    select_row(cx, t, "kind-alpha");
+    assert_eq!(detail_cluster(cx, t).as_deref(), Some("kind-alpha"));
+
+    right_click_set_row(cx, t, "kind-beta").await;
+    assert_eq!(detail_cluster(cx, t).as_deref(), Some("kind-beta"));
+    assert_eq!(open_menu_row(cx, t).as_deref(), Some("kind-beta/uid-web"));
+    let menu = menu_state(cx, t).expect("the row's menu");
+    assert_eq!(menu.owner.as_deref(), Some("row-menu-kind-beta/uid-web"));
+    let entry = |label: &str| {
+        menu.entries
+            .iter()
+            .find(|e| e.label == label)
+            .unwrap_or_else(|| panic!("no {label} in {:?}", menu.entries))
+            .clone()
+    };
+    assert!(entry("Copy Name").enabled);
+    let pods = entry("Show Pods");
+    assert!(!pods.enabled, "a set's pods are not this list");
+    let why = pods.reason.unwrap();
+    assert!(why.contains("open kind-beta"), "{why}");
+
+    // Bound to the member it was read on: its admitted server and that connection.
+    let actions = shown(cx);
+    let show_pods = actions.show_pods.expect("a workload's Show Pods");
+    assert_eq!(show_pods.action.cluster, "kind-beta");
+    assert_eq!(show_pods.action.server, row.beta_url);
+    let pin = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.row_pin("kind-beta", cx))
+        .expect("the member is on its admitted server");
+    assert_eq!(show_pods.action.pin(), pin);
+}
+
+// Shift-F10 on the rows opens the selected set row's menu, as a right-click does.
+#[gpui_kit::test]
+async fn shift_f10_opens_the_selected_set_rows_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    select_row(cx, &t, "kind-alpha");
+    let focus = t.workspace.read_with(cx, |ws, cx| {
+        let run = ws.sets.running.as_ref().unwrap();
+        run.list.read(cx).focus_handle().clone()
+    });
+    cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+        .unwrap();
+    draw(cx, &t);
+    assert!(t.available(cx).contains(&"resource_list::ShowRowMenu"));
+
+    t.press(cx, "shift-f10");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+    .await;
+    assert_eq!(open_menu_row(cx, &t).as_deref(), Some("kind-alpha/uid-web"));
+    let menu = menu_state(cx, &t).expect("the row's menu");
+    assert_eq!(menu.owner.as_deref(), Some("row-menu-kind-alpha/uid-web"));
+    assert!(menu.entries.iter().any(|e| e.label == "Copy Name"));
+
+    t.press(cx, "escape");
+    draw(cx, &t);
+    assert_eq!(open_menu_row(cx, &t), None);
+}
+
+// The menu acts on its row: once the row leaves the list, the menu closes.
+#[gpui_kit::test]
+async fn a_set_rows_menu_closes_when_its_row_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    right_click_set_row(cx, &t, "kind-beta").await;
+    assert_eq!(open_menu_row(cx, &t).as_deref(), Some("kind-beta/uid-web"));
+
+    // The other member's row of the same uid stays; this one goes.
+    let (workspace, window) = (t.workspace.clone(), t.window);
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.feed_member(pods_of("kind-beta", &[]), window, cx);
+        })
+    })
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("popup-menu").is_none()
+    })
+    .await;
+    draw(cx, &t);
+    assert_eq!(open_menu_row(cx, &t), None);
+    assert!(
+        t.find(cx, row_id("kind-alpha", "uid-web")).is_some(),
+        "the other member's row of that uid stays"
+    );
+}
+
+// A member re-pointed at another server while its row's menu is open: the menu closes, the
+// binding it was opened with is refused, and nothing reaches either server.
+#[gpui_kit::test]
+async fn a_set_rows_menu_refuses_its_binding_once_the_member_is_repointed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    right_click_set_row(cx, t, "kind-beta").await;
+    let pin = shown(cx)
+        .show_pods
+        .expect("a workload's Show Pods")
+        .action
+        .pin();
+
+    let (_url, replacement, _api) = repoint_beta(cx, dir.path(), &row).await;
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("popup-menu").is_none()
+    })
+    .await;
+    draw(cx, t);
+    assert_eq!(open_menu_row(cx, t), None, "the menu closed");
+    let (now, why) = t.workspace.read_with(cx, |ws, cx| {
+        (
+            ws.row_pin("kind-beta", cx),
+            ws.row_pin_changed("kind-beta", &pin, cx),
+        )
+    });
+    assert_ne!(
+        now.as_ref(),
+        Some(&pin),
+        "no longer the member's connection"
+    );
+    let why = why.expect("the menu's binding is refused");
+    assert!(why.contains("has changed"), "{why}");
+    assert_eq!(replacement.load(Ordering::SeqCst), 0, "the replacement");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "the old server");
+}
