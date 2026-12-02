@@ -581,7 +581,7 @@ fn namespace_problems_count_pods_pending_past_threshold_and_workloads_once() {
             problem(ProblemKind::PodPending, container("late", "uid-late", "c")),
             "other",
         ),
-        workload(WorkloadKind::DaemonSet, "stalled"),
+        workload(WorkloadKind::Deployment, "stalled"),
         in_namespace(problem(ProblemKind::NodeNotReady, node("n1")), "other"),
         problem(ProblemKind::JobFailed, job("j")),
     ];
@@ -589,7 +589,7 @@ fn namespace_problems_count_pods_pending_past_threshold_and_workloads_once() {
     assert_eq!(
         by_namespace.get("ns"),
         Some(&2),
-        "one pod with two containers, one DaemonSet"
+        "one pod with two containers, one Deployment"
     );
     assert_eq!(by_namespace.get("other"), Some(&1), "a Pending pod counts");
     assert_eq!(

@@ -158,9 +158,12 @@ impl NamespaceSummary {
             .pod_coverage
             .includes(namespace)
             .then(|| self.pods.get(namespace).copied().unwrap_or_default());
+        // The pass sees the whole cluster, but a namespace this list does not cover (limited
+        // access, a lane between watches) stays unavailable like its pod count.
         let problems = self
             .problems
             .as_ref()
+            .filter(|_| pods.is_some())
             .map(|problems| problems.get(namespace).copied().map_or(0, u64::from));
         NamespaceRow {
             pods,

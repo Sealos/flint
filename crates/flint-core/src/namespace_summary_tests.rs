@@ -200,3 +200,17 @@ fn a_pods_list_that_is_not_current_has_no_counts() {
     );
     assert_eq!(summary.row("dev").pods, None);
 }
+
+#[test]
+fn problems_of_a_namespace_the_pods_list_does_not_cover_are_unavailable() {
+    let mut snapshot = pods(&[("dev", "a")]);
+    Arc::make_mut(&mut snapshot).limited_to = Some(limit(&["dev"], &[true]));
+    let summary = NamespaceSummary::of(
+        &snapshot,
+        &read(Vec::new(), Vec::new()),
+        Arc::default(),
+        &UsageRead::Waiting,
+    );
+    assert_eq!(summary.row("dev").problems, Some(0));
+    assert_eq!(summary.row("elsewhere").problems, None);
+}
