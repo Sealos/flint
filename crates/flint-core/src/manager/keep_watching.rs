@@ -1013,10 +1013,15 @@ impl ClusterManager {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        // A quit voids every consent: that is no change of the cluster, and its saved consent
+        // stays for the next launch, which checks it again.
+        let quitting = self.keep.grants.quitting();
         for id in broken {
             self.keep.consents.remove(&id);
             self.keep.offers.remove(&id);
-            self.keep.voided.insert(id);
+            if !quitting {
+                self.keep.voided.insert(id);
+            }
         }
         self.keep.grants.keep_only(&self.keep.consents);
     }
