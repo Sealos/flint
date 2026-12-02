@@ -146,7 +146,7 @@ async fn certified_lanes_use_the_shared_problem_counts_and_waits() {
     demo.0.shared.stores().daemon_sets.check = KindCheck::Current;
     assert_eq!(
         pass(later, 10).get("demo"),
-        Some(3),
-        "the hold-down restarted"
+        Some(4),
+        "another kind's gap did not restart the StatefulSet's hold-down"
     );
 }

@@ -373,31 +373,42 @@ impl NamespaceProblemLane {
         );
     }
 
-    /// Appends the problems of a certified lane, returning whether it could be checked.
+    /// Appends the problems of every kind that can be relied on, so a hold-down keeps running
+    /// while another kind reconnects. Returns whether all of them could be checked, which is what
+    /// certifies the namespace's count.
     pub(crate) fn classify(&self, classifier: &Classifier, problems: &mut Vec<Problem>) -> bool {
         let stores = self.0.shared.stores();
-        let (Some(pods), Some(deployments), Some(stateful_sets), Some(daemon_sets)) = (
-            stores.pods.current(),
-            stores.deployments.current(),
-            stores.stateful_sets.current(),
-            stores.daemon_sets.current(),
-        ) else {
-            return false;
-        };
         let read = stores
             .replica_sets
             .current()
             .map_or(ReplicaSetRead::Failed, ReplicaSetRead::Complete);
         let replica_sets = ReplicaSetIndex::from_read(read);
-        problems.extend(classifier.pods_with_replica_sets(pods, &replica_sets));
-        problems.extend(deployments.iter().filter_map(|d| classifier.deployment(d)));
+        let pods = stores.pods.current();
+        let deployments = stores.deployments.current();
+        let stateful_sets = stores.stateful_sets.current();
+        let daemon_sets = stores.daemon_sets.current();
+        if let Some(pods) = pods {
+            problems.extend(classifier.pods_with_replica_sets(pods, &replica_sets));
+        }
+        problems.extend(
+            deployments
+                .into_iter()
+                .flatten()
+                .filter_map(|d| classifier.deployment(d)),
+        );
         problems.extend(
             stateful_sets
-                .iter()
+                .into_iter()
+                .flatten()
                 .filter_map(|s| classifier.stateful_set(s)),
         );
-        problems.extend(daemon_sets.iter().filter_map(|d| classifier.daemon_set(d)));
-        true
+        problems.extend(
+            daemon_sets
+                .into_iter()
+                .flatten()
+                .filter_map(|d| classifier.daemon_set(d)),
+        );
+        pods.is_some() && deployments.is_some() && stateful_sets.is_some() && daemon_sets.is_some()
     }
 }
 

@@ -152,7 +152,11 @@ impl ClusterManager {
                 self.clusters[index].namespace_problems.stop();
                 continue;
             }
-            if !self.wants_watches(&id) || !self.clusters[index].namespace_problems.needs_task() {
+            if !self.wants_watches(&id) {
+                self.clusters[index].namespace_problems.stop();
+                continue;
+            }
+            if !self.clusters[index].namespace_problems.needs_task() {
                 continue;
             }
             let target = cluster::Target::of(&self.kubeconfig.merged, &id);
