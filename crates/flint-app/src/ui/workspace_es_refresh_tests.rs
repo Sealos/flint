@@ -307,7 +307,7 @@ async fn screen(cx: &mut TestAppContext, t: &TestWorkspace) -> (String, Option<S
         .read_with(cx, |ws, _| ws.external_secrets_view())
         .expect("the screen");
     view.update(cx, |view, cx| {
-        view.apply(Ok(inventory()), Timestamp::now(), cx)
+        view.apply(Ok(inventory()), now(), cx)
     });
     view.read_with(cx, |view, _| {
         let (scope, _, _) = view.refresh_pin().expect("the screen reads");
@@ -364,7 +364,7 @@ async fn a_refresh_is_taken_only_for_what_the_screen_shows(cx: &mut TestAppConte
         .read_with(cx, |ws, _| ws.external_secrets_view())
         .unwrap();
     view.update(cx, |view, cx| {
-        view.apply(Err(PinnedReadError::Changed), Timestamp::now(), cx)
+        view.apply(Err(PinnedReadError::Changed), now(), cx)
     });
     assert!(check(&t, cx, ONE, one("api", &cluster)).is_err());
     assert!(check(&t, cx, STORE, vault).is_err());
