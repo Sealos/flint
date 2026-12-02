@@ -728,6 +728,7 @@ fn limited(snapshot: Arc<KindSnapshot>, listed: &[&str], revision: u64) -> Arc<K
         reason: "pods is forbidden".into(),
         revisions: vec![revision; listed.len()],
         unlisted: 0,
+        ..Default::default()
     }));
     Arc::new(limited)
 }
@@ -1142,6 +1143,7 @@ fn a_limited_member_counts_the_namespaces_it_left_out() {
         reason: "pods is forbidden".into(),
         revisions: vec![1; listed.len()],
         unlisted: 4,
+        ..Default::default()
     };
     assert_eq!(
         limited_note(&limit(&["demo"])),

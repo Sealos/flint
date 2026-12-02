@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use flint_core::metrics::{ContainerMetrics, MetricsError, PodMetrics, Usage};
-use flint_core::namespace_summary::{NamespaceRequests, NamespaceSummary};
+use flint_core::namespace_summary::{NamespaceRequests, NamespaceSummary, ProblemRead};
+use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
 use flint_core::telemetry::{PodKey, UsageRead};
 use flint_core::{
     Cell, Column, ColumnRole, ColumnType, KindId, KindSnapshot, NamespaceLimit, Row, SyncState,
@@ -71,12 +72,9 @@ fn summary(metrics: UsageRead<PodKey, flint_core::metrics::PodSample>) -> Namesp
         limited_to: Some(Arc::new(NamespaceLimit {
             listed: vec!["active".into(), "unrequested".into()],
             revisions: vec![1, 1],
+            current: vec![true, true],
             ..Default::default()
         })),
-        state: SyncState::Synced,
-        ..Default::default()
-    });
-    let workloads = Arc::new(KindSnapshot {
         state: SyncState::Synced,
         ..Default::default()
     });
@@ -87,8 +85,25 @@ fn summary(metrics: UsageRead<PodKey, flint_core::metrics::PodSample>) -> Namesp
             ("unrequested", Usage::default()),
         ],
     );
+    let crashing = Problem {
+        id: ProblemId {
+            cluster: Arc::from("cluster"),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Container {
+                namespace: "active".into(),
+                pod: "pod".into(),
+                pod_uid: Some("pod".into()),
+                container: "app".into(),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        reason: None,
+        since: None,
+    };
     NamespaceSummary::of(
-        &[pods, workloads.clone(), workloads.clone(), workloads],
+        &pods,
+        &ProblemRead::for_tests(vec![crashing], Vec::new(), Vec::new()),
         Arc::new(requests),
         &metrics,
     )

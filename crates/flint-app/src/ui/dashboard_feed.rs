@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use flint_core::compare::{CompareTarget, SideRead as ObjectRead};
 use flint_core::dashboard::{
-    ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser, ProblemTables,
-    TableProblems, count_pending_claims, count_recent_warnings,
+    ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser, count_pending_claims,
+    count_recent_warnings,
 };
 use flint_core::metrics_trend::TrendStore;
 use flint_core::problems::{Problem, ProblemSubject, Scaler, WorkloadKind};
@@ -21,8 +21,8 @@ use flint_core::telemetry::{
     Availability, ClusterTelemetry, Inventory, KindCheck, MetricsCheck, SideRead,
     TelemetrySnapshot, UsageRead, VersionCheck, WatchedKind,
 };
-use flint_core::thresholds::{ThresholdLevel, Thresholds};
-use flint_core::{ClusterId, ClusterSummary, KindSnapshot, OverviewInterest};
+use flint_core::thresholds::Thresholds;
+use flint_core::{ClusterId, ClusterSummary, OverviewInterest};
 use gpui_kit::*;
 use jiff::Timestamp;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -97,8 +97,6 @@ pub(super) struct Feed {
     _updates: Option<Task<()>>,
     _registered: Option<Task<()>>,
     _age_out: Option<Task<()>>,
-    problem_tables: Option<[Arc<KindSnapshot>; 4]>,
-    _problem_tables: Option<Task<()>>,
 }
 
 impl DashboardView {
@@ -122,22 +120,6 @@ impl DashboardView {
         let interest = model.read(cx).core().open_overview_on(&cluster, generation);
         let registered = interest.registered();
         view.feed.interest = Some(interest);
-        let mut tables = ProblemTables::open(model.read(cx).core(), &cluster);
-        view.feed.problem_tables = Some(tables.snapshots());
-        view.feed._problem_tables = Some(cx.spawn(async move |this, cx| {
-            while tables.changed().await {
-                let snapshots = tables.snapshots();
-                if this
-                    .update(cx, |view, cx| {
-                        view.feed.problem_tables = Some(snapshots);
-                        view.refresh(cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
         view.feed.source = Some((model.downgrade(), cluster));
         view.feed.generation = generation;
         // A feed already running changes nothing on the board when this view registers.
@@ -260,23 +242,16 @@ impl DashboardView {
         let server = active.info.server.clone();
         let telemetry = self.feed.interest.as_ref().and_then(|i| i.telemetry());
         let feed = telemetry.as_ref().map(FeedId::of);
-        let problem_tables = self.feed.problem_tables.clone();
         self.feed.reading = true;
         self.feed.dirty = false;
         let job = cx.background_spawn(async move {
-            let (mut model, mut lists) = read(
+            read(
                 telemetry.as_ref(),
                 &cluster,
                 server.as_deref(),
                 &thresholds,
                 Timestamp::now(),
-            );
-            if let Some(tables) = &problem_tables
-                && telemetry.is_some()
-            {
-                apply_table_problems(&mut model, &mut lists, &TableProblems::of(tables));
-            }
-            (model, lists)
+            )
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {
             let (model, lists) = job.await;
@@ -596,61 +571,6 @@ pub(super) fn read(
     let mut model = DashboardModel::build(&input);
     model.metrics = telemetry.with_trends(|trends| metrics(&DashboardInput { trends, ..input }));
     (model, problem_lists(telemetry, now))
-}
-
-/// The same pod and workload rows that the namespace totals count also back the dashboard links.
-fn apply_table_problems(
-    model: &mut DashboardModel,
-    lists: &mut ProblemLists,
-    problems: &TableProblems<'_>,
-) {
-    let [pods, deployments, stateful_sets, daemon_sets] = problems.rows().map(|rows| {
-        let mut objects = CountedObjects::default();
-        for row in rows {
-            objects.insert(row.namespace.as_deref(), &row.name, Some(&row.uid));
-        }
-        objects
-    });
-    let groups = [
-        (
-            ProblemCategory::FailingPods,
-            vec![list("pods", "failing pods", pods)],
-        ),
-        (
-            ProblemCategory::ShortWorkloads,
-            vec![
-                list("deployments", "short deployments", deployments),
-                list("statefulsets", "short stateful sets", stateful_sets),
-                list("daemonsets", "short daemon sets", daemon_sets),
-            ],
-        ),
-    ];
-    for (category, mut groups) in groups {
-        let count = problems.complete(category).then(|| {
-            let total: usize = groups.iter().map(|group| group.filter.objects.len()).sum();
-            u32::try_from(total).unwrap_or(u32::MAX)
-        });
-        if let Some(tile) = model
-            .tiles
-            .iter_mut()
-            .find(|tile| tile.category == category)
-        {
-            tile.count = count;
-            tile.level = match count {
-                None => ThresholdLevel::Unknown,
-                Some(0) => ThresholdLevel::Healthy,
-                Some(_) => ThresholdLevel::Warning,
-            };
-        }
-        if count.is_some() {
-            if category == ProblemCategory::ShortWorkloads {
-                groups.retain(|group| group.filter.objects.len() > 0);
-            }
-            lists.insert(category, groups);
-        } else {
-            lists.remove(&category);
-        }
-    }
 }
 
 fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {

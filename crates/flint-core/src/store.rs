@@ -137,12 +137,30 @@ pub struct NamespaceLimit {
     /// in. A merged list can be published again from rows that did not change; these tell a
     /// namespace listed anew (or changed) from one that was not.
     pub revisions: Vec<u64>,
+    /// For each of `listed`, whether its lane is current and its rows are merged into the list.
+    /// A lane that is reconnecting, or whose rows were left out for columns that differ, keeps
+    /// its revision but is `false` here.
+    pub current: Vec<bool>,
     /// Namespaces in scope left out: past the most a list lists one by one. They are listed
     /// once picked in the namespace filter.
     pub unlisted: usize,
 }
 
 impl NamespaceLimit {
+    /// Whether `namespace` is listed by a lane that is current with its rows merged in.
+    pub fn is_current(&self, namespace: &str) -> bool {
+        self.listed
+            .iter()
+            .position(|n| n == namespace)
+            .is_some_and(|at| {
+                self.current.get(at).copied().unwrap_or(false)
+                    && self
+                        .revisions
+                        .get(at)
+                        .is_some_and(|&revision| revision != 0)
+            })
+    }
+
     /// The revision of `namespace`'s rows merged in, if it is listed.
     pub fn revision_of(&self, namespace: &str) -> Option<u64> {
         let at = self.listed.iter().position(|n| n == namespace)?;

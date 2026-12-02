@@ -1,6 +1,9 @@
 //! Effective CPU and memory requests of an unfinished pod.
 
-use k8s_openapi::api::core::v1::{Pod, ResourceRequirements};
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, ResourceRequirements};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
 use crate::metrics::{Amounts, Usage};
 
@@ -17,16 +20,19 @@ pub(crate) fn effective(pod: &Pod) -> Usage {
     let Some(spec) = &pod.spec else {
         return Usage::default();
     };
+    let status = pod.status.as_ref();
+    let app_statuses = statuses(status.and_then(|s| s.container_statuses.as_ref()));
+    let init_statuses = statuses(status.and_then(|s| s.init_container_statuses.as_ref()));
     let mut steady = spec
         .containers
         .iter()
         .fold(Usage::default(), |sum, container| {
-            sum.saturating_add(amounts(requests(container.resources.as_ref())))
+            sum.saturating_add(container_request(container, &app_statuses))
         });
     let mut sidecars = Usage::default();
     let mut peak = Usage::default();
     for init in spec.init_containers.iter().flatten() {
-        let request = amounts(requests(init.resources.as_ref()));
+        let request = container_request(init, &init_statuses);
         let during_init = sidecars.saturating_add(request);
         if init.restart_policy.as_deref() == Some("Always") {
             sidecars = during_init;
@@ -50,6 +56,36 @@ pub(crate) fn effective(pod: &Pod) -> Usage {
             .map(Amounts::from_quantities)
             .map_or_else(Usage::default, amounts),
     )
+}
+
+fn statuses(list: Option<&Vec<ContainerStatus>>) -> Vec<&ContainerStatus> {
+    list.into_iter().flatten().collect()
+}
+
+/// The larger of what a container's spec asks for and what the kubelet has allocated or applied
+/// for it, as the scheduler counts it: while an in-place resize down is under way, the old
+/// reservation still holds.
+fn container_request(container: &Container, statuses: &[&ContainerStatus]) -> Usage {
+    let mut request = amounts(requests(container.resources.as_ref()));
+    let Some(status) = statuses.iter().find(|status| status.name == container.name) else {
+        return request;
+    };
+    let applied = status
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.requests.as_ref());
+    for quantities in [status.allocated_resources.as_ref(), applied] {
+        let seen = amounts(quantities_amounts(quantities));
+        request = Usage {
+            cpu: request.cpu.max(seen.cpu),
+            memory: request.memory.max(seen.memory),
+        };
+    }
+    request
+}
+
+fn quantities_amounts(quantities: Option<&BTreeMap<String, Quantity>>) -> Amounts {
+    quantities.map(Amounts::from_quantities).unwrap_or_default()
 }
 
 fn requests(resources: Option<&ResourceRequirements>) -> Amounts {

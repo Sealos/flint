@@ -1,7 +1,7 @@
 //! The "Problems now" counts of a cluster dashboard (ADR-0017).
 //!
-//! [`TableProblems`] reads the pod and replica-workload Tables for the cluster dashboard and
-//! the Namespaces list. [`ProblemSummariser`] turns a telemetry feed's [`ProblemSnapshot`] into
+//! Everything here is pure: callers pass what they already hold and the current time, and nothing
+//! touches the network. [`ProblemSummariser`] turns one cluster's [`ProblemSnapshot`] into
 //! [`ProblemCounts`], and [`ProblemTotals`] adds the counts of several clusters for a cluster set.
 //!
 //! # Counting
@@ -17,8 +17,9 @@
 //!
 //! # Hold-down
 //!
-//! In telemetry, the summariser applies [`Problem::hold_down`] to StatefulSet and DaemonSet
-//! shortfalls. A pass that could not check workloads does not restart that wait.
+//! A StatefulSet or DaemonSet shortfall only counts once it has lasted [`Problem::hold_down`], so
+//! the summariser keeps one per cluster across passes. A pass that could not check workloads does
+//! not restart that wait.
 
 // module-tests: dashboard_tests.rs
 
@@ -30,10 +31,6 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, Scaler, WorkloadKind};
 use crate::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
-
-mod table_problems;
-pub(crate) use table_problems::Coverage;
-pub use table_problems::{ProblemTables, TableProblems};
 
 /// How far back a Warning event counts.
 pub const WARNING_EVENT_WINDOW: SignedDuration = SignedDuration::from_secs(60 * 60);
@@ -385,6 +382,51 @@ impl<'a> CountedObject<'a> {
             uid: uid.as_deref(),
         }
     }
+}
+
+/// Failing pods and short workloads per namespace, from the problems of one telemetry pass.
+///
+/// These are the objects the dashboard's two pod and workload counts add up, so a namespace's
+/// count and the cluster's agree: a StatefulSet or DaemonSet shortfall still inside its hold-down
+/// (`settling`) is left out. `None` when the pass could not check either category, because a
+/// count that could not be read must not show as zero.
+pub fn namespace_problems(
+    problems: &[Problem],
+    settling: &[ProblemId],
+    unchecked: &[ProblemKind],
+) -> Option<HashMap<String, u32>> {
+    let in_column = |category| {
+        matches!(
+            category,
+            ProblemCategory::FailingPods | ProblemCategory::ShortWorkloads
+        )
+    };
+    if unchecked
+        .iter()
+        .any(|kind| in_column(ProblemCategory::of_kind(*kind)))
+    {
+        return None;
+    }
+    let mut counted = HashSet::new();
+    let mut counts = HashMap::<String, u32>::new();
+    for problem in problems {
+        let category = ProblemCategory::of_kind(problem.kind());
+        let namespace = match &problem.id.subject {
+            ProblemSubject::Container { namespace, .. }
+            | ProblemSubject::Pod { namespace, .. }
+            | ProblemSubject::Workload { namespace, .. } => namespace,
+            _ => continue,
+        };
+        if !in_column(category)
+            || settling.contains(&problem.id)
+            || !counted.insert(CountedObject::of(category, &problem.id.subject))
+        {
+            continue;
+        }
+        let count = counts.entry(namespace.clone()).or_default();
+        *count = count.saturating_add(1);
+    }
+    Some(counts)
 }
 
 /// How many of `events` are Warnings last seen within [`WARNING_EVENT_WINDOW`] of `now`.

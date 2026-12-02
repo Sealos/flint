@@ -89,3 +89,36 @@ fn finished_pods_and_pods_without_requests_add_nothing() {
         Usage::default()
     );
 }
+
+#[test]
+fn a_resize_down_in_progress_still_counts_the_allocated_request() {
+    let pod: Pod = serde_json::from_value(json!({
+        "spec": {"containers": [container("web", "100m", "64Mi")]},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "web", "image": "i", "imageID": "i", "ready": true, "restartCount": 0,
+                "allocatedResources": {"cpu": "400m", "memory": "256Mi"},
+                "resources": {"requests": {"cpu": "300m", "memory": "128Mi"}},
+            }],
+        },
+    }))
+    .unwrap();
+    assert_requests(effective(&pod), "400m", "256Mi");
+}
+
+#[test]
+fn a_resize_up_in_progress_counts_the_new_spec_and_other_containers_are_unaffected() {
+    let pod: Pod = serde_json::from_value(json!({
+        "spec": {"containers": [container("web", "500m", "64Mi"), container("side", "10m", "8Mi")]},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "web", "image": "i", "imageID": "i", "ready": true, "restartCount": 0,
+                "allocatedResources": {"cpu": "100m", "memory": "64Mi"},
+            }],
+        },
+    }))
+    .unwrap();
+    assert_requests(effective(&pod), "510m", "72Mi");
+}
