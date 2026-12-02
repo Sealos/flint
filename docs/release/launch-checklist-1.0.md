@@ -65,12 +65,14 @@ Open issues in the v1.0 milestone. Close, move or mark each `non-blocking` with 
 
 ## 2. Tests and end-to-end
 
-- [ ] E2E for curated views, metrics, diagram and dashboard (UP-17, UP-60 to UP-68):
+- [ ] E2E for curated views, metrics, diagram and dashboard (UP-60 to UP-68; UP-17 is retired with the MCP
+  server, so update the issue):
   [#135](https://github.com/Sealos/flint/issues/135).
 - [ ] Cluster e2e for port-forward and Helm (UP-70 to UP-74): [#136](https://github.com/Sealos/flint/issues/136).
 - [ ] E2E for editing, actions and protected clusters (UP-50 to UP-55, UP-92):
   [#134](https://github.com/Sealos/flint/issues/134).
-- [ ] CI smoke test for the Homebrew cask (UP-81): [#139](https://github.com/Sealos/flint/issues/139).
+- [ ] CI smoke test for the Homebrew cask (UP-81): [#139](https://github.com/Sealos/flint/issues/139). Its criterion
+  changes with the MCP removal: install the cask, check the app bundle, and run `flint --version` from `PATH`.
 - [ ] Every path in [USER-PATHS.md](../USER-PATHS.md) for 1.0, and the "Always true" ones, has a test that names its ID
   and passes (see [E2E-COVERAGE.md](../E2E-COVERAGE.md)). Paths that can only be checked by hand (UP-05, UP-80) are
   done in the sections below.
@@ -86,8 +88,9 @@ Open issues in the v1.0 milestone. Close, move or mark each `non-blocking` with 
   [RELEASING.md section 3](../RELEASING.md#3-exec-plugin-auth-from-finder-up-05). Record results without cluster names
   or account details.
 - [ ] Benchmark: the memory and startup benchmark ([#276](https://github.com/Sealos/flint/issues/276), closed) is
-  re-run on the release build, and any number quoted in the README or announcement comes from that run
-  ([BENCHMARK.md](../BENCHMARK.md)).
+  re-run from the release commit, and any number quoted in the README or announcement comes from that run
+  ([BENCHMARK.md](../BENCHMARK.md)). The harness needs an automation feature that does not compile in release mode,
+  so label the numbers as an optimized-dev run, or add a procedure that measures the shipped binary.
 
 ## 3. Packaging, signing and notarization
 
@@ -95,12 +98,14 @@ Tracked by [#25](https://github.com/Sealos/flint/issues/25). Releases today are 
 
 - [ ] An Apple Developer ID certificate and an app-specific password or API key for `notarytool`.
   **(owner)**
-- [ ] The signing and notarization secrets are added to the repository's Actions secrets. **(owner)**
-- [ ] The release workflow codesigns the universal `Flint.app` with the hardened runtime, builds the DMG, notarizes
-  it with `notarytool` and staples the ticket, in `.github/workflows/release-please.yml` and
+- [ ] The signing and notarization secrets are added to a `release` environment restricted to `master` (not
+  repository-wide secrets), and the signing job uses that environment. **(owner)**
+- [ ] The release workflow codesigns the universal `Flint.app` with the hardened runtime, builds the DMG, signs the
+  DMG itself with the Developer ID, notarizes it with `notarytool` and staples the ticket, in `.github/workflows/release-please.yml` and
   `scripts/package-macos-app.sh`. The comment "ad-hoc signed until #25" there is updated.
-- [ ] `scripts/smoke-macos-app.sh` also checks the signature, the hardened runtime and the stapled ticket
-  (`codesign --verify --strict`, `spctl --assess`, `xcrun stapler validate`).
+- [ ] `scripts/smoke-macos-app.sh` also checks both signatures (app and DMG), the hardened runtime and the stapled ticket
+  (`codesign --verify --strict`, `spctl --assess`, `xcrun stapler validate`), and its current ad-hoc signature
+  assertion is replaced for signed releases.
 - [ ] The macOS command-line archive (`flint`) is signed and notarized as well, or the README says it is not.
 - [ ] Homebrew: a tap until the signed cask exists ([#277](https://github.com/Sealos/flint/issues/277)), then the
   cask, which also links the `flint` binary, with its smoke test ([#139](https://github.com/Sealos/flint/issues/139)).
@@ -120,7 +125,7 @@ Tracked by [#25](https://github.com/Sealos/flint/issues/25). Releases today are 
 - [ ] Website roadmap and install instructions match the published packages and point to `/releases/latest`
   (`site/index.html`, published by `.github/workflows/pages.yml`); the new logo ([#93](https://github.com/Sealos/flint/issues/93))
   is on it.
-- [ ] A reproducible benchmark section or chart matches [BENCHMARK.md](../BENCHMARK.md) and the 1.0 build.
+- [ ] A benchmark section or chart matches [BENCHMARK.md](../BENCHMARK.md) and says how the numbers were measured.
 - [ ] [ARCHITECTURE.md](../ARCHITECTURE.md), [KEYMAP.md](../KEYMAP.md), [LIMITS.md](../LIMITS.md) and the ADR list are
   current, and the MCP chapter is gone.
 - [ ] The README and site link to `SECURITY.md` (below).
@@ -142,7 +147,9 @@ Tracked by [#25](https://github.com/Sealos/flint/issues/25). Releases today are 
 - [ ] The write-gate review for #936, #938, #940 and #944 is done (see section 2), and protected clusters stay the
   default ([ADR-0015](../adr/0015-clusters-are-protected-by-default.md)).
 - [ ] Credential handling: exec-plugin runs, saved sign-in consent ([#1016](https://github.com/Sealos/flint/issues/1016))
-  and proxy credentials are covered in the review; no secret is logged or written to `settings.toml`.
+  and proxy credentials are covered in the review: exec-plugin tokens are not persisted, proxy credentials are not
+  logged, and `settings.toml`, which may hold the proxy password ([ARCHITECTURE.md](../ARCHITECTURE.md)), stays
+  owner-only.
 
 ## 6. Release steps
 
