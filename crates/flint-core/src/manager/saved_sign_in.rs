@@ -242,11 +242,12 @@ impl ClusterManager {
         }
     }
 
-    /// Whether `id`'s consent was ended on purpose: none is held, or its grant was ended since it
-    /// was held. Quitting ends every consent in memory without either.
+    /// Whether `id`'s consent ended for a reason of its own: none was ever held this run, its
+    /// grant was ended since it was held, or a change voided it. Quitting ends every consent in
+    /// memory for none of these.
     fn ended_on_purpose(&self, id: &str) -> bool {
-        !self.keep.consents.contains_key(id)
-            || self.keep.held_revocations.get(id).copied() != Some(self.keep.grants.revocations(id))
+        self.keep.held_revocations.get(id).copied() != Some(self.keep.grants.revocations(id))
+            || self.keep.voided.contains(id)
     }
 
     /// Whether `id`'s held consent, given on `server` and still in force, is the one `sign_in`
