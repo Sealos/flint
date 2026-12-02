@@ -25,6 +25,17 @@ fn kind_cluster() -> Result<Option<TestCluster>> {
     Backend::Kind.start()
 }
 
+/// The first `helm` on this test's own `PATH`: the app's `PATH` is fixed by the harness, so it is
+/// given this one by its settings. Flint refuses a `helm` that other accounts could replace, so
+/// on a Mac where `helm` lives in a shared store, put a copy of your own first on `PATH`.
+fn helm_setting() -> Result<String> {
+    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("helm"))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| anyhow::anyhow!("no helm on PATH"))?;
+    Ok(format!("helm = \"{}\"\n", found.display()))
+}
+
 /// The panel's rows, if a port-forward panel is open.
 fn forward_rows(state: &Value) -> Option<Vec<String>> {
     state["dock"]["tabs"]
@@ -169,7 +180,7 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
     let Some(cluster) = kind_cluster()? else {
         return Ok(());
     };
-    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig).settings(&helm_setting()?))?;
     connect(&app, &cluster.context)?;
     app.dispatch(
         "workspace::ShowHelmReleases",
