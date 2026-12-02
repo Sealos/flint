@@ -131,6 +131,9 @@ impl Workspace {
                     discovery: found.and_then(|d| d.discovery.clone()),
                     complete: connected && !down && found.is_some_and(|d| d.error.is_none()),
                     signed_out,
+                    invalid: self.sets.running.as_ref().is_some_and(|run| {
+                        run.disconnected.contains(cluster) || run.changed.contains(cluster)
+                    }),
                 }
             })
             .collect()
@@ -439,6 +442,7 @@ mod tests {
             discovery: None,
             complete: false,
             signed_out: false,
+            invalid: false,
         };
         let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
         nav.update(cx, |nav, cx| {

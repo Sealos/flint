@@ -546,6 +546,7 @@ fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) 
         discovery: Some(std::sync::Arc::new(discovery(standard_sections()))),
         complete: true,
         signed_out: false,
+        invalid: false,
     };
     let nav = cx.new(NavPanel::new);
     nav.update(cx, |nav, cx| {
@@ -585,6 +586,53 @@ fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) 
     let state = shown(&nav, cx);
     assert_eq!(state.sections[1].more, 0);
     assert_eq!(state.empty_groups, 0);
+}
+
+// covers UP-57: in a set a kind is denied only when no serving member can list it, whichever
+// cluster is active, and the denial shows with no active cluster.
+#[gpui_kit::test]
+fn a_set_row_is_denied_only_when_no_serving_member_lists_it(cx: &mut TestAppContext) {
+    use crate::ui::set_kinds::MemberKinds;
+    use crate::ui::support_tests::discovery;
+    use flint_core::RefusalCause;
+    let member = |name: &str| MemberKinds {
+        cluster: name.into(),
+        shown: name.into(),
+        discovery: Some(std::sync::Arc::new(discovery(standard_sections()))),
+        complete: true,
+        signed_out: false,
+        invalid: false,
+    };
+    let nav = cx.new(NavPanel::new);
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster_set(Some(vec![member("a"), member("b")]), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let pods = KindId::pods();
+    let denied = || {
+        vec![(
+            pods.clone(),
+            SyncState::Failed {
+                error: "forbidden".into(),
+                cause: Some(RefusalCause::Denied),
+            },
+        )]
+    };
+    let is_denied = |cx: &mut TestAppContext| nav.read_with(cx, |nav, _| nav.denied(&pods));
+    // No active cluster: one member denied, the other lists.
+    nav.update(cx, |nav, cx| {
+        nav.set_member_states("a", &denied(), &[], cx);
+        nav.set_member_states("b", &synced(&[&pods]), &[], cx);
+    });
+    assert!(!is_denied(cx));
+    // The active member's denial alone does not dim it.
+    nav.update(cx, |nav, cx| nav.set_states(denied(), vec![], cx));
+    assert!(!is_denied(cx));
+    // Every serving member denied: the row is denied, active cluster or not.
+    nav.update(cx, |nav, cx| nav.set_member_states("b", &denied(), &[], cx));
+    assert!(is_denied(cx));
+    nav.update(cx, |nav, cx| nav.set_states(vec![], vec![], cx));
+    assert!(is_denied(cx));
 }
 
 // covers UP-57: a collapsed header counts the kinds in use while folding, and every kind in On

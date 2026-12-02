@@ -296,6 +296,7 @@ mod tests {
             discovery: Some(found.clone()),
             complete: true,
             signed_out: false,
+            invalid: false,
         };
         let nav = cx.new(NavPanel::new);
         nav.update(cx, |nav, cx| {
@@ -325,6 +326,41 @@ mod tests {
             0,
             "gone with the set"
         );
+    }
+
+    // The first member of an open set keeps its open more rows as well as its sections when it
+    // leaves the kubeconfig.
+    #[gpui_kit::test]
+    fn an_open_sets_first_member_keeps_its_open_more_rows(cx: &mut TestAppContext) {
+        use crate::ui::set_kinds::MemberKinds;
+        use crate::ui::support_tests::{discovery, entry, section};
+        let found = discovery(vec![section(
+            "Workloads",
+            SectionKind::BuiltIn,
+            vec![entry("", "pods", "Pod", "Pods", true)],
+        )]);
+        let found = Arc::new(ClusterDiscovery::new(found.kinds));
+        let member = |name: &str| MemberKinds {
+            cluster: name.into(),
+            shown: name.into(),
+            discovery: Some(found.clone()),
+            complete: true,
+            signed_out: false,
+            invalid: false,
+        };
+        let nav = cx.new(NavPanel::new);
+        nav.update(cx, |nav, cx| {
+            nav.set_cluster_set(Some(vec![member("gone"), member("kept")]), None, cx);
+            nav.set_expanded_more("gone", ["Workloads".to_owned()].into(), cx);
+            nav.set_expanded_more("kept", ["Workloads".to_owned()].into(), cx);
+            nav.set_expanded_more("other", ["Workloads".to_owned()].into(), cx);
+            nav.retain_clusters(|cluster| cluster == "kept");
+        });
+        nav.read_with(cx, |nav, _| {
+            assert!(nav.more_expanded("gone", "Workloads"));
+            assert!(nav.more_expanded("kept", "Workloads"));
+            assert!(!nav.more_expanded("other", "Workloads"));
+        });
     }
 
     // An open set with no active cluster keeps its more rows under its first member, as it
@@ -363,6 +399,7 @@ mod tests {
             discovery: Some(found.clone()),
             complete: true,
             signed_out: false,
+            invalid: false,
         };
         let ids: Vec<KindId> = found
             .navigation

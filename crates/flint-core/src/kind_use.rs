@@ -1,6 +1,6 @@
 //! Which discovered kinds have held objects since the cluster was opened (ADR-0019).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{KindId, NavEntry, SyncState};
 
@@ -37,6 +37,12 @@ pub struct UseTracker {
     kinds: HashMap<KindId, KindUse>,
     /// The namespaces each namespace-limited kind was last counted in.
     limits: HashMap<KindId, std::sync::Arc<[String]>>,
+    /// The kinds whose count this window has read.
+    seen: HashSet<KindId>,
+    /// The kinds a watch already held objects of when this window first read them: its
+    /// `ever_had` is from before the window (a warm watch the tracker came back to), so it
+    /// is not read as use here.
+    carried: HashSet<KindId>,
 }
 
 impl UseTracker {
@@ -47,9 +53,14 @@ impl UseTracker {
     pub fn reset(&mut self) {
         self.kinds.clear();
         self.limits.clear();
+        self.seen.clear();
+        self.carried.clear();
     }
 
-    /// Returns whether any entry's use changed. A kind listed namespace by namespace forgets
+    /// Returns whether any entry's use changed. A kind that left `entries` (a CRD removed from
+    /// discovery) is forgotten, so one created again follows the first-list rule. A tracker that
+    /// reads a watch which held objects before it began (a warm watch kept across a cluster
+    /// switch) starts from the count it reads, not from that watch's history. A kind listed namespace by namespace forgets
     /// what it was when its namespaces change, since the objects counted came from others. A
     /// kind with no count (no watch read, or an update with no counts at all, as after a
     /// discovery refresh) keeps what it was: no count says nothing about its namespaces.
@@ -62,11 +73,21 @@ impl UseTracker {
         let states: HashMap<_, _> = states.iter().map(|(id, state)| (id, state)).collect();
         let counts: HashMap<_, _> = counts.iter().map(|(id, n)| (id, n)).collect();
         let mut changed = false;
+        let entries: Vec<&NavEntry> = entries.collect();
+        let current: HashSet<&KindId> = entries.iter().map(|e| &e.id).collect();
+        let before = self.kinds.len();
+        self.kinds.retain(|id, _| current.contains(id));
+        self.limits.retain(|id, _| current.contains(id));
+        self.seen.retain(|id| current.contains(id));
+        self.carried.retain(|id| current.contains(id));
+        changed |= self.kinds.len() != before;
         for entry in entries {
             let count = counts.get(&entry.id).copied();
             if let Some(count) = count
                 && self.limits.get(&entry.id) != count.limited_to.as_ref()
             {
+                self.seen.remove(&entry.id);
+                self.carried.remove(&entry.id);
                 let limit = count.limited_to.clone();
                 match limit {
                     Some(limit) => self.limits.insert(entry.id.clone(), limit),
@@ -74,11 +95,19 @@ impl UseTracker {
                 };
                 changed |= self.kinds.remove(&entry.id).is_some();
             }
+            if let Some(count) = count
+                && self.seen.insert(entry.id.clone())
+                && count.ever_had
+                && count.objects == 0
+            {
+                self.carried.insert(entry.id.clone());
+            }
+            let held_before = self.carried.contains(&entry.id);
             let previous = self.get(&entry.id);
             let next = if !entry.watched_in_all_mode() {
                 KindUse::NotInUse
             } else if previous == KindUse::InUse
-                || count.is_some_and(|c| c.objects > 0 || c.ever_had)
+                || count.is_some_and(|c| c.objects > 0 || (c.ever_had && !held_before))
             {
                 KindUse::InUse
             } else if states.get(&entry.id).is_some_and(|state| settles(state))
@@ -215,6 +244,50 @@ mod tests {
             assert!(update(&mut tracker, &entry, SyncState::Synced, 2));
             assert_eq!(tracker.get(&entry.id), KindUse::NotInUse);
         }
+    }
+
+    // A warm watch outlives a cluster switch with its `ever_had`: the tracker that comes back
+    // starts from what the watch holds now.
+    #[test]
+    fn a_tracker_on_a_warm_watch_starts_from_the_current_count() {
+        let warm = |objects| ObjectCount {
+            objects,
+            ever_had: true,
+            ..ObjectCount::default()
+        };
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        assert!(update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert!(!update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+        assert!(update_with(&mut tracker, &pods, warm(1)));
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        tracker.reset();
+        assert!(update_with(&mut tracker, &pods, warm(0)));
+        assert_eq!(tracker.get(&pods.id), KindUse::NotInUse);
+    }
+
+    // A CRD that leaves discovery and comes back is a new kind: its first list decides again.
+    #[test]
+    fn a_kind_that_leaves_discovery_is_forgotten() {
+        let mut tracker = UseTracker::default();
+        let pods = entry(KindId::pods());
+        let gadgets = entry(KindId::new("example.com", "gadgets"));
+        for e in [&pods, &gadgets] {
+            assert!(update(&mut tracker, e, SyncState::Synced, 1));
+        }
+        assert!(tracker.update(std::iter::once(&pods), &[], &[]));
+        assert_eq!(tracker.get(&gadgets.id), KindUse::Unknown);
+        assert_eq!(tracker.get(&pods.id), KindUse::InUse);
+        let loading = [(gadgets.id.clone(), SyncState::Loading)];
+        assert!(!tracker.update(
+            [&pods, &gadgets].into_iter(),
+            &loading,
+            &[(gadgets.id.clone(), ObjectCount::default())]
+        ));
+        assert_eq!(tracker.get(&gadgets.id), KindUse::Unknown);
+        assert!(!tracker.update(std::iter::once(&pods), &[], &[]));
     }
 
     #[test]
