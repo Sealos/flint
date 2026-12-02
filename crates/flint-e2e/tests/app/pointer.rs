@@ -254,9 +254,14 @@ fn up_150_dragging_the_navigation_scrollbar_scrolls_without_resizing_the_pane() 
     ensure!(pane_width > 0., "the navigation is hidden");
     assert_eq!(state["nav"]["scroll_offset"].as_f64(), Some(0.));
 
-    // The thumb starts at the top of the track, in the column right of the list (the pane's
-    // resize band is at the column's far edge) and is at least 48 points long.
-    let thumb = (x + width + 8., y + 24.);
+    // The thumb starts at the top of the track and is at least 48 points long. The press goes as
+    // far right as the thumb takes it, so that it would land in the pane's resize band if the
+    // pane did not keep HANDLE_GUTTER free. The scrollbar column is 16 points wide and the thumb
+    // takes presses up to 4 points short of its right edge: 12 points from the list's right edge.
+    // Without the gutter the column would end 1 + 4 points inside the pane's right edge, so the
+    // band (5 points) would start 11 points from the list's edge: a press 11.5 points out is in
+    // the band then, and 10.5 points clear of it with the gutter.
+    let thumb = (x + width + 11.5, y + 24.);
     let bottom = y + height - 2.;
     app.mouse_move_at(thumb, false, &[])?;
     app.mouse_down_at(thumb, &[])?;
