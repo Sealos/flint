@@ -910,7 +910,8 @@ pub struct DockState {
 pub struct TabState {
     /// What `dock::ActivateTab` and `dock::CloseTab` take.
     pub id: u64,
-    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell` or `agent_activity`.
+    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell`, `agent_activity`, `compare`,
+    /// `port_forwards` or `helm_releases`.
     pub kind: &'static str,
     /// The title in full (the tab cuts it in the middle).
     pub title: String,
@@ -925,10 +926,25 @@ pub struct TabState {
     pub logs: Option<LogTabState>,
     /// For shell tabs.
     pub shell: Option<ShellTabState>,
-    /// For agent activity tabs.
+    /// The rows in agent activity, port-forward and Helm release tabs.
     pub activity: Option<ActivityTabState>,
     /// For compare tabs.
     pub compare: Option<CompareTabState>,
+    /// For Helm release tabs.
+    pub helm: Option<HelmTabState>,
+}
+
+/// The selected pane of a Helm release tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelmTabState {
+    /// The lowercase pane label (`details`, `history`, `values` or `manifest`).
+    pub pane: String,
+    /// The selected release as `namespace/name`.
+    pub release: Option<String>,
+    /// The lines shown in the pane, including any loading or error message.
+    pub lines: Vec<String>,
+    /// The pane has more lines than `lines` holds.
+    pub truncated: bool,
 }
 
 /// A compare tab: what it says of the object on each cluster.

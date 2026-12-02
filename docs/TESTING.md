@@ -169,7 +169,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     renamed or removed without updating the tests that read them.
   - `state.dock`: `{visible, height, focused, active, tabs}`. `height` is in points (what the dock gets when shown,
     if hidden); `active` is the shown tab's id, which `dock::ActivateTab` and `dock::CloseTab` take. Each tab:
-    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`), `title` (in full), `active`, `focused`;
+    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`, `agent_activity`, `compare`,
+      `port_forwards`, `helm_releases`), `title` (in full), `active`, `focused`.
     - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials;
     - `status`, by `state`: `connecting`; `streaming`; `reconnecting {attempt, back_off, reason}`; `ended {reason,
       pod_deleted}` (all read, the pod deleted, or a shell the tab ended); `failed {reason}`; `running {command}`;
@@ -185,6 +186,11 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     - `shell` (shell tabs): `{cols, rows, live, exit_code, cursor: {row, col}, scrolled_back, screen}`, where `screen`
       is the screen's rows as drawn, as text (trailing blanks and the blank rows at the bottom left out, at most 200):
       the newest output, or history while `scrolled_back`.
+    - `helm` holds `{pane, release, lines, truncated}` for Helm release tabs and is null for other tabs.
+      `pane` is `details`, `history`, `values` or `manifest`.
+      `release` is the selected `namespace/name`, or null with no selection. `lines` holds the pane's text in order,
+      with the same masking as the Values and Manifest panes. It contains one message while loading or on a pane
+      error, and is empty with no selection. At most 2000 lines are held; `truncated` says there were more. The release list is in `activity.rows`.
   - `state.menu`: the open context menu or drop-down, or null: `{owner, note, entries: [{label, enabled, reason,
     checked, submenu: [{label, enabled}]}]}`. Entries are what can be chosen: notes and separators are left out.
     - A row's menu has `owner` `row-menu-<uid>`, `note` (why nothing can open: the cluster is not connected) and each
