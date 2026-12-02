@@ -635,6 +635,53 @@ fn a_set_row_is_denied_only_when_no_serving_member_lists_it(cx: &mut TestAppCont
     assert!(is_denied(cx));
 }
 
+// covers UP-57: a member whose discovery refresh failed, but whose watch is live, keeps a
+// denial on the other member from being set-wide; a refusal's reason shows with folding off.
+#[gpui_kit::test]
+fn a_live_watch_on_an_unconfirmed_member_and_the_unfolded_tree(cx: &mut TestAppContext) {
+    use crate::ui::set_kinds::MemberKinds;
+    use crate::ui::support_tests::discovery;
+    use flint_core::RefusalCause;
+    let member = |name: &str, complete: bool| MemberKinds {
+        cluster: name.into(),
+        shown: name.into(),
+        discovery: Some(std::sync::Arc::new(discovery(standard_sections()))),
+        complete,
+        signed_out: false,
+        invalid: false,
+    };
+    let nav = cx.new(NavPanel::new);
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster_set(Some(vec![member("a", true), member("b", false)]), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let pods = KindId::pods();
+    let denied = || {
+        vec![(
+            pods.clone(),
+            SyncState::Failed {
+                error: "forbidden".into(),
+                cause: Some(RefusalCause::Denied),
+            },
+        )]
+    };
+    nav.update(cx, |nav, cx| {
+        nav.set_member_states("a", &denied(), &[], cx);
+        nav.set_member_states("b", &synced(&[&pods]), &[], cx);
+    });
+    assert!(!nav.read_with(cx, |nav, _| nav.denied(&pods)));
+    // On view for one member: no folding, yet the reason is still the refusal's.
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster_set(Some(vec![member("a", true), member("b", true)]), None, cx);
+        nav.set_folding(false, cx);
+        nav.set_member_states("a", &denied(), &[], cx);
+        nav.set_member_states("b", &denied(), &[], cx);
+        nav.set_states(denied(), vec![], cx);
+    });
+    let text = nav.read_with(cx, |nav, _| nav.state_text_of(&pods));
+    assert!(text.starts_with("no access"), "{text}");
+}
+
 // covers UP-57: a collapsed header counts the kinds in use while folding, and every kind in On
 // view.
 #[gpui_kit::test]

@@ -294,6 +294,12 @@ impl NavPanel {
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
     }
 
+    /// The watch state text of `id`'s row, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn state_text_of(&self, id: &KindId) -> String {
+        state_text(self.state_of(id))
+    }
+
     /// Whether the row of `id` shows a denial, for tests.
     #[cfg(test)]
     pub(in crate::ui) fn denied(&self, id: &KindId) -> bool {
@@ -449,17 +455,21 @@ impl NavPanel {
         counts: &[(KindId, ObjectCount)],
         cx: &mut Context<Self>,
     ) -> bool {
-        let (true, Some(set)) = (self.folding, &self.set) else {
+        let Some(set) = &self.set else {
             return false;
         };
-        let Some(discovery) = set.member_discovery(member) else {
-            return false;
-        };
+        // Kept while the tree is not folded too: a refusal's reason shows either way.
         let member_states: HashMap<KindId, SyncState> = states.iter().cloned().collect();
         let states_changed = self.member_states.get(member) != Some(&member_states);
         if states_changed {
             self.member_states.insert(member.to_owned(), member_states);
         }
+        let (true, Some(discovery)) = (self.folding, set.member_discovery(member)) else {
+            if states_changed {
+                cx.notify();
+            }
+            return false;
+        };
         let changed = self
             .member_use
             .entry(member.to_owned())
@@ -485,17 +495,25 @@ impl NavPanel {
     }
 
     /// The watch state a row shows for `id`. In a set, a kind is denied only when no member that
-    /// serves it can list it, so its denial shows then (also with no active cluster), and one
+    /// serves it, or has it watched, can list it, so its denial shows then (also with no active cluster), and one
     /// member's refusal never dims a kind another lists.
     fn state_of(&self, id: &KindId) -> Option<&SyncState> {
         let Some(set) = &self.set else {
             return self.states.get(id);
         };
-        let serving: Vec<Option<&SyncState>> = set
-            .serving_members(id)
+        let state_in = |m: &ClusterId| self.member_states.get(m).and_then(|s| s.get(id));
+        let mut serving: Vec<Option<&SyncState>> =
+            set.serving_members(id).into_iter().map(state_in).collect();
+        // A member whose discovery can't vouch for the kind (a refresh that failed) may still
+        // have it watched: a live watch there means someone can list it.
+        let live = set
+            .unconfirmed_members(id)
             .into_iter()
-            .map(|m| self.member_states.get(m).and_then(|s| s.get(id)))
-            .collect();
+            .filter_map(state_in)
+            .find(|s| !s.is_no_access());
+        if live.is_some() && !serving.is_empty() {
+            serving.push(live);
+        }
         if serving.is_empty() {
             return self.states.get(id);
         }

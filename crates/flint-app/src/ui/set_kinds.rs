@@ -278,6 +278,15 @@ impl SetKinds {
             .collect()
     }
 
+    /// The members whose discovery can't say whether they serve `kind`.
+    pub fn unconfirmed_members(&self, kind: &KindId) -> Vec<&ClusterId> {
+        self.members
+            .iter()
+            .filter(|m| !m.invalid && m.presence(kind) == Presence::Unknown)
+            .map(|m| &m.cluster)
+            .collect()
+    }
+
     pub fn has_kinds(&self) -> bool {
         !self.discovery.navigation.sections.is_empty()
     }

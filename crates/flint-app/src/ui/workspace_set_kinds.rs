@@ -83,9 +83,7 @@ impl Workspace {
     /// Reads what each member's watches hold, for the open set's tree. Only reads the core's
     /// stores: no request goes to a cluster.
     pub(in super::super) fn refresh_set_use(&mut self, cx: &mut Context<Self>) {
-        if !self.nav.read(cx).folding() {
-            return;
-        }
+        let folding = self.nav.read(cx).folding();
         let Some(run) = &self.sets.running else {
             return;
         };
@@ -93,7 +91,11 @@ impl Workspace {
         let core = self.model.read(cx).core().clone();
         for member in contexts {
             let states = core.sync_states(&member);
-            let counts = core.object_counts(&member);
+            let counts = if folding {
+                core.object_counts(&member)
+            } else {
+                Vec::new()
+            };
             self.nav.update(cx, |nav, cx| {
                 nav.set_member_states(&member, &states, &counts, cx)
             });
