@@ -162,11 +162,11 @@ fn ago(minutes: i64) -> String {
         .to_string()
 }
 
-/// A Deployment of three replicas with the given status fields and `Progressing` condition.
-fn deployment(name: &str, status: Value, progressing: Value) -> Value {
+/// A Deployment of three replicas with the given status fields and conditions.
+fn deployment(name: &str, status: Value, conditions: Vec<Value>) -> Value {
     let mut status = status;
     status["observedGeneration"] = json!(2);
-    status["conditions"] = json!([progressing]);
+    status["conditions"] = json!(conditions);
     json!({
         "apiVersion": "apps/v1", "kind": "Deployment",
         "metadata": {"name": name, "namespace": "demo", "uid": format!("uid-{name}"),
@@ -179,6 +179,12 @@ fn deployment(name: &str, status: Value, progressing: Value) -> Value {
 fn progressing(status: &str, reason: &str, minutes: i64) -> Value {
     json!({"type": "Progressing", "status": status, "reason": reason,
            "message": format!("the rollout is {reason}"),
+           "lastUpdateTime": ago(minutes), "lastTransitionTime": ago(minutes)})
+}
+
+/// An `Available` condition that went false `minutes` ago.
+fn unavailable(minutes: i64) -> Value {
+    json!({"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable",
            "lastUpdateTime": ago(minutes), "lastTransitionTime": ago(minutes)})
 }
 
@@ -207,10 +213,18 @@ fn app_with_problems() -> Result<(TestCluster, App)> {
     fake.add_pod(FakePod::new("demo", "healthy", &["app"]));
     let deployments = Gvr::new("apps", "v1", "deployments");
     let settled = || progressing("True", "NewReplicaSetAvailable", 180);
+    // Short for long enough to count: a Deployment that has just lost a replica is given time.
+    let short_for_hours = vec![settled(), unavailable(180)];
     let short = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 1});
     let whole = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3});
-    fake.set_object(&deployments, deployment("short-deploy", short, settled()));
-    fake.set_object(&deployments, deployment("whole-deploy", whole, settled()));
+    fake.set_object(
+        &deployments,
+        deployment("short-deploy", short, short_for_hours),
+    );
+    fake.set_object(
+        &deployments,
+        deployment("whole-deploy", whole, vec![settled()]),
+    );
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
     Ok((cluster, app))
@@ -338,7 +352,7 @@ fn up_68_rollouts_are_rows_in_the_activity_feed() -> Result<()> {
             progressing("True", "NewReplicaSetAvailable", 180),
         ),
     ] {
-        fake.set_object(&deployments, deployment(name, status, condition));
+        fake.set_object(&deployments, deployment(name, status, vec![condition]));
     }
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
