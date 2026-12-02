@@ -578,7 +578,23 @@ impl LogView {
                 view.list.logical_scroll_top().offset_in_item,
             )
         };
-        let filtered_place = self.filter.is_some().then(|| reader(self));
+        let filtered_place = self.filter.is_some().then(|| {
+            let (anchor, offset) = reader(self);
+            // A top row the trim drops gives way to the first row after it that stays.
+            let first = snapshot.lines.first_id();
+            match anchor {
+                Some(id) if id < first => {
+                    let top = self.list.logical_scroll_top().item_ix;
+                    let kept = self.filter_rows().and_then(|rows| {
+                        rows.range(top.min(rows.len())..)
+                            .find(|key| key.id() >= first)
+                            .map(|key| key.id())
+                    });
+                    (kept, px(0.))
+                }
+                _ => (anchor, offset),
+            }
+        });
         let old = &self.snapshot.lines;
         let new = &snapshot.lines;
         // A filtered list follows its rows instead ([`LogView::catch_up_filter`]); rows of

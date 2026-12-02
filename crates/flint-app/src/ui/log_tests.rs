@@ -4129,7 +4129,8 @@ async fn a_merged_list_that_starts_over_keeps_the_readers_place(cx: &mut TestApp
 }
 
 // #1001: a trim that drops one of two interleaved pods from a filtered merged tab is far more
-// steps than the list takes at once: it starts over, and the reader stays on the line at the top.
+// steps than the list takes at once: it starts over, and the reader stays where they were, on
+// the next row when the trim took the one at the top.
 #[gpui_kit::test]
 async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
     cx: &mut TestAppContext,
@@ -4163,10 +4164,10 @@ async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
         serde_json::Value::Null,
     );
     until_rows(cx, window, &view, 2200).await;
-    // Row 501 is web-2's line 250.
+    // Row 500 is web-1's line 250, which the trim drops; web-2's line 250 comes after it.
     view.update(cx, |v, _| {
         v.list.scroll_to(gpui_kit::ListOffset {
-            item_ix: 501,
+            item_ix: 500,
             offset_in_item: px(0.),
         })
     });
@@ -4174,8 +4175,8 @@ async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
     let top = |cx: &mut TestAppContext| {
         view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
     };
-    assert_eq!(top(cx), Some(1350));
-    // The shared budget trims web-1's lines: every other row goes.
+    assert_eq!(top(cx), Some(250));
+    // The shared budget trims web-1's lines: every other row goes, the top one with them.
     view.update(cx, |v, cx| {
         v.list_steps = 0;
         v.set_trim_cutoff(1100);

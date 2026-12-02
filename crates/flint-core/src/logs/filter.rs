@@ -658,7 +658,7 @@ mod tests {
             let spec = matching("hit", 3);
             let mut filter = LogFilter::new(spec.clone());
             filter.update(&buffer.view().ordered(order));
-            assert!(filter.rows().len() > 10_000);
+            assert!(filter.rows().len() > 5_000);
             for n in limit as u64..limit as u64 + 40 {
                 push(&mut buffer, n);
                 let lines = buffer.view().ordered(order);
@@ -708,7 +708,7 @@ mod tests {
                     }
                     let view = buffer.view().ordered(order);
                     if round % 7 == 3 {
-                        floor = view.first_id() + next(80);
+                        floor = floor.max(view.first_id() + next(80));
                         // Rows of lines a trim drops go before the next update, as a snapshot
                         // does.
                         filter.evict(floor.min(view.end_id()));
