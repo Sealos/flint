@@ -10,8 +10,8 @@
 //! [`LogOrder::Arrival`] is the order of the ids themselves: what a pod session always has, and
 //! what a snapshot's lines are in until a front end asks for another ([`super::LogLines::ordered`]).
 //!
-//! A display order is a sorted set of [`LineKey`]s, one per line. A key is a number that sorts
-//! lines in that order and holds the line's id in its low bits, so everything that keeps lines
+//! A display order is a sorted set of [`LineKey`]s, one per line. A key sorts lines in that
+//! order and holds the line's id, so everything that keeps lines
 //! in display order (the matches of a search, the rows of a filter) stores keys, compares them
 //! as numbers, and needs no lookup to know which of two lines comes first. The keys of a mode
 //! never change, so a line inserted in the middle of the order moves nothing else.
@@ -43,30 +43,45 @@ pub enum LogOrder {
 /// Where a line stands in one [`LogOrder`]: a number that sorts lines in that order, with the
 /// line's id in its low 64 bits. Keys of one order are unique, and never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LineKey(u128);
+pub struct LineKey {
+    /// What the order sorts by first: the time in the merged order, the pod and container in the
+    /// grouped one.
+    major: u64,
+    /// What sorts lines of one `major` next: the id of the line a merged line follows (its own
+    /// for a line with a timestamp).
+    minor: u64,
+    id: LineId,
+}
 
 impl LineKey {
     /// The key of line `id` in [`LogOrder::Arrival`].
     pub fn arrival(id: LineId) -> Self {
-        LineKey(u128::from(id))
+        LineKey {
+            major: 0,
+            minor: 0,
+            id,
+        }
     }
 
     /// The line this key stands for.
     pub fn id(self) -> LineId {
-        // The low 64 bits.
-        self.0 as LineId
+        self.id
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(high: u64, id: LineId) -> Self {
-        LineKey(u128::from(high) << 64 | u128::from(id))
+        LineKey {
+            major: high,
+            minor: 0,
+            id,
+        }
     }
 }
 
 /// A key equals an id when it is that line's key in arrival order, where a key is its id.
 impl PartialEq<LineId> for LineKey {
     fn eq(&self, id: &LineId) -> bool {
-        self.0 == u128::from(*id)
+        *self == LineKey::arrival(*id)
     }
 }
 
@@ -82,18 +97,25 @@ pub(crate) struct Place {
     pod: u32,
     /// The container's place within its pod.
     container: u32,
+    /// How many lines before this one the line it follows stands: 0 for a line with a timestamp
+    /// of its own, more for a continuation (a stack trace's frames), which keeps with the line
+    /// before it in the merged order even when another stream has the same timestamp.
+    lead: u32,
 }
 
 impl Place {
     /// The key of the line with this place and `id` in `order`.
     pub(crate) fn key(self, order: LogOrder, id: LineId) -> LineKey {
-        let id = u128::from(id);
-        LineKey(match order {
-            LogOrder::Arrival => id,
+        let (major, minor) = match order {
+            LogOrder::Arrival => (0, 0),
             // Flipping the sign bit makes the signed time sort as unsigned.
-            LogOrder::Merged => u128::from(self.time as u64 ^ (1 << 63)) << 64 | id,
-            LogOrder::Grouped => u128::from(self.pod) << 96 | u128::from(self.container) << 64 | id,
-        })
+            LogOrder::Merged => (
+                self.time as u64 ^ (1 << 63),
+                id.saturating_sub(u64::from(self.lead)),
+            ),
+            LogOrder::Grouped => (u64::from(self.pod) << 32 | u64::from(self.container), 0),
+        };
+        LineKey { major, minor, id }
     }
 }
 
@@ -106,6 +128,8 @@ pub(crate) struct Sequencer {
     streams: HashMap<Box<str>, StreamSlot>,
     /// The newest timestamp any stream reached, where a stream's first line without one goes.
     newest: i64,
+    /// Lines placed so far: the next line's number, which is its id.
+    placed: u64,
 }
 
 #[derive(Debug)]
@@ -120,10 +144,15 @@ struct StreamSlot {
     container: u32,
     /// The time of the stream's last line, if it had one.
     time: Option<i64>,
+    /// The number of the stream's last line with a time of its own, which its lines without one
+    /// follow.
+    anchor: u64,
 }
 
 impl Sequencer {
     pub(crate) fn place(&mut self, line: &LogLine) -> Place {
+        let number = self.placed;
+        self.placed += 1;
         let limit = jiff::Timestamp::now()
             .as_nanosecond()
             .saturating_add(FUTURE_SLACK_NANOS);
@@ -154,6 +183,7 @@ impl Sequencer {
                 pod: pod.index,
                 container: pod.containers,
                 time: None,
+                anchor: number,
             };
             pod.containers += 1;
             self.streams.insert(source.label().into(), slot);
@@ -167,12 +197,18 @@ impl Sequencer {
             (None, Some(last)) => last,
             (None, None) => self.newest,
         };
+        // A line without a time of its own follows the stream's last one with it.
+        if own.is_some() || slot.time.is_none() {
+            slot.anchor = number;
+        }
+        let lead = u32::try_from(number - slot.anchor).unwrap_or(u32::MAX);
         slot.time = Some(time);
         self.newest = self.newest.max(time);
         Place {
             time,
             pod: slot.pod,
             container: slot.container,
+            lead,
         }
     }
 }
@@ -363,20 +399,26 @@ impl OrderView {
         (self.at(at) == Some(key)).then_some(at)
     }
 
+    /// The blocks holding positions `from..to`: from the one holding `from` to the one holding
+    /// the last position before `to`. Empty for an empty range.
+    fn block_span(&self, from: usize, to: usize) -> std::ops::Range<usize> {
+        let to = to.min(self.len);
+        if from >= to {
+            return 0..0;
+        }
+        let first = self.starts.partition_point(|start| *start <= from) - 1;
+        first..self.starts.partition_point(|start| *start < to)
+    }
+
     /// The keys at positions `from..to`.
     pub(crate) fn keys(&self, from: usize, to: usize) -> impl Iterator<Item = LineKey> + '_ {
         let to = to.min(self.len);
         let from = from.min(to);
-        let first_block = if from < to {
-            self.starts.partition_point(|start| *start <= from) - 1
-        } else {
-            self.blocks.len()
-        };
-        self.blocks
+        let span = self.block_span(from, to);
+        self.blocks[span.clone()]
             .iter()
-            .enumerate()
-            .skip(first_block)
-            .flat_map(move |(b, block)| {
+            .zip(span)
+            .flat_map(move |(block, b)| {
                 let start = self.starts[b];
                 let lo = from.saturating_sub(start);
                 let hi = to.saturating_sub(start).min(block.keys.len());
@@ -475,11 +517,13 @@ mod tests {
             time: -5,
             pod: 1,
             container: 0,
+            lead: 0,
         };
         let late = Place {
             time: 5,
             pod: 0,
             container: 3,
+            lead: 0,
         };
         assert!(early.key(LogOrder::Merged, 9) < late.key(LogOrder::Merged, 1));
         assert!(late.key(LogOrder::Grouped, 9) < early.key(LogOrder::Grouped, 1));
@@ -555,6 +599,49 @@ mod tests {
         assert_eq!(got, (from as u64..from as u64 + 8).collect::<Vec<_>>());
         assert_eq!(view.keys(5, 5).count(), 0);
         assert_eq!(view.keys(view.len() + 3, view.len() + 9).count(), 0);
+    }
+
+    #[test]
+    fn a_range_visits_only_the_blocks_it_covers() {
+        let mut index = OrderIndex::default();
+        let n = 6 * MAX_BLOCK as u64;
+        for i in 0..n {
+            index.insert(key(i, i));
+        }
+        let view = index.view(0);
+        assert!(view.blocks.len() >= 6);
+        let at = |ix: usize| view.starts.partition_point(|s| *s <= ix) - 1;
+        // A small range inside one block, and one across two, stop at the block holding `to`.
+        assert_eq!(view.block_span(10, 20), 0..1);
+        let edge = view.starts[1];
+        assert_eq!(view.block_span(edge - 2, edge + 2), 0..2);
+        assert_eq!(view.block_span(edge - 2, edge), 0..1);
+        assert_eq!(view.block_span(edge, edge + 1), 1..2);
+        assert_eq!(view.block_span(5, 5), 0..0);
+        assert_eq!(view.block_span(0, view.len() + 10), 0..view.blocks.len());
+        assert_eq!(view.block_span(view.len() + 1, view.len() + 9), 0..0);
+        let last = view.len() - 1;
+        assert_eq!(view.block_span(last, last + 1), at(last)..view.blocks.len());
+        assert_eq!(view.keys(edge - 2, edge + 2).count(), 4);
+    }
+
+    #[test]
+    fn a_continuation_stays_with_its_line_when_another_stream_has_the_same_time() {
+        let mut seq = Sequencer::default();
+        let a = Some(("pod-a", "app"));
+        let b = Some(("pod-b", "app"));
+        let places = [
+            seq.place(&line(a, "2026-01-01T00:00:10Z a start")),
+            seq.place(&line(b, "2026-01-01T00:00:10Z b start")),
+            seq.place(&line(a, "  at frame one")),
+            seq.place(&line(a, "  at frame two")),
+        ];
+        let mut ids: Vec<u64> = (0..4).collect();
+        ids.sort_by_key(|id| places[*id as usize].key(LogOrder::Merged, *id));
+        assert_eq!(ids, [0, 2, 3, 1]);
+        // A next line of the stream with its own time is not a continuation.
+        let next = seq.place(&line(a, "2026-01-01T00:00:10Z a next"));
+        assert!(places[3].key(LogOrder::Merged, 3) < next.key(LogOrder::Merged, 4));
     }
 
     fn apply(old: &[u64], edits: &[RowEdit], new: &[u64]) -> Vec<u64> {

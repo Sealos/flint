@@ -150,6 +150,12 @@ impl LogBuffer {
         }
     }
 
+    /// How many keys each display order holds, evicted ones not yet purged included.
+    #[cfg(test)]
+    pub(crate) fn indexed_keys(&self) -> (usize, usize) {
+        (self.merged.key_count(), self.grouped.key_count())
+    }
+
     /// Drops the keys of evicted lines from the display orders.
     fn purge_orders(&mut self) {
         self.purged_to = self.first;

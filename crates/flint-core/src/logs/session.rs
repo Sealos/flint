@@ -908,6 +908,26 @@ mod tests {
         assert!(!out.trimmed);
     }
 
+    // covers #992: lines the shared budget takes back leave the display orders with them, though
+    // no line is pushed after the trim to purge them.
+    #[test]
+    fn a_budget_trim_drops_the_evicted_keys_of_a_quiet_workload() {
+        let budget = LogBudget::new(1);
+        budget.register(1);
+        let mut out = output_with(0);
+        for n in 0..crate::logs::CHUNK_LINES * 2 + 5 {
+            let mut line = LogLine::parse(&format!("2026-01-01T00:00:00Z line {n}"), false);
+            line.source = Some(Arc::new(crate::logs::LineSource::new("pod", "app")));
+            out.append(line);
+        }
+        assert_eq!(out.buffer.indexed_keys().0, out.buffer.len());
+        budget.report(1, out.buffer.bytes(), out.buffer.trimmable_bytes(), false);
+        assert_eq!(out.trim_for(&budget, 1), Some(true));
+        let kept = out.buffer.len();
+        assert!(kept < crate::logs::CHUNK_LINES * 2 + 5);
+        assert_eq!(out.buffer.indexed_keys(), (kept, kept));
+    }
+
     // covers UP-42: a hidden tab gives its sealed blocks back, and says so.
     #[test]
     fn a_hidden_tab_gives_back_its_sealed_blocks() {
