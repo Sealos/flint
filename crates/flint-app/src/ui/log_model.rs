@@ -42,6 +42,11 @@ pub enum ListChange {
 /// Most steps a list takes at once before it starts over instead.
 const MAX_EDITS: usize = 512;
 
+/// Whether `edits` are too many steps for the list to take at once: it starts over instead.
+pub fn too_many_edits(edits: &[RowEdit]) -> bool {
+    edits.len() > MAX_EDITS
+}
+
 /// The change from lines `old` (`first_id..end_id`) to lines `new`. Ids never change, so
 /// two snapshots of one session overlap on the ids both hold.
 pub fn list_change(old: Range<LineId>, new: Range<LineId>) -> ListChange {
@@ -102,7 +107,7 @@ pub fn lines_change(old: &LogLines, new: &LogLines) -> ListChange {
             count: run.1,
         });
     }
-    if edits.len() > MAX_EDITS {
+    if too_many_edits(&edits) {
         return ListChange::Reset(new.len());
     }
     ListChange::Edits(edits)
@@ -1672,6 +1677,14 @@ mod tests {
 
     use super::*;
     use flint_core::LogSearch;
+
+    // A list takes a few steps at once, and starts over past MAX_EDITS of them.
+    #[test]
+    fn a_list_starts_over_past_the_most_steps() {
+        let steps = |n: usize| vec![RowEdit::Insert { at: 0, count: 1 }; n];
+        assert!(!too_many_edits(&steps(MAX_EDITS)));
+        assert!(too_many_edits(&steps(MAX_EDITS + 1)));
+    }
 
     /// Timestamps on or off, no source prefix.
     fn ts(timestamps: bool) -> LineFormat {

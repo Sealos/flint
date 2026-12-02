@@ -306,10 +306,11 @@ impl LogView {
         };
         if fits {
             let was_empty = self.row_count() == 0;
+            let anchor = self.scroll_anchor();
             if let Some(filter) = &mut self.filter {
                 filter.update(&self.snapshot.lines);
             }
-            self.apply_row_edits(was_empty);
+            self.apply_row_edits(was_empty, anchor);
             return;
         }
         // A new filter on its way replaces this one, caught up or not.
@@ -333,10 +334,10 @@ impl LogView {
                 view.catching_up = false;
                 let was_empty = view.row_count() == 0;
                 let before = view.row_keys();
+                let anchor = view.scroll_anchor();
                 view.install_filter(caught_up);
                 let edits = diff_rows(&before, &view.row_keys(), 0);
-                view.apply_edits(&edits);
-                view.after_row_edits(was_empty);
+                view.take_list_through(edits, was_empty, anchor);
                 cx.notify();
             });
         });
@@ -392,11 +393,24 @@ impl LogView {
     /// After the filter's rows took steps ([`LogFilter::take_edits`]) and the list followed:
     /// the first rows after a filter showed none go back to the place it held, unless the list
     /// follows the tail.
-    fn apply_row_edits(&mut self, was_empty: bool) {
+    fn apply_row_edits(&mut self, was_empty: bool, anchor: Option<LineId>) {
         let edits = self
             .filter
             .as_mut()
             .map_or_else(Vec::new, LogFilter::take_edits);
+        self.take_list_through(edits, was_empty, anchor);
+    }
+
+    /// Takes the list through `edits`, or starts it over on the rows when they are too many
+    /// steps for one frame, keeping the reader at `anchor` (the line at the top before the
+    /// rows changed).
+    fn take_list_through(&mut self, edits: Vec<RowEdit>, was_empty: bool, anchor: Option<LineId>) {
+        if crate::ui::log_model::too_many_edits(&edits) {
+            let rows = self.row_count();
+            self.list.reset(rows);
+            self.scroll_back_to(anchor);
+            return;
+        }
         self.apply_edits(&edits);
         self.after_row_edits(was_empty);
     }

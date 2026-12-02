@@ -678,6 +678,9 @@ impl LogView {
             return;
         }
         self.grouped = grouped;
+        // A range of lines in one order is other lines in the other: it would copy and save
+        // lines that were never selected.
+        self.end_selection();
         if self.is_filtered() {
             // The rows shown are in the old order until the filter found again lands, and so
             // are the lines they are looked up in: both change then, together.
