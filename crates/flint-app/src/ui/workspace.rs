@@ -5027,6 +5027,9 @@ mod disconnect;
 #[path = "workspace_external_secrets.rs"]
 mod external_secrets_entry;
 
+#[path = "workspace_es_refresh.rs"]
+mod es_refresh;
+
 #[path = "workspace_forwards.rs"]
 mod forwards;
 

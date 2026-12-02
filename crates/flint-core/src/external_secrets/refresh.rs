@@ -303,9 +303,9 @@ mod tests {
     use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
     use super::*;
-    use crate::protection::WriteRefusal;
     use crate::external_secrets::model::{ExternalSecret, StoreScope};
     use crate::external_secrets::read::KindRead;
+    use crate::protection::WriteRefusal;
 
     fn es(annotations: Value) -> Value {
         json!({"metadata": {"name": "api", "namespace": "shop", "uid": "u",
@@ -318,9 +318,18 @@ mod tests {
     fn a_refresh_always_sets_a_new_value() {
         let now = Timestamp::from_second(1_800_000_000).unwrap();
         assert_eq!(stamp(&es(json!({})), now), "1800000000");
-        assert_eq!(stamp(&es(json!({FORCE_SYNC: "1700000000"})), now), "1800000000");
-        assert_eq!(stamp(&es(json!({FORCE_SYNC: "1800000000"})), now), "1800000001");
-        assert_eq!(stamp(&es(json!({FORCE_SYNC: "1900000000"})), now), "1900000001");
+        assert_eq!(
+            stamp(&es(json!({FORCE_SYNC: "1700000000"})), now),
+            "1800000000"
+        );
+        assert_eq!(
+            stamp(&es(json!({FORCE_SYNC: "1800000000"})), now),
+            "1800000001"
+        );
+        assert_eq!(
+            stamp(&es(json!({FORCE_SYNC: "1900000000"})), now),
+            "1900000001"
+        );
         assert_eq!(stamp(&es(json!({FORCE_SYNC: "soon"})), now), "1800000000");
         assert_eq!(
             stamp(&es(json!({FORCE_SYNC: i64::MAX.to_string()})), now),

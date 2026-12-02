@@ -952,6 +952,13 @@ Deferred until cluster sets are scheduled (#199).
   one cluster.
 - **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
   cluster set.
+- A refresh sets the operator's `force-sync` annotation to the current Unix time, as its documentation does, and
+  nothing else. Each is dry-run by the server at review and bound to the connection the screen read the rows on: a
+  context that changed since refuses it before any request.
+- A store's refresh lists every target in one confirmation, with why any will not be refreshed, and names the
+  context, server and store. It runs one target at a time and says what became of each. A target that fails does not
+  stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
+  retried.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret

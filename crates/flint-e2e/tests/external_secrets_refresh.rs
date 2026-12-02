@@ -285,7 +285,11 @@ async fn up_131_a_store_refresh_reports_a_result_per_target() {
         [path("api"), path("web"), path("worker")],
         "one PATCH each, in order, never retried; the conflict is found before its PATCH"
     );
-    assert_eq!(annotations(&server, "cache")[FORCE_SYNC], "1", "not overwritten");
+    assert_eq!(
+        annotations(&server, "cache")[FORCE_SYNC],
+        "1",
+        "not overwritten"
+    );
     assert!(annotations(&server, "web").get(FORCE_SYNC).is_none());
     assert!(annotations(&server, "worker").get(FORCE_SYNC).is_some());
 }
@@ -310,7 +314,10 @@ async fn up_131_a_lock_after_the_review_stops_the_run() {
         cluster: CONTEXT.to_owned(),
     });
     assert_eq!(refresh().await.unwrap_err(), protected);
-    assert!(server.writes().is_empty(), "a protected cluster gets no dry run");
+    assert!(
+        server.writes().is_empty(),
+        "a protected cluster gets no dry run"
+    );
 
     core.handle.unlock(CONTEXT, &server.url());
     let review = refresh().await.unwrap();
@@ -373,7 +380,10 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
     assert!(
         matches!(
             results.as_slice(),
-            [(_, RefreshResult::Failed(WriteError::Refused(WriteRefusal::Moved { .. })))]
+            [(
+                _,
+                RefreshResult::Failed(WriteError::Refused(WriteRefusal::Moved { .. }))
+            )]
         ),
         "{results:?}"
     );
@@ -412,7 +422,9 @@ async fn up_131_a_refused_dry_run_is_listed_not_run() {
         "{refused:?}"
     );
     let results = core.handle.run_refresh(review).await;
-    assert_eq!(results, [(target("api"), RefreshResult::NotReviewed(refused))]);
+    assert_eq!(
+        results,
+        [(target("api"), RefreshResult::NotReviewed(refused))]
+    );
     assert!(annotations(&server, "api").get(FORCE_SYNC).is_none());
-
 }

@@ -49,7 +49,8 @@ use super::super::registry::{
     JumpToStart, LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs,
     OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs,
     OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
-    PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection,
+    PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
+    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
     RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
     SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
@@ -128,6 +129,8 @@ impl Workspace {
         })
         .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
         .bind::<OpenObject>(Self::open_object)
+        .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
+        .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
@@ -414,6 +417,14 @@ impl Workspace {
             .add::<OpenObject>(
                 |ws, _| ws.cluster.is_some(),
                 |ws, a, cx| ws.check_open_object(a, cx),
+            )
+            .add::<RefreshExternalSecret>(
+                |ws, _| ws.external_secrets.is_some(),
+                |ws, a, cx| ws.refresh_one_target(a, cx).map(drop),
+            )
+            .add::<RefreshExternalSecretsBehindStore>(
+                |ws, _| ws.external_secrets.is_some(),
+                |ws, a, cx| ws.refresh_store_targets(a, cx).map(drop),
             )
             .add::<OpenCrossClusterProblem>(
                 |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),

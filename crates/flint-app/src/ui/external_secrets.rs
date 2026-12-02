@@ -12,6 +12,10 @@
 //!
 //! Nothing here reads a Secret's values: the model holds only what core's inventory keeps
 //! (names, plain-identifier reasons, and whether a target Secret exists).
+//!
+//! A failing `ExternalSecret` can be refreshed, and so can everything failing or stale behind a
+//! store (UP-131): each row offers it while the screen reads, and the workspace reviews it on the
+//! screen's pin ([`ExternalSecretsView::refresh_pin`], `workspace_es_refresh`).
 
 // module-tests: external_secrets_tests.rs
 
@@ -22,9 +26,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use flint_core::ClusterId;
+use flint_core::external_secrets::refresh::{self, RefreshTarget};
 use flint_core::external_secrets::{
     Assessment, EsKind, EsoKinds, Failure, Finding, Inventory, KindCount, KindRead, ReadGap,
-    SecretPresence, SecretStore, StoreKey, targets_to_check,
+    SecretPresence, SecretStore, StoreKey, StoreScope, targets_to_check,
 };
 use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin};
 use flint_core::table::human_duration;
@@ -35,7 +40,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::registry::{self, OpenObject};
+use super::registry::{self, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore};
 
 /// How often the open screen reads the cluster again.
 pub const READ_EVERY: Duration = Duration::from_secs(30);
@@ -257,6 +262,8 @@ pub struct AttentionRow {
     /// Since it last synced, where it is known.
     pub last_synced: String,
     pub open: OpenObject,
+    /// For an `ExternalSecret`, while the screen reads: its Refresh.
+    pub refresh: Option<RefreshExternalSecret>,
 }
 
 impl AttentionRow {
@@ -287,6 +294,9 @@ pub struct StoreRow {
     /// `Ready`, `Not ready` or `Unknown`.
     pub ready: &'static str,
     pub open: OpenObject,
+    /// While the screen reads and something behind the store fails or is stale: how many, and
+    /// the refresh of them all.
+    pub refresh: Option<(usize, RefreshExternalSecretsBehindStore)>,
 }
 
 impl StoreRow {
@@ -359,13 +369,14 @@ impl ScreenModel {
             .filter_map(|kind| count_row(kind, loaded))
             .collect();
         let findings = &assessment.findings;
+        let refreshes = input.refused.is_none() && input.connected;
         model.attention = findings
             .iter()
             .take(MAX_ROWS)
-            .map(|finding| attention_row(finding, loaded, input))
+            .map(|finding| attention_row(finding, loaded, input, refreshes))
             .collect();
         model.attention_more = findings.len().saturating_sub(MAX_ROWS);
-        let mut stores = store_rows(loaded, input.scope);
+        let mut stores = store_rows(loaded, input.scope, refreshes);
         model.stores_more = stores.len().saturating_sub(MAX_ROWS);
         stores.truncate(MAX_ROWS);
         model.stores = stores;
@@ -506,7 +517,12 @@ fn row_id(prefix: &str, kind: EsKind, namespace: Option<&str>, name: &str) -> St
     )
 }
 
-fn attention_row(finding: &Finding, loaded: &Loaded, input: &Input) -> AttentionRow {
+fn attention_row(
+    finding: &Finding,
+    loaded: &Loaded,
+    input: &Input,
+    refreshes: bool,
+) -> AttentionRow {
     let subject = &finding.subject;
     let namespace = subject.namespace.as_deref();
     let mut message = finding
@@ -557,6 +573,14 @@ fn attention_row(finding: &Finding, loaded: &Loaded, input: &Input) -> Attention
         message,
         last_synced,
         open: open_object(subject.kind, namespace, &subject.name, input.scope),
+        refresh: namespace
+            .filter(|_| refreshes && subject.kind == EsKind::ExternalSecret)
+            .map(|namespace| RefreshExternalSecret {
+                namespace: namespace.to_owned(),
+                name: subject.name.clone(),
+                cluster: Some(input.scope.cluster.clone()),
+                server: input.scope.server.clone(),
+            }),
     }
 }
 
@@ -602,7 +626,7 @@ fn failure_message(failure: &Failure, now: Timestamp) -> String {
     }
 }
 
-fn store_rows(loaded: &Loaded, scope: &OpenScope) -> Vec<StoreRow> {
+fn store_rows(loaded: &Loaded, scope: &OpenScope, refreshes: bool) -> Vec<StoreRow> {
     let inventory = &loaded.inventory;
     let mut stores: Vec<&SecretStore> = inventory
         .secret_stores
@@ -632,9 +656,41 @@ fn store_rows(loaded: &Loaded, scope: &OpenScope) -> Vec<StoreRow> {
                     flint_core::external_secrets::Readiness::Unknown => "Unknown",
                 },
                 open: open_object(kind, namespace, &store.key.name, scope),
+                refresh: refreshes
+                    .then(|| refresh::behind_store(inventory, &loaded.assessment, &store.key).len())
+                    .filter(|count| *count > 0)
+                    .map(|count| (count, refresh_behind(&store.key, scope))),
             }
         })
         .collect()
+}
+
+/// The refresh of everything failing behind the store `key`, on the screen's cluster.
+fn refresh_behind(key: &StoreKey, scope: &OpenScope) -> RefreshExternalSecretsBehindStore {
+    RefreshExternalSecretsBehindStore {
+        kind: key.kind().kind().to_owned(),
+        namespace: key.namespace().map(str::to_owned),
+        name: key.name.clone(),
+        cluster: Some(scope.cluster.clone()),
+        server: scope.server.clone(),
+    }
+}
+
+/// The store a refresh names, as the screen keys it.
+pub(in crate::ui) fn store_key(
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+) -> Option<StoreKey> {
+    let scope = match (kind, namespace) {
+        ("SecretStore", Some(namespace)) => StoreScope::Namespaced(namespace.to_owned()),
+        ("ClusterSecretStore", None) => StoreScope::Cluster,
+        _ => return None,
+    };
+    Some(StoreKey {
+        scope,
+        name: name.to_owned(),
+    })
 }
 
 /// How many `ExternalSecret`s read through `key`; `None` when they could not be listed.
@@ -731,6 +787,9 @@ pub struct ExternalSecretsView {
     /// `None` reads nothing (tests hand it what was read: [`Self::apply`]).
     reads: Option<Rc<dyn Reads>>,
     scope: OpenScope,
+    /// What every read is pinned to, and a refresh from the screen reviewed on. `None` reads
+    /// nothing and refreshes nothing.
+    pin: Option<ReadPin>,
     kinds: EsoKinds,
     loaded: Option<Loaded>,
     read_error: Option<String>,
@@ -763,9 +822,11 @@ impl ExternalSecretsView {
         let reads = Rc::new(CoreReads {
             core,
             cluster: cluster.clone(),
-            pin,
+            pin: pin.clone(),
         });
-        Self::with_reads(Some(reads), cluster, server, kinds, connected, cx)
+        let mut view = Self::with_reads(Some(reads), cluster, server, kinds, connected, cx);
+        view.pin = Some(pin);
+        view
     }
 
     /// A screen reading through `reads`, or reading nothing.
@@ -780,6 +841,7 @@ impl ExternalSecretsView {
         let mut view = ExternalSecretsView {
             reads,
             scope: OpenScope { cluster, server },
+            pin: None,
             kinds,
             loaded: None,
             read_error: None,
@@ -979,6 +1041,53 @@ impl ExternalSecretsView {
         self.kinds = kinds;
     }
 
+    /// The cluster, and the pin a refresh from the screen is reviewed on, while the screen reads
+    /// on it: none once the pin was refused or the cluster disconnected.
+    pub(in crate::ui) fn refresh_pin(&self) -> Option<(&OpenScope, &ReadPin)> {
+        if self.refused.is_some() || !self.connected {
+            return None;
+        }
+        Some((&self.scope, self.pin.as_ref()?))
+    }
+
+    /// The `ExternalSecret` `namespace`/`name` the screen lists as needing attention, as read.
+    pub(in crate::ui) fn failing_external_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<RefreshTarget> {
+        let loaded = self.loaded.as_ref()?;
+        loaded
+            .assessment
+            .findings
+            .iter()
+            .map(|finding| &finding.subject)
+            .find(|subject| {
+                subject.kind == EsKind::ExternalSecret
+                    && subject.namespace.as_deref() == Some(namespace)
+                    && subject.name == name
+            })
+            .map(|subject| RefreshTarget {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                uid: subject.uid.clone(),
+            })
+    }
+
+    /// What a refresh of everything behind `store` covers, as last read.
+    pub(in crate::ui) fn behind_store(&self, store: &StoreKey) -> Vec<RefreshTarget> {
+        self.loaded.as_ref().map_or_else(Vec::new, |loaded| {
+            refresh::behind_store(&loaded.inventory, &loaded.assessment, store)
+        })
+    }
+
+    /// Reads again now, as a refresh has just run, if the screen reads.
+    pub(in crate::ui) fn read_again(&mut self, cx: &mut Context<Self>) {
+        if self.reading() {
+            self.restart(cx);
+        }
+    }
+
     pub fn model_at(&self, now: Timestamp) -> ScreenModel {
         ScreenModel::build(&Input {
             loaded: self.loaded.as_ref(),
@@ -1097,6 +1206,35 @@ fn counts_section(counts: &[CountRow], theme: &Theme) -> impl IntoElement {
         }))
 }
 
+/// The width of the column of Refresh buttons, at the end of each table.
+const REFRESH_WIDTH: f32 = 96.;
+
+/// `row` with its Refresh button, or the room for one, after it.
+fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(div().flex_1().min_w_0().child(row))
+        .child(div().flex_none().w(px(REFRESH_WIDTH)).children(refresh))
+}
+
+/// A row's Refresh button: `label` drawn, `description` read out.
+fn refresh_button(
+    id: String,
+    label: String,
+    description: String,
+    action: impl Action + Clone,
+) -> AnyElement {
+    Button::new(SharedString::from(id))
+        .label(label)
+        .accessibility_label(description)
+        .ghost()
+        .xsmall()
+        .on_click(registry::on_click(action))
+        .into_any_element()
+}
+
 const ATTENTION_COLUMNS: [Column; 6] = [
     column("Kind", Some(150.), 0.),
     column("Name", None, 40.),
@@ -1120,7 +1258,7 @@ fn attention_section(model: &ScreenModel, theme: &Theme) -> impl IntoElement {
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(heading(&ATTENTION_COLUMNS, theme))
+            .child(with_refresh(heading(&ATTENTION_COLUMNS, theme), None))
             .children(
                 model
                     .attention
@@ -1140,6 +1278,22 @@ fn attention_section(model: &ScreenModel, theme: &Theme) -> impl IntoElement {
 }
 
 fn attention_row_view(row: &AttentionRow, theme: &Theme) -> impl IntoElement {
+    let refresh = row.refresh.clone().map(|action| {
+        refresh_button(
+            format!("{}/refresh", row.id),
+            "Refresh…".to_owned(),
+            format!(
+                "Refresh ExternalSecret {} in {}…",
+                row.name,
+                row.namespace.as_deref().unwrap_or_default()
+            ),
+            action,
+        )
+    });
+    with_refresh(attention_row_button(row, theme), refresh)
+}
+
+fn attention_row_button(row: &AttentionRow, theme: &Theme) -> impl IntoElement {
     let [kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
     Button::new(SharedString::from(row.id.clone()))
         .accessibility_label(format!("Open {}", row.description()))
@@ -1189,7 +1343,7 @@ fn stores_section(model: &ScreenModel, theme: &Theme) -> impl IntoElement {
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(heading(&STORE_COLUMNS, theme))
+            .child(with_refresh(heading(&STORE_COLUMNS, theme), None))
             .children(model.stores.iter().map(|row| store_row_view(row, theme)))
             .when(model.stores_more > 0, |el| {
                 el.child(note(
@@ -1204,6 +1358,22 @@ fn stores_section(model: &ScreenModel, theme: &Theme) -> impl IntoElement {
 }
 
 fn store_row_view(row: &StoreRow, theme: &Theme) -> impl IntoElement {
+    let refresh = row.refresh.clone().map(|(count, action)| {
+        refresh_button(
+            format!("{}/refresh", row.id),
+            format!("Refresh {count}…"),
+            format!(
+                "Refresh the {count} failing or stale ExternalSecrets behind {} {}…",
+                row.kind.kind(),
+                row.name
+            ),
+            action,
+        )
+    });
+    with_refresh(store_row_button(row, theme), refresh)
+}
+
+fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement {
     let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
     Button::new(SharedString::from(row.id.clone()))
         .accessibility_label(format!("Open {}", row.description()))

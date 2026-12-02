@@ -56,4 +56,3 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
-
