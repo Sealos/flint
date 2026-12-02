@@ -34,6 +34,7 @@ pub mod handle;
 pub mod helm;
 pub mod karpenter_protect;
 pub mod keep_watching;
+mod kind_use;
 pub mod kubeconfig;
 mod logging;
 pub mod logs;
@@ -83,6 +84,7 @@ pub use handle::{
     PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
     Subscription, WatchTiming,
 };
+pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
     FilterSpec, Freshness, LineFormat, LineId, LineKey, LineSelection, LineSource, LogFilter,
     LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince, LogSnapshot, LogState,
@@ -107,3 +109,4 @@ pub use thresholds::{
     ThresholdSettings, Thresholds,
 };
 pub use view::{SortBy, ViewQuery};
+pub use watch::left_out_of_all_mode;

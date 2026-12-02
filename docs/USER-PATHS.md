@@ -522,7 +522,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ---
 
 ### UP-56 See only the kinds in use
-- **Status:** planned (#194, After 1.0), not built yet.
+- **Status:** built (#194).
 - **Given** watch mode All, and a cluster where Replication Controllers, most of the Network section and two CRD groups
   have no objects.
 - **When** I connect, wait for the lists to load, and look at the resource tree.
@@ -533,10 +533,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   under "N more" with the dimmed "cannot be listed" text and red dot, and hovering says why. No counts appear next to
   names. Cmd-P still finds every hidden kind, and opening one keeps it visible until I navigate away. The expanded
   rows are remembered per cluster.
-- Tests: unit (in-use state, folding), ui, e2e (fake API server).
+- Tests: unit (`kind_use`, `nav_fold`), ui (`nav_tests`), e2e (`kinds_in_use`, fake API server).
 
 ### UP-57 The tree follows the cluster without jumping
-- **Status:** planned (#194, After 1.0), not built yet.
+- **Status:** built (#194).
 - **When** I connect and the lists are still loading, then create the first Job in a cluster that had none, and later
   delete the last Gadget while the tree is open.
 - **Then** while a kind's first list is loading or failing (other than forbidden), it stays shown; it folds at most
@@ -544,7 +544,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Gadgets stays where it is until I connect again or switch back to the cluster. A kind I may list only in some
   namespaces is in use when the namespaces my filter names have an object of it. In a cluster set, a kind shows when
   any member has an object. With watch mode On view, the full tree shows as before, and no extra requests are made.
-- Tests: unit, ui, e2e (fake API server: slow first lists, reconnects, request log).
+- Tests: unit (`kind_use`, hub and engine counts), ui (`nav_tests`), e2e (`kinds_in_use`, fake API server: slow
+  first lists, reconnects, request log).
 
 ### UP-58 Read workload health at a glance
 - **Status:** built (#196).

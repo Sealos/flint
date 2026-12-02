@@ -580,6 +580,9 @@ pub struct NavState {
     /// How far the list is scrolled, in points (0 at the top).
     pub scroll_offset: f32,
     pub sections: Vec<NavSectionState>,
+    /// API groups under the empty groups row.
+    pub empty_groups: usize,
+    pub empty_groups_expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -587,6 +590,9 @@ pub struct NavSectionState {
     pub title: String,
     pub collapsed: bool,
     pub count: usize,
+    /// Kinds under the section's more row.
+    pub more: usize,
+    pub more_expanded: bool,
     /// The navigation's keyboard cursor is on its header (shown with the focus ring while the
     /// navigation has focus).
     pub cursor: bool,

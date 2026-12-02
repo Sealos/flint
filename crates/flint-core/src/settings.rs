@@ -18,6 +18,8 @@ use crate::thresholds::{self, ThresholdMetric, ThresholdSettings, Thresholds};
 
 pub const SETTINGS_FILE: &str = "settings.toml";
 pub const STATE_FILE: &str = "state.toml";
+/// The expansion key for the navigation row holding empty API groups.
+pub const EMPTY_GROUPS_KEY: &str = "#empty-groups";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -904,6 +906,10 @@ pub struct State {
     /// The kind last open per cluster (context name), as a kind id (`pods`,
     /// `deployments.apps`). Reopened when the cluster is selected again, after a restart too.
     pub last_views: BTreeMap<String, String>,
+    /// Expanded navigation rows per cluster (context name), by section title or
+    /// [`EMPTY_GROUPS_KEY`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nav_more: BTreeMap<String, BTreeSet<String>>,
     /// Pane sizes the user dragged, in points. Missing means the default.
     pub panes: PaneWidths,
     /// The sort chosen per cluster (context name) and kind id, by column key

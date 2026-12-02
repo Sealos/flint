@@ -1303,8 +1303,9 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
 - `state.toml`: window layout (the widths of the cluster column, navigation and detail pane, and the dock's height,
   which the user drags), cluster order and pins in the sidebar, the last view open in each cluster, and the namespace
   filter of each cluster, and each list's sort per cluster and kind (`[list_sorts.<cluster>]`, the column's key and
-  direction; a column that is gone falls back to the kind's default order). Planned: per cluster, the expanded "… N
-  more" rows of the tree and the old-revisions toggle.
+  direction). A column that is gone falls back to the kind's default order. The expanded "… N more" rows are saved
+  per cluster in `[nav_more]`, keyed by context name, with section titles and `#empty-groups` for the empty groups
+  row. The old-revisions toggle is planned.
 - `agent-activity.jsonl` and `agent-activity.1.jsonl`: the agent activity log, written by `flint mcp` and rotated at
   1 MiB ([MCP server](#mcp-server)).
 - `flint.log`: process diagnostics from the app and MCP, in `~/Library/Logs/Flint/` on macOS and
