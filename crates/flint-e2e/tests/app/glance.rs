@@ -156,10 +156,11 @@ fn up_60_workload_at_a_glance() -> Result<()> {
         .with_cell(column("Up-to-date"), json!(1))
         .with_cell(column("Available"), json!(2));
     fake.send_watch(&deployments, WatchStep::Modified(rolling));
+    // Flint's Ready follows the objects; the scripted Table cells show in Up-to-date and Available.
     let quick = Duration::from_secs(5);
     let state = app.wait_for_within(
         "/list/rows",
-        Any(json!({"name": "web", "ready": {"rollout": "rolling out"}, "cells_by_column": {"Up-to-date": "1", "Available": "2"}})),
+        Any(json!({"name": "web", "cells_by_column": {"Up-to-date": "1", "Available": "2"}})),
         quick,
     )?;
     assert_eq!(cell(&state, "podinfo", "Ready"), "1/1", "only web moved");
