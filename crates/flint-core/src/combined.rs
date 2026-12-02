@@ -16,7 +16,6 @@
 // module-tests: combined_tests.rs
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -28,7 +27,7 @@ use crate::replicas::ReplicaFacts;
 use crate::settings::ClusterTag;
 use crate::store::{KindSnapshot, SyncState};
 use crate::table::{Cell, Column, ColumnRole, ColumnType, Row};
-use crate::view::{ViewQuery, natural_cmp};
+use crate::view::{SortKey, ViewQuery, natural_cmp};
 
 /// The index of the Cluster column in [`CombinedList::columns`].
 pub const CLUSTER_COLUMN: usize = 0;
@@ -647,7 +646,7 @@ impl CombinedList {
         &self.members[at.member()].snapshot.rows[at.row as usize]
     }
 
-    /// The ordering of [`crate::view::compare_cells`], except that integers stay exact.
+    /// The ordering of [`crate::view::compare_cells`].
     fn sort_key(&self, at: RowRef, column: usize, now: i64) -> SortKey<'_> {
         if column == CLUSTER_COLUMN {
             return SortKey::Int(i64::from(at.member));
@@ -655,25 +654,7 @@ impl CombinedList {
         let Slot::Shown(index) = self.members[at.member()].slots[column] else {
             return SortKey::Empty;
         };
-        let row = self.row_at(at);
-        match row.cells.get(index as usize) {
-            None | Some(Cell::Null) => SortKey::Empty,
-            Some(Cell::Name) => SortKey::Text(&row.name),
-            Some(Cell::Namespace) => row
-                .namespace
-                .as_deref()
-                .map_or(SortKey::Empty, SortKey::Text),
-            Some(Cell::Age) => row.created.map_or(SortKey::Empty, |created| {
-                SortKey::Int(now.saturating_sub(created))
-            }),
-            Some(Cell::Time(t)) => SortKey::Int(now.saturating_sub(*t)),
-            Some(Cell::Int(i)) => SortKey::Int(*i),
-            Some(Cell::Replicas(facts)) => SortKey::Replicas(facts),
-            Some(Cell::Float(f)) => SortKey::Float(*f),
-            Some(Cell::Bool(b)) => SortKey::Int(i64::from(*b)),
-            Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
-            Some(Cell::Text(s)) => SortKey::Text(s),
-        }
+        SortKey::of_cell(self.row_at(at), index as usize, now)
     }
 }
 
@@ -681,67 +662,6 @@ impl CombinedList {
 struct ResolvedSort {
     column: usize,
     descending: bool,
-}
-
-enum SortKey<'a> {
-    Empty,
-    Int(i64),
-    Float(f64),
-    Replicas(&'a ReplicaFacts),
-    Text(&'a str),
-}
-
-impl SortKey<'_> {
-    fn compare(&self, other: &Self, descending: bool) -> Ordering {
-        let ord = match (self, other) {
-            (SortKey::Empty, SortKey::Empty) => return Ordering::Equal,
-            (SortKey::Empty, _) => return Ordering::Greater,
-            (_, SortKey::Empty) => return Ordering::Less,
-            (SortKey::Int(x), SortKey::Int(y)) => x.cmp(y),
-            (SortKey::Float(x), SortKey::Float(y)) => x.total_cmp(y),
-            (SortKey::Int(x), SortKey::Float(y)) => compare_int_float(*x, *y),
-            (SortKey::Float(x), SortKey::Int(y)) => compare_int_float(*y, *x).reverse(),
-            (SortKey::Replicas(x), SortKey::Replicas(y)) => x.sort_cmp(y),
-            (SortKey::Replicas(_), SortKey::Int(_) | SortKey::Float(_)) => Ordering::Less,
-            (SortKey::Int(_) | SortKey::Float(_), SortKey::Replicas(_)) => Ordering::Greater,
-            (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
-            (SortKey::Text(_), _) => Ordering::Greater,
-            (_, SortKey::Text(_)) => Ordering::Less,
-        };
-        if descending { ord.reverse() } else { ord }
-    }
-}
-
-/// Compares exactly, with no rounding of `int`. Agrees with [`f64::total_cmp`] so that sorting
-/// sees one total order: a negative NaN is below every integer, a positive NaN above, and `-0.0`
-/// just below the integer 0.
-fn compare_int_float(int: i64, float: f64) -> Ordering {
-    /// 2^63, the first float above every `i64`.
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
-    if float.is_nan() {
-        return if float.is_sign_negative() {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if float >= LIMIT {
-        return Ordering::Less;
-    }
-    if float < -LIMIT {
-        return Ordering::Greater;
-    }
-    let whole = float.trunc();
-    int.cmp(&(whole as i64)).then_with(|| {
-        let fraction = float - whole;
-        if fraction > 0.0 {
-            Ordering::Less
-        } else if fraction < 0.0 || (float == 0.0 && float.is_sign_negative()) {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    })
 }
 
 /// Each column's key, numbering repeats of one key within the member.

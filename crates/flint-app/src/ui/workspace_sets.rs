@@ -37,6 +37,7 @@ use gpui_kit::*;
 use super::super::confirm::{self, DialogText};
 use super::super::dashboard::set::{OpenSetMember, OpenSetProblem, SetDashboardView};
 use super::super::detail::{DetailEvent, DetailTab, DetailView, ObjectRef};
+use super::super::external_secrets_set::ExternalSecretsSetView;
 use super::super::focus::release_unfocused_input;
 use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
@@ -126,6 +127,8 @@ pub(super) struct RunningSet {
     pub(super) list: Entity<CombinedResourceList>,
     /// The set's dashboard, shown in place of the list while open.
     dashboard: Option<Entity<SetDashboardView>>,
+    /// The set's External Secrets screen, shown in place of the list while open.
+    external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
     reports: Vec<MemberReport>,
     building: bool,
@@ -137,6 +140,12 @@ pub(super) struct RunningSet {
 }
 
 impl RunningSet {
+    /// Whether a screen of the set (its dashboard or External Secrets) is shown in place of the
+    /// combined list, which is kept behind it.
+    fn covers_list(&self) -> bool {
+        self.dashboard.is_some() || self.external_secrets.is_some()
+    }
+
     /// The members still on the server they were admitted on.
     pub(super) fn current_members(&self) -> impl Iterator<Item = &AdmittedMember> {
         self.members
@@ -356,12 +365,7 @@ impl Workspace {
     pub(super) fn set_guards(guards: Guards<Self>) -> Guards<Self> {
         // The combined list kept behind the dashboard takes no keys.
         fn list_open(ws: &Workspace, _: &App) -> bool {
-            ws.list.is_some()
-                || ws
-                    .sets
-                    .running
-                    .as_ref()
-                    .is_some_and(|r| r.dashboard.is_none())
+            ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
             ws.set_dashboard().is_some()
@@ -396,9 +400,15 @@ impl Workspace {
                     .filter(|_| !ws.set_detail_alone())
                     .is_some_and(|run| run.list.read(cx).can_show_row_menu())
         }
+        fn list_covered(ws: &Workspace, _: &App) -> bool {
+            ws.sets
+                .running
+                .as_ref()
+                .is_some_and(RunningSet::covers_list)
+        }
         guards
             .when::<OpenClusterSetDashboard>(|ws, _| ws.sets.is_open())
-            .when::<ShowClusterSetList>(dashboard_open)
+            .when::<ShowClusterSetList>(list_covered)
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
             .when::<FocusFilter>(list_open)
@@ -1162,6 +1172,7 @@ impl Workspace {
             kind_label: shown_kind,
             list,
             dashboard: None,
+            external_secrets: None,
             snapshots,
             reports: Vec::new(),
             building: false,
@@ -1520,6 +1531,7 @@ impl Workspace {
         }
         self.sweep_set_members(cx);
         self.refresh_set_dashboard(cx);
+        self.refresh_set_external_secrets(cx);
         let Some(detail) = &self.detail else {
             return;
         };
@@ -1733,6 +1745,10 @@ impl Workspace {
             if run.dashboard.is_some() {
                 self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
             }
+            if run.external_secrets.is_some() {
+                self.nav
+                    .update(cx, |nav, cx| nav.set_external_secrets_open(false, cx));
+            }
             // Through the same queue as admissions, so it can't overtake a later one.
             drop(self.model.read(cx).core().admit_running_set(Vec::new()));
         }
@@ -1763,6 +1779,11 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .children(run.dashboard.clone())
+                .into_any_element(),
+            _ if run.external_secrets.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .children(run.external_secrets.clone())
                 .into_any_element(),
             Some(detail) if self.narrow => div()
                 .flex_1()
@@ -1805,6 +1826,8 @@ impl Workspace {
                     &run.label,
                     if run.dashboard.is_some() {
                         "Overview"
+                    } else if run.external_secrets.is_some() {
+                        "External Secrets"
                     } else {
                         &run.kind_label
                     },
@@ -1877,7 +1900,7 @@ impl Workspace {
     pub(super) fn set_empty_state(&self, run: &RunningSet, cx: &App) -> Option<Vec<MemberLine>> {
         // An open row (an unapplied edit stays on show) or rows a surviving watch still supplies
         // keep the list: the block only stands in for a list with nothing to show.
-        if run.dashboard.is_some() || self.detail.is_some() {
+        if run.covers_list() || self.detail.is_some() {
             return None;
         }
         let names = self.cluster_names(cx);
@@ -1994,6 +2017,9 @@ impl Workspace {
                 dashboard: self
                     .set_dashboard()
                     .map(|view| view.read(cx).model.view_state()),
+                external_secrets: self
+                    .set_external_secrets()
+                    .map(|view| view.read(cx).view_state(cx)),
             }
         });
         ClusterSetsState {
@@ -2054,7 +2080,7 @@ impl Workspace {
                         .on_click(registry::on_click(SaveClusterSet { name: typed })),
                 )
             })
-            .child(if run.dashboard.is_some() {
+            .child(if run.covers_list() {
                 Button::new("show-set-list")
                     .xsmall()
                     .ghost()
@@ -2225,6 +2251,8 @@ impl Workspace {
 
 #[path = "workspace_set_dashboard.rs"]
 mod dashboard;
+#[path = "workspace_set_external_secrets.rs"]
+mod external_secrets;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
 

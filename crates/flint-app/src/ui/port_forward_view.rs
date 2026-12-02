@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flint_core::handle::AdmittedMember;
 use flint_core::port_forward::{
     DeclaredPort, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
-    browser_url,
+    browser_url, is_http_port,
 };
 use flint_core::{ClusterId, CoreHandle};
 use gpui_kit::base::TestSupportExt as _;
@@ -134,6 +134,16 @@ impl Row {
             declared.and_then(|p| p.name.as_deref()),
             declared.and_then(|p| p.app_protocol.as_deref()),
         ))
+    }
+
+    /// Whether the port says it speaks HTTP, and so shows the Open in Browser button.
+    fn is_http(&self) -> bool {
+        // A port the target does not declare (or whose details were not loaded yet) cannot be
+        // told apart, so it keeps the button.
+        let Some(declared) = self.declared.as_ref() else {
+            return true;
+        };
+        is_http_port(declared.name.as_deref(), declared.app_protocol.as_deref())
     }
 
     /// Target, ports and state, as one line for the row's accessible name.
@@ -557,6 +567,28 @@ impl PortForwardsView {
         self.rows.iter().find(|r| r.id == id)?.url()
     }
 
+    /// Whether forward `id` shows the Open in Browser button in its row.
+    #[cfg(test)]
+    pub fn shows_open_button(&self, id: u64) -> bool {
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.url().is_some() && r.is_http())
+    }
+
+    /// Takes `forward` as a row for `declared`, as Start would; its id.
+    #[cfg(test)]
+    pub fn adopt_declared_for_tests(
+        &mut self,
+        forward: PortForward,
+        declared: DeclaredPort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.add_row(forward, Some(declared), window, cx);
+        self.rows.last().expect("just added").id
+    }
+
     /// Each row's line, as the window's state reports it.
     #[cfg(any(test, feature = "automation"))]
     pub fn row_labels(&self) -> Vec<String> {
@@ -687,7 +719,7 @@ impl PortForwardsView {
                     })
                     .child(state_text(&row.shown)),
             )
-            .when(row.url().is_some(), |el| {
+            .when(row.url().is_some() && row.is_http(), |el| {
                 el.child(
                     Button::new(("forward-open", id))
                         .ghost()
