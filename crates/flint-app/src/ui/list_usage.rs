@@ -35,6 +35,13 @@ const USAGE_CHARS: usize = 9;
 /// Room, in characters, for the bar before the value.
 pub(in crate::ui) const BAR_CHARS: usize = 7;
 
+/// Room, in characters, kept before every value for the Over marker, so that it never moves the
+/// bar.
+pub(in crate::ui) const MARKER_CHARS: usize = 1;
+
+/// What a usage column with bars takes beyond its widest value: the bar, and the marker's room.
+pub(in crate::ui) const BAR_ROOM_CHARS: usize = BAR_CHARS + MARKER_CHARS;
+
 const MIB: u64 = 1024 * 1024;
 
 /// CPU in the list cells, as `kubectl top` prints it, with any non-zero use at least `1m`.
@@ -559,7 +566,7 @@ pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usa
     widths.resize(columns.len(), 0);
     for (width, column) in widths.iter_mut().zip(columns) {
         if is_usage(column.role) {
-            *width = usage.chars(column.role) + BAR_CHARS;
+            *width = usage.chars(column.role) + BAR_ROOM_CHARS;
         }
     }
 }
@@ -697,8 +704,14 @@ impl ListUsage {
         char_width: f32,
         padding: f32,
     ) -> bool {
-        let full = (self.values.chars(role) + BAR_CHARS) as f32 * char_width + padding;
+        let full = (self.values.chars(role) + BAR_ROOM_CHARS) as f32 * char_width + padding;
         width + 0.5 >= full
+    }
+
+    /// The width, in characters, of the slot a usage column's values are right-aligned in: its
+    /// widest value and the marker's room. The bar sits directly before it.
+    pub(in crate::ui) fn slot_chars(&self, role: ColumnRole) -> usize {
+        self.values.chars(role) + MARKER_CHARS
     }
 
     /// What hovering a usage column's cell says for the row at `row` of the snapshot drawn.
@@ -1521,7 +1534,11 @@ mod tests {
         fit_widths(&mut widths, &columns, &UsageValues::default());
         assert_eq!(
             widths,
-            [20, USAGE_CHARS + BAR_CHARS, USAGE_CHARS + BAR_CHARS]
+            [
+                20,
+                USAGE_CHARS + BAR_ROOM_CHARS,
+                USAGE_CHARS + BAR_ROOM_CHARS
+            ]
         );
 
         let huge = Usage {
@@ -1535,8 +1552,8 @@ mod tests {
             widths,
             [
                 20,
-                USAGE_CHARS + BAR_CHARS,
-                "5368709120Mi".len() + BAR_CHARS
+                USAGE_CHARS + BAR_ROOM_CHARS,
+                "5368709120Mi".len() + BAR_ROOM_CHARS
             ]
         );
     }
