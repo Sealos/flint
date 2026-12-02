@@ -306,9 +306,7 @@ async fn screen(cx: &mut TestAppContext, t: &TestWorkspace) -> (String, Option<S
         .workspace
         .read_with(cx, |ws, _| ws.external_secrets_view())
         .expect("the screen");
-    view.update(cx, |view, cx| {
-        view.apply(Ok(inventory()), now(), cx)
-    });
+    view.update(cx, |view, cx| view.apply(Ok(inventory()), now(), cx));
     view.read_with(cx, |view, _| {
         let (scope, _, _) = view.refresh_pin().expect("the screen reads");
         (scope.cluster.clone(), scope.server.clone())
