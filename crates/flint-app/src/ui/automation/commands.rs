@@ -800,7 +800,7 @@ mod tests {
             cx,
             &target,
             json!({"id": 2, "cmd": "dispatch_action", "args": {
-                "name": "workspace::ExposeToAi", "args": {"cluster": "kind-alpha"},
+                "name": "workspace::RenameCluster", "args": {"cluster": "kind-alpha"},
             }}),
         )
         .await;

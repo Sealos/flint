@@ -249,7 +249,7 @@ impl std::ops::AddAssign for LiveSessions {
 }
 
 /// The cluster a tab's session runs on: the kubeconfig context and the API server it pointed at
-/// when the tab opened. Like an AI exposure (ADR-0009) and a trusted cluster (ADR-0015), a tab is
+/// when the tab opened. Like a trusted cluster (ADR-0015), a tab is
 /// pinned to both, so a context re-pointed at another server is another cluster: opening the
 /// same pod there opens a new tab instead of showing the old server's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -259,7 +259,7 @@ pub struct TabCluster {
     pub server: Option<String>,
     /// The context's confirmed definition when the tab opened, as far as its session depends on
     /// it: [`ClusterSummary::definition`] for a shell, [`ClusterSummary::endpoint`] for logs, and
-    /// `0` for agent activity, which reads a file. A context moved and put back is another
+    /// `0` for a tab that depends on neither, such as a comparison. A context moved and put back is another
     /// definition at the same server, so the tab is not reused for it; an edit that keeps the
     /// server keeps the definition.
     ///

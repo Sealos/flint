@@ -1,5 +1,4 @@
-//! Process startup shared by the app and `flint mcp`: config directory, settings, `PATH`, and the
-//! kubeconfig file list.
+//! Process startup: config directory, settings, `PATH`, and the kubeconfig file list.
 
 use std::path::PathBuf;
 
@@ -61,7 +60,7 @@ impl Bootstrap {
 }
 
 /// Sends diagnostics to stderr and Flint events to a rotating file, filtered by [`log_filter`]
-/// from `FLINT_LOG` and `RUST_LOG`. Stdout is reserved for the MCP protocol. Call it once,
+/// from `FLINT_LOG` and `RUST_LOG`. Nothing is written to stdout. Call it once,
 /// after [`bootstrap`], and call [`flush_logs`] before the process exits.
 /// `verbose` (`--verbose`) raises stderr's default from warnings to info. The file always
 /// defaults to info: a launch from Finder or the Dock can't pass a flag, and the file is what a

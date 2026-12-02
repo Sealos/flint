@@ -61,7 +61,7 @@ async fn save(manager: &mut ClusterManager, id: &str, on: bool) {
     sync(manager);
 }
 
-/// What `flint mcp` and the next launch read: the settings file.
+/// What the next launch reads: the settings file.
 fn on_disk(dir: &Path) -> Settings {
     crate::settings::load_settings(dir).expect("readable settings")
 }
@@ -82,7 +82,7 @@ async fn on_for_the_session_wins_over_the_saved_choice_and_is_never_written() {
     assert!(manager.settings.watched_cluster("other").is_none());
     assert!(
         on_disk(config.path()).watched_clusters.is_empty(),
-        "flint mcp sees only the saved choice"
+        "the next launch sees only the saved choice"
     );
 
     session(&mut manager, "other", SessionKeepWatching::UseSaved);

@@ -39,14 +39,6 @@ pub enum SettingsError {
     /// The file parses but says something Flint will not guess at.
     #[error("invalid {path}: {reason}")]
     Invalid { path: PathBuf, reason: String },
-    /// A scope change for a cluster that is no longer exposed at that server.
-    #[error("\"{context}\" is no longer exposed to AI agents at that server")]
-    NotExposed { context: String },
-    /// A scope change made from a scope that has changed on disk since.
-    #[error(
-        "the AI scope of \"{context}\" changed while it was being edited; open Edit AI Scope again"
-    )]
-    ScopeChanged { context: String },
     /// Turning local cluster protection off, confirmed over settings the file no longer holds
     /// (or with no confirmation at all).
     #[error("{PROTECTION_CONFIRMATION_STALE}")]
@@ -102,8 +94,8 @@ pub enum Keymap {
 
 /// A cluster as the user chose it: the context name and the API server URL it pointed to when
 /// the user chose it. Both must match for the choice to hold, so a context that is re-pointed,
-/// or has the same name in another `KUBECONFIG`, is not covered by it. AI exposure (ADR-0009),
-/// trust and session unlocks (ADR-0015) all pin a cluster this way.
+/// or has the same name in another `KUBECONFIG`, is not covered by it. Trust and session unlocks
+/// (ADR-0015) pin a cluster this way.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClusterPin {
     pub context: String,
@@ -125,7 +117,7 @@ impl ClusterPin {
 }
 
 /// A cluster's colour tag (ADR-0014), from a fixed palette the theme gives a colour in light and
-/// dark. Cosmetic: nothing that decides protection, trust, AI exposure or a write reads it.
+/// dark. Cosmetic: nothing that decides protection, trust or a write reads it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -182,126 +174,8 @@ pub struct ClusterAlerts {
     pub enabled: bool,
 }
 
-/// One cluster the user exposed to AI agents (ADR-0009), pinned to its server like a
-/// [`ClusterPin`], and what agents may read of it (ADR-0013). An entry written before scopes
-/// existed has neither list, and exposes the whole cluster as it did.
-///
-/// Unknown keys are refused (`namespace` for `namespaces`): a misspelt scope would otherwise be
-/// ignored and expose the whole cluster, so the file is treated as unreadable instead.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AiExposure {
-    pub context: String,
-    pub server: String,
-    /// The namespaces agents may read. Empty: every namespace.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub namespaces: Vec<String>,
-    /// The kinds agents may read, as kind ids (`pods`, `deployments.apps`). Empty: every kind
-    /// (but with a namespace scope, cluster-scoped kinds only when named here).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kinds: Vec<String>,
-}
-
-impl AiExposure {
-    /// The whole cluster exposed at `server`.
-    pub fn new(context: impl Into<String>, server: impl Into<String>) -> Self {
-        Self {
-            context: context.into(),
-            server: server.into(),
-            ..Self::default()
-        }
-    }
-
-    /// What agents may read of the cluster.
-    pub fn scope(&self) -> AiScope {
-        AiScope::new(self.namespaces.clone(), self.kinds.clone())
-    }
-
-    fn pin(&self) -> ClusterPin {
-        ClusterPin::new(&self.context, &self.server)
-    }
-}
-
-/// What agents may read of an exposed cluster (ADR-0013): namespaces and kinds. Empty lists
-/// mean everything. With a namespace scope, cluster-scoped kinds are readable only when the
-/// kinds scope names them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AiScope {
-    /// Sorted, without repeats or empty names.
-    pub namespaces: Vec<String>,
-    /// Kind ids (`pods`, `deployments.apps`), lowercase, sorted, without repeats.
-    pub kinds: Vec<String>,
-}
-
-impl AiScope {
-    /// A scope of `namespaces` and `kinds`, cleaned up: names trimmed, kinds lowercased,
-    /// empty ones and repeats dropped, both sorted.
-    pub fn new(namespaces: Vec<String>, kinds: Vec<String>) -> Self {
-        let clean = |names: Vec<String>, lower: bool| {
-            let mut names: Vec<String> = names
-                .into_iter()
-                .map(|n| {
-                    let n = n.trim();
-                    if lower {
-                        n.to_lowercase()
-                    } else {
-                        n.to_owned()
-                    }
-                })
-                .filter(|n| !n.is_empty())
-                .collect();
-            names.sort();
-            names.dedup();
-            names
-        };
-        Self {
-            namespaces: clean(namespaces, false),
-            kinds: clean(kinds, true),
-        }
-    }
-
-    /// Everything: no namespace or kind limit.
-    pub fn is_everything(&self) -> bool {
-        self.namespaces.is_empty() && self.kinds.is_empty()
-    }
-
-    /// Whether agents may read objects in `namespace`.
-    pub fn allows_namespace(&self, namespace: &str) -> bool {
-        self.namespaces.is_empty() || self.namespaces.iter().any(|n| n == namespace)
-    }
-
-    /// Whether agents may read the kind with id `kind` (`pods`, `deployments.apps`), which is
-    /// `namespaced` or cluster-scoped. A cluster-scoped kind under a namespace scope must be
-    /// named in the kinds scope.
-    pub fn allows_kind(&self, kind: &str, namespaced: bool) -> bool {
-        let named = self.kinds.iter().any(|k| k.eq_ignore_ascii_case(kind));
-        if !namespaced && !self.namespaces.is_empty() {
-            return named;
-        }
-        self.kinds.is_empty() || named
-    }
-}
-
 /// One cluster the user trusts (ADR-0015): unlocked across restarts, pinned to its server.
 pub type TrustedCluster = ClusterPin;
-
-/// Whether a context is exposed to AI agents, per [`Settings::ai_exposure`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AiExposureState {
-    Hidden,
-    Exposed,
-    /// The context name is exposed, but for a different API server URL. It counts as hidden until
-    /// the user exposes it again. `exposed_server` is the URL that was exposed.
-    ServerChanged {
-        exposed_server: String,
-    },
-}
-
-impl AiExposureState {
-    pub fn is_exposed(&self) -> bool {
-        matches!(self, AiExposureState::Exposed)
-    }
-}
 
 /// Whether a context is trusted, per [`Settings::trust`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,15 +300,6 @@ impl ProxySetting {
         crate::connection::proxy::use_setting(self);
     }
 
-    /// Uses this setting, read from a `settings.toml` saved since this process started, for
-    /// connections made from now on, as a process started now would: for a process without the
-    /// core's manager (`flint mcp`), which builds its clients again under it. Returns whether the
-    /// setting in use changed, which also moves [`proxy_generation`]. Never while the file was
-    /// unreadable at startup: that proxy applies only after a restart.
-    pub fn follow_in_this_process(&self) -> bool {
-        crate::connection::proxy::follow_setting(self)
-    }
-
     /// Why Flint could not use this setting, if it could not: a URL it can't read or whose scheme
     /// it does not support, or a no-proxy entry that holds a comma or a space. What it says holds
     /// no credentials of the URL.
@@ -546,9 +411,6 @@ pub struct Settings {
     pub appearance: Appearance,
     /// The keymap in use. The app's own (`default`) unless chosen in Settings.
     pub keymap: Keymap,
-    /// Clusters the MCP server may see (ADR-0009), as context name plus API server URL. Empty by
-    /// default: nothing is exposed.
-    pub ai_exposed_clusters: Vec<AiExposure>,
     /// Clusters Flint may change without a session unlock (ADR-0015), as context name plus API
     /// server URL. Empty by default: every cluster but a known local one is protected.
     pub trusted_clusters: Vec<TrustedCluster>,
@@ -567,7 +429,7 @@ pub struct Settings {
     /// Per-cluster watch mode overrides, keyed by context name.
     pub cluster_watch_mode: BTreeMap<String, WatchMode>,
     /// Custom names shown for clusters, keyed by context name. Display only: kubeconfig is never
-    /// written, and MCP, `FLINT_CLUSTER`, exposure and trust keep the context name. Read them
+    /// written, and `FLINT_CLUSTER` and trust keep the context name. Read them
     /// through [`crate::display::ClusterNames`].
     pub cluster_names: BTreeMap<String, String>,
     /// Colour tags, per context and server. Read them through [`Settings::cluster_tag`]. An entry
@@ -697,7 +559,6 @@ impl Default for Settings {
         Settings {
             appearance: Appearance::default(),
             keymap: Keymap::default(),
-            ai_exposed_clusters: Vec::new(),
             trusted_clusters: Vec::new(),
             protect_local_clusters: false,
             kubeconfig_paths: Vec::new(),
@@ -764,39 +625,6 @@ impl Settings {
             .unwrap_or(self.watch_mode)
     }
 
-    /// Whether `context`, currently pointing at `server`, is exposed to AI agents. A context with
-    /// no server (its cluster entry is missing) is never exposed.
-    pub fn ai_exposure(&self, context: &str, server: Option<&str>) -> AiExposureState {
-        let pins = self
-            .ai_exposed_clusters
-            .iter()
-            .map(|e| std::borrow::Cow::Owned(e.pin()));
-        match pin_state(pins, context, server) {
-            Some(Ok(())) => AiExposureState::Exposed,
-            Some(Err(exposed_server)) => AiExposureState::ServerChanged { exposed_server },
-            None => AiExposureState::Hidden,
-        }
-    }
-
-    /// The scope saved for `context` at whatever server it was exposed at: what a re-pointed
-    /// context's entry still says, to start from when exposing it again.
-    pub fn ai_scope_saved(&self, context: &str) -> Option<AiScope> {
-        self.ai_exposed_clusters
-            .iter()
-            .find(|e| e.context == context)
-            .map(AiExposure::scope)
-    }
-
-    /// What agents may read of `context`, if it is exposed at `server` (ADR-0013). `None` when it
-    /// is not exposed there.
-    pub fn ai_scope(&self, context: &str, server: Option<&str>) -> Option<AiScope> {
-        let server = server?;
-        self.ai_exposed_clusters
-            .iter()
-            .find(|e| e.pin().matches(context, server))
-            .map(AiExposure::scope)
-    }
-
     /// Whether `context`, currently pointing at `server`, is trusted (ADR-0015). A context with
     /// no server (its cluster entry is missing) is never trusted.
     pub fn trust(&self, context: &str, server: Option<&str>) -> TrustState {
@@ -839,13 +667,11 @@ impl Settings {
     }
 
     /// What applies while `settings.toml` cannot be read, keeping the harmless parts of `self`
-    /// (the settings in force before, or the defaults): nothing is exposed to AI agents or
-    /// trusted, and known local clusters are protected too, since the file may have said
+    /// (the settings in force before, or the defaults): nothing is trusted, and known local clusters are protected too, since the file may have said
     /// `protect_local_clusters = true`. Every choice that opens something up is dropped until
     /// the file parses again.
     pub fn unreadable_fallback(self) -> Settings {
         Settings {
-            ai_exposed_clusters: Vec::new(),
             trusted_clusters: Vec::new(),
             protect_local_clusters: true,
             watched_clusters: Vec::new(),
@@ -1018,22 +844,6 @@ fn config_dir_from(
     .ok_or(SettingsError::NoConfigDir)
 }
 
-/// How many times this process replaced its proxy setting since startup: a kubeconfig loaded
-/// under another generation ([`crate::kubeconfig::LoadedKubeconfig::proxy_generation`]) chose its
-/// routes under another setting.
-pub fn proxy_generation() -> u64 {
-    crate::connection::proxy::generation()
-}
-
-/// Runs `attempt` under the proxy setting of generation `generation`, whatever is put in use
-/// meanwhile: a client built in it takes the route of the kubeconfig load it was read from.
-pub async fn under_proxy_generation<F: std::future::Future>(
-    generation: u64,
-    attempt: F,
-) -> F::Output {
-    crate::connection::proxy::pinned_to(generation, attempt).await
-}
-
 pub fn load_settings(dir: &Path) -> Result<Settings, SettingsError> {
     let path = dir.join(SETTINGS_FILE);
     let Some(text) = read_settings_text(&path)? else {
@@ -1065,51 +875,10 @@ pub fn load_settings(dir: &Path) -> Result<Settings, SettingsError> {
     Ok(settings)
 }
 
-/// Refuses what parses but cannot be taken at its word: a scope list (`namespaces`, `kinds`)
-/// that names only blank entries. It was clearly meant to limit the cluster, and read as empty
-/// it would expose everything, so the whole file is treated as unreadable instead.
-fn validate(settings: &Settings, path: &Path) -> Result<(), SettingsError> {
-    // Two entries for one context and server: the first one found would decide, and an
-    // unscoped copy could undo a scope.
-    let entries = &settings.ai_exposed_clusters;
-    let duplicate = entries.iter().enumerate().find_map(|(i, e)| {
-        entries[..i]
-            .iter()
-            .any(|other| other.pin().matches(&e.context, &e.server))
-            .then_some(e)
-    });
-    if let Some(e) = duplicate {
-        return Err(SettingsError::Invalid {
-            path: path.to_owned(),
-            reason: format!(
-                "\"{}\" is listed twice in ai_exposed_clusters for the same server; keep one entry",
-                e.context
-            ),
-        });
-    }
-    let blank = |names: &[String]| !names.is_empty() && names.iter().all(|n| n.trim().is_empty());
-    match settings
-        .ai_exposed_clusters
-        .iter()
-        .find(|e| blank(&e.namespaces) || blank(&e.kinds))
-    {
-        Some(entry) => Err(SettingsError::Invalid {
-            path: path.to_owned(),
-            reason: format!(
-                "the AI scope of \"{}\" lists only blank names; remove the list to expose \
-                 everything, or name what agents may read",
-                entry.context
-            ),
-        }),
-        None => Ok(()),
-    }
-}
-
 /// The top-level keys of [`Settings`].
 const SETTINGS_KEYS: &[&str] = &[
     "appearance",
     "keymap",
-    "ai_exposed_clusters",
     "trusted_clusters",
     "protect_local_clusters",
     "kubeconfig_paths",
@@ -1174,7 +943,7 @@ pub fn load_settings_or_fallback(dir: &Path) -> (Settings, Option<String>) {
 }
 
 impl SettingsError {
-    /// One line on what is wrong, safe to log or show to an agent: it never quotes a value from
+    /// One line on what is wrong, safe to log or show: it never quotes a value from
     /// the file. A parse error names the unknown field, if any, and the line and column, ahead
     /// of the path, so cutting a long path keeps them.
     pub fn safe_reason(&self) -> String {
@@ -1245,98 +1014,8 @@ pub fn server_identity(server: &str) -> &str {
     server.trim_end_matches('/')
 }
 
-/// Exposes `context` at `server` to AI agents (`Some`), or hides it (`None`), and writes
-/// `settings.toml`. Exposing replaces any older entry for the same context, so a cluster that
-/// changed is exposed only at its new server. Hiding removes every entry for the context.
-///
-/// The file is edited as a TOML table, so keys this version does not know survive. Comments and
-/// formatting are not preserved. Returns the settings as written.
-pub fn set_ai_exposed(
-    dir: &Path,
-    context: &str,
-    server: Option<&str>,
-    scope: &AiScope,
-) -> Result<Settings, SettingsError> {
-    edit_settings(dir, |table, path| {
-        let mut current: Vec<AiExposure> = match table.get("ai_exposed_clusters") {
-            Some(value) => value
-                .clone()
-                .try_into()
-                .map_err(|source| SettingsError::Parse {
-                    path: path.to_owned(),
-                    source,
-                })?,
-            None => Vec::new(),
-        };
-        current.retain(|e| e.context != context);
-        if let Some(server) = server {
-            current.push(AiExposure {
-                context: context.to_owned(),
-                server: server.to_owned(),
-                namespaces: scope.namespaces.clone(),
-                kinds: scope.kinds.clone(),
-            });
-        }
-        current.sort();
-        table.insert(
-            "ai_exposed_clusters".into(),
-            toml::Value::try_from(&current)?,
-        );
-        Ok(())
-    })
-}
-
-/// Changes what agents may read of `context`, exposed at `server`, from `from` (the scope the
-/// user started editing) to `scope`, and writes `settings.toml`. Unlike [`set_ai_exposed`], it
-/// never exposes anything: if the file, as read for this write, no longer exposes the context
-/// at that server (hidden or re-pointed meanwhile, by hand or by another Flint), nothing is
-/// written and [`SettingsError::NotExposed`] says so; if its scope there is no longer `from`,
-/// [`SettingsError::ScopeChanged`].
-pub fn set_ai_scope(
-    dir: &Path,
-    context: &str,
-    server: &str,
-    from: &AiScope,
-    scope: &AiScope,
-) -> Result<Settings, SettingsError> {
-    edit_settings(dir, |table, path| {
-        let mut current: Vec<AiExposure> = match table.get("ai_exposed_clusters") {
-            Some(value) => value
-                .clone()
-                .try_into()
-                .map_err(|source| SettingsError::Parse {
-                    path: path.to_owned(),
-                    source,
-                })?,
-            None => Vec::new(),
-        };
-        let Some(entry) = current
-            .iter_mut()
-            .find(|e| e.pin().matches(context, server))
-        else {
-            return Err(SettingsError::NotExposed {
-                context: context.to_owned(),
-            });
-        };
-        // Edited from `from`: a change on disk since (by hand, or another Flint) would be
-        // overwritten unseen.
-        if entry.scope() != *from {
-            return Err(SettingsError::ScopeChanged {
-                context: context.to_owned(),
-            });
-        }
-        entry.namespaces = scope.namespaces.clone();
-        entry.kinds = scope.kinds.clone();
-        table.insert(
-            "ai_exposed_clusters".into(),
-            toml::Value::try_from(&current)?,
-        );
-        Ok(())
-    })
-}
-
 /// Trusts `context` at `server` (`Some`), or stops trusting it (`None`), and writes
-/// `settings.toml`, as [`set_ai_exposed`] does for exposure: trusting replaces any older entry
+/// `settings.toml`: trusting replaces any older entry
 /// for the same context, and untrusting removes every entry for it. Returns the settings as
 /// written.
 pub fn set_trusted(
@@ -2451,7 +2130,6 @@ fn edit_locked_stamped(
         path: path.to_owned(),
         source,
     })?;
-    validate(&settings, path)?;
     if !changed {
         settings.file_stamp = held;
         return Ok(settings);
@@ -2693,12 +2371,11 @@ fn behind_dangling_link(path: &Path) -> bool {
         .is_some_and(|p| std::fs::metadata(p).is_err())
 }
 
-/// `text` as [`Settings`] and as a table, both from this one text, checked with [`validate`].
+/// `text` as [`Settings`] and as a table, both from this one text.
 /// The table is what an edit changes, so a text only one of the two accepts is refused.
 fn parse_settings(text: &str, path: &Path) -> Result<(Settings, toml::Table), SettingsError> {
     let settings: Settings = parse_toml(text, path)?;
     let table: toml::Table = parse_toml(text, path)?;
-    validate(&settings, path)?;
     check_saves_faithfully(text, &table, path)?;
     Ok((settings, table))
 }
@@ -2760,8 +2437,8 @@ enum DanglingLink {
     Replace,
 }
 
-/// Writes through a temporary file and a rename, so a reader (the MCP server re-reads settings on
-/// every call) never sees a half-written file.
+/// Writes through a temporary file and a rename, so a reader (another Flint, or the settings file
+/// watch) never sees a half-written file.
 fn write_atomic(path: &Path, text: &str, dangling: DanglingLink) -> Result<(), SettingsError> {
     let err = |source| SettingsError::Write {
         path: path.to_owned(),
@@ -3434,13 +3111,9 @@ mod threshold_settings_tests {
             );
             let (loaded, reason) = load_settings_or_fallback(dir.path());
             assert!(reason.is_some(), "{section}");
-            assert!(loaded.ai_exposed_clusters.is_empty());
             assert!(loaded.trusted_clusters.is_empty());
             assert!(loaded.protect_local_clusters);
 
-            let scope = AiScope::default();
-            assert!(set_ai_exposed(dir.path(), "x", None, &scope).is_err());
-            assert!(set_ai_exposed(dir.path(), "new", Some(B), &scope).is_err());
             assert!(set_trusted(dir.path(), "t", None).is_err());
             assert!(set_trusted(dir.path(), "new", Some(B)).is_err());
             assert_eq!(read(dir.path()), text, "the file is left as it is");
@@ -3469,7 +3142,6 @@ mod threshold_settings_tests {
 
             let (loaded, reason) = load_settings_or_fallback(dir.path());
             assert!(reason.is_some(), "{section}");
-            assert!(loaded.ai_exposed_clusters.is_empty(), "{section}");
             assert!(loaded.trusted_clusters.is_empty(), "{section}");
             assert!(loaded.protect_local_clusters, "{section}");
             assert!(set_appearance(dir.path(), Appearance::Dark).is_err());
@@ -3551,9 +3223,10 @@ mod threshold_settings_tests {
         assert!(!logged.contains("500"), "{logged}");
     }
 
-    // covers UP-67: saving and clearing a threshold keeps trust, exposure and protection.
+    // covers UP-67: saving and clearing a threshold keeps trust, protection and keys this version
+    // does not read (here the retired `ai_exposed_clusters`).
     #[test]
-    fn a_threshold_edit_keeps_trust_and_exposure() {
+    fn a_threshold_edit_keeps_trust_and_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
@@ -3565,7 +3238,6 @@ mod threshold_settings_tests {
             ),
         );
         let before = load_settings(dir.path()).unwrap();
-        assert_eq!(before.ai_exposed_clusters.len(), 1);
         assert_eq!(before.trusted_clusters.len(), 1);
         let pin = ClusterPin::new("x", A);
         for (cluster, value) in [
@@ -3575,7 +3247,8 @@ mod threshold_settings_tests {
             (None, None),
         ] {
             let saved = set_threshold(dir.path(), cluster, CpuPercent, value).unwrap();
-            assert_eq!(saved.ai_exposed_clusters, before.ai_exposed_clusters);
+            let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+            assert!(raw.contains("ai_exposed_clusters"), "{raw}");
             assert_eq!(saved.trusted_clusters, before.trusted_clusters);
             assert_eq!(saved.protect_local_clusters, before.protect_local_clusters);
             assert_eq!(load_settings(dir.path()).unwrap(), saved);
@@ -3592,30 +3265,11 @@ mod safe_reason_tests {
         load_settings(dir).unwrap_err().safe_reason()
     }
 
-    // covers UP-12: a misspelt key is named with its place, and no value from the file.
-    #[test]
-    fn a_misspelt_key_is_named_with_its_line_and_no_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = reason(
-            dir.path(),
-            "[[ai_exposed_clusters]]\ncontext = \"dev\"\nserver = \"https://x\"\n\
-             namespace = [\"SECRETVALUE\"]\n",
-        );
-        assert!(
-            text.starts_with("unknown field namespace at line 4, column 1"),
-            "{text}"
-        );
-        assert!(!text.contains("SECRETVALUE"), "{text}");
-    }
-
     // covers UP-12: a value in a type error is not quoted.
     #[test]
     fn a_wrong_type_quotes_no_value() {
         let dir = tempfile::tempdir().unwrap();
-        let text = reason(
-            dir.path(),
-            "path = 1\nai_exposed_clusters = \"SECRETVALUE\"\n",
-        );
+        let text = reason(dir.path(), "path = 1\nhelm = [\"SECRETVALUE\"]\n");
         assert!(text.starts_with("invalid TOML at line"), "{text}");
         assert!(!text.contains("SECRETVALUE"), "{text}");
     }
@@ -3626,11 +3280,8 @@ mod safe_reason_tests {
         let dir = tempfile::tempdir().unwrap();
         let long = dir.path().join("d".repeat(200)).join("e".repeat(200));
         std::fs::create_dir_all(&long).unwrap();
-        let text = reason(&long, "[[ai_exposed_clusters]]\nnamespace = []\n");
-        assert!(
-            text.starts_with("unknown field namespace at line 2"),
-            "{text}"
-        );
+        let text = reason(&long, "\npath = 1\n");
+        assert!(text.starts_with("invalid TOML at line 2"), "{text}");
         assert!(text.chars().count() <= 201, "{text}");
     }
 
@@ -3661,7 +3312,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = load_settings(dir.path()).unwrap();
         assert_eq!(settings, Settings::default());
-        assert!(settings.ai_exposed_clusters.is_empty());
         assert!(settings.kubeconfig_paths.is_empty());
         assert_eq!(settings.path, None);
         assert_eq!(settings.helm, None);
@@ -4059,16 +3709,6 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(
-            settings
-                .ai_exposure("kind-dev", Some("https://127.0.0.1:6443"))
-                .is_exposed()
-        );
-        assert!(
-            !settings
-                .ai_exposure("prod", Some("https://127.0.0.1:6443"))
-                .is_exposed()
-        );
         assert_eq!(settings.path.as_deref(), Some("/custom/bin:/usr/bin"));
         assert_eq!(settings.helm.as_deref(), Some(Path::new("/opt/helm")));
         assert_eq!(settings.watch_mode, WatchMode::OnView);
@@ -4084,50 +3724,33 @@ mod tests {
         );
     }
 
-    // covers UP-08
+    // The retired AI exposure keys load as unknown keys in any shape a past version accepted or
+    // refused, are not taken for a misspelling, and survive an edit.
     #[test]
-    fn exposure_needs_name_and_server() {
-        let settings: Settings = toml::from_str(
-            r#"
-            [[ai_exposed_clusters]]
-            context = "dev"
-            server = "https://dev.example:6443"
-            "#,
-        )
-        .unwrap();
-        assert!(
-            settings
-                .ai_exposure("dev", Some("https://dev.example:6443"))
-                .is_exposed()
-        );
-        assert!(
-            settings
-                .ai_exposure("dev", Some("https://dev.example:6443/"))
-                .is_exposed()
-        );
-        assert_eq!(
-            settings.ai_exposure("dev", Some("https://prod.example:6443")),
-            AiExposureState::ServerChanged {
-                exposed_server: "https://dev.example:6443".into()
-            }
-        );
-        assert_eq!(
-            settings.ai_exposure("dev", None),
-            AiExposureState::ServerChanged {
-                exposed_server: "https://dev.example:6443".into()
-            }
-        );
-        assert_eq!(
-            settings.ai_exposure("other", Some("https://dev.example:6443")),
-            AiExposureState::Hidden
-        );
-    }
-
-    // covers UP-08, UP-12
-    #[test]
-    fn name_only_exposure_entries_are_rejected() {
-        // The pre-release format listed names only. It must not load as "exposed".
-        assert!(toml::from_str::<Settings>("ai_exposed_clusters = [\"dev\"]").is_err());
+    fn retired_ai_exposure_keys_are_ignored() {
+        for old in [
+            "ai_exposed_clusters = [{ context = \"dev\", server = \"https://dev\" }]\n",
+            "ai_exposed_clusters = [\"dev\"]\n",
+            "[[ai_exposed_clusters]]\ncontext = \"dev\"\nserver = \"https://d\"\nnamespace = [\"\"]\n\
+             [[ai_exposed_clusters]]\ncontext = \"dev\"\nserver = \"https://d/\"\nkinds = [\" \"]\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(SETTINGS_FILE), old).unwrap();
+            let loaded = load_settings(dir.path()).unwrap();
+            assert_eq!(
+                Settings {
+                    file_stamp: FileStamp::default(),
+                    ..loaded
+                },
+                Settings::default(),
+                "{old}"
+            );
+            let table: toml::Table = toml::from_str(old).unwrap();
+            assert!(misspelled_keys(&table).is_empty(), "{old}");
+            set_trusted(dir.path(), "dev", Some("https://dev")).unwrap();
+            let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+            assert!(raw.contains("ai_exposed_clusters"), "{raw}");
+        }
     }
 
     #[test]
@@ -4488,263 +4111,7 @@ mod tests {
         assert_eq!(ConfigLayout::HOST, want);
     }
 
-    // covers UP-07
-    #[test]
-    fn set_ai_exposed_round_trips_and_keeps_other_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(SETTINGS_FILE),
-            "watch_mode = \"on_view\"\nfuture = { a = 1 }\n",
-        )
-        .unwrap();
-        let s = set_ai_exposed(dir.path(), "a", Some("https://a"), &AiScope::default()).unwrap();
-        assert!(s.ai_exposure("a", Some("https://a")).is_exposed());
-        set_ai_exposed(dir.path(), "b", Some("https://b"), &AiScope::default()).unwrap();
-        // Re-exposing at a new server replaces the old entry.
-        let s = set_ai_exposed(dir.path(), "b", Some("https://b2"), &AiScope::default()).unwrap();
-        assert_eq!(s.ai_exposed_clusters.len(), 2);
-        assert!(s.ai_exposure("b", Some("https://b2")).is_exposed());
-        assert!(!s.ai_exposure("b", Some("https://b")).is_exposed());
-        let s = set_ai_exposed(dir.path(), "a", None, &AiScope::default()).unwrap();
-        assert_eq!(
-            s.ai_exposure("a", Some("https://a")),
-            AiExposureState::Hidden
-        );
-        assert!(s.ai_exposure("b", Some("https://b2")).is_exposed());
-
-        let loaded = load_settings(dir.path()).unwrap();
-        assert_eq!(loaded, s);
-        assert_eq!(loaded.watch_mode, WatchMode::OnView);
-        let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(raw.contains("future"));
-    }
-
-    // covers UP-14: entries written before scopes existed load as the whole cluster; scoped
-    // ones keep their lists, cleaned up; the scope is written back atomically with the pin.
-    #[test]
-    fn exposure_scopes_load_old_entries_and_round_trip() {
-        let old: Settings = toml::from_str(
-            "ai_exposed_clusters = [{ context = \"dev\", server = \"https://dev\" }]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            old.ai_scope("dev", Some("https://dev")),
-            Some(AiScope::default())
-        );
-        assert!(
-            old.ai_scope("dev", Some("https://dev"))
-                .unwrap()
-                .is_everything()
-        );
-        assert_eq!(old.ai_scope("dev", Some("https://other")), None);
-        assert_eq!(old.ai_scope("dev", None), None);
-
-        let scoped: Settings = toml::from_str(
-            r#"
-            [[ai_exposed_clusters]]
-            context = "prod"
-            server = "https://prod"
-            namespaces = ["shop", "billing"]
-            kinds = ["Pods", "deployments.apps"]
-            "#,
-        )
-        .unwrap();
-        let scope = scoped.ai_scope("prod", Some("https://prod/")).unwrap();
-        assert_eq!(scope.namespaces, ["billing", "shop"]);
-        assert_eq!(scope.kinds, ["deployments.apps", "pods"]);
-        assert!(
-            scoped
-                .ai_exposure("prod", Some("https://prod"))
-                .is_exposed()
-        );
-        assert!(
-            toml::from_str::<Settings>(
-                "ai_exposed_clusters = [{ context = \"a\", server = \"s\", namespaces = \"x\" }]"
-            )
-            .is_err()
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(SETTINGS_FILE), "future = 1\n").unwrap();
-        let wanted = AiScope::new(
-            vec![" shop ".into(), "shop".into(), "".into()],
-            vec!["PODS".into()],
-        );
-        let s = set_ai_exposed(dir.path(), "prod", Some("https://prod"), &wanted).unwrap();
-        assert_eq!(
-            s.ai_scope("prod", Some("https://prod")),
-            Some(wanted.clone())
-        );
-        assert_eq!(wanted.namespaces, ["shop"]);
-        assert_eq!(wanted.kinds, ["pods"]);
-        // Clearing the scope exposes everything again, and the empty lists are not written.
-        let s = set_ai_exposed(
-            dir.path(),
-            "prod",
-            Some("https://prod"),
-            &AiScope::default(),
-        )
-        .unwrap();
-        assert!(
-            s.ai_scope("prod", Some("https://prod"))
-                .unwrap()
-                .is_everything()
-        );
-        let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(
-            !raw.contains("namespaces") && raw.contains("future"),
-            "{raw}"
-        );
-        assert_eq!(load_settings(dir.path()).unwrap(), s);
-    }
-
-    // covers UP-14: a scope list of only blank names was meant to limit the cluster; read as
-    // empty it would expose everything, so the file is refused (and nothing is exposed).
-    #[test]
-    fn a_scope_of_blank_names_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        for list in ["namespaces = [\"\"]", "kinds = [\"  \"]"] {
-            std::fs::write(
-                dir.path().join(SETTINGS_FILE),
-                format!(
-                    "[[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p\"\n{list}\n"
-                ),
-            )
-            .unwrap();
-            assert!(
-                matches!(
-                    load_settings(dir.path()),
-                    Err(SettingsError::Invalid { .. })
-                ),
-                "{list}"
-            );
-            let (fallback, error) = load_settings_or_fallback(dir.path());
-            assert!(error.is_some() && fallback.ai_exposed_clusters.is_empty());
-        }
-        // A blank name beside real ones is just dropped.
-        std::fs::write(
-            dir.path().join(SETTINGS_FILE),
-            "[[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p\"\nnamespaces = [\"\", \"shop\"]\n",
-        )
-        .unwrap();
-        let s = load_settings(dir.path()).unwrap();
-        assert_eq!(
-            s.ai_scope("prod", Some("https://p")).unwrap().namespaces,
-            ["shop"]
-        );
-    }
-
-    // covers UP-14: a misspelt scope key, or two entries for one context and server, make the
-    // file invalid (nothing exposed) rather than exposing the whole cluster; the error names
-    // what is wrong.
-    #[test]
-    fn misspelt_scope_keys_and_duplicate_entries_are_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(SETTINGS_FILE),
-            "[[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p\"\nnamespace = [\"shop\"]\n",
-        )
-        .unwrap();
-        let error = load_settings(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("namespace"), "{error}");
-        assert!(
-            load_settings_or_fallback(dir.path())
-                .0
-                .ai_exposed_clusters
-                .is_empty()
-        );
-
-        std::fs::write(
-            dir.path().join(SETTINGS_FILE),
-            "[[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p\"\n\
-             namespaces = [\"shop\"]\n\
-             [[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p/\"\n",
-        )
-        .unwrap();
-        let error = load_settings(dir.path()).unwrap_err().to_string();
-        assert!(
-            error.contains("listed twice") && error.contains("prod"),
-            "{error}"
-        );
-        // The same context at two servers is not a duplicate.
-        std::fs::write(
-            dir.path().join(SETTINGS_FILE),
-            "[[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://p\"\n\
-             [[ai_exposed_clusters]]\ncontext = \"prod\"\nserver = \"https://q\"\n",
-        )
-        .unwrap();
-        assert!(load_settings(dir.path()).is_ok());
-    }
-
-    // covers UP-14: changing a scope never exposes a cluster that was hidden or re-pointed
-    // meanwhile; a re-pointed context's old scope is kept to start from.
-    #[test]
-    fn a_scope_change_needs_the_exposure_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let shop = AiScope::new(vec!["shop".into()], Vec::new());
-        assert!(matches!(
-            set_ai_scope(dir.path(), "prod", "https://p", &AiScope::default(), &shop),
-            Err(SettingsError::NotExposed { .. })
-        ));
-        assert!(!dir.path().join(SETTINGS_FILE).exists());
-        set_ai_exposed(dir.path(), "prod", Some("https://p"), &AiScope::default()).unwrap();
-        let s = set_ai_scope(dir.path(), "prod", "https://p/", &AiScope::default(), &shop).unwrap();
-        // Edited from a scope that changed on disk since: refused, nothing written.
-        assert!(matches!(
-            set_ai_scope(
-                dir.path(),
-                "prod",
-                "https://p",
-                &AiScope::default(),
-                &AiScope::default()
-            ),
-            Err(SettingsError::ScopeChanged { .. })
-        ));
-        assert_eq!(
-            load_settings(dir.path())
-                .unwrap()
-                .ai_scope("prod", Some("https://p")),
-            Some(shop.clone())
-        );
-        assert_eq!(s.ai_scope("prod", Some("https://p")), Some(shop.clone()));
-        assert!(matches!(
-            set_ai_scope(
-                dir.path(),
-                "prod",
-                "https://elsewhere",
-                &shop,
-                &AiScope::default()
-            ),
-            Err(SettingsError::NotExposed { .. })
-        ));
-        assert_eq!(s.ai_scope_saved("prod"), Some(shop.clone()));
-        assert_eq!(s.ai_scope("prod", Some("https://elsewhere")), None);
-        assert_eq!(s.ai_scope_saved("other"), None);
-    }
-
-    // covers UP-14: what a scope lets agents read.
-    #[test]
-    fn scopes_allow_named_namespaces_and_kinds() {
-        let everything = AiScope::default();
-        assert!(everything.allows_namespace("any"));
-        assert!(everything.allows_kind("nodes", false));
-        let kinds = AiScope::new(Vec::new(), vec!["pods".into(), "nodes".into()]);
-        assert!(kinds.allows_namespace("any"));
-        assert!(kinds.allows_kind("pods", true) && kinds.allows_kind("nodes", false));
-        assert!(!kinds.allows_kind("secrets", true));
-        let namespaces = AiScope::new(vec!["shop".into()], Vec::new());
-        assert!(namespaces.allows_namespace("shop") && !namespaces.allows_namespace("kube-system"));
-        assert!(namespaces.allows_kind("secrets", true));
-        // Cluster-scoped kinds are hidden under a namespace scope unless named.
-        assert!(!namespaces.allows_kind("nodes", false));
-        assert!(!namespaces.allows_kind("namespaces", false));
-        let both = AiScope::new(vec!["shop".into()], vec!["pods".into(), "nodes".into()]);
-        assert!(both.allows_kind("nodes", false) && both.allows_kind("pods", true));
-        assert!(!both.allows_kind("customresourcedefinitions.apiextensions.k8s.io", false));
-        assert!(!both.allows_kind("services", true));
-    }
-
-    // covers UP-55: trust is pinned to the context and its server, like AI exposure.
+    // covers UP-55: trust is pinned to the context and its server.
     #[test]
     fn trust_needs_name_and_server() {
         let settings: Settings = toml::from_str(
@@ -4774,11 +4141,6 @@ mod tests {
         assert_eq!(
             settings.trust("prod", Some("https://staging.example:6443")),
             TrustState::NotTrusted
-        );
-        // Exposure and trust are separate lists.
-        assert_eq!(
-            settings.ai_exposure("staging", Some("https://staging.example:6443")),
-            AiExposureState::Hidden
         );
         assert!(toml::from_str::<Settings>("trusted_clusters = [\"staging\"]").is_err());
     }
@@ -4810,7 +4172,7 @@ mod tests {
         .unwrap();
         let (broken, error) = load_settings_or_fallback(dir.path());
         assert!(error.is_some());
-        assert!(broken.trusted_clusters.is_empty() && broken.ai_exposed_clusters.is_empty());
+        assert!(broken.trusted_clusters.is_empty());
         assert_eq!(of(&broken), Protection::Protected);
         assert_eq!(other(&broken), Protection::Protected);
 
@@ -4967,14 +4329,12 @@ mod tests {
             "protect_local_clusters = true\nfuture = 1\n",
         )
         .unwrap();
-        set_ai_exposed(dir.path(), "a", Some("https://a"), &AiScope::default()).unwrap();
         let s = set_trusted(dir.path(), "a", Some("https://a")).unwrap();
         assert!(s.trust("a", Some("https://a")).is_trusted());
         let s = set_trusted(dir.path(), "a", Some("https://a2")).unwrap();
         assert_eq!(s.trusted_clusters, vec![ClusterPin::new("a", "https://a2")]);
         let s = set_trusted(dir.path(), "a", None).unwrap();
         assert_eq!(s.trust("a", Some("https://a2")), TrustState::NotTrusted);
-        assert!(s.ai_exposure("a", Some("https://a")).is_exposed());
         assert!(s.protect_local_clusters);
         let loaded = load_settings(dir.path()).unwrap();
         assert_eq!(loaded, s);
@@ -5175,7 +4535,8 @@ mod tests {
         assert!(!loaded.list_sorts["a"]["pods"].descending);
     }
 
-    /// Pins that would be in effect if the file were taken at its word, followed by `tail`.
+    /// Pins that would be in effect if the file were taken at its word, followed by `tail`. The
+    /// retired `ai_exposed_clusters` stays in it: a key this version ignores.
     fn pinned_file(tail: &str) -> String {
         format!(
             r#"protect_local_clusters = false
@@ -5197,17 +4558,7 @@ server = "https://staging.example:6443"
     /// Every setter, each returning whether it failed.
     fn setter_results(dir: &Path) -> Vec<(&'static str, bool)> {
         let server = "https://staging.example:6443";
-        let scope = AiScope::default();
         vec![
-            // Before `set_ai_exposed`, which hides the cluster this needs exposed.
-            (
-                "set_ai_scope",
-                set_ai_scope(dir, "staging", server, &scope, &scope).is_err(),
-            ),
-            (
-                "set_ai_exposed",
-                set_ai_exposed(dir, "staging", None, &scope).is_err(),
-            ),
             ("set_trusted", set_trusted(dir, "staging", None).is_err()),
             (
                 "set_watch_mode",
@@ -5276,7 +4627,6 @@ server = "https://staging.example:6443"
             );
             let (settings, reason) = load_settings_or_fallback(dir.path());
             assert_eq!(settings, Settings::default().unreadable_fallback());
-            assert!(settings.ai_exposed_clusters.is_empty());
             assert!(settings.trusted_clusters.is_empty());
             assert!(settings.protect_local_clusters);
             let reason = reason.expect("the reason is shown");
@@ -5314,7 +4664,6 @@ server = "https://staging.example:6443"
 
             let loaded = load_settings(dir.path()).unwrap();
             assert_eq!(loaded, typed, "{tail}");
-            assert_eq!(loaded.ai_exposed_clusters.len(), 1, "{tail}");
             assert_eq!(loaded.trusted_clusters.len(), 1, "{tail}");
             assert!(!loaded.protect_local_clusters, "{tail}");
             assert_eq!(load_settings_or_fallback(dir.path()), (typed, None));
@@ -5458,10 +4807,6 @@ server = "https://staging.example:6443"
             pinned.replace("appearance = \"dark\"", "appearance = 'purple'"),
             format!("watch_mode = 'sometimes'\n{pinned}"),
             format!("log_buffer_lines = -1\n{pinned}"),
-            pinned.replace(
-                "[[trusted_clusters]]",
-                "namespaces = [\" \"]\n\n[[trusted_clusters]]",
-            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(SETTINGS_FILE);

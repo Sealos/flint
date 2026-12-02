@@ -3,7 +3,7 @@
 use kube::config::Kubeconfig;
 use secrecy::ExposeSecret as _;
 
-use crate::activity::ServerKeys;
+use crate::keyfile::DigestKey;
 use crate::kubeconfig::definition::ContextDefinition;
 
 /// Keeps these digests apart from any other made with the same key.
@@ -35,7 +35,7 @@ impl ConnectionIdentity {
     /// still names a file instead of the bytes in use, or there is no key: such a cluster cannot
     /// be recorded. Pass only a confirmed definition, never a provisional one.
     pub fn of(
-        keys: &ServerKeys,
+        keys: &DigestKey,
         kubeconfig: &Kubeconfig,
         context: &str,
         prepared: &kube::Config,
@@ -89,8 +89,8 @@ mod tests {
         Kubeconfig::from_yaml(&text).unwrap()
     }
 
-    fn keys() -> ServerKeys {
-        ServerKeys::with_secret(&[7; 32])
+    fn keys() -> DigestKey {
+        DigestKey::with_secret(&[7; 32])
     }
 
     /// A prepared config holding this TLS material, as a client is built from.
@@ -199,7 +199,7 @@ mod tests {
     fn no_key_or_no_context_has_no_identity() {
         let config = kubeconfig("https://a:6443", "t");
         let tls = plain();
-        assert!(ConnectionIdentity::of(&ServerKeys::default(), &config, "dev", &tls).is_none());
+        assert!(ConnectionIdentity::of(&DigestKey::default(), &config, "dev", &tls).is_none());
         assert!(ConnectionIdentity::of(&keys(), &config, "missing", &tls).is_none());
     }
 

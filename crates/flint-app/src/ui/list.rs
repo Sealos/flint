@@ -11,8 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::detail::DetailView;
+use super::list_namespaces::{self, NamespaceCell};
 use super::list_usage::{self, ListUsage, UsageSource, UsageSubject};
 use super::list_usage_bar;
+use flint_core::namespace_summary::NamespaceSummary;
 use flint_core::redact::{is_masked_column, is_secret_list};
 use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::table::unix_now;
@@ -330,6 +332,9 @@ pub struct ResourceList {
     usage: ListUsage,
     /// Follows the cluster feed's metrics poll. Makes no request.
     _usage: Task<()>,
+    namespace_summary: Arc<NamespaceSummary>,
+    shown_namespace_summary: Arc<NamespaceSummary>,
+    _namespace_watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -430,6 +435,11 @@ impl ResourceList {
             show_old_revisions && kind.as_str() == list_model::OLD_REVISION_KIND;
         let mut usage = ListUsage::reserving(&kind, &widths);
         let shown_columns = usage.columns_for(&latest.columns);
+        let namespace_watch = if kind == KindId::namespaces() {
+            list_namespaces::follow(&core, &cluster, cx)
+        } else {
+            Task::ready(())
+        };
         let mut list = ResourceList {
             core,
             cluster,
@@ -494,6 +504,9 @@ impl ResourceList {
             _tick: tick,
             usage,
             _usage: follow_usage,
+            namespace_summary: Arc::default(),
+            shown_namespace_summary: Arc::default(),
+            _namespace_watch: namespace_watch,
             _subscriptions: vec![on_filter],
         };
         list.recompute(cx);
@@ -617,6 +630,7 @@ impl ResourceList {
     #[cfg(test)]
     pub fn stop_watching(&mut self) {
         self._watch = Task::ready(());
+        self._namespace_watch = Task::ready(());
     }
 
     /// Narrows the list to `only`, or shows every object again with `None`.
@@ -730,13 +744,31 @@ impl ResourceList {
         cx.notify();
     }
 
+    pub(super) fn set_namespace_summary(
+        &mut self,
+        summary: NamespaceSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if *self.namespace_summary != summary {
+            self.namespace_summary = Arc::new(summary);
+            self.recompute(cx);
+        }
+    }
+
+    fn namespace_cell(&self, role: ColumnRole, row: &Row) -> Option<NamespaceCell> {
+        role.is_namespace_aggregate()
+            .then(|| NamespaceCell::of(role, self.shown_namespace_summary.row(&row.name)))
+            .flatten()
+    }
+
     /// The text of the cell at `col` for the row at `row_ix` of the snapshot drawn.
     pub(super) fn shown_cell(&self, row_ix: usize, col: usize, now: i64) -> SharedString {
         let role = self.shown_columns[col].role;
-        match self.usage.cell(role, row_ix) {
-            Some(text) => SharedString::from(text),
-            None => cell_text(&self.shown.rows[row_ix], col, now),
-        }
+        let row = &self.shown.rows[row_ix];
+        self.namespace_cell(role, row)
+            .map(|cell| cell.text)
+            .or_else(|| self.usage.cell(role, row_ix))
+            .map_or_else(|| cell_text(row, col, now), SharedString::from)
     }
 
     /// Selects the object with `name` in `namespace` as soon as it is listed, as a click would.
@@ -877,6 +909,8 @@ impl ResourceList {
         });
         let columns = self.usage.columns_for(&snapshot.columns);
         let usage_source = self.usage.source().clone();
+        let namespace_summary = self.namespace_summary.clone();
+        let namespaces_list = self.kind == KindId::namespaces();
         let usage_generation = self.usage.generation();
         let job_text = self.query.text.clone();
         let namespaces = self.scope().to_vec();
@@ -885,7 +919,7 @@ impl ResourceList {
             self.query.sort.as_ref(),
             &self.sortable_in(&columns),
         );
-        // The core sorts by the cells rows hold. The usage columns are sorted below.
+        // The core sorts by the cells rows hold. The computed columns are sorted below.
         let query = ViewQuery {
             namespaces: namespaces.clone(),
             // With a revealed row, apply the text filter below so it can admit that row too.
@@ -894,7 +928,10 @@ impl ResourceList {
             } else {
                 job_text.clone()
             },
-            sort: job_sort.filter(|sort| sort.column < snapshot.columns.len()),
+            sort: job_sort.filter(|sort| {
+                sort.column < snapshot.columns.len()
+                    && !columns[sort.column].role.is_namespace_aggregate()
+            }),
         };
         self.sort_drawn = job_sort.is_some();
         let job_columns = columns.clone();
@@ -968,7 +1005,17 @@ impl ResourceList {
             let rows = job_sort
                 .and_then(|sort| {
                     let role = job_columns[sort.column].role;
-                    usage.sorted(&rows, role, sort.descending)
+                    if role.is_namespace_aggregate() {
+                        Some(list_namespaces::sorted(
+                            &rows,
+                            &job_snapshot.rows,
+                            &namespace_summary,
+                            role,
+                            sort.descending,
+                        ))
+                    } else {
+                        usage.sorted(&rows, role, sort.descending)
+                    }
                 })
                 .unwrap_or(rows);
             let (mut widths, measured_now) = list_model::measured_widths(
@@ -981,7 +1028,16 @@ impl ResourceList {
                     list_model::measure_columns(&job_snapshot, &measured, unix_now())
                 },
             );
-            list_usage::fit_widths(&mut widths, &job_columns, &usage);
+            if namespaces_list {
+                list_namespaces::fit_widths(
+                    &mut widths,
+                    &job_columns,
+                    &job_snapshot.rows,
+                    &namespace_summary,
+                );
+            } else {
+                list_usage::fit_widths(&mut widths, &job_columns, &usage);
+            }
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
@@ -996,10 +1052,21 @@ impl ResourceList {
                 usage,
                 awaiting,
                 measured_now,
+                namespace_summary,
             )
         });
         self._compute = cx.spawn(async move |this, cx| {
-            let (rows, widths, scoped, uid, position, usage, awaiting, measured_now) = job.await;
+            let (
+                rows,
+                widths,
+                scoped,
+                uid,
+                position,
+                usage,
+                awaiting,
+                measured_now,
+                namespace_summary,
+            ) = job.await;
             let (rows, old_revisions) = rows;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
@@ -1045,6 +1112,7 @@ impl ResourceList {
                 list.remember_widths(&columns, &widths, cx);
                 list.rows_in_one_namespace = one_namespace;
                 list.usage.set_values(usage);
+                list.shown_namespace_summary = namespace_summary;
                 list.problems.set_awaiting(awaiting);
                 list.apply(snapshot, rows, uid, position, cx);
                 if list.dirty {
@@ -1539,7 +1607,7 @@ impl ResourceList {
         let theme = cx.theme();
         let now = unix_now();
         let stale = !self.shown.state.is_current();
-        // Secret rows show only identity columns, as the MCP server does: a printer column
+        // Secret rows show only identity columns: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
         let ready_col = list_model::ready_column(&self.shown_columns)
@@ -1616,6 +1684,7 @@ impl ResourceList {
                 let bar = with_bar
                     .then(|| self.usage.bar(column.role, row_ix as usize))
                     .flatten();
+                let namespace = self.namespace_cell(column.role, row);
                 let list_model::CellStyle {
                     shown,
                     tooltip,
@@ -1624,7 +1693,10 @@ impl ResourceList {
                     mono,
                 } = list_model::CellStyle::of(
                     column,
-                    || self.shown_cell(row_ix as usize, col, now),
+                    || match &namespace {
+                        Some(cell) => SharedString::from(cell.text.as_str()),
+                        None => self.shown_cell(row_ix as usize, col, now),
+                    },
                     list_model::text_width(
                         column,
                         row,
@@ -1650,6 +1722,14 @@ impl ResourceList {
                 {
                     Some(hover) => Some(SharedString::from(hover)),
                     None => tooltip,
+                };
+                let tooltip = if column.role == ColumnRole::NamespaceProblems {
+                    Some(SharedString::from(column.description.as_ref()))
+                } else {
+                    namespace
+                        .and_then(|cell| cell.hover)
+                        .map(SharedString::from)
+                        .or(tooltip)
                 };
                 let cell = div()
                     .id(("cell", ix * ncols + col))
@@ -2786,3 +2866,7 @@ mod tests;
 #[cfg(test)]
 #[path = "list_ready_tests.rs"]
 mod ready_tests;
+
+#[cfg(test)]
+#[path = "list_namespace_tests.rs"]
+mod namespace_tests;

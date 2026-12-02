@@ -4,11 +4,10 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 
 use flint_core::redact::safe_error_summary;
-use flint_core::settings::{AiExposureState, AiScope, PaneWidths, State, TrustState};
+use flint_core::settings::{PaneWidths, State, TrustState};
 use flint_core::{
     ClusterId, ClusterSummary, ConnectionState, KindId, NavEntry, Protection, SyncState, WatchMode,
 };
@@ -56,17 +55,15 @@ use super::notice::{ServerMove, ServerMoves, notice};
 use super::palette::CommandPalette;
 use super::registry::{
     self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, ExposeToAi, FocusFilter, HideFromAi,
-    LockCluster, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView,
-    RenameCluster, RetryConnection, SelectCluster, SelectRow, ShowAgentActivity, ShowAllNamespaces,
-    ShowHelmReleases, ShowRowMenu, ShowSettingsSection, ToggleKeepWatching, ToggleNamespace,
-    TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
+    OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
+    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowRowMenu,
+    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
+    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
 use super::row_menu;
-use super::scope_picker::{self, ScopePicker};
 use super::startup::StartupView;
 use super::terminal_model::ShellRequest;
 use super::terminal_view::{RestartBlocked, TerminalView};
@@ -892,7 +889,7 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Activity(_) | TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
+            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
                 return;
             }
         };
@@ -922,7 +919,7 @@ impl Workspace {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
             // Runs no session to start again.
-            TabKey::Activity(_) | TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
+            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
                 return;
             }
         };
@@ -961,11 +958,8 @@ impl Workspace {
                             core.exec(request.exec_request(Default::default()).at(server));
                         DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
                     }
-                    // It returned above: an activity tab has no session to start again.
-                    TabKey::Activity(_)
-                    | TabKey::Compare(..)
-                    | TabKey::Forwards(_)
-                    | TabKey::Helm(_) => {
+                    // It returned above: these tabs have no session to start again.
+                    TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
                         unreachable!("these tabs do not restart")
                     }
                 },
@@ -1078,10 +1072,10 @@ impl Workspace {
         let summary = self.cluster_summary(context, cx);
         let definition = match key {
             // The core ends a shell on any change of the exact URL, and a log session only when
-            // the endpoint changes. Agent activity depends on neither.
+            // the endpoint changes. A comparison depends on neither.
             TabKey::Shell(_) | TabKey::Helm(_) => summary.map_or(0, |c| c.definition),
             TabKey::Logs(_) => summary.map_or(0, |c| c.endpoint),
-            TabKey::Activity(_) | TabKey::Compare(..) => 0,
+            TabKey::Compare(..) => 0,
             // Pinned like a shell: the core ends a forward on the same changes.
             TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
         };
@@ -1489,7 +1483,7 @@ impl Workspace {
         };
         if let Some(view) = self.startup_view.take() {
             // Names as kubectl takes them (`deploy`, `po`, `Deployment.apps`), resolved by the
-            // same core resolver as the MCP server.
+            // core's resolver.
             let entry = match discovery.nav_entry(&view.kind) {
                 Ok(entry) => Some(entry.clone()),
                 Err(e @ flint_core::NavEntryError::Unresolved(_)) => {
@@ -2108,7 +2102,7 @@ impl Workspace {
         if let Some(error) = &model.settings_error {
             list = list.child(sidebar_error(
                 "settings-error",
-                "settings.toml is invalid. Until it is fixed, nothing is exposed to AI or trusted, and clusters on this machine are protected too.",
+                "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.",
                 error,
                 theme,
             ));
@@ -2130,7 +2124,6 @@ impl Workspace {
                 .as_deref()
                 .is_some_and(|members| members.contains(&cluster.info.name.as_str()));
             let presence = Presence::of(&cluster.state, is_active, states);
-            let exposure = (model.ai_exposure(cluster), model.ai_scope(cluster));
             let settings_ok = model.settings_error.is_none();
             let protection = (
                 model.protection(cluster),
@@ -2149,7 +2142,6 @@ impl Workspace {
                     cluster_details(model, cluster, states),
                     self.live_badge(&cluster.info.name, cx),
                 ),
-                exposure,
                 protection,
                 (
                     settings_ok,
@@ -2187,7 +2179,7 @@ impl Workspace {
         }
         for (i, (path, error)) in model.kubeconfig_errors.iter().enumerate() {
             // Only a sanitized summary, here and in the tooltip: the full parse error can quote
-            // lines of the file, credentials included (as the MCP server does).
+            // lines of the file, credentials included.
             let summary = safe_error_summary(error);
             let detail = format!("{}\n{summary}", path.display());
             list = list.child({
@@ -2331,7 +2323,6 @@ impl Workspace {
             String,
             Option<LiveBadge>,
         ),
-        (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
         (settings_ok, names, tag, keep_view, can_disconnect, subtitle_chars): (
             bool,
@@ -2355,7 +2346,6 @@ impl Workspace {
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
-        let changed = matches!(exposure, AiExposureState::ServerChanged { .. });
         let dot = presence
             .marker(theme)
             .id(SharedString::from(format!("cluster-dot-{name}")))
@@ -2492,50 +2482,8 @@ impl Workspace {
                                 })
                                 .test_support(),
                         )
-                    })
-                    // On a line of its own, so it never takes the server's room.
-                    .when(changed, |col| {
-                        col.child(
-                            div()
-                                .id(SharedString::from(format!("cluster-changed-{name}")))
-                                .pt_0p5()
-                                .flex()
-                                .child(Tag::warning().outline().xsmall().child("Cluster changed"))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(
-                                        "Cluster changed: this context points at a different \
-                                         server than the one exposed to AI agents.",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .test_support(),
-                        )
                     }),
             )
-            // Neutral: the toggle next to it already shows the exposure in the accent. "AI·" when
-            // agents may read only part of the cluster; a click shows what agents asked for
-            // (UP-16), with Edit AI Scope there.
-            .when_some(ai_scope.filter(|_| exposure.is_exposed()), |row, scope| {
-                let label = if scope.is_everything() { "AI" } else { "AI·" };
-                let tip = format!(
-                    "AI agents may read {}. Click to see what they asked for.",
-                    scope_picker::summary(&scope)
-                );
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("ai-scope-{name}")))
-                        .flex_none()
-                        .cursor_pointer()
-                        .aria_label(label)
-                        .aria_description(tip.clone())
-                        .child(Tag::secondary().outline().xsmall().child(label))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .on_click(registry::on_click_contained(ShowAgentActivity {
-                            cluster: name.clone(),
-                        }))
-                        .test_support(),
-                )
-            })
             .children(render_lock_button(
                 &name,
                 &control_title,
@@ -2544,13 +2492,6 @@ impl Workspace {
                 &trust,
                 settings_ok,
                 writes_paused,
-            ))
-            .child(self.render_exposure_toggle(
-                &name,
-                &control_title,
-                server,
-                exposure,
-                settings_ok,
             ));
         let row = row.test_support();
         let row = div()
@@ -2603,90 +2544,6 @@ impl Workspace {
         let summary = self.cluster_summary(&detail.object().cluster, cx)?;
         let tag = self.model.read(cx).cluster_tag(summary)?;
         Some(cluster_tag::tag_strip(tag, theme))
-    }
-
-    /// The Expose to AI button. Exposing asks for confirmation naming the context and server;
-    /// hiding does not. It is not a tab stop, so a stray Space or Enter cannot flip it.
-    fn render_exposure_toggle(
-        &self,
-        name: &str,
-        title: &str,
-        server: Option<String>,
-        exposure: AiExposureState,
-        settings_ok: bool,
-    ) -> AnyElement {
-        let cluster = name.to_owned();
-        let button = Button::new(SharedString::from(format!("expose-{name}")))
-            .icon(IconName::Bot)
-            .accessibility_label(exposure_label(title, &exposure))
-            .xsmall()
-            .tab_stop(false);
-        if !settings_ok {
-            return button
-                .ghost()
-                .disabled(true)
-                .tooltip("settings.toml is invalid; fix it to change AI exposure.")
-                .into_any_element();
-        }
-        if server.is_none() {
-            if matches!(exposure, AiExposureState::ServerChanged { .. }) {
-                // A stale entry for a context that lost its server: it can only be removed.
-                return button
-                    .ghost()
-                    .tooltip("Cluster changed: this context has no API server now. Click to remove its old AI exposure.")
-                    .on_click(registry::on_click_contained(HideFromAi { cluster }))
-                    .into_any_element();
-            }
-            return button
-                .ghost()
-                .disabled(true)
-                .tooltip("This context has no API server, so it cannot be exposed to AI.")
-                .into_any_element();
-        }
-        match exposure {
-            AiExposureState::Exposed => button
-                .primary()
-                .tooltip("Exposed to AI agents (Flint's MCP server, read-only). Click to hide.")
-                .on_click(registry::on_click_contained(HideFromAi { cluster }))
-                .into_any_element(),
-            AiExposureState::ServerChanged { .. } => {
-                // Either expose the new server (after confirming) or drop the stale entry. The
-                // wrapper keeps the click from also selecting the cluster row.
-                let menu = button
-                    .ghost()
-                    .tooltip(
-                        "Cluster changed: this context now points at a different server. Click \
-                         to expose it again or to remove the old exposure.",
-                    )
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        menu.item(PopupMenuItem::new("Expose at the new server…").on_click(
-                            registry::on_click(ExposeToAi {
-                                cluster: cluster.clone(),
-                            }),
-                        ))
-                        .item(
-                            PopupMenuItem::new("Remove the old exposure").on_click(
-                                registry::on_click(HideFromAi {
-                                    cluster: cluster.clone(),
-                                }),
-                            ),
-                        )
-                    });
-                div()
-                    .flex_none()
-                    // not-an-action: keeps the click on the menu button from selecting the row.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu)
-                    .into_any_element()
-            }
-            AiExposureState::Hidden => button
-                .ghost()
-                .tooltip(
-                    "Hidden from AI agents. Click to expose it to Flint's MCP server (read-only).",
-                )
-                .on_click(registry::on_click_contained(ExposeToAi { cluster }))
-                .into_any_element(),
-        }
     }
 
     fn render_nav_column(
@@ -3861,17 +3718,6 @@ fn lock_label(title: &str, protection: Protection) -> String {
     format!("Lock for {title}: {state}")
 }
 
-/// The accessible name of a cluster's AI exposure button: which cluster, and its exposure now.
-/// A context re-pointed at another server counts as hidden, so its name says so.
-fn exposure_label(title: &str, exposure: &AiExposureState) -> String {
-    let state = match exposure {
-        AiExposureState::Hidden => "hidden",
-        AiExposureState::Exposed => "exposed, read-only",
-        AiExposureState::ServerChanged { .. } => "cluster changed, hidden",
-    };
-    format!("AI exposure for {title}: {state}")
-}
-
 /// An entry of a cluster's lock menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockEntry {
@@ -4164,131 +4010,12 @@ fn trust_dialog(shown: &str, context: &str, server: &str, previous: Option<&str>
     }
 }
 
-/// Asks before exposing a cluster to AI agents (or before changing what they may read of an
-/// exposed one), naming the context and the server it points at, with the scope pickers under
-/// the text. Confirming runs `save` with the context, the server and the scope checked: one
-/// write of the entry and its scope. A scope with nothing chosen cannot be confirmed, and one
-/// that adds access to what is saved asks again, naming what it adds.
-fn confirm_expose(
-    window: &mut Window,
-    cx: &mut App,
-    model: Entity<ClustersModel>,
-    (context, server): (String, String),
-    dialog: DialogText,
-    picker: Entity<ScopePicker>,
-    save: impl Fn(&mut ClustersModel, String, String, AiScope) + 'static,
-) {
-    let content = picker.clone().into();
-    let state = {
-        let picker = picker.clone();
-        move |cx: &App| picker.read(cx).confirm_state(cx)
-    };
-    let save = Rc::new(save);
-    confirm::open_gated(window, cx, dialog, content, state, move |window, cx| {
-        // A name still typed in the namespace field is added first; one that is not a
-        // namespace name keeps the dialog open, saying so, rather than being dropped.
-        let Ok(scope) = picker.update(cx, |p, cx| p.confirmed_scope(window, cx)) else {
-            return false;
-        };
-        let added = picker.read(cx).added_access(&scope);
-        if added.is_empty() {
-            model.update(cx, |m, _| save(m, context.clone(), server.clone(), scope));
-            return true;
-        }
-        let question = broaden_dialog(&context, &server, &added, &scope);
-        let (model, save, context, server) =
-            (model.clone(), save.clone(), context.clone(), server.clone());
-        let answered = std::cell::Cell::new(false);
-        // The context and server stay on show, however long the list of what is added.
-        confirm::open_pinned(window, cx, question, 2, move |window, cx| {
-            if answered.replace(true) {
-                return;
-            }
-            let scope = scope.clone();
-            model.update(cx, |m, _| save(m, context.clone(), server.clone(), scope));
-            // This question closes by itself; the pickers under it close with it.
-            window.defer(cx, confirm::close_newest);
-        });
-        false
-    });
-}
-
-/// Asks before a save that lets agents read more than the saved scope, naming what it adds.
-/// Enter goes back to the pickers: only the button accepts it.
-fn broaden_dialog(context: &str, server: &str, added: &[String], scope: &AiScope) -> DialogText {
-    let context = flint_core::display::single_line(context);
-    let server = flint_core::redact::server_origin(server);
-    let added = flint_core::display::single_line(&added.join("; "));
-    let grant = flint_core::display::single_line(&scope_picker::summary(scope));
-    DialogText {
-        title: "Give AI agents more access?".into(),
-        text: format!(
-            "This adds: {added}.\n\nAgents will be able to read {grant}.\n\n\
-             Context: {context}\nServer: {server}"
-        ),
-        ok: "Add Access".into(),
-        cancel: "Go Back".into(),
-        id: "scope-broaden-description",
-        default_cancel: true,
-    }
-}
-
-/// The Edit AI Scope dialog of an exposed cluster: what agents may read now, and the pickers.
-fn scope_dialog(context: &str, server: &str, scope: &AiScope) -> DialogText {
-    let context = flint_core::display::single_line(context);
-    let server = flint_core::redact::server_origin(server);
-    DialogText {
-        title: "What may AI agents read?".into(),
-        text: format!(
-            "Agents using Flint's MCP server read only the namespaces and kinds chosen below; \
-             anything else looks to them as if the cluster were not exposed. Now: {}.\n\n\
-             Context: {context}\nServer: {server}",
-            scope_picker::summary(scope)
-        ),
-        ok: "Save".into(),
-        cancel: "Cancel".into(),
-        id: "scope-description",
-        default_cancel: false,
-    }
-}
-
-/// The Expose to AI confirmation, naming the context and the server it points at.
-fn expose_dialog(context: &str, server: &str, previous: Option<&str>) -> DialogText {
-    let context = flint_core::display::single_line(context);
-    let previous = previous.map(|previous| previous_address(server, previous));
-    let server = flint_core::redact::server_origin(server);
-    let mut text = format!(
-        "AI agents using Flint's MCP server will be able to read this cluster: resources, events \
-         and pod logs. They cannot change anything. Secret values are hidden, and so are values in \
-         pod logs, event messages and container arguments that look like credentials (tokens, \
-         passwords, keys). \
-         Everything else, ConfigMaps and env values included, reaches the agent as the cluster \
-         returns it, and a credential in an unusual format can get through. Below, you can limit \
-         them to some namespaces and kinds.\n\n\
-         Context: {context}\nServer: {server}"
-    );
-    if let Some(previous) = previous {
-        text.push_str(&format!(
-            "\n\nThis context was exposed at {previous}, which is a different server. What \
-             agents could read there is checked below."
-        ));
-    }
-    DialogText {
-        title: "Expose to AI agents?".into(),
-        text,
-        ok: "Expose".into(),
-        cancel: "Cancel".into(),
-        id: "expose-description",
-        default_cancel: false,
-    }
-}
-
 /// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
 /// card and its tooltip: parse errors can quote the file, which may hold credentials.
 /// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
 /// message and summary in its tooltip and for assistive technology.
 fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
-    let message = "settings.toml is invalid. Until it is fixed, nothing is exposed to AI or trusted, and clusters on this machine are protected too.";
+    let message = "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.";
     let summary = safe_error_summary(error);
     let tip = format!("{message}\n{summary}");
     div()
@@ -5116,10 +4843,10 @@ mod view_tests;
 mod tests {
     use super::{
         HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, ServerMove, access_mode_short_text,
-        control_name, exposure_label, layout, lock_label, lock_menu, mode_name, namespace_summary,
+        control_name, layout, lock_label, lock_menu, mode_name, namespace_summary,
         no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
     };
-    use flint_core::settings::{AiExposureState, PaneWidths, TrustState};
+    use flint_core::settings::{PaneWidths, TrustState};
     use flint_core::{Protection, WatchMode};
 
     #[test]
@@ -5159,9 +4886,6 @@ mod tests {
             super::server_text(Some(old)),
             super::unlock_dialog("dev", "dev", old).text,
             super::trust_dialog("dev", "dev", old, Some(new)).text,
-            super::expose_dialog("dev", old, Some(new)).text,
-            super::scope_dialog("dev", old, &Default::default()).text,
-            super::broaden_dialog("dev", old, &[], &Default::default()).text,
         ];
         assert!(
             texts[0].contains("Was https://proxy.example.com:6443, now https://other.example.com.")
@@ -5200,7 +4924,7 @@ mod tests {
         assert!(!quoted.contains('\u{202e}'), "{quoted:?}");
     }
 
-    // Each state has a name of its own, and a re-pointed context never reads as exposed.
+    // Each state has a name of its own.
     #[test]
     fn protection_control_names_say_the_state() {
         for (protection, state) in [
@@ -5212,19 +4936,6 @@ mod tests {
             assert_eq!(
                 lock_label("prod", protection),
                 format!("Lock for prod: {state}")
-            );
-        }
-        let changed = AiExposureState::ServerChanged {
-            exposed_server: "https://10.0.0.1:6443".into(),
-        };
-        for (exposure, state) in [
-            (AiExposureState::Hidden, "hidden"),
-            (AiExposureState::Exposed, "exposed, read-only"),
-            (changed, "cluster changed, hidden"),
-        ] {
-            assert_eq!(
-                exposure_label("prod", &exposure),
-                format!("AI exposure for prod: {state}")
             );
         }
     }
@@ -5371,8 +5082,6 @@ mod tests {
         for text in [
             super::unlock_dialog("staging", context, server).text,
             super::trust_dialog("staging", context, server, None).text,
-            super::expose_dialog(context, server, None).text,
-            super::scope_dialog(context, server, &Default::default()).text,
         ] {
             let servers: Vec<&str> = text.lines().filter(|l| l.starts_with("Server: ")).collect();
             assert_eq!(servers, ["Server: https://prod.example:6443"], "{text}");
@@ -5389,7 +5098,6 @@ mod tests {
         for text in [
             super::unlock_dialog("prod", "prod", grant).text,
             super::trust_dialog("prod", "prod", grant, None).text,
-            super::expose_dialog("prod", grant, None).text,
         ] {
             let line = format!("Server: {grant}");
             assert!(text.lines().any(|l| l == line), "{text}");
@@ -5422,45 +5130,6 @@ mod tests {
                  server.\n\nTrust survives a restart"
             ),
             "{moved}"
-        );
-    }
-
-    // covers UP-07, UP-08
-    #[test]
-    fn the_expose_confirmation_names_the_context_and_servers() {
-        let dialog = super::expose_dialog("kind-dev", "https://127.0.0.1:6443", None);
-        assert_eq!(
-            (
-                dialog.title.as_str(),
-                dialog.ok.as_str(),
-                dialog.cancel.as_str()
-            ),
-            ("Expose to AI agents?", "Expose", "Cancel")
-        );
-        assert!(
-            dialog
-                .text
-                .contains("Context: kind-dev\nServer: https://127.0.0.1:6443")
-        );
-        assert!(dialog.text.contains("cannot change anything"));
-        assert!(dialog.text.contains("Secret values are hidden"));
-        assert!(
-            dialog
-                .text
-                .contains("container arguments that look like credentials")
-        );
-        assert!(dialog.text.contains("ConfigMaps and env values included"));
-        assert!(!dialog.text.contains("different server"));
-        let moved = super::expose_dialog(
-            "kind-dev",
-            "https://127.0.0.1:6443",
-            Some("https://10.0.0.1:6443"),
-        );
-        assert!(moved.text.contains("Server: https://127.0.0.1:6443"));
-        assert!(
-            moved
-                .text
-                .contains("exposed at https://10.0.0.1:6443, which is a different server")
         );
     }
 

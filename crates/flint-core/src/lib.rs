@@ -1,12 +1,11 @@
 //! Flint's Kubernetes core: kubeconfig, connections, reads, and the runtime bridge to front ends.
 //!
 //! This crate must never depend on GPUI (ADR-0001). Front ends talk to the long-running core
-//! through [`CoreHandle`] (ADR-0002); one-shot callers such as the MCP server use the functions
-//! in [`cluster`] and [`read`] directly on their own tokio runtime.
+//! through [`CoreHandle`] (ADR-0002); one-shot callers use the functions in [`cluster`] and
+//! [`read`] directly on their own tokio runtime.
 
 pub mod access;
 pub mod action_kinds;
-pub mod activity;
 pub mod alerts;
 pub mod api_error;
 mod api_path;
@@ -34,6 +33,7 @@ pub mod handle;
 pub mod helm;
 pub mod karpenter_protect;
 pub mod keep_watching;
+pub mod keyfile;
 mod kind_use;
 pub mod kubeconfig;
 mod logging;
@@ -41,7 +41,10 @@ pub mod logs;
 mod manager;
 pub mod metrics;
 pub mod metrics_trend;
+mod namespace_request_watch;
+pub mod namespace_summary;
 pub mod paging;
+mod pod_requests;
 pub mod port_forward;
 pub mod problem_list;
 pub mod problems;
@@ -102,7 +105,7 @@ pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
 pub use settings::{Appearance, Keymap, Settings, WatchMode};
 pub use store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, SyncState};
-pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row};
+pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row, namespace_columns};
 pub use terminal::{TerminalSize, TerminalSnapshot};
 pub use thresholds::{
     ThresholdError, ThresholdIssue, ThresholdLevel, ThresholdMetric, ThresholdOverrides,

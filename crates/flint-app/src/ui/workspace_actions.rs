@@ -7,7 +7,7 @@
 //! the active log or shell tab's actions to them, and installs their guards, so those work and
 //! are checked wherever focus is.
 
-use flint_core::settings::{AiExposureState, AiScope, TrustState};
+use flint_core::settings::TrustState;
 use flint_core::{
     ClusterSummary, ConnectionState, LogSubject, NavEntry, PodSet, Protection, WatchMode,
     WorkloadTarget,
@@ -17,7 +17,6 @@ use gpui_kit::*;
 
 use std::rc::Rc;
 
-use super::super::activity_view::ActivityView;
 use super::super::helm_view::{HelmView, Pane as HelmPane};
 use super::super::registry::{
     RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory, ShowHelmManifest,
@@ -26,7 +25,6 @@ use super::super::registry::{
 use flint_core::compare::CompareTarget;
 use flint_core::keep_watching::SessionKeepWatching;
 
-use super::super::clusters::ClustersModel;
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
 use super::super::detail::{DetailView, Opening, refused};
@@ -43,30 +41,29 @@ use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
     CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown,
-    ExtendSelectionUp, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
-    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideFromAi, HideOthers, JumpToEnd,
-    JumpToStart, LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs,
-    OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
-    PrevMatch, PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
-    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
-    ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
-    ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
+    FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack,
+    GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
+    NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem,
+    OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
+    OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs,
+    Refresh, ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
+    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
+    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex,
+    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
+    ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
+    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession,
-    ShowAgentActivity, ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching,
-    UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
+    StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
@@ -85,13 +82,9 @@ use super::super::registry::{
     StopPortForward,
 };
 use super::super::resource_actions::{self, ResourceAction};
-use super::super::scope_picker::ScopePicker;
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
-use super::{
-    MainPanes, Pane, Workspace, confirm_expose, confirm_trust, confirm_unlock, expose_dialog,
-    scope_dialog,
-};
+use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
 /// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
 /// given `$check`, passes it. It expands to a closure that captures nothing, so it is the plain
@@ -137,8 +130,6 @@ impl Workspace {
         .bind::<About>(Self::about)
         .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
         .bind::<SelectCluster>(Self::select_cluster)
-        .bind::<ExposeToAi>(Self::expose_to_ai)
-        .bind::<HideFromAi>(Self::hide_from_ai)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, true, cx);
@@ -157,8 +148,6 @@ impl Workspace {
             let cluster = a.cluster.clone();
             ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
         })
-        .bind::<EditAiScope>(Self::edit_ai_scope)
-        .bind::<ShowAgentActivity>(Self::show_agent_activity)
         .bind::<ShowHelmReleases>(Self::show_helm_releases)
         .bind::<RefreshHelmReleases>(|ws, _, _, cx| ws.on_helm(cx, HelmView::refresh))
         .bind::<SelectHelmRelease>(|ws, a, _, cx| {
@@ -349,8 +338,6 @@ impl Workspace {
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<SelectCluster>(&a.cluster, cx),
             )
-            .add::<ExposeToAi>(Self::settings_ok, |ws, a, cx| ws.check_expose(a, cx))
-            .add::<HideFromAi>(Self::settings_ok, |ws, a, cx| ws.check_hide(a, cx))
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
@@ -371,13 +358,6 @@ impl Workspace {
             .add::<CancelSignIn>(
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<CancelSignIn>(&a.cluster, cx),
-            )
-            .add::<EditAiScope>(Self::settings_ok, |ws, a, cx| {
-                ws.scope_change(a, cx).map(drop)
-            })
-            .add::<ShowAgentActivity>(
-                |_, _| true,
-                |ws, a, cx| ws.check_cluster::<ShowAgentActivity>(&a.cluster, cx),
             )
             .add::<ShowHelmReleases>(
                 |_, _| true,
@@ -412,7 +392,7 @@ impl Workspace {
                 |ws, a, cx| ws.check_open_view(a, cx),
             )
             .add::<OpenObject>(
-                |ws, _| ws.cluster.is_some(),
+                |ws, _| ws.cluster.is_some() || ws.sets.is_open(),
                 |ws, a, cx| ws.check_open_object(a, cx),
             )
             .add::<OpenCrossClusterProblem>(
@@ -1078,55 +1058,6 @@ impl Workspace {
         }
     }
 
-    /// [`ExposeToAi`]: a context with a server, not exposed already. Returns the server and the
-    /// one exposed before, if the context moved.
-    fn exposure_change(
-        &self,
-        action: &ExposeToAi,
-        cx: &App,
-    ) -> Result<(String, Option<String>), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<ExposeToAi>(
-                "settings.toml is invalid",
-            ));
-        }
-        self.check_cluster::<ExposeToAi>(&action.cluster, cx)?;
-        let cluster = self.cluster_summary(&action.cluster, cx).expect("checked");
-        let Some(server) = cluster.info.grant_server() else {
-            return Err(ActionError::rejected::<ExposeToAi>(
-                "the context has no API server",
-            ));
-        };
-        match self.model.read(cx).ai_exposure(cluster) {
-            AiExposureState::Exposed => Err(ActionError::rejected::<ExposeToAi>(
-                "the cluster is exposed already",
-            )),
-            AiExposureState::Hidden => Ok((server, None)),
-            AiExposureState::ServerChanged { exposed_server } => Ok((server, Some(exposed_server))),
-        }
-    }
-
-    fn check_expose(&self, action: &ExposeToAi, cx: &App) -> Result<(), ActionError> {
-        self.exposure_change(action, cx).map(|_| ())
-    }
-
-    /// [`HideFromAi`]: an exposed context (or a stale exposure); hiding a hidden one is a no-op.
-    fn check_hide(&self, action: &HideFromAi, cx: &App) -> Result<(), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<HideFromAi>(
-                "settings.toml is invalid",
-            ));
-        }
-        self.check_cluster::<HideFromAi>(&action.cluster, cx)?;
-        let cluster = self.cluster_summary(&action.cluster, cx).expect("checked");
-        match self.model.read(cx).ai_exposure(cluster) {
-            AiExposureState::Hidden => Err(ActionError::rejected::<HideFromAi>(
-                "the cluster is hidden already",
-            )),
-            _ => Ok(()),
-        }
-    }
-
     /// Whether `cluster` is protected (ADR-0015): Shell (and every later action that changes
     /// the cluster) is refused there, saying so. A context Flint does not know is protected.
     pub(in crate::ui) fn is_protected(&self, cluster: &str, cx: &App) -> bool {
@@ -1593,86 +1524,6 @@ impl Workspace {
             .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
     }
 
-    /// Opens the confirmation naming the context and its server (and the previous server, when
-    /// the context moved); confirming exposes it.
-    fn expose_to_ai(&mut self, action: &ExposeToAi, window: &mut Window, cx: &mut Context<Self>) {
-        match self.exposure_change(action, cx) {
-            Ok((server, previous)) => {
-                let model = self.model.clone();
-                let dialog = expose_dialog(&action.cluster, &server, previous.as_deref());
-                // A re-pointed context starts from what agents could read at its old server, so
-                // exposing it again never widens it unseen.
-                let saved = previous
-                    .and_then(|_| self.model.read(cx).settings.ai_scope_saved(&action.cluster))
-                    .unwrap_or_default();
-                let picker = self.scope_picker(&action.cluster, &saved, window, cx);
-                let target = (action.cluster.clone(), server);
-                confirm_expose(
-                    window,
-                    cx,
-                    model,
-                    target,
-                    dialog,
-                    picker,
-                    ClustersModel::expose_to_ai,
-                );
-            }
-            Err(e) => tracing::warn!("{e}"),
-        }
-    }
-
-    /// [`EditAiScope`]: an exposed context, at the server it points at now. Returns the server
-    /// and the scope it has.
-    fn scope_change(
-        &self,
-        action: &EditAiScope,
-        cx: &App,
-    ) -> Result<(String, AiScope), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<EditAiScope>(
-                "settings.toml is invalid",
-            ));
-        }
-        self.check_cluster::<EditAiScope>(&action.cluster, cx)?;
-        let cluster = self.cluster_summary(&action.cluster, cx).expect("checked");
-        let model = self.model.read(cx);
-        match (model.ai_scope(cluster), cluster.info.grant_server()) {
-            (Some(scope), Some(server)) => Ok((server, scope)),
-            _ => Err(ActionError::rejected::<EditAiScope>(
-                "the cluster is not exposed to AI agents",
-            )),
-        }
-    }
-
-    /// Opens (or shows) the cluster's agent activity tab, focused (UP-16). Any context has one:
-    /// a cluster hidden from agents again still shows what they read while it was exposed.
-    fn show_agent_activity(
-        &mut self,
-        action: &ShowAgentActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(e) = self.check_cluster::<ShowAgentActivity>(&action.cluster, cx) {
-            tracing::warn!("{e}");
-            return;
-        }
-        let model = self.model.clone();
-        let cluster = action.cluster.clone();
-        let key = TabKey::Activity(cluster.clone());
-        let tab_cluster = self.tab_cluster(&key, cx);
-        let server = tab_cluster.server.clone();
-        self.open_tab(
-            key,
-            tab_cluster,
-            move |_, cx| {
-                DockTab::Activity(cx.new(|cx| ActivityView::new(model, cluster, server, cx)))
-            },
-            true,
-            window,
-            cx,
-        );
-    }
-
     /// Runs `apply` on the Helm releases tab shown.
     fn on_helm(
         &mut self,
@@ -1775,61 +1626,6 @@ impl Workspace {
     /// Every cluster in kubeconfig, as last reported.
     pub(in crate::ui) fn known_clusters<'a>(&self, cx: &'a App) -> &'a [ClusterSummary] {
         &self.model.read(cx).clusters
-    }
-
-    /// Opens the scope dialog of an exposed cluster; saving rewrites its entry with the new
-    /// scope.
-    fn edit_ai_scope(&mut self, action: &EditAiScope, window: &mut Window, cx: &mut Context<Self>) {
-        match self.scope_change(action, cx) {
-            Ok((server, scope)) => {
-                let model = self.model.clone();
-                let dialog = scope_dialog(&action.cluster, &server, &scope);
-                let picker = self.scope_picker(&action.cluster, &scope, window, cx);
-                // Saved only if the scope on disk is still the one shown.
-                let from = scope.clone();
-                let target = (action.cluster.clone(), server);
-                // Changes the scope only: never exposes a cluster hidden meanwhile.
-                confirm_expose(
-                    window,
-                    cx,
-                    model,
-                    target,
-                    dialog,
-                    picker,
-                    move |m: &mut ClustersModel, cluster, server, scope| {
-                        m.set_ai_scope(cluster, server, from.clone(), scope)
-                    },
-                );
-            }
-            Err(e) => tracing::warn!("{e}"),
-        }
-    }
-
-    /// The scope pickers for `cluster`, with `scope` checked: its kinds from discovery, and its
-    /// namespaces when it is the active cluster (whose namespaces are watched).
-    fn scope_picker(
-        &self,
-        cluster: &str,
-        scope: &AiScope,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ScopePicker> {
-        let kinds = self
-            .model
-            .read(cx)
-            .discovery
-            .get(cluster)
-            .and_then(|d| d.discovery.clone());
-        let namespaces = if self.cluster.as_deref() == Some(cluster) {
-            self.namespaces.clone()
-        } else {
-            Vec::new()
-        };
-        let scope = scope.clone();
-        cx.new(|cx| {
-            let kinds = kinds.as_ref().map_or(&[][..], |d| d.kinds.as_slice());
-            ScopePicker::new(&namespaces, kinds, &scope, window, cx)
-        })
     }
 
     /// Opens the confirmation naming the context and its server; confirming unlocks it until
@@ -2012,16 +1808,6 @@ impl Workspace {
                 let cluster = action.cluster.clone();
                 self.model
                     .update(cx, |m, cx| m.untrust_cluster(cluster, cx));
-            }
-            Err(e) => tracing::warn!("{e}"),
-        }
-    }
-
-    fn hide_from_ai(&mut self, action: &HideFromAi, _: &mut Window, cx: &mut Context<Self>) {
-        match self.check_hide(action, cx) {
-            Ok(()) => {
-                let cluster = action.cluster.clone();
-                self.model.update(cx, |m, _| m.hide_from_ai(cluster));
             }
             Err(e) => tracing::warn!("{e}"),
         }
@@ -2390,17 +2176,6 @@ mod view_tests;
 #[cfg(test)]
 #[path = "header_tests.rs"]
 mod header_tests;
-
-#[cfg(test)]
-#[path = "expose_tests.rs"]
-mod expose_tests;
-
-#[cfg(test)]
-#[path = "activity_tests.rs"]
-mod activity_tests;
-#[cfg(test)]
-#[path = "scope_tests.rs"]
-mod scope_tests;
 
 #[cfg(test)]
 #[path = "protect_tests.rs"]

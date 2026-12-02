@@ -1,0 +1,341 @@
+//! Namespace totals from the list watches, the pod requests watch and the pod metrics poll.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::dashboard::namespace_problems;
+use crate::metrics::{MetricsError, PodSample, Usage};
+use crate::problems::{Problem, ProblemId, ProblemKind};
+use crate::telemetry::{PodKey, TelemetryUpdates, UsageRead};
+use crate::{ClusterId, CoreHandle, KindId, KindSnapshot, NamespaceLimit, Subscription};
+use tokio::sync::watch;
+
+/// Published requests. Each lane publishes only its total, and the presence of a namespace
+/// certifies it was listed (including empty namespaces in a limited watch).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamespaceRequests {
+    pub(crate) all: bool,
+    pub(crate) totals: HashMap<Arc<str>, Usage>,
+}
+
+impl NamespaceRequests {
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(all: bool, totals: impl IntoIterator<Item = (&'static str, Usage)>) -> Self {
+        Self {
+            all,
+            totals: totals
+                .into_iter()
+                .map(|(ns, usage)| (Arc::from(ns), usage))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn get(&self, namespace: &str) -> Option<Usage> {
+        self.totals
+            .get(namespace)
+            .copied()
+            .or_else(|| self.all.then_some(Usage::default()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NamespaceUsage {
+    #[default]
+    Unknown,
+    Current(Usage),
+    NotInstalled,
+    Forbidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NamespaceRow {
+    pub problems: Option<u64>,
+    pub pods: Option<u64>,
+    pub requests: Option<Usage>,
+    pub usage: NamespaceUsage,
+}
+
+/// The namespaces a pods list has actually read. A covered namespace with no rows has zero pods.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    #[default]
+    None,
+    All,
+    Listed(Arc<NamespaceLimit>),
+}
+
+impl Coverage {
+    pub(crate) fn of(snapshot: &KindSnapshot) -> Self {
+        if snapshot.stand_in {
+            return Self::None;
+        }
+        if let Some(limit) = &snapshot.limited_to {
+            return Self::Listed(limit.clone());
+        }
+        if snapshot.state.is_current() {
+            Self::All
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn includes(&self, namespace: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Listed(limit) => limit.is_current(namespace),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamespaceSummary {
+    pods: HashMap<Arc<str>, u64>,
+    pod_coverage: Coverage,
+    /// `None` while the telemetry pass could not check pods or workloads.
+    problems: Option<HashMap<String, u32>>,
+    requests: Arc<NamespaceRequests>,
+    usage: HashMap<Arc<str>, Usage>,
+    metrics: NamespaceUsage,
+}
+
+impl NamespaceSummary {
+    /// Sums pod counts, problems and usage in one pass over each source.
+    pub fn of(
+        pods: &Arc<KindSnapshot>,
+        problems: &ProblemRead,
+        requests: Arc<NamespaceRequests>,
+        metrics: &UsageRead<PodKey, PodSample>,
+    ) -> Self {
+        let mut summary = Self {
+            requests,
+            ..Self::default()
+        };
+        summary.read_pods(pods);
+        summary.read_problems(problems);
+        summary.read_metrics(metrics);
+        summary
+    }
+
+    fn read_pods(&mut self, pods: &Arc<KindSnapshot>) {
+        self.pods.clear();
+        self.pod_coverage = Coverage::of(pods);
+        for row in &pods.rows {
+            if let Some(namespace) = &row.namespace
+                && self.pod_coverage.includes(namespace)
+            {
+                *self.pods.entry(namespace.clone()).or_default() += 1;
+            }
+        }
+    }
+
+    fn read_problems(&mut self, read: &ProblemRead) {
+        self.problems = namespace_problems(&read.problems, &read.settling, &read.unchecked);
+    }
+
+    fn read_metrics(&mut self, metrics: &UsageRead<PodKey, PodSample>) {
+        self.usage.clear();
+        self.metrics = match metrics {
+            UsageRead::Current(samples) => {
+                for ((namespace, _), sample) in samples.iter() {
+                    let total = if let Some(total) = self.usage.get_mut(namespace.as_str()) {
+                        total
+                    } else {
+                        self.usage.entry(Arc::from(namespace.as_str())).or_default()
+                    };
+                    *total = total.saturating_add(sample.usage);
+                }
+                NamespaceUsage::Current(Usage::default())
+            }
+            UsageRead::Unavailable(MetricsError::NotInstalled) => NamespaceUsage::NotInstalled,
+            UsageRead::Unavailable(MetricsError::Forbidden(_)) => NamespaceUsage::Forbidden,
+            _ => NamespaceUsage::Unknown,
+        };
+    }
+
+    pub fn row(&self, namespace: &str) -> NamespaceRow {
+        let pods = self
+            .pod_coverage
+            .includes(namespace)
+            .then(|| self.pods.get(namespace).copied().unwrap_or_default());
+        // The pass sees the whole cluster, but a namespace this list does not cover (limited
+        // access, a lane between watches) stays unavailable like its pod count.
+        let problems = self
+            .problems
+            .as_ref()
+            .filter(|_| pods.is_some())
+            .map(|problems| problems.get(namespace).copied().map_or(0, u64::from));
+        NamespaceRow {
+            pods,
+            problems,
+            requests: pods.and_then(|_| self.requests.get(namespace)),
+            usage: match self.metrics {
+                NamespaceUsage::Current(_) => self
+                    .usage
+                    .get(namespace)
+                    .copied()
+                    .or_else(|| (pods == Some(0)).then_some(Usage::default()))
+                    .map_or(NamespaceUsage::Unknown, NamespaceUsage::Current),
+                state => state,
+            },
+        }
+    }
+}
+
+/// Live inputs of a Namespaces list or namespace overview. Dropping this releases its watches.
+pub struct NamespaceWatch {
+    core: CoreHandle,
+    cluster: ClusterId,
+    pods: Subscription,
+    requests: Option<watch::Receiver<Arc<NamespaceRequests>>>,
+    metrics: TelemetryUpdates,
+}
+
+impl NamespaceWatch {
+    pub async fn open(core: CoreHandle, cluster: ClusterId) -> Self {
+        let pods = core.subscribe(&cluster, &KindId::pods());
+        let metrics = core.telemetry_updates();
+        let requests = core.open_namespace_requests(&cluster).await;
+        Self {
+            core,
+            cluster,
+            pods,
+            requests,
+            metrics,
+        }
+    }
+
+    pub async fn changed(&mut self) -> bool {
+        tokio::select! {
+            changed = self.pods.changed() => changed,
+            changed = self.metrics.changed() => changed,
+            changed = request_changed(&mut self.requests) => {
+                if !changed {
+                    self.requests = None;
+                }
+                true
+            }
+        }
+    }
+
+    pub fn inputs(&self) -> NamespaceInputs {
+        let telemetry = self
+            .core
+            .telemetry(&self.cluster)
+            .filter(|feed| !feed.stopped);
+        NamespaceInputs {
+            pods: self.pods.peek(),
+            problems: telemetry
+                .as_ref()
+                .map_or_else(ProblemRead::default, |feed| ProblemRead {
+                    problems: feed.snapshot.problems.clone(),
+                    settling: feed.snapshot.settling.clone(),
+                    unchecked: feed.snapshot.unchecked.clone(),
+                }),
+            requests: self
+                .requests
+                .as_ref()
+                .map_or_else(Arc::default, |rx| rx.borrow().clone()),
+            metrics: telemetry.map_or_else(UsageRead::default, |feed| feed.reads.pod_usage),
+        }
+    }
+}
+
+async fn request_changed(requests: &mut Option<watch::Receiver<Arc<NamespaceRequests>>>) -> bool {
+    match requests {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// The problems of one telemetry pass. Without a feed every kind is unchecked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProblemRead {
+    problems: Arc<[Problem]>,
+    settling: Vec<ProblemId>,
+    unchecked: Vec<ProblemKind>,
+}
+
+impl Default for ProblemRead {
+    fn default() -> Self {
+        Self {
+            problems: Arc::from([]),
+            settling: Vec::new(),
+            unchecked: ProblemKind::ALL.to_vec(),
+        }
+    }
+}
+
+impl ProblemRead {
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(
+        problems: Vec<Problem>,
+        settling: Vec<ProblemId>,
+        unchecked: Vec<ProblemKind>,
+    ) -> Self {
+        Self {
+            problems: problems.into(),
+            settling,
+            unchecked,
+        }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.problems, &other.problems)
+            && self.settling == other.settling
+            && self.unchecked == other.unchecked
+    }
+}
+
+/// A cheap snapshot of the inputs, for summing off the UI thread.
+pub struct NamespaceInputs {
+    pods: Arc<KindSnapshot>,
+    problems: ProblemRead,
+    requests: Arc<NamespaceRequests>,
+    metrics: UsageRead<PodKey, PodSample>,
+}
+
+impl NamespaceInputs {
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pods, &other.pods)
+            && self.problems.same_as(&other.problems)
+            && (Arc::ptr_eq(&self.requests, &other.requests) || self.requests == other.requests)
+            && self.same_metrics(other)
+    }
+
+    fn same_metrics(&self, other: &Self) -> bool {
+        match (&self.metrics, &other.metrics) {
+            (UsageRead::Current(a), UsageRead::Current(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a == b,
+        }
+    }
+
+    /// Reuse the counts and usage when only another input changed.
+    pub fn summarise(&self, previous: Option<(&Self, &NamespaceSummary)>) -> NamespaceSummary {
+        let Some((inputs, mut summary)) =
+            previous.map(|(inputs, summary)| (inputs, summary.clone()))
+        else {
+            return NamespaceSummary::of(
+                &self.pods,
+                &self.problems,
+                self.requests.clone(),
+                &self.metrics,
+            );
+        };
+        if !Arc::ptr_eq(&self.pods, &inputs.pods) {
+            summary.read_pods(&self.pods);
+        }
+        if !self.problems.same_as(&inputs.problems) {
+            summary.read_problems(&self.problems);
+        }
+        if !self.same_metrics(inputs) {
+            summary.read_metrics(&self.metrics);
+        }
+        summary.requests = self.requests.clone();
+        summary
+    }
+}
+
+#[cfg(test)]
+#[path = "namespace_summary_tests.rs"]
+mod tests;

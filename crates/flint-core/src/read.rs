@@ -1,8 +1,7 @@
 //! Read-only access to cluster objects through kube's dynamic API: discovery, list, get, events,
 //! and pod logs.
 //!
-//! These functions apply no policy. Callers decide limits, redaction, and who may see what (the
-//! MCP server does this in `flint-mcp`; the UI will use these directly).
+//! These functions apply no policy. Callers decide limits, redaction, and who may see what.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -878,13 +877,6 @@ async fn events_within<F: Future<Output = Result<(Vec<Event>, bool), ClusterErro
     tokio::time::timeout(left, request())
         .await
         .unwrap_or_else(|_| Err(ClusterError::timeout(deadline, None)))
-}
-
-/// Removes `metadata.managedFields`, which is noise in every view.
-pub fn strip_managed_fields(value: &mut serde_json::Value) {
-    if let Some(meta) = value.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-        meta.remove("managedFields");
-    }
 }
 
 /// Filters on the object an event is about, for [`events`].

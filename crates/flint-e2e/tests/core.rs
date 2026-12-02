@@ -2095,7 +2095,7 @@ async fn closing_or_dropping_a_shell_closes_its_connection() {
 // covers UP-15
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_reads_logs_and_events_as_written() {
-    // Redaction is for agents (`flint mcp`); people see their own cluster's text unchanged.
+    // People see their own cluster's text unchanged: redaction is for logs Flint writes.
     let server = FakeApiServer::start().await.unwrap();
     let token = "Authorization: Bearer s3cr3t-t0ken-value-0123";
     let url = "https://bot:hunter2@registry.example.com";
@@ -2326,9 +2326,9 @@ async fn an_unread_event_queue_stays_bounded_through_reloads_and_discoveries() {
         .await
         .expect("rediscovered");
     }
-    // The list, the active cluster, its connection (both phases), its discovery, settings and
-    // the activity log at most: not one per run.
-    assert!(events.len() <= 7, "{} events queued", events.len());
+    // The list, the active cluster, its connection (both phases), its discovery and settings at
+    // most: not one per run.
+    assert!(events.len() <= 6, "{} events queued", events.len());
     let mut generation = None;
     let mut discovered = None;
     while !events.is_empty() {
