@@ -4208,3 +4208,64 @@ async fn a_filtered_merged_tab_catching_up_on_many_edits_keeps_the_readers_place
     assert_eq!(top(cx), Some(500));
     assert!(!view.read_with(cx, |v, _| v.list.is_following_tail()));
 }
+
+// a selection made on a filtered tab while its rows are still in the old order is dropped when
+// the new order is installed: its range would cover other lines.
+#[gpui_kit::test]
+async fn a_selection_made_while_the_order_is_pending_is_dropped(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    for n in 0..20u64 {
+        let pod = if n % 2 == 0 { "web-1" } else { "web-2" };
+        let error = if n % 5 == 4 { "ERROR " } else { "" };
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{n:02}Z {error}line {n}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    }
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    run(
+        cx,
+        window,
+        "logs::ToggleErrorsOnly",
+        serde_json::Value::Null,
+    );
+    until_rows(cx, window, &view, 4).await;
+    run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
+    assert!(view.read_with(cx, |v, _| v.order_pending));
+    view.update(cx, |v, _| v.selection = Some(LineSelection::new(4, 9)));
+    until_rows(cx, window, &view, 4).await;
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.snapshot.lines.order(), flint_core::LogOrder::Grouped);
+        assert_eq!(v.selection, None);
+    });
+}
+
+// a line that arrives after a pause between the ends of a selection in a display order was never
+// selected: the selection ends instead of taking it in.
+#[gpui_kit::test]
+async fn a_selection_ends_when_a_line_lands_inside_it_in_merged_order(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut lines = Feed::new(100);
+    let push = |lines: &mut Feed, pod: &str, secs: u64| {
+        let mut line = LogLine::parse(&format!("2024-05-01T12:00:{secs:02}Z line {secs}"), false);
+        line.source = Some(Arc::new(LineSource::new(pod, "app")));
+        lines.buffer.push(line);
+    };
+    push(&mut lines, "web-1", 0);
+    push(&mut lines, "web-2", 10);
+    feed(cx, &view, lines.streaming());
+    draw(cx, window);
+    view.update(cx, |v, _| v.selection = Some(LineSelection::new(0, 1)));
+    // Nothing new: the selection stays.
+    feed(cx, &view, lines.streaming());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selection),
+        Some(LineSelection::new(0, 1))
+    );
+    push(&mut lines, "web-1", 5);
+    feed(cx, &view, lines.streaming());
+    assert_eq!(view.read_with(cx, |v, _| v.selection), None);
+}

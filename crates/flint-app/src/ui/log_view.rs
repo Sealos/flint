@@ -635,7 +635,13 @@ impl LogView {
         }
         let lines = self.snapshot.lines.clone();
         if let Some(selection) = self.selection {
-            self.selection = selection.clamp_since(&lines, &previous_lines);
+            // In a display order a line that arrives after a pause can land between the ends
+            // of the selection: it was never selected, so the selection ends. Arrival order
+            // only appends.
+            self.selection = (lines.order() == LogOrder::Arrival
+                || lines.end_id() == previous_lines.end_id())
+            .then(|| selection.clamp_since(&lines, &previous_lines))
+            .flatten();
             if self.selection.is_none() {
                 self.end_selection();
             }
@@ -703,6 +709,9 @@ impl LogView {
     /// lines in the old order. The caller takes the list to the new rows and searches again.
     pub(super) fn switch_order(&mut self) {
         self.order_pending = false;
+        // A selection made in the old order (a filtered tab stays selectable until its new rows
+        // land) is a range of other lines in the new one.
+        self.end_selection();
         let lines = self.snapshot.lines.ordered(self.log_order());
         self.snapshot = Arc::new(LogSnapshot {
             lines,
