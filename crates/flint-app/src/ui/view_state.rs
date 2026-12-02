@@ -882,6 +882,8 @@ pub struct HelmTabState {
     pub release: Option<String>,
     /// The lines shown in the pane, including any loading or error message.
     pub lines: Vec<String>,
+    /// The pane has more lines than `lines` holds.
+    pub truncated: bool,
 }
 
 /// A compare tab: what it says of the object on each cluster.

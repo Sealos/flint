@@ -26,6 +26,9 @@ use super::registry::{
 
 const ROW_HEIGHT: f32 = 24.;
 const LINE_HEIGHT: f32 = 18.;
+/// Lines of a pane the automation state carries: every state read copies them.
+#[cfg(any(test, feature = "automation"))]
+const STATE_MAX_LINES: usize = 2000;
 const PANE_LOADING: &str = "Loading…";
 /// Lines moved by Page Up and Page Down.
 const PAGE: usize = 20;
@@ -312,14 +315,17 @@ impl HelmView {
             _ if release.is_none() => Vec::new(),
             Load::Loading => vec![PANE_LOADING.to_owned()],
             Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
-            Load::Ready(lines) => (0..lines.len())
+            Load::Ready(lines) => (0..lines.len().min(STATE_MAX_LINES))
                 .map(|ix| lines.line(ix).to_owned())
                 .collect(),
         };
+        let truncated = matches!(&self.content, Load::Ready(lines) if lines.len() > STATE_MAX_LINES)
+            && release.is_some();
         super::view_state::HelmTabState {
             pane: self.pane.label().to_lowercase(),
             release,
             lines,
+            truncated,
         }
     }
 
@@ -932,6 +938,12 @@ mod tests {
             let message = error.to_string();
             view.content = Load::Failed(error);
             assert_eq!(view.view_state().lines, [message]);
+
+            let long = "x\n".repeat(super::STATE_MAX_LINES + 5);
+            view.content = Load::Ready(Lines::new(long));
+            let state = view.view_state();
+            assert_eq!(state.lines.len(), super::STATE_MAX_LINES);
+            assert!(state.truncated);
 
             view.selected = None;
             let state = view.view_state();

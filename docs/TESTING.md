@@ -186,11 +186,11 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     - `shell` (shell tabs): `{cols, rows, live, exit_code, cursor: {row, col}, scrolled_back, screen}`, where `screen`
       is the screen's rows as drawn, as text (trailing blanks and the blank rows at the bottom left out, at most 200):
       the newest output, or history while `scrolled_back`.
-    - `helm` holds `{pane, release, lines}` for Helm release tabs and is null for other tabs.
+    - `helm` holds `{pane, release, lines, truncated}` for Helm release tabs and is null for other tabs.
       `pane` is `details`, `history`, `values` or `manifest`.
       `release` is the selected `namespace/name`, or null with no selection. `lines` holds the pane's text in order,
       with the same masking as the Values and Manifest panes. It contains one message while loading or on a pane
-      error, and is empty with no selection. The release list is in `activity.rows`.
+      error, and is empty with no selection. At most 2000 lines are held; `truncated` says there were more. The release list is in `activity.rows`.
   - `state.menu`: the open context menu or drop-down, or null: `{owner, note, entries: [{label, enabled, reason,
     checked, submenu: [{label, enabled}]}]}`. Entries are what can be chosen: notes and separators are left out.
     - A row's menu has `owner` `row-menu-<uid>`, `note` (why nothing can open: the cluster is not connected) and each
