@@ -74,6 +74,7 @@ impl Workspace {
         };
         // Every read stays on the definition the screen opens on.
         let pin = active.read_pin();
+        let slot = active.slot_binding();
         let connected = matches!(active.state, ConnectionState::Connected(_));
         let core = model.core().clone();
         self.navigated(cx);
@@ -81,7 +82,15 @@ impl Workspace {
             self.remember_place(&Place::external_secrets(), cx);
         }
         self.close_list(cx);
-        let view = cx.new(|cx| ExternalSecretsView::new(core, cluster, pin, kinds, connected, cx));
+        // A refresh from the screen is bound to the connection it opens on, its credentials too.
+        let guard = self.connection_guard(&cluster, cx);
+        let view = cx.new(|cx| {
+            let mut view = ExternalSecretsView::new(core, cluster, pin, kinds, connected, cx);
+            if let Some(guard) = guard {
+                view.bind_refresh(slot, guard);
+            }
+            view
+        });
         let focus = view.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         release_unfocused_input(window, cx);

@@ -12,7 +12,7 @@ use gpui_kit::TestAppContext;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use super::{Place, nothing_to_refresh_text, result_text, results_text, review_text};
+use super::{Entry, Place, nothing_to_refresh_text, result_text, results_text, review_text};
 use crate::ui::external_secrets::{Input, Loaded, OpenScope, ScreenModel};
 use crate::ui::support_tests::{TestWorkspace, entry, open_workspace, section, standard_sections};
 
@@ -167,18 +167,23 @@ fn target(name: &str) -> RefreshTarget {
     }
 }
 
-// covers UP-131: one confirmation lists every target, says why one will not be refreshed, and
-// keeps the cluster, server and store on show.
+fn listed(name: &str, why: Option<&str>, warnings: &[&str]) -> Entry {
+    Entry {
+        target: target(name),
+        why: why.map(str::to_owned),
+        warnings: warnings.iter().map(|w| (*w).to_owned()).collect(),
+    }
+}
+
+// covers UP-131: one confirmation lists every target, says why one will not be refreshed or what
+// its review warns about, and keeps the cluster, server and store on show.
 #[test]
 fn the_confirmation_lists_every_target_and_where() {
     let store = vault();
     let entries = [
-        (target("api"), None),
-        (
-            target("gone"),
-            Some("the object no longer exists".to_owned()),
-        ),
-        (target("worker"), None),
+        listed("api", None, &[]),
+        listed("gone", Some("the object no longer exists"), &[]),
+        listed("worker", None, &["Managed by Argo CD app shop."]),
     ];
     let (text, pinned) = review_text(&place(&store), &entries, 0);
     assert_eq!(
@@ -189,12 +194,13 @@ fn the_confirmation_lists_every_target_and_where() {
     assert_eq!(text.cancel, "Cancel");
     let lines: Vec<&str> = text.text.lines().collect();
     assert!(lines[0].contains("force-sync"), "{}", lines[0]);
+    assert_eq!(lines[2], "2 of 3 ExternalSecrets will be refreshed:");
     assert_eq!(
-        lines[2..5],
+        lines[3..6],
         [
             "shop/api",
             "shop/gone: not refreshed: the object no longer exists.",
-            "shop/worker",
+            "shop/worker: Managed by Argo CD app shop.",
         ]
     );
     assert_eq!(pinned, 3);
@@ -227,10 +233,7 @@ fn nothing_to_refresh_says_why_with_only_ok() {
     };
     let text = nothing_to_refresh_text(
         &place(&store),
-        &[(
-            target("api"),
-            Some("cannot patch externalsecrets".to_owned()),
-        )],
+        &[listed("api", Some("cannot patch externalsecrets"), &[])],
     );
     assert_eq!(text.title, "Nothing behind aws on prod can be refreshed");
     assert_eq!(text.cancel, "", "a notice, not a confirmation");
@@ -256,7 +259,7 @@ fn the_results_say_what_became_of_each_target() {
     let text = results_text(&place(&store), &said, 0);
     assert_eq!(
         text.title,
-        "Refreshed 0 of 3 ExternalSecrets behind vault on prod"
+        "Refresh requested for 0 of 3 ExternalSecrets behind vault on prod"
     );
     assert_eq!(text.cancel, "");
     let lines: Vec<&str> = text.text.lines().collect();
@@ -307,7 +310,7 @@ async fn screen(cx: &mut TestAppContext, t: &TestWorkspace) -> (String, Option<S
         view.apply(Ok(inventory()), Timestamp::now(), cx)
     });
     view.read_with(cx, |view, _| {
-        let (scope, _) = view.refresh_pin().expect("the screen reads");
+        let (scope, _, _) = view.refresh_pin().expect("the screen reads");
         (scope.cluster.clone(), scope.server.clone())
     })
 }

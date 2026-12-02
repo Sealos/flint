@@ -24,8 +24,7 @@ use flint_core::external_secrets::StoreKey;
 use flint_core::external_secrets::refresh::{
     MAX_TARGETS, RefreshResult, RefreshReview, RefreshTarget,
 };
-use flint_core::handle::ReadPin;
-use flint_core::write::{Stored, WriteError, WriteProposal};
+use flint_core::write::{ReadBinding, Stored, WriteError, WriteProposal};
 use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
@@ -38,11 +37,12 @@ use super::super::write_binding::{ConnectionGuard, connection_changed_text};
 use super::super::write_confirm;
 use super::Workspace;
 
-/// What one refresh from the screen is asked on: the screen's cluster and the pin its rows were
-/// read on.
-struct Asked {
+/// What one refresh from the screen is asked on: the screen's cluster, the read its rows came
+/// from, and the guard on the connection the screen opened on.
+pub(in crate::ui) struct Asked {
     cluster: ClusterId,
-    pin: ReadPin,
+    read: ReadBinding,
+    guard: ConnectionGuard,
 }
 
 /// A store refresh as asked: where, which store, and which `ExternalSecret`s.
@@ -68,7 +68,7 @@ impl Workspace {
             .as_ref()
             .ok_or_else(|| ActionError::rejected::<A>("the External Secrets screen is not open"))?
             .read(cx);
-        let Some((scope, pin)) = view.refresh_pin() else {
+        let Some((scope, read, guard)) = view.refresh_pin() else {
             return Err(ActionError::rejected::<A>(
                 "the External Secrets screen is not reading its cluster now, so nothing can be \
                  refreshed from it",
@@ -80,9 +80,16 @@ impl Workspace {
                 "drawn for another cluster than the External Secrets screen shows now",
             ));
         }
+        if !guard.holds(cx) {
+            return Err(ActionError::rejected::<A>(
+                "this cluster's connection changed since External Secrets opened; open it again \
+                 to refresh on the connection as it is now",
+            ));
+        }
         Ok(Asked {
             cluster: scope.cluster.as_str().into(),
-            pin: pin.clone(),
+            read,
+            guard: guard.clone(),
         })
     }
 
@@ -91,7 +98,7 @@ impl Workspace {
         &self,
         action: &RefreshExternalSecret,
         cx: &App,
-    ) -> Result<(ClusterId, ReadPin, RefreshTarget), ActionError> {
+    ) -> Result<(Asked, RefreshTarget), ActionError> {
         let asked = self.refresh_asked::<RefreshExternalSecret>(
             action.cluster.as_deref(),
             action.server.as_deref(),
@@ -110,7 +117,7 @@ impl Workspace {
                     action.namespace, action.name
                 ))
             })?;
-        Ok((asked.cluster, asked.pin, target))
+        Ok((asked, target))
     }
 
     /// What [`RefreshExternalSecretsBehindStore`] refreshes: every failing and stale
@@ -159,18 +166,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (cluster, pin, target) = match self.refresh_one_target(action, cx) {
+        let (asked, target) = match self.refresh_one_target(action, cx) {
             Ok(found) => found,
             Err(e) => return self.refuse(e.for_person(), cx),
         };
-        let Some(guard) = self.connection_guard(&cluster, cx) else {
-            return self.refuse_held(connection_changed_text(), cx);
-        };
+        let guard = asked.guard;
         let core = self.core(cx).clone();
         let review = core.review_write_on(
-            target.write_target(&cluster, &pin),
-            WriteProposal::RefreshExternalSecret,
-            &pin,
+            target.write_target(&asked.cluster, &asked.read),
+            WriteProposal::RefreshExternalSecret { store: None },
+            &asked.read,
         );
         let handle = window.window_handle();
         let task = cx.spawn(async move |this, cx| {
@@ -225,13 +230,12 @@ impl Workspace {
             Ok(asked) => asked,
             Err(e) => return self.refuse(e.for_person(), cx),
         };
-        let Some(guard) = self.connection_guard(&asked.asked.cluster, cx) else {
-            return self.refuse_held(connection_changed_text(), cx);
-        };
+        let guard = asked.asked.guard.clone();
         let core = self.core(cx).clone();
         let review = core.review_refresh(
             &asked.asked.cluster,
-            &asked.asked.pin,
+            &asked.asked.read,
+            &asked.store,
             asked.targets.clone(),
         );
         let handle = window.window_handle();
@@ -275,12 +279,24 @@ impl Workspace {
             server: review.server(),
             store: &asked.store,
         };
-        let entries: Vec<(RefreshTarget, Option<String>)> = review
+        let entries: Vec<Entry> = review
             .entries()
             .iter()
-            .map(|entry| {
-                let why = entry.review().err().map(error_text);
-                (entry.target().clone(), why)
+            .map(|entry| match entry.review() {
+                Ok(reviewed) => Entry {
+                    target: entry.target().clone(),
+                    why: None,
+                    warnings: reviewed
+                        .warnings()
+                        .iter()
+                        .map(|w| write_confirm::warning_text(reviewed.target(), w))
+                        .collect(),
+                },
+                Err(error) => Entry {
+                    target: entry.target().clone(),
+                    why: Some(error_text(error)),
+                    warnings: Vec::new(),
+                },
             })
             .collect();
         if review.runnable() == 0 {
@@ -348,6 +364,15 @@ impl Workspace {
     }
 }
 
+/// One target as a store refresh's confirmation lists it.
+struct Entry {
+    target: RefreshTarget,
+    /// Why its review did not go through: it will not be refreshed.
+    why: Option<String>,
+    /// What its review warns about, worded ([`write_confirm::warning_text`]).
+    warnings: Vec<String>,
+}
+
 /// Where a store refresh is, as its dialogs name it.
 struct Place<'a> {
     /// What the cluster is called ([`flint_core::display::ClusterNames::with_real`]).
@@ -399,18 +424,31 @@ const REFRESH_DOES: &str = "The External Secrets operator syncs each from its st
 
 /// The confirmation of a store refresh: what it does, every target (with why one is left out),
 /// then the cluster, server and store, kept on show. Returns how many lines are kept on show.
-fn review_text(
-    place: &Place,
-    entries: &[(RefreshTarget, Option<String>)],
-    left_out: usize,
-) -> (DialogText, usize) {
-    let runnable = entries.iter().filter(|(_, why)| why.is_none()).count();
-    let mut lines = vec![REFRESH_DOES.to_owned(), String::new()];
-    lines.extend(entries.iter().map(|(target, why)| match why {
-        None => target_name(target),
+fn review_text(place: &Place, entries: &[Entry], left_out: usize) -> (DialogText, usize) {
+    let runnable = entries.iter().filter(|entry| entry.why.is_none()).count();
+    let mut lines = vec![
+        REFRESH_DOES.to_owned(),
+        String::new(),
+        format!(
+            "{runnable} of {} will be refreshed:",
+            count_of(entries.len())
+        ),
+    ];
+    lines.extend(entries.iter().map(|entry| match &entry.why {
+        None if entry.warnings.is_empty() => target_name(&entry.target),
+        None => format!(
+            "{}: {}",
+            target_name(&entry.target),
+            entry
+                .warnings
+                .iter()
+                .map(|w| single_line(w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
         Some(why) => format!(
             "{}: not refreshed: {}.",
-            target_name(target),
+            target_name(&entry.target),
             single_line(why).trim_end_matches('.')
         ),
     }));
@@ -442,17 +480,14 @@ fn review_text(
 
 /// What a store refresh none of whose targets could be reviewed says, instead of a
 /// confirmation.
-fn nothing_to_refresh_text(
-    place: &Place,
-    entries: &[(RefreshTarget, Option<String>)],
-) -> DialogText {
+fn nothing_to_refresh_text(place: &Place, entries: &[Entry]) -> DialogText {
     let mut lines: Vec<String> = entries
         .iter()
-        .map(|(target, why)| {
+        .map(|entry| {
             format!(
                 "{}: {}.",
-                target_name(target),
-                single_line(why.as_deref().unwrap_or("not reviewed")).trim_end_matches('.')
+                target_name(&entry.target),
+                single_line(entry.why.as_deref().unwrap_or("not reviewed")).trim_end_matches('.')
             )
         })
         .collect();
@@ -511,7 +546,7 @@ fn results_text(place: &Place, said: &[(RefreshTarget, String)], refreshed: usiz
     lines.extend(place.lines());
     DialogText {
         title: format!(
-            "Refreshed {refreshed} of {} behind {} on {}",
+            "Refresh requested for {refreshed} of {} behind {} on {}",
             count_of(said.len()),
             confirm::title_name(&single_line(&place.store.name)),
             confirm::title_name(place.cluster)

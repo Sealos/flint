@@ -31,8 +31,9 @@ use flint_core::external_secrets::{
     Assessment, EsKind, EsoKinds, Failure, Finding, Inventory, KindCount, KindRead, ReadGap,
     SecretPresence, SecretStore, StoreKey, StoreScope, targets_to_check,
 };
-use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin};
+use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin, SlotBinding};
 use flint_core::table::human_duration;
+use flint_core::write::ReadBinding;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
@@ -41,6 +42,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::registry::{self, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore};
+use super::write_binding::ConnectionGuard;
 
 /// How often the open screen reads the cluster again.
 pub const READ_EVERY: Duration = Duration::from_secs(30);
@@ -628,6 +630,12 @@ fn failure_message(failure: &Failure, now: Timestamp) -> String {
 
 fn store_rows(loaded: &Loaded, scope: &OpenScope, refreshes: bool) -> Vec<StoreRow> {
     let inventory = &loaded.inventory;
+    // One pass for every store, not one per store.
+    let behind = if refreshes {
+        refresh::by_store(inventory, &loaded.assessment)
+    } else {
+        BTreeMap::new()
+    };
     let mut stores: Vec<&SecretStore> = inventory
         .secret_stores
         .items()
@@ -656,10 +664,9 @@ fn store_rows(loaded: &Loaded, scope: &OpenScope, refreshes: bool) -> Vec<StoreR
                     flint_core::external_secrets::Readiness::Unknown => "Unknown",
                 },
                 open: open_object(kind, namespace, &store.key.name, scope),
-                refresh: refreshes
-                    .then(|| refresh::behind_store(inventory, &loaded.assessment, &store.key).len())
-                    .filter(|count| *count > 0)
-                    .map(|count| (count, refresh_behind(&store.key, scope))),
+                refresh: behind
+                    .get(&store.key)
+                    .map(|targets| (targets.len(), refresh_behind(&store.key, scope))),
             }
         })
         .collect()
@@ -790,6 +797,9 @@ pub struct ExternalSecretsView {
     /// What every read is pinned to, and a refresh from the screen reviewed on. `None` reads
     /// nothing and refreshes nothing.
     pin: Option<ReadPin>,
+    /// The slot the screen opened on, and a guard on that connection: a refresh needs both
+    /// ([`Self::bind_refresh`]). `None` refreshes nothing.
+    refresh_on: Option<(SlotBinding, ConnectionGuard)>,
     kinds: EsoKinds,
     loaded: Option<Loaded>,
     read_error: Option<String>,
@@ -842,6 +852,7 @@ impl ExternalSecretsView {
             reads,
             scope: OpenScope { cluster, server },
             pin: None,
+            refresh_on: None,
             kinds,
             loaded: None,
             read_error: None,
@@ -1041,13 +1052,24 @@ impl ExternalSecretsView {
         self.kinds = kinds;
     }
 
-    /// The cluster, and the pin a refresh from the screen is reviewed on, while the screen reads
-    /// on it: none once the pin was refused or the cluster disconnected.
-    pub(in crate::ui) fn refresh_pin(&self) -> Option<(&OpenScope, &ReadPin)> {
+    /// Lets the screen offer refreshes, on `slot`, the slot it opened on, while `guard` holds.
+    pub(in crate::ui) fn bind_refresh(&mut self, slot: SlotBinding, guard: ConnectionGuard) {
+        self.refresh_on = Some((slot, guard));
+    }
+
+    /// The cluster, what a refresh from the screen is reviewed on, and the guard on the
+    /// connection the screen opened on, while the screen reads on it: none once its pin was
+    /// refused, the cluster disconnected, or the screen was not bound ([`Self::bind_refresh`]).
+    pub(in crate::ui) fn refresh_pin(&self) -> Option<(&OpenScope, ReadBinding, &ConnectionGuard)> {
         if self.refused.is_some() || !self.connected {
             return None;
         }
-        Some((&self.scope, self.pin.as_ref()?))
+        let (slot, guard) = self.refresh_on.as_ref()?;
+        let read = ReadBinding {
+            pin: self.pin.clone()?,
+            slot: *slot,
+        };
+        Some((&self.scope, read, guard))
     }
 
     /// The `ExternalSecret` `namespace`/`name` the screen lists as needing attention, as read.
@@ -1100,7 +1122,7 @@ impl ExternalSecretsView {
             scope: &self.scope,
         });
         // A screen without a pin has nothing to review a refresh on.
-        if self.pin.is_none() {
+        if self.pin.is_none() || self.refresh_on.is_none() {
             model
                 .attention
                 .iter_mut()

@@ -5,8 +5,11 @@
 use std::time::Duration;
 
 use flint_core::external_secrets::refresh::{FORCE_SYNC, RefreshResult, RefreshTarget};
-use flint_core::handle::{Command, Event, ReadPin};
-use flint_core::write::{ResourceChange, Stored, WriteAction, WriteError, WriteProposal};
+use flint_core::external_secrets::{StoreKey, StoreScope};
+use flint_core::handle::{Command, Event};
+use flint_core::write::{
+    ReadBinding, ResourceChange, Stored, WriteAction, WriteError, WriteProposal,
+};
 use flint_core::{Settings, WriteRefusal};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb};
 use serde_json::{Value, json};
@@ -61,6 +64,20 @@ fn target(name: &str) -> RefreshTarget {
     }
 }
 
+fn vault() -> StoreKey {
+    StoreKey {
+        scope: StoreScope::Namespaced("shop".into()),
+        name: "vault".into(),
+    }
+}
+
+/// Has `name` read from the store `store` instead.
+fn move_to_store(server: &FakeApiServer, name: &str, store: &str) {
+    let mut moved = live(server, name);
+    moved["spec"]["secretStoreRef"]["name"] = json!(store);
+    server.set_object(&externalsecrets(), moved);
+}
+
 fn live(server: &FakeApiServer, name: &str) -> Value {
     server
         .object(&externalsecrets(), Some("shop"), name)
@@ -92,8 +109,8 @@ fn path(name: &str) -> String {
 }
 
 impl Core {
-    /// The core's read pin for `CONTEXT`, as the screen takes it when it opens.
-    async fn read_pin(&self) -> ReadPin {
+    /// The core's read binding for `CONTEXT`, as the screen takes it when it opens.
+    async fn read_pin(&self) -> ReadBinding {
         let events = self.handle.events();
         self.handle.send(Command::ReloadKubeconfig);
         tokio::time::timeout(WAIT, async {
@@ -101,7 +118,10 @@ impl Core {
                 if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
                     && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
                 {
-                    break cluster.read_pin();
+                    break ReadBinding {
+                        pin: cluster.read_pin(),
+                        slot: cluster.slot_binding(),
+                    };
                 }
             }
         })
@@ -111,8 +131,13 @@ impl Core {
 
     /// Points the context at `server` and waits until it shows there, connected and discovered.
     async fn point_at(&self, server: &FakeApiServer) {
+        self.point_at_with(server, None).await;
+    }
+
+    /// [`Self::point_at`], with `namespace` as the context's default namespace.
+    async fn point_at_with(&self, server: &FakeApiServer, namespace: Option<&str>) {
         server
-            .write_kubeconfig(&self.dir.path().join("kubeconfig"), None)
+            .write_kubeconfig(&self.dir.path().join("kubeconfig"), namespace)
             .unwrap();
         let events = self.handle.events();
         self.handle.send(Command::ReloadKubeconfig);
@@ -146,11 +171,12 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     let server = server_with(dir.path(), &["api"]).await;
     let core = Core::start_with(&server, None, Settings::default()).await;
     let pin = core.read_pin().await;
+    let read = live(&server, "api")["metadata"]["resourceVersion"].clone();
     let review = core
         .handle
         .review_write_on(
             target("api").write_target(CONTEXT, &pin),
-            WriteProposal::RefreshExternalSecret,
+            WriteProposal::RefreshExternalSecret { store: None },
             &pin,
         )
         .await
@@ -160,7 +186,10 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     };
     assert_eq!(
         *action.change(),
-        ResourceChange::RefreshExternalSecret { from: None }
+        ResourceChange::RefreshExternalSecret {
+            from: None,
+            store: None
+        }
     );
     let reviewed = patches(&server, 0);
     assert_eq!(reviewed.len(), 1, "the review sends only its dry run");
@@ -182,7 +211,7 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     assert!(stamp.parse::<i64>().is_ok(), "a Unix time: {stamp}");
     assert_eq!(
         *body,
-        json!({"metadata": {"uid": "uid-api", "resourceVersion": "100",
+        json!({"metadata": {"uid": "uid-api", "resourceVersion": read,
                             "annotations": {FORCE_SYNC: stamp}}})
     );
     assert_eq!(
@@ -213,7 +242,12 @@ async fn up_131_a_store_refresh_reports_a_result_per_target() {
     let names = ["api", "cache", "gone", "web", "worker"];
     let review = core
         .handle
-        .review_refresh(CONTEXT, &pin, names.iter().map(|n| target(n)).collect())
+        .review_refresh(
+            CONTEXT,
+            &pin,
+            &vault(),
+            names.iter().map(|n| target(n)).collect(),
+        )
         .await
         .unwrap();
     let listed: Vec<(&str, bool)> = review
@@ -307,8 +341,12 @@ async fn up_131_a_lock_after_the_review_stops_the_run() {
     let core = Core::start_with(&server, None, settings).await;
     let pin = core.read_pin().await;
     let refresh = || {
-        core.handle
-            .review_refresh(CONTEXT, &pin, vec![target("api"), target("worker")])
+        core.handle.review_refresh(
+            CONTEXT,
+            &pin,
+            &vault(),
+            vec![target("api"), target("worker")],
+        )
     };
     let protected = WriteError::Refused(WriteRefusal::Protected {
         cluster: CONTEXT.to_owned(),
@@ -347,7 +385,7 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
     let pin = core.read_pin().await;
     let reviewed = core
         .handle
-        .review_refresh(CONTEXT, &pin, vec![target("api")])
+        .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
         .await
         .unwrap();
     let dry_runs = a.writes().len();
@@ -359,14 +397,14 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
         .handle
         .review_write_on(
             target("api").write_target(CONTEXT, &pin),
-            WriteProposal::RefreshExternalSecret,
+            WriteProposal::RefreshExternalSecret { store: None },
             &pin,
         )
         .await;
     assert_eq!(single.unwrap_err(), WriteError::ConnectionChanged);
     let store = core
         .handle
-        .review_refresh(CONTEXT, &pin, vec![target("api")])
+        .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
         .await;
     assert_eq!(store.unwrap_err(), WriteError::ConnectionChanged);
     assert!(
@@ -392,7 +430,7 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
 
     let now = core.read_pin().await;
     core.handle
-        .review_refresh(CONTEXT, &now, vec![target("api")])
+        .review_refresh(CONTEXT, &now, &vault(), vec![target("api")])
         .await
         .expect("a new read reviews on the context as it is now");
 }
@@ -412,7 +450,7 @@ async fn up_131_a_refused_dry_run_is_listed_not_run() {
     let pin = core.read_pin().await;
     let review = core
         .handle
-        .review_refresh(CONTEXT, &pin, vec![target("api")])
+        .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
         .await
         .unwrap();
     assert_eq!(review.runnable(), 0);
@@ -427,4 +465,71 @@ async fn up_131_a_refused_dry_run_is_listed_not_run() {
         [(target("api"), RefreshResult::NotReviewed(refused))]
     );
     assert!(annotations(&server, "api").get(FORCE_SYNC).is_none());
+}
+
+// covers UP-131, UP-06: a kubeconfig edit that keeps the server (here the context's default
+// namespace; a user or certificate change alike) is another connection than the screen read on:
+// the review is refused before any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_131_a_same_server_edit_refuses_the_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_with(dir.path(), &["api"]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let pin = core.read_pin().await;
+    core.point_at_with(&server, Some("demo")).await;
+    let asked = server.requests().len();
+    let result = core
+        .handle
+        .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
+        .await;
+    assert_eq!(result.unwrap_err(), WriteError::ConnectionChanged);
+    assert!(
+        !server.requests()[asked..]
+            .iter()
+            .any(|r| r.path.contains("externalsecrets")),
+        "refused before the object was read"
+    );
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-131: a store's refresh writes only what still reads from that store. One moved to
+// another store before the review is listed with why; one moved between the review and the run
+// is a conflict, and is not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_131_a_store_refresh_skips_what_left_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_with(dir.path(), &["api", "worker"]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let pin = core.read_pin().await;
+    move_to_store(&server, "api", "other");
+    let review = core
+        .handle
+        .review_refresh(
+            CONTEXT,
+            &pin,
+            &vault(),
+            vec![target("api"), target("worker")],
+        )
+        .await
+        .unwrap();
+    let refused = review.entries()[0].review().unwrap_err().clone();
+    assert!(
+        matches!(&refused, WriteError::Rejected(why) if why.contains("no longer reads from SecretStore vault")),
+        "{refused:?}"
+    );
+    assert_eq!(review.runnable(), 1);
+    let before = server.writes().len();
+    move_to_store(&server, "worker", "other");
+    let results = core.handle.run_refresh(review).await;
+    assert_eq!(
+        results,
+        [
+            (target("api"), RefreshResult::NotReviewed(refused)),
+            (
+                target("worker"),
+                RefreshResult::Failed(WriteError::Conflict)
+            ),
+        ]
+    );
+    assert_eq!(server.writes().len(), before, "nothing was written");
 }

@@ -19,6 +19,7 @@
 //! A `CreatedOnce` resource is refreshed only in the cases the operator lists, so a refresh
 //! may do nothing there; that is the operator's call, not refused here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use serde_json::{Value, json};
@@ -28,8 +29,10 @@ use super::model::StoreKey;
 use super::read::Inventory;
 use super::{EsKind, GROUP};
 use crate::ClusterId;
-use crate::handle::{CoreHandle, ReadPin};
-use crate::write::{WriteError, WriteOutcome, WriteProposal, WriteReview, WriteTarget};
+use crate::handle::CoreHandle;
+use crate::write::{
+    ReadBinding, WriteError, WriteOutcome, WriteProposal, WriteReview, WriteTarget,
+};
 
 /// The annotation the operator's documentation sets to have an `ExternalSecret` synced now.
 pub const FORCE_SYNC: &str = "force-sync";
@@ -91,10 +94,10 @@ pub struct RefreshTarget {
 
 impl RefreshTarget {
     /// The write target of this `ExternalSecret` on `cluster`, as read at `read`.
-    pub fn write_target(&self, cluster: &str, read: &ReadPin) -> WriteTarget {
+    pub fn write_target(&self, cluster: &str, read: &ReadBinding) -> WriteTarget {
         WriteTarget {
             cluster: cluster.into(),
-            server: read.server.clone(),
+            server: read.pin.server.clone(),
             kind: EsKind::ExternalSecret.id(),
             namespace: Some(self.namespace.clone()),
             name: self.name.clone(),
@@ -104,40 +107,67 @@ impl RefreshTarget {
     }
 }
 
-/// The `ExternalSecret`s a refresh of everything behind `store` covers: each that reads from it
-/// and is failing (its sync failed, its target Secret is missing) or stale, as `assessment`
-/// judged `inventory`. Sorted by namespace and name.
-pub fn behind_store(
+/// Whether the `ExternalSecret` `object` reads from `store` ([`ExternalSecret::stores`]).
+///
+/// [`ExternalSecret::stores`]: super::model::ExternalSecret::stores
+pub(crate) fn reads_from(object: &Value, store: &StoreKey) -> bool {
+    super::model::ExternalSecret::from_object(object).is_some_and(|es| es.stores.contains(store))
+}
+
+/// The `ExternalSecret`s a refresh behind each store covers: each that reads from it and is
+/// failing (its sync failed, its target Secret is missing) or stale, as `assessment` judged
+/// `inventory`. Each list is sorted by namespace and name; a store with none is left out. One
+/// pass over both.
+pub fn by_store(
     inventory: &Inventory,
     assessment: &Assessment,
-    store: &StoreKey,
-) -> Vec<RefreshTarget> {
-    let mut targets: Vec<RefreshTarget> = assessment
+) -> BTreeMap<StoreKey, Vec<RefreshTarget>> {
+    let failing: BTreeSet<(&str, &str, Option<&str>)> = assessment
         .findings
         .iter()
         .filter(|finding| finding.subject.kind == EsKind::ExternalSecret)
         .filter(|finding| !finding.failures.is_empty())
         .filter_map(|finding| {
             let subject = &finding.subject;
-            let namespace = subject.namespace.as_deref()?;
-            inventory
-                .external_secrets
-                .items()
-                .iter()
-                .find(|es| {
-                    es.namespace == namespace && es.name == subject.name && es.uid == subject.uid
-                })
-                .filter(|es| es.stores.contains(store))
-                .map(|es| RefreshTarget {
+            Some((
+                subject.namespace.as_deref()?,
+                subject.name.as_str(),
+                subject.uid.as_deref(),
+            ))
+        })
+        .collect();
+    let mut stores: BTreeMap<StoreKey, Vec<RefreshTarget>> = BTreeMap::new();
+    for es in inventory.external_secrets.items() {
+        if !failing.contains(&(es.namespace.as_str(), es.name.as_str(), es.uid.as_deref())) {
+            continue;
+        }
+        for store in &es.stores {
+            stores
+                .entry(store.clone())
+                .or_default()
+                .push(RefreshTarget {
                     namespace: es.namespace.clone(),
                     name: es.name.clone(),
                     uid: es.uid.clone(),
-                })
-        })
-        .collect();
-    targets.sort();
-    targets.dedup();
-    targets
+                });
+        }
+    }
+    for targets in stores.values_mut() {
+        targets.sort();
+        targets.dedup();
+    }
+    stores
+}
+
+/// [`by_store`] for one store.
+pub fn behind_store(
+    inventory: &Inventory,
+    assessment: &Assessment,
+    store: &StoreKey,
+) -> Vec<RefreshTarget> {
+    by_store(inventory, assessment)
+        .remove(store)
+        .unwrap_or_default()
 }
 
 /// Whether `error` is the write gate's, not the object's: the cluster locked or gone, the
@@ -180,7 +210,8 @@ impl RefreshEntry {
 #[derive(Debug, Clone)]
 pub struct RefreshReview {
     cluster: ClusterId,
-    read: ReadPin,
+    read: ReadBinding,
+    store: StoreKey,
     entries: Vec<RefreshEntry>,
 }
 
@@ -191,7 +222,12 @@ impl RefreshReview {
 
     /// The API server every target was reviewed on.
     pub fn server(&self) -> Option<&str> {
-        self.read.server.as_deref()
+        self.read.pin.server.as_deref()
+    }
+
+    /// The store every target was reviewed as reading from.
+    pub fn store(&self) -> &StoreKey {
+        &self.store
     }
 
     /// Every target, in the order asked for.
@@ -228,12 +264,14 @@ impl CoreHandle {
     pub fn review_refresh(
         &self,
         cluster: &str,
-        read: &ReadPin,
+        read: &ReadBinding,
+        store: &StoreKey,
         targets: Vec<RefreshTarget>,
-    ) -> impl Future<Output = Result<RefreshReview, WriteError>> + Send + 'static {
+    ) -> impl Future<Output = Result<RefreshReview, WriteError>> + Send + use<> {
         let core = self.clone();
         let cluster: ClusterId = cluster.into();
         let read = read.clone();
+        let store = store.clone();
         async move {
             if targets.is_empty() {
                 return Err(WriteError::Rejected("nothing to refresh".to_owned()));
@@ -248,7 +286,9 @@ impl CoreHandle {
                 let review = core
                     .review_write_on(
                         target.write_target(&cluster, &read),
-                        WriteProposal::RefreshExternalSecret,
+                        WriteProposal::RefreshExternalSecret {
+                            store: Some(store.clone()),
+                        },
                         &read,
                     )
                     .await;
@@ -262,6 +302,7 @@ impl CoreHandle {
             Ok(RefreshReview {
                 cluster,
                 read,
+                store,
                 entries,
             })
         }

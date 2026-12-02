@@ -192,12 +192,24 @@ pub(crate) fn review(
                 disrupting: karpenter_protect::is_disrupting(live),
             })
         }
-        WriteProposal::RefreshExternalSecret if !refresh::is_external_secret(resource) => {
+        WriteProposal::RefreshExternalSecret { .. } if !refresh::is_external_secret(resource) => {
             refuse("refreshed")
         }
-        WriteProposal::RefreshExternalSecret => Ok(ResourceChange::RefreshExternalSecret {
-            from: refresh::current(live),
-        }),
+        WriteProposal::RefreshExternalSecret { store: Some(store) }
+            if !refresh::reads_from(live, &store) =>
+        {
+            Err(WriteError::Rejected(format!(
+                "it no longer reads from {} {}",
+                store.kind().kind(),
+                store.name
+            )))
+        }
+        WriteProposal::RefreshExternalSecret { store } => {
+            Ok(ResourceChange::RefreshExternalSecret {
+                from: refresh::current(live),
+                store,
+            })
+        }
         _ => refuse("changed this way"),
     }
 }
@@ -436,9 +448,12 @@ fn binding_moved(
             reviewed.bound.as_ref() != Some(&karpenter_protect::binding(live))
                 || karpenter_protect::state(live) != *from
         }
-        ResourceChange::RefreshExternalSecret { from } => {
+        ResourceChange::RefreshExternalSecret { from, store } => {
             reviewed.bound.as_ref() != Some(&refresh::binding(live))
                 || refresh::current(live) != *from
+                || store
+                    .as_ref()
+                    .is_some_and(|store| !refresh::reads_from(live, store))
         }
         _ => false,
     }
@@ -1991,7 +2006,7 @@ mod tests {
     #[test]
     fn a_review_of_a_refresh_reads_the_annotation_and_checks_the_kind() {
         use crate::external_secrets::refresh::FORCE_SYNC;
-        let refresh = WriteProposal::RefreshExternalSecret;
+        let refresh = WriteProposal::RefreshExternalSecret { store: None };
         for version in ["v1", "v1beta1"] {
             let es = kind_info(resource(
                 "external-secrets.io",
@@ -2001,7 +2016,10 @@ mod tests {
             ));
             assert_eq!(
                 review(&es, &json!({"metadata": {}}), refresh.clone()),
-                Ok(ResourceChange::RefreshExternalSecret { from: None })
+                Ok(ResourceChange::RefreshExternalSecret {
+                    from: None,
+                    store: None
+                })
             );
             assert_eq!(
                 review(
@@ -2010,7 +2028,8 @@ mod tests {
                     refresh.clone()
                 ),
                 Ok(ResourceChange::RefreshExternalSecret {
-                    from: Some("17".into())
+                    from: Some("17".into()),
+                    store: None
                 })
             );
         }
