@@ -406,6 +406,8 @@ enum Internal {
         sign_in: crate::keep_watching::SavedSignIn,
         consent: Option<crate::keep_watching::PluginConsent>,
         revocations: u64,
+        /// The kubeconfig load it was checked against.
+        load: Arc<kubeconfig::LoadedKubeconfig>,
     },
     /// The credential of a member's connection made under consent, attempt `attempt`, failed
     /// or was refused.
@@ -2040,7 +2042,8 @@ impl ClusterManager {
                 sign_in,
                 consent,
                 revocations,
-            } => self.sign_in_restored(cluster, sign_in, consent, revocations),
+                load,
+            } => self.sign_in_restored(cluster, sign_in, consent, (revocations, load)),
             Internal::MemberCredentialFailed { cluster, attempt } => {
                 self.member_credential_failed(&cluster, attempt, running_set::consent_ended());
             }

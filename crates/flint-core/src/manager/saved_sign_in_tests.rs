@@ -320,28 +320,79 @@ async fn unreadable_settings_read_nothing_back_and_remove_nothing() {
 }
 
 #[tokio::test]
-async fn a_saved_consent_is_read_back_once_per_run() {
+async fn a_removal_that_could_not_be_written_is_tried_again() {
     let plugin = plugin();
     let config = tempfile::tempdir().unwrap();
     drop(allowed(&plugin, config.path()).await);
     let kept = saved(config.path()).unwrap();
 
-    // Its consent ended while the settings could not be written: the saved one stays in the
-    // file, and is not read back again in this run.
     let (mut manager, _) = launched(&plugin, config.path());
     settle(&mut manager).await;
     assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+    // Turned off while the settings could not be written: the saved one stays in the file, and
+    // is not read back again in this run.
     manager.settings_error = Some("cannot be written".to_owned());
     manager.kept_grants().revoke("dev");
     manager.revoke_background_sign_in("dev");
     settle(&mut manager).await;
     assert_eq!(saved(config.path()), Some(kept));
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    // Writable again, it is removed.
     manager.settings_error = None;
-    manager
-        .keep
-        .clear_tried
-        .insert(("dev".to_owned(), saved(config.path()).unwrap()));
+    settle(&mut manager).await;
+    assert_eq!(saved(config.path()), None);
+    assert!(manager.keep.consents.is_empty());
+}
+
+#[tokio::test]
+async fn a_context_missing_at_a_cold_start_removes_it() {
+    let plugin = plugin();
+    let config = tempfile::tempdir().unwrap();
+    drop(allowed(&plugin, config.path()).await);
+
+    let (mut manager, path) = launched(&plugin, config.path());
+    edit(&path, "- name: dev\n", "- name: renamed\n");
+    // As a launch whose first read never had it.
+    manager.contexts = Default::default();
+    manager.reload_kubeconfig().await;
+    assert!(manager.cluster("dev").is_none());
+    settle(&mut manager).await;
+    assert_eq!(saved(config.path()), None);
+
+    // Back in the files, it asks again.
+    edit(&path, "- name: renamed\n", "- name: dev\n");
+    drop(manager);
+    let (mut manager, _) = launched(&plugin, config.path());
     settle(&mut manager).await;
     assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
-    assert!(manager.keep.consents.is_empty());
+}
+
+#[tokio::test]
+async fn an_off_sent_just_before_a_quit_is_still_written() {
+    let plugin = plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = allowed(&plugin, config.path()).await;
+
+    // The handle ends the grant at once; the quit comes before the manager handles the Off.
+    manager.kept_grants().revoke("dev");
+    manager.kept_grants().quit().await;
+    settle(&mut manager).await;
+    assert_eq!(saved(config.path()), None);
+}
+
+#[tokio::test]
+async fn a_definition_reloaded_while_it_is_read_back_asks_again() {
+    let plugin = plugin();
+    let config = tempfile::tempdir().unwrap();
+    drop(allowed(&plugin, config.path()).await);
+
+    let (mut manager, _) = launched(&plugin, config.path());
+    manager.sync_keep_watching();
+    manager.sync_saved_sign_ins().await;
+    assert!(manager.keep.restoring.contains("dev"));
+    // A read of the files lands before the answer, even one that changes nothing.
+    manager.reload_kubeconfig().await;
+    settle(&mut manager).await;
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    assert_eq!(saved(config.path()), None);
 }

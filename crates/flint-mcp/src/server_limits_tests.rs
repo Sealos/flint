@@ -1238,19 +1238,14 @@ async fn a_saved_background_sign_in_runs_no_plugin_here() {
         .replace("    token: not-a-real-token\n", &exec)
         .replace("http://127.0.0.1:1", &url);
     std::fs::write(dir.path().join("kubeconfig"), kubeconfig).unwrap();
-    std::fs::write(
-        dir.path().join("settings.toml"),
-        format!(
-            "[[watched_clusters]]\ncontext = \"silent\"\nserver = \"{url}\"\n\n\
-             [watched_clusters.sign_in]\nsalt = \"{}\"\nseal = \"{}\"\nprogram = \"{}\"\n\
-             sha256 = \"{}\"\n",
-            "01".repeat(16),
-            "02".repeat(32),
-            plugin.display(),
-            "03".repeat(32)
-        ),
-    )
-    .unwrap();
+    // A genuine consent for this definition and program, as the app saves it.
+    let loaded = flint_core::kubeconfig::load(&[dir.path().join("kubeconfig")]);
+    let sign_in = flint_core::keep_watching::saved_sign_in_for_tests(&loaded.merged, "silent")
+        .expect("a consent for the plugin");
+    let mut entry = flint_core::keep_watching::WatchedCluster::new("silent", url.clone());
+    entry.sign_in = Some(sign_in);
+    let settings = flint_core::settings::set_watched_cluster(dir.path(), "silent", Some(entry));
+    assert!(settings.unwrap().watched_clusters[0].sign_in.is_some());
 
     let mut client = Client::start(&server, 64 * 1024).await;
     client.call(1, "list_clusters", json!({})).await;

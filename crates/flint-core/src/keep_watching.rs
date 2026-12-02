@@ -49,8 +49,20 @@ pub struct WatchedCluster {
     pub server: String,
     /// The background sign-in consent given for this entry, if any (#1016). Only the core writes
     /// it, after the person turned the toggle on for the saved choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "readable_sign_in",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sign_in: Option<SavedSignIn>,
+}
+
+/// A saved background sign-in this version can't read is none: the entry stays on, and the
+/// cluster asks for its sign-in again.
+fn readable_sign_in<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SavedSignIn>, D::Error> {
+    Ok(toml::Value::deserialize(deserializer)?.try_into().ok())
 }
 
 impl WatchedCluster {
@@ -156,6 +168,16 @@ pub(crate) fn watched_entries(value: toml::Value) -> Vec<WatchedCluster> {
         .into_iter()
         .filter_map(|entry| entry.try_into().ok())
         .collect()
+}
+
+/// The [`SavedSignIn`] a consent given now for `context` in `kubeconfig` saves, for tests of
+/// other crates that need a genuine one.
+#[cfg(any(test, feature = "test-support"))]
+pub fn saved_sign_in_for_tests(kubeconfig: &Kubeconfig, context: &str) -> Option<SavedSignIn> {
+    let SignIn::Plugin(definition) = sign_in_of(kubeconfig, context) else {
+        return None;
+    };
+    PluginConsent::seal(&definition)?.saved()
 }
 
 /// Agreement to run one exact definition. Never shown; saved only as a [`SavedSignIn`].

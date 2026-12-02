@@ -125,11 +125,12 @@ session was still valid.
   cluster is watched with no click; a plugin failure, a 401 or the deadline shows **sign-in needed**, as before.
 - **Voided.** Anything that can't be confirmed runs nothing and asks once again: a changed definition, another
   resolved path, another digest (a CLI upgrade, for example), a missing program, a context that is gone, on another
-  route or paused behind an unreadable kubeconfig. While `settings.toml` can't be read, nothing is read back and
+  route or paused behind an unreadable kubeconfig, or a definition read again while it was being checked. While `settings.toml` can't be read, nothing is read back and
   nothing runs. A saved consent that no consent held in
   memory stands for is removed from the settings, so a change voided while the app runs voids the saved one too,
   and undoing the change leaves it off. Turning the toggle off, or keep watching off (saved or for the session),
-  removes it at once. Quitting removes nothing.
+  removes it at once, even when the app quits right after. Quitting itself removes nothing. A saved consent past the
+  cap of 32 is left alone, and runs nothing, until a slot frees.
 - **Unchanged.** A choice for the session (#962) and the consent given for it are never written. The one-time Sign in
   of a cluster not kept watching (#826) stays one run per click. Auth-provider clusters stay ineligible. The cap of
   32 and the rules for set members apply to a consent read back as to one given in the running app. `flint mcp`

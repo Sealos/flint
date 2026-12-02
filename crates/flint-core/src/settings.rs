@@ -1451,16 +1451,20 @@ pub fn set_watched_cluster(
 }
 
 /// Saves `sign_in` as the background sign-in consent of `context`'s keep-watching entry on
-/// `server`, or removes the one saved (`None`, whatever its server), and writes `settings.toml`
-/// (#1016). Saving one changes nothing unless that exact entry is there: a consent is never saved
-/// for another route, nor brings back an entry turned off meanwhile.
+/// `server` (`Some`), or removes `server`'s saved consent if it is still exactly `stale`
+/// ([`WatchedSignIn::Remove`]), and writes `settings.toml` (#1016). Saving one changes nothing
+/// unless that exact entry is there: a consent is never saved for another route, nor brings back
+/// an entry turned off meanwhile. Removing one leaves any other consent saved since alone.
 pub fn set_watched_sign_in(
     dir: &Path,
     context: &str,
     server: &str,
-    sign_in: Option<crate::keep_watching::SavedSignIn>,
+    change: WatchedSignIn,
 ) -> Result<Settings, SettingsError> {
-    let saving = sign_in.is_some();
+    let (saving, sign_in) = match &change {
+        WatchedSignIn::Save(saved) => (true, Some(saved.clone())),
+        WatchedSignIn::Remove(_) => (false, None),
+    };
     let edit = |table: &mut toml::Table, _: &Path| {
         let Some(value) = table.get("watched_clusters").cloned() else {
             return Ok(false);
@@ -1468,11 +1472,15 @@ pub fn set_watched_sign_in(
         let mut current = crate::keep_watching::watched_entries(value);
         let Some(entry) = current
             .iter_mut()
-            .find(|entry| entry.context == context && (!saving || entry.server == server))
+            .find(|entry| entry.context == context && entry.server == server)
         else {
             return Ok(false);
         };
-        if entry.sign_in == sign_in {
+        let wanted = match &change {
+            WatchedSignIn::Save(_) => entry.sign_in != sign_in,
+            WatchedSignIn::Remove(stale) => entry.sign_in.as_ref() == Some(stale),
+        };
+        if !wanted {
             return Ok(false);
         }
         entry.sign_in = sign_in.clone();
@@ -1486,6 +1494,14 @@ pub fn set_watched_sign_in(
         // Removing one is a revocation, which goes ahead as other revocations do.
         edit_settings_if_changed(dir, edit)
     }
+}
+
+/// What [`set_watched_sign_in`] does to an entry's saved background sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchedSignIn {
+    Save(crate::keep_watching::SavedSignIn),
+    /// Removes the one saved, if it is still this one.
+    Remove(crate::keep_watching::SavedSignIn),
 }
 
 /// Removes `context`'s entries from `entries`, and gives back the first.
@@ -4333,7 +4349,13 @@ mod tests {
         };
         let route = "https://a.example";
         // No entry: nothing is saved, and no entry is made.
-        let none = set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+        let none = set_watched_sign_in(
+            dir.path(),
+            "dev",
+            route,
+            WatchedSignIn::Save(sign_in.clone()),
+        )
+        .unwrap();
         assert!(none.watched_clusters.is_empty());
         set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route))).unwrap();
         // Another route: nothing.
@@ -4341,11 +4363,17 @@ mod tests {
             dir.path(),
             "dev",
             "https://b.example",
-            Some(sign_in.clone()),
+            WatchedSignIn::Save(sign_in.clone()),
         )
         .unwrap();
         assert_eq!(saved(&other), None);
-        let written = set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+        let written = set_watched_sign_in(
+            dir.path(),
+            "dev",
+            route,
+            WatchedSignIn::Save(sign_in.clone()),
+        )
+        .unwrap();
         assert_eq!(saved(&written), Some(sign_in.clone()));
         let reloaded = load_settings(dir.path()).unwrap();
         assert_eq!(saved(&reloaded), Some(sign_in.clone()));
@@ -4373,14 +4401,38 @@ mod tests {
         let moved = SettingsWrite::write_all(dir.path(), &[on("https://b.example")]).unwrap();
         assert_eq!(saved(&moved), None);
         set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route))).unwrap();
-        set_watched_sign_in(dir.path(), "dev", route, Some(sign_in.clone())).unwrap();
+        set_watched_sign_in(
+            dir.path(),
+            "dev",
+            route,
+            WatchedSignIn::Save(sign_in.clone()),
+        )
+        .unwrap();
 
-        // Removed on its own, whatever the route named, and the entry stays.
-        let cleared = set_watched_sign_in(dir.path(), "dev", "", None).unwrap();
+        // Another consent is not removed in its place.
+        let mut other = sign_in.clone();
+        other.seal = "04".repeat(32);
+        let kept =
+            set_watched_sign_in(dir.path(), "dev", route, WatchedSignIn::Remove(other)).unwrap();
+        assert_eq!(saved(&kept), Some(sign_in.clone()));
+        // Removed on its own, and the entry stays.
+        let cleared = set_watched_sign_in(
+            dir.path(),
+            "dev",
+            route,
+            WatchedSignIn::Remove(sign_in.clone()),
+        )
+        .unwrap();
         assert_eq!(saved(&cleared), None);
         assert!(cleared.watched_cluster("dev").is_some());
         // And with the entry.
-        set_watched_sign_in(dir.path(), "dev", route, Some(sign_in)).unwrap();
+        set_watched_sign_in(
+            dir.path(),
+            "dev",
+            route,
+            WatchedSignIn::Save(sign_in.clone()),
+        )
+        .unwrap();
         let off = set_watched_cluster(dir.path(), "dev", None).unwrap();
         assert!(off.watched_clusters.is_empty());
         let again = set_watched_cluster(dir.path(), "dev", Some(WatchedCluster::new("dev", route)))

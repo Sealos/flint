@@ -569,8 +569,11 @@ pub(super) struct KeepWatch {
     restore_tried: HashSet<ClusterId>,
     /// Clusters whose saved consent is being read back.
     restoring: HashSet<ClusterId>,
-    /// Saved consents a removal was tried for, so a failed write is not tried again each pass.
-    clear_tried: HashSet<(ClusterId, SavedSignIn)>,
+    /// Saved consents whose removal failed, and when it is tried again: not on every pass.
+    clear_retry: HashMap<(ClusterId, SavedSignIn), Instant>,
+    /// [`KeptGrants::revocations`] of each cluster when its consent was held: a count that moved
+    /// since says its grant was ended on purpose, which a quit does not do.
+    held_revocations: HashMap<ClusterId, u64>,
     /// The newest offer of each cluster.
     offers: HashMap<ClusterId, PendingOffer>,
     /// The newest offer of each Settings row's background sign-in switch, used up by the Save
@@ -615,7 +618,8 @@ impl Default for KeepWatch {
             unsaved: HashSet::new(),
             restore_tried: HashSet::new(),
             restoring: HashSet::new(),
-            clear_tried: HashSet::new(),
+            clear_retry: HashMap::new(),
+            held_revocations: HashMap::new(),
             offers: HashMap::new(),
             settings_offers: HashMap::new(),
             settings_given: HashMap::new(),
@@ -2092,6 +2096,9 @@ impl ClusterManager {
         self.keep.saved.remove(id);
         self.keep.unsaved.remove(id);
         self.keep.restore_tried.insert(id.to_owned());
+        self.keep
+            .held_revocations
+            .insert(id.to_owned(), revocations);
         self.keep.consents.insert(id.to_owned(), consent);
         self.keep
             .consent_routes

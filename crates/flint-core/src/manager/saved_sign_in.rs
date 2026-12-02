@@ -7,28 +7,39 @@
 //! program is the same file with the same contents. A saved consent that no held one stands for
 //! (it could not be read back, its toggle or keep watching was turned off, a change voided it)
 //! is removed from the settings, so undoing a change brings nothing back. Quitting removes
-//! nothing: it ends the consents in memory, not the choice.
+//! nothing of its own: it ends the consents in memory, not the choice, but an Off sent before it
+//! is still written.
 //!
 //! A choice for the session (#962) is never written, and neither is the consent given for it.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::super::{ClusterManager, Internal};
 use super::SignIn;
 use crate::ClusterId;
 use crate::keep_watching::{PluginConsent, SavedSignIn};
+use crate::kubeconfig::LoadedKubeconfig;
+use crate::settings::WatchedSignIn;
+
+/// How long a saved consent whose removal failed waits before it is tried again.
+const CLEAR_RETRY: Duration = Duration::from_secs(30);
 
 impl ClusterManager {
     /// Writes the consents held for the saved choice, starts reading back saved ones not tried
-    /// yet, and removes saved ones no held consent stands for. Does nothing while quitting, or
-    /// while the settings can't be read: what they hold is then unknown.
+    /// yet, and removes saved ones no held consent stands for. While quitting it only removes
+    /// those whose grant was ended on purpose, so a quit never undoes an Off sent before it. Does
+    /// nothing while the settings can't be read: what they hold is then unknown.
     pub(in crate::manager) async fn sync_saved_sign_ins(&mut self) {
-        if self.keep.grants.quitting() || self.settings_error.is_some() {
+        if self.settings_error.is_some() {
             return;
         }
-        self.save_held_sign_ins().await;
-        self.restore_saved_sign_ins();
-        self.clear_unheld_sign_ins().await;
+        let quitting = self.keep.grants.quitting();
+        if !quitting {
+            self.save_held_sign_ins().await;
+            self.restore_saved_sign_ins();
+        }
+        self.clear_unheld_sign_ins(quitting).await;
     }
 
     /// Writes each consent held for the saved choice with its entry, if that entry is still on
@@ -50,10 +61,14 @@ impl ClusterManager {
             let Ok(Some(saved)) = tokio::task::spawn_blocking(move || read.saved()).await else {
                 continue;
             };
-            let (name, route, record) = (id.clone(), server.clone(), saved.clone());
+            let (name, route, change) = (
+                id.clone(),
+                server.clone(),
+                WatchedSignIn::Save(saved.clone()),
+            );
             let written = self
                 .try_write_settings("background sign-in", move |dir| {
-                    crate::settings::set_watched_sign_in(dir, &name, &route, Some(record))
+                    crate::settings::set_watched_sign_in(dir, &name, &route, change)
                 })
                 .await
                 .is_ok();
@@ -71,9 +86,10 @@ impl ClusterManager {
         }
     }
 
-    /// Starts reading back, once per run, each saved consent whose context the files define for
-    /// certain now. One that can't be checked (its context gone, paused behind an unreadable
-    /// file, on another route, not kept watching) is tried and fails, so it is removed.
+    /// Starts reading back, once per run, each saved consent of an entry under the cap once the
+    /// kubeconfig files are read. One that can't be checked then (its context missing, paused
+    /// behind an unreadable file, on another route, not kept watching) is tried and fails, so it
+    /// is removed. One past the cap waits for a slot: nothing runs for it meanwhile.
     fn restore_saved_sign_ins(&mut self) {
         if !self.definitions_settled() {
             return;
@@ -82,6 +98,7 @@ impl ClusterManager {
             .settings
             .watched_clusters
             .iter()
+            .filter(|entry| self.settings.watched_cluster(&entry.context) == Some(*entry))
             .filter_map(|entry| {
                 let sign_in = entry.sign_in.clone()?;
                 Some((entry.context.clone(), entry.server.clone(), sign_in))
@@ -97,6 +114,7 @@ impl ClusterManager {
             }
             let definition = self.sign_in(&id);
             let revocations = self.keep.grants.revocations(&id);
+            let load = Arc::clone(&self.kubeconfig);
             let internal = self.internal_tx.clone();
             self.keep.restoring.insert(id.clone());
             let record = sign_in.clone();
@@ -113,22 +131,17 @@ impl ClusterManager {
                     sign_in,
                     consent,
                     revocations,
+                    load,
                 });
             });
         }
     }
 
-    /// Whether `id`'s definition is not known for certain yet, but will be: a file defining it is
-    /// still to be read. A context the files no longer define, or one paused behind an unreadable
-    /// file, is known well enough: its saved consent can't be checked, and fails.
+    /// Whether `id`'s definition is still being read for certain: a file defining it may still
+    /// change what it is. A context missing once the files are read, or one paused behind an
+    /// unreadable file, is not waited for: its saved consent can't be checked, and fails.
     fn waits_for_definition(&self, id: &str) -> bool {
-        if self.paused(id) {
-            return false;
-        }
-        match self.cluster(id) {
-            None => !self.contexts.removed(id),
-            Some(_) => self.unsettled(id),
-        }
+        self.cluster(id).is_some() && self.unsettled(id) && !self.paused(id)
     }
 
     /// Whether a saved consent of `id`, given on `server`, may be read back: `id` is kept
@@ -148,20 +161,25 @@ impl ClusterManager {
     }
 
     /// A saved consent was read back ([`Self::restore_saved_sign_ins`]): holds it if it is still
-    /// the one saved, no consent was given or voided meanwhile, and its grant was not ended
-    /// since. Anything else holds nothing, and the next pass removes it.
+    /// the one saved, the kubeconfig load it was checked against is still the current one, no
+    /// consent was given or voided meanwhile, and its grant was not ended since. Anything else
+    /// holds nothing, and the next pass removes it: a definition that changed while it was read,
+    /// even back again, asks once more.
     pub(in crate::manager) fn sign_in_restored(
         &mut self,
         id: ClusterId,
         sign_in: SavedSignIn,
         consent: Option<PluginConsent>,
-        revocations: u64,
+        (revocations, load): (u64, Arc<LoadedKubeconfig>),
     ) {
         self.keep.restoring.remove(&id);
         let Some(consent) = consent else {
             tracing::debug!("a saved background sign-in consent no longer holds");
             return;
         };
+        if !Arc::ptr_eq(&load, &self.kubeconfig) || self.keep.grants.quitting() {
+            return;
+        }
         let Some(entry) = self.settings.watched_cluster(&id) else {
             return;
         };
@@ -177,35 +195,58 @@ impl ClusterManager {
         }
     }
 
-    /// Removes from the settings each saved consent no held consent stands for, once each.
-    async fn clear_unheld_sign_ins(&mut self) {
-        let unheld: Vec<(ClusterId, SavedSignIn)> = self
+    /// Removes from the settings each saved consent of an entry under the cap that no held
+    /// consent stands for; while `quitting`, only those whose grant was ended on purpose. A
+    /// removal that fails is tried again after [`CLEAR_RETRY`].
+    async fn clear_unheld_sign_ins(&mut self, quitting: bool) {
+        let now = Instant::now();
+        let unheld: Vec<(ClusterId, String, SavedSignIn)> = self
             .settings
             .watched_clusters
             .iter()
+            .filter(|entry| self.settings.watched_cluster(&entry.context) == Some(*entry))
             .filter_map(|entry| Some((entry, entry.sign_in.as_ref()?)))
             .filter(|(entry, sign_in)| {
                 let id = &entry.context;
+                let unheld = if quitting {
+                    self.ended_on_purpose(id)
+                } else {
+                    !self.keep.unsaved.contains(id) && !self.stands_for(id, &entry.server, sign_in)
+                };
                 self.keep.restore_tried.contains(id)
                     && !self.keep.restoring.contains(id)
-                    && !self.keep.unsaved.contains(id)
-                    && !self.stands_for(id, &entry.server, sign_in)
-                    && !self
+                    && unheld
+                    && self
                         .keep
-                        .clear_tried
-                        .contains(&(id.clone(), (*sign_in).clone()))
+                        .clear_retry
+                        .get(&(id.clone(), (*sign_in).clone()))
+                        .is_none_or(|at| now >= *at)
             })
-            .map(|(entry, sign_in)| (entry.context.clone(), sign_in.clone()))
+            .map(|(entry, sign_in)| (entry.context.clone(), entry.server.clone(), sign_in.clone()))
             .collect();
-        for (id, sign_in) in unheld {
-            self.keep.clear_tried.insert((id.clone(), sign_in));
+        for (id, server, sign_in) in unheld {
             self.keep.saved.remove(&id);
-            let name = id.clone();
-            self.write_settings("background sign-in", move |dir| {
-                crate::settings::set_watched_sign_in(dir, &name, "", None)
-            })
-            .await;
+            let (name, change) = (id.clone(), WatchedSignIn::Remove(sign_in.clone()));
+            let removed = self
+                .try_write_settings("background sign-in", move |dir| {
+                    crate::settings::set_watched_sign_in(dir, &name, &server, change)
+                })
+                .await
+                .is_ok();
+            let key = (id, sign_in);
+            if removed {
+                self.keep.clear_retry.remove(&key);
+            } else {
+                self.keep.clear_retry.insert(key, now + CLEAR_RETRY);
+            }
         }
+    }
+
+    /// Whether `id`'s consent was ended on purpose: none is held, or its grant was ended since it
+    /// was held. Quitting ends every consent in memory without either.
+    fn ended_on_purpose(&self, id: &str) -> bool {
+        !self.keep.consents.contains_key(id)
+            || self.keep.held_revocations.get(id).copied() != Some(self.keep.grants.revocations(id))
     }
 
     /// Whether `id`'s held consent, given on `server` and still in force, is the one `sign_in`
