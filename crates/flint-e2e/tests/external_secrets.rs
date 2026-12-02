@@ -600,6 +600,21 @@ async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is
     let kinds = detection(&client).await.kinds().cloned().unwrap();
     core.handle
         .send(Command::SetRunningSet(vec!["a".into(), "b".into()]));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let reports = core.handle.running_set().await;
+            if ["a", "b"].iter().all(|name| {
+                reports.iter().any(|r| {
+                    r.cluster == *name && r.status == flint_core::handle::MemberStatus::Live
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both members connect");
     let (pin_a, pin_b) = (pin_for(&core, "a").await, pin_for(&core, "b").await);
     assert_ne!(pin_a.server, pin_b.server, "each member has its own server");
 

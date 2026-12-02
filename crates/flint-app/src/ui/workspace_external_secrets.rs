@@ -137,12 +137,15 @@ impl Workspace {
     /// Tells the open screen whether the main area shows it, so it reads only while it does.
     /// Called as the workspace draws.
     pub(in crate::ui) fn external_secrets_follow_main(&mut self, cx: &mut Context<Self>) {
-        let main_shown = !self.home_shown(cx) && !self.settings_page.open;
+        let main_shown = !self.home_shown(cx) && !self.settings_page.open && !self.dock_maximized;
         self.set_external_secrets_follow_main(main_shown, cx);
         let Some(view) = self.external_secrets.clone() else {
             return;
         };
-        let shown = !self.home_shown(cx) && !self.sets.is_open() && !self.settings_page.open;
+        let shown = !self.home_shown(cx)
+            && !self.sets.is_open()
+            && !self.settings_page.open
+            && !self.dock_maximized;
         view.update(cx, |view, cx| view.set_shown(shown, cx));
     }
 }

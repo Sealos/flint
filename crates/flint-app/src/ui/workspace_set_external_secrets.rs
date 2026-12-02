@@ -24,15 +24,23 @@ use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::OpenObject;
 use super::Workspace;
 
-/// Why a member is down, from what the core reports of it and of its connection.
-fn down_text(report: Option<&MemberReport>, connected: bool) -> Option<String> {
+/// Why a member is down, from what the core reports of it and of its connection. The
+/// connection's own state decides whether it is up: a report that lags behind it is not read.
+fn down_text(report: Option<&MemberReport>, state: &flint_core::ConnectionState) -> Option<String> {
     match report.map(|report| &report.status) {
-        Some(MemberStatus::SignInNeeded { reason }) => Some(format!("Sign-in needed: {reason}")),
-        Some(MemberStatus::Failed { error }) => Some(format!("Connection failed: {error}")),
-        Some(MemberStatus::Reconnecting { error }) => Some(format!("Reconnecting: {error}")),
-        Some(MemberStatus::Connecting) => Some("Connecting…".to_owned()),
-        Some(MemberStatus::Live) | None if connected => None,
-        Some(MemberStatus::Live) | None => Some("Not connected.".to_owned()),
+        Some(MemberStatus::SignInNeeded { reason }) => {
+            return Some(format!("Sign-in needed: {reason}"));
+        }
+        Some(MemberStatus::Failed { error }) => return Some(format!("Connection failed: {error}")),
+        Some(MemberStatus::Reconnecting { error }) => {
+            return Some(format!("Reconnecting: {error}"));
+        }
+        _ => {}
+    }
+    match state {
+        flint_core::ConnectionState::Connected(_) => None,
+        flint_core::ConnectionState::Connecting => Some("Connecting…".to_owned()),
+        _ => Some("Not connected.".to_owned()),
     }
 }
 
@@ -53,11 +61,22 @@ impl Workspace {
                 Access::Closed(Closed::Blocked(why))
             } else if let Some(summary) = self.cluster_summary(cluster, cx) {
                 let report = run.reports.iter().find(|r| r.cluster == cluster);
-                let connected = matches!(summary.state, flint_core::ConnectionState::Connected(_));
-                let down = down_text(report, connected);
+                let down = down_text(report, &summary.state);
                 let found = model.discovered(cluster);
                 let discovery = found.and_then(|d| d.discovery.as_deref());
                 match discovery.map(external_secrets::detect) {
+                    // Kinds kept from an older discovery prove nothing: a failed refresh or a
+                    // group that could not be vouched for leaves them in place.
+                    Some(Detection::Served(_))
+                        if found.is_some_and(|d| d.error.is_some())
+                            || discovery.is_some_and(|d| {
+                                d.incomplete_groups
+                                    .iter()
+                                    .any(|g| g == external_secrets::GROUP)
+                            }) =>
+                    {
+                        Access::Closed(Closed::NotConfirmed(String::new()))
+                    }
                     Some(Detection::Served(kinds)) => Access::Readable {
                         // The server the set admitted the member on, not the one it shows now:
                         // the core refuses the read if they differ.
@@ -146,6 +165,12 @@ impl Workspace {
             return;
         }
         if !self.set_serves_external_secrets(cx) {
+            return;
+        }
+        // An unapplied edit stays on show: ask before covering it.
+        if self.asks_before_leaving(window, cx, |ws, window, cx| {
+            ws.show_set_external_secrets(window, cx)
+        }) {
             return;
         }
         self.navigated(cx);
