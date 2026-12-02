@@ -741,6 +741,7 @@ The version lives in the workspace `Cargo.toml` (marked `x-release-please-versio
 - [Terminal-style keymap](docs/KEYMAP.md)
 - [Run `flint-mcp` in a Kubernetes pod](docs/FLINT-MCP-IN-POD.md)
 - [Release checklist](docs/RELEASING.md)
+- [1.0 launch checklist](docs/release/launch-checklist-1.0.md)
 - [Architecture decision records](docs/adr/)
 
 ## License
