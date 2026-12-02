@@ -1,4 +1,4 @@
-//! Confirmation dialogs: a title, a sentence or two, and two buttons (Expose to AI, saving logs,
+//! Confirmation dialogs: a title, a sentence or two, and two buttons (Unlock, saving logs,
 //! a multi-line paste). Every one opens through [`open`], so test builds can say what the open
 //! dialog says (`shown`): GPUI keeps only a builder for a dialog, and nothing can read its text
 //! back.
@@ -38,7 +38,7 @@ pub struct DialogText {
 /// focus on the dialog's own node, [`init`] answers them.
 pub const DEFAULT_CANCEL: &str = "DefaultCancel";
 
-/// What a gated confirmation ([`open_gated`]) says beside its buttons, and whether it can be
+/// What a gated confirmation ([`open_gated_guarded`]) says beside its buttons, and whether it can be
 /// confirmed now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmState {
@@ -87,6 +87,7 @@ pub fn open(
 
 /// [`open`], with the last `pinned` lines of the text always on show above the rest, which
 /// scrolls: what a write confirmation names as its target must be read without scrolling.
+#[cfg(test)]
 pub fn open_pinned(
     window: &mut Window,
     cx: &mut App,
@@ -154,7 +155,8 @@ pub(in crate::ui) fn open_with_closing(
     open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
 }
 
-/// [`open_pinned`] for a write: it can be answered only while `guard` holds. Once it does not,
+/// [`open`] for a write, with the last `pinned` lines always on show: it can be answered only
+/// while `guard` holds. Once it does not,
 /// OK runs nothing and closes the dialog, and [`close_stale`] closes it unanswered.
 pub(in crate::ui) fn open_pinned_guarded(
     window: &mut Window,
@@ -216,30 +218,8 @@ pub fn open_with(
 
 /// [`open_with`], with `state` read from the content: its note is drawn beside the buttons, and
 /// while it is blocked OK is disabled and `on_ok` does not run, however it is asked for. Not for
-/// a [`DialogText::default_cancel`] confirmation, which has a footer of its own.
-pub fn open_gated(
-    window: &mut Window,
-    cx: &mut App,
-    dialog: DialogText,
-    content: AnyView,
-    state: impl Fn(&App) -> ConfirmState + 'static,
-    on_ok: impl Fn(&mut Window, &mut App) -> bool + 'static,
-) {
-    debug_assert!(!dialog.default_cancel);
-    let gate: Gate = Rc::new(state);
-    open_dialog(
-        window,
-        cx,
-        dialog,
-        0,
-        Some(content),
-        Some(gate),
-        Guards::default(),
-        on_ok,
-    );
-}
-
-/// [`open_gated`], which also closes and runs nothing once `guard` stops holding.
+/// a [`DialogText::default_cancel`] confirmation, which has a footer of its own. It also closes
+/// and runs nothing once `guard` stops holding.
 pub(in crate::ui) fn open_gated_guarded(
     window: &mut Window,
     cx: &mut App,

@@ -6,7 +6,6 @@
 //! ([`theme`]).
 
 mod accent;
-mod activity_view;
 mod alert_center;
 mod app_menus;
 #[cfg(test)]
@@ -70,7 +69,6 @@ mod registry;
 mod resource_actions;
 mod row_menu;
 mod row_menu_cursor;
-mod scope_picker;
 mod set_kinds;
 mod set_members;
 mod settings_draft;

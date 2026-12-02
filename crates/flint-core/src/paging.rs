@@ -1,4 +1,4 @@
-//! Page sizes and limits shared by list readers (the UI's one-shot lists and the MCP tools).
+//! Page sizes and limits shared by one-shot list readers.
 
 /// Default and maximum for a caller-supplied size.
 #[derive(Debug, Clone, Copy)]

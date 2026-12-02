@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/flint-core", "crates/flint-mcp", "crates/flint-app", "crates/flint-e2e"]
+members = ["crates/flint-core", "crates/flint-app", "crates/flint-e2e"]
 
 [workspace.package]
 version = "0.8.0" # x-release-please-version
@@ -12,7 +12,6 @@ publish = false
 
 [workspace.dependencies]
 flint-core = { path = "crates/flint-core" }
-flint-mcp = { path = "crates/flint-mcp" }
 
 # Kubernetes. kube and k8s-openapi versions must move together (see the kube README).
 kube = { version = "5.2.0", default-features = false, features = ["client", "config", "runtime", "ws", "rustls-tls", "ring"] }
@@ -29,10 +28,10 @@ libc = "0.2.191"
 memchr = "2.8.3"
 # Already in the tree; the recordings writer's bounded lock-free queue.
 crossbeam-queue = "0.3.14"
-# Already in the tree (through kube and GPUI); credential redaction for text served to agents.
+# Already in the tree (through kube and GPUI); credential redaction of logs and error text.
 regex = "1.13.2"
 aho-corasick = "1.1.5"
-# Already in the tree through rmcp; compares cluster names by how they read.
+# Compares cluster names by how they read.
 unicode-normalization = "0.1.26"
 notify = "8.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -67,7 +66,7 @@ http-body-util = "0.1.5"
 bytes = "1.12.2"
 tokio-rustls = { version = "0.26.6", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-# Already in the tree through rustls; HMAC-SHA256 and the key for the activity log's server keys.
+# Already in the tree through rustls; HMAC-SHA256 under keys in key files (`flint_core::keyfile`).
 ring = "0.17.14"
 base64 = "0.23.1"
 # The recordings store (ADR-0018), with SQLite compiled in (github.com/rusqlite/rusqlite).
@@ -76,9 +75,6 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Generates the fake server's throwaway CA and certificate at test time (github.com/rustls/rcgen).
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
-
-# MCP: the official Rust SDK (github.com/modelcontextprotocol/rust-sdk).
-rmcp = { version = "=3.11.0", features = ["server", "macros", "transport-io"] }
 
 # UI. gpui-kit is the single crate upstream (longbridge/gpui-kit) tells applications to depend on.
 # It pins the exact GPUI snapshot (`gpui-pre =0.3.12`) that gpui-component 0.10.0 was built against
@@ -103,7 +99,7 @@ fdeflate = { opt-level = 3 }
 "miniz_oxide@0.8.9" = { opt-level = 3 }
 crc32fast = { opt-level = 3 }
 simd-adler32 = { opt-level = 3 }
-# Credential redaction of logs served to agents (`flint_core::redact`): a 10 MB log takes about
+# Credential redaction of logs (`flint_core::redact`): a 10 MB log takes about
 # 0.05 s instead of 0.25 s in test builds.
 regex-automata = { opt-level = 3 }
 aho-corasick = { opt-level = 3 }

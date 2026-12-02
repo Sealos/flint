@@ -9,7 +9,7 @@ use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
-use super::super::{expose_dialog, scope_dialog, trust_dialog, unlock_dialog};
+use super::super::{trust_dialog, unlock_dialog};
 use super::row_actions_tests::right_click;
 use crate::ui::dock::{DockItem as _, TabStatus};
 use crate::ui::registry::ActionError;
@@ -1062,8 +1062,6 @@ fn dialogs_show_the_cleaned_server_address() {
             Some(previous),
         )
         .text,
-        scope_dialog("kind-alpha", SERVER_WITH_USERINFO, &Default::default()).text,
-        expose_dialog("kind-alpha", SERVER_WITH_USERINFO, Some(previous)).text,
     ];
     for text in &texts {
         assert_cleaned(text);

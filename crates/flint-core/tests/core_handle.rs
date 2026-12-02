@@ -139,28 +139,22 @@ async fn settings_where(
 
 // covers UP-07
 #[tokio::test]
-async fn set_ai_exposed_writes_context_and_server() {
+async fn trust_writes_context_and_server() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("kubeconfig"), kubeconfig(&["one"])).unwrap();
     let core = start(dir.path(), false);
     let events = core.events();
     next_clusters(&events).await;
-    core.send(Command::SetAiExposed {
-        cluster: "one".into(),
-        server: Some(SERVER.into()),
-        scope: Default::default(),
-    });
+    core.trust("one", SERVER);
     let (settings, _) = tokio::time::timeout(
         Duration::from_secs(5),
-        settings_where(&events, |s, _| {
-            s.ai_exposure("one", Some(SERVER)).is_exposed()
-        }),
+        settings_where(&events, |s, _| s.trust("one", Some(SERVER)).is_trusted()),
     )
     .await
     .unwrap();
-    assert_eq!(settings.ai_exposed_clusters.len(), 1);
+    assert_eq!(settings.trusted_clusters.len(), 1);
     let on_disk = flint_core::settings::load_settings(&dir.path().join("config")).unwrap();
-    assert!(on_disk.ai_exposure("one", Some(SERVER)).is_exposed());
+    assert!(on_disk.trust("one", Some(SERVER)).is_trusted());
 }
 
 // covers UP-32
@@ -186,17 +180,13 @@ async fn set_appearance_is_written_and_reported() {
 
 // covers UP-07, UP-08
 #[tokio::test]
-async fn exposing_a_server_the_context_no_longer_has_is_refused() {
+async fn trusting_a_server_the_context_no_longer_has_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("kubeconfig"), kubeconfig(&["one"])).unwrap();
     let core = start(dir.path(), false);
     let events = core.events();
     next_clusters(&events).await;
-    core.send(Command::SetAiExposed {
-        cluster: "one".into(),
-        server: Some("https://somewhere-else".into()),
-        scope: Default::default(),
-    });
+    core.trust("one", "https://somewhere-else");
     let message = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Event::Error(message) = events.recv().await.unwrap() {
@@ -208,7 +198,7 @@ async fn exposing_a_server_the_context_no_longer_has_is_refused() {
     .unwrap();
     assert!(message.contains("different server"), "{message}");
     let on_disk = flint_core::settings::load_settings(&dir.path().join("config")).unwrap();
-    assert!(on_disk.ai_exposed_clusters.is_empty());
+    assert!(on_disk.trusted_clusters.is_empty());
 }
 
 // covers UP-12
@@ -224,20 +214,18 @@ async fn reloads_when_settings_change() {
     assert_eq!(next_clusters(&events).await, ["one"]);
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Another writer (a second Flint, or the user) exposes "one" and adds a kubeconfig file.
+    // Another writer (a second Flint, or the user) trusts "one" and adds a kubeconfig file.
     std::fs::write(
         config_dir.join("settings.toml"),
         format!(
-            "kubeconfig_paths = [{:?}]\n[[ai_exposed_clusters]]\ncontext = \"one\"\nserver = \"{SERVER}\"\n",
+            "kubeconfig_paths = [{:?}]\n[[trusted_clusters]]\ncontext = \"one\"\nserver = \"{SERVER}\"\n",
             dir.path().join("extra")
         ),
     )
     .unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
-        settings_where(&events, |s, _| {
-            s.ai_exposure("one", Some(SERVER)).is_exposed()
-        }),
+        settings_where(&events, |s, _| s.trust("one", Some(SERVER)).is_trusted()),
     )
     .await
     .expect("settings reloaded");
@@ -246,72 +234,16 @@ async fn reloads_when_settings_change() {
         .expect("kubeconfig reloaded with the new path");
     assert_eq!(clusters, ["one", "extra"]);
 
-    // A broken file reports the error and exposes nothing.
-    std::fs::write(config_dir.join("settings.toml"), "ai_exposed_clusters = [").unwrap();
+    // A broken file reports the error and trusts nothing.
+    std::fs::write(config_dir.join("settings.toml"), "trusted_clusters = [").unwrap();
     let (settings, error) = tokio::time::timeout(
         Duration::from_secs(10),
         settings_where(&events, |_, e| e.is_some()),
     )
     .await
     .expect("broken settings reported");
-    assert!(settings.ai_exposed_clusters.is_empty());
+    assert!(settings.trusted_clusters.is_empty());
     assert!(error.unwrap().contains("settings.toml"));
-}
-
-// covers UP-16: the activity log is read at start, and again whenever another process (`flint
-// mcp`) appends to it or rotates it, so the app shows an agent's calls while it works.
-#[tokio::test]
-async fn reports_the_agent_activity_log_as_it_grows() {
-    use flint_core::activity::{self, ActivityRecord, Outcome};
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("kubeconfig"), kubeconfig(&["one"])).unwrap();
-    let config = dir.path().join("config");
-    let record = |n: i64| ActivityRecord {
-        at_ms: n,
-        tool: "list_resources".into(),
-        cluster: Some("one".into()),
-        server: Some(SERVER.into()),
-        kind: Some("pods".into()),
-        namespace: None,
-        name: None,
-        container: None,
-        items: Some(3),
-        bytes: 400,
-        truncated: false,
-        outcome: Outcome::Ok,
-        cluster_key: Some(activity::cluster_key("one")),
-        server_key: activity::ServerKeys::with_secret(&[7; 32]).server_key(SERVER),
-        probed: Vec::new(),
-        probed_more: 0,
-    };
-    activity::append(&config, &record(1)).unwrap();
-    let core = start(dir.path(), true);
-    let events = core.events();
-    let next = || async {
-        loop {
-            if let Event::AgentActivity(records, _) = events.recv().await.unwrap() {
-                return records;
-            }
-        }
-    };
-    let first = tokio::time::timeout(Duration::from_secs(5), next())
-        .await
-        .expect("the log is read at start");
-    assert_eq!(*first, [record(1)]);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    activity::append(&config, &record(2)).unwrap();
-    // Other reloads may come first (the watcher starting); the one after the append has it.
-    let grown = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let records = next().await;
-            if records.len() > 1 {
-                return records;
-            }
-        }
-    })
-    .await
-    .expect("an append is noticed");
-    assert_eq!(*grown, [record(1), record(2)]);
 }
 
 /// One context `dev` on `server`, with `token`.
@@ -591,13 +523,9 @@ async fn commands_never_write_kubeconfig_files() {
         .await
         .unwrap();
 
-    // Everything that writes something: exposure, watch modes, namespace filters, a reload,
+    // Everything that writes something: trust, watch modes, namespace filters, a reload,
     // and an activation (which fails to connect; the server is unreachable).
-    core.send(Command::SetAiExposed {
-        cluster: "one".into(),
-        server: Some(SERVER.into()),
-        scope: Default::default(),
-    });
+    core.trust("one", SERVER);
     core.send(Command::SetWatchMode {
         cluster: Some("one".into()),
         mode: Some(flint_core::WatchMode::OnView),

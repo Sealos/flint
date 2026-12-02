@@ -2,7 +2,7 @@
 //! (or whether) it is read.
 //!
 //! Events that state something (the cluster list, the active cluster, a cluster's connection or
-//! discovery, the settings, the agent activity log) matter only in their latest form, so the
+//! discovery, the settings) matter only in their latest form, so the
 //! queue keeps one per key (a connection keeps two: its latest attempt starting, and where that
 //! attempt settled): a newer one replaces the queued one, and moves to the back, so the
 //! order of what is left is the order of the last changes, and applying them leaves the reader
@@ -48,7 +48,6 @@ enum Key {
     WritesEnded(ClusterId),
     Settings,
     Discovery(ClusterId),
-    Activity,
     KeepWatching,
     /// Errors are not replaced: each has its own number.
     Error(u64),
@@ -70,7 +69,6 @@ fn key(event: &Event, next_error: &mut u64) -> Key {
         Event::WritesEnded { cluster, .. } => Key::WritesEnded(cluster.clone()),
         Event::SettingsChanged { .. } => Key::Settings,
         Event::DiscoveryChanged { cluster, .. } => Key::Discovery(cluster.clone()),
-        Event::AgentActivity(..) => Key::Activity,
         Event::KeepWatchingChanged(_) => Key::KeepWatching,
         Event::Error(_) => {
             *next_error += 1;
