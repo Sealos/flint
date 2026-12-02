@@ -75,6 +75,24 @@ fn helm_rows(state: &Value) -> Option<Vec<String>> {
         })
 }
 
+/// The lines of the selected Helm pane once a release is selected.
+fn helm_pane_lines(state: &Value) -> Option<Vec<String>> {
+    let helm = &state["dock"]["tabs"]
+        .as_array()?
+        .iter()
+        .find(|t| t["kind"] == "helm_releases")?["helm"];
+    if helm["release"] != "demo/podinfo" {
+        return None;
+    }
+    Some(
+        helm["lines"]
+            .as_array()?
+            .iter()
+            .filter_map(|l| l.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
 /// Waits for the panel's `index`th row to satisfy `done`; returns the row.
 fn row_where(app: &App, index: usize, done: impl Fn(&str) -> bool) -> Result<String> {
     let row = until(
@@ -217,6 +235,18 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
         "workspace::SelectHelmRelease",
         json!({"namespace": "demo", "name": "podinfo"}),
     )?;
+    // The details pane's lines are in the automation state; wait out the loading message.
+    let lines = until(
+        "the details pane of podinfo",
+        || app.state().ok().and_then(|s| helm_pane_lines(&s)),
+        |lines| {
+            lines
+                .as_ref()
+                .is_some_and(|l| l.iter().any(|line| line.contains("podinfo")))
+        },
+    )?
+    .expect("lines");
+    assert!(lines.iter().any(|l| l.contains("deployed")), "{lines:?}");
     app.screenshot_themes("up71-helm-on-kind")?;
     Ok(())
 }

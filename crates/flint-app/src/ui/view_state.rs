@@ -17,7 +17,7 @@ use serde::Serialize;
 pub struct AppState {
     /// What has keyboard focus.
     pub focus: Focus,
-    /// The dialog open over the window (the Expose to AI confirmation), if any.
+    /// The dialog open over the window (a confirmation), if any.
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
@@ -309,6 +309,67 @@ pub struct OpenSetState {
     pub list: ListState,
     /// The set's dashboard, while it is open in place of the list.
     pub dashboard: Option<SetDashboardState>,
+    /// The set's External Secrets screen, while it is open in place of the list.
+    pub external_secrets: Option<ExternalSecretsSetState>,
+}
+
+/// The External Secrets screen of a cluster set (#943): a line per member, then the counts and
+/// lists of the members that were read, with a cluster on each row. Never holds a Secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetState {
+    pub members: Vec<ExternalSecretsSetMemberState>,
+    pub counts: Vec<ExternalSecretsSetCountState>,
+    pub attention: Vec<ExternalSecretsSetRowState>,
+    pub attention_more: usize,
+    pub stores: Vec<ExternalSecretsSetStoreState>,
+    pub stores_more: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetMemberState {
+    pub id: String,
+    pub cluster: String,
+    pub shown: String,
+    /// `counted`, `empty`, `loading`, `forbidden`, `unreadable`, `no_operator`, `not_confirmed`,
+    /// `waiting` or `blocked`.
+    pub state: &'static str,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetCountState {
+    pub kind: &'static str,
+    pub text: String,
+    pub failing: usize,
+    /// The members the count covers, of the members of the set.
+    pub covered: usize,
+    pub of: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetRowState {
+    pub id: String,
+    pub cluster: String,
+    pub out_of_date: bool,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub failure: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalSecretsSetStoreState {
+    pub id: String,
+    pub cluster: String,
+    pub out_of_date: bool,
+    pub kind: &'static str,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub provider: String,
+    pub ready: &'static str,
+    pub readers: Option<usize>,
 }
 
 /// The open dashboard of a cluster set.
@@ -562,8 +623,6 @@ pub struct ClusterState {
     pub presence: &'static str,
     /// Why the connection failed (a sanitized summary).
     pub error: Option<String>,
-    /// `hidden`, `exposed` or `server_changed`.
-    pub ai: &'static str,
     /// `protected`, `local` (a known local cluster), `unlocked` (for this session) or `trusted`
     /// (ADR-0015).
     pub protection: &'static str,
@@ -849,7 +908,8 @@ pub struct DockState {
 pub struct TabState {
     /// What `dock::ActivateTab` and `dock::CloseTab` take.
     pub id: u64,
-    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell` or `agent_activity`.
+    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`, `port_forwards` or
+    /// `helm_releases`.
     pub kind: &'static str,
     /// The title in full (the tab cuts it in the middle).
     pub title: String,
@@ -864,10 +924,25 @@ pub struct TabState {
     pub logs: Option<LogTabState>,
     /// For shell tabs.
     pub shell: Option<ShellTabState>,
-    /// For agent activity tabs.
-    pub activity: Option<ActivityTabState>,
+    /// For port-forward and Helm release tabs.
+    pub listing: Option<ListingTabState>,
     /// For compare tabs.
     pub compare: Option<CompareTabState>,
+    /// For Helm release tabs.
+    pub helm: Option<HelmTabState>,
+}
+
+/// The selected pane of a Helm release tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelmTabState {
+    /// The lowercase pane label (`details`, `history`, `values` or `manifest`).
+    pub pane: String,
+    /// The selected release as `namespace/name`.
+    pub release: Option<String>,
+    /// The lines shown in the pane, including any loading or error message.
+    pub lines: Vec<String>,
+    /// The pane has more lines than `lines` holds.
+    pub truncated: bool,
 }
 
 /// A compare tab: what it says of the object on each cluster.
@@ -889,10 +964,10 @@ pub struct CompareSideState {
     pub status: String,
 }
 
-/// An agent activity tab (UP-16), and the rows of the port-forward and Helm release tabs.
+/// The rows of a port-forward or Helm release tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ActivityTabState {
-    /// Each call in one line, newest first.
+pub struct ListingTabState {
+    /// Each row in one line.
     pub rows: Vec<String>,
 }
 
@@ -941,7 +1016,8 @@ pub enum TabStatusState {
     Exited { code: Option<i32> },
     /// The shell's session was closed.
     Closed,
-    /// An agent activity tab: it shows the activity log as it grows.
+    /// A tab with no session that shows what it lists as it changes (port-forwards, a
+    /// comparison).
     Watching,
 }
 
@@ -1088,7 +1164,8 @@ pub struct CursorState {
 /// An open context menu or drop-down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuState {
-    /// The element it opened on: `row-menu-<uid>` for a row's menu, `null` for another menu.
+    /// The element it opened on: `row-menu-<uid>` for a row's menu (`row-menu-<cluster>/<uid>`
+    /// on a cluster set's row), `null` for another menu.
     pub owner: Option<String>,
     /// What a row's menu says above its entries (why nothing can open).
     pub note: Option<String>,

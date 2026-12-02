@@ -2026,7 +2026,10 @@ mod tests {
         let request = ExecRequest::shell("dev", "demo", "web").at(Some(url.to_owned()));
         for text in [format!("{request:?}"), format!("{request:#?}")] {
             for secret in ["user", "hunter2", "abc123", "part"] {
-                assert!(!text.contains(secret), "{secret}: {text}");
+                assert!(
+                    !text.contains(secret),
+                    "a credential part of the URL shows in the request's debug output"
+                );
             }
             assert!(text.contains("https://example.invalid:6443/base"), "{text}");
             assert!(text.contains("dev") && text.contains("web"), "{text}");

@@ -16,7 +16,10 @@ use gpui_kit::{
 
 use super::super::super::list_model::combined::{CombinedSource, EmptyState};
 use super::super::super::view_state::ListState;
-use super::{CombinedListEvent, CombinedResourceList, ShowAllCombinedRows, compute_view, row_id};
+use super::{
+    CombinedListEvent, CombinedResourceList, ObjectIdentity, ShowAllCombinedRows, compute_view,
+    row_id,
+};
 
 fn column(name: &str, role: ColumnRole) -> Column {
     Column {
@@ -728,6 +731,7 @@ fn limited(snapshot: Arc<KindSnapshot>, listed: &[&str], revision: u64) -> Arc<K
         reason: "pods is forbidden".into(),
         revisions: vec![revision; listed.len()],
         unlisted: 0,
+        ..Default::default()
     }));
     Arc::new(limited)
 }
@@ -1005,6 +1009,31 @@ async fn an_opening_filter_hides_the_earlier_rows_at_once(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+async fn ending_the_narrowing_cancels_the_pending_selection(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    window
+        .update(cx, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.show_objects("one pod".into(), only("ctx-staging", "uid-api"), cx);
+                list.select_object(
+                    ObjectIdentity {
+                        cluster: "ctx-staging".into(),
+                        namespace: Some("default".into()),
+                        name: "api".into(),
+                        uid: Some("uid-api".into()),
+                    },
+                    window,
+                    cx,
+                );
+                list.on_show_all(&ShowAllCombinedRows, window, cx);
+            });
+        })
+        .unwrap();
+    assert_eq!(state(cx, &list).rows.len(), 4);
+    assert!(list.read_with(cx, |list, _| list.selected().is_none()));
+}
+
+#[gpui_kit::test]
 async fn a_result_for_an_earlier_filter_or_membership_is_discarded(cx: &mut TestAppContext) {
     let (_window, list) = open(cx, fixture());
     cx.run_until_parked();
@@ -1142,6 +1171,7 @@ fn a_limited_member_counts_the_namespaces_it_left_out() {
         reason: "pods is forbidden".into(),
         revisions: vec![1; listed.len()],
         unlisted: 4,
+        ..Default::default()
     };
     assert_eq!(
         limited_note(&limit(&["demo"])),

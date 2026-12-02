@@ -12,7 +12,7 @@ Behaviour that is accepted for now is in [`LIMITS.md`](./LIMITS.md).
 |---|---|---|---|
 | **Unit** | One module's logic in isolation | `cargo test`; the full suite on master and on PRs that need it, a smoke subset on other PRs (one CI job per crate) | Yes |
 | **View** | A GPUI view reacts correctly to state, actions and keys | Headless `#[gpui_kit::test]`; full or smoke as for unit tests | Yes |
-| **Cluster** | Core and MCP behave correctly against a real API server | Linux CI with kind; locally with `scripts/dev-cluster.sh` | Yes on master and nightly |
+| **Cluster** | The core behaves correctly against a real API server | Linux CI with kind; locally with `scripts/dev-cluster.sh` | Yes on master and nightly |
 | **App e2e** | The real app, driven like a user, completes a user path | macOS CI against the fake API server; locally against kind | Yes |
 | **Screenshots** | Key views look right in light and dark | Captured during app e2e and attached to the PR | No (reviewed by people) |
 | **Manual** | Things only a real machine shows: Gatekeeper, real cloud auth | By hand at release | [Release checklist](./RELEASING.md) |
@@ -53,7 +53,7 @@ Tests wait with `cx.wait_for` and `run_until_parked`, which advance the executor
 observed elements can be found: gpui-component controls (buttons, inputs, checkboxes, menu items, tabs, dialogs), which
 expose their label, their tooltip as the description, and whether they are disabled or focused, plus elements a view
 marks with `.test_support()`. Painted text cannot be read. Where a test needs text (a cluster row's short name and
-tooltip, the empty state, the settings banner, the Expose to AI confirmation), the view names the element for
+tooltip, the empty state, the settings banner), the view names the element for
 assistive technology with `aria_label` and `aria_description`, and marks it with `.test_support()`. Shortcuts are
 pressed as the registry binds them (`TestWorkspace::press_key_of`), so the tests follow the bindings on every
 platform.
@@ -63,7 +63,6 @@ The tests sit next to the view they test, as child modules, so they can read its
 | View | Tests | User paths |
 |---|---|---|
 | Cluster sidebar | `ui/clusters_tests.rs` | UP-01, UP-02, UP-04, UP-12 |
-| Expose to AI toggle and dialog | `ui/expose_tests.rs`, `ui/workspace_tests.rs` | UP-07, UP-08 |
 | Navigation | `ui/nav_tests.rs`, `ui/nav_actions.rs` | UP-03, UP-04, UP-20, UP-22, UP-24 |
 | Header: namespace filter, watch mode | `ui/header_tests.rs` | UP-21, UP-25 |
 | Resource list and its banners | `ui/list_tests.rs` | UP-20, UP-21, UP-27 |
@@ -156,7 +155,7 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
   - `state`: the visible view tree: `focus` (`workspace`, `sidebar`, `navigation`, `list`, `list_filter`,
     `namespace_input`, `detail`, `detail_yaml`,
     `dock`, `log`, `log_search`, `shell`, `dialog`, `menu`, `palette`, `other` or `none`), `dialog` (`{title, text,
-    buttons}` while one is open: Expose to AI, Save logs, a multi-line paste, About Flint with only `OK`), `appearance`,
+    buttons}` while one is open: Save logs, a multi-line paste, About Flint with only `OK`), `appearance`,
     `kubeconfig` (`{loaded, paths, env}`), `clusters` (with each one's `label`, `connection`, and `presence`: `live`
     only for the watched cluster, `idle` for one connected but not watched, and `cursor` on the one under the
     sidebar's keyboard cursor), sidebar `banners`, `active_cluster`,
@@ -169,7 +168,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     renamed or removed without updating the tests that read them.
   - `state.dock`: `{visible, height, focused, active, tabs}`. `height` is in points (what the dock gets when shown,
     if hidden); `active` is the shown tab's id, which `dock::ActivateTab` and `dock::CloseTab` take. Each tab:
-    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`), `title` (in full), `active`, `focused`;
+    - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`,
+      `port_forwards`, `helm_releases`), `title` (in full), `active`, `focused`.
     - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials;
     - `status`, by `state`: `connecting`; `streaming`; `reconnecting {attempt, back_off, reason}`; `ended {reason,
       pod_deleted}` (all read, the pod deleted, or a shell the tab ended); `failed {reason}`; `running {command}`;
@@ -185,6 +185,11 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     - `shell` (shell tabs): `{cols, rows, live, exit_code, cursor: {row, col}, scrolled_back, screen}`, where `screen`
       is the screen's rows as drawn, as text (trailing blanks and the blank rows at the bottom left out, at most 200):
       the newest output, or history while `scrolled_back`.
+    - `helm` holds `{pane, release, lines, truncated}` for Helm release tabs and is null for other tabs.
+      `pane` is `details`, `history`, `values` or `manifest`.
+      `release` is the selected `namespace/name`, or null with no selection. `lines` holds the pane's text in order,
+      with the same masking as the Values and Manifest panes. It contains one message while loading or on a pane
+      error, and is empty with no selection. At most 2000 lines are held; `truncated` says there were more. The release list is in `listing.rows`.
   - `state.menu`: the open context menu or drop-down, or null: `{owner, note, entries: [{label, enabled, reason,
     checked, submenu: [{label, enabled}]}]}`. Entries are what can be chosen: notes and separators are left out.
     - A row's menu has `owner` `row-menu-<uid>`, `note` (why nothing can open: the cluster is not connected) and each
@@ -288,16 +293,12 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
   is already panicking or has called `App::mark_failing` before returning its own error; a request that failed on the
   way does not soften the check. A launch that fails is not checked. The exceptions are explicit:
   `App::select_cluster` marks the cluster selected, `App::mark_selected` does so for a selection made another way
-  (the switcher, the palette), a cluster the test exposes to AI, or a request the test sends itself,
+  (the switcher, the palette), or a request the test sends itself,
   `App::edit_kubeconfig(files, || …)` wraps the test's own changes to the files it names (UP-06), and
   `AppOptions::cluster_at_startup` sets `FLINT_CLUSTER` and counts that cluster as selected from the launch
   (`AppOptions::env` refuses `FLINT_CLUSTER`). `tests/app/harness.rs` breaks UP-90 and UP-91 on purpose in the app
   (including a delayed request, a file added through settings and a handled timeout) and asserts that the test
   fails; the unit tests in `teardown.rs` also cover a killed app and a socket left behind.
-- **`Mcp`** (`flint_e2e::mcp`): `Mcp::start` runs `flint-mcp`; `Mcp::flint` runs `flint mcp` from the app binary,
-  for tests that check the app and the server agree. Both get the given kubeconfig (an empty one is refused), the
-  given config directory (with a fixed-`path` `settings.toml` if it has none) and a scratch `HOME`. JSON-RPC over
-  stdio: `request`, `tools`, `call`, `call_json`.
 - **`Backend`** (`flint_e2e::backend`): `Backend::Fake` starts a fake API server. `Backend::Kind` reads
   `FLINT_TEST_KUBECONFIG`, refuses a current context whose server is not `https` on 127.0.0.1, localhost or ::1
   (parsed as a URL, no user info), and gives the app a scratch copy holding only that context, its cluster and its
@@ -306,22 +307,19 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
   use the fake server.
 - **Tests are named after user paths** (`up_03_connect_to_a_cluster`, `up_20_browse_pods_with_live_updates`, …) and
   tagged `// covers UP-xx`. `tests/app/` holds the app paths (`m0.rs`, `m1.rs`, `m2.rs` for logs, `m2_shell.rs` for shells and
-  sessions across navigation), `tests/mcp.rs` the MCP
-  paths. Paths
-  left out say why at the top of their file: UP-05 (Finder launch, real cloud auth: manual), UP-14 to UP-16 (not
-  built yet), and UP-13's live switch with macOS (a test must not change the
+  sessions across navigation). Paths left out say why at the top of their file: UP-05 (Finder launch, real cloud
+  auth: manual) and UP-13's live switch with macOS (a test must not change the
   system appearance; dark mode itself is tested).
 - **Keys:** tests dispatch registered actions by name rather than pressing shortcuts, which differ by platform, and
   press only plain keys (`escape`, `backspace`).
 
 **Binaries.** `FLINT_E2E_APP_BIN` names a prebuilt `flint` (built with `--features automation`, without
-`--release`) and `FLINT_E2E_MCP_BIN` a prebuilt `flint-mcp`. Without them, the first test that needs one runs
-`cargo build --locked` for it (once per test process, announced on stderr). That first build of the app takes
-minutes; later runs are incremental. CI builds first and sets the variables.
+`--release`). Without it, the first test that needs the app runs `cargo build --locked` for it (once per test process, announced on stderr). That first build of the app takes
+minutes; later runs are incremental. CI builds first and sets the variable.
 
 **Running app e2e locally.** They open a window, so they need macOS and a logged-in GUI session (a locked screen is
 fine: screenshots render offscreen). They are `#[ignore]`d, and the file is `cfg(target_os = "macos")`, so plain
-`cargo test -p flint-e2e` (and Linux CI) runs only the MCP and fake-server tests.
+`cargo test -p flint-e2e` (and Linux CI) runs only the fake-server tests.
 
 ```sh
 # Against the fake API server (about a minute, after the first build).
@@ -359,7 +357,7 @@ flowchart LR
 ```
 
 - **No second build.** `cargo test -p flint-app --features automation` already builds `target/debug/flint` with the
-  channel (the `flint mcp` integration test needs the binary). The e2e step points `FLINT_E2E_APP_BIN` at it, after a
+  channel. The e2e step points `FLINT_E2E_APP_BIN` at it, after a
   step that checks the binary contains the channel's socket name. Only the `flint-e2e` test crate is compiled anew.
 - **Gating.** A failing e2e test fails the job, and with it the aggregate `macos (flint-app)` check, which passes only
   if `macos build (flint-app)` and `macos tests (flint-app)` both passed. Screenshots never do: they are uploaded with `if: always()` as
@@ -433,8 +431,7 @@ versions, descriptions), and row fields are compared only when both sides have r
 directory (`scripts/record-fixtures.sh "$RUNNER_TEMP/fixtures"`) and runs `fixture-drift <committed> <recorded>`,
 which fails with a list of what differs and, on failure, keeps the recording as an artifact. Then re-record, and update
 the fake and the tests that rely on what changed. The comparison's unit tests run with `flint-e2e`'s on every PR that
-changes Rust code. The `cluster-e2e` job also runs
-`flint-e2e`'s UP-09 and UP-10 MCP tests on kind (`FLINT_E2E_BACKEND=kind`), so their assertions hold on both backends.
+changes Rust code.
 
 - Secrets are masked with `flint_core::redact::mask_secret` (values become base64 of `redacted`, keys stay), and
   Secret Table cells outside the safe columns are hidden. ConfigMaps labelled `owner=helm` (Helm's ConfigMap storage)
@@ -564,12 +561,11 @@ Rust's ownership rules make classic leaks rare, so Flint checks for the kinds th
   see where it was created. Never capture `cx.entity()` in a frame, timer or task callback: capture
   `cx.weak_entity()` and `update` it, so a closed view can be dropped.
 - **Leaks and memory errors in native code** (the C libraries GPUI and kube link, and Flint's few `unsafe`
-  blocks): the nightly `Memory` workflow runs the `flint-core` and `flint-mcp` tests under AddressSanitizer
+  blocks): the nightly `Memory` workflow runs the `flint-core` tests under AddressSanitizer
   with LeakSanitizer on Linux. Run it by hand with "Run workflow", or locally on Linux with
-  `RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p flint-core -p flint-mcp --lib --tests --target x86_64-unknown-linux-gnu`
+  `RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p flint-core --lib --tests --target x86_64-unknown-linux-gnu`
   (on macOS, in a Linux container with `--target aarch64-unknown-linux-gnu`; set `ASAN_SYMBOLIZER_PATH` to an
-  `llvm-symbolizer` for readable stacks). The `flint-mcp` tests spawn the instrumented binary and check its exit
-  status, so a leak in the server process fails them too. Tests must not leak either: never `Box::leak` a
+  `llvm-symbolizer` for readable stacks). Tests must not leak either: never `Box::leak` a
   fixture to get a `&'static str`; have the fake own `String`s instead. Fix a leak rather than suppress it; suppress only
   a third-party or process-lifetime allocation Flint cannot free, with a narrow `leak:<symbol>` line and a comment
   saying why in `.github/lsan-suppressions.txt` (none is needed today; `memory.yml` would pass it with
@@ -582,21 +578,20 @@ Rust's ownership rules make classic leaks rare, so Flint checks for the kinds th
 
 | Job | Runner | Runs |
 |---|---|---|
-| `test (<crate>)` | Linux | Unit tests for `flint-core`, `flint-mcp` and `flint-e2e` (the fake API server, the harness, and the MCP e2e tests against the fake server, with `flint-mcp` built first and named by `FLINT_E2E_MCP_BIN`), one job per crate |
+| `test (<crate>)` | Linux | Unit tests for `flint-core` and `flint-e2e` (the fake API server and the harness), one job per crate |
 | `linux (flint-app)` | Linux | The app's clippy (with and without `--features automation`) and view tests (with the feature) on GPUI's Linux backend (headless test platform, no display) |
-| `appimage (x86_64)` | Linux | A release build packaged with `scripts/package-appimage.sh`, then `scripts/smoke-appimage.sh`: `--version` and `mcp` answering `initialize` through the AppImage, without FUSE (`APPIMAGE_EXTRACT_AND_RUN=1`). No display, so the window is not opened |
-| `mcp-linux (x86_64)` | Linux | The static musl `flint-mcp` the release ships, built and packaged with `scripts/package-mcp-linux.sh` (which fails on a program interpreter or a shared library), then run in a bare `ubuntu:22.04`: `scripts/smoke-mcp-linux.sh` (`--version`, `initialize`) and, through `scripts/test-mcp-linux.sh`, `flint-e2e`'s MCP tests against the fake API server, built for musl too. The release's `build-mcp-linux` runs the same on x86_64 and aarch64 |
-| `leak-sanitizer (core, mcp)` | Linux, nightly | `flint-core` and `flint-mcp` tests under AddressSanitizer and LeakSanitizer (`memory.yml`) |
+| `appimage (x86_64)` | Linux | A release build packaged with `scripts/package-appimage.sh`, then `scripts/smoke-appimage.sh`: `--version` through the AppImage, without FUSE (`APPIMAGE_EXTRACT_AND_RUN=1`). No display, so the window is not opened |
+| `leak-sanitizer (core)` | Linux, nightly | `flint-core` tests under AddressSanitizer and LeakSanitizer (`memory.yml`) |
 | `macos-soak (memory)` | macOS, nightly | `soak::memory_stays_flat_under_churn_logs_and_a_shell` in `memory.yml` (#126): 30 minutes under `CI` (10 locally) of the app on the fake API server with a churning Pods list, a chatty log tab and a shell tab, RSS read every 10 s. A burst fills the log tab (set to a 1,000-line cap) and the shell scrollback before the run, and the run checks at the end of the 6-minute warm-up that both are at their caps and that list, log and shell data still flow. Fails when the Theil-Sen slope after the warm-up, its slope over the last third, or the growth from the first third to the last is over 1 MiB/min (twice that for the last-third slope); samples are uploaded as an artifact, whatever stopped the run. Locally: `FLINT_E2E_SOAK_SECS=120 cargo test -p flint-e2e --test app -- --ignored --exact soak::memory_stays_flat_under_churn_logs_and_a_shell --nocapture` (a smoke check; the other knobs are in the test's header) |
 | `macos-load (up-26)` | macOS, nightly | `up_26_large_list_stays_responsive` in `memory.yml`: the app with 10,000 fake pods and a burst of 200 deletes. Fails on a round-trip over the live-list latency bound, or on a burst input latency (`press_key`, which answers after the frame is drawn) over its own p95 bound; round-trip, burst and quiet input latency and RSS numbers are uploaded as an artifact |
-| `macos-app (dmg)` | macOS | `macos-app.yml`, only on PRs that touch the macOS packaging (`scripts/package-macos-app.sh`, `scripts/smoke-macos-app.sh`, `scripts/smoke-macos-app-test.sh`, `scripts/check-no-automation.sh`, `packaging/macos/`, `assets/brand/Flint.icns`, `LICENSE`, `macos-app.yml`, `release-please.yml`) and by hand. A release build (the runner's arm64 only) packaged as `Flint.app` in a DMG with `scripts/package-macos-app.sh`, with the version from `Cargo.toml`. Then `scripts/smoke-macos-app.sh` mounts the DMG read-only and checks the bundle identifier and version (PlistBuddy), the icon and LICENSE, the ad-hoc signature (`codesign --verify --deep --strict`, identifier `se.redstack.flint`), `--version`, `mcp` answering `initialize` and exiting 0 through `Flint.app/Contents/MacOS/flint`, and that the bundled binary has no automation channel; every hdiutil, codesign and binary call is time-limited. `scripts/smoke-macos-app-test.sh` then checks that the smoke test fails on DMGs with a wrong bundle ID, version, signature or no LICENSE. The release's `build-macos` runs the packaging and smoke scripts on the universal binary before it uploads the DMG. Not required |
+| `macos-app (dmg)` | macOS | `macos-app.yml`, only on PRs that touch the macOS packaging (`scripts/package-macos-app.sh`, `scripts/smoke-macos-app.sh`, `scripts/smoke-macos-app-test.sh`, `scripts/check-no-automation.sh`, `packaging/macos/`, `assets/brand/Flint.icns`, `LICENSE`, `macos-app.yml`, `release-please.yml`) and by hand. A release build (the runner's arm64 only) packaged as `Flint.app` in a DMG with `scripts/package-macos-app.sh`, with the version from `Cargo.toml`. Then `scripts/smoke-macos-app.sh` mounts the DMG read-only and checks the bundle identifier and version (PlistBuddy), the icon and LICENSE, the ad-hoc signature (`codesign --verify --deep --strict`, identifier `se.redstack.flint`), `--version` through `Flint.app/Contents/MacOS/flint`, and that the bundled binary has no automation channel; every hdiutil, codesign and binary call is time-limited. `scripts/smoke-macos-app-test.sh` then checks that the smoke test fails on DMGs with a wrong bundle ID, version, signature or no LICENSE. The release's `build-macos` runs the packaging and smoke scripts on the universal binary before it uploads the DMG. Not required |
 | `macos (flint-app)` | macOS | The app's clippy, view tests and docs, the same with `--features automation`, and a release build checked for automation code. A step in it runs the `flint-e2e` app tests (`--test app -- --ignored`) against the fake API server on the binary those tests built, and uploads the screenshots (light and dark) as an artifact. Runs on every push to `master`; on a PR with the `run-macos` label, whatever the PR changes; and on a PR that gets the full suite and changes what the macOS job builds (the `macos` group of `scripts/ci-changes.sh`). Labels are read when a run starts, so a label takes effect from the next push (macOS runners cost about ten times Linux ones; `linux (flint-app)` runs the app's clippy and tests on every PR). Not required |
 | `app e2e screenshots comment` | Linux | After `macos (flint-app)`, on same-repo PRs: posts or updates one PR comment linking the screenshots. The only job with `pull-requests: write` |
-| `cluster-e2e` | Linux | kind via `helm/kind-action`. Core and MCP cluster tests (`--include-ignored`), MCP e2e, and `flint-e2e`'s UP-09 and UP-10 on kind. Nightly (and by hand), the `fixture-drift` job re-records the fixtures from a fresh kind cluster and fails on structural drift from the committed set (#128) |
+| `cluster-e2e` | Linux | kind via `helm/kind-action`. Core cluster tests (`--include-ignored`). Nightly (and by hand), the `fixture-drift` job re-records the fixtures from a fresh kind cluster and fails on structural drift from the committed set (#128) |
 
-**Required checks.** Merging into master requires `fmt`, `clippy`, `test (flint-core)`, `test (flint-mcp)`, `docs`,
+**Required checks.** Merging into master requires `fmt`, `clippy`, `test (flint-core)`, `docs`,
 `cargo-deny (bans licenses sources)`, `unused-deps`, `module-tests`, `typos`, `actionlint`, `conventional` and
-`linux (flint-app)`. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
+`linux (flint-app)`. `notices` (Lint) runs `scripts/generate-notices.sh` when the lockfile, a manifest, `deny.toml` or `packaging/notices/` changes, so a dependency update without notice texts fails on its PR; it is not required. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
 included, on every PR (its tests are the smoke set on a smoke PR). `macos (flint-app)` is not required, since GitHub's
 macOS runners can queue for a long time; a PR whose macOS job has failed is held until it passes.
 
@@ -604,7 +599,7 @@ macOS runners can queue for a long time; a PR whose macOS job has failed is held
 `suite (full)` check says which:
 
 - **Full.** Every push to `master`, and every PR that touches a path `needs_full` in `scripts/ci-changes.sh` lists.
-  That function is the source of truth for the paths; it covers most of `flint-core`'s sources, MCP, the code
+  That function is the source of truth for the paths; it covers most of `flint-core`'s sources, the code
   paths that write to a cluster, manifests and the lockfile, and CI itself. Read it rather than a copy here. A PR
   with the `full-ci` label also gets the full suite.
 - **Smoke.** Any other PR. Every test still compiles (`--no-run`), and each `test (<crate>)` job and
@@ -614,16 +609,9 @@ macOS runners can queue for a long time; a PR whose macOS job has failed is held
 Labels are read when a run starts, and labelling alone does not start CI: push a commit (or close and reopen the PR)
 after adding `full-ci` or `run-macos`. `scripts/ci-changes-test.sh` checks the classification.
 
-`cluster-e2e` needs `flint-core` and `flint-mcp` to build on Linux, which is part of the portability goal.
-App e2e runs inside `macos (flint-app)`, on the PRs described above. `cluster-e2e` runs on PRs that touch `flint-core`, `flint-mcp`, or the parts of `flint-e2e` it runs (the fake API
-server, the harness, the fixtures and their recorder, the MCP tests), on master, and nightly.
-
-**The MCP server without GPUI.** The `flint-mcp` crate has a binary target, `flint-mcp`, that runs the same
-`flint_mcp::serve_stdio_main` as `flint mcp` and links no GPUI. The MCP e2e tests (`crates/flint-mcp/tests/mcp_stdio.rs`)
-drive that binary, so they run on Linux. A smoke test in `flint-app` checks that `flint mcp` reaches the same server.
-Where Flint is installed, agents run `flint mcp`; releases also ship `flint-mcp` for Linux as static musl binaries, for
-hosts the AppImage cannot run on (ADR-0016). A separate binary was chosen over a cargo feature on
-`flint-app` because it keeps GPUI out of the Linux build graph entirely, with no feature combinations to test.
+`cluster-e2e` needs `flint-core` to build on Linux, which is part of the portability goal.
+App e2e runs inside `macos (flint-app)`, on the PRs described above. `cluster-e2e` runs on PRs that touch `flint-core` or the parts of `flint-e2e` it runs (the
+fake API server, the harness, the fixtures and their recorder), on master, and nightly.
 
 **Cluster setup.** `scripts/cluster-fixtures.sh` installs metrics-server and the `demo` fixtures on a kind cluster and
 expires old resourceVersions, as on a cluster that has run for a while: it compacts etcd and restarts the API server, whose
@@ -635,7 +623,7 @@ local kind cluster. To run the cluster tests locally:
 ```sh
 scripts/dev-cluster.sh up
 KUBECONFIG=.dev/kubeconfig FLINT_TEST_KUBECONFIG=.dev/kubeconfig FLINT_CONFIG_DIR="$(mktemp -d)" \
-  cargo test -p flint-core -p flint-mcp --no-fail-fast -- --include-ignored
+  cargo test -p flint-core --no-fail-fast -- --include-ignored
 ```
 
 The nightly run also sets `FLINT_TEST_SLOW=1`, so the API-server restart test (UP-27) runs there. Under `CI`, the
@@ -680,7 +668,7 @@ milestone T; feature tests are in their feature's milestone.
 
 ### P1: before 1.0
 
-- **Harness (T):** teardown checks for UP-90 and UP-91 run in every app test (#127); drift guard: UP-09 and UP-10 on both backends in `cluster-e2e` and a nightly fixture diff (#128, done); fake writes,
+- **Harness (T):** teardown checks for UP-90 and UP-91 run in every app test (#127); drift guard: a nightly fixture diff (#128, done); fake writes,
   a remote-looking cluster for protection, metrics, fixture variants, a fake `claude` and clock control (#129); the
   nightly memory soak test (#126).
 - **Gaps in M0 to M2:** missing and hanging exec plugins (UP-04, #130); a kubeconfig held half-written past the
@@ -689,8 +677,8 @@ milestone T; feature tests are in their feature's milestone.
   `up_42_close_window_from_the_list_closes_the_window`, and saving on quit by
   `up_42_quit_saves_state_before_the_app_exits` and `up_42_close_window_saves_state_before_the_app_exits`.
 - **Later milestones:** M3 editing, actions and protection (#134); M4 views, metrics, diagram and dashboard
-  (#135); M5 port-forward and Helm on kind (#136); M5.5 MCP scope, redaction, activity log
-  (#137) and cluster sets (#138), with warm clusters and Claude analysis not scheduled; M6 Homebrew cask smoke (#139).
+  (#135); M5 port-forward and Helm on kind (#136); M5.5 cluster sets (#138),
+  with warm clusters and Claude analysis (#137) not scheduled; M6 Homebrew cask smoke (#139).
 
 ### v0.8: fleet actions
 
@@ -715,8 +703,8 @@ app tests get cheap runners.
 - **No sleeps.** Wait on `wait_for`, `wait_for_watches` and request counts. Push log lines and terminal output
   explicitly and wait for them. Latency bounds stay generous under `CI`.
 - **CI cost.** macOS minutes cost about ten times Linux. Only app e2e runs on macOS, in the existing
-  `macos (flint-app)` job, on the binary it already built. Load, soak and idle-CPU checks run nightly. Fake-server,
-  MCP and kind tests run on Linux. Keep the PR app e2e step under 10 minutes.
+  `macos (flint-app)` job, on the binary it already built. Load, soak and idle-CPU checks run nightly. Fake-server
+  and kind tests run on Linux. Keep the PR app e2e step under 10 minutes.
 - **Never in e2e:** pure logic (redaction, severity rules, buffer limits, fuzzy matching, escape sequences),
   pixel diffs, real cloud auth and Gatekeeper (manual), and any real cluster.
 

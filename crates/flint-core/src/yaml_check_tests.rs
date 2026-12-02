@@ -192,8 +192,17 @@ async fn bounded(yaml: String) -> (Vec<Problem>, std::time::Duration) {
     (problems, started.elapsed())
 }
 
-/// Generous for a debug build on a loaded machine.
-const QUICK: std::time::Duration = std::time::Duration::from_secs(3);
+/// Generous for a debug build on a loaded machine; ten times that under AddressSanitizer (the
+/// leak-sanitizer CI job sets `ASAN_OPTIONS`), which slows the check several-fold. An unbounded
+/// alias bomb expands to 10^11 elements, so it overshoots either limit by orders of magnitude.
+fn quick() -> std::time::Duration {
+    let secs = if std::env::var_os("ASAN_OPTIONS").is_some() {
+        30
+    } else {
+        3
+    };
+    std::time::Duration::from_secs(secs)
+}
 
 // An alias bomb (each alias ten of the one before) stops at the deserializer's budget: a
 // warning, quickly, and the schema never sees the expanded object.
@@ -210,7 +219,7 @@ async fn an_alias_bomb_stays_bounded() {
     let (problems, took) = bounded(yaml).await;
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].severity, Severity::Warning);
-    assert!(took < QUICK, "{took:?}");
+    assert!(took < quick(), "{took:?}");
 }
 
 // Deep nesting, in flow and block style: up to the deserializer's depth budget it is checked,
@@ -222,7 +231,7 @@ async fn deep_nesting_stays_bounded() {
         let flow = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         let (problems, took) = bounded(flow).await;
         assert_eq!(problems.len(), found, "{depth}: {problems:?}");
-        assert!(took < QUICK, "{depth}: {took:?}");
+        assert!(took < quick(), "{depth}: {took:?}");
     }
     let block: String = (0..2_000)
         .map(|at| format!("{}a:\n", " ".repeat(at)))
@@ -230,5 +239,5 @@ async fn deep_nesting_stays_bounded() {
     let (problems, took) = bounded(block).await;
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].severity, Severity::Error);
-    assert!(took < QUICK, "{took:?}");
+    assert!(took < quick(), "{took:?}");
 }

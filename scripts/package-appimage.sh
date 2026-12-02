@@ -98,7 +98,7 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 unset UPDATE_INFORMATION LDAI_UPDATE_INFORMATION
 
 # linuxdeploy names the AppRun after the desktop file's Exec (`flint`) and links it to the
-# binary, so `./Flint.AppImage mcp` reaches `flint mcp` with its arguments unchanged.
+# binary, so `./Flint.AppImage --version` reaches `flint --version` with its arguments unchanged.
 "$tools/linuxdeploy-$LINUXDEPLOY_VERSION-$arch.AppImage" \
   --appdir "$appdir" \
   --executable "$binary" \

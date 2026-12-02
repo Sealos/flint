@@ -17,8 +17,6 @@ updates:
     ignore:
       # Pinned on purpose: GPUI APIs change between releases. Upgrade deliberately.
       - dependency-name: gpui-kit
-      - dependency-name: rmcp
-        update-types: [version-update:semver-major]
 
   - package-ecosystem: github-actions
     directory: /
