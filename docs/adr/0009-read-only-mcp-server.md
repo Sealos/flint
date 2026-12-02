@@ -1,5 +1,7 @@
 # Flint is a read-only, opt-in MCP server over stdio
 
+**Status:** superseded by [ADR-0024](./0024-remove-the-mcp-server.md). The MCP server was removed on 2026-12-02.
+
 To make Flint AI-native, the `flint` binary has an `mcp` subcommand that runs a Model Context Protocol server over
 stdio. Claude Code, Claude Desktop, Cursor, and other clients launch it themselves. It reads the user's kubeconfig
 and Flint's settings, and it works whether or not the app is open. The server is **read-only**. It only sees clusters

@@ -11,7 +11,7 @@ use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::problems::{Classifier, Problem, ProblemKind, ProblemSeverity};
-use flint_core::settings::{AiScope, SETTINGS_FILE, set_ai_exposed, set_ai_scope};
+use flint_core::settings::SETTINGS_FILE;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
@@ -25,8 +25,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_RECENT,
-    MutedClusters, Reading, SettingsDir, TrackerInput, check_origin, menu_row, out_of_scope_kinds,
-    reading, send_batch, verified_discovery,
+    MutedClusters, Reading, TrackerInput, check_origin, menu_row, out_of_scope_kinds, reading,
+    send_batch, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -712,21 +712,16 @@ async fn a_cluster_kept_watching_from_launch_alerts_before_it_is_selected(cx: &m
 }
 
 #[gpui_kit::test]
-async fn a_scope_narrowed_during_activation_stops_the_prompt(cx: &mut TestAppContext) {
+async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
     cx.run_until_parked();
-    let whole = AiScope::default();
-    let exposed = set_ai_exposed(&t.dir, "kind-alpha", Some(&t.server), &whole).unwrap();
     let model = t.model.clone();
     let center = cx.update(|cx| {
-        cx.set_global(SettingsDir(t.dir.clone()));
         cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
         cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx))
     });
-    t.model
-        .update(cx, |model, _| model.settings = Arc::new(exposed));
     let tag = center.update(cx, |center, cx| {
         let summary = center.model.read(cx).active_cluster().unwrap().clone();
         let event = AlertEvent::Summary(AlertSummary {
@@ -746,15 +741,20 @@ async fn a_scope_narrowed_during_activation_stops_the_prompt(cx: &mut TestAppCon
     });
 
     center.update(cx, |center, cx| center.investigate(&tag, cx));
-    let narrowed = AiScope {
-        namespaces: vec!["shop".to_owned()],
-        ..AiScope::default()
-    };
-    set_ai_scope(&t.dir, "kind-alpha", &t.server, &whole, &narrowed).unwrap();
-    cx.run_until_parked();
+    // Copied once the core answers the activation, on its own runtime.
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text != "before")
+    })
+    .await;
 
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("before"));
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(copied.contains("cluster: \"kind-alpha\""), "{copied}");
+    assert!(copied.contains("do not change anything"), "{copied}");
 }
 
 #[test]

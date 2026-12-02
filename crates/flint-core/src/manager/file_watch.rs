@@ -12,7 +12,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use super::{Changed, Internal};
-use crate::{activity, settings};
+use crate::settings;
 
 /// Changes to watched files often come in bursts (editor save, `kind` rewriting the file).
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -154,7 +154,7 @@ impl Classes {
         changed.kubeconfig_rewritten = changed.rearm
             || (changed.kubeconfig
                 && !matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_))));
-        (changed.kubeconfig || changed.settings || changed.activity).then_some(changed)
+        (changed.kubeconfig || changed.settings).then_some(changed)
     }
 }
 
@@ -325,7 +325,6 @@ pub(super) struct Watched {
     pub(super) pending: HashSet<PathBuf>,
     pub(super) kube: HashSet<PathBuf>,
     pub(super) settings: HashSet<PathBuf>,
-    pub(super) activity: HashSet<PathBuf>,
 }
 
 impl Watched {
@@ -335,23 +334,12 @@ impl Watched {
         let kube: HashSet<PathBuf> = kubeconfig.iter().flat_map(|p| watch_names(p)).collect();
         let settings_path = config_dir.join(settings::SETTINGS_FILE);
         let settings: HashSet<PathBuf> = watch_names(&settings_path).into_iter().collect();
-        // Beside settings.toml, so it needs no directory of its own. The key file too: a key
-        // restored while the app is open must replace the one read before.
-        let activity = [
-            activity::ACTIVITY_FILE,
-            activity::PREVIOUS_FILE,
-            activity::KEY_FILE,
-        ]
-        .iter()
-        .flat_map(|f| watch_names(&config_dir.join(f)))
-        .collect();
         let (dirs, pending) = watch_plan(kube.iter().chain(&settings));
         Watched {
             dirs,
             pending,
             kube,
             settings,
-            activity,
         }
     }
 
@@ -363,7 +351,6 @@ impl Watched {
             pending: union(&self.pending, &other.pending),
             kube: union(&self.kube, &other.kube),
             settings: union(&self.settings, &other.settings),
-            activity: union(&self.activity, &other.activity),
         }
     }
 }
@@ -380,7 +367,6 @@ pub(super) fn classify(paths: &[PathBuf], dir_left: bool, watched: &Watched) -> 
     Changed {
         kubeconfig: any(&watched.kube),
         settings: any(&watched.settings),
-        activity: any(&watched.activity),
         rearm,
         kubeconfig_rewritten: false,
     }
@@ -452,7 +438,6 @@ async fn debounce(mut raw: mpsc::UnboundedReceiver<Changed>, out: mpsc::Unbounde
         while let Ok(more) = raw.try_recv() {
             changed.kubeconfig |= more.kubeconfig;
             changed.settings |= more.settings;
-            changed.activity |= more.activity;
             changed.rearm |= more.rearm;
             changed.kubeconfig_rewritten |= more.kubeconfig_rewritten;
         }
@@ -555,17 +540,6 @@ mod tests {
     fn fixed(current: &Arc<Mutex<Watched>>) -> Scan {
         let current = current.clone();
         Box::new(move |_| lock(&current).clone())
-    }
-
-    // covers UP-16: restoring the activity log's key reloads the log with it, and nothing else.
-    #[test]
-    fn the_activity_key_file_reloads_the_activity_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let watched = Watched::for_files(&[], dir.path());
-        let key = dir.path().join(activity::KEY_FILE);
-        assert!(watched.activity.contains(&key), "{:?}", watched.activity);
-        let changed = classify(&[key], false, &watched);
-        assert!(changed.activity && !changed.settings && !changed.kubeconfig && !changed.rearm);
     }
 
     #[test]

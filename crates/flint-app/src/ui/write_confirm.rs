@@ -300,7 +300,7 @@ fn evicts_managed_text(pods: &[String]) -> String {
 
 /// What a warning about a change to `target` says. A review reads the live object, so for a
 /// Secret it names only an `ExternalSecret` (an owner reference's name) and otherwise not the
-/// manager: the detail view and MCP show no annotation value of a Secret.
+/// manager: the detail view shows no annotation value of a Secret.
 pub(in crate::ui) fn warning_text(target: &WriteTarget, warning: &WriteWarning) -> String {
     match warning {
         // The name is an owner reference's, never a value or an annotation, so it may be shown

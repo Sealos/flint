@@ -50,8 +50,6 @@ sorted by most problems first, under a totals strip. A count opens the combined 
 - **Thresholds are configurable:** typed defaults in `settings.toml` (for example CPU and memory warnings at 90% of
   allocatable, restarts in the last hour, Warning events in the last hour) with optional per-cluster overrides,
   edited from Settings.
-- **Agents:** no dashboard tool. The MCP server stays at its six read-only tools
-  ([ADR-0009](./0009-read-only-mcp-server.md)).
 
 ## Considered Options
 

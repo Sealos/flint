@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use flint_core::events::Events;
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
-use flint_core::settings::{self, AiScope};
+use flint_core::settings;
 use flint_core::write::{WriteError, WriteProposal, WriteReview, WriteTarget};
 use flint_core::{KindId, Settings, SyncState, WatchMode, WatchTiming, WriteRefusal, kubeconfig};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Verb, write_kubeconfigs};
@@ -471,14 +471,6 @@ fn protected_settings(dir: &std::path::Path) -> Settings {
     settings
 }
 
-fn expose(core: &CoreHandle, server: Option<String>) {
-    core.send(Command::SetAiExposed {
-        cluster: CONTEXT.to_owned(),
-        server,
-        scope: AiScope::default(),
-    });
-}
-
 /// Reloads the file and waits for the deployment kind before the next operation.
 async fn reload_and_wait_for_deployments(core: &CoreHandle) {
     let events = core.events();
@@ -703,7 +695,7 @@ async fn a_broken_kubeconfig_back_with_another_definition_refuses_the_old_review
     assert_eq!(mutating(&elsewhere), 0, "nothing sent to the new server");
 }
 
-// covers UP-06, UP-55: while its file can't be read a context takes no new Trust or exposure, so
+// covers UP-06, UP-55: while its file can't be read a context takes no new Trust, so
 // a file back with other credentials at the same URL is still protected and gets no write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_context_takes_no_new_pin() {
@@ -718,21 +710,9 @@ async fn a_held_context_takes_no_new_pin() {
     core.reload_kubeconfig().await.unwrap();
     let events = core.events();
     core.trust(CONTEXT, &server.url());
-    expose(&core, Some(server.url()));
-    tokio::time::timeout(WAIT, async {
-        let (mut trust, mut exposure) = (false, false);
-        while !(trust && exposure) {
-            if let Event::Error(notice) = events.recv().await.expect("core running") {
-                trust |= notice.contains("was not trusted");
-                exposure |= notice.contains("was not exposed");
-            }
-        }
-    })
-    .await
-    .expect("both pins refused in time");
+    until_notice(&events, "was not trusted").await;
     let saved = settings::load_settings(&dir.path().join("config")).unwrap();
     assert!(saved.trusted_clusters.is_empty());
-    assert!(saved.ai_exposed_clusters.is_empty());
 
     std::fs::write(&path, whole.replace("user: {}", "user: {token: another}")).unwrap();
     reload_and_wait_for_deployments(&core).await;
@@ -755,23 +735,20 @@ async fn a_held_context_can_lose_its_pins() {
     let core = protected_core(&server, dir.path(), &path).await;
     let config = dir.path().join("config");
     core.trust(CONTEXT, &server.url());
-    expose(&core, Some(server.url()));
     until_pins(&config, 1).await;
 
     std::fs::write(&path, BROKEN).unwrap();
     core.reload_kubeconfig().await.unwrap();
     core.untrust(CONTEXT);
-    expose(&core, None);
     until_pins(&config, 0).await;
 }
 
-/// Waits until `settings.toml` holds `count` Trust pins and `count` exposures.
+/// Waits until `settings.toml` holds `count` Trust pins.
 async fn until_pins(config: &std::path::Path, count: usize) {
     tokio::time::timeout(WAIT, async {
         loop {
             if let Ok(saved) = settings::load_settings(config)
                 && saved.trusted_clusters.len() == count
-                && saved.ai_exposed_clusters.len() == count
             {
                 return;
             }
@@ -780,38 +757,6 @@ async fn until_pins(config: &std::path::Path, count: usize) {
     })
     .await
     .expect("the pins saved in time");
-}
-
-fn namespaces(names: &[&str]) -> AiScope {
-    AiScope::new(names.iter().map(|n| (*n).to_owned()).collect(), Vec::new())
-}
-
-fn set_scope(core: &CoreHandle, server: &FakeApiServer, from: &AiScope, scope: &AiScope) {
-    core.send(Command::SetAiScope {
-        cluster: CONTEXT.to_owned(),
-        server: server.url(),
-        from: from.clone(),
-        scope: scope.clone(),
-    });
-}
-
-/// Waits until `settings.toml` exposes the context with `scope`.
-async fn until_scope(config: &std::path::Path, scope: &AiScope) {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if let Ok(saved) = settings::load_settings(config)
-                && saved
-                    .ai_exposed_clusters
-                    .first()
-                    .is_some_and(|e| e.scope() == *scope)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the scope saved in time");
 }
 
 /// Waits for an error notice containing `text`.
@@ -829,54 +774,10 @@ async fn until_notice(events: &Events, text: &str) {
     .expect("the change refused in time");
 }
 
-/// With `core` unsettled: widening is refused and saves nothing, and narrowing is saved.
-async fn only_narrows(
-    core: &CoreHandle,
-    server: &FakeApiServer,
-    config: &std::path::Path,
-    wide: &AiScope,
-    narrow: &AiScope,
-) {
-    let events = core.events();
-    set_scope(core, server, wide, &AiScope::default());
-    until_notice(&events, "was not widened").await;
-    let saved = settings::load_settings(config).unwrap();
-    assert_eq!(saved.ai_exposed_clusters[0].scope(), *wide);
-    set_scope(core, server, wide, narrow);
-    until_scope(config, narrow).await;
-}
-
-// covers UP-06, UP-55: while its file can't be read, a held context's AI scope only narrows.
+// covers UP-06, UP-55: a later file's fallback at the same server takes no new Trust. With the
+// file back, Trust works again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_context_only_narrows_its_ai_scope() {
-    let server = FakeApiServer::start().await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kubeconfig");
-    let core = protected_core(&server, dir.path(), &path).await;
-    let whole = std::fs::read_to_string(&path).unwrap();
-    let config = dir.path().join("config");
-    let (wide, narrow) = (namespaces(&["demo", "other"]), namespaces(&["demo"]));
-    core.send(Command::SetAiExposed {
-        cluster: CONTEXT.to_owned(),
-        server: Some(server.url()),
-        scope: wide.clone(),
-    });
-    until_scope(&config, &wide).await;
-
-    std::fs::write(&path, BROKEN).unwrap();
-    core.reload_kubeconfig().await.unwrap();
-    only_narrows(&core, &server, &config, &wide, &narrow).await;
-
-    std::fs::write(&path, &whole).unwrap();
-    core.reload_kubeconfig().await.unwrap();
-    set_scope(&core, &server, &narrow, &wide);
-    until_scope(&config, &wide).await;
-}
-
-// covers UP-06, UP-55: a later file's fallback at the same server takes no new Trust and its AI
-// scope only narrows. Removing still works, and with the file back Trust does too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fallback_definition_refuses_new_trust_and_wider_scope() {
+async fn a_fallback_definition_refuses_new_trust() {
     let server = FakeApiServer::start().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (first, second) = (dir.path().join("first"), dir.path().join("second"));
@@ -890,13 +791,6 @@ async fn a_fallback_definition_refuses_new_trust_and_wider_scope() {
     let core = core_on_files(&server, dir.path(), &paths, settings).await;
     let whole = std::fs::read_to_string(&first).unwrap();
     let config = dir.path().join("config");
-    let (wide, narrow) = (namespaces(&["demo", "other"]), namespaces(&["demo"]));
-    core.send(Command::SetAiExposed {
-        cluster: CONTEXT.to_owned(),
-        server: Some(server.url()),
-        scope: wide.clone(),
-    });
-    until_scope(&config, &wide).await;
 
     std::fs::write(&first, BROKEN).unwrap();
     core.reload_kubeconfig().await.unwrap();
@@ -905,30 +799,15 @@ async fn a_fallback_definition_refuses_new_trust_and_wider_scope() {
     until_notice(&events, "was not trusted").await;
     let saved = settings::load_settings(&config).unwrap();
     assert!(saved.trusted_clusters.is_empty());
-    only_narrows(&core, &server, &config, &wide, &narrow).await;
-    expose(&core, None);
-    tokio::time::timeout(WAIT, async {
-        while !settings::load_settings(&config)
-            .unwrap()
-            .ai_exposed_clusters
-            .is_empty()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the exposure removed in time");
 
     std::fs::write(&first, &whole).unwrap();
     core.reload_kubeconfig().await.unwrap();
     core.trust(CONTEXT, &server.url());
-    expose(&core, Some(server.url()));
     until_pins(&config, 1).await;
 }
 
-// covers UP-06, UP-55: Trust, exposure and a wider scope are checked against the files as they
-// are now, with no reload since they changed. Narrowing still saves, and the same file allows
-// them all.
+// covers UP-06, UP-55: Trust is checked against the files as they are now, with no reload since
+// they changed, and the same file allows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_access_increase_checks_the_files_as_they_are_now() {
     let server = FakeApiServer::start().await.unwrap();
@@ -937,13 +816,6 @@ async fn an_access_increase_checks_the_files_as_they_are_now() {
     let core = protected_core(&server, dir.path(), &path).await;
     let whole = std::fs::read_to_string(&path).unwrap();
     let config = dir.path().join("config");
-    let (wide, narrow) = (namespaces(&["demo", "other"]), namespaces(&["demo"]));
-    core.send(Command::SetAiExposed {
-        cluster: CONTEXT.to_owned(),
-        server: Some(server.url()),
-        scope: wide.clone(),
-    });
-    until_scope(&config, &wide).await;
 
     let moved = whole.replace(&server.url(), "https://127.0.0.1:1");
     assert_ne!(moved, whole);
@@ -952,15 +824,9 @@ async fn an_access_increase_checks_the_files_as_they_are_now() {
         let events = core.events();
         core.trust(CONTEXT, &server.url());
         until_notice(&events, "was not trusted").await;
-        expose(&core, Some(server.url()));
-        until_notice(&events, "was not exposed").await;
         let saved = settings::load_settings(&config).unwrap();
         assert!(saved.trusted_clusters.is_empty());
-        only_narrows(&core, &server, &config, &wide, &narrow).await;
-
         std::fs::write(&path, &whole).unwrap();
-        set_scope(&core, &server, &narrow, &wide);
-        until_scope(&config, &wide).await;
     }
     core.trust(CONTEXT, &server.url());
     until_pins(&config, 1).await;

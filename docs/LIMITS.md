@@ -19,7 +19,7 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   per kind: 3 clusters by 9 kinds by 50,000 objects, on top of the keep-watching figure above.
 - **Background sign-in consent resets on restart.** A cluster whose watching depends on a sign-in plugin asks again
   after Flint restarts.
-- **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust, AI exposure and
+- **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
   keep-watching for a cluster with a static credential stay.
 
 ## Alerts and confirmations

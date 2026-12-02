@@ -12,9 +12,9 @@ This is hard to reverse because log lines leave the machine through a third-part
 - **Only on a user action.** Nothing is sent unless the user clicks Analyze with Claude (or runs its palette action)
   and confirms, or chose "Always for this cluster" for that cluster. Flint never analyzes on its own, on a schedule,
   or when an error appears.
-- **Only for clusters the user allowed.** Log analysis is a per-cluster opt-in, off by default, separate from Expose
-  to AI. The opt-in is checked when the lines are sent, against the cluster of the log session (context name plus
-  server URL), not the active cluster.
+- **Only for clusters the user allowed.** Log analysis is a per-cluster opt-in, off by default. The opt-in is
+  checked when the lines are sent, against the cluster of the log session (context name plus server URL), not the
+  active cluster.
 - **Redacted first.** What is sent, and what the confirmation and the panel show, passes through the log redactor
   (see Redaction). The log viewer and copying from it are not changed.
 - **The user sees exactly what is sent.** See Consent.
@@ -45,7 +45,7 @@ This is hard to reverse because log lines leave the machine through a third-part
   is reset and the sheet comes back.
 - With "Always", the panel still shows what was sent, read-only, above the answer. "Always" never skips the
   redaction or the limits.
-- The opt-in is revoked from the cluster sidebar's context menu and from the command palette, like Expose to AI.
+- The opt-in is revoked from the cluster sidebar's context menu and from the command palette.
   Revoking needs no confirmation.
 
 ## Isolation
@@ -72,7 +72,7 @@ claude -p --tools "" --disallowedTools "*" --strict-mcp-config --setting-sources
   --output-format stream-json --verbose
 ```
 
-Without these flags, a `-p` run loads the user's MCP servers (possibly `flint mcp` itself), hooks and plugins, as an
+Without these flags, a `-p` run loads the user's MCP servers, hooks and plugins, as an
 interactive session would. `--tools ""` removes the built-in tools, `--disallowedTools "*"` denies any that remain,
 `--strict-mcp-config` with no `--mcp-config` loads no MCP servers, and `--setting-sources ""` loads no user, project
 or local settings, so no hooks. Flint reads the `system/init` event and aborts unless `tools` and `mcp_servers` are
@@ -105,7 +105,7 @@ second CLI needs no settings migration.
 ## Redaction
 
 The log redactor is new. It joins the existing `flint_core::redact` module, which already holds Secret masking and
-error-message redaction shared by the app and `flint mcp`. It replaces:
+error-message redaction. It replaces:
 
 - **Credential shapes**, in `key=value`, JSON, YAML and header form: `password`, `passwd`, `token`, `secret`,
   `api_key`, `access_key`, `client_secret` and similar keys; `Authorization: Basic` and `Bearer`; `X-Api-Key`;
@@ -130,23 +130,12 @@ check, so the user sees everything before it is sent.
 
 ## Considered Options
 
-- **MCP only:** the user asks their agent to read the logs through `flint mcp`. This already works and stays. But it
-  needs the cluster exposed, a separate agent window, and the user has to describe which lines they mean. The button
-  sends exactly the lines on screen.
 - **Built-in API keys:** Flint calls a provider's API with a key the user pastes in. Rejected. Flint would store
-  secrets, pick providers and models, and maintain an API client. That is what [ADR-0009](./0009-read-only-mcp-server.md)
-  already ruled out.
+  secrets, pick providers and models, and maintain an API client.
 - **The user's local CLI (chosen, Claude Code first):** no secrets in Flint, the user's own account, model choice and data policy, and
   little code. The cost is a dependency on the CLIs' flags and event formats, which can change.
 - **Claude's `--bare` mode:** it skips hooks, plugins and MCP servers in one flag, but it never reads the user's
   subscription login and needs `ANTHROPIC_API_KEY`. Rejected, because most users sign in without a key.
-
-### Reuse Expose to AI or a separate opt-in?
-
-A separate opt-in. Expose to AI gives any MCP client a standing read of the whole cluster. Log analysis sends a few
-lines the user picked, each time they ask. If one toggle covered both, a user who wants to analyze one production
-log line would have to let agents read all of production. The two opt-ins share their storage shape and the
-re-pointing check, so the code stays small.
 
 ## Consequences
 

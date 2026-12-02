@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::activity::ActivityRecord;
 use flint_core::handle::{ActivationRefused, ReadPin};
 use flint_core::keep_watching::{KeepWatchView, SessionKeepWatching};
-use flint_core::settings::{AiExposureState, AiScope, ClusterTag, TrustState};
+use flint_core::settings::{ClusterTag, TrustState};
 use flint_core::{
     Appearance, ClusterDiscovery, ClusterId, ClusterSummary, Command, ConnectionState, CoreHandle,
     Event, KindId, Protection, Settings, SyncState, WatchMode,
@@ -21,9 +20,8 @@ use gpui_kit::*;
 
 use super::cluster_tag;
 use super::nav::NavPanel;
-use super::scope_picker;
 use super::tooltip_text::{cap_width, shorten_path};
-use super::workspace::{WRITES_PAUSED_TIP, changed_from, protection_text, server_text};
+use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
 
 pub struct ClustersModel {
     core: CoreHandle,
@@ -43,7 +41,7 @@ pub struct ClustersModel {
     stopping_trust: HashMap<ClusterId, u64>,
     /// The newest Trust or Stop Trusting request the core has finished.
     pub(in crate::ui) trust_settled: u64,
-    /// Why `settings.toml` could not be read. While set, nothing is exposed to AI agents.
+    /// Why `settings.toml` could not be read. While set, nothing is trusted.
     pub settings_error: Option<String>,
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
@@ -54,10 +52,6 @@ pub struct ClustersModel {
     /// Discovery of a slot newer than the cluster list the model has (the core's queue can put
     /// the list behind it, #255): used once the list catches up.
     ahead: HashMap<ClusterId, Discovered>,
-    /// The agent activity log, every cluster's, oldest first (UP-16).
-    pub agent_activity: Arc<Vec<ActivityRecord>>,
-    /// The keys the log's servers are keyed by: none until the log is first read.
-    pub activity_keys: flint_core::activity::ServerKeys,
     /// Each cluster's keep-watching toggle, as the core last reported it.
     keep_watching: Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>>,
     /// Background sign-in clicks whose offer is awaited: only the newest one's answer counts.
@@ -118,10 +112,8 @@ impl ClustersModel {
             last_error: None,
             discovery: HashMap::new(),
             ahead: HashMap::new(),
-            agent_activity: Arc::default(),
             connection_progress: None,
             sign_in_waits: Arc::default(),
-            activity_keys: Default::default(),
             keep_watching: Arc::default(),
             sign_in_asks: Default::default(),
             startup_cluster,
@@ -213,10 +205,6 @@ impl ClustersModel {
                     }
                 }
             }
-            Event::AgentActivity(records, keys) => {
-                self.agent_activity = records;
-                self.activity_keys = keys;
-            }
             Event::Error(message) => {
                 tracing::warn!("{message}");
                 self.last_error = Some(message);
@@ -292,40 +280,6 @@ impl ClustersModel {
             self.sign_in_asks.off(cluster);
         }
         self.core.send(command);
-    }
-
-    /// Exposes `cluster` at `server`, the URL the user confirmed, limited to `scope`
-    /// (ADR-0013). For a cluster exposed already, this rewrites its entry with the new scope.
-    pub fn expose_to_ai(&mut self, cluster: ClusterId, server: String, scope: AiScope) {
-        self.send(Command::SetAiExposed {
-            cluster,
-            server: Some(server),
-            scope,
-        });
-    }
-
-    /// Changes what AI agents may read of `cluster`, exposed at `server`, from `from` (the scope
-    /// the dialog opened with) to `scope`. Never exposes it: if it was hidden or re-pointed
-    /// meanwhile, or its scope changed on disk, nothing is written.
-    pub fn set_ai_scope(
-        &mut self,
-        cluster: ClusterId,
-        server: String,
-        from: AiScope,
-        scope: AiScope,
-    ) {
-        self.send(Command::SetAiScope {
-            cluster,
-            server,
-            from,
-            scope,
-        });
-    }
-
-    /// What AI agents may read of `cluster`, if it is exposed at the server it points at now.
-    pub fn ai_scope(&self, cluster: &ClusterSummary) -> Option<AiScope> {
-        self.settings
-            .ai_scope(&cluster.info.name, cluster.info.grant_server().as_deref())
     }
 
     /// Sets the global watch mode (`cluster: None`), or a cluster's override (`mode: None`
@@ -538,22 +492,9 @@ impl ClustersModel {
         &self.core
     }
 
-    pub fn hide_from_ai(&mut self, cluster: ClusterId) {
-        self.send(Command::SetAiExposed {
-            cluster,
-            server: None,
-            scope: AiScope::default(),
-        });
-    }
-
     pub fn active_cluster(&self) -> Option<&ClusterSummary> {
         let active = self.active.as_deref()?;
         self.clusters.iter().find(|c| c.info.name == active)
-    }
-
-    pub fn ai_exposure(&self, cluster: &ClusterSummary) -> AiExposureState {
-        self.settings
-            .ai_exposure(&cluster.info.name, cluster.info.grant_server().as_deref())
     }
 
     /// Whether Flint may change `cluster` now (ADR-0015). The core keeps the same check for
@@ -869,23 +810,11 @@ fn cluster_details_without_source(
         (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
         (_, other) => state_label(other).to_owned(),
     };
-    let exposure = match model.ai_exposure(cluster) {
-        AiExposureState::Hidden => "Hidden from AI agents".to_owned(),
-        AiExposureState::Exposed => format!(
-            "Exposed to AI agents (flint mcp, read-only): {}",
-            scope_picker::summary(&model.ai_scope(cluster).unwrap_or_default())
-        ),
-        AiExposureState::ServerChanged { exposed_server } => format!(
-            "Cluster changed: exposed at {}, now points elsewhere. Hidden from AI agents \
-             until you expose it again.",
-            changed_from(cluster.info.server.as_deref(), &exposed_server)
-        ),
-    };
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
     format!(
-        "{name}\n{}\n{state}\n{}\n{exposure}{tag_line}",
+        "{name}\n{}\n{state}\n{}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()
