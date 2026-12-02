@@ -1,5 +1,7 @@
 //! Lists pod requests, then keeps the totals current from an Object Table watch.
 
+// module-tests: pods_tests.rs (the tally it feeds) and ../namespace_request_watch_tests.rs
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

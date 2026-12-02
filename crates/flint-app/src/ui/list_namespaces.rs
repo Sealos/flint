@@ -1,5 +1,7 @@
 //! Formatting and sorting the Namespaces list's aggregate columns.
 
+// module-tests: list_namespace_tests.rs
+
 use std::sync::Arc;
 
 use flint_core::metrics::Usage;
