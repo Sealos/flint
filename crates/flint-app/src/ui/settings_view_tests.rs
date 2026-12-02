@@ -824,9 +824,14 @@ async fn the_keyboard_alone_changes_and_saves_a_setting(cx: &mut TestAppContext)
     wait_for_file(cx, &t, |s| s.appearance == flint_core::Appearance::Dark).await;
     assert!(!state(cx, &t).settings.dirty);
 
-    // A section, from the keyboard.
+    // A section, from the keyboard: Keyboard comes before Alerts.
     t.press(cx, "tab");
     t.press(cx, "tab");
+    t.press(cx, "tab");
+    assert_eq!(
+        state(cx, &t).settings.cursor.as_deref(),
+        Some("settings-section-keyboard")
+    );
     t.press(cx, "tab");
     assert_eq!(
         state(cx, &t).settings.cursor.as_deref(),

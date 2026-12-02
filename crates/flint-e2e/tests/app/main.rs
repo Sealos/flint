@@ -19,6 +19,7 @@ mod exec_plugins;
 mod harness;
 mod helm;
 mod keyboard_palette;
+mod keymap;
 mod load;
 mod m0;
 mod m1;
