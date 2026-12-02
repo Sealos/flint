@@ -254,3 +254,33 @@ async fn a_narrow_set_keeps_the_list_in_front_for_a_rows_menu(cx: &mut TestAppCo
     assert!(!offered(false, cx), "the detail is alone in front");
     assert!(offered(true, cx), "the list is in front");
 }
+
+// A right-click that opens a row's detail for the first time keeps the detail out of the layout
+// while the menu is open, so the rows do not move under it; the detail takes its room when the
+// menu closes.
+#[gpui_kit::test]
+async fn a_set_rows_menu_does_not_reflow_the_list_under_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    draw(cx, &t);
+    assert_eq!(detail_cluster(cx, &t), None, "no detail open");
+    let row = SharedString::from(row_id("kind-beta", "uid-web"));
+    let bounds = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, _| window.find(row.clone()).bounds())
+            .unwrap()
+    };
+    let before = bounds(cx);
+
+    right_click_set_row(cx, &t, "kind-beta").await;
+    assert_eq!(detail_cluster(cx, &t).as_deref(), Some("kind-beta"));
+    assert_eq!(bounds(cx), before, "the list stays put under the menu");
+
+    // Closing the menu gives the detail its room.
+    t.press(cx, "escape");
+    draw(cx, &t);
+    assert!(menu_state(cx, &t).is_none(), "the menu closed");
+    assert_ne!(bounds(cx), before, "the detail takes its room");
+}
