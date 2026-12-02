@@ -39,5 +39,13 @@ fn up_69_namespaces_show_problem_pod_cpu_and_memory_cells() -> Result<()> {
             "Problems": "0", "Pods": "1", "CPU": "15m / 100m", "Memory": "8Mi / 32Mi",
         }})),
     )?;
+
+    // The open list follows the cluster: deleting the crash-looping pod drops its namespace's
+    // Problems and Pods without reopening the list.
+    fake.force_delete_pod(DEMO, "crashing");
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": DEMO, "cells_by_column": {"Problems": "1", "Pods": "1"}})),
+    )?;
     Ok(())
 }
