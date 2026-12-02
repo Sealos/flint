@@ -3432,6 +3432,7 @@ async fn show_pods_is_bound_to_the_rows_connection(cx: &mut TestAppContext) {
 
 /// Shows Deployment `web` in the open pane and types an edit into its YAML.
 fn edit_web(cx: &mut TestAppContext, t: &TestWorkspace) {
+    select_row(cx, t, "web");
     show_fetched(
         cx,
         t,
@@ -3494,9 +3495,7 @@ async fn show_pods_after_discarding_an_edit_stays_on_the_rows_connection(cx: &mu
     assert!(!narrowed(cx), "nothing is narrowed");
 
     // Asked and discarded on the same connection: the pods are shown.
-    if t.workspace.read_with(cx, |ws, _| ws.detail.is_none()) {
-        open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
-    }
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
     edit_web(cx, &t);
     let pin = row_pin(cx, &t, "kind-alpha");
     dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).unwrap();

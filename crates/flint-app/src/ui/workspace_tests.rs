@@ -672,10 +672,10 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     assert_eq!(target.name, "web");
 }
 
-// covers #449: a read-only kind gets the entry when there is a cluster to compare with, and no
-// menu at all (keeping the focus) when there is none.
+// covers #449, #251: a read-only kind gets the Compare entry when there is a cluster to compare
+// with; with none, its menu has Copy Name alone.
 #[gpui_kit::test]
-async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
+async fn a_read_only_kind_is_offered_compare_and_copy_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     // Trust the origin so cluster protection does not add an Unlock entry.
     std::fs::write(
@@ -744,17 +744,16 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     right_click_row(cx, handle, "web").await;
-    let (shown, focus) = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            (
-                window.try_find("popup-menu").is_some(),
-                workspace.update(cx, |ws, cx| ws.view_state(window, cx).focus),
-            )
-        })
-        .unwrap();
-    assert!(!shown, "nothing to offer with no other cluster");
-    assert_eq!(focus, Focus::List);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.within("popup-menu");
+        let labels: Vec<_> = (0usize..)
+            .map_while(|ix| menu.try_find(ix))
+            .map(|item| item.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(labels, ["Copy Name"], "no other cluster to compare with");
+    })
+    .unwrap();
 
     model.update(cx, |model, cx| {
         model.feed(
