@@ -570,6 +570,7 @@ The version lives in the workspace `Cargo.toml` (marked `x-release-please-versio
 - [Architecture](docs/ARCHITECTURE.md)
 - [Terminal-style keymap](docs/KEYMAP.md)
 - [Release checklist](docs/RELEASING.md)
+- [1.0 launch checklist](docs/release/launch-checklist-1.0.md)
 - [Architecture decision records](docs/adr/)
 
 ## License
