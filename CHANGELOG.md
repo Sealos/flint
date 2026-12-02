@@ -1,5 +1,71 @@
 # Changelog
 
+## [0.8.0](https://github.com/Sealos/flint/compare/v0.7.0...v0.8.0) (2026-12-02)
+
+
+### Features
+
+* **app:** collapse the cluster and navigation panes ([#984](https://github.com/Sealos/flint/issues/984)) ([cec6007](https://github.com/Sealos/flint/commit/cec60071326c9b8bc8d91f17b7508ac9a87cc92e))
+* **app:** copy name, show pods and cronjob logs in the row menu ([#955](https://github.com/Sealos/flint/issues/955)) ([5492086](https://github.com/Sealos/flint/commit/5492086b1c04b0708bdd0b3ccb90892055a3c2c9))
+* **app:** cross-cluster problem list on Home and set dashboards ([#899](https://github.com/Sealos/flint/issues/899)) ([d01a4fc](https://github.com/Sealos/flint/commit/d01a4fc04679c81aaa2c6035a8d058f00f11e2f4)), closes [#887](https://github.com/Sealos/flint/issues/887)
+* **app:** external secrets screen ([#963](https://github.com/Sealos/flint/issues/963)) ([f3c8a90](https://github.com/Sealos/flint/commit/f3c8a904d58da46d7c59d9a3208e9697e0e999fa))
+* **app:** hide old ReplicaSet revisions ([#980](https://github.com/Sealos/flint/issues/980)) ([e1cb52b](https://github.com/Sealos/flint/commit/e1cb52bf35663ef9d91d7e782caab4744fd2f1cd))
+* **app:** inline validation in the YAML editor ([#930](https://github.com/Sealos/flint/issues/930)) ([2f355ce](https://github.com/Sealos/flint/commit/2f355ce217944cacf272970ee427b780d50dd3ca))
+* **app:** keep watching column in settings' cluster overrides ([#965](https://github.com/Sealos/flint/issues/965)) ([d518cf6](https://github.com/Sealos/flint/commit/d518cf65537d73099f9d9b48c69c3c0f2e79514b))
+* **app:** keep watching for this session only ([#983](https://github.com/Sealos/flint/issues/983)) ([b6fab73](https://github.com/Sealos/flint/commit/b6fab730386d79e5703760a7dbe646694849e760))
+* **app:** merged or grouped order for workload logs ([#992](https://github.com/Sealos/flint/issues/992)) ([94ecdf6](https://github.com/Sealos/flint/commit/94ecdf6a8d5fd7dce7fb7b8df976b95dfa1edfcd))
+* **app:** one prompting sign-in at a time ([#959](https://github.com/Sealos/flint/issues/959)) ([17a33e4](https://github.com/Sealos/flint/commit/17a33e43aa3962631f1df3ce6c0bc2ed836e30a7)), closes [#922](https://github.com/Sealos/flint/issues/922)
+* **app:** optional terminal-style keymap ([#973](https://github.com/Sealos/flint/issues/973)) ([23acf4a](https://github.com/Sealos/flint/commit/23acf4a635273da7316c5f9750220e13696b901c)), closes [#216](https://github.com/Sealos/flint/issues/216)
+* **app:** pause, hold and resume a KEDA scaler ([#953](https://github.com/Sealos/flint/issues/953)) ([19de85b](https://github.com/Sealos/flint/commit/19de85b2b1b8f94e39f438509141c8bc837cbef1))
+* **app:** pod picker for a workload's Shell and a key for the row menu ([#929](https://github.com/Sealos/flint/issues/929)) ([9eba2fc](https://github.com/Sealos/flint/commit/9eba2fc2f0bd6e1fa7d8766fbdeb439e48909d71))
+* **app:** retry one pod's stream and read logs since a time from a workload log tab ([#966](https://github.com/Sealos/flint/issues/966)) ([5658ca3](https://github.com/Sealos/flint/commit/5658ca3d18f0216539b712676c46a80b58f5f3ea))
+* **app:** show and warn when External Secrets manages a Secret ([#951](https://github.com/Sealos/flint/issues/951)) ([96267d1](https://github.com/Sealos/flint/commit/96267d1507f3095af13f4c64079b975addfc3e65))
+* **app:** the sidebar shows the kinds in use ([#982](https://github.com/Sealos/flint/issues/982)) ([6331d74](https://github.com/Sealos/flint/commit/6331d74c0ab59497e06fe19b2b05ca8d99caf074))
+* **app:** whole tabs in the dock strip, live-session badges and copy error on failed tabs ([#949](https://github.com/Sealos/flint/issues/949)) ([d3c152b](https://github.com/Sealos/flint/commit/d3c152bef3ca8d783d67008d00692caa61f12cff))
+* **core:** external secrets model and health ([#952](https://github.com/Sealos/flint/issues/952)) ([275573f](https://github.com/Sealos/flint/commit/275573fa1a1e84217d5dfd1f81de9e9d75a4e9e1))
+* **core:** one ranked problem list across clusters ([#894](https://github.com/Sealos/flint/issues/894)) ([dfeb5b0](https://github.com/Sealos/flint/commit/dfeb5b04738c733b95f185cc68ed349795d65925)), closes [#886](https://github.com/Sealos/flint/issues/886)
+* **core:** queue unattended plugin runs with a 20 s deadline ([#932](https://github.com/Sealos/flint/issues/932)) ([a3ce221](https://github.com/Sealos/flint/commit/a3ce221c0f92298122ff5caf7fc7d71bbd581fef))
+* **core:** reconnect port-forwards and flint mcp after a proxy change ([#876](https://github.com/Sealos/flint/issues/876)) ([66ac42b](https://github.com/Sealos/flint/commit/66ac42b27accb1d9c6f0205576a86c2031d447e0))
+* **core:** report broken KEDA ScaledObjects as problems ([#964](https://github.com/Sealos/flint/issues/964)) ([26f3ad3](https://github.com/Sealos/flint/commit/26f3ad3d550a9e92a0a58ca9cf90d13a03981ace))
+* **core:** report HPAs that cannot scale or sit at their maximum ([#954](https://github.com/Sealos/flint/issues/954)) ([5b0c315](https://github.com/Sealos/flint/commit/5b0c315f2c8894e8bc71dff6b2922b7d42a3d328))
+* **core:** report Karpenter NodePool and NodeClaim problems ([#967](https://github.com/Sealos/flint/issues/967)) ([55265de](https://github.com/Sealos/flint/commit/55265de719b1205a03098d6b0b367cee66094550))
+* hold an HPA's replicas and resume it ([#960](https://github.com/Sealos/flint/issues/960)) ([e3c9c44](https://github.com/Sealos/flint/commit/e3c9c44ec4de29c8fa4be2b4c3ce74d9f9a4087f))
+* **logs:** pod stream state and a time range in log tabs ([#927](https://github.com/Sealos/flint/issues/927)) ([1bb01da](https://github.com/Sealos/flint/commit/1bb01da46cf3682fb2c217e73d370ec7f4302f79))
+* one Ready column with status and rollout for replica workloads ([#991](https://github.com/Sealos/flint/issues/991)) ([44734d9](https://github.com/Sealos/flint/commit/44734d9fdfd96c09c1ed5645c21fccceb9f79d59))
+* protect a node from Karpenter disruption ([#970](https://github.com/Sealos/flint/issues/970)) ([429f3d6](https://github.com/Sealos/flint/commit/429f3d65b680af3c3fb9288e5a75223ec69649dc))
+
+
+### Bug Fixes
+
+* **app:** any navigation cancels a pending problem click ([#917](https://github.com/Sealos/flint/issues/917)) ([d9c7a61](https://github.com/Sealos/flint/commit/d9c7a61ab333916d3a04366b8dd0f94908338958)), closes [#903](https://github.com/Sealos/flint/issues/903)
+* **app:** discard at quit drops a typed proxy while an apply is running ([#889](https://github.com/Sealos/flint/issues/889)) ([e1be133](https://github.com/Sealos/flint/commit/e1be1334fac4269a39ecbdd1d3c8c5ee0ff082de))
+* **app:** dock tab titles, plainer shell and log errors ([#916](https://github.com/Sealos/flint/issues/916)) ([efea821](https://github.com/Sealos/flint/commit/efea8211c7a6e0df2da009c1082552718e93c10c))
+* **app:** fleet run dialogs say what each action waits for ([#896](https://github.com/Sealos/flint/issues/896)) ([863e215](https://github.com/Sealos/flint/commit/863e215589b11cd570f5841d44bca62ac610752c)), closes [#891](https://github.com/Sealos/flint/issues/891)
+* **app:** one dock tab title pattern and plainer shell and log errors ([#981](https://github.com/Sealos/flint/issues/981)) ([46ae036](https://github.com/Sealos/flint/commit/46ae0363503c9f97c0d2fe82c6e185841b5428a3))
+* **app:** pressing Escape leaves a Settings text field ([#893](https://github.com/Sealos/flint/issues/893)) ([7bcf8be](https://github.com/Sealos/flint/commit/7bcf8be8aa529d6a5e0f8aac8d17ef848c74b934)), closes [#890](https://github.com/Sealos/flint/issues/890)
+* **app:** show the full kubeconfig path and a missing file in the sidebar ([#919](https://github.com/Sealos/flint/issues/919)) ([b4dffca](https://github.com/Sealos/flint/commit/b4dffcaa0ba542a67bfe03fe17e28ea42db2466f))
+* **app:** start the one-time sign-in window at the click and disable Sign in after a route change ([#885](https://github.com/Sealos/flint/issues/885)) ([a2dc959](https://github.com/Sealos/flint/commit/a2dc9592bb5ef9d354e15f79c953ef1de5a13d49))
+* **app:** the bare top strip of Home moves the window ([#985](https://github.com/Sealos/flint/issues/985)) ([b2a1590](https://github.com/Sealos/flint/commit/b2a1590fc5754a5ea6ab0fa76b16224397604919))
+* **ci:** repair macOS doc links, the up_20 column check and the recovery test cleanup ([#883](https://github.com/Sealos/flint/issues/883)) ([66e0e10](https://github.com/Sealos/flint/commit/66e0e1011b731c3d180064eac0ccd33f8425d57d))
+* **core:** judge OnDelete restarts, stale deadline conditions and apply sequencing in the fleet rollout wait ([#898](https://github.com/Sealos/flint/issues/898)) ([d9e2280](https://github.com/Sealos/flint/commit/d9e228051230b70e6cc87529ce661eaa1e36621b)), closes [#892](https://github.com/Sealos/flint/issues/892)
+* **core:** keep api response bodies out of logs ([#956](https://github.com/Sealos/flint/issues/956)) ([a571570](https://github.com/Sealos/flint/commit/a571570bddb49ff4fd993eb7a714b2544d69cd78))
+* **core:** keep reviewed apply metadata and let a cancel win over a failed rollout read ([#946](https://github.com/Sealos/flint/issues/946)) ([4fb8d11](https://github.com/Sealos/flint/commit/4fb8d116439a3b997ed0d9d06df6381ccc514375))
+* **core:** keep watching for this session, queued actions and cap edge cases ([#1003](https://github.com/Sealos/flint/issues/1003)) ([9cbf168](https://github.com/Sealos/flint/commit/9cbf1683e561038ab6bc4b7b86bc5e7516ff99f0)), closes [#986](https://github.com/Sealos/flint/issues/986)
+* **core:** reconnect a kept-watching forward on an unselected cluster after a proxy change ([#895](https://github.com/Sealos/flint/issues/895)) ([c6d17e1](https://github.com/Sealos/flint/commit/c6d17e194606561eb31a146ff4f7465deb9466b3))
+* **core:** release stale nav prefs and unread snapshots, and cap namespace lanes ([#920](https://github.com/Sealos/flint/issues/920)) ([64c21cd](https://github.com/Sealos/flint/commit/64c21cd471fbcdd0253ae19f2c3baa2c6a856945))
+* **core:** show a helm v4 release's chart, with read-only helm paths on kind ([#902](https://github.com/Sealos/flint/issues/902)) ([0eef129](https://github.com/Sealos/flint/commit/0eef129a9334c37d70ecac2ea06c16874d1f834d))
+* **core:** tie fleet rollout waits to the generation each write stored ([#897](https://github.com/Sealos/flint/issues/897)) ([0ec5a56](https://github.com/Sealos/flint/commit/0ec5a569abb4b42a66b551de862826b188d6a75e))
+* **mcp:** hide container env values, with scope and redaction e2e ([#907](https://github.com/Sealos/flint/issues/907)) ([d7e7323](https://github.com/Sealos/flint/commit/d7e7323d5815dfc1b989e3aa5565e2cc856ce816))
+* name a missing exec plugin again and unbreak macos ci ([#989](https://github.com/Sealos/flint/issues/989)) ([0763c7f](https://github.com/Sealos/flint/commit/0763c7f246d54c1b62be9d8b8b4c8d8619bc0481))
+* tell a non-executable exec plugin from a missing one ([#993](https://github.com/Sealos/flint/issues/993)) ([8471bbe](https://github.com/Sealos/flint/commit/8471bbe6e46ad1b8ed2f439b4e33a87047caa467))
+
+
+### Performance
+
+* **app:** skip column measuring when only the filter text changes ([#905](https://github.com/Sealos/flint/issues/905)) ([a8f0a8a](https://github.com/Sealos/flint/commit/a8f0a8a8ac48d03f00e31d1f9634fda462eefaca)), closes [#479](https://github.com/Sealos/flint/issues/479)
+* **core:** bound log filter rebuilds and order memory ([#1004](https://github.com/Sealos/flint/issues/1004)) ([12c8a30](https://github.com/Sealos/flint/commit/12c8a3084d0fdbd37f0d788aee5659ac7e9b9fbe)), closes [#996](https://github.com/Sealos/flint/issues/996) [#997](https://github.com/Sealos/flint/issues/997) [#1001](https://github.com/Sealos/flint/issues/1001)
+* **core:** review fleet preview members concurrently ([#958](https://github.com/Sealos/flint/issues/958)) ([40f0ec4](https://github.com/Sealos/flint/commit/40f0ec4087b31b89678c5f25b689e0cb27a3051b))
+
 ## [0.7.0](https://github.com/Sealos/flint/compare/v0.6.0...v0.7.0) (2026-11-26)
 
 
