@@ -16,7 +16,10 @@ use gpui_kit::{
 
 use super::super::super::list_model::combined::{CombinedSource, EmptyState};
 use super::super::super::view_state::ListState;
-use super::{CombinedListEvent, CombinedResourceList, ShowAllCombinedRows, compute_view, row_id};
+use super::{
+    CombinedListEvent, CombinedResourceList, ObjectIdentity, ShowAllCombinedRows, compute_view,
+    row_id,
+};
 
 fn column(name: &str, role: ColumnRole) -> Column {
     Column {
@@ -1003,6 +1006,31 @@ async fn an_opening_filter_hides_the_earlier_rows_at_once(cx: &mut TestAppContex
         assert_eq!(list.empty_state(), Some(EmptyState::Loading));
     });
     assert_eq!(order(&state(cx, &list)), [pair("prod", "web")]);
+}
+
+#[gpui_kit::test]
+async fn ending_the_narrowing_cancels_the_pending_selection(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    window
+        .update(cx, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.show_objects("one pod".into(), only("ctx-staging", "uid-api"), cx);
+                list.select_object(
+                    ObjectIdentity {
+                        cluster: "ctx-staging".into(),
+                        namespace: Some("default".into()),
+                        name: "api".into(),
+                        uid: Some("uid-api".into()),
+                    },
+                    window,
+                    cx,
+                );
+                list.on_show_all(&ShowAllCombinedRows, window, cx);
+            });
+        })
+        .unwrap();
+    assert_eq!(state(cx, &list).rows.len(), 4);
+    assert!(list.read_with(cx, |list, _| list.selected().is_none()));
 }
 
 #[gpui_kit::test]

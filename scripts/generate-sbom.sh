@@ -6,7 +6,7 @@
 # Needs `cargo cyclonedx` and jq on PATH. The macOS tarball and DMG hold the same universal binary,
 # so they share two SBOMs, one per slice. SBOMs cover the Rust crates linked into the binary, not
 # build-time crates (build scripts, proc macros) or the non-Rust parts bundled into an asset (the
-# AppImage runtime, musl).
+# AppImage runtime).
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -89,8 +89,6 @@ flint-$tag-macos-aarch64 flint-app aarch64-apple-darwin
 flint-$tag-macos-x86_64 flint-app x86_64-apple-darwin
 flint-$tag-linux-x86_64 flint-app x86_64-unknown-linux-gnu
 flint-$tag-linux-aarch64 flint-app aarch64-unknown-linux-gnu
-flint-mcp-$tag-x86_64-unknown-linux-musl flint-mcp x86_64-unknown-linux-musl
-flint-mcp-$tag-aarch64-unknown-linux-musl flint-mcp aarch64-unknown-linux-musl
 EOF
 rm -f crates/*/"$generated.json"
 

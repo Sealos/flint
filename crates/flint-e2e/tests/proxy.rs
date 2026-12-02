@@ -9,9 +9,7 @@ use flint_core::port_forward::{
     ForwardRequest, ForwardState, ForwardTarget, PortForward, wait_for,
 };
 use flint_core::write::WriteError;
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options, arrivals_at, write_kubeconfigs};
-use flint_e2e::mcp::Mcp;
-use flint_e2e::scratch::Scratch;
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options, arrivals_at};
 use kube::config::Kubeconfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -839,13 +837,6 @@ fn a_proxy_change_reconnects_through_the_new_proxy() {
     run_change_child("proxy_change_child");
 }
 
-// covers UP-125: a running `flint mcp` uses a proxy saved in settings.toml without a restart,
-// with the same route checks as a fresh start.
-#[test]
-fn a_running_mcp_server_follows_a_saved_proxy_change() {
-    run_change_child("mcp_proxy_change_child");
-}
-
 /// Runs the test `child` in a child process with no proxy in its environment.
 fn run_change_child(child: &str) {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1017,50 +1008,6 @@ async fn proxy_change_child() {
     );
 }
 
-#[test]
-fn mcp_proxy_change_child() {
-    if std::env::var_os(CHANGE_CHILD).is_none() {
-        return;
-    }
-    let api = FakeApiServer::start_blocking(Options::default()).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (proxy, seen) = runtime.block_on(fake_proxy(api.addr()));
-    let scratch = Scratch::new().unwrap();
-    let kubeconfig = scratch.path().join("kubeconfig");
-    write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
-    let settings = scratch.config_dir().join("settings.toml");
-    let exposing = |server: &str| {
-        format!("[[ai_exposed_clusters]]\ncontext = \"fake\"\nserver = \"{server}\"\n")
-    };
-    std::fs::write(&settings, exposing(&api.url())).unwrap();
-    let mut mcp = Mcp::start(&kubeconfig, &scratch.config_dir()).unwrap();
-    let reachable = |mcp: &mut Mcp| {
-        let listed = mcp
-            .call_json("list_clusters", serde_json::json!({}))
-            .unwrap();
-        listed["clusters"][0]["reachable"] == serde_json::json!(true)
-    };
-    assert!(reachable(&mut mcp));
-    assert!(seen.lock().unwrap().heads.is_empty(), "direct at first");
-
-    // Saved while it runs, with the exposure for the route the proxy gives the cluster.
-    let route = format!("{} via http://{proxy}", api.url());
-    std::fs::write(
-        &settings,
-        format!("[proxy]\nurl = \"http://{proxy}\"\n{}", exposing(&route)),
-    )
-    .unwrap();
-    assert!(reachable(&mut mcp));
-    let heads = seen.lock().unwrap().heads.clone();
-    assert!(!heads.is_empty(), "the client was built again on the proxy");
-    assert!(
-        heads
-            .iter()
-            .all(|head| head.starts_with(&format!("CONNECT {} HTTP/1.1", api.addr()))),
-        "{heads:?}"
-    );
-}
-
 /// A `CONNECT` proxy that tunnels to the address each request names, so it can run apart from
 /// the server it leads to, and the head of each request it saw.
 async fn forwarding_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -1112,14 +1059,10 @@ const ENVIRONMENT_CHILD: &str = "FLINT_TEST_ENVIRONMENT_PROXY_CHILD";
 fn run_environment_child(child: &str, no_proxy: Option<&str>) -> Vec<String> {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (proxy, heads) = runtime.block_on(forwarding_proxy());
-    // Found (or built) here, before any proxy is set: a build in the child would send cargo's
-    // own traffic through the fixture proxy.
-    let mcp_bin = flint_e2e::binaries::mcp().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([child, "--exact", "--nocapture"])
         .env(ENVIRONMENT_CHILD, "1")
-        .env(flint_e2e::binaries::MCP_BIN_ENV, mcp_bin)
         .env("HTTPS_PROXY", &proxy)
         .env_remove("https_proxy")
         .env_remove("NO_PROXY")
@@ -1130,26 +1073,6 @@ fn run_environment_child(child: &str, no_proxy: Option<&str>) -> Vec<String> {
     }
     assert!(command.status().unwrap().success());
     heads.lock().unwrap().clone()
-}
-
-/// Whether a `flint mcp` on `kubeconfig` that exposes context `fake` at `route` finds it
-/// reachable.
-fn mcp_reaches(kubeconfig: &std::path::Path, scratch: &Scratch, route: &str) -> bool {
-    let listed = mcp_listing(kubeconfig, scratch, route);
-    listed["clusters"][0]["reachable"] == serde_json::json!(true)
-}
-
-/// What `list_clusters` returns from a `flint mcp` on `kubeconfig` that exposes context `fake`
-/// at `route`.
-fn mcp_listing(kubeconfig: &std::path::Path, scratch: &Scratch, route: &str) -> serde_json::Value {
-    std::fs::write(
-        scratch.config_dir().join("settings.toml"),
-        format!("[[ai_exposed_clusters]]\ncontext = \"fake\"\nserver = \"{route}\"\n"),
-    )
-    .unwrap();
-    let mut mcp = Mcp::start(kubeconfig, &scratch.config_dir()).unwrap();
-    mcp.call_json("list_clusters", serde_json::json!({}))
-        .unwrap()
 }
 
 /// Connects to `api` the way the core does, and reads its version.
@@ -1168,14 +1091,11 @@ fn read_version(api: &FakeApiServer) {
     assert!(arrivals(api) > 0, "the request reached the server");
 }
 
-// covers UP-125: `HTTPS_PROXY` alone carries the core's reads and `flint mcp`'s.
+// covers UP-125: `HTTPS_PROXY` alone carries the core's reads.
 #[test]
-fn the_environment_proxy_carries_core_and_mcp_reads() {
+fn the_environment_proxy_carries_core_reads() {
     let heads = run_environment_child("environment_proxy_child", None);
-    assert!(
-        heads.len() >= 2,
-        "the core and flint mcp tunnelled: {heads:?}"
-    );
+    assert!(!heads.is_empty(), "the core tunnelled: {heads:?}");
     assert!(
         heads.iter().all(|h| h.starts_with("CONNECT 127.0.0.1:")),
         "{heads:?}"
@@ -1187,32 +1107,13 @@ fn environment_proxy_child() {
     if std::env::var_os(ENVIRONMENT_CHILD).is_none() {
         return;
     }
-    let proxy = std::env::var("HTTPS_PROXY").unwrap();
     let api = FakeApiServer::start_blocking(Options::default()).unwrap();
     read_version(&api);
-
-    let scratch = Scratch::new().unwrap();
-    let kubeconfig = scratch.path().join("kubeconfig");
-    write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
-    // The exposure holds only for the route through the proxy.
-    let refused = mcp_listing(&kubeconfig, &scratch, &api.url());
-    assert_ne!(
-        refused["clusters"][0]["reachable"],
-        serde_json::json!(true),
-        "{refused}"
-    );
-    let shown = refused.to_string();
-    assert!(
-        !shown.contains("fake") && !shown.contains(&api.url()),
-        "the refused route revealed the cluster: {shown}"
-    );
-    let route = format!("{} via {proxy}", api.url());
-    assert!(mcp_reaches(&kubeconfig, &scratch, &route));
 }
 
-// covers UP-125: a server `NO_PROXY` names is reached directly, by the core and `flint mcp`.
+// covers UP-125: a server `NO_PROXY` names is reached directly by the core.
 #[test]
-fn no_proxy_sends_the_core_and_mcp_directly() {
+fn no_proxy_sends_the_core_directly() {
     let heads = run_environment_child("no_proxy_child", Some("127.0.0.1"));
     assert!(heads.is_empty(), "the proxy was used: {heads:?}");
 }
@@ -1224,11 +1125,6 @@ fn no_proxy_child() {
     }
     let api = FakeApiServer::start_blocking(Options::default()).unwrap();
     read_version(&api);
-
-    let scratch = Scratch::new().unwrap();
-    let kubeconfig = scratch.path().join("kubeconfig");
-    write_kubeconfigs(&kubeconfig, &[(&api, "fake", None)]).unwrap();
-    assert!(mcp_reaches(&kubeconfig, &scratch, &api.url()));
 }
 
 // covers UP-54: a local tool's context on a loopback server behind `HTTPS_PROXY` is not local,

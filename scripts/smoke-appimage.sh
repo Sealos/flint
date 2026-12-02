@@ -3,10 +3,9 @@
 #
 #   scripts/smoke-appimage.sh <AppImage> <version>
 #
-# `--version` must print "flint <version>", LICENSE and LICENSE-LUCIDE must be inside, and `mcp`
-# must reach the MCP server (arguments pass through the AppImage) and answer `initialize`, as must
-# the registration command `mcp --help` prints. Runs with APPIMAGE_EXTRACT_AND_RUN=1, since CI
-# runners have no FUSE; the kubeconfig points at a port that refuses connections.
+# `--version` must print "flint <version>" (arguments pass through the AppImage), and LICENSE and
+# LICENSE-LUCIDE must be inside. Runs with APPIMAGE_EXTRACT_AND_RUN=1, since CI runners have no
+# FUSE.
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
@@ -60,52 +59,3 @@ if [ -n "${THIRD_PARTY_NOTICES:-}" ]; then
   fi
   echo "notices: THIRD-PARTY-NOTICES.txt, COPYRIGHT-library.html"
 fi
-
-mkdir -p "$scratch/config"
-# A fixed PATH, so no login shell runs.
-echo 'path = "/usr/bin:/bin"' >"$scratch/config/settings.toml"
-cat >"$scratch/kubeconfig" <<'EOF'
-apiVersion: v1
-kind: Config
-clusters:
-- name: c
-  cluster:
-    server: https://127.0.0.1:1
-users:
-- name: u
-  user: {}
-contexts:
-- name: dev
-  context:
-    cluster: c
-    user: u
-EOF
-
-init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
-# The server exits when stdin closes; timeout guards against a hang.
-answer=$(echo "$init" | KUBECONFIG=$scratch/kubeconfig FLINT_CONFIG_DIR=$scratch/config FLINT_LOG=warn \
-  timeout 60 "$appimage" mcp | head -n 1)
-if ! grep -q '"serverInfo":{[^}]*"name":"flint"' <<<"$answer"; then
-  echo "error: mcp did not answer initialize: $answer" >&2
-  exit 1
-fi
-echo "mcp: answered initialize"
-
-# The command `mcp --help` suggests must work in a later launch, as an AI client would run it:
-# the path this launch runs from is gone by then, and APPIMAGE_EXTRACT_AND_RUN is not inherited.
-help=$("$appimage" mcp --help)
-command=$(sed -n 's/^ *claude mcp add flint -- //p' <<<"$help")
-if [ -z "$command" ]; then
-  echo "error: mcp --help has no registration command:" >&2
-  echo "$help" >&2
-  exit 1
-fi
-eval "set -- $command"
-answer=$(echo "$init" | KUBECONFIG=$scratch/kubeconfig FLINT_CONFIG_DIR=$scratch/config FLINT_LOG=warn \
-  timeout 60 env -u APPIMAGE_EXTRACT_AND_RUN "$@" | head -n 1)
-if ! grep -q '"serverInfo":{[^}]*"name":"flint"' <<<"$answer"; then
-  echo "error: the command from mcp --help did not answer initialize: $command" >&2
-  echo "$answer" >&2
-  exit 1
-fi
-echo "mcp --help: its command answers initialize"

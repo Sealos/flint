@@ -380,14 +380,8 @@ fn count_of(
 ) -> Option<SetCount> {
     let (mut total, mut failing, mut covered) = (0usize, 0usize, 0usize);
     let (mut unreadable, mut out_of_date, mut seen) = (0usize, false, false);
-    for (line, model) in members {
+    for (_, model) in members {
         let Some(model) = model else { continue };
-        if line.state == MemberState::Empty {
-            // The operator is there and has nothing: zero of every kind.
-            covered += 1;
-            seen = true;
-            continue;
-        }
         let Some(row) = model.counts.iter().find(|row| row.kind == kind) else {
             continue;
         };
