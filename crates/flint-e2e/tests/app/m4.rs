@@ -189,12 +189,9 @@ fn shown_pods(state: &Value) -> Vec<String> {
     names
 }
 
-// covers UP-65: a click on a dashboard count opens the list of exactly the objects it counts: the
-// failing pods without their healthy neighbours, and the short Deployments of the short
-// workloads, not the Deployments that are whole.
-#[test]
-#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn up_65_a_count_opens_exactly_the_objects_it_names() -> Result<()> {
+/// A fake cluster with failing pods and short Deployments beside healthy ones, and the app on
+/// its overview.
+fn app_with_problems() -> Result<(TestCluster, App)> {
     let cluster = TestCluster::fake(Options::default())?;
     let fake = cluster.fake_server().expect("a fake server");
     let crash_looping = |name: &str| {
@@ -209,79 +206,91 @@ fn up_65_a_count_opens_exactly_the_objects_it_names() -> Result<()> {
     fake.add_pod(crash_looping("failing-two"));
     fake.add_pod(FakePod::new("demo", "healthy", &["app"]));
     let deployments = Gvr::new("apps", "v1", "deployments");
+    let settled = || progressing("True", "NewReplicaSetAvailable", 180);
     let short = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 1});
     let whole = json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3});
-    fake.set_object(
-        &deployments,
-        deployment(
-            "short-deploy",
-            short,
-            progressing("True", "NewReplicaSetAvailable", 180),
-        ),
-    );
-    fake.set_object(
-        &deployments,
-        deployment(
-            "whole-deploy",
-            whole,
-            progressing("True", "NewReplicaSetAvailable", 180),
-        ),
-    );
+    fake.set_object(&deployments, deployment("short-deploy", short, settled()));
+    fake.set_object(&deployments, deployment("whole-deploy", whole, settled()));
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
+    Ok((cluster, app))
+}
 
-    // The overview reads its counts and lists as the feed fills, and takes the focus its actions
-    // need once it is drawn: a click on a count before then does nothing or refreshes the
-    // counts, so the click is repeated until the list opens.
-    let open = |action: &str, args: Value, kind: &str, rows: usize| -> Result<Value> {
-        let mut last = String::new();
-        for _ in 0..30 {
-            match app.dispatch(action, args.clone()) {
-                Ok(_) => {
-                    let opened = app.wait_for_within(
-                        "/list/kind",
-                        Equals(kind.into()),
-                        Duration::from_secs(2),
-                    );
-                    if opened.is_ok() {
-                        return Ok(app.wait_for("/list/shown", Equals(rows.into()))?);
-                    }
-                }
-                Err(error) => {
-                    last = error.to_string();
-                    std::thread::sleep(Duration::from_millis(500));
+/// Dispatches `action` on the overview until the list of `kind` is open, and returns the state
+/// once it shows `rows` rows. The overview reads its counts and lists as the feed fills: a click
+/// on a count before then does nothing or only refreshes them, so the click is repeated.
+fn open_count(app: &App, action: &str, args: Value, kind: &str, rows: usize) -> Result<Value> {
+    let mut last = String::new();
+    for _ in 0..30 {
+        match app.dispatch(action, args.clone()) {
+            Ok(_) => {
+                let opened =
+                    app.wait_for_within("/list/kind", Equals(kind.into()), Duration::from_secs(2));
+                if opened.is_ok() {
+                    return Ok(app.wait_for("/list/shown", Equals(rows.into()))?);
                 }
             }
+            Err(error) => {
+                last = error.to_string();
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
-        anyhow::bail!("{action} {args} did not open {kind}: {last}")
-    };
+    }
+    anyhow::bail!("{action} {args} did not open {kind}: {last}")
+}
 
-    // The fixtures' own crash-looping pod and the stuck image pull count beside the two added.
-    let state = open(
+// covers UP-65: a click on the failing-pods count opens the list of exactly the pods it counts,
+// without their healthy neighbours.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
+    let (cluster, app) = app_with_problems()?;
+    // The fixtures' own crash-looping pod and stuck image pull count beside the two added.
+    let state = open_count(
+        &app,
         "dashboard::OpenProblemList",
         json!({"category": "failing_pods"}),
         "pods",
         4,
     )?;
     let names = shown_pods(&state);
-    for failing in ["failing-one", "failing-two", "crash-loop"] {
+    for failing in ["failing-one", "failing-two", "crash-loop", "broken-image"] {
         assert!(names.iter().any(|n| n == failing), "{failing}: {names:?}");
     }
     for healthy in ["healthy", "fixture-db-0", "podinfo-c6497595d-b8chj"] {
         assert!(!names.iter().any(|n| n == healthy), "{healthy}: {names:?}");
     }
+    assert!(
+        cluster
+            .fake_server()
+            .expect("a fake server")
+            .writes()
+            .is_empty()
+    );
+    Ok(())
+}
 
-    // Back on the overview, the short workloads open the Deployments that are short, and only them.
-    app.dispatch("workspace::OpenClusterOverview", Value::Null)?;
-    app.wait_for("/dashboard/warnings_available", Equals(true.into()))?;
-    let state = open(
+// covers UP-65: a click on the short-workloads count opens the Deployments that are short of
+// their replicas, not the ones that are whole.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_65_the_short_workloads_count_opens_the_short_deployments() -> Result<()> {
+    let (cluster, app) = app_with_problems()?;
+    let state = open_count(
+        &app,
         "dashboard::OpenShortWorkloads",
         json!({"kind": "deployments"}),
         "deployments",
         1,
     )?;
     assert_eq!(row_names(&state), ["short-deploy"], "{}", state["list"]);
-    assert!(fake.writes().is_empty());
+    assert!(
+        cluster
+            .fake_server()
+            .expect("a fake server")
+            .writes()
+            .is_empty()
+    );
     Ok(())
 }
 
