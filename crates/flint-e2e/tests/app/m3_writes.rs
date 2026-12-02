@@ -51,6 +51,20 @@ fn add_copy(
     Ok(())
 }
 
+/// Opens the scale dialog of `name`, enters `count` and continues: returns the confirmation's
+/// text, which names the new count.
+fn scale_review(app: &App, name: &str, count: u32) -> Result<String> {
+    confirmation(app, name, "workspace::ScaleObject")?;
+    app.press_key("secondary-a")?;
+    app.type_text(&count.to_string())?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    let state = app.wait_for("/dialog/text", Contains(format!("to {count}.").into()))?;
+    Ok(state["dialog"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
 fn assert_names(text: &str, cluster: &TestCluster, name: &str) {
     for part in [
         format!("Context: {}", cluster.context),
@@ -130,16 +144,8 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
 
     // Scale: the count comes first, then a confirmation showing it; only that one writes.
     let before = writes.len();
-    confirmation(&app, "podinfo", "workspace::ScaleObject")?;
-    app.press_key("secondary-a")?;
-    app.type_text("5")?;
-    app.dispatch("ui::Confirm", Value::Null)?;
-    let state = app.wait_for("/dialog/text", Contains("to 5.".into()))?;
-    assert_names(
-        state["dialog"]["text"].as_str().unwrap_or_default(),
-        &cluster,
-        "podinfo",
-    );
+    let text = scale_review(&app, "podinfo", 5)?;
+    assert_names(&text, &cluster, "podinfo");
     assert_eq!(fake.writes().len(), before, "nothing before Confirm");
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
@@ -153,9 +159,40 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         Some(&json!(5)),
         "{scaled}"
     );
+
+    // Scale to zero: cancelled at the count and at the confirmation, which names the object and
+    // says every pod stops; nothing is sent until Confirm, then one write.
+    let before = writes.len();
+    confirmation(&app, "podinfo", "workspace::ScaleObject")?;
+    dismiss(&app, "escape")?;
+    assert_eq!(fake.writes().len(), before, "cancelled at the count");
+    let text = scale_review(&app, "podinfo", 0)?;
+    assert_names(&text, &cluster, "podinfo");
+    assert!(text.contains("Replicas: 5 to 0."), "{text}");
+    assert!(text.contains("Every pod of this workload stops."), "{text}");
+    assert_eq!(fake.writes().len(), before, "nothing before Confirm");
+    dismiss(&app, "escape")?;
+    assert_eq!(fake.writes().len(), before, "cancelled at the confirmation");
+    assert_eq!(
+        stored().context("no podinfo")?.pointer("/spec/replicas"),
+        Some(&json!(5))
+    );
+    scale_review(&app, "podinfo", 0)?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    let writes = answered(fake, before + 1)?;
+    let zero = one_write(&writes, before);
+    assert_eq!(zero.method, Method::PATCH);
+    assert_eq!(zero.path, format!("{PODINFO}/scale"));
+    let scaled = stored().context("no podinfo")?;
+    assert_eq!(
+        scaled.pointer("/spec/replicas"),
+        Some(&json!(0)),
+        "{scaled}"
+    );
     // After quitting, so a repeated write would have arrived.
     app.quit()?;
-    assert_eq!(fake.writes().len(), 3, "{:?}", fake.writes());
+    assert_eq!(fake.writes().len(), 4, "{:?}", fake.writes());
     Ok(())
 }
 
