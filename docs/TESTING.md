@@ -596,7 +596,7 @@ Rust's ownership rules make classic leaks rare, so Flint checks for the kinds th
 
 **Required checks.** Merging into master requires `fmt`, `clippy`, `test (flint-core)`, `test (flint-mcp)`, `docs`,
 `cargo-deny (bans licenses sources)`, `unused-deps`, `module-tests`, `typos`, `actionlint`, `conventional` and
-`linux (flint-app)`. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
+`linux (flint-app)`. `notices` (Lint) runs `scripts/generate-notices.sh` when the lockfile, a manifest, `deny.toml` or `packaging/notices/` changes, so a dependency update without notice texts fails on its PR; it is not required. `linux (flint-app)` is the app check that gates: it runs the app's tests, the automation channel's
 included, on every PR (its tests are the smoke set on a smoke PR). `macos (flint-app)` is not required, since GitHub's
 macOS runners can queue for a long time; a PR whose macOS job has failed is held until it passes.
 
