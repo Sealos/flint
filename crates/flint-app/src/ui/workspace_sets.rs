@@ -374,6 +374,14 @@ impl Workspace {
                     .active_forwards()
                     .is_some_and(|view| view.read(cx).has_rows())
         }
+        // From inside the forwards panel its rows answer; elsewhere, the list.
+        fn rows_open_in(ws: &Workspace, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+            ws.dock
+                .read(cx)
+                .active_forwards()
+                .and_then(|view| view.read(cx).row_navigation_available_in(focus, window, cx))
+                .unwrap_or_else(|| list_open(ws, cx))
+        }
         // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
         // nor behind a row's detail in a narrow window, where its menu would not show.
         fn list_row_menu(ws: &Workspace, cx: &App) -> bool {
@@ -394,10 +402,10 @@ impl Workspace {
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
             .when::<FocusFilter>(list_open)
-            .when::<SelectPrev>(rows_open)
-            .when::<SelectNext>(rows_open)
-            .when::<SelectFirst>(rows_open)
-            .when::<SelectLast>(rows_open)
+            .when_in::<SelectPrev>(rows_open, rows_open_in)
+            .when_in::<SelectNext>(rows_open, rows_open_in)
+            .when_in::<SelectFirst>(rows_open, rows_open_in)
+            .when_in::<SelectLast>(rows_open, rows_open_in)
             .when::<CloseDetail>(list_open)
             .when::<OpenSelectedRow>(list_open)
             // Inside the forwards panel its own selection and form determine availability.

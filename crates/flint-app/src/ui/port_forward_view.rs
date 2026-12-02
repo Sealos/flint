@@ -321,7 +321,13 @@ impl PortForwardsView {
                 let snapshot = updates.latest();
                 let kept = this.update(cx, |view, cx| {
                     if let Some(row) = view.rows.iter_mut().find(|r| r.id == id) {
+                        // What its menu offers: Open in Browser and Stop or Dismiss.
+                        let offers = (row.url().is_some(), row.stop_label());
                         row.shown = snapshot;
+                        let changed = offers != (row.url().is_some(), row.stop_label());
+                        if changed && view.row_menus.open_row() == Some(&id) {
+                            row_menu::dismiss_open_menu(view, cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -370,6 +376,18 @@ impl PortForwardsView {
         self.focus
             .contains(focus, window)
             .then(|| self.can_show_row_menu() && !self.is_form_input(focus, window, cx))
+    }
+
+    /// The panel's answer for the row-navigation actions when invoked from inside it.
+    pub(super) fn row_navigation_available_in(
+        &self,
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Option<bool> {
+        self.focus.contains(focus, window).then(|| {
+            self.has_rows() && !self.row_menus.is_open() && !self.is_form_input(focus, window, cx)
+        })
     }
 
     fn is_form_input(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
@@ -634,6 +652,13 @@ impl PortForwardsView {
                     ))
             })
             .when(!selected, |el| el.hover(|el| el.bg(theme.table_hover)))
+            // not-an-action: selects the row, as the keys do; its buttons and menu perform actions.
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if let Some(ix) = view.rows.iter().position(|row| row.id == id) {
+                    view.focus_row(ix, window, cx);
+                }
+            }))
+            // not-an-action: opens the row's menu, as the list's rows do; the menu's items perform actions.
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -755,6 +780,10 @@ impl RowMenuHost for PortForwardsView {
 
 impl Render for PortForwardsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.row_menus.is_open() && !self.focus.contains_focused(window, cx) {
+            // Focus went to another pane: the menu must not stay drawn over it.
+            cx.defer_in(window, |view, _, cx| row_menu::dismiss_open_menu(view, cx));
+        }
         let muted = cx.theme().muted_foreground;
         let form = self.render_form(cx).into_any_element();
         let rows: Vec<AnyElement> = self

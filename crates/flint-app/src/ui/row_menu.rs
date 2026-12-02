@@ -120,7 +120,6 @@ impl<R: Clone + 'static> RowMenus<R> {
     }
 
     /// The open menu's row.
-    #[cfg(test)]
     pub(in crate::ui) fn open_row(&self) -> Option<&R> {
         self.open.as_ref().map(|open| &open.row)
     }
@@ -163,6 +162,13 @@ pub(in crate::ui) fn show_row_menu_with<V: RowMenuHost>(
         list.row_menus_mut().open = Some(open);
         cx.notify();
     });
+}
+
+/// Dismisses the open menu, if any, as Escape does; focus goes back unless it moved elsewhere.
+pub(in crate::ui) fn dismiss_open_menu<V: RowMenuHost>(list: &V, cx: &mut App) {
+    if let Some(open) = &list.row_menus().open {
+        open.menu.update(cx, |_, cx| cx.emit(DismissEvent));
+    }
 }
 
 /// Called by the open menu when it is dismissed.
