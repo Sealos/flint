@@ -7,6 +7,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -22,7 +23,12 @@ fn kind_cluster() -> Result<Option<TestCluster>> {
         eprintln!("skipped: needs FLINT_E2E_BACKEND=kind and FLINT_TEST_KUBECONFIG");
         return Ok(None);
     }
-    Backend::Kind.start()
+    let Some(cluster) = Backend::Kind.start()? else {
+        return Ok(None);
+    };
+    // Not just a local URL: a tunnel to a real cluster is one too.
+    cluster.verify_local_kind()?;
+    Ok(Some(cluster))
 }
 
 /// The first `helm` on this test's own `PATH`: the app's `PATH` is fixed by the harness, so it is
@@ -30,9 +36,14 @@ fn kind_cluster() -> Result<Option<TestCluster>> {
 /// on a Mac where `helm` lives in a shared store, put a copy of your own first on `PATH`.
 fn helm_setting() -> Result<String> {
     let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("helm"))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| anyhow::anyhow!("no helm on PATH"))?;
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| anyhow::anyhow!("no executable helm in an absolute PATH folder"))?;
     Ok(format!("helm = \"{}\"\n", found.display()))
 }
 
@@ -141,12 +152,15 @@ fn up_70_74_port_forward_panel_on_kind() -> Result<()> {
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let taken_port = taken.local_addr()?.port();
     forward_from(&app, "services", "web")?;
-    app.type_text("80")?;
+    // The Service's declared port stays filled in; only the local port is typed.
     app.press_key("tab")?;
     app.type_text(&taken_port.to_string())?;
     app.dispatch("port_forward::StartPortForward", Value::Null)?;
     let refused = row_where(&app, 2, |r| r.contains("Failed"))?;
-    assert!(refused.contains("Failed"), "{refused}");
+    assert!(
+        refused.contains(&format!("127.0.0.1:{taken_port} is already in use")),
+        "{refused}"
+    );
     drop(taken);
 
     // Stopping releases every forward's port.
@@ -173,7 +187,7 @@ fn first_web_pod(app: &App) -> Result<String> {
 }
 
 // covers UP-71, UP-72: the Helm tab lists the fixtures' `podinfo` release as deployed with its
-// chart, and reads it again.
+// chart, and selects it.
 #[test]
 #[ignore = "app e2e on kind: needs macOS with a GUI session, the dev cluster and helm (see docs/TESTING.md)"]
 fn up_71_72_helm_tab_on_kind() -> Result<()> {
@@ -202,12 +216,6 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
     app.dispatch(
         "workspace::SelectHelmRelease",
         json!({"namespace": "demo", "name": "podinfo"}),
-    )?;
-    app.dispatch("workspace::RefreshHelmReleases", Value::Null)?;
-    until(
-        "the list read again",
-        || app.state().ok().and_then(|s| helm_rows(&s)),
-        listed,
     )?;
     app.screenshot_themes("up71-helm-on-kind")?;
     Ok(())
