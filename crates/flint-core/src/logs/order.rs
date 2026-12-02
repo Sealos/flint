@@ -96,11 +96,11 @@ pub(crate) struct Place {
     /// The pod's place in [`LogOrder::Grouped`]: the order the pods first showed a line.
     pod: u32,
     /// The container's place within its pod.
-    container: u32,
+    container: u16,
     /// How many lines before this one the line it follows stands: 0 for a line with a timestamp
     /// of its own, more for a continuation (a stack trace's frames), which keeps with the line
     /// before it in the merged order even when another stream has the same timestamp.
-    lead: u32,
+    lead: u16,
 }
 
 impl Place {
@@ -135,13 +135,13 @@ pub(crate) struct Sequencer {
 #[derive(Debug)]
 struct PodSlot {
     index: u32,
-    containers: u32,
+    containers: u16,
 }
 
 #[derive(Debug)]
 struct StreamSlot {
     pod: u32,
-    container: u32,
+    container: u16,
     /// The time of the stream's last line, if it had one.
     time: Option<i64>,
     /// The number of the stream's last line with a time of its own, which its lines without one
@@ -185,7 +185,7 @@ impl Sequencer {
                 time: None,
                 anchor: number,
             };
-            pod.containers += 1;
+            pod.containers = pod.containers.saturating_add(1);
             self.streams.insert(source.label().into(), slot);
         }
         let slot = self
@@ -201,7 +201,7 @@ impl Sequencer {
         if own.is_some() || slot.time.is_none() {
             slot.anchor = number;
         }
-        let lead = u32::try_from(number - slot.anchor).unwrap_or(u32::MAX);
+        let lead = u16::try_from(number - slot.anchor).unwrap_or(u16::MAX);
         slot.time = Some(time);
         self.newest = self.newest.max(time);
         Place {
@@ -599,6 +599,12 @@ mod tests {
         assert_eq!(got, (from as u64..from as u64 + 8).collect::<Vec<_>>());
         assert_eq!(view.keys(5, 5).count(), 0);
         assert_eq!(view.keys(view.len() + 3, view.len() + 9).count(), 0);
+    }
+
+    // Every line carries a place: its size is part of what the byte budget counts per line.
+    #[test]
+    fn a_place_stays_small() {
+        assert_eq!(std::mem::size_of::<Place>(), 16);
     }
 
     #[test]
