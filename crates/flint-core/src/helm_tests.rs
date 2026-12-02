@@ -1740,9 +1740,10 @@ const V3_STATUS: &str = r#"{"name":"web","info":{"first_deployed":"a","last_depl
 const LIST: &str = r#"[{"name":"web","namespace":"apps","revision":"2","updated":"2026-11-30 10:01:00 +0000 UTC","status":"deployed","chart":"web-0.1.0","app_version":"1.0"}]"#;
 const HISTORY: &str = r#"[{"revision":1,"updated":"a","status":"superseded","chart":"web-0.1.0","app_version":"1.0","description":"Install complete"},{"revision":2,"updated":"b","status":"deployed","chart":"web-0.1.0","app_version":"1.0","description":"Upgrade complete"}]"#;
 
-/// A fake `helm` that answers each command the way Helm `major` prints it (the shapes of 3.x
-/// and 4.x differ in where `status` has the chart and whether `get metadata` exists), for a
-/// release with no values of its own: `get values` prints `null`.
+/// A fake `helm` for a release with no values of its own (`get values` prints `null`). With
+/// `major` 3 the chart is in `status` and `get metadata` fails, as in a Helm without that command;
+/// otherwise `status` has no chart and `get metadata` has it. These are shapes Flint must read,
+/// not captured output of a pinned version.
 fn versioned_helm(dir: &Path, major: u8) -> PathBuf {
     let (status, metadata) = if major == 3 {
         (
@@ -1760,11 +1761,11 @@ fn versioned_helm(dir: &Path, major: u8) -> PathBuf {
     )
 }
 
-// Every read of a release comes out the same whether Helm is 3 or 4: the list's text revision,
+// Every read of a release comes out the same whichever way Helm gives the chart: the list's text revision,
 // the history's number, the chart from wherever this version prints it, no values as empty text,
 // and a manifest as written.
 #[tokio::test]
-async fn helm_3_and_4_outputs_read_the_same() {
+async fn both_chart_shapes_and_empty_values_read_the_same() {
     for major in [3, 4] {
         let dir = tempfile::tempdir().unwrap();
         let helm = versioned_helm(dir.path(), major);
