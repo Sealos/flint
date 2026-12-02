@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flint_core::handle::AdmittedMember;
 use flint_core::port_forward::{
     DeclaredPort, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
-    browser_url,
+    browser_url, is_http_port,
 };
 use flint_core::{ClusterId, CoreHandle};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -124,6 +125,16 @@ impl Row {
             declared.and_then(|p| p.name.as_deref()),
             declared.and_then(|p| p.app_protocol.as_deref()),
         ))
+    }
+
+    /// Whether the port says it speaks HTTP, and so shows the Open in Browser button.
+    fn is_http(&self) -> bool {
+        // A port the target does not declare (or whose details were not loaded yet) cannot be
+        // told apart, so it keeps the button.
+        let Some(declared) = self.declared.as_ref() else {
+            return true;
+        };
+        is_http_port(declared.name.as_deref(), declared.app_protocol.as_deref())
     }
 
     /// Target, ports and state, as one line for the row's accessible name.
@@ -370,6 +381,27 @@ impl PortForwardsView {
         self.rows.iter().find(|r| r.id == id)?.url()
     }
 
+    /// Whether forward `id` shows the Open in Browser button in its row.
+    #[cfg(test)]
+    pub fn shows_open_button(&self, id: u64) -> bool {
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.url().is_some() && r.is_http())
+    }
+
+    /// Takes `forward` as a row for `declared`, as Start would; its id.
+    #[cfg(test)]
+    pub fn adopt_declared_for_tests(
+        &mut self,
+        forward: PortForward,
+        declared: DeclaredPort,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.add_row(forward, Some(declared), cx);
+        self.rows.last().expect("just added").id
+    }
+
     /// Each row's line, as the window's state reports it.
     #[cfg(any(test, feature = "automation"))]
     pub fn row_labels(&self) -> Vec<String> {
@@ -470,7 +502,7 @@ impl PortForwardsView {
                     })
                     .child(state_text(&row.shown)),
             )
-            .when(row.url().is_some(), |el| {
+            .when(row.url().is_some() && row.is_http(), |el| {
                 el.child(
                     Button::new(("forward-open", id))
                         .ghost()
@@ -493,6 +525,21 @@ impl PortForwardsView {
                     )),
             )
             .test_support()
+            .context_menu({
+                let focus = self.focus.clone();
+                let listening = row.url().is_some();
+                move |menu, _, _| {
+                    // Any listening port can be opened from here, named or not.
+                    menu.item(
+                        PopupMenuItem::new("Open in Browser")
+                            .disabled(!listening)
+                            .on_click(registry::on_click_in(
+                                focus.clone(),
+                                OpenForwardedPort { id },
+                            )),
+                    )
+                }
+            })
     }
 }
 
