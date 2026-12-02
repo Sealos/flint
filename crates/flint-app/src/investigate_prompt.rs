@@ -171,7 +171,7 @@ fn render_cluster(cluster: &str, facts: &str) -> String {
     format!(
         "Investigate this Flint cluster alert. Only read from the cluster (for example with \
          kubectl get, describe and logs); do not change anything in it. The cluster value \
-         below is a kubeconfig context name: pass it to every command (kubectl --context), and \
+         below is a kubeconfig context; pass it to every command (kubectl --context), and \
          if your kubeconfig has no context of that name, stop and say so rather than read \
          another cluster.\n\n\
          {facts}\n\n\
@@ -210,7 +210,7 @@ fn render(alert: &Alert, target: &Target<'_>) -> String {
     format!(
         "Investigate this Flint alert. Only read from the cluster (for example with kubectl get, \
          describe and logs); do not change anything in it. The cluster value below is a \
-         kubeconfig context name: pass it to every command (kubectl --context), and if your \
+         kubeconfig context; pass it to every command (kubectl --context), and if your \
          kubeconfig has no context of that name, stop and say so rather than read another \
          cluster.\n\n\
          Problem: {summary}\n\
