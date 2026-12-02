@@ -21,6 +21,7 @@ mod harness;
 mod helm;
 mod keyboard_palette;
 mod keymap;
+mod kind;
 mod load;
 mod m0;
 mod m1;
