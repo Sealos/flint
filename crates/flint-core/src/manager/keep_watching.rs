@@ -25,7 +25,7 @@ use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
     ApprovalOrigin, BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn,
-    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer,
+    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer, ProgramProblem,
     SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
@@ -99,6 +99,10 @@ struct LiveGrants {
     /// own, while their [`HeldAccess`] lives.
     held: HashMap<u64, (ClusterId, CredentialAccess)>,
     next_held: u64,
+    /// Clusters whose background sign-in ended at its deadline still waiting for its turn, as
+    /// the manager handled it, for tests that tell that end from a run that started.
+    #[cfg(any(test, feature = "test-support"))]
+    waited_out: std::collections::HashSet<ClusterId>,
     /// The clusters kept watching by a choice for the session (#962), as the manager last set
     /// them: the saved choice turned off leaves their port-forwards.
     session_on: HashSet<ClusterId>,
@@ -292,6 +296,19 @@ impl KeptGrants {
     #[cfg(test)]
     pub(crate) fn track_for_tests(&self) -> crate::connection::policy::PluginRun {
         self.0.runs.track()
+    }
+
+    /// Notes that `id`'s background sign-in ended still waiting for its turn.
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_waited_out(&self, id: &str) {
+        self.live().waited_out.insert(id.to_owned());
+    }
+
+    /// Whether the manager has handled a background sign-in of `id` that ended at its deadline
+    /// still waiting for its turn, so its plugin never started.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn waited_out_for_tests(&self, id: &str) -> bool {
+        self.live().waited_out.contains(id)
     }
 }
 
@@ -913,20 +930,35 @@ impl ClusterManager {
         let SignIn::Plugin(definition) = &*self.sign_in(id) else {
             return None;
         };
-        let refuse = |why: &'static str| {
-            cluster::SendCheck::new(move || Box::pin(async move { Err(why.to_owned()) }))
+        let refuse = |why: String| {
+            cluster::SendCheck::new(move || {
+                let why = why.clone();
+                Box::pin(async move { Err(why) })
+            })
         };
-        // Nothing to seal, and nothing would start: the error names the missing plugin. A retry
-        // makes a new check, so one installed since then is sealed and run.
-        if definition.program_missing() {
-            return Some(refuse(crate::auth_plugin::PROGRAM_MISSING));
+        // Nothing to seal, and nothing would start: the error says why, naming the plugin. A
+        // retry makes a new check, so one installed or made executable since then is sealed and
+        // run.
+        match definition.program_problem() {
+            Some(ProgramProblem::Missing) => {
+                return Some(refuse(crate::auth_plugin::PROGRAM_MISSING.to_owned()));
+            }
+            Some(ProgramProblem::NotExecutable) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::not_executable(command)));
+            }
+            Some(ProgramProblem::Directory) => {
+                let command = definition.program_command();
+                return Some(refuse(crate::auth_plugin::directory(command)));
+            }
+            None => {}
         }
         let (Some(seal), Some(fingerprint)) = (
             PluginConsent::seal(definition),
             self.cluster(id).and_then(|slot| slot.fingerprint),
         ) else {
             return Some(refuse(
-                "Flint could not check its sign-in command before running it",
+                "Flint could not check its sign-in command before running it".to_owned(),
             ));
         };
         let (files, seal) = (self.launch_files(), Arc::new(seal));
@@ -1218,6 +1250,10 @@ impl ClusterManager {
                 self.stop_kept(id, out_of_time);
             }
             Err(_) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if kept.access.waited_out() {
+                    self.keep.grants.note_waited_out(id);
+                }
                 self.keep.feeds.remove(id);
                 self.keep
                     .retry_at

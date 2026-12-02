@@ -40,6 +40,7 @@ mod helm_view;
 mod home;
 mod icons;
 mod keep_watching;
+mod keymap;
 mod list;
 mod list_model;
 #[cfg(test)]

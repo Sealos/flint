@@ -149,6 +149,10 @@ pub enum PluginProblem {
     /// The connection's credential policy does not let it run now, so it was not started, or
     /// was ended.
     NotAllowed,
+    /// Its program's file is there, but Flint may not execute it, so it was not started.
+    NotExecutable,
+    /// Its program's path is a directory, so it was not started.
+    Directory,
 }
 
 fn plugin_problem_message(command: Option<&str>, problem: &PluginProblem) -> String {
@@ -185,6 +189,26 @@ fn plugin_problem_message(command: Option<&str>, problem: &PluginProblem) -> Str
             "authentication failed: this cluster's credential is not run in the background; \
              select the cluster to sign in"
                 .to_owned()
+        }
+        PluginProblem::NotExecutable => {
+            let file = match command {
+                Some(command) => format!("the file `{command}` of the exec auth plugin"),
+                None => "the exec auth plugin's file".to_owned(),
+            };
+            format!(
+                "authentication failed: {file} is there but is not executable; make it \
+                 executable (chmod +x) or point the kubeconfig at the right file, and retry"
+            )
+        }
+        PluginProblem::Directory => {
+            let file = match command {
+                Some(command) => format!("the command `{command}` of the exec auth plugin"),
+                None => "the exec auth plugin's command".to_owned(),
+            };
+            format!(
+                "authentication failed: {file} is a directory; point the kubeconfig at the \
+                 plugin's executable file, and retry"
+            )
         }
     }
 }

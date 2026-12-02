@@ -4,6 +4,7 @@
 use flint_core::{ConnectionState, Event, KindId, SyncState};
 use gpui_kit::accesskit::{Node, Role};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Element as _, Entity, IntoElement as _, TestAppContext};
 use serde_json::{Value, json};
 
@@ -280,4 +281,54 @@ async fn stale_nav_prefs_go_with_their_context(cx: &mut TestAppContext) {
         0,
         "the removed context's sections are forgotten"
     );
+}
+
+// covers UP-150: the scrollbar thumb, in its own column beside the rows, follows a drag with the
+// button held.
+#[gpui_kit::test]
+async fn dragging_the_scrollbar_thumb_scrolls_the_navigation(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1200.), px(200.)));
+    draw(cx, &t);
+    let bounds = cx
+        .update_window(t.window, |_, window, _| window.find("nav").bounds())
+        .unwrap();
+    let nav = nav(cx, &t);
+    let offset = |cx: &mut TestAppContext| nav.read_with(cx, |n, _| f32::from(n.scroll.offset().y));
+    let thumb = point(bounds.right() + px(8.), bounds.top() + px(24.));
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut VisualTestContext)| {
+        let mut vcx = VisualTestContext::from_window(t.window, cx);
+        f(&mut vcx);
+        drop(vcx);
+        draw(cx, &t);
+    };
+    step(cx, &|v| {
+        v.simulate_mouse_move(thumb, None, Modifiers::default())
+    });
+    step(cx, &|v| {
+        v.simulate_mouse_down(thumb, MouseButton::Left, Modifiers::default())
+    });
+    assert_eq!(offset(cx), 0., "a press alone scrolls nothing");
+    step(cx, &|v| {
+        v.simulate_mouse_move(
+            thumb + point(px(0.), px(40.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        )
+    });
+    assert!(
+        offset(cx) < -1.,
+        "the drag scrolled the list: {}",
+        offset(cx)
+    );
+}
+
+fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
 }
