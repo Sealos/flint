@@ -34,6 +34,13 @@ async fn open_settings(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWo
         .unwrap();
     t.focus_workspace(cx);
     t.press_key_of(cx, "flint::OpenSettings");
+    // The modal is drawn over the window a frame after the key; later checks start from there.
+    let window = t.window;
+    cx.wait_for(window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.has_active_dialog(cx) && window.try_find("settings-modal").is_some()
+    })
+    .await;
     t
 }
 
@@ -72,6 +79,10 @@ async fn shown_dialog(cx: &mut TestAppContext, t: &TestWorkspace) -> DialogState
 
 /// Whether the Settings modal is open, as a dialog over the window, and Settings knows it.
 fn modal_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    // Settle the queued work and draw a frame, so the dialog, the view and the frame agree.
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     let open = state(cx, t).settings.open;
     assert_eq!(open, t.has_dialog(cx), "the modal and the view agree");
     assert_eq!(open, t.find(cx, "settings-modal").is_some());
