@@ -43,5 +43,9 @@ The keys are for a US keyboard layout.
 `Ctrl-D` is the only key in this keymap that leads to a change on a cluster, and it only opens the same review and
 confirmation the row menu's Delete opens: nothing is deleted until you confirm, a protected cluster still needs its
 unlock, and a delete your access does not allow is refused with its reason. Scale, restart, cordon, drain, apply and
-the other writes have no key here; use the row menu or the command palette. The log and shell keys never ask: opening
-logs or a shell changes nothing on the cluster.
+the other writes have no key here; use the row menu or the command palette.
+
+`l` and `p` only read logs, so they never ask and work on a protected cluster. `s` is different: a shell runs code in
+the pod, and Flint treats it as a write ([ADR-0015](./adr/0015-clusters-are-protected-by-default.md)). On a protected
+cluster `s` is refused until you unlock the cluster or mark it trusted. It is also refused when your access does not
+allow it. When allowed, `s` opens the shell without a confirmation.

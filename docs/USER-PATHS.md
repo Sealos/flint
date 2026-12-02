@@ -1061,7 +1061,8 @@ Deferred until cluster sets are scheduled (#199).
   to delete a pod without the mouse.
 - The keys are off until chosen. They run the registered actions through their handlers and guards, so a write keeps its
   review and confirmation: `Ctrl-D` opens the delete confirmation and deletes nothing until I confirm. No other write
-  has a key in this keymap.
+  has a key in this keymap. `s` is a write too, because a shell runs code in the pod: a protected cluster refuses it
+  until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
 - A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
   run as commands.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
