@@ -458,7 +458,6 @@ async fn a_file_change_ends_a_members_sign_in_in_progress() {
         .handle_internal(Internal::FilesChanged(Changed {
             kubeconfig: true,
             settings: false,
-            activity: false,
             rearm: false,
             kubeconfig_rewritten: true,
         }))
@@ -582,7 +581,6 @@ async fn a_detected_edit_ends_a_running_plugin_without_calling_it_a_failure() {
         .handle_internal(Internal::FilesChanged(Changed {
             kubeconfig: true,
             settings: false,
-            activity: false,
             rearm: false,
             kubeconfig_rewritten: true,
         }))

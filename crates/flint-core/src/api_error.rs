@@ -1,5 +1,5 @@
 //! Classification of what a request to the API server ran into, shared by the request paths in
-//! the core, and how it is said in plain words (the same in the app and the MCP server).
+//! the core, and how it is said in plain words.
 //!
 //! - An API status (`ApiError`): sorted by `ApiErrorKind`; a status that explains itself is
 //!   shown as `"<reason>: <message>"` (`ApiError::explanation`), one that does not (a proxy's

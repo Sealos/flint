@@ -13,8 +13,7 @@
 #   rust      Rust sources, manifests, the lockfile, toolchain and lint config, the shared GPUI
 #             action: build, test, clippy, docs
 #   app       crates/flint-app: the app's UI lint scripts
-#   appimage  rust, or the Linux release packaging and smoke scripts: the AppImage and the
-#             static flint-mcp
+#   appimage  rust, or the Linux release packaging and smoke scripts: the AppImage
 #   macos     rust, or the release-binary automation check the macOS job runs
 #   deps      manifests, the lockfile and deny.toml: cargo-deny
 #   notices   manifests, the lockfile, deny.toml and the notices inputs: the third-party notices
@@ -54,7 +53,7 @@ all() {
 }
 
 # The paths that always get the full suite: all of flint-core except the modules named below, the
-# app and test code that calls its write and connection path, MCP, the automation channel,
+# app and test code that calls its write and connection path, the automation channel,
 # manifests and CI.
 needs_full() {
   case "$1" in
@@ -67,7 +66,6 @@ needs_full() {
     crates/flint-core/src/* | crates/flint-core/tests/* | crates/flint-core/clippy.toml)
       return 0
       ;;
-    crates/flint-mcp/*) return 0 ;;
     crates/flint-app/src/main.rs | crates/flint-app/src/ui/write_confirm* | \
       crates/flint-app/src/ui/resource_actions* | crates/flint-app/src/ui/detail_edit* | \
       crates/flint-app/src/ui/protect_tests* | crates/flint-app/src/ui/automation/* | \
@@ -75,12 +73,10 @@ needs_full() {
       crates/flint-app/src/ui/detail_access* | crates/flint-app/src/ui/detail_actions* | \
       crates/flint-app/src/ui/registry* | crates/flint-app/src/ui/row_menu* | \
       crates/flint-app/src/ui/terminal_model* | crates/flint-app/src/ui/terminal_view* | \
-      crates/flint-app/src/ui/view_state* | crates/flint-app/src/ui/workspace* | \
-      crates/flint-app/tests/mcp_subcommand.rs)
+      crates/flint-app/src/ui/view_state* | crates/flint-app/src/ui/workspace*)
       return 0
       ;;
-    crates/flint-e2e/src/mcp.rs | crates/flint-e2e/src/fake_api/server_writes* | \
-      crates/flint-e2e/src/fake_api/kubeconfig.rs | crates/flint-e2e/tests/mcp* | \
+    crates/flint-e2e/src/fake_api/server_writes* | crates/flint-e2e/src/fake_api/kubeconfig.rs | \
       crates/flint-e2e/tests/write_* | crates/flint-e2e/tests/protected_cluster.rs | \
       crates/flint-e2e/tests/kubeconfig_reload.rs | crates/flint-e2e/tests/app/m3_writes.rs | \
       crates/flint-e2e/tests/app/exec_plugins.rs | crates/flint-e2e/tests/access_checks.rs | \
@@ -103,8 +99,7 @@ needs_full() {
 
 is_packaging() {
   case "$1" in
-    packaging/linux/* | scripts/package-appimage.sh | scripts/smoke-appimage.sh | \
-      scripts/package-mcp-linux.sh | scripts/smoke-mcp-linux.sh | scripts/test-mcp-linux.sh)
+    packaging/linux/* | scripts/package-appimage.sh | scripts/smoke-appimage.sh)
       return 0
       ;;
   esac
@@ -185,8 +180,7 @@ while IFS= read -r -d '' path; do
       ;;
   esac
   case "$path" in
-    scripts/package-appimage.sh | scripts/smoke-appimage.sh | packaging/linux/* | \
-      scripts/package-mcp-linux.sh | scripts/smoke-mcp-linux.sh | scripts/test-mcp-linux.sh)
+    scripts/package-appimage.sh | scripts/smoke-appimage.sh | packaging/linux/*)
       turn_on appimage
       ;;
   esac

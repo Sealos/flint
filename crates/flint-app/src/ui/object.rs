@@ -333,7 +333,7 @@ fn secret_data(object: &Value) -> SecretData {
 }
 
 /// Hides Secret annotation values that may hold copies of the data (`kubectl apply`'s
-/// last-applied configuration, kapp, Rancher), with the MCP server's allowlist.
+/// last-applied configuration, kapp, Rancher), with the core's allowlist.
 fn mask_secret_annotations(annotations: &mut [(String, String)]) {
     for (key, value) in annotations {
         if !is_safe_secret_annotation(key) {
@@ -345,7 +345,7 @@ fn mask_secret_annotations(annotations: &mut [(String, String)]) {
 /// The YAML tab's text: the object as fetched (managedFields removed), and with managedFields
 /// put back when `managed_fields` is set. For a Secret, every `data` and `stringData` value,
 /// and every annotation value that may copy them, is replaced by [`MASK`], keys kept
-/// ([`redact::mask_secret`], as the MCP server does), so values never appear unless revealed
+/// ([`redact::mask_secret`]), so values never appear unless revealed
 /// one by one in the Overview.
 pub fn render_yaml(
     detail: &flint_core::ObjectDetail,
