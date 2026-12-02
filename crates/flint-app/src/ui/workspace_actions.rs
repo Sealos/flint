@@ -56,11 +56,11 @@ use super::super::registry::{
     SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
     SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
     SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
-    ToggleErrorsOnly, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
-    ToggleNamespace, ToggleNavSection, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
-    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
+    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleOldRevisions, TogglePause,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -704,6 +704,7 @@ impl Workspace {
             .when::<ToggleTimestamps>(view_open!(log))
             .when::<ToggleWrap>(view_open!(log))
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
+            .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
             .when::<ToggleErrorsOnly>(view_open!(log))
             .when::<ToggleLogRegex>(view_open!(log))

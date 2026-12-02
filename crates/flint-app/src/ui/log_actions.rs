@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use flint_core::{LineId, LineSelection, LogRange};
+use flint_core::{LineId, LineKey, LineSelection, LogFilter, LogOrder, LogRange};
 use gpui_kit::*;
 
 use super::super::registry::{
@@ -13,8 +13,8 @@ use super::super::registry::{
     ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
     NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
-    ToggleSources, ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly,
+    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -28,12 +28,15 @@ const SPARSE_RATIO: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) struct ShownMatchesKey {
     search: u64,
-    matches: (usize, Option<LineId>, Option<LineId>),
+    /// How many, the first, the last, and how often they changed.
+    matches: (usize, Option<LineKey>, Option<LineKey>, u64),
     filter: u64,
     /// Bumped when rows are replaced: rows with the same ends can differ in between.
     rows_generation: u64,
-    rows: (usize, Option<LineId>, Option<LineId>),
+    rows: (usize, Option<LineKey>, Option<LineKey>, u64),
     first: LineId,
+    /// The order the lines are shown in.
+    order: LogOrder,
 }
 
 impl LogView {
@@ -74,6 +77,10 @@ impl LogView {
                 }
                 // The search covers sources only while they are shown.
                 view.requery(cx);
+            })
+            .bind::<ToggleGrouped>(|view, _, _, cx| {
+                let grouped = !view.grouped;
+                view.set_grouped(grouped, cx);
             })
             .bind::<ToggleLogRegex>(|view, _, _, cx| {
                 view.regex = !view.regex;
@@ -218,31 +225,43 @@ impl LogView {
     pub(in crate::ui) fn selected_rows(&self) -> u64 {
         match self.selection {
             None => 0,
-            Some(s) if self.is_filtered() => self.rows_count_between(s.start(), s.end()) as u64,
+            Some(s) if self.is_filtered() => s
+                .first_last(&self.snapshot.lines)
+                .map_or(0, |(from, to)| self.rows_count_between(from, to) as u64),
             Some(s) => s.present_len(&self.snapshot.lines),
         }
     }
 
-    /// The matches among the rows shown in a filtered tab, oldest first. Found again only when
-    /// the search's matches or the rows changed, in one walk over both (they are sorted), so a
-    /// redraw does not go over every match. While lines only come and go (same search, filter
-    /// and rows), only the end is walked again: see [`LogView::shown_matches_from`].
-    pub(in crate::ui) fn shown_matches(&self) -> Arc<VecDeque<LineId>> {
+    /// The matches among the rows shown in a filtered tab, first shown first. Found again only
+    /// when the search's matches or the rows changed, in one walk over both (they are sorted),
+    /// so a redraw does not go over every match. While lines only come and go in arrival order
+    /// (same search, filter and rows), only the end is walked again: see
+    /// [`LogView::shown_matches_from`]. In a merged or grouped view a new line can land
+    /// anywhere, so they are found again whole.
+    pub(in crate::ui) fn shown_matches(&self) -> Arc<VecDeque<LineKey>> {
         let rows = self.filter_rows();
         let matches = self.search.matches();
+        let lines = &self.snapshot.lines;
         let key = ShownMatchesKey {
             search: self.search_generation,
             matches: (
                 matches.len(),
                 matches.front().copied(),
                 matches.back().copied(),
+                self.search.revision(),
             ),
             filter: self.filter_generation,
             rows_generation: self.rows_generation,
-            rows: rows.map_or((0, None, None), |r| {
-                (r.len(), r.front().copied(), r.back().copied())
+            rows: rows.map_or((0, None, None, 0), |r| {
+                (
+                    r.len(),
+                    r.front().copied(),
+                    r.back().copied(),
+                    self.filter.as_ref().map_or(0, LogFilter::revision),
+                )
             }),
-            first: self.snapshot.lines.first_id(),
+            first: lines.first_id(),
+            order: lines.order(),
         };
         let mut cache = self.shown_matches.borrow_mut();
         if let Some((cached, shown)) = &*cache
@@ -255,51 +274,57 @@ impl LogView {
             *cache = Some((key, shown.clone()));
             return shown;
         };
-        // Same search, filter and rows: the matches found are kept in place, less the evicted
-        // ones and the end that may change, and only that end is found again.
+        // Same search, filter and rows, lines in arrival order: the matches found are kept in
+        // place, less the evicted ones and the end that may change, and only that end is found
+        // again.
         let (mut shown, from) = match cache.take() {
             Some((old, mut shown))
                 if old.search == key.search
                     && old.filter == key.filter
-                    && old.rows_generation == key.rows_generation =>
+                    && old.rows_generation == key.rows_generation
+                    && old.order == LogOrder::Arrival
+                    && key.order == LogOrder::Arrival =>
             {
-                let from = self.shown_matches_from(&old);
+                let from = LineKey::arrival(self.shown_matches_from(&old));
                 let kept = Arc::make_mut(&mut shown);
-                let evicted = kept.partition_point(|id| *id < key.first);
+                // Eviction can also drop context rows of an evicted passing line, whose ids
+                // are not below the first line: drop what is below the first row too.
+                let front = rows.front().copied();
+                let evicted =
+                    kept.partition_point(|m| m.id() < key.first || front.is_some_and(|f| *m < f));
                 kept.drain(..evicted);
-                let end = kept.partition_point(|id| *id < from);
+                let end = kept.partition_point(|m| *m < from);
                 kept.truncate(end);
                 (shown, from)
             }
-            _ => (Arc::new(VecDeque::new()), 0),
+            _ => (Arc::new(VecDeque::new()), LineKey::arrival(0)),
         };
         let (all_rows, all_matches) = (rows, matches);
-        let rows = rows.range(rows.partition_point(|id| *id < from)..);
-        let matches = matches.range(matches.partition_point(|id| *id < from)..);
-        let lines = &self.snapshot.lines;
+        let rows = rows.range(rows.partition_point(|row| *row < from)..);
+        let matches = matches.range(matches.partition_point(|m| *m < from)..);
         let kept = Arc::make_mut(&mut shown);
         // Both are sorted. One much shorter than the other (few rows shown, or few matches):
-        // each of its ids is looked up in the other, so the work follows the shorter. Else one
+        // each of its keys is looked up in the other, so the work follows the shorter. Else one
         // walk over both.
         let (short, long) = (rows.len().min(matches.len()), rows.len().max(matches.len()));
         if short.saturating_mul(SPARSE_RATIO) < long {
             if rows.len() <= matches.len() {
                 kept.extend(
                     rows.copied()
-                        .filter(|id| all_matches.binary_search(id).is_ok() && lines.contains(*id)),
+                        .filter(|k| all_matches.binary_search(k).is_ok() && lines.contains(k.id())),
                 );
             } else {
                 kept.extend(
                     matches
                         .copied()
-                        .filter(|id| all_rows.binary_search(id).is_ok() && lines.contains(*id)),
+                        .filter(|k| all_rows.binary_search(k).is_ok() && lines.contains(k.id())),
                 );
             }
         } else {
             let mut rows = rows.peekable();
-            kept.extend(matches.copied().filter(|id| {
-                while rows.next_if(|row| **row < *id).is_some() {}
-                rows.peek().is_some_and(|row| **row == *id) && lines.contains(*id)
+            kept.extend(matches.copied().filter(|k| {
+                while rows.next_if(|row| **row < *k).is_some() {}
+                rows.peek().is_some_and(|row| **row == *k) && lines.contains(k.id())
             }));
         }
         *cache = Some((key, shown.clone()));
@@ -307,13 +332,16 @@ impl LogView {
     }
 
     /// From which line [`LogView::shown_matches`] found from `old` can change while only lines
-    /// come and go: line ids only grow, a new match comes after the last one scanned, and a new
-    /// row at most `context` lines before the last row (the context before a new match). Before
-    /// that, only evicted lines drop out.
+    /// come and go in arrival order: line ids only grow, a new match comes after the last one
+    /// scanned, and a new row at most `context` lines before the last row (the context before a
+    /// new match). Before that, only evicted lines drop out.
     fn shown_matches_from(&self, old: &ShownMatchesKey) -> LineId {
         let context = self.filter.as_ref().map_or(0, |f| f.spec().context) as LineId;
-        let rows = old.rows.2.map_or(0, |back| back.saturating_sub(context));
-        let matches = old.matches.2.map_or(0, |back| back + 1);
+        let rows = old
+            .rows
+            .2
+            .map_or(0, |back| back.id().saturating_sub(context));
+        let matches = old.matches.2.map_or(0, |back| back.id() + 1);
         rows.min(matches)
     }
 
@@ -347,12 +375,21 @@ impl LogView {
     /// matches found so far: lines not scanned yet come after it, so nothing is scanned.
     pub(in crate::ui) fn current_match_index(&self) -> Option<usize> {
         let id = self.current_match?;
+        let key = self.snapshot.lines.key(id)?;
         if self.is_filtered() {
-            return self.shown_matches().binary_search(&id).ok();
+            return self.shown_matches().binary_search(&key).ok();
         }
         let matches = self.search.matches();
-        let evicted = matches.partition_point(|m| *m < self.snapshot.lines.first_id());
-        matches.binary_search(&id).ok().map(|ix| ix - evicted)
+        let first = self.snapshot.lines.first_id();
+        let at = matches.binary_search(&key).ok()?;
+        // Matches of evicted lines lead the list until the next scan drops them: in a display
+        // order, they are anywhere.
+        let evicted = if self.snapshot.lines.order() == LogOrder::Arrival {
+            matches.partition_point(|m| m.id() < first)
+        } else {
+            matches.iter().take(at).filter(|m| m.id() < first).count()
+        };
+        Some(at - evicted)
     }
 
     /// [`SetLogContext`] takes 0 to [`flint_core::logs::MAX_CONTEXT`] lines.
@@ -505,11 +542,12 @@ impl LogView {
     /// The next (or previous) match after `from` that is shown, wrapping around: in a tab
     /// filtered to errors, matches that are not errors are skipped.
     fn shown_match(&self, from: Option<LineId>, forward: bool) -> Option<LineId> {
+        let lines = &self.snapshot.lines;
         let step = |at: Option<LineId>| {
             if forward {
-                self.search.next_after(at)
+                self.search.next_after(lines, at)
             } else {
-                self.search.prev_before(at)
+                self.search.prev_before(lines, at)
             }
         };
         if !self.is_filtered() {
@@ -526,16 +564,17 @@ impl LogView {
         }
         // Filtered: the next match among the rows shown, wrapping around.
         let shown = self.shown_matches();
+        let from = from.and_then(|at| lines.key(at));
         let next = match (from, forward) {
-            (Some(at), true) => shown.get(shown.partition_point(|id| *id <= at)),
+            (Some(at), true) => shown.get(shown.partition_point(|m| *m <= at)),
             (Some(at), false) => shown
-                .partition_point(|id| *id < at)
+                .partition_point(|m| *m < at)
                 .checked_sub(1)
                 .and_then(|ix| shown.get(ix)),
             (None, _) => None,
         };
         next.or(if forward { shown.front() } else { shown.back() })
-            .copied()
+            .map(|key| key.id())
     }
 
     fn go_to_match(&mut self, id: Option<LineId>, cx: &mut Context<Self>) {
@@ -614,7 +653,10 @@ impl LogView {
         // A filtered tab copies the selected rows it shows, not the lines it hides between.
         let rows = self
             .is_filtered()
-            .then(|| self.rows_between(selection.start(), selection.end()));
+            .then(|| match selection.first_last(&lines) {
+                Some((from, to)) => self.rows_between(from, to),
+                None => Vec::new(),
+            });
         let count = rows
             .as_ref()
             .map_or_else(|| selection.present_len(&lines), |r| r.len() as u64);

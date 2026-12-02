@@ -382,6 +382,8 @@ actions!(
         ToggleWrap,
         /// Show or hide a workload line's pod and container.
         ToggleSources,
+        /// Show a workload's lines merged into one timeline, or grouped by pod.
+        ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
         /// Show only warnings and errors, or every line.
@@ -3958,6 +3960,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["p"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleGrouped>(
+            "Toggle Group by Pod",
+            "Show a workload's lines grouped by pod, or merged into one timeline by timestamp, \
+             without reloading.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["g"], Some(LOG_PLAIN)),
         Spec::unit::<ToggleWrap>("Toggle Line Wrap", "Wrap long lines, or cut them at the edge.")
             .of(C::Logs, S::Logs)
             .keys(&["w"], Some(LOG_PLAIN)),

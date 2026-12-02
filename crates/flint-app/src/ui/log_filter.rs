@@ -8,7 +8,7 @@
 // module-tests: log_tests.rs
 
 use flint_core::logs::{GUARD_SCAN_BYTES, GUARD_SCAN_LINES, LogLines, MAX_CONTEXT, ScanCancel};
-use flint_core::{FilterSpec, LineId, LogFilter, SearchQuery};
+use flint_core::{FilterSpec, LineId, LineKey, LogFilter, RowEdit, SearchQuery, diff_rows};
 use gpui_kit::*;
 
 use super::LogView;
@@ -122,7 +122,7 @@ impl LogView {
     }
 
     /// The rows the filter shows, while one is on and has scanned.
-    pub(super) fn filter_rows(&self) -> Option<&std::collections::VecDeque<LineId>> {
+    pub(super) fn filter_rows(&self) -> Option<&std::collections::VecDeque<LineKey>> {
         self.filter.as_ref().map(LogFilter::rows)
     }
 
@@ -141,7 +141,7 @@ impl LogView {
             Some(filter) => filter
                 .rows()
                 .get(ix)
-                .copied()
+                .map(|key| key.id())
                 .filter(|id| self.snapshot.lines.contains(*id)),
         }
     }
@@ -149,12 +149,9 @@ impl LogView {
     /// The item line `id` is drawn as, if it is shown.
     pub(super) fn row_index(&self, id: LineId) -> Option<usize> {
         let lines = &self.snapshot.lines;
-        if !lines.contains(id) {
-            return None;
-        }
         match &self.filter {
-            None => Some((id - lines.first_id()) as usize),
-            Some(filter) => filter.index_of(id),
+            None => lines.index_of(id),
+            Some(filter) => filter.index_of(lines, id),
         }
     }
 
@@ -175,7 +172,12 @@ impl LogView {
         let at = match (&self.filter, self.row_index(id)) {
             (_, Some(ix)) => ix as i64,
             (Some(filter), None) => {
-                let after = filter.rows().partition_point(|r| *r < id) as i64;
+                // Where the line would be among the rows; a line gone from the buffer, before
+                // them all.
+                let after = match self.snapshot.lines.key(id) {
+                    Some(key) => filter.rows().partition_point(|r| *r < key) as i64,
+                    None => 0,
+                };
                 if delta < 0 { after } else { after - 1 }
             }
             (None, None) => return None,
@@ -201,11 +203,18 @@ impl LogView {
             if self.filter.is_some() {
                 let anchor = self.scroll_anchor();
                 self.filter = None;
+                let switched = std::mem::take(&mut self.order_pending);
+                if switched {
+                    self.switch_order();
+                }
                 // Only a filtered tab uses it.
                 *self.shown_matches.borrow_mut() = None;
                 self.rows_generation += 1;
                 self.list.reset(self.snapshot.lines.len());
                 self.scroll_back_to(anchor);
+                if switched {
+                    self.requery(cx);
+                }
             }
             cx.notify();
             return;
@@ -219,7 +228,17 @@ impl LogView {
             if let Some(delay) = delay {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok(lines) = this.read_with(cx, |view, _| view.snapshot.lines.clone()) else {
+            let Ok(lines) = this.read_with(cx, |view, _| {
+                // Scanned in the order the tab is set to, which the snapshot is still not in
+                // when the order just changed.
+                let order = view.log_order();
+                let lines = view.snapshot.lines.clone();
+                if lines.is_ordered_as(order) {
+                    lines
+                } else {
+                    lines.ordered(order)
+                }
+            }) else {
                 return;
             };
             let filter = core.filter_logs(filter, lines).await;
@@ -229,10 +248,18 @@ impl LogView {
                 }
                 view.filter_scan.finished();
                 let anchor = view.scroll_anchor();
+                let switched = std::mem::take(&mut view.order_pending);
+                if switched {
+                    view.switch_order();
+                }
                 let rows = view.install_filter(filter);
                 view.list.reset(rows);
                 view.scroll_back_to(anchor);
                 view.filtering = false;
+                if switched {
+                    // May start another filter, for the search found again.
+                    view.requery(cx);
+                }
                 // Lines that came while it scanned are caught up with when the tab is drawn.
                 cx.notify();
             });
@@ -252,6 +279,10 @@ impl LogView {
         self._filter = Task::ready(());
         let spec = self.filter_spec();
         self.filter = spec.is_active().then(|| LogFilter::new(spec));
+        if self.order_pending {
+            // The lines start over, so there are no rows of the old order left to wait for.
+            self.switch_order();
+        }
         *self.shown_matches.borrow_mut() = None;
         self.rows_generation += 1;
     }
@@ -274,12 +305,12 @@ impl LogView {
             None => pending <= super::CATCH_UP_ON_UI,
         };
         if fits {
-            // What the list holds now, before the update changes it.
-            let shown = self.shown_rows();
+            let was_empty = self.row_count() == 0;
+            let anchor = self.scroll_anchor();
             if let Some(filter) = &mut self.filter {
                 filter.update(&self.snapshot.lines);
             }
-            self.splice_rows(shown);
+            self.apply_row_edits(was_empty, anchor);
             return;
         }
         // A new filter on its way replaces this one, caught up or not.
@@ -301,9 +332,12 @@ impl LogView {
                 }
                 view.filter_scan.finished();
                 view.catching_up = false;
-                let shown = view.shown_rows();
+                let was_empty = view.row_count() == 0;
+                let before = view.row_keys();
+                let anchor = view.scroll_anchor();
                 view.install_filter(caught_up);
-                view.splice_rows(shown);
+                let edits = diff_rows(&before, &view.row_keys(), 0);
+                view.take_list_through(edits, was_empty, anchor);
                 cx.notify();
             });
         });
@@ -315,49 +349,76 @@ impl LogView {
     /// many rows it has; the caller updates the list.
     pub(super) fn install_filter(&mut self, mut filter: LogFilter) -> usize {
         filter.evict(self.snapshot.lines.first_id());
+        // The list is taken to these rows by the caller, not by the steps the scan took.
+        filter.take_edits();
         let rows = filter.rows().len();
         self.filter = Some(filter);
         self.rows_generation += 1;
         rows
     }
 
-    /// What the list holds now: how many rows, and the last row's id.
-    fn shown_rows(&self) -> (usize, Option<LineId>) {
+    /// The keys of the rows shown, for the steps from them to other rows.
+    fn row_keys(&self) -> Vec<LineKey> {
         self.filter
             .as_ref()
-            .map_or((self.list.item_count(), None), |f| {
-                (f.rows().len(), f.rows().back().copied())
-            })
+            .map_or_else(Vec::new, |f| f.rows().iter().copied().collect())
     }
 
-    /// Splices the list from `shown` (as [`LogView::shown_rows`] said before the filter's rows
-    /// changed) to the filter's rows now: rows evicted at the top, new rows at the bottom, so
-    /// the scroll position and the rows' measured heights stay with their lines.
-    fn splice_rows(&mut self, (old_len, old_back): (usize, Option<LineId>)) {
-        let Some(filter) = &self.filter else {
-            return;
-        };
-        let rows = filter.rows();
-        let appended = match old_back {
-            Some(back) => rows.len() - rows.partition_point(|id| *id <= back),
-            None => rows.len().saturating_sub(old_len),
-        };
-        let evicted = old_len.saturating_sub(rows.len() - appended);
-        let was_empty = old_len == evicted;
-        if evicted > 0 {
-            self.list.splice(0..evicted, 0);
-            // The new first row may gain a day separator.
-            if self.timestamps && self.list.item_count() > 0 {
-                self.list.remeasure_items(0..1);
+    /// Takes the list through the steps the filter's rows took: rows leave and arrive where
+    /// they are, so the scroll position and the rows' measured heights stay with their lines.
+    pub(super) fn apply_edits(&mut self, edits: &[RowEdit]) {
+        for edit in edits {
+            match *edit {
+                RowEdit::Remove { at, count } => {
+                    self.list.splice(at..at + count, 0);
+                    // The row now after the gap may gain a day separator.
+                    self.remeasure_day_separator(at);
+                }
+                RowEdit::Insert { at, count } => {
+                    self.list.splice(at..at, count);
+                    self.remeasure_day_separator(at + count);
+                }
             }
         }
-        if appended > 0 {
+    }
+
+    /// Row `ix` shows a day separator when its day is not the one before it, so it is measured
+    /// again when the row before it changes.
+    fn remeasure_day_separator(&mut self, ix: usize) {
+        if self.timestamps && ix < self.list.item_count() {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// After the filter's rows took steps ([`LogFilter::take_edits`]) and the list followed:
+    /// the first rows after a filter showed none go back to the place it held, unless the list
+    /// follows the tail.
+    fn apply_row_edits(&mut self, was_empty: bool, anchor: Option<LineId>) {
+        let edits = self
+            .filter
+            .as_mut()
+            .map_or_else(Vec::new, LogFilter::take_edits);
+        self.take_list_through(edits, was_empty, anchor);
+    }
+
+    /// Takes the list through `edits`, or starts it over on the rows when they are too many
+    /// steps for one frame, keeping the reader at `anchor` (the line at the top before the
+    /// rows changed).
+    fn take_list_through(&mut self, edits: Vec<RowEdit>, was_empty: bool, anchor: Option<LineId>) {
+        if crate::ui::log_model::too_many_edits(&edits) {
+            let rows = self.row_count();
+            self.list.reset(rows);
+            self.scroll_back_to(anchor);
+            return;
+        }
+        self.apply_edits(&edits);
+        self.after_row_edits(was_empty);
+    }
+
+    fn after_row_edits(&mut self, was_empty: bool) {
+        if was_empty && self.row_count() > 0 {
             let held = self.held_anchor.take();
-            let end = self.list.item_count();
-            self.list.splice(end..end, appended);
-            // The first rows after a filter showed none go back to the place it held, unless
-            // the list follows the tail.
-            if was_empty && !self.list.is_following_tail() {
+            if !self.list.is_following_tail() {
                 self.scroll_back_to(held);
             }
         }
@@ -415,7 +476,7 @@ impl LogView {
 
     /// The line at the top of the list, unless it follows the tail: where the list goes back
     /// to when its rows are replaced ([`LogView::scroll_back_to`]).
-    fn scroll_anchor(&self) -> Option<LineId> {
+    pub(super) fn scroll_anchor(&self) -> Option<LineId> {
         // A filter that showed nothing kept the place from before it.
         if self.row_count() == 0 {
             return self.held_anchor;
@@ -429,7 +490,7 @@ impl LogView {
     /// Scrolls the list, its rows just replaced, back to `anchor`, or the first row after it
     /// (the last row when none is), so changing a filter keeps the reader's place. With no rows,
     /// the place is held for the next rows.
-    fn scroll_back_to(&mut self, anchor: Option<LineId>) {
+    pub(super) fn scroll_back_to(&mut self, anchor: Option<LineId>) {
         self.held_anchor = None;
         let Some(id) = anchor else {
             return;
@@ -439,9 +500,13 @@ impl LogView {
             self.held_anchor = Some(id);
             return;
         }
-        let ix = match self.filter_rows() {
-            Some(rows) => rows.partition_point(|row| *row < id),
-            None => id.saturating_sub(self.snapshot.lines.first_id()) as usize,
+        let lines = &self.snapshot.lines;
+        // A line gone from the buffer stands before every row; one not read yet, after them.
+        let ix = match (lines.key(id), self.filter_rows()) {
+            (Some(key), Some(rows)) => rows.partition_point(|row| *row < key),
+            (Some(key), None) => lines.position(key),
+            (None, _) if id < lines.first_id() => 0,
+            (None, _) => count,
         };
         self.list.scroll_to(ListOffset {
             item_ix: ix.min(count - 1),
@@ -449,31 +514,35 @@ impl LogView {
         });
     }
 
-    /// How many rows are shown between `from` and `to` (line ids, inclusive), without listing
-    /// them.
+    /// The key standing for line `id`, present or not: of a line gone from the buffer, the key it
+    /// would have in arrival order.
+    fn bound_key(&self, id: LineId) -> LineKey {
+        self.snapshot
+            .lines
+            .key(id)
+            .unwrap_or_else(|| LineKey::arrival(id))
+    }
+
+    /// How many rows are shown from line `from` to line `to` (inclusive, `from` shown first),
+    /// without listing them.
     pub(super) fn rows_count_between(&self, from: LineId, to: LineId) -> usize {
-        let (from, to) = (
-            from.min(to),
-            from.max(to)
-                .min(self.snapshot.lines.end_id().saturating_sub(1)),
-        );
-        let from = from.max(self.snapshot.lines.first_id());
+        let (from, to) = (self.bound_key(from), self.bound_key(to));
         self.filter_rows().map_or(0, |rows| {
-            let start = rows.partition_point(|id| *id < from);
-            let end = rows.partition_point(|id| *id <= to);
+            let start = rows.partition_point(|key| *key < from);
+            let end = rows.partition_point(|key| *key <= to);
             end.saturating_sub(start)
         })
     }
 
-    /// The rows shown between `from` and `to` (line ids, inclusive): what a copy or save of a
-    /// selection writes in a filtered tab.
+    /// The rows shown from line `from` to line `to` (inclusive, `from` shown first): what a copy
+    /// or save of a selection writes in a filtered tab.
     pub(super) fn rows_between(&self, from: LineId, to: LineId) -> Vec<LineId> {
-        let (from, to) = (from.min(to), from.max(to));
+        let (from, to) = (self.bound_key(from), self.bound_key(to));
         self.filter_rows().map_or_else(Vec::new, |rows| {
-            let start = rows.partition_point(|id| *id < from);
-            let end = rows.partition_point(|id| *id <= to);
+            let start = rows.partition_point(|key| *key < from);
+            let end = rows.partition_point(|key| *key <= to);
             rows.range(start..end)
-                .copied()
+                .map(|key| key.id())
                 .filter(|id| self.snapshot.lines.contains(*id))
                 .collect()
         })

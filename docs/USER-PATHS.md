@@ -395,7 +395,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   pane, or Cmd-L), or for a label selector (Open Logs by Label Selector in the palette, which asks for the namespace
   and then the selector).
 - **Then** one tab, titled `Deployment/web` for a workload or `-l app=web` for a selector, shows the lines of every
-  matching pod and container merged in arrival order. If a container was named, the title adds it as ` · app`.
+  matching pod and container, merged into one timeline by timestamp (the default) or grouped by pod (Grouped, key G, or
+  Group by Pod in the view menu), switched at once without reopening. Merged follows the newest line; Grouped follows
+  the end of the view; a line that lands above what I am reading does not move it. If a container was named, the title adds it as ` · app`.
   Each line is prefixed with the part of the pod's name that tells it from the others, and its container when it
   has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without

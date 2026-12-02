@@ -83,10 +83,10 @@ pub use handle::{
     Subscription, WatchTiming,
 };
 pub use logs::{
-    FilterSpec, Freshness, LineFormat, LineId, LineSelection, LineSource, LogFilter, LogLine,
-    LogLines, LogOptions, LogRange, LogSearch, LogSince, LogSnapshot, LogState, LogSubject,
-    LogTarget, PodSet, PodSetStatus, SearchQuery, Severity, StreamStatus, WorkloadKind,
-    WorkloadPod, WorkloadTarget,
+    FilterSpec, Freshness, LineFormat, LineId, LineKey, LineSelection, LineSource, LogFilter,
+    LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince, LogSnapshot, LogState,
+    LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery, Severity, StreamStatus,
+    WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
