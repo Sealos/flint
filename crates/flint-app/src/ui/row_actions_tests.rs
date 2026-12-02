@@ -2160,10 +2160,11 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
     cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
     draw(cx, &t);
     assert_eq!(pods.waiting(), [Freshness::Cached], "listed again, once");
-    // It changes again while that list runs: the list is out of date once it arrives.
+    // It changes again while that list runs: the next relist uses twice the initial delay.
     change_web(cx, &t, "4").await;
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));
-    cx.executor().advance_clock(crate::ui::detail::RELIST_DELAY);
+    cx.executor()
+        .advance_clock(crate::ui::detail::RELIST_DELAY * 2);
     draw(cx, &t);
     assert_eq!(pods.waiting(), [Freshness::Cached]);
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));

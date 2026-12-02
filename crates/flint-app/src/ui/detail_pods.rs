@@ -7,6 +7,10 @@
 //! - once more when Shell is asked for, as a quorum read ([`Freshness::Current`]), and the
 //!   shell opens in a pod of that list, never in one listed before.
 //!
+//! Automatic relists after workload changes or retries of failed lists back off from
+//! [`RELIST_DELAY`] to [`RELIST_MAX_DELAY`]. A new selection or a successful list that ran
+//! without a workload change starts the schedule over.
+//!
 //! One list runs at a time: asking while one runs joins it, and a current list asked for while
 //! a cached one runs starts when that one ends. Dropping the view drops the request, which
 //! aborts it in the core.
@@ -35,9 +39,37 @@ pub(in crate::ui) enum Pods {
     Failed(String),
 }
 
-/// How soon after the workload changed its pods are listed again, at most once in this time
-/// however often it changes (a rollout updates it many times a second).
+/// The initial delay before an automatic pod relist.
 pub(in crate::ui) const RELIST_DELAY: Duration = Duration::from_secs(2);
+
+/// The longest delay before an automatic pod relist.
+const RELIST_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// Tracks the delay for the next automatic pod relist.
+pub(super) struct RelistBackoff {
+    delay: Duration,
+}
+
+impl Default for RelistBackoff {
+    fn default() -> Self {
+        Self {
+            delay: RELIST_DELAY,
+        }
+    }
+}
+
+impl RelistBackoff {
+    /// Returns the delay for a relist and doubles the delay for the one after it, up to the cap.
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.delay;
+        self.delay = (delay * 2).min(RELIST_MAX_DELAY);
+        delay
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// The pod list running.
 pub(super) struct Listing {
@@ -80,8 +112,7 @@ impl DetailView {
         });
     }
 
-    /// The workload changed: the pods listed (or the failed list) are stale, and are listed
-    /// again soon.
+    /// Records a workload change and schedules a relist if a list is already shown.
     pub(super) fn pods_changed(&mut self, cx: &mut Context<Self>) {
         self.pods_generation += 1;
         if !matches!(self.pods, Pods::NotListed) {
@@ -98,12 +129,14 @@ impl DetailView {
         }
     }
 
-    /// Lists the stale pods once [`RELIST_DELAY`] has passed, unless that is already due.
+    /// Schedules a relist after the next backoff delay. Changes share any pending relist.
     fn relist_soon(&mut self, cx: &mut Context<Self>) {
         if self._relist.is_some() {
             return;
         }
-        let timer = cx.background_executor().timer(RELIST_DELAY);
+        let timer = cx
+            .background_executor()
+            .timer(self.relist_backoff.next_delay());
         self._relist = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |view, cx| {
@@ -185,14 +218,17 @@ impl DetailView {
             Ok(pods) => Pods::Listed(pods.into()),
             Err(error) => Pods::Failed(error),
         };
-        // One that ran while the workload changed is out of date: listed again soon. A failed
-        // one is stale too, so Shell still runs (listing them itself), but is retried only on
-        // the next change, menu or Shell, not on a timer, which a lasting error (RBAC) would
-        // turn into polling.
+        // A list that ran across a workload change needs another relist. On failure alone,
+        // wait for a change, republish, menu or Shell to retry, so lasting errors do not poll.
+        // Shell can still run when the list is stale, since it fetches its own list.
         let changed = started != Some(self.pods_generation);
         self.pods_stale = changed || matches!(self.pods, Pods::Failed(_));
         if changed {
             self.relist_soon(cx);
+        } else if !self.pods_stale {
+            // A menu or Shell may have refreshed the list before the timer fired.
+            self.relist_backoff.reset();
+            self._relist = None;
         }
         if freshness == Freshness::Current {
             self.run_pending_listed(cx);
@@ -201,5 +237,37 @@ impl DetailView {
             self.list_pods(Freshness::Current, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RELIST_DELAY, RELIST_MAX_DELAY, RelistBackoff};
+
+    #[test]
+    fn relist_delay_doubles_up_to_the_cap() {
+        let mut backoff = RelistBackoff::default();
+        for delay in [
+            RELIST_DELAY,
+            RELIST_DELAY * 2,
+            RELIST_DELAY * 4,
+            RELIST_DELAY * 8,
+            RELIST_MAX_DELAY,
+            RELIST_MAX_DELAY,
+        ] {
+            assert_eq!(backoff.next_delay(), delay);
+        }
+    }
+
+    #[test]
+    fn reset_restarts_the_relist_schedule() {
+        let mut backoff = RelistBackoff::default();
+        assert_eq!(backoff.next_delay(), RELIST_DELAY);
+        assert_eq!(backoff.next_delay(), RELIST_DELAY * 2);
+
+        backoff.reset();
+
+        assert_eq!(backoff.next_delay(), RELIST_DELAY);
+        assert_eq!(backoff.next_delay(), RELIST_DELAY * 2);
     }
 }
