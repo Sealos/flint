@@ -367,6 +367,10 @@ impl LogView {
     /// Takes the list through the steps the filter's rows took: rows leave and arrive where
     /// they are, so the scroll position and the rows' measured heights stay with their lines.
     pub(super) fn apply_edits(&mut self, edits: &[RowEdit]) {
+        #[cfg(test)]
+        {
+            self.list_steps += edits.len();
+        }
         for edit in edits {
             match *edit {
                 RowEdit::Remove { at, count } => {
