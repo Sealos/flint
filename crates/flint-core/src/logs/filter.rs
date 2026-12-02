@@ -10,9 +10,11 @@
 //! the first scan of a full buffer runs off the UI thread ([`crate::CoreHandle::filter_logs`]).
 //!
 //! A new line can land in the middle of the order (a late line of a merged timeline, any line of
-//! a grouped view), so the rows are found again from the first position a new line can change,
-//! and the steps that turn the old rows into the new ([`RowEdit`]) are kept for a front end that
-//! shows them as a list ([`LogFilter::take_edits`]).
+//! a grouped view), and an evicted line can leave a gap there, so the rows are found again only
+//! around the positions a new or evicted line can change (`context` rows either side), and the
+//! steps that turn the old rows into the new ([`RowEdit`]) are kept for a front end that shows
+//! them as a list ([`LogFilter::take_edits`]). Keeping up with a full buffer costs the rows near
+//! the lines that came and went, not every row (#996).
 
 use std::collections::VecDeque;
 
@@ -59,15 +61,23 @@ pub struct LogFilter {
     scanned_to: LineId,
     /// Lines below this id were dropped from the rows.
     evicted_to: LineId,
-    /// A passing line was evicted: the context it brought is found again.
-    stale: bool,
+    /// Rows evicted since the last update whose neighbours may change: the windows around where
+    /// they stood are found again. Empty without context.
+    gaps: Vec<LineKey>,
     /// The steps the rows took since a front end last took them.
     edits: Vec<RowEdit>,
     /// Counts the changes to `rows`.
     revision: u64,
     /// Ends the next scan early; each scan replaces it (see [`ScanCancel`]).
     cancel: ScanCancel,
+    /// Rows and passing lines the rebuilds looked at, for tests that bound the work.
+    #[cfg(test)]
+    touched: usize,
 }
+
+/// Most new lines an update finds the rows around one by one; past it, the rows from the first
+/// position a new line takes to the end are found again in one pass.
+const NEW_WINDOWS: usize = 1024;
 
 impl LogFilter {
     pub fn new(mut spec: FilterSpec) -> Self {
@@ -110,6 +120,7 @@ impl LogFilter {
         let mut reached = lines.end_id();
         let cancel = std::mem::take(&mut self.cancel);
         let mut passing = Vec::new();
+        let mut arrived = Vec::new();
         let mut lowest: Option<LineKey> = None;
         for (id, line) in lines.range(from, lines.end_id()) {
             if cancel.claim() {
@@ -118,19 +129,51 @@ impl LogFilter {
             }
             let key = lines.key_of(id, line);
             lowest = Some(lowest.map_or(key, |low| low.min(key)));
+            if arrived.len() <= NEW_WINDOWS {
+                arrived.push(key);
+            }
             if self.passes(line) {
                 passing.push(key);
             }
         }
         self.scanned_to = self.scanned_to.max(reached);
-        let from_pos = match (self.stale, lowest) {
-            (true, _) => 0,
-            (false, Some(low)) => lines.position(low).saturating_sub(self.spec.context),
-            (false, None) => return,
-        };
         merge_keys(&mut self.passed, &mut passing);
-        self.stale = false;
-        self.rebuild(lines, from_pos);
+        let context = self.spec.context;
+        // The rows that can change: `context` either side of where an evicted row stood, and of
+        // each new line (which brings its window if it passes, and moves its neighbours apart
+        // if it does not).
+        let mut spans: Vec<(usize, usize)> = self
+            .gaps
+            .drain(..)
+            .map(|key| {
+                let at = lines.position(key);
+                (at.saturating_sub(context), at + context)
+            })
+            .collect();
+        match lowest {
+            Some(low) if arrived.len() > NEW_WINDOWS => {
+                spans.push((lines.position(low).saturating_sub(context), lines.len()));
+            }
+            _ => spans.extend(arrived.iter().map(|key| {
+                let at = lines.position(*key);
+                (at.saturating_sub(context), at + context + 1)
+            })),
+        }
+        spans.sort_unstable();
+        let mut joined: Option<(usize, usize)> = None;
+        for (lo, hi) in spans {
+            match &mut joined {
+                Some((_, end)) if lo <= *end => *end = (*end).max(hi),
+                _ => {
+                    if let Some((lo, hi)) = joined.replace((lo, hi)) {
+                        self.rebuild(lines, lo, hi);
+                    }
+                }
+            }
+        }
+        if let Some((lo, hi)) = joined {
+            self.rebuild(lines, lo, hi);
+        }
     }
 
     /// Starts over, with nothing scanned, for lines in `order`.
@@ -146,65 +189,81 @@ impl LogFilter {
         self.rows.clear();
         self.scanned_to = 0;
         self.evicted_to = 0;
-        self.stale = false;
+        self.gaps.clear();
         self.order = order;
     }
 
-    /// Finds the rows from position `from_pos` on again, and keeps the steps from the old rows
-    /// to the new. A row before it depends on lines before it only.
-    fn rebuild(&mut self, lines: &LogLines, from_pos: usize) {
+    /// Finds the rows at positions `lo..hi` again, and keeps the steps from the old rows to the
+    /// new. The rows outside it are left as they are: a row depends on the lines `context`
+    /// positions either side of it only.
+    fn rebuild(&mut self, lines: &LogLines, lo: usize, hi: usize) {
         let context = self.spec.context;
         let len = lines.len();
-        let from_pos = from_pos.min(len);
+        let hi = hi.min(len);
+        let lo = lo.min(hi);
         let key_at = |pos: usize| lines.keys(pos, pos + 1).next();
-        let cut_key = key_at(from_pos);
-        let cut = cut_key.map_or(self.rows.len(), |key| {
-            self.rows.partition_point(|row| *row < key)
-        });
-        let old: Vec<LineKey> = self.rows.range(cut..).copied().collect();
+        let row_at = |rows: &VecDeque<LineKey>, key: Option<LineKey>| {
+            key.map_or(rows.len(), |key| rows.partition_point(|row| *row < key))
+        };
+        let (lo_key, hi_key) = (key_at(lo), key_at(hi));
+        let cut = row_at(&self.rows, lo_key);
+        let cut_end = row_at(&self.rows, hi_key).max(cut);
         let mut new: Vec<LineKey> = Vec::new();
+        let first_pass = |passed: &VecDeque<LineKey>, key: Option<LineKey>| {
+            key.map_or(passed.len(), |key| {
+                passed.partition_point(|pass| *pass < key)
+            })
+        };
+        let mut visited = 0;
         if context == 0 {
-            let start = cut_key.map_or(self.passed.len(), |key| {
-                self.passed.partition_point(|pass| *pass < key)
-            });
-            new.extend(self.passed.range(start..).copied());
+            let start = first_pass(&self.passed, lo_key);
+            let end = first_pass(&self.passed, hi_key).max(start);
+            new.extend(self.passed.range(start..end).copied());
         } else {
-            // Passing lines up to `context` before the cut bring rows after it.
-            let first_pass = key_at(from_pos.saturating_sub(context))
-                .map_or(self.passed.len(), |key| {
-                    self.passed.partition_point(|pass| *pass < key)
-                });
+            // Passing lines up to `context` either side of the span bring rows inside it.
+            let start = first_pass(&self.passed, key_at(lo.saturating_sub(context)));
             // The windows around the passing lines, joined where they touch.
             let mut window: Option<(usize, usize)> = None;
-            let mut next = from_pos;
-            for pass in self.passed.range(first_pass..) {
+            let mut next = lo;
+            for pass in self.passed.range(start..) {
                 let at = lines.position(*pass);
-                let lo = at.saturating_sub(context).max(next);
-                let hi = (at + context + 1).min(len);
-                if lo >= hi {
+                if at >= hi + context {
+                    break;
+                }
+                visited += 1;
+                let from = at.saturating_sub(context).max(next);
+                let to = (at + context + 1).min(hi);
+                if from >= to {
                     continue;
                 }
                 match &mut window {
-                    Some((_, end)) if lo <= *end => *end = hi,
+                    Some((_, end)) if from <= *end => *end = to,
                     _ => {
-                        if let Some((from, to)) = window.replace((lo, hi)) {
+                        if let Some((from, to)) = window.replace((from, to)) {
                             new.extend(lines.keys(from, to));
                         }
                     }
                 }
-                next = hi;
+                next = to;
             }
             if let Some((from, to)) = window {
                 new.extend(lines.keys(from, to));
             }
         }
-        let steps = diff_rows(&old, &new, cut);
-        if !steps.is_empty() {
-            self.revision += 1;
+        #[cfg(test)]
+        {
+            self.touched += visited + (cut_end - cut) + new.len();
         }
+        #[cfg(not(test))]
+        let _ = visited;
+        let old: Vec<LineKey> = self.rows.range(cut..cut_end).copied().collect();
+        let steps = diff_rows(&old, &new, cut);
+        if steps.is_empty() {
+            return;
+        }
+        self.revision += 1;
         self.edits.extend(steps);
-        self.rows.truncate(cut);
-        self.rows.extend(new);
+        splice_rows(&mut self.rows, cut..cut_end, new);
     }
 
     /// Drops the rows before `first` (evicted from the buffer) without scanning anything, and
@@ -216,10 +275,20 @@ impl LogFilter {
         self.evicted_to = first;
         let passes = self.passed.len();
         let before = self.rows.len();
+        let context = self.spec.context > 0;
         if self.order == LogOrder::Arrival {
             let drop = self.passed.partition_point(|key| key.id() < first);
             self.passed.drain(..drop);
             let drop = self.rows.partition_point(|key| key.id() < first);
+            // The context an evicted passing line brought goes with it: the rows at the front
+            // are found again. An evicted row before a passing line still present changes
+            // nothing.
+            if context
+                && self.passed.len() < passes
+                && let Some(key) = drop.checked_sub(1).and_then(|at| self.rows.get(at))
+            {
+                self.gaps.push(*key);
+            }
             if drop > 0 {
                 self.rows.drain(..drop);
                 self.edits.push(RowEdit::Remove { at: 0, count: drop });
@@ -230,6 +299,11 @@ impl LogFilter {
             let mut run = 0;
             for key in self.rows.drain(..) {
                 if key.id() < first {
+                    // In a display order the oldest line is not the first row: an evicted row
+                    // can leave a neighbour that was shown for it, or hidden because of it.
+                    if context {
+                        self.gaps.push(key);
+                    }
                     run += 1;
                     continue;
                 }
@@ -253,13 +327,6 @@ impl LogFilter {
         if self.rows.len() != before {
             self.revision += 1;
         }
-        // The context a passing line brought goes with it.
-        self.stale |= self.spec.context > 0 && self.passed.len() < passes;
-        // In a display order the oldest line is not the first row: an evicted context row can
-        // leave a neighbour that was shown for it, or hidden because of it, so the windows are
-        // found again.
-        self.stale |=
-            self.spec.context > 0 && self.order != LogOrder::Arrival && self.rows.len() < before;
         before - self.rows.len()
     }
 
@@ -296,6 +363,28 @@ impl LogFilter {
     pub fn index_of(&self, lines: &LogLines, id: LineId) -> Option<usize> {
         let key = lines.key(id)?;
         self.rows.binary_search(&key).ok()
+    }
+}
+
+/// Replaces the rows in `range` with `new`, moving the rows on the shorter side of it only.
+fn splice_rows(rows: &mut VecDeque<LineKey>, range: std::ops::Range<usize>, new: Vec<LineKey>) {
+    if range.len() == new.len() {
+        for (row, key) in rows.range_mut(range).zip(new) {
+            *row = key;
+        }
+        return;
+    }
+    let at = range.start;
+    rows.drain(range);
+    if at <= rows.len() - at {
+        let before: Vec<LineKey> = rows.drain(..at).collect();
+        for key in before.into_iter().chain(new).rev() {
+            rows.push_front(key);
+        }
+    } else {
+        let after: Vec<LineKey> = rows.drain(at..).collect();
+        rows.extend(new);
+        rows.extend(after);
     }
 }
 
@@ -528,5 +617,111 @@ mod tests {
         filter.update(&lines.view());
         assert_eq!(rows(&filter), [5, 6, 7]);
         assert_eq!(filter.pending(&lines.view()), 0);
+    }
+
+    fn sourced(pod: &str, secs: u64, text: &str) -> LogLine {
+        let mut line = LogLine::parse(
+            &format!(
+                "2026-01-01T{:02}:{:02}:{:02}Z {text}",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            ),
+            false,
+        );
+        line.source = Some(std::sync::Arc::new(crate::logs::LineSource::new(pod, "c")));
+        line
+    }
+
+    fn fresh_rows(spec: &FilterSpec, lines: &LogLines) -> Vec<LineId> {
+        let mut fresh = LogFilter::new(spec.clone());
+        fresh.update(lines);
+        rows(&fresh)
+    }
+
+    // #996: on a full buffer with context, a line in and a passing line out find the rows near
+    // them again, not every row: the work does not grow with the buffer.
+    #[test]
+    fn keeping_up_with_a_full_buffer_touches_only_the_rows_near_the_change() {
+        for order in [LogOrder::Arrival, LogOrder::Merged, LogOrder::Grouped] {
+            let limit = 20_000;
+            let mut buffer = LogBuffer::new(limit);
+            // Two pods interleaved by time; every tenth line of each passes.
+            let push = |buffer: &mut LogBuffer, n: u64| {
+                let pod = if n.is_multiple_of(2) { "a" } else { "b" };
+                let text = if n % 20 < 2 { "hit" } else { "no" };
+                buffer.push(sourced(pod, n, text));
+            };
+            for n in 0..limit as u64 {
+                push(&mut buffer, n);
+            }
+            let spec = matching("hit", 3);
+            let mut filter = LogFilter::new(spec.clone());
+            filter.update(&buffer.view().ordered(order));
+            assert!(filter.rows().len() > 10_000);
+            for n in limit as u64..limit as u64 + 40 {
+                push(&mut buffer, n);
+                let lines = buffer.view().ordered(order);
+                filter.touched = 0;
+                filter.update(&lines);
+                assert!(
+                    filter.touched < 200,
+                    "{order:?}: {} rows touched for one line in and one out",
+                    filter.touched
+                );
+                assert_eq!(
+                    rows(&filter),
+                    fresh_rows(&spec, &lines),
+                    "{order:?} after {n}"
+                );
+            }
+        }
+    }
+
+    // #996: whatever lines come and go, in whatever order, the rows kept up to date are the rows
+    // a fresh filter finds.
+    #[test]
+    fn rows_kept_up_to_date_are_the_rows_of_a_fresh_filter() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for order in [LogOrder::Arrival, LogOrder::Merged, LogOrder::Grouped] {
+            for context in [0, 1, 3] {
+                let mut buffer = LogBuffer::new(300);
+                let spec = matching("hit", context);
+                let mut filter = LogFilter::new(spec.clone());
+                let mut n = 0u64;
+                // Where a trim cut the session: later snapshots never bring those lines back.
+                let mut floor = 0;
+                for round in 0..60 {
+                    for _ in 0..next(40) {
+                        let pod = ["a", "b", "c"][next(3) as usize];
+                        // Mostly forward in time, some late lines.
+                        let secs = (n + 50).saturating_sub(next(60));
+                        let text = if next(6) == 0 { "hit" } else { "no" };
+                        buffer.push(sourced(pod, secs, text));
+                        n += 1;
+                    }
+                    let view = buffer.view().ordered(order);
+                    if round % 7 == 3 {
+                        floor = view.first_id() + next(80);
+                        // Rows of lines a trim drops go before the next update, as a snapshot
+                        // does.
+                        filter.evict(floor.min(view.end_id()));
+                    }
+                    let lines = view.trimmed(floor.max(view.first_id()));
+                    filter.update(&lines);
+                    assert_eq!(
+                        rows(&filter),
+                        fresh_rows(&spec, &lines),
+                        "{order:?}, context {context}, round {round}"
+                    );
+                }
+            }
+        }
     }
 }
