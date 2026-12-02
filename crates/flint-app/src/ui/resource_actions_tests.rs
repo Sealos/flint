@@ -107,14 +107,107 @@ async fn a_nodes_menu_follows_whether_it_is_cordoned(cx: &mut TestAppContext) {
     open_nodes(cx, &t).await;
     right_click(cx, &t, "node-1").await;
     show_fetched(cx, &t, node("node-1", false));
-    assert_eq!(menu(cx, &t), ["Cordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
     show_fetched(cx, &t, node("node-1", true));
-    assert_eq!(menu(cx, &t), ["Uncordon…", "Drain…", "Delete…"]);
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Uncordon…", "Drain…", "Delete…"]
+    );
     assert!(
         t.dispatch(cx, "workspace::CordonNode", Value::Null)
             .is_err()
     );
     assert!(t.available(cx).contains(&"workspace::UncordonNode"));
+}
+
+// covers UP-140: Protect from Disruption and Allow Disruption are offered only on a cluster that
+// serves Karpenter, on a node Karpenter manages once it has loaded, whichever applies.
+#[gpui_kit::test]
+async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+    use flint_core::karpenter_protect::{DO_NOT_DISRUPT, NODE_POOL_LABEL};
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    const ACTIONS: [&str; 2] = ["workspace::ProtectNode", "workspace::UnprotectNode"];
+    let karpenter_node = |annotations: Value| {
+        fetched(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "node-1", "uid": "uid-node-1",
+                         "labels": {NODE_POOL_LABEL: "general"}, "annotations": annotations},
+            "spec": {},
+        }))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+
+    // A cluster that does not serve Karpenter offers neither, even on a node labelled as its.
+    connect_deletable(cx, &t).await;
+    open_nodes(cx, &t).await;
+    right_click(cx, &t, "node-1").await;
+    show_fetched(cx, &t, karpenter_node(json!({})));
+    assert_eq!(
+        menu(cx, &t),
+        ["Copy Name", "", "Cordon…", "Drain…", "Delete…"]
+    );
+    assert_eq!(offered(cx), [false, false]);
+    t.press(cx, "escape");
+
+    let mut sections = standard_sections();
+    sections.push(section(
+        "karpenter.sh",
+        SectionKind::ApiGroup,
+        vec![entry(
+            "karpenter.sh",
+            "nodeclaims",
+            "NodeClaim",
+            "NodeClaims",
+            false,
+        )],
+    ));
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false, false], "nothing before the node loads");
+    show_fetched(cx, &t, node("node-1", false));
+    assert_eq!(
+        offered(cx),
+        [false, false],
+        "a node Karpenter does not manage"
+    );
+    show_fetched(cx, &t, karpenter_node(json!({})));
+    assert_eq!(offered(cx), [true, false]);
+    right_click(cx, &t, "node-1").await;
+    assert_eq!(
+        menu(cx, &t),
+        [
+            "Copy Name",
+            "",
+            "Cordon…",
+            "Drain…",
+            "Protect from Disruption…"
+        ]
+    );
+    t.press(cx, "escape");
+    show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "true"})));
+    assert_eq!(offered(cx), [false, true]);
+    show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "false"})));
+    assert_eq!(offered(cx), [true, false], "only \"true\" protects");
 }
 
 /// Answers the detail pane's pod lists with one ready pod, `web-1`.
@@ -124,6 +217,7 @@ fn list_one_pod(cx: &mut TestAppContext) {
             Box::pin(async {
                 Ok(vec![flint_core::WorkloadPod {
                     name: "web-1".to_owned(),
+                    uid: Some("uid-web-1".to_owned()),
                     ready: true,
                     containers: vec!["app".to_owned()],
                     default_container: Some("app".to_owned()),
@@ -299,6 +393,8 @@ async fn a_deletable_kind_has_a_menu_with_delete(cx: &mut TestAppContext) {
         [
             "Forward Port",
             "api could not be fetched: \"kind-alpha\" is not connected",
+            "",
+            "Copy Name",
             "",
             "Delete…"
         ]
@@ -544,6 +640,100 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
     }
 }
 
+// covers UP-135: an HPA's Hold Replicas and Resume wait for it to load; once it has, Resume is
+// offered only over a saved hold Flint reads, and neither is offered over one it can't read or
+// on an HPA a KEDA ScaledObject runs. An HPA has no Pause.
+#[gpui_kit::test]
+async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let mut sections = standard_sections();
+    sections.push(section(
+        "autoscaling",
+        SectionKind::ApiGroup,
+        vec![entry(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            "HorizontalPodAutoscalers",
+            true,
+        )],
+    ));
+    t.connect_alpha(cx, sections.clone()).await;
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    let hpas = objects(
+        KindId::new("autoscaling", "horizontalpodautoscalers"),
+        &[("demo", "web", 0)],
+        SyncState::Synced,
+        1,
+    );
+    t.open_kind(cx, "horizontalpodautoscalers.autoscaling", hpas)
+        .await;
+    right_click(cx, &t, "web").await;
+    t.press(cx, "escape");
+    const ACTIONS: [&str; 3] = [
+        "workspace::PauseAutoscaler",
+        "workspace::HoldReplicas",
+        "workspace::ResumeAutoscaler",
+    ];
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false; 3], "nothing before the HPA loads");
+    let hpa = |min: u32, max: u32, metadata: Value| {
+        let mut object = json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web"},
+            "spec": {"minReplicas": min, "maxReplicas": max},
+        });
+        for (key, value) in metadata.as_object().unwrap() {
+            object["metadata"][key] = value.clone();
+        }
+        fetched(object)
+    };
+    let held = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+    for (min, max, metadata, expected) in [
+        (2, 10, json!({}), [false, true, false]),
+        (
+            3,
+            3,
+            json!({"annotations": {"flint.dev/held-replicas": held}}),
+            [false, true, true],
+        ),
+        (
+            3,
+            3,
+            json!({"annotations": {"flint.dev/held-replicas": "{\"minReplicas\":2}"}}),
+            [false; 3],
+        ),
+        (
+            1,
+            5,
+            json!({"ownerReferences": [{"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                                        "name": "web", "uid": "uid-scaler"}]}),
+            [false; 3],
+        ),
+    ] {
+        show_fetched(cx, &t, hpa(min, max, metadata.clone()));
+        assert_eq!(offered(cx), expected, "{metadata}");
+    }
+}
+
 // covers UP-53: a drain's two options start unchecked and each says what is lost.
 #[gpui_kit::test]
 async fn the_drain_dialog_says_what_each_option_loses(cx: &mut TestAppContext) {
@@ -607,6 +797,10 @@ struct Control {
     watches: Mutex<WatchConnections>,
     /// PATCH requests received.
     patches: AtomicUsize,
+    /// DELETE requests received that were not dry runs.
+    deletes: AtomicUsize,
+    /// GET requests for `web`: the detail pane's fetches and every review's read.
+    web_reads: AtomicUsize,
     /// The status of the next PATCH and DELETE requests; 200 once empty.
     statuses: Mutex<VecDeque<u16>>,
     /// PATCH requests wait while this is set, so a write stays running.
@@ -673,6 +867,16 @@ impl LocalApi {
 
     pub(super) fn patches(&self) -> usize {
         self.control.patches.load(Ordering::SeqCst)
+    }
+
+    /// DELETE requests that were not dry runs.
+    fn deletes(&self) -> usize {
+        self.control.deletes.load(Ordering::SeqCst)
+    }
+
+    /// GET requests for `web` so far.
+    fn web_reads(&self) -> usize {
+        self.control.web_reads.load(Ordering::SeqCst)
     }
 
     pub(super) fn hold(&self, held: bool) {
@@ -824,7 +1028,10 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             json!({"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "apps/v1",
                    "resources": [resource("deployments", "Deployment", true)]}),
         ),
-        ("GET", WEB) => (200, deployment()),
+        ("GET", WEB) => {
+            control.web_reads.fetch_add(1, Ordering::SeqCst);
+            (200, deployment())
+        }
         ("GET", NODE) => (
             200,
             json!({"apiVersion": "v1", "kind": "Node",
@@ -851,14 +1058,19 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             stored["metadata"]["generation"] = json!(1);
             (200, stored)
         }
-        ("DELETE", WEB) => match control.statuses.lock().unwrap().pop_front().unwrap_or(200) {
-            200 => (200, deployment()),
-            code => (
-                code,
-                json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
-                       "reason": "Invalid", "code": code, "message": "refused"}),
-            ),
-        },
+        ("DELETE", WEB) => {
+            if !query.contains("dryRun") {
+                control.deletes.fetch_add(1, Ordering::SeqCst);
+            }
+            match control.statuses.lock().unwrap().pop_front().unwrap_or(200) {
+                200 => (200, deployment()),
+                code => (
+                    code,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                           "reason": "Invalid", "code": code, "message": "refused"}),
+                ),
+            }
+        }
         ("PATCH", WEB | WEB_SCALE | NODE) => {
             control
                 .patch_bodies
@@ -1034,6 +1246,168 @@ async fn a_conflict_opens_a_new_review(cx: &mut TestAppContext) {
     .await;
     draw(cx, &t);
     assert!(!t.has_dialog(cx));
+}
+
+/// Connects `kind-alpha` to a [`LocalApi`] and shows deployment `web` selected, with `settings`
+/// in the config dir and the rows focused.
+async fn web_selected_on_local_api(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    settings: &str,
+) -> (TestWorkspace, LocalApi) {
+    std::fs::write(dir.join("settings.toml"), settings).unwrap();
+    let api = LocalApi::start(&[]);
+    let url = api.url.clone();
+    let t = open_workspace_with(cx, dir, move |dir, _| {
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, kubeconfig_yaml(&[("kind-alpha", &url)])).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, "kind-alpha").await;
+    t.wait_for_state(cx, "kind-alpha", |s| {
+        matches!(s, ConnectionState::Connected(_))
+    })
+    .await;
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .discovered("kind-alpha")
+            .is_some_and(|d| d.discovery.is_some())
+    })
+    .await;
+    open_deployments(cx, &t).await;
+    right_click(cx, &t, "web").await;
+    let detail = t.detail(cx).unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        detail
+            .read(cx)
+            .replicas(&flint_core::action_kinds::ScalePaths::built_in())
+            == Some(2)
+    })
+    .await;
+    t.press(cx, "escape");
+    t.focus_workspace(cx);
+    draw(cx, &t);
+    (t, api)
+}
+
+// covers UP-155: with the terminal-style keymap, Ctrl-D reviews the delete and asks: nothing is
+// deleted until the confirmation is answered, and cancelling deletes nothing. Without the
+// keymap the key does nothing.
+#[gpui_kit::test]
+async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
+    let off = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, off.path(), "").await;
+    t.press(cx, "ctrl-d");
+    draw(cx, &t);
+    assert!(!t.has_dialog(cx), "the key is not bound");
+    assert_eq!(api.deletes(), 0);
+    drop(t);
+
+    let on = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, on.path(), "keymap = \"terminal\"\n").await;
+    t.press(cx, "ctrl-d");
+    let text = wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    assert!(text.contains("web"), "{text}");
+    assert_eq!(api.deletes(), 0, "asking deletes nothing");
+    t.press(cx, "escape");
+    wait_for_no_dialog(cx, &t).await;
+    assert_eq!(api.deletes(), 0, "cancelling deletes nothing");
+    // Only the confirmation's button deletes.
+    t.press(cx, "ctrl-d");
+    wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    wait_for_one_ok(cx, &t).await;
+    t.click(cx, "ok");
+    let control = api.control.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        control.deletes.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+/// Gives the real API call a moment to arrive, as a key that wrongly started a review would.
+fn settle(cx: &mut TestAppContext, t: &TestWorkspace) {
+    std::thread::sleep(Duration::from_millis(300));
+    draw(cx, t);
+}
+
+const TERMINAL_KEYS: [&str; 12] = [
+    "j", "k", "g", "e", "l", "s", "d", "y", "p", "m", "ctrl-d", "/",
+];
+
+// covers UP-155: typing in the YAML editor, with the keymap on, types: no alias runs, nothing
+// opens, no review starts.
+#[gpui_kit::test]
+async fn the_terminal_keys_do_not_fire_in_the_yaml_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.toml"), "keymap = \"terminal\"\n").unwrap();
+    let api = LocalApi::start(&[]);
+    let t = connected(cx, dir.path(), &api).await;
+    open_deployments(cx, &t).await;
+    select_loaded(cx, &t, "web").await;
+    t.dispatch(cx, "detail::EditYaml", Value::Null).unwrap();
+    draw(cx, &t);
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| window.focused_input(cx))
+            .unwrap()
+            .and_then(|input| input.as_editor().cloned())
+    };
+    let editor = focused(cx).expect("the YAML editor has focus");
+    settle(cx, &t);
+    let reads = api.web_reads();
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert!(!t.has_dialog(cx), "no confirmation");
+    assert_eq!(api.web_reads(), reads, "Ctrl-D started no review");
+    assert_eq!(api.deletes(), 0);
+    assert!(
+        focused(cx).is_some_and(|e| e == editor),
+        "the editor keeps focus and stays open"
+    );
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().is_empty()),
+        "no logs or shell opened"
+    );
+}
+
+// covers UP-155: with a confirmation open, or Settings, the keys do nothing: Ctrl-D does not
+// start a second review.
+#[gpui_kit::test]
+async fn the_terminal_keys_do_not_fire_behind_a_dialog_or_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, dir.path(), "keymap = \"terminal\"\n").await;
+    t.press(cx, "ctrl-d");
+    wait_for_confirmation(cx, &t, "This cannot be undone.").await;
+    settle(cx, &t);
+    let reads = api.web_reads();
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert_eq!(api.web_reads(), reads, "no second review");
+    assert_eq!(api.deletes(), 0);
+    wait_for_one_ok(cx, &t).await;
+    t.press(cx, "escape");
+    wait_for_no_dialog(cx, &t).await;
+
+    // Settings.
+    t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+    draw(cx, &t);
+    for key in TERMINAL_KEYS {
+        t.press(cx, key);
+    }
+    settle(cx, &t);
+    assert_eq!(api.web_reads(), reads, "Settings took the keys");
+    assert!(!t.has_confirmation(cx));
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().is_empty())
+    );
 }
 
 /// `web` as the detail pane fetches it once its review came back, with `replicas` and `uid`.

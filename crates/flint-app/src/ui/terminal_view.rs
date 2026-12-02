@@ -48,7 +48,7 @@ use super::dock_model;
 use super::icons::FlintIcon;
 use super::log_model::Tone;
 use super::log_view::Note;
-use super::notice::{notice, notice_detail, notice_with};
+use super::notice::{details_button, error_detail, notice, notice_with, notice_with_disclosure};
 use super::registry::{self, CopyText, PasteText, RestartShell, ScrollToBottom, UnlockCluster};
 use super::terminal_keys::{self, ALT_IS_META};
 use super::terminal_model::{
@@ -127,6 +127,7 @@ pub struct TerminalView {
     session: ExecSession,
     /// The snapshot drawn.
     snapshot: Arc<ExecSnapshot>,
+    show_error_details: bool,
     /// Written by the grid while it paints, read by the mouse and text input handlers.
     layout: Rc<StdCell<Option<GridLayout>>>,
     /// The grid size the session has (asked for last).
@@ -204,6 +205,7 @@ impl TerminalView {
         TerminalView {
             size: session.request().size,
             snapshot: session.peek(),
+            show_error_details: false,
             session,
             request,
             layout: Rc::default(),
@@ -279,6 +281,9 @@ impl TerminalView {
         // screens or wrote over it); one scrolled out of view is still there to copy.
         if self.press.is_none() {
             self.selection = snapshot.terminal.has_selection;
+        }
+        if self.snapshot.state != snapshot.state {
+            self.show_error_details = false;
         }
         self.snapshot = snapshot;
         cx.notify();
@@ -698,6 +703,32 @@ impl TerminalView {
         }
     }
 
+    /// What a failed shell said, in full: the core's own text, which the tab shows in pieces.
+    pub(super) fn error_text(&self) -> Option<String> {
+        match &self.snapshot.state {
+            flint_core::ExecState::Failed(failure) => Some(terminal_model::failure_said(failure)),
+            _ => None,
+        }
+    }
+
+    /// Toggle Tab Error Details: shows or hides what a failed shell said under its headline.
+    pub(super) fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        if self.ended.is_none() && matches!(self.snapshot.state, flint_core::ExecState::Failed(_)) {
+            self.show_error_details = !self.show_error_details;
+            cx.notify();
+        }
+    }
+
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.error_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_note(Tone::Muted, "Copied the error.".to_owned());
+        cx.notify();
+    }
+
     /// Why Restart Shell cannot run now.
     pub(super) fn restart_blocked(&self) -> Option<&RestartBlocked> {
         self.protected.as_ref()
@@ -707,8 +738,7 @@ impl TerminalView {
     fn render_notes(&self, theme: &Theme) -> Vec<AnyElement> {
         let mut notes = Vec::new();
         let restart = || -> AnyElement {
-            let button = Button::new("terminal-restart")
-                .xsmall()
+            let button = super::theme::retry_button("terminal-restart", RestartShell)
                 .label("Restart shell")
                 .tab_stop(false);
             let Some(blocked) = &self.protected else {
@@ -717,7 +747,6 @@ impl TerminalView {
                         "Start a new shell in a tab beside this one ({})",
                         registry::key_hint(registry::RESTART_SHELL[0])
                     ))
-                    .on_click(registry::on_click(RestartShell))
                     .into_any_element();
             };
             // Disabled, saying why, with the unlock in place (UP-54) when there is a server
@@ -762,16 +791,31 @@ impl TerminalView {
                 },
             )),
             flint_core::ExecState::Failed(failure) => {
-                // The plain words, then what was said, in full: said once, here.
                 let (headline, detail) = terminal_model::failure_words(failure);
+                let detail = self.show_error_details.then(|| {
+                    error_detail(
+                        "terminal-ended-detail",
+                        format!("Details: {detail}"),
+                        theme.muted_foreground,
+                    )
+                });
                 notes.push(
-                    notice_detail(
+                    notice_with_disclosure(
                         "terminal-ended",
                         headline,
-                        format!("Details: {detail}"),
+                        detail,
                         theme.danger,
-                        theme.muted_foreground,
-                        restart(),
+                        h_flex()
+                            .gap_1()
+                            .child(details_button(
+                                "terminal-toggle-details",
+                                self.show_error_details,
+                            ))
+                            .child(super::theme::copy_error_button("terminal-copy-error"))
+                            // A shell refused for want of permission fails the same way again.
+                            .when(!terminal_model::restart_is_pointless(failure), |el| {
+                                el.child(restart())
+                            }),
                     )
                     .test_support()
                     .into_any_element(),
@@ -849,6 +893,10 @@ fn tone_color(tone: Tone, theme: &Theme) -> Hsla {
 impl DockItem for TerminalView {
     fn tab_key(&self) -> TabKey {
         TabKey::Shell(self.request.clone())
+    }
+
+    fn tab_kind(&self) -> Option<(IconName, &'static str)> {
+        Some((IconName::SquareTerminal, "Shell"))
     }
 
     fn tab_title(&self) -> SharedString {

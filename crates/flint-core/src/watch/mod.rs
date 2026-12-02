@@ -38,13 +38,16 @@ const CONCURRENT_LISTS: usize = 8;
 /// Kinds left out of All mode because another kind shows the same objects.
 const NOT_IN_ALL_MODE: &[(&str, &str)] = &[("events.k8s.io", "events")];
 
+/// Whether this kind is left out of All mode because another kind shows the same objects.
+pub fn left_out_of_all_mode(id: &KindId) -> bool {
+    NOT_IN_ALL_MODE
+        .iter()
+        .any(|(group, plural)| id.group() == *group && id.plural() == *plural)
+}
+
 /// Whether All mode watches this kind.
 pub(crate) fn in_all_mode(kind: &KindInfo) -> bool {
-    kind.is_listable()
-        && kind.is_watchable()
-        && !NOT_IN_ALL_MODE
-            .iter()
-            .any(|(g, p)| kind.group() == *g && kind.plural() == *p)
+    kind.is_listable() && kind.is_watchable() && !left_out_of_all_mode(&kind.id())
 }
 
 struct Running {

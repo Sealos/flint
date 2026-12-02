@@ -33,10 +33,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::{
-    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogRange,
-    LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
+    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogOrder,
+    LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -57,11 +57,12 @@ use super::confirm::{self, DialogText};
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
-use super::notice::notice;
+use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
 use super::registry::{
-    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs, SaveLines,
-    SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly, ToggleLogRegex, ToggleMatchingOnly,
-    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
+    RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
+    ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use save::{OffThread, SaveSlot, SaveSlots};
@@ -137,12 +138,19 @@ pub struct LogView {
     session: LogSession,
     /// The snapshot drawn. The list has exactly one item per line in it.
     snapshot: Arc<LogSnapshot>,
+    show_error_details: bool,
     /// Why Reconnect cannot run now (`Workspace::sessions_blocked`): disabled, saying so.
     reconnect_blocked: Option<String>,
     list: ListState,
     timestamps: bool,
     /// Show workload lines' `[pod/container]` prefix (on by default; pod sessions have none).
     sources: bool,
+    /// Show a workload's lines grouped by pod, not merged in one timeline (the default).
+    grouped: bool,
+    /// The tab's order changed while a filter is shown: the snapshot stays in the order the
+    /// filter's rows are in until the filter found again for the new order lands, so a row
+    /// is never looked up with a key of another order ([`LogView::switch_order`]).
+    order_pending: bool,
     wrap: bool,
     /// Paused with the Pause button or key.
     user_paused: bool,
@@ -158,7 +166,7 @@ pub struct LogView {
     shown_matches: std::cell::RefCell<
         Option<(
             actions::ShownMatchesKey,
-            Arc<std::collections::VecDeque<LineId>>,
+            Arc<std::collections::VecDeque<flint_core::LineKey>>,
         )>,
     >,
     /// The search's matches in the lines drawn, kept per line and bounded per frame.
@@ -239,24 +247,37 @@ impl LogView {
         }
     }
 
+    /// What an ended or failed tab offers beside its headline.
+    fn error_controls(&self) -> Option<Div> {
+        let copy = self.has_error();
+        let reconnect = self.can_restart();
+        (copy || reconnect).then(|| {
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .when(copy, |el| {
+                    el.child(details_button(
+                        "log-toggle-details",
+                        self.show_error_details,
+                    ))
+                    .child(theme::copy_error_button("log-copy-error"))
+                })
+                .when(reconnect, |el| el.child(self.reconnect_button()))
+        })
+    }
+
     /// Reconnect Logs, in an ended or failed tab's banner. Disabled, saying why, while the
     /// tab's cluster takes no new sessions.
     fn reconnect_button(&self) -> Button {
-        let button = Button::new("log-reconnect")
-            .xsmall()
-            .label(log_model::reconnect_label(
-                &self.snapshot.state,
-                !self.is_workload(),
-            ))
+        let button = theme::retry_button("log-reconnect", ReconnectLogs)
+            .label("Reconnect")
             .tab_stop(false);
         match &self.reconnect_blocked {
             Some(why) => button.disabled(true).tooltip(why.clone()),
-            None => button
-                .tooltip(format!(
-                    "Open the logs again in a new tab beside this one ({})",
-                    registry::key_hint("secondary-r")
-                ))
-                .on_click(registry::on_click(ReconnectLogs)),
+            None => button.tooltip(format!(
+                "Open the logs again in a new tab beside this one ({})",
+                registry::key_hint("secondary-r")
+            )),
         }
     }
 
@@ -333,6 +354,7 @@ impl LogView {
             server,
             core,
             session,
+            show_error_details: false,
             snapshot: Arc::new(LogSnapshot {
                 lines: Default::default(),
                 ..(*snapshot).clone()
@@ -340,6 +362,8 @@ impl LogView {
             list,
             timestamps: false,
             sources: true,
+            grouped: false,
+            order_pending: false,
             wrap: false,
             user_paused: false,
             selection_paused: false,
@@ -526,21 +550,42 @@ impl LogView {
         } else {
             snapshot
         };
+        // Lines are shown in the order the tab is set to: ordering them is a flag, not a copy.
+        // With a filter's rows still in the old order, in that one until the new rows land.
+        let order = if self.order_pending {
+            self.snapshot.lines.order()
+        } else {
+            self.log_order()
+        };
+        let snapshot = if snapshot.lines.is_ordered_as(order) {
+            snapshot
+        } else {
+            Arc::new(LogSnapshot {
+                lines: snapshot.lines.ordered(order),
+                ..(*snapshot).clone()
+            })
+        };
         let old = &self.snapshot.lines;
         let new = &snapshot.lines;
         // A filtered list follows its rows instead ([`LogView::catch_up_filter`]); rows of
         // lines that left the buffer go at once, so the list never starts with a missing row.
         let change = if let Some(filter) = &mut self.filter {
-            match filter.evict(new.first_id()) {
-                0 => ListChange::Unchanged,
-                evicted => ListChange::Splice {
-                    evicted,
-                    appended: 0,
-                },
+            filter.evict(new.first_id());
+            match filter.take_edits() {
+                edits if edits.is_empty() => ListChange::Unchanged,
+                edits => ListChange::Edits(edits),
             }
         } else {
-            log_model::list_change(old.first_id()..old.end_id(), new.first_id()..new.end_id())
+            log_model::lines_change(old, new)
         };
+        // A list that starts over keeps a reader who is not following the tail where they were.
+        let place = (matches!(change, ListChange::Reset(_)) && !self.snapshot.lines.is_empty())
+            .then(|| {
+                (
+                    self.scroll_anchor(),
+                    self.list.logical_scroll_top().offset_in_item,
+                )
+            });
         match change {
             ListChange::Unchanged => {}
             ListChange::Splice { evicted, appended } => {
@@ -556,9 +601,23 @@ impl LogView {
                     self.list.splice(end..end, appended);
                 }
             }
+            ListChange::Edits(edits) => self.apply_edits(&edits),
             ListChange::Reset(count) => self.list.reset(count),
         }
+        if self.show_error_details && self.snapshot.state != snapshot.state {
+            self.show_error_details = false;
+        }
         let previous = std::mem::replace(&mut self.snapshot, snapshot);
+        let previous_lines = previous.lines.clone();
+        if let Some((Some(id), offset)) = place {
+            self.scroll_back_to(Some(id));
+            if let Some(ix) = self.row_index(id) {
+                self.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: offset,
+                });
+            }
+        }
         if previous.lines.first_id() < self.snapshot.lines.first_id() {
             cx.background_spawn(async move { drop(previous) }).detach();
         }
@@ -576,7 +635,13 @@ impl LogView {
         }
         let lines = self.snapshot.lines.clone();
         if let Some(selection) = self.selection {
-            self.selection = selection.clamp(&lines);
+            // In a display order a line that arrives after a pause can land between the ends
+            // of the selection: it was never selected, so the selection ends. Arrival order
+            // only appends.
+            self.selection = (lines.order() == LogOrder::Arrival
+                || lines.end_id() == previous_lines.end_id())
+            .then(|| selection.clamp_since(&lines, &previous_lines))
+            .flatten();
             if self.selection.is_none() {
                 self.end_selection();
             }
@@ -599,6 +664,62 @@ impl LogView {
     /// Whether the session reads a workload's pods, whose lines carry a source.
     pub fn is_workload(&self) -> bool {
         matches!(self.request.subject, LogSubject::Workload(_))
+    }
+
+    /// The order the lines are shown in: a workload's merged into one timeline or grouped by
+    /// pod, a pod's as they were read.
+    pub fn log_order(&self) -> LogOrder {
+        match (self.is_workload(), self.grouped) {
+            (false, _) => LogOrder::Arrival,
+            (true, false) => LogOrder::Merged,
+            (true, true) => LogOrder::Grouped,
+        }
+    }
+
+    /// Shows the lines in `order` at once, on the lines already read: the list starts over with
+    /// the line at its top still at its top, and the search and the filter find their lines
+    /// again in the new order.
+    pub(super) fn set_grouped(&mut self, grouped: bool, cx: &mut Context<Self>) {
+        if !self.is_workload() || self.grouped == grouped {
+            return;
+        }
+        self.grouped = grouped;
+        // A range of lines in one order is other lines in the other: it would copy and save
+        // lines that were never selected.
+        self.end_selection();
+        if self.is_filtered() {
+            // The rows shown are in the old order until the filter found again lands, and so
+            // are the lines they are looked up in: both change then, together.
+            self.order_pending = true;
+            self.refilter(None, cx);
+            cx.notify();
+            return;
+        }
+        let anchor = self.scroll_anchor();
+        self.switch_order();
+        let rows = self.row_count();
+        self.list.reset(rows);
+        self.scroll_back_to(anchor);
+        self.requery(cx);
+        self.refilter(None, cx);
+        cx.notify();
+    }
+
+    /// Takes the snapshot to the order the tab is set to, and drops what was found from the
+    /// lines in the old order. The caller takes the list to the new rows and searches again.
+    pub(super) fn switch_order(&mut self) {
+        self.order_pending = false;
+        // A selection made in the old order (a filtered tab stays selectable until its new rows
+        // land) is a range of other lines in the new one.
+        self.end_selection();
+        let lines = self.snapshot.lines.ordered(self.log_order());
+        self.snapshot = Arc::new(LogSnapshot {
+            lines,
+            ..(*self.snapshot).clone()
+        });
+        // What was found from the lines in the old order: the rows shown now are of no use.
+        self.rows_generation += 1;
+        *self.shown_matches.borrow_mut() = None;
     }
 
     /// How lines are shown, copied and saved now.
@@ -753,6 +874,7 @@ impl LogView {
             timestamps: self.timestamps,
             workload: self.is_workload(),
             sources: self.sources,
+            grouped: self.grouped,
             wrap: self.wrap,
             has_lines: self.has_lines(),
             has_matches: self.has_matches(),
@@ -784,6 +906,18 @@ impl LogView {
                 .iter()
                 .any(|s| s.source.pod() == pod && s.uid == uid)
         })
+    }
+
+    /// Reads the stream of `pod`'s `container` again if it failed, and no other: the workload
+    /// session's own streams, so on the connection this tab opened on.
+    pub(in crate::ui) fn retry_stream(&self, pod: &str, uid: &str, container: &str) {
+        self.session.retry_stream(pod, uid, container);
+    }
+
+    /// Whether the tab's session can still take a retry: not once it was stopped (its cluster
+    /// disconnected), when the tab is reopened instead.
+    pub(in crate::ui) fn can_retry(&self) -> bool {
+        self.session.can_retry()
     }
 
     /// How lines are drawn now.
@@ -887,20 +1021,27 @@ impl LogView {
         // A filtered tab writes the rows it shows: all of them, the selected ones, or the
         // matches among them, as a list of lines.
         let (scope, matches) = match (self.filter_rows(), scope) {
-            (None, SaveScope::Matches) => (scope, self.search.matches().iter().copied().collect()),
+            (None, SaveScope::Matches) => (
+                scope,
+                self.search.matches().iter().map(|key| key.id()).collect(),
+            ),
             (None, _) => (scope, Vec::new()),
-            (Some(rows), SaveScope::All) => (SaveScope::Matches, rows.iter().copied().collect()),
+            (Some(rows), SaveScope::All) => (
+                SaveScope::Matches,
+                rows.iter().map(|key| key.id()).collect(),
+            ),
             (Some(rows), SaveScope::Matches) => (
                 SaveScope::Matches,
                 rows.iter()
-                    .copied()
-                    .filter(|id| self.search.is_match(*id))
+                    .filter(|key| self.search.is_match(**key))
+                    .map(|key| key.id())
                     .collect(),
             ),
             (Some(_), SaveScope::Selection) => (
                 SaveScope::Matches,
                 self.selection
-                    .map(|s| self.rows_between(s.start(), s.end()))
+                    .and_then(|s| s.first_last(&self.snapshot.lines))
+                    .map(|(from, to)| self.rows_between(from, to))
                     .unwrap_or_default(),
             ),
         };
@@ -1047,6 +1188,46 @@ impl LogView {
         }
     }
 
+    fn has_error(&self) -> bool {
+        matches!(self.snapshot.state, LogState::Ended { error: Some(_), .. })
+    }
+
+    /// The full error a failed session ended with, with credentials hidden.
+    pub(super) fn error_text(&self) -> Option<String> {
+        match &self.snapshot.state {
+            LogState::Ended { error, .. } => error
+                .as_deref()
+                .map(flint_core::redact::hide_server_credentials),
+            _ => None,
+        }
+    }
+
+    fn expanded_error_detail(&self, theme: &Theme) -> Option<impl IntoElement> {
+        if !self.show_error_details {
+            return None;
+        }
+        self.error_text()
+            .map(|text| error_detail("log-ended-detail", text, theme.muted_foreground))
+    }
+
+    /// Toggle Tab Error Details: shows or hides the full error under the headline.
+    pub(super) fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+        if self.has_error() {
+            self.show_error_details = !self.show_error_details;
+            cx.notify();
+        }
+    }
+
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.error_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_note(Tone::Muted, "Copied the error.".to_owned(), cx);
+        cx.notify();
+    }
+
     /// Shows `text` in the strip under the toolbar, in place of what was there. A muted note
     /// goes after [`NOTE_TIMEOUT`]; an error stays until the next change.
     fn set_note(&mut self, tone: Tone, text: String, cx: &mut Context<Self>) {
@@ -1145,7 +1326,9 @@ impl LogView {
                 let _ = this.update(cx, |_, cx| cx.notify());
             });
         }
-        let selected = self.selection.is_some_and(|s| s.contains(id));
+        let selected = self
+            .selection
+            .is_some_and(|s| s.contains(id, &self.snapshot.lines));
         let color = match line.severity {
             Severity::Error => theme.danger,
             Severity::Warning => theme.warning,
@@ -1183,7 +1366,12 @@ impl LogView {
                 let before = (0..ix)
                     .rev()
                     .filter_map(|p| self.row_id(p).and_then(|id| lines.get(id)));
-                log_model::day_separator(before, line, &self.tz)
+                // Grouped by pod, each block is a timeline of its own.
+                if lines.order() == LogOrder::Grouped {
+                    log_model::day_separator_in_stream(before, line, &self.tz)
+                } else {
+                    log_model::day_separator(before, line, &self.tz)
+                }
             })
             .flatten();
         let tz = self.tz.clone();
@@ -1332,6 +1520,7 @@ impl LogView {
         let timestamps = self.timestamps;
         let workload = self.is_workload();
         let sources = self.sources;
+        let grouped = self.grouped;
         let wrap = self.wrap;
         let filtering = self.filtering || self.catching_up;
         let count = if filtering {
@@ -1455,9 +1644,16 @@ impl LogView {
                                 .child(count)
                                 .test_support(),
                         )
-                        .when_some(self.snapshot.pods.clone(), |el, pods| {
-                            el.child(Self::streams_button(&pods, theme))
-                        })
+                        .when_some(
+                            self.snapshot.pods.clone(),
+                            |el, pods| {
+                                el.child(Self::streams_button(
+                                    &pods,
+                                    self.session.can_retry(),
+                                    theme,
+                                ))
+                            },
+                        )
                     })
                     .child(div().flex_1())
                     .child(
@@ -1591,6 +1787,17 @@ impl LogView {
                                     .tooltip("Show or hide each line's pod (P)")
                                     .on_click(registry::on_click(ToggleSources)),
                             )
+                            .child(
+                                Button::new("log-grouped")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Grouped")
+                                    .selected(grouped)
+                                    .tooltip(
+                                        "Group lines by pod, or merge them into one timeline (G)",
+                                    )
+                                    .on_click(registry::on_click(ToggleGrouped)),
+                            )
                         })
                         .child(
                             Button::new("log-wrap")
@@ -1715,10 +1922,22 @@ impl LogView {
 
     /// The streams of a workload tab in a few words, opening the list of them: each pod's
     /// container with its state (and the error of one that failed), the ones that need a look
-    /// first. Choosing one opens that pod's logs in a tab of its own.
-    fn streams_button(pods: &Arc<flint_core::PodSetStatus>, theme: &Theme) -> impl IntoElement {
+    /// first. Choosing one opens that pod's logs in a tab of its own. A failed one can be read
+    /// again while the session can take it (`session_open`).
+    fn streams_button(
+        pods: &Arc<flint_core::PodSetStatus>,
+        session_open: bool,
+        theme: &Theme,
+    ) -> impl IntoElement {
         let rows = log_model::stream_rows(pods);
-        let notes = log_model::stream_notes(pods);
+        let mut notes = log_model::stream_notes(pods);
+        if !session_open
+            && rows
+                .iter()
+                .any(|row| row.error.is_some() && !row.pod_deleted)
+        {
+            notes.push(log_model::RETRY_ENDED_NOTE.to_owned());
+        }
         let color = if pods.failed() > 0 {
             theme.warning
         } else {
@@ -1735,17 +1954,56 @@ impl LogView {
             .dropdown_menu(move |menu, window, cx| {
                 menu_record::record(cx, "log-streams", || {
                     rows.iter()
-                        .map(|row| menu_record::Entry::new(row.entry(), true))
+                        .flat_map(|row| {
+                            let error = row
+                                .error_shown()
+                                .map(|error| menu_record::Entry::new(error, false));
+                            let retry = row.retry_entry(session_open).map(|entry| match entry {
+                                log_model::RetryEntry::Offer(label) => {
+                                    menu_record::Entry::new(label, true)
+                                }
+                                log_model::RetryEntry::Note(note) => {
+                                    menu_record::Entry::new(note, false)
+                                }
+                            });
+                            std::iter::once(menu_record::Entry::new(row.entry(), true))
+                                .chain(error)
+                                .chain(retry)
+                        })
+                        .chain(
+                            notes
+                                .iter()
+                                .map(|note| menu_record::Entry::new(note.clone(), false)),
+                        )
                         .collect()
                 });
+                // Each row opens that container's logs; a failed one also says what the server
+                // said, and offers to read it again.
                 let menu = rows.iter().fold(menu, |menu, row| {
-                    menu.item(PopupMenuItem::new(row.entry()).on_click(registry::on_click(
-                        OpenPodLogs {
+                    let menu = menu.item(PopupMenuItem::new(row.entry()).on_click(
+                        registry::on_click(OpenPodLogs {
                             pod: row.pod.clone(),
                             container: row.container.clone(),
                             uid: Some(row.uid.clone()),
-                        },
-                    )))
+                        }),
+                    ));
+                    let menu = match row.error_shown() {
+                        Some(error) => menu.label(error),
+                        None => menu,
+                    };
+                    match row.retry_entry(session_open) {
+                        Some(log_model::RetryEntry::Offer(label)) => {
+                            menu.item(PopupMenuItem::new(label).on_click(registry::on_click(
+                                RetryPodStream {
+                                    pod: row.pod.clone(),
+                                    container: row.container.clone(),
+                                    uid: row.uid.clone(),
+                                },
+                            )))
+                        }
+                        Some(log_model::RetryEntry::Note(note)) => menu.label(note),
+                        None => menu,
+                    }
                 });
                 let menu = notes
                     .iter()
@@ -1852,8 +2110,8 @@ impl LogView {
         )
     }
 
-    /// An ended session's error, over lines it read: what it means in plain words, and the
-    /// server's text under it, wrapped. (Without lines, the empty state says it.)
+    /// An ended session's headline over the lines it read, with its error in a disclosure.
+    /// The empty state uses the same controls when there are no lines.
     fn render_banner(&self, theme: &Theme) -> Option<AnyElement> {
         let LogState::Ended {
             error,
@@ -1870,56 +2128,27 @@ impl LogView {
         {
             return None;
         }
-        let (color, headline, detail) = match (error, self.snapshot.state.previous_not_available())
-        {
-            (_, Some(said)) => (
-                theme.warning,
-                log_model::PREVIOUS_NOT_AVAILABLE.to_owned(),
-                Some(said.to_owned()),
-            ),
+        let (color, headline) = match (error, self.snapshot.state.previous_not_available()) {
+            (_, Some(_)) => (theme.warning, log_model::PREVIOUS_NOT_AVAILABLE.to_owned()),
             (Some(error), None) => {
                 let explained = log_model::explain(error, *hop, !self.is_workload());
                 (
                     theme.danger,
                     format!("The stream ended. {}", explained.headline),
-                    explained.detail,
                 )
             }
-            (None, None) => (theme.muted_foreground, "The stream ended.".to_owned(), None),
+            (None, None) => (theme.muted_foreground, "The stream ended.".to_owned()),
         };
         Some(
-            h_flex()
-                .id("log-ended")
-                .px_3()
-                .py_1()
-                .gap_2()
-                .items_start()
-                .flex_none()
-                .text_xs()
-                .bg(color.opacity(0.08))
-                .border_b_1()
-                .border_color(color.opacity(0.3))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(div().text_color(color).child(headline))
-                        .when_some(detail, |el, detail| {
-                            el.child(
-                                div()
-                                    .id("log-ended-detail")
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail)
-                                    .test_support(),
-                            )
-                        }),
-                )
-                .when(self.can_restart(), |el| {
-                    el.child(div().flex_none().child(self.reconnect_button()))
-                })
-                .test_support()
-                .into_any_element(),
+            notice_with_disclosure(
+                "log-ended",
+                headline,
+                self.expanded_error_detail(theme),
+                color,
+                div().children(self.error_controls()),
+            )
+            .test_support()
+            .into_any_element(),
         )
     }
 
@@ -1980,18 +2209,15 @@ impl LogView {
                 hop,
                 ..
             } => match state.previous_not_available() {
-                Some(kubelet) => (
+                Some(_) => (
                     false,
                     theme.warning,
                     log_model::PREVIOUS_NOT_AVAILABLE.to_owned(),
-                    Some(format!(
-                        "The container may still be restarting. {} said: {kubelet}",
-                        log_model::previous_speaker(kubelet)
-                    )),
+                    None,
                 ),
                 None => {
                     let explained = log_model::explain(e, *hop, pod);
-                    (false, theme.danger, explained.headline, explained.detail)
+                    (false, theme.danger, explained.headline, None)
                 }
             },
             // The log was read; the pod just logged nothing before it was deleted.
@@ -2007,14 +2233,14 @@ impl LogView {
         };
         // The tab is empty because its lines were given back, not because the pod logged none.
         let (text, detail) = if log_model::all_lines_dropped(&self.snapshot) {
-            let failed = matches!(&self.snapshot.state, LogState::Ended { error: Some(_), .. });
-            log_model::with_lines_dropped(text, detail, failed)
+            log_model::with_lines_dropped(text, detail, self.has_error())
         } else {
             (text, detail)
         };
-        v_flex()
-            .id("log-empty")
-            .flex_1()
+        // The whole empty state scrolls when it is taller than the dock, so an expanded error
+        // is never cut off at the dock's least height.
+        let content = v_flex()
+            .min_h_full()
             .items_center()
             .justify_center()
             .gap_1()
@@ -2025,7 +2251,7 @@ impl LogView {
                     .text_sm()
                     .text_color(color)
                     .when(spinner, |el| el.child(Spinner::new().small()))
-                    .child(text),
+                    .child(div().child(text.clone()).test_text(text)),
             )
             .when_some(detail, |el, detail| {
                 el.child(
@@ -2039,7 +2265,17 @@ impl LogView {
                         .test_support(),
                 )
             })
-            .when(self.can_restart(), |el| el.child(self.reconnect_button()))
+            .children(self.error_controls())
+            .children(
+                self.expanded_error_detail(theme)
+                    .map(|detail| div().max_w(px(640.)).text_xs().child(detail)),
+            );
+        div()
+            .id("log-empty")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content)
             .test_support()
             .into_any_element()
     }
@@ -2106,6 +2342,7 @@ fn fill_menu(
             menu.item(match toggle {
                 Toggle::Timestamps => item.on_click(registry::on_click(ToggleTimestamps)),
                 Toggle::Sources => item.on_click(registry::on_click(ToggleSources)),
+                Toggle::Grouped => item.on_click(registry::on_click(ToggleGrouped)),
                 Toggle::Wrap => item.on_click(registry::on_click(ToggleWrap)),
                 Toggle::ErrorsOnly => item.on_click(registry::on_click(ToggleErrorsOnly)),
                 Toggle::Regex => item.on_click(registry::on_click(ToggleLogRegex)),
@@ -2138,6 +2375,10 @@ fn fill_menu(
 impl DockItem for LogView {
     fn tab_key(&self) -> TabKey {
         TabKey::Logs(self.request.clone())
+    }
+
+    fn tab_kind(&self) -> Option<(IconName, &'static str)> {
+        Some((IconName::FileText, "Logs"))
     }
 
     fn tab_title(&self) -> SharedString {
@@ -2185,9 +2426,8 @@ impl DockItem for LogView {
         self.focus.clone()
     }
 
-    /// Not a deleted pod's: there is nothing to reconnect to.
     fn can_restart(&self) -> bool {
-        log_model::can_reconnect(&self.snapshot.state)
+        log_model::can_reconnect(&self.snapshot.state, !self.is_workload())
     }
 }
 

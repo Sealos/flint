@@ -149,6 +149,10 @@ pub enum PluginProblem {
     /// The connection's credential policy does not let it run now, so it was not started, or
     /// was ended.
     NotAllowed,
+    /// Its program's file is there, but Flint may not execute it, so it was not started.
+    NotExecutable,
+    /// Its program's path is a directory, so it was not started.
+    Directory,
 }
 
 fn plugin_problem_message(command: Option<&str>, problem: &PluginProblem) -> String {
@@ -185,6 +189,26 @@ fn plugin_problem_message(command: Option<&str>, problem: &PluginProblem) -> Str
             "authentication failed: this cluster's credential is not run in the background; \
              select the cluster to sign in"
                 .to_owned()
+        }
+        PluginProblem::NotExecutable => {
+            let file = match command {
+                Some(command) => format!("the file `{command}` of the exec auth plugin"),
+                None => "the exec auth plugin's file".to_owned(),
+            };
+            format!(
+                "authentication failed: {file} is there but is not executable; make it \
+                 executable (chmod +x) or point the kubeconfig at the right file, and retry"
+            )
+        }
+        PluginProblem::Directory => {
+            let file = match command {
+                Some(command) => format!("the command `{command}` of the exec auth plugin"),
+                None => "the exec auth plugin's command".to_owned(),
+            };
+            format!(
+                "authentication failed: {file} is a directory; point the kubeconfig at the \
+                 plugin's executable file, and retry"
+            )
         }
     }
 }
@@ -1134,7 +1158,7 @@ pub async fn connect_and_check(
     context: &str,
     timeout: Duration,
 ) -> Result<(Client, ServerVersion), ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, None, async {
         let client = connect(kubeconfig, context).await?;
         let version = server_version(&client).await?;
         Ok((client, version))
@@ -1162,7 +1186,7 @@ pub(crate) async fn connect_gated_and_check_with_policy(
     timeout: Duration,
     access: &CredentialAccess,
 ) -> Result<(GatedConnection, ServerVersion), ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, Some(access), async {
         let connection = connect_gated_with_policy(kubeconfig, context, access).await?;
         let version = server_version(&connection.clients.read).await?;
         Ok((connection, version))
@@ -1178,7 +1202,7 @@ pub(crate) async fn connect_read_only_with_policy(
     timeout: Duration,
     access: &CredentialAccess,
 ) -> Result<Client, ClusterError> {
-    bounded(kubeconfig, context, timeout, async {
+    bounded(kubeconfig, context, timeout, Some(access), async {
         let ready = prepare(kubeconfig, context, access).await?;
         let target = ready.target;
         let (mut config, token, grant) = (ready.config, ready.token, ready.grant);
@@ -1206,18 +1230,49 @@ pub(crate) async fn connect_read_only_with_policy(
     .await
 }
 
-/// `attempt`, bounded by `timeout`, its error naming `context`'s server.
+/// `attempt`, bounded by `timeout`, its error naming `context`'s server. The time a prompting
+/// run under `access` waits for the app's sign-in slot is left out: once its plugin starts, the
+/// connection still has all of `timeout`.
 async fn bounded<T>(
     kubeconfig: &Kubeconfig,
     context: &str,
     timeout: Duration,
+    access: Option<&CredentialAccess>,
     attempt: impl Future<Output = Result<T, ClusterError>>,
 ) -> Result<T, ClusterError> {
     let target = Target::of(kubeconfig, context);
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .unwrap_or_else(|_| Err(ClusterError::timeout(timeout, None)))
+    let ended = match access {
+        Some(access) => {
+            // A plugin that may prompt takes its place in the line for the sign-in slot before
+            // the connection reads its files, so no unattended run starts ahead of it meanwhile.
+            let _place = runs_exec_plugin(kubeconfig, context)
+                .then(|| access.reserve_sign_in())
+                .flatten();
+            crate::auth_plugin::timeout_excluding_waits(access.slot_waits(), timeout, attempt).await
+        }
+        None => tokio::time::timeout(timeout, attempt).await.ok(),
+    };
+    ended
+        .unwrap_or_else(|| Err(ClusterError::timeout(timeout, None)))
         .map_err(|e| e.for_target(&target))
+}
+
+/// Whether `context`'s user signs in through an exec plugin.
+fn runs_exec_plugin(kubeconfig: &Kubeconfig, context: &str) -> bool {
+    let user = kubeconfig
+        .contexts
+        .iter()
+        .find(|c| c.name == context)
+        .and_then(|c| c.context.as_ref())
+        .and_then(|c| c.user.as_deref());
+    user.is_some_and(|user| {
+        kubeconfig
+            .auth_infos
+            .iter()
+            .find(|a| a.name == user)
+            .and_then(|a| a.auth_info.as_ref())
+            .is_some_and(|a| a.exec.is_some())
+    })
 }
 
 /// A hash of everything that decides how a context connects: the context, its cluster entry, and

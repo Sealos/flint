@@ -47,6 +47,29 @@ pub enum Command {
     RightClick {
         id: String,
     },
+    /// Where the drawn element `id` is, as `{x, y, width, height}` in window points.
+    Bounds {
+        id: String,
+    },
+    /// Press the left button down, after moving the pointer there: at the drawn element `id`
+    /// (its center, or `dx`, `dy` from its top-left corner, or from the far edge when negative) or at window point `x`, `y`.
+    /// Answers with the window point pressed. A later `MouseUp` ends the click, so a test can
+    /// change the screen in between.
+    MouseDown(Pointer),
+    /// Move the pointer to the point `Pointer` names, holding the left button down when `pressed`
+    /// (a drag after `MouseDown`) and not otherwise (a hover). Answers with the window point.
+    MouseMove {
+        pointer: Pointer,
+        pressed: bool,
+    },
+    /// Release the left button at the point `Pointer` names, then let go of the modifiers.
+    MouseUp(Pointer),
+    /// Turn the mouse wheel at the point `Pointer` names by `by` points: positive scrolls down,
+    /// to what is below, negative up. Whatever scrolls under that point takes it.
+    Scroll {
+        pointer: Pointer,
+        by: f32,
+    },
     /// Resize the window to `width` by `height` points, to check narrow and short layouts.
     ResizeWindow {
         width: f32,
@@ -72,6 +95,34 @@ pub enum Command {
     QuitUnlessDialog,
 }
 
+/// Where a pointer command acts, and which modifier keys are held for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pointer {
+    pub at: PointerAt,
+    pub modifiers: Vec<ModifierKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointerAt {
+    /// The drawn element `id`: its center, or this far from its top-left corner.
+    Element {
+        id: String,
+        offset: Option<(f32, f32)>,
+    },
+    /// A point in window coordinates.
+    Window { x: f32, y: f32 },
+}
+
+/// A modifier key a pointer command holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierKey {
+    Shift,
+    Control,
+    Alt,
+    /// Command on macOS, Control elsewhere.
+    Secondary,
+}
+
 /// How long `wait_for` waits by default, and at most.
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -89,6 +140,10 @@ struct Request {
 /// The window sizes `resize_window` takes, in points.
 const MIN_WINDOW: f32 = 100.;
 const MAX_WINDOW: f32 = 8000.;
+
+/// The largest wheel turn `scroll` takes, either way, in points: far more than one turn of a
+/// real wheel, and small enough that whatever scrolls takes it in a few steps.
+const MAX_SCROLL: f64 = 10_000.;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +190,53 @@ struct TextArgs {
 #[serde(deny_unknown_fields)]
 struct KeyArgs {
     key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerArgs {
+    id: Option<String>,
+    dx: Option<f32>,
+    dy: Option<f32>,
+    x: Option<f32>,
+    y: Option<f32>,
+    #[serde(default)]
+    modifiers: Vec<String>,
+}
+
+/// Reads a `mouse_down`, `mouse_move`, `mouse_up` or `scroll` request.
+fn pointer_of(cmd: &str, args: Value) -> Result<Pointer, Error> {
+    let a: PointerArgs = args_of(cmd, args)?;
+    let invalid = |why: &str| Error::new(ErrorCode::InvalidArgs, format!("{cmd}: {why}"));
+    let at = match (a.id, a.x, a.y) {
+        (Some(id), None, None) => PointerAt::Element {
+            id,
+            offset: match (a.dx, a.dy) {
+                (None, None) => None,
+                (dx, dy) => Some((dx.unwrap_or(0.), dy.unwrap_or(0.))),
+            },
+        },
+        (None, Some(x), Some(y)) if a.dx.is_none() && a.dy.is_none() => PointerAt::Window { x, y },
+        _ => {
+            return Err(invalid(
+                "takes an `id` (with `dx` and `dy` maybe), or `x` and `y`",
+            ));
+        }
+    };
+    let modifiers = a
+        .modifiers
+        .iter()
+        .map(|name| match name.as_str() {
+            "shift" => Ok(ModifierKey::Shift),
+            "control" => Ok(ModifierKey::Control),
+            "alt" => Ok(ModifierKey::Alt),
+            "secondary" => Ok(ModifierKey::Secondary),
+            other => Err(invalid(&format!(
+                "unknown modifier {other:?} (shift, control, alt, secondary)"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Pointer { at, modifiers })
 }
 
 #[derive(Deserialize)]
@@ -290,6 +392,47 @@ fn command(cmd: &str, args: Value) -> Result<Command, Error> {
         "right_click" => {
             let a: ElementArgs = args_of(cmd, args)?;
             Command::RightClick { id: a.id }
+        }
+        "bounds" => {
+            let a: ElementArgs = args_of(cmd, args)?;
+            Command::Bounds { id: a.id }
+        }
+        "mouse_down" => Command::MouseDown(pointer_of(cmd, args)?),
+        "mouse_up" => Command::MouseUp(pointer_of(cmd, args)?),
+        "mouse_move" => {
+            let mut args = args;
+            let pressed = match args.as_object_mut().and_then(|map| map.remove("pressed")) {
+                None => false,
+                Some(Value::Bool(pressed)) => pressed,
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgs,
+                        "mouse_move: `pressed` is true or false",
+                    ));
+                }
+            };
+            Command::MouseMove {
+                pointer: pointer_of(cmd, args)?,
+                pressed,
+            }
+        }
+        "scroll" => {
+            let mut args = args;
+            let by = args
+                .as_object_mut()
+                .and_then(|args| args.remove("by"))
+                .and_then(|by| by.as_f64())
+                .filter(|by| by.abs() <= MAX_SCROLL)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidArgs,
+                        format!("scroll: takes `by`, in points, -{MAX_SCROLL} to {MAX_SCROLL}"),
+                    )
+                })?;
+            Command::Scroll {
+                pointer: pointer_of(cmd, args)?,
+                by: by as f32,
+            }
         }
         "resize_window" => {
             let a: SizeArgs = args_of(cmd, args)?;
@@ -449,6 +592,56 @@ mod tests {
             }
         );
         assert_eq!(
+            ok(r#"{"cmd":"mouse_down","args":{"id":"tab","dy":2,"modifiers":["secondary"]}}"#),
+            Command::MouseDown(Pointer {
+                at: PointerAt::Element {
+                    id: "tab".into(),
+                    offset: Some((0., 2.))
+                },
+                modifiers: vec![ModifierKey::Secondary]
+            })
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_up","args":{"x":10,"y":20.5}}"#),
+            Command::MouseUp(Pointer {
+                at: PointerAt::Window { x: 10., y: 20.5 },
+                modifiers: vec![]
+            })
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":10,"y":20.5,"pressed":true}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 10., y: 20.5 },
+                    modifiers: vec![]
+                },
+                pressed: true
+            }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"mouse_move","args":{"x":1,"y":2}}"#),
+            Command::MouseMove {
+                pointer: Pointer {
+                    at: PointerAt::Window { x: 1., y: 2. },
+                    modifiers: vec![]
+                },
+                pressed: false
+            }
+        );
+        assert_eq!(
+            ok(r#"{"cmd":"scroll","args":{"id":"set-dashboard","by":120}}"#),
+            Command::Scroll {
+                pointer: Pointer {
+                    at: PointerAt::Element {
+                        id: "set-dashboard".into(),
+                        offset: None
+                    },
+                    modifiers: vec![]
+                },
+                by: 120.
+            }
+        );
+        assert_eq!(
             ok(r#"{"cmd":"resize_window","args":{"width":420,"height":320}}"#),
             Command::ResizeWindow {
                 width: 420.,
@@ -516,6 +709,23 @@ mod tests {
         assert_eq!(
             err(r#"{"id":4,"cmd":"resize_window","args":{"width":1,"height":320}}"#),
             (json!(4), ErrorCode::InvalidArgs)
+        );
+    }
+
+    #[test]
+    fn scroll_takes_only_a_practical_wheel_turn() {
+        let scroll =
+            |by: &str| format!(r#"{{"id":5,"cmd":"scroll","args":{{"id":"x","by":{by}}}}}"#);
+        for by in ["10000", "-10000", "0", "-120.5"] {
+            assert!(matches!(ok(&scroll(by)), Command::Scroll { .. }), "{by}");
+        }
+        // Finite as an f64 but not as an f32, or a turn no wheel gives.
+        for by in ["1e300", "-1e39", "10000.5", "-20000", "\"120\"", "null"] {
+            assert_eq!(err(&scroll(by)), (json!(5), ErrorCode::InvalidArgs), "{by}");
+        }
+        assert_eq!(
+            err(r#"{"id":5,"cmd":"scroll","args":{"id":"x"}}"#),
+            (json!(5), ErrorCode::InvalidArgs)
         );
     }
 

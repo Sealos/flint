@@ -24,6 +24,7 @@ use super::super::registry::{
     ShowHelmValues,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::clusters::ClustersModel;
 use super::super::compare::{self, CompareView};
@@ -41,29 +42,31 @@ use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
-    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyText, DefaultWatchAllKinds,
+    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExposeToAi, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideFromAi, HideOthers, JumpToEnd,
     JumpToStart, LeaveSearch, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
     OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
-    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, ReviewYamlEdit,
-    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
-    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
-    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleCommandPalette, ToggleErrorsOnly, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    PrevTab, ReconnectLogs, Refresh, ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream,
+    ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster,
+    SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine,
+    SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleCommandPalette,
+    ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
+    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleOldRevisions, TogglePause,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
-    BackToList, DisconnectCluster, EditAiScope, Handler, ShowAgentActivity, ShowHelmReleases,
-    ToggleKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, EditAiScope, Handler, KeepWatchingForSession,
+    ShowAgentActivity, ShowHelmReleases, StopWatchingForSession, ToggleKeepWatching,
+    UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
@@ -74,8 +77,8 @@ use super::super::registry::{
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
-    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, RestartObject, ResumeAutoscaler,
-    ScaleObject, ShowDrainReport, UncordonNode,
+    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
+    ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
@@ -119,6 +122,7 @@ impl<E: InteractiveElement> Bind<ResourceList> for NotOnRows<Forward<E, Resource
 impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
+        let bind = Self::bind_row_actions(bind);
         bind.bind::<ToggleCommandPalette>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Actions, window, cx)
         })
@@ -136,7 +140,23 @@ impl Workspace {
         .bind::<ExposeToAi>(Self::expose_to_ai)
         .bind::<HideFromAi>(Self::hide_from_ai)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, true, cx);
+        })
+        .bind::<StopWatchingForSession>(|ws, a, _, cx| {
+            ws.keep_watching_for_session(&a.cluster, false, cx);
+        })
+        .bind::<UseSavedKeepWatching>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| {
+                m.set_session_keep_watching(cluster, SessionKeepWatching::UseSaved);
+            });
+        })
         .bind::<DisconnectCluster>(Self::ask_disconnect)
+        .bind::<CancelSignIn>(|ws, a, _, cx| {
+            let cluster = a.cluster.clone();
+            ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
+        })
         .bind::<EditAiScope>(Self::edit_ai_scope)
         .bind::<ShowAgentActivity>(Self::show_agent_activity)
         .bind::<ShowHelmReleases>(Self::show_helm_releases)
@@ -219,6 +239,12 @@ impl Workspace {
         .bind::<ResumeAutoscaler>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Resume, window, cx)
         })
+        .bind::<ProtectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Protect, window, cx)
+        })
+        .bind::<UnprotectNode>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::Unprotect, window, cx)
+        })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
             resource_actions::show_drain_report(&names, window, cx)
@@ -262,6 +288,7 @@ impl Workspace {
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
         .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
                 let height = f32::from(window.viewport_size().height);
@@ -305,7 +332,7 @@ impl Workspace {
     /// The guards the registry checks before dispatching: when each action is enabled, and
     /// whether its arguments would do anything. The handlers use the same checks.
     pub(super) fn guards(this: WeakEntity<Self>) -> Guards<Self> {
-        Guards::new(this)
+        Self::guard_row_actions(Guards::new(this))
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
@@ -320,7 +347,24 @@ impl Workspace {
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
+            // Nothing is written: these need no readable settings.
+            .add::<KeepWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<KeepWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<StopWatchingForSession>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<StopWatchingForSession>(&a.cluster, cx),
+            )
+            .add::<UseSavedKeepWatching>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<UseSavedKeepWatching>(&a.cluster, cx),
+            )
             .add::<DisconnectCluster>(|_, _| true, |ws, a, cx| ws.check_disconnect(&a.cluster, cx))
+            .add::<CancelSignIn>(
+                |_, _| true,
+                |ws, a, cx| ws.check_cluster::<CancelSignIn>(&a.cluster, cx),
+            )
             .add::<EditAiScope>(Self::settings_ok, |ws, a, cx| {
                 ws.scope_change(a, cx).map(drop)
             })
@@ -410,6 +454,11 @@ impl Workspace {
             })
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
+            .when::<ToggleOldRevisions>(|ws, cx| {
+                ws.list
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).has_old_revision_toggle())
+            })
             .when::<ToggleProblemsOnly>(|ws, cx| {
                 ws.list
                     .as_ref()
@@ -543,6 +592,12 @@ impl Workspace {
             .when::<ResumeAutoscaler>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Resume, cx).is_ok()
             })
+            .when::<ProtectNode>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Protect, cx).is_ok()
+            })
+            .when::<UnprotectNode>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::Unprotect, cx).is_ok()
+            })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
             })
@@ -594,6 +649,13 @@ impl Workspace {
                 },
                 |_, a, _| check_pod_logs(a),
             )
+            .add::<RetryPodStream>(
+                |ws, cx| {
+                    ws.shown_workload_logs(cx)
+                        .is_some_and(|(_, tab, _)| ws.sessions_blocked(&tab.cluster, cx).is_none())
+                },
+                |_, a, _| check_pod_stream(a),
+            )
             // The dock's.
             .when::<CloseActiveTab>(|ws, cx| {
                 let dock = ws.dock.read(cx);
@@ -608,6 +670,8 @@ impl Workspace {
                 dock.is_visible() && dock.tab_count() > 1
             })
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
+            .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
+            .when::<ToggleTabErrorDetails>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ReconnectLogs>(|ws, cx| restartable_here(ws, true, cx))
             // Not on a protected cluster: the tab says why, with Unlock… beside it.
             .when::<RestartShell>(|ws, cx| {
@@ -641,6 +705,7 @@ impl Workspace {
             .when::<ToggleTimestamps>(view_open!(log))
             .when::<ToggleWrap>(view_open!(log))
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
+            .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
             .when::<ToggleErrorsOnly>(view_open!(log))
             .when::<ToggleLogRegex>(view_open!(log))
@@ -650,6 +715,9 @@ impl Workspace {
             })
             .add::<ChooseLogRange>(view_open!(log), |_, a, _| {
                 LogView::check_range_choice(a).map(|_| ())
+            })
+            .add::<SetLogSince>(view_open!(log), |_, a, _| {
+                LogView::check_since(a).map(|_| ())
             })
             .when::<FocusSearch>(view_open!(log))
             .when::<NextMatch>(view_open!(log, LogView::has_matches))
@@ -1337,6 +1405,73 @@ impl Workspace {
         self.open_logs_bound(request, member, server, true, window, cx);
     }
 
+    /// Reads one failed stream of the shown workload tab again, in that tab's own session: so on
+    /// the connection it opened on. Refused when the context changed since that tab opened, or
+    /// the pod listed was replaced by another of the same name. No other stream restarts.
+    fn retry_pod_stream(
+        &mut self,
+        action: &RetryPodStream,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = check_pod_stream(action) {
+            let why = super::super::detail::reason(&e);
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let Some((id, tab, _)) = self.shown_workload_logs(cx) else {
+            self.refuse(
+                refused(Opening::Logs, "the dock shows no workload log tab"),
+                cx,
+            );
+            return;
+        };
+        if let Some(reason) = self.sessions_blocked(&tab.cluster, cx) {
+            self.refuse(refused(Opening::Logs, &reason), cx);
+            return;
+        }
+        let dock = self.dock.read(cx);
+        let (Some(DockTab::Logs(view)), Some((opened_on, repointed))) =
+            (dock.tab(id), dock.tab_cluster(id))
+        else {
+            return;
+        };
+        let (view, opened_on) = (view.clone(), opened_on.clone());
+        if !view.read(cx).can_retry() {
+            self.refuse(
+                refused(
+                    Opening::Logs,
+                    "this log tab's stream has ended: reopen the logs to read it again",
+                ),
+                cx,
+            );
+            return;
+        }
+        if !view.read(cx).reads_pod(&action.pod, &action.uid) {
+            let why = format!(
+                "{} is no longer the pod listed: it was replaced or removed",
+                action.pod
+            );
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        if repointed || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on {
+            let shown = self.cluster_names(cx).exact(&tab.cluster);
+            let why = format!("{shown} has changed since this log tab opened");
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        if self.sets.tab_pin(id).is_some()
+            && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
+        {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        view.update(cx, |view, _| {
+            view.retry_stream(&action.pod, &action.uid, &action.container);
+        });
+    }
+
     pub(super) fn select_cluster(
         &mut self,
         action: &SelectCluster,
@@ -1409,13 +1544,34 @@ impl Workspace {
         let Some(view) = self.model.read(cx).keep_watching(&cluster).cloned() else {
             return;
         };
-        if !keep_watching::turns_on(view.status, view.sign_in) {
+        if !keep_watching::saves_on(&view) {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, None));
         } else if let Some(definition) = view.definition {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
         }
+    }
+
+    /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving.
+    /// Turning it on lets no sign-in command run: that takes its background sign-in toggle.
+    fn keep_watching_for_session(&mut self, cluster: &str, on: bool, cx: &mut Context<Self>) {
+        let choice = if on {
+            let Some(definition) = self
+                .model
+                .read(cx)
+                .keep_watching(cluster)
+                .and_then(|view| view.definition)
+            else {
+                return;
+            };
+            SessionKeepWatching::On { definition }
+        } else {
+            SessionKeepWatching::Off
+        };
+        let cluster = cluster.to_owned();
+        self.model
+            .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
     }
 
     /// Opens the confirmation naming the context and its server (and the previous server, when
@@ -1693,6 +1849,17 @@ impl Workspace {
             .and_then(|d| d.discovery.as_ref())
             .and_then(|d| d.kind(kind))
             .is_some_and(|k| k.supports("delete"))
+    }
+
+    /// Whether `cluster`'s discovery says it serves Karpenter v1's NodeClaims. Not known yet: no.
+    pub(in crate::ui) fn karpenter_served(&self, cluster: &str, cx: &App) -> bool {
+        use flint_core::karpenter_protect::{GROUP, NODE_CLAIMS};
+        let claims = flint_core::KindId::new(GROUP, NODE_CLAIMS);
+        self.model
+            .read(cx)
+            .discovered(cluster)
+            .and_then(|d| d.discovery.as_ref())
+            .is_some_and(|d| d.kind(&claims).is_some())
     }
 
     /// Where Scale reads and writes the replica count of `kind` on `cluster`, if it has Scale: a
@@ -2034,6 +2201,19 @@ fn check_pod_logs(action: &OpenPodLogs) -> Result<(), ActionError> {
     Ok(())
 }
 
+/// [`RetryPodStream`] names a pod, its uid and a container.
+fn check_pod_stream(action: &RetryPodStream) -> Result<(), ActionError> {
+    if [&action.pod, &action.container, &action.uid]
+        .iter()
+        .any(|text| text.trim().is_empty())
+    {
+        return Err(ActionError::rejected::<RetryPodStream>(
+            "give the pod, its uid and its container",
+        ));
+    }
+    Ok(())
+}
+
 /// [`OpenSelectorLogs`] takes a namespace and a selector that selects something: an empty
 /// one would follow every pod in the namespace.
 fn check_selector(action: &OpenSelectorLogs) -> Result<(), ActionError> {
@@ -2173,6 +2353,10 @@ mod cluster_text_tests;
 #[cfg(test)]
 #[path = "row_actions_tests.rs"]
 mod row_actions_tests;
+
+#[cfg(test)]
+#[path = "keymap_tests.rs"]
+mod keymap_tests;
 
 #[cfg(test)]
 #[path = "resource_actions_tests.rs"]

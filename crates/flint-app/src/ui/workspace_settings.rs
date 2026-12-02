@@ -25,10 +25,11 @@ use gpui_kit::*;
 use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
+use super::super::settings_keep_watching::KeepWatchingColumn;
 use super::super::settings_view::{
     self, ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
-    EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
-    SaveSettings, Saving, ShowSettingsSection, Stop, Then,
+    EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl,
+    RevertSettings, SaveSettings, Saving, ShowSettingsSection, Stop, Then,
 };
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::SettingsState;
@@ -72,7 +73,9 @@ impl Render for SettingsModal {
         let height = (window.viewport_size().height - px(2. * MODAL_MARGIN))
             .min(px(MODAL_HEIGHT))
             .max(px(0.));
-        let page = workspace.read(cx).render_settings_page(cx.theme(), cx);
+        let page = workspace
+            .read(cx)
+            .render_settings_page(self.workspace.clone(), cx.theme(), cx);
         let modal = div()
             .id("settings-modal")
             .w_full()
@@ -103,6 +106,7 @@ impl Workspace {
             .when::<PreviousSettingsControl>(open)
             .when::<ActivateSettingsControl>(open)
             .when::<EditAppearance>(editable)
+            .when::<EditKeymap>(editable)
             .when::<EditDesktopNotifications>(editable)
             .when::<EditWatchMode>(editable)
             // A threshold still being typed is entered by Save, which then checks the draft,
@@ -136,6 +140,7 @@ impl Workspace {
         .bind::<EditAppearance>(|ws, action, _, cx| {
             ws.edit_settings(Change::Appearance(action.appearance), cx)
         })
+        .bind::<EditKeymap>(|ws, action, _, cx| ws.edit_settings(Change::Keymap(action.keymap), cx))
         .bind::<EditDesktopNotifications>(|ws, action, _, cx| {
             ws.edit_settings(Change::DesktopNotifications(action.enabled), cx)
         })
@@ -414,12 +419,31 @@ impl Workspace {
         if !self.can_save_settings(cx) {
             return;
         }
+        // A switch turned on for a definition changed since refuses the whole Save: it was not
+        // agreed to what runs now.
+        if self.refuse_stale_keep_watching(cx) {
+            cx.notify();
+            return;
+        }
+        // A cluster whose sign-in runs a command, turned on without its consent, stays off, and
+        // Settings stays open (a Save and close or quit included) so its row can say why.
+        let then = if self.decline_unconsented_keep_watching(cx) {
+            if !self.can_save_settings(cx) {
+                cx.notify();
+                return;
+            }
+            None
+        } else {
+            then
+        };
         let writes = self.settings_page.draft.edits();
-        let reply = self
-            .model
-            .read(cx)
-            .core()
-            .write_settings(SettingsDraft::confirmed(&writes, confirmed.as_ref()));
+        // Each cluster turned on with its row's switch on carries that consent, which the core
+        // gives with the write, so a Save answered late loses nothing.
+        let sent =
+            self.signed_keep_watching(SettingsDraft::confirmed(&writes, confirmed.as_ref()), cx);
+        self.model
+            .update(cx, |model, _| model.settings_saving(&sent));
+        let reply = self.model.read(cx).core().write_settings(sent);
         let written = writes.clone();
         let answer = cx.spawn_in(window, async move |this, cx| {
             let result = reply.await;
@@ -471,6 +495,7 @@ impl Workspace {
             Ok(_) => {
                 self.settings_page.draft.saved(writes);
                 self.saved_thresholds_page();
+                self.saved_keep_watching(writes);
                 if self.has_settings_draft(cx) {
                     if !saving.after.is_empty() {
                         self.settings_page.save_note = Some(EDITED_WHILE_SAVING.to_owned());
@@ -554,6 +579,7 @@ impl Workspace {
             Stop::SaveAnyway | Stop::Save => self.save_settings(None, window, cx),
             Stop::Section(section) => self.show_settings_section(section, window, cx),
             Stop::Appearance(appearance) => self.edit_settings(Change::Appearance(appearance), cx),
+            Stop::Keymap(keymap) => self.edit_settings(Change::Keymap(keymap), cx),
             Stop::DesktopNotifications => {
                 let file = self.model.read(cx).settings.clone();
                 let on = self.settings_page.draft.shown(&file).desktop_notifications;
@@ -574,18 +600,34 @@ impl Workspace {
         settings_view::banner_shown(&self.settings_page, &self.model.read(cx).settings)
     }
 
-    /// The Settings view, drawn in its modal, while it is open.
-    fn render_settings_page(&self, theme: &Theme, cx: &App) -> Option<AnyElement> {
+    /// The Settings view, drawn in its modal, while it is open. `workspace` is this one, for the
+    /// background sign-in switches of Cluster overrides.
+    fn render_settings_page(
+        &self,
+        workspace: WeakEntity<Workspace>,
+        theme: &Theme,
+        cx: &App,
+    ) -> Option<AnyElement> {
         if !self.settings_page.open {
             return None;
         }
         let clusters = self.settings_clusters(cx);
         let model = self.model.read(cx);
+        let keep = KeepWatchingColumn {
+            views: model.keep_watching_views(),
+            // The switch's handler alone records consent.
+            on_consent: Rc::new(move |context: &str, shown: Option<u64>, cx: &mut App| {
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.consent_to_settings_sign_in(context, shown, cx);
+                });
+            }),
+        };
         Some(settings_view::render(
             &self.settings_page,
             &model.settings,
             model.settings_error.is_some(),
             &clusters,
+            &keep,
             theme,
         ))
     }
@@ -599,8 +641,12 @@ impl Workspace {
     pub(super) fn settings_view_state(&self, cx: &App) -> SettingsState {
         let clusters = self.settings_clusters(cx);
         let model = self.model.read(cx);
-        self.settings_page
-            .state(&model.settings, model.settings_error.is_some(), &clusters)
+        self.settings_page.state(
+            &model.settings,
+            model.settings_error.is_some(),
+            &clusters,
+            &model.keep_watching_views(),
+        )
     }
 
     /// Whether Settings holds edits not yet written, a Save under way included: the draft (its

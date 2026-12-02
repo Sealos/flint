@@ -21,6 +21,8 @@ pub struct AppState {
     pub dialog: Option<DialogState>,
     /// The `appearance` setting: `system`, `light` or `dark`.
     pub appearance: &'static str,
+    /// The keymap in use (the saved `keymap` setting): `default` or `terminal`.
+    pub keymap: &'static str,
     /// Where the contexts come from.
     pub kubeconfig: KubeconfigState,
     pub clusters: Vec<ClusterState>,
@@ -32,6 +34,8 @@ pub struct AppState {
     pub main: Main,
     pub header: Option<HeaderState>,
     pub nav: Option<NavState>,
+    /// The navigation pane's width in points, as shown (0 while it is hidden).
+    pub nav_width: f32,
     pub list: Option<ListState>,
     pub detail: Option<DetailState>,
     /// The cluster's own dashboard (the overview), while it is open.
@@ -50,6 +54,9 @@ pub struct AppState {
     pub sets: ClusterSetsState,
     /// The Settings modal and its draft.
     pub settings: SettingsState,
+    /// How many presses asked the system to move or zoom the window (a press on the bare top
+    /// rows does; one on a control must not).
+    pub window_move_requests: usize,
 }
 
 /// What the External Secrets screen is in.
@@ -159,6 +166,8 @@ pub struct SettingsState {
     pub edited: Vec<String>,
     /// The values shown: the file with the edits on top.
     pub appearance: &'static str,
+    /// The `keymap` setting: `default` or `terminal`.
+    pub keymap: &'static str,
     pub desktop_notifications: bool,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
@@ -243,6 +252,13 @@ pub struct OverrideRowState {
     pub alerts: &'static str,
     /// `default`, `all` or `on_view`.
     pub watch_mode: &'static str,
+    /// Whether it is kept watched in the background, with the draft on top.
+    pub keep_watching: bool,
+    /// Why the last Save left Keep watching off, if it did.
+    pub keep_watching_note: Option<String>,
+    /// While the draft turns it on and its sign-in runs a command: whether its background
+    /// sign-in switch is on. `null` when no switch is shown.
+    pub sign_in_consent: Option<bool>,
 }
 
 /// A value typed that its setting does not accept.
@@ -542,6 +558,8 @@ pub struct ClusterState {
     /// The sidebar's keyboard cursor is on it (shown with the focus ring while the sidebar
     /// has focus).
     pub cursor: bool,
+    /// What its sign-in waits for, if it waits ("waiting for the sign-in of …").
+    pub sign_in_wait: Option<String>,
 }
 
 /// What the main area shows.
@@ -587,6 +605,9 @@ pub struct HomeCardState {
     pub sign_in: bool,
     /// Why its Sign in is shown disabled, if so.
     pub sign_in_disabled: Option<&'static str>,
+    /// What its sign-in waits for, if it waits ("waiting for the sign-in of …"): the card says
+    /// so in place of `status`, with a Cancel in place of its Sign in.
+    pub sign_in_wait: Option<String>,
 }
 
 /// A cluster not kept watching, in the home screen's list.
@@ -615,12 +636,17 @@ pub struct HeaderState {
 }
 
 /// The resource navigation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NavState {
     /// `discovering`, `failed` or `ready`.
     pub status: &'static str,
     pub error: Option<String>,
+    /// How far the list is scrolled, in points (0 at the top).
+    pub scroll_offset: f32,
     pub sections: Vec<NavSectionState>,
+    /// API groups under the empty groups row.
+    pub empty_groups: usize,
+    pub empty_groups_expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -628,6 +654,9 @@ pub struct NavSectionState {
     pub title: String,
     pub collapsed: bool,
     pub count: usize,
+    /// Kinds under the section's more row.
+    pub more: usize,
+    pub more_expanded: bool,
     /// The navigation's keyboard cursor is on its header (shown with the focus ring while the
     /// navigation has focus).
     pub cursor: bool,
@@ -672,6 +701,12 @@ pub struct ListState {
     pub filter: String,
     pub sort: Option<SortState>,
     pub wide: bool,
+    /// The ReplicaSet revision preference, when the list offers the toggle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_old_revisions: Option<bool>,
+    /// The number in the list header when old revisions are hidden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_revisions_hidden: Option<usize>,
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
@@ -692,10 +727,22 @@ pub struct RowState {
     pub namespace: Option<String>,
     pub name: String,
     pub selected: bool,
+    /// a scaled-to-zero workload or an old ReplicaSet revision shown while old revisions are hidden.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dimmed: bool,
+    /// the dot and rollout of the flint ready cell, when shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyState>,
     /// Cell text as drawn (Secret cells masked), one per column.
     pub cells: Vec<String>,
     /// The same cells by column name, for `wait_for`'s `any`: `{"Status": "Running"}`.
     pub cells_by_column: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyState {
+    pub health: &'static str,
+    pub rollout: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -902,6 +949,8 @@ pub struct LogTabState {
     pub timestamps: bool,
     /// Workload lines show their `[pod/container]` prefix.
     pub sources: bool,
+    /// A workload's lines are grouped by pod, not merged into one timeline.
+    pub grouped: bool,
     pub wrap: bool,
     pub search: SearchState,
     /// The filtered view (UP-48).

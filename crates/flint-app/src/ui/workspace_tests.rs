@@ -15,8 +15,8 @@ use crate::ui::list::ResourceList;
 use crate::ui::nav::NavPanel;
 use crate::ui::registry::{self, ActionError};
 use crate::ui::support_tests::{
-    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_window_over,
-    open_workspace,
+    TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_replicaset_workspace,
+    open_window_over, open_workspace, replicasets,
 };
 use crate::ui::view_state::Focus;
 
@@ -251,6 +251,121 @@ async fn clicks_keep_focus_and_keys_follow(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(t.workspace.read_with(cx, |ws, _| ws.detail.is_none()));
+}
+
+#[gpui_kit::test]
+async fn opening_an_old_revision_by_name_reveals_only_that_row(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("active", 1), ("old-a", 0), ("old-b", 0)])
+        .await;
+    let list = t.list(cx).unwrap();
+    let changes = Rc::new(Cell::new(0));
+    let recorded = changes.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&list, move |_, event, _| {
+            if matches!(
+                event,
+                crate::ui::list::ListEvent::ShowOldRevisionsChanged(_)
+            ) {
+                recorded.set(recorded.get() + 1);
+            }
+        })
+    });
+
+    t.click(cx, "list-filter");
+    t.type_text(cx, "active");
+    t.dispatch(
+        cx,
+        "workspace::OpenObject",
+        json!({"kind": "replicasets", "namespace": "demo", "name": "old-a"}),
+    )
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_some()
+    })
+    .await;
+
+    let name = t
+        .detail(cx)
+        .unwrap()
+        .read_with(cx, |detail, _| detail.object().name.clone());
+    assert_eq!(name, "old-a");
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.filter, "active");
+    assert_eq!(state.show_old_revisions, Some(false));
+    assert_eq!(state.old_revisions_hidden, Some(1));
+    assert_eq!(state.count, "2");
+    assert_eq!(state.rows.len(), 2);
+    assert!(
+        state
+            .rows
+            .iter()
+            .any(|row| row.name == "old-a" && row.selected && row.dimmed)
+    );
+
+    t.click(cx, "row-uid-active");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("row-uid-old-a").is_none()
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.count, "1");
+    assert_eq!(state.old_revisions_hidden, Some(2));
+    assert_eq!(changes.get(), 0);
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.ui_state.show_old_revisions("kind-alpha"))
+    );
+}
+
+#[gpui_kit::test]
+async fn hiding_a_selected_revision_preserves_dock_focus_and_returns_detail_focus(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_replicaset_workspace(cx, dir.path(), &[("revision", 1)]).await;
+    let list = t.list(cx).unwrap();
+    let (_id, _shell) = open_fake_shell(cx, &t);
+    let shell_focus = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock
+            .read(cx)
+            .active_terminal()
+            .unwrap()
+            .read(cx)
+            .tab_focus()
+    });
+    for (version, focus_detail) in [(2, false), (4, true)] {
+        t.feed_list(cx, replicasets(&[("revision", 1)], version))
+            .await;
+        t.click(cx, "row-uid-revision");
+        let detail = t.detail(cx).unwrap();
+        let focus = if focus_detail {
+            detail.read_with(cx, |detail, _| detail.focus_handle().clone())
+        } else {
+            shell_focus.clone()
+        };
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        t.feed_list(cx, replicasets(&[("revision", 0)], version + 1))
+            .await;
+        assert!(t.detail(cx).is_none());
+        assert_eq!(t.selected(cx), None);
+        assert_eq!(t.row_count(cx), 0);
+        cx.update_window(t.window, |_, window, cx| {
+            let expected = if focus_detail {
+                list.read(cx).focus_handle()
+            } else {
+                &shell_focus
+            };
+            assert!(
+                expected.is_focused(window),
+                "detail initially focused: {focus_detail}"
+            );
+        })
+        .unwrap();
+    }
 }
 
 // A cluster switch drops the focused list; focus comes back to the workspace, so its actions
@@ -517,7 +632,8 @@ fn click_compare_entry(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
 }
 
-// covers #449: the menu compares the row it opened on, even if the selection moved since.
+// covers #449: the menu compares the row it opened on; once the selection moves to another row
+// it closes rather than compare either row.
 #[gpui_kit::test]
 async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -533,6 +649,18 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     )
     .unwrap();
     cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_none(),
+            "the menu closes once another row is shown"
+        );
+    })
+    .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.dock.read(cx).active_compare().is_none());
+    });
+    right_click_row(cx, t.window, "web").await;
     click_compare_entry(cx, &t);
     let key = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -544,10 +672,10 @@ async fn a_row_menu_compares_its_own_row(cx: &mut TestAppContext) {
     assert_eq!(target.name, "web");
 }
 
-// covers #449: a read-only kind gets the entry when there is a cluster to compare with, and no
-// menu at all (keeping the focus) when there is none.
+// covers #449, #251: a read-only kind gets the Compare entry when there is a cluster to compare
+// with; with none, its menu has Copy Name alone.
 #[gpui_kit::test]
-async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
+async fn a_read_only_kind_is_offered_compare_and_copy_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     // Trust the origin so cluster protection does not add an Unlock entry.
     std::fs::write(
@@ -616,17 +744,16 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     right_click_row(cx, handle, "web").await;
-    let (shown, focus) = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            (
-                window.try_find("popup-menu").is_some(),
-                workspace.update(cx, |ws, cx| ws.view_state(window, cx).focus),
-            )
-        })
-        .unwrap();
-    assert!(!shown, "nothing to offer with no other cluster");
-    assert_eq!(focus, Focus::List);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.within("popup-menu");
+        let labels: Vec<_> = (0usize..)
+            .map_while(|ix| menu.try_find(ix))
+            .map(|item| item.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(labels, ["Copy Name"], "no other cluster to compare with");
+    })
+    .unwrap();
 
     model.update(cx, |model, cx| {
         model.feed(
@@ -645,7 +772,7 @@ async fn a_read_only_kind_is_offered_compare_alone(cx: &mut TestAppContext) {
             .map_while(|ix| menu.try_find(ix))
             .map(|item| item.label().unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(labels, ["Compare Across Clusters"]);
+        assert_eq!(labels, ["Compare Across Clusters", "", "Copy Name"]);
         menu.click(0usize, cx);
     })
     .unwrap();
@@ -781,7 +908,7 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(labels(cx), ["web · app on kind-alpha"]);
+    assert_eq!(labels(cx), ["Logs: web · app on kind-alpha"]);
     t.focus_workspace(cx);
     t.dispatch(cx, "detail::OpenLogs", Value::Null).unwrap();
     cx.run_until_parked();
@@ -803,7 +930,10 @@ async fn tabs_are_pinned_to_their_server(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         labels(cx),
-        ["web · app on kind-alpha", "web · app #2 on kind-alpha"]
+        [
+            "Logs: web · app on kind-alpha",
+            "Logs: web · app #2 on kind-alpha"
+        ]
     );
     let active = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
@@ -842,10 +972,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     ));
     t.dispatch(cx, "detail::OpenShell", Value::Null).unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        dock_tabs(cx, &t),
-        (true, vec!["Shell: web · app".to_owned()])
-    );
+    assert_eq!(dock_tabs(cx, &t), (true, vec!["web · app".to_owned()]));
     let first = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
@@ -868,11 +995,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     cx.run_until_parked();
     assert_eq!(
         dock_tabs(cx, &t).1,
-        [
-            "Shell: web · app",
-            "Shell: web · app",
-            "Shell: web · sidecar"
-        ]
+        ["web · app", "web · app", "web · sidecar"]
     );
     let shell = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
@@ -913,10 +1036,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     t.dispatch(cx, "dock::CloseTab", json!({ "tab": id }))
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        dock_tabs(cx, &t).1,
-        ["Shell: web · app", "Shell: web · app"]
-    );
+    assert_eq!(dock_tabs(cx, &t).1, ["web · app", "web · app"]);
     assert!(shell.upgrade().is_none(), "closing a tab ends its session");
 }
 
@@ -998,11 +1118,11 @@ async fn the_tab_list_opens_from_the_keyboard(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert!(
-        entries[0].starts_with("web · app — kind-alpha · "),
+        entries[0].starts_with("Logs: web · app — kind-alpha · "),
         "{entries:?}"
     );
     assert!(
-        entries[1].starts_with("web · sidecar — kind-alpha · "),
+        entries[1].starts_with("Logs: web · sidecar — kind-alpha · "),
         "{entries:?}"
     );
     cx.update_window(t.window, |_, window, cx| {

@@ -1809,6 +1809,154 @@ async fn stored_rows_are_read_without_another_request() {
     task.abort();
 }
 
+fn object_counts(registry: &HubRegistry, cluster: &str) -> Vec<(KindId, usize)> {
+    registry
+        .object_counts(cluster)
+        .into_iter()
+        .map(|(kind, count)| (kind, count.objects))
+        .collect()
+}
+
+// covers UP-57: the navigation reads how many objects each watch holds without a subscriber
+// and without another request. The count is in the hub before the state reads Synced, an
+// empty first list reads as zero, and later events move it.
+#[tokio::test(start_paused = true)]
+async fn object_counts_are_read_from_the_watch_without_another_request() {
+    let fake = Fake::new();
+    fake.list(
+        "pods",
+        pod_table(
+            &[
+                ("u1", "demo", "a", "Running"),
+                ("u2", "demo", "b", "Running"),
+            ],
+            true,
+            "10",
+        ),
+    );
+    let registry = HubRegistry::default();
+    let hub = registry.get_or_create("c", &pods().id());
+    let epoch = hub.take_over(KindSnapshot::default());
+    let at_synced = Arc::new(Mutex::new(None));
+    let seen = at_synced.clone();
+    *hub.state_probe.lock().unwrap() = Some(Box::new(move |h: &Hub| {
+        if h.state() == SyncState::Synced {
+            seen.lock().unwrap().get_or_insert(h.objects());
+        }
+    }));
+    let engine = engine::Engine::new(
+        "c".into(),
+        pods(),
+        fake.clone(),
+        hub.clone(),
+        epoch,
+        config(),
+        Arc::new(tokio::sync::Semaphore::new(4)),
+    );
+    let task = tokio::spawn(engine.run(Feed::Watch));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.states("c") != [(pods().id(), SyncState::Synced)] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watch lists");
+    assert_eq!(*at_synced.lock().unwrap(), Some(2), "counted before Synced");
+    let (lists, watches) = (fake.list_calls("pods"), fake.watch_requests("pods").len());
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 2)]);
+    assert_eq!(hub.listeners(), 0);
+
+    fake.sender("pods")
+        .unwrap()
+        .send(event("DELETED", pod("u1", "demo", "Running", "11", false)))
+        .unwrap();
+    fake.sender("pods")
+        .unwrap()
+        .send(event("ADDED", pod("u3", "c", "Running", "12", true)))
+        .unwrap();
+    fake.sender("pods")
+        .unwrap()
+        .send(event("ADDED", pod("u4", "d", "Running", "13", true)))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 3)]);
+    assert!(hub.object_count().ever_had);
+    assert_eq!(hub.object_count().limited_to, None);
+    assert_eq!(fake.list_calls("pods"), lists, "no list");
+    assert_eq!(fake.watch_requests("pods").len(), watches, "no watch");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_first_list_reads_as_synced_with_no_objects() {
+    let fake = Fake::new();
+    fake.list("pods", pod_table(&[], true, "10"));
+    let registry = HubRegistry::default();
+    let hub = registry.get_or_create("c", &pods().id());
+    let epoch = hub.take_over(KindSnapshot::default());
+    let engine = engine::Engine::new(
+        "c".into(),
+        pods(),
+        fake.clone(),
+        hub.clone(),
+        epoch,
+        config(),
+        Arc::new(tokio::sync::Semaphore::new(4)),
+    );
+    let task = tokio::spawn(engine.run(Feed::Watch));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.states("c") != [(pods().id(), SyncState::Synced)] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watch lists");
+    assert_eq!(object_counts(&registry, "c"), [(pods().id(), 0)]);
+    task.abort();
+}
+
+// A namespace-limited kind counts the objects of the namespaces it lists, summed over its lanes.
+#[tokio::test(start_paused = true)]
+async fn a_namespace_limited_kind_counts_its_lanes_together() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    fake.list(
+        "pods/a",
+        pod_table(&[("u1", "a", "x", "Running")], true, "10"),
+    );
+    fake.list(
+        "pods/b",
+        pod_table(
+            &[("u2", "b", "y", "Running"), ("u3", "b", "z", "Running")],
+            true,
+            "20",
+        ),
+    );
+    let (_scope_tx, scope) = tokio::sync::watch::channel::<Arc<[String]>>(Arc::from(vec![
+        "a".to_owned(),
+        "b".to_owned(),
+    ]));
+    let (task, rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while hub.state() != SyncState::Synced {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the lanes list");
+    assert_eq!(hub.objects(), 3);
+    let count = hub.object_count();
+    assert_eq!(
+        count.limited_to.as_deref(),
+        Some(&["a".to_owned(), "b".to_owned()][..])
+    );
+    assert!(count.ever_had);
+    task.abort();
+}
+
 // ---- watch manager ----------------------------------------------------------------------
 
 fn kinds() -> Vec<KindInfo> {

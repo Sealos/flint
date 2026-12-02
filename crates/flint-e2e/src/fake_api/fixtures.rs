@@ -284,6 +284,145 @@ pub fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// KEDA's `scaledobjects`, which the recorded cluster does not serve.
+pub fn scaled_objects() -> Gvr {
+    Gvr::new("keda.sh", "v1alpha1", "scaledobjects")
+}
+
+/// Karpenter's `nodepools`, which the recorded cluster does not serve.
+pub fn node_pools() -> Gvr {
+    Gvr::new("karpenter.sh", "v1", "nodepools")
+}
+
+/// Karpenter's `nodeclaims`, which the recorded cluster does not serve.
+pub fn node_claims() -> Gvr {
+    Gvr::new("karpenter.sh", "v1", "nodeclaims")
+}
+
+/// One resource an add-on's group serves, for [`copy_with_add_on`].
+struct AddOnResource {
+    resource: &'static str,
+    kind: &'static str,
+    singular: &'static str,
+    namespaced: bool,
+}
+
+/// Copies the fixtures in `from` to `to`, adding KEDA's `scaledobjects` with none of them yet,
+/// for a server that serves KEDA.
+pub fn copy_with_keda(from: &Path, to: &Path) -> Result<()> {
+    copy_with_add_on(
+        from,
+        to,
+        &scaled_objects(),
+        &[AddOnResource {
+            resource: "scaledobjects",
+            kind: "ScaledObject",
+            singular: "scaledobject",
+            namespaced: true,
+        }],
+    )
+}
+
+/// Copies the fixtures in `from` to `to`, adding Karpenter's `nodepools` and `nodeclaims` with
+/// none of them yet, for a server that serves Karpenter.
+pub fn copy_with_karpenter(from: &Path, to: &Path) -> Result<()> {
+    copy_with_add_on(
+        from,
+        to,
+        &node_pools(),
+        &[
+            AddOnResource {
+                resource: "nodepools",
+                kind: "NodePool",
+                singular: "nodepool",
+                namespaced: false,
+            },
+            AddOnResource {
+                resource: "nodeclaims",
+                kind: "NodeClaim",
+                singular: "nodeclaim",
+                namespaced: false,
+            },
+        ],
+    )
+}
+
+/// Copies the fixtures and adds one group, at the group and version of `group`, serving
+/// `resources` with no objects.
+fn copy_with_add_on(
+    from: &Path,
+    to: &Path,
+    group: &Gvr,
+    resources: &[AddOnResource],
+) -> Result<()> {
+    copy_tree(from, to)?;
+    let layout = Layout::new(to);
+    let discovery = layout.discovery_groups();
+    let mut groups = read_json(&discovery)?;
+    let Some(items) = groups["items"].as_array_mut() else {
+        bail!("{} has no items", discovery.display());
+    };
+    let listed: Vec<Value> = resources
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "resource": r.resource,
+                "responseKind": {"group": group.group, "kind": r.kind, "version": group.version},
+                "scope": if r.namespaced { "Namespaced" } else { "Cluster" },
+                "singularResource": r.singular,
+                "verbs": ["delete", "deletecollection", "get", "list", "patch", "create",
+                          "update", "watch"],
+            })
+        })
+        .collect();
+    items.push(serde_json::json!({
+        "metadata": {"name": group.group},
+        "versions": [{"freshness": "Current", "version": group.version, "resources": listed}],
+    }));
+    write_json(&discovery, &groups)?;
+    for r in resources {
+        let gvr = Gvr::new(&group.group, &group.version, r.resource);
+        write_json(
+            &layout.table(&gvr),
+            &serde_json::json!({
+                "apiVersion": "meta.k8s.io/v1",
+                "kind": "Table",
+                "metadata": {"resourceVersion": "1"},
+                "columnDefinitions": [
+                    {"name": "Name", "type": "string", "format": "name", "priority": 0},
+                    {"name": "Age", "type": "date", "format": "", "priority": 0},
+                ],
+                "rows": [],
+            }),
+        )?;
+        write_json(
+            &layout.objects(&gvr),
+            &serde_json::json!({
+                "apiVersion": format!("{}/{}", group.group, group.version),
+                "kind": format!("{}List", r.kind),
+                "metadata": {"resourceVersion": "1"},
+                "items": [],
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("listing {}", from.display()))? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying to {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn load_by_gvr(dir: &Path) -> Result<BTreeMap<Gvr, Value>> {
     let mut map = BTreeMap::new();
     for file in json_files(dir)? {
@@ -300,6 +439,26 @@ fn load_by_gvr(dir: &Path) -> Result<BTreeMap<Gvr, Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_copy_with_karpenter_serves_node_pools_and_claims_and_keeps_the_rest() {
+        let to = tempfile::tempdir().unwrap();
+        copy_with_karpenter(Path::new(FIXTURES_DIR), to.path()).unwrap();
+        let fixtures = Fixtures::load(&Layout::new(to.path())).unwrap();
+        for gvr in [node_pools(), node_claims()] {
+            assert!(fixtures.resources.get(&gvr).is_some_and(|r| !r.namespaced));
+        }
+        assert!(fixtures.resources.get(&Gvr::core("pods")).is_some());
+    }
+
+    #[test]
+    fn a_copy_with_keda_serves_scaled_objects_and_keeps_the_rest() {
+        let to = tempfile::tempdir().unwrap();
+        copy_with_keda(Path::new(FIXTURES_DIR), to.path()).unwrap();
+        let fixtures = Fixtures::load(&Layout::new(to.path())).unwrap();
+        assert!(fixtures.resources.get(&scaled_objects()).is_some());
+        assert!(fixtures.resources.get(&Gvr::core("pods")).is_some());
+    }
 
     #[test]
     fn paths_round_trip_and_name_the_core_group() {

@@ -30,6 +30,7 @@ use super::super::dashboard::set::AGE_OUT_INTERVAL;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
+use super::super::keep_watching;
 use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
 };
@@ -406,25 +407,33 @@ impl Workspace {
                 let summary = self.cluster_summary(&cluster, cx);
                 let server = summary.and_then(|summary| summary.info.server.as_deref());
                 let now = summary.and_then(|summary| summary.info.grant_server());
+                let view = model.keep_watching(&cluster);
+                // The route kept watching for: the session's choice's, else the saved entry's.
                 let route = home::CardRoute {
                     now: now.as_deref(),
-                    kept: model
-                        .settings
-                        .watched_cluster(&cluster)
-                        .map(|entry| entry.server.as_str()),
+                    kept: view.and_then(|view| view.route.as_deref()),
                 };
                 let sign_in = home::card_sign_in(
                     &cluster,
-                    model.keep_watching(&cluster),
+                    view,
                     server,
                     route,
                     active == Some(cluster.as_str()) || in_set(&cluster),
                 );
+                // A connected cluster's refresh waiting is no click to withdraw.
+                let connected = self
+                    .cluster_summary(&cluster, cx)
+                    .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
+                let waiting_for = model.sign_in_waits_for(&cluster);
                 WatchedCard {
                     card: self.home_card(&cluster, status, cx),
                     shown: names.exact(&cluster),
+                    cancel: waiting_for.is_some() && !connected,
+                    waiting_for,
                     cluster,
                     status,
+                    session: view.and_then(|view| view.session),
+                    session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
             })
@@ -452,13 +461,19 @@ impl Workspace {
             unwatched: plan
                 .unwatched
                 .into_iter()
-                .map(|cluster| HomeRow {
-                    label: names.of(&cluster),
-                    tag: self
-                        .cluster_summary(&cluster, cx)
-                        .and_then(|c| model.cluster_tag(c)),
-                    keep: home::keep_button(model.keep_watching(&cluster), settings_ok),
-                    cluster,
+                .map(|cluster| {
+                    let view = model.keep_watching(&cluster);
+                    let (state, state_tip) = home::row_state(view);
+                    HomeRow {
+                        label: names.of(&cluster),
+                        tag: self
+                            .cluster_summary(&cluster, cx)
+                            .and_then(|c| model.cluster_tag(c)),
+                        keep: home::keep_button(view, settings_ok),
+                        state,
+                        state_tip,
+                        cluster,
+                    }
                 })
                 .collect(),
         }
@@ -873,12 +888,16 @@ impl Workspace {
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
                     status: home::status_word(watched.status),
+                    sign_in_wait: watched.waiting_for.clone(),
                     card: watched.card.map(|card| card.card.description()),
                     version: watched.card.and_then(|card| card.version.clone()),
-                    sign_in: matches!(watched.sign_in, Some(Ok(_))),
+                    // A click waiting for the sign-in slot shows its Cancel instead.
+                    sign_in: watched.waiting_for.is_none()
+                        && matches!(watched.sign_in, Some(Ok(_))),
                     sign_in_disabled: watched
                         .sign_in
                         .as_ref()
+                        .filter(|_| watched.waiting_for.is_none())
                         .and_then(|s| s.as_ref().err().copied()),
                 })
                 .collect(),

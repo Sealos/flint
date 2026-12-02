@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use flint_core::activity::ActivityRecord;
 use flint_core::handle::{ActivationRefused, ReadPin};
-use flint_core::keep_watching::KeepWatchView;
+use flint_core::keep_watching::{KeepWatchView, SessionKeepWatching};
 use flint_core::settings::{AiExposureState, AiScope, ClusterTag, TrustState};
 use flint_core::{
     Appearance, ClusterDiscovery, ClusterId, ClusterSummary, Command, ConnectionState, CoreHandle,
@@ -60,8 +60,12 @@ pub struct ClustersModel {
     pub activity_keys: flint_core::activity::ServerKeys,
     /// Each cluster's keep-watching toggle, as the core last reported it.
     keep_watching: Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>>,
+    /// Background sign-in clicks whose offer is awaited: only the newest one's answer counts.
+    sign_in_asks: super::keep_watching::SignInAsks,
     /// The selected cluster's connection attempts, while it is not connected.
     connection_progress: Option<flint_core::ConnectionProgress>,
+    /// Which cluster each cluster's sign-in waits for, as the core last reported it.
+    sign_in_waits: Arc<std::collections::BTreeMap<ClusterId, flint_core::SignInWait>>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
     startup_cluster: Option<String>,
     /// How many times the person navigated (`Workspace::navigated`),
@@ -116,8 +120,10 @@ impl ClustersModel {
             ahead: HashMap::new(),
             agent_activity: Arc::default(),
             connection_progress: None,
+            sign_in_waits: Arc::default(),
             activity_keys: Default::default(),
             keep_watching: Arc::default(),
+            sign_in_asks: Default::default(),
             startup_cluster,
             navigation_epoch: 0,
             picked: None,
@@ -159,6 +165,7 @@ impl ClustersModel {
                 }
             }
             Event::ConnectionProgress(progress) => self.connection_progress = progress,
+            Event::SignInWaits(waits) => self.sign_in_waits = waits,
             Event::WritesEnded {
                 cluster,
                 write_epoch,
@@ -278,6 +285,20 @@ impl ClustersModel {
     /// `Event::Error`, which arrives after this (both channels are FIFO).
     fn send(&mut self, command: Command) {
         self.last_error = None;
+        // An Off drops the background sign-in click still awaiting its offer.
+        if let Command::RevokeBackgroundSignIn(cluster)
+        | Command::DisconnectCluster(cluster)
+        | Command::SetKeepWatching {
+            cluster,
+            definition: None,
+        }
+        | Command::SetSessionKeepWatching {
+            cluster,
+            choice: SessionKeepWatching::Off | SessionKeepWatching::UseSaved,
+        } = &command
+        {
+            self.sign_in_asks.off(cluster);
+        }
         self.core.send(command);
     }
 
@@ -321,9 +342,36 @@ impl ClustersModel {
         self.send(Command::SetWatchMode { cluster, mode });
     }
 
+    /// What `cluster`'s sign-in waits for, if it waits, as a lowercase phrase ("waiting for the
+    /// sign-in of …"): one sign-in that may prompt runs at a time.
+    pub fn sign_in_waits_for(&self, cluster: &str) -> Option<String> {
+        self.sign_in_waits
+            .get(cluster)
+            .map(|wait| super::connection_progress::sign_in_wait_phrase(cluster, wait))
+    }
+
+    /// Withdraws `cluster`'s Sign in click while it waits for the sign-in slot: nothing runs.
+    pub fn cancel_sign_in(&mut self, cluster: ClusterId) {
+        self.send(Command::CancelSignIn(cluster));
+    }
+
+    /// Sets the sign-in waits as the core would report them.
+    #[cfg(test)]
+    pub fn set_sign_in_waits_for_test(
+        &mut self,
+        waits: std::collections::BTreeMap<ClusterId, flint_core::SignInWait>,
+    ) {
+        self.sign_in_waits = Arc::new(waits);
+    }
+
     /// `cluster`'s keep-watching toggle, once the core has reported it.
     pub fn keep_watching(&self, cluster: &str) -> Option<&KeepWatchView> {
         self.keep_watching.get(cluster)
+    }
+
+    /// Every cluster's keep-watching toggle, as the core last reported them.
+    pub fn keep_watching_views(&self) -> Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>> {
+        self.keep_watching.clone()
     }
 
     /// Sets the keep-watching toggles as the core would report them.
@@ -344,9 +392,28 @@ impl ClustersModel {
         });
     }
 
+    /// Sets keeping `cluster` watched for this session only, or uses its saved choice again.
+    /// Nothing is written. Turning it on never lets an exec plugin run either.
+    pub fn set_session_keep_watching(&mut self, cluster: ClusterId, choice: SessionKeepWatching) {
+        self.send(Command::SetSessionKeepWatching { cluster, choice });
+    }
+
     /// Stops everything the core runs for `cluster` until it is selected again.
     pub(in crate::ui) fn disconnect(&mut self, cluster: ClusterId) {
         self.send(Command::DisconnectCluster(cluster));
+    }
+
+    /// Before a Settings save of `writes` is sent: keep watching turned off drops that cluster's
+    /// background sign-in click still awaiting its offer, as the toggle's Off does.
+    pub(in crate::ui) fn settings_saving(
+        &mut self,
+        writes: &[flint_core::settings::SettingsWrite],
+    ) {
+        for write in writes {
+            if let flint_core::settings::SettingsWrite::KeepWatching { context, on: None } = write {
+                self.sign_in_asks.off(context);
+            }
+        }
     }
 
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
@@ -366,14 +433,26 @@ impl ClustersModel {
             cx.notify();
             return;
         }
-        let offer = self.core.offer_keep_watching(&cluster, shown);
+        let ask = self.sign_in_asks.ask(&cluster);
+        let view = self.keep_watching.get(&cluster);
+        let origin = super::keep_watching::approval_origin(view);
+        let saved = view.map(|view| view.saved);
+        let offer = self
+            .core
+            .offer_keep_watching_for(&cluster, shown, origin, saved);
         cx.spawn(async move |this, cx| {
             let offer = offer.await;
-            let _ = this.update(cx, |model, cx| match offer {
-                Ok(offer) => model.send(Command::ApproveKeepWatching(offer.approve())),
-                Err(why) => {
-                    model.last_error = Some(why);
-                    cx.notify();
+            let _ = this.update(cx, |model, cx| {
+                // An answer to an older click, or one turned off since, is dropped.
+                if !model.sign_in_asks.answered(&cluster, ask) {
+                    return;
+                }
+                match offer {
+                    Ok(offer) => model.send(Command::ApproveKeepWatching(offer.approve())),
+                    Err(why) => {
+                        model.last_error = Some(why);
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -785,7 +864,16 @@ fn cluster_details_without_source(
             "Connected, Kubernetes {}. Idle: not watched while another cluster is active",
             v.git_version
         ),
+        // A refresh of its sign-in waiting for the sign-in slot.
+        (_, ConnectionState::Connected(v)) if let Some(wait) = model.sign_in_waits_for(name) => {
+            format!("Connected, Kubernetes {}. Sign-in {wait}", v.git_version)
+        }
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
+        // Connecting, or a Sign in click from its home card on a cluster never selected (its
+        // own slot idle or failed): what the sign-in waits for comes first.
+        (_, _) if let Some(wait) = model.sign_in_waits_for(name) => {
+            super::connection_progress::sign_in_wait_text(&wait)
+        }
         (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
         (_, other) => state_label(other).to_owned(),
     };

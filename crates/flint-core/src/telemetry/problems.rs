@@ -69,7 +69,8 @@ pub(super) async fn run(
 #[derive(Default)]
 pub(super) struct PassMemory {
     summariser: ProblemSummariser,
-    scalers: ScalerHistory,
+    /// One per autoscaler, by [`Scaler::index`].
+    scalers: [ScalerHistory; Scaler::ALL.len()],
 }
 
 /// One pass over the objects held.
@@ -106,14 +107,38 @@ fn evaluate(
     extend(&mut problems, stores.daemon_sets.current(), |d| {
         classifier.daemon_set(d)
     });
-    if let Some(hpas) = stores.hpas.current() {
-        let found = classifier.hpas(hpas, &problems, &mut memory.scalers);
-        problems.extend(found);
+    let hpas = stores.hpas.current();
+    let [hpa_history, keda_history, pool_history, claim_history] = &mut memory.scalers;
+    let found = hpas.map_or_else(Vec::new, |hpas| {
+        classifier.hpas(hpas, &problems, hpa_history)
+    });
+    let scaled_objects = stores.scaled_objects.current();
+    let found = classifier.keda(
+        scaled_objects,
+        hpas.unwrap_or_default(),
+        found,
+        keda_history,
+    );
+    problems.extend(found);
+    let claims = stores.node_claims.current();
+    match stores.node_pools.current() {
+        Some(pools) => problems.extend(classifier.node_pools(pools, claims, pool_history)),
+        // Karpenter does not say when a NodePool reached its limit, so only passes that saw it
+        // throughout can tell how long it has been there.
+        None => pool_history.restart_maximum_clocks(),
+    }
+    if let Some(claims) = claims {
+        problems.extend(classifier.node_claims(claims, claim_history));
     }
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
-    let unchecked_categories = unchecked_categories(&current);
+    // An optional kind the cluster does not serve, while something else can be read: a cluster
+    // that cannot be read at all may have installed it since.
+    let readable = kinds.iter().any(|(_, check)| *check == KindCheck::Current);
+    let absent =
+        |kind: WatchedKind| readable && kinds[kind as usize].1.known(kind) && !current(kind);
+    let unchecked_categories = unchecked_categories(&current, &absent);
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
         .filter(|kind| unchecked_categories.contains(&ProblemCategory::of_kind(*kind)))
@@ -141,6 +166,9 @@ fn evaluate(
     checked.record(WatchedKind::StatefulSets, stores.stateful_sets.current());
     checked.record(WatchedKind::DaemonSets, stores.daemon_sets.current());
     checked.record(WatchedKind::HorizontalPodAutoscalers, stores.hpas.current());
+    checked.record(WatchedKind::ScaledObjects, stores.scaled_objects.current());
+    checked.record(WatchedKind::NodePools, stores.node_pools.current());
+    checked.record(WatchedKind::NodeClaims, stores.node_claims.current());
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -175,7 +203,10 @@ fn extend<K>(
 /// The categories this pass cannot count. Warning events and pending claims are not watched. A
 /// category with several kinds behind it is known only when all of them are. ReplicaSets decide
 /// who owns a pod, not whether it fails, so they do not affect any count.
-fn unchecked_categories(current: &dyn Fn(WatchedKind) -> bool) -> Vec<ProblemCategory> {
+fn unchecked_categories(
+    current: &dyn Fn(WatchedKind) -> bool,
+    absent: &dyn Fn(WatchedKind) -> bool,
+) -> Vec<ProblemCategory> {
     let mut unchecked = vec![
         ProblemCategory::WarningEvents,
         ProblemCategory::PendingClaims,
@@ -192,23 +223,40 @@ fn unchecked_categories(current: &dyn Fn(WatchedKind) -> bool) -> Vec<ProblemCat
         ),
     ];
     unchecked.extend(read.into_iter().filter(|(_, ok)| !ok).map(|(c, _)| c));
-    unchecked.extend(
-        Scaler::ALL
-            .into_iter()
-            .filter(|scaler| !current(scaler_kind(*scaler)))
-            .map(ProblemCategory::of_scaler),
-    );
+    // Karpenter's NodePools and NodeClaims share a count, which is unknown if either is.
+    for scaler in Scaler::ALL {
+        let category = ProblemCategory::of_scaler(scaler);
+        if !scaler_known(scaler, current, absent) && !unchecked.contains(&category) {
+            unchecked.push(category);
+        }
+    }
     unchecked
 }
 
-/// The kind an autoscaler's problems are read from.
-const fn scaler_kind(scaler: Scaler) -> WatchedKind {
+/// Whether an autoscaler's problems are known. A ScaledObject's are its own and its HPA's, and
+/// a cluster that does not serve an add-on's kind has none of its objects.
+fn scaler_known(
+    scaler: Scaler,
+    current: &dyn Fn(WatchedKind) -> bool,
+    absent: &dyn Fn(WatchedKind) -> bool,
+) -> bool {
+    let hpas = current(WatchedKind::HorizontalPodAutoscalers);
     match scaler {
-        Scaler::Hpa => WatchedKind::HorizontalPodAutoscalers,
+        Scaler::Hpa => hpas,
+        Scaler::Keda => {
+            absent(WatchedKind::ScaledObjects) || (current(WatchedKind::ScaledObjects) && hpas)
+        }
+        Scaler::NodePool => absent(WatchedKind::NodePools) || current(WatchedKind::NodePools),
+        Scaler::NodeClaim => absent(WatchedKind::NodeClaims) || current(WatchedKind::NodeClaims),
     }
 }
 
 fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
+    // An optional kind the cluster does not serve has nothing to check.
+    let kinds: Vec<_> = kinds
+        .iter()
+        .filter(|(kind, check)| *check == KindCheck::Current || !check.known(*kind))
+        .collect();
     let is = |check: fn(&KindCheck) -> bool| kinds.iter().any(|(_, k)| check(k));
     if kinds.iter().all(|(_, k)| *k == KindCheck::Current) {
         Availability::Checked
@@ -217,12 +265,14 @@ fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
     } else if is(|k| *k == KindCheck::Starting) {
         Availability::Starting
     } else {
-        Availability::CannotBeChecked(first_failure(kinds))
+        Availability::CannotBeChecked(first_failure(kinds.into_iter()))
     }
 }
 
-fn first_failure(kinds: &[(WatchedKind, KindCheck)]) -> Option<CheckFailure> {
-    kinds.iter().find_map(|(_, check)| match check {
+fn first_failure<'a>(
+    mut kinds: impl Iterator<Item = &'a (WatchedKind, KindCheck)>,
+) -> Option<CheckFailure> {
+    kinds.find_map(|(_, check)| match check {
         KindCheck::Failed(failure) => Some(failure.clone()),
         _ => None,
     })
@@ -260,6 +310,9 @@ mod tests {
         stores.daemon_sets.check = KindCheck::Current;
         stores.replica_sets.check = KindCheck::Current;
         stores.hpas.check = KindCheck::Current;
+        stores.scaled_objects.check = KindCheck::Current;
+        stores.node_pools.check = KindCheck::Current;
+        stores.node_claims.check = KindCheck::Current;
         stores
     }
 
@@ -501,7 +554,239 @@ mod tests {
             [
                 ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
                 ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
             ]
+        );
+    }
+
+    #[test]
+    fn a_forbidden_scaled_object_read_is_not_checked_and_never_healthy() {
+        let mut stores = all_current();
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Partial);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(0));
+        assert_eq!(
+            snapshot.unchecked,
+            [
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+            ]
+        );
+    }
+
+    // Without KEDA there is nothing to check: the cluster is fully checked, and the count is a
+    // zero that dashboards hide, even where HPAs cannot be read.
+    #[test]
+    fn a_cluster_without_keda_has_a_known_zero_keda_count() {
+        let mut stores = all_current();
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::NotServed));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Checked);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+        assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(0));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), None);
+
+        // A kind every cluster serves is never excused.
+        let mut stores = all_current();
+        stores.jobs.invalidate(failure(FailureCause::NotServed));
+        assert_eq!(pass(&stores).availability, Availability::Partial);
+    }
+
+    #[test]
+    fn a_forbidden_karpenter_read_is_not_checked_and_never_healthy() {
+        let mut stores = all_current();
+        stores
+            .node_claims
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Partial);
+        // One count for both kinds: unknown while either is.
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), None);
+        assert_eq!(
+            snapshot.unchecked,
+            [
+                ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+                ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
+                ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
+            ]
+        );
+    }
+
+    // Without Karpenter there is nothing to check: its count is a zero that dashboards hide.
+    #[test]
+    fn a_cluster_without_karpenter_has_known_zero_karpenter_counts() {
+        let mut stores = all_current();
+        stores
+            .node_pools
+            .invalidate(failure(FailureCause::NotServed));
+        stores
+            .node_claims
+            .invalidate(failure(FailureCause::NotServed));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Checked);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(0));
+        assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    }
+
+    #[test]
+    fn node_pool_and_node_claim_problems_share_the_karpenter_count() {
+        let ago =
+            |minutes: i64| (now() - jiff::SignedDuration::from_secs(minutes * 60)).to_string();
+        let condition = |type_: &str, status: &str, reason: &str| {
+            serde_json::json!({"type": type_, "status": status, "reason": reason,
+                               "lastTransitionTime": ago(60)})
+        };
+        let pool: crate::problems::NodePool = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "general", "uid": "np-general", "creationTimestamp": ago(600)},
+            "status": {"conditions": [condition("Ready", "False", "NodeClassReady"),
+                                      condition("NodeClassReady", "False", "NodeClassNotFound")]},
+        }))
+        .unwrap();
+        let claim = |name: &str, initialized: serde_json::Value| {
+            let claim: crate::problems::NodeClaim = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "uid": format!("nc-{name}"),
+                             "creationTimestamp": ago(90)},
+                "status": {"conditions": [condition("Registered", "True", "Registered"),
+                                          initialized]},
+            }))
+            .unwrap();
+            (claim, ())
+        };
+        let mut stores = all_current();
+        stores.node_pools.replace(vec![(pool, ())]);
+        stores.node_claims.replace(vec![
+            claim(
+                "stuck",
+                condition("Initialized", "Unknown", "StartupTaintsExist"),
+            ),
+            claim("fine", condition("Initialized", "True", "Initialized")),
+            claim(
+                "not-ready",
+                condition("Initialized", "Unknown", "NodeNotReady"),
+            ),
+        ]);
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(2));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(0));
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::NodeClaims, "nc-fine")
+        );
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::NodePools, "np-general")
+        );
+    }
+
+    // Karpenter does not say when a NodePool reached its limit: a pass that could not read the
+    // NodePools breaks the watch on it, so the at-limit wait starts again.
+    #[test]
+    fn a_node_pool_outage_restarts_its_at_limit_wait() {
+        let full: crate::problems::NodePool = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "general", "uid": "np-general"},
+            "spec": {"limits": {"cpu": "10"}},
+            "status": {"resources": {"cpu": "10"}},
+        }))
+        .unwrap();
+        let mut stores = all_current();
+        stores.node_pools.replace(vec![(full.clone(), ())]);
+        let mut memory = PassMemory::default();
+        let waits = ProblemWaits {
+            at_limit_after: 60,
+            ..ProblemWaits::default()
+        };
+        let mut pass_at = |stores: &Stores, seconds: i64| {
+            let now = now() + jiff::SignedDuration::from_secs(seconds);
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now,
+                waits,
+            );
+            snapshot.counts.get(ProblemCategory::Karpenter)
+        };
+        assert_eq!(pass_at(&stores, 0), Some(0));
+        assert_eq!(pass_at(&stores, 90), Some(1), "watched past the wait");
+
+        stores.node_pools.invalidate(failure(FailureCause::Failed));
+        assert_eq!(pass_at(&stores, 100), None);
+        stores.node_pools.check = KindCheck::Current;
+        stores.node_pools.replace(vec![(full, ())]);
+        assert_eq!(pass_at(&stores, 110), Some(0), "the wait starts over");
+        assert_eq!(pass_at(&stores, 180), Some(1));
+    }
+
+    #[test]
+    fn hpa_and_keda_problems_are_counted_apart() {
+        let condition = |type_: &str, status: &str, reason: &str| {
+            serde_json::json!({"type": type_, "status": status, "reason": reason,
+                               "lastTransitionTime": (now() - jiff::SignedDuration::from_secs(3600)).to_string()})
+        };
+        let hpa = |name: &str, owner: Option<&str>| {
+            let owners: Vec<serde_json::Value> = owner
+                .into_iter()
+                .map(|owner| {
+                    serde_json::json!({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                                       "name": owner, "uid": format!("so-{owner}"),
+                                       "controller": true})
+                })
+                .collect();
+            let hpa: HorizontalPodAutoscaler = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "namespace": "ns", "uid": format!("uid-{name}"),
+                             "ownerReferences": owners},
+                "spec": {"minReplicas": 1, "maxReplicas": 4,
+                         "scaleTargetRef": {"kind": "Deployment", "name": name}},
+                "status": {"desiredReplicas": 4,
+                           "conditions": [condition("ScalingLimited", "True", "TooManyReplicas")]},
+            }))
+            .unwrap();
+            (hpa, ())
+        };
+        let scaled = |name: &str, conditions: serde_json::Value| {
+            let scaled: crate::problems::ScaledObject = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": name, "namespace": "ns", "uid": format!("so-{name}")},
+                "status": {"conditions": conditions},
+            }))
+            .unwrap();
+            (scaled, ())
+        };
+        let mut stores = all_current();
+        stores
+            .hpas
+            .replace(vec![hpa("plain", None), hpa("keda-hpa-full", Some("full"))]);
+        stores.scaled_objects.replace(vec![
+            scaled(
+                "full",
+                serde_json::json!([condition("Ready", "True", "ScaledObjectReady")]),
+            ),
+            scaled(
+                "paused",
+                serde_json::json!([condition("Paused", "True", "ScaledObjectPaused")]),
+            ),
+        ]);
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(1));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), Some(1));
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::ScaledObjects, "so-paused")
         );
     }
 
@@ -573,7 +858,10 @@ mod tests {
         stores.stateful_sets.invalidate(login.clone());
         stores.daemon_sets.invalidate(login.clone());
         stores.replica_sets.invalidate(login.clone());
-        stores.hpas.invalidate(login);
+        stores.hpas.invalidate(login.clone());
+        stores.scaled_objects.invalidate(login.clone());
+        stores.node_pools.invalidate(login.clone());
+        stores.node_claims.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);
@@ -586,6 +874,17 @@ mod tests {
         for category in ProblemCategory::ALL {
             assert_eq!(snapshot.counts.get(category), None, "{category:?}");
         }
+
+        // KEDA found missing earlier tells nothing about a cluster that cannot be read now.
+        stores
+            .scaled_objects
+            .invalidate(failure(FailureCause::NotServed));
+        let snapshot = pass(&stores);
+        assert!(matches!(
+            snapshot.availability,
+            Availability::CannotBeChecked(_)
+        ));
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
     }
 
     #[test]

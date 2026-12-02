@@ -18,6 +18,7 @@ use flint_core::combined::{
     CLUSTER_COLUMN, ColumnKey, CombinedCell, CombinedGroup, CombinedLine, CombinedObjects,
     CombinedQuery, CombinedRowId, CombinedSort, CombinedView, RowRef,
 };
+use flint_core::replicas::{Health, ReplicaFacts};
 use flint_core::settings::SavedColumnWidths;
 use flint_core::table::unix_now;
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
@@ -39,15 +40,15 @@ use super::super::list_model::combined::{
 };
 use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths};
 use super::super::registry::{
-    self, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst, SelectFromFilter,
-    SelectLast, SelectNext, SelectPrev,
+    self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
+    SelectFromFilter, SelectLast, SelectNext, SelectPrev,
 };
 use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, notice, sign_in_chip, state_chip,
-    tabular_figures, unlisted_text,
+    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, notice, ready_dot, ready_room,
+    ready_tooltip, sign_in_chip, state_chip, tabular_figures, unlisted_text,
 };
 
 /// Selects a row by its cluster and uid, as clicking it does.
@@ -143,6 +144,9 @@ pub struct CombinedResourceList {
     /// Members that need a sign-in: their chip says so, and a click signs in through this.
     signed_out: HashSet<ClusterId>,
     member_sign_in: Option<set_members::MemberSignIn>,
+    /// Members whose Sign in click waits for the sign-in slot, with what it waits for: their
+    /// chip says so, with a Cancel that withdraws the click.
+    sign_in_waits: std::collections::HashMap<ClusterId, String>,
     latest: CombinedSource,
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
@@ -234,6 +238,7 @@ impl CombinedResourceList {
             kind_note: None,
             signed_out: HashSet::new(),
             member_sign_in: None,
+            sign_in_waits: std::collections::HashMap::new(),
             shown: source.clone(),
             latest: source,
             view: Arc::new(CombinedView::default()),
@@ -990,13 +995,16 @@ impl CombinedResourceList {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let now = unix_now();
+        let ready_col = list_model::ready_column(&self.shown.columns);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             match self.view.line(ix) {
                 Some(CombinedLine::Header(group)) => {
                     elements.push(self.render_group(group, theme));
                 }
-                Some(CombinedLine::Row(at)) => elements.push(self.render_row(ix, at, now, theme)),
+                Some(CombinedLine::Row(at)) => {
+                    elements.push(self.render_row(ix, at, ready_col, now, theme));
+                }
                 None => break,
             }
         }
@@ -1048,14 +1056,23 @@ impl CombinedResourceList {
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, at: RowRef, now: i64, theme: &Theme) -> AnyElement {
+    fn render_row(
+        &self,
+        ix: usize,
+        at: RowRef,
+        ready_col: Option<usize>,
+        now: i64,
+        theme: &Theme,
+    ) -> AnyElement {
         let list = &self.shown.list;
         let columns = &self.shown.columns;
         let member = &list.members()[at.member()];
         let Some(info) = list.row_info(at) else {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
-        let stale = !member.state().is_current();
+        let ready = ready_col.and_then(|col| list.ready_facts(at, col));
+        let ready_health = ready.map(ReplicaFacts::health);
+        let muted = !member.state().is_current() || ready_health == Some(Health::Grey);
         let is_selected = self
             .selected
             .as_ref()
@@ -1087,7 +1104,7 @@ impl CombinedResourceList {
                     ))
             })
             .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
-            .when(stale, |el| el.text_color(theme.muted_foreground))
+            .when(muted, |el| el.text_color(theme.muted_foreground))
             .on_click(registry::on_click_in(
                 self.focus.clone(),
                 SelectCombinedRow {
@@ -1097,6 +1114,8 @@ impl CombinedResourceList {
             ));
         for &(col, width) in &self.drawn {
             let cell = list.cell(at, col, now);
+            let ready = ready.filter(|_| ready_col == Some(col));
+            let health_dot = ready.and(ready_health);
             let dot = match &cell {
                 CombinedCell::Cluster { tag, .. } => *tag,
                 _ => None,
@@ -1116,14 +1135,15 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width,
+                width - ready_room(health_dot),
                 list_model::RowFlags {
-                    stale,
+                    stale: muted,
                     health: health && col != CLUSTER_COLUMN,
                     finished,
                     masked,
                 },
             );
+            let tooltip = ready_tooltip(ready, &shown, tooltip);
             el = el.child(
                 div()
                     .id(("cell", ix * ncols + col))
@@ -1148,6 +1168,7 @@ impl CombinedResourceList {
                     .when_some(dot, |el, tag| {
                         el.child(tag_dot(member.cluster(), tag, theme))
                     })
+                    .when_some(health_dot, |el, health| el.child(ready_dot(health, theme)))
                     .child(
                         div()
                             .min_w_0()
@@ -1155,9 +1176,7 @@ impl CombinedResourceList {
                             .child(shown.clone())
                             .test_text(shown),
                     )
-                    .when_some(tooltip, |el, text| {
-                        el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    }),
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
             );
         }
         el.child(div().flex_1()).test_support().into_any_element()
@@ -1223,7 +1242,7 @@ impl CombinedResourceList {
                             .text_color(theme.foreground),
                         )
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(list_tooltip(tip.into()))
                     .test_support(),
             );
         }
@@ -1351,10 +1370,10 @@ impl CombinedResourceList {
                             .font_features(tabular_figures())
                             .child(member.row_count().to_string()),
                     )
-                    .child(if signed_out {
-                        self.render_member_sign_in(&cluster, theme)
-                    } else {
-                        state_chip(member.state(), self.shown.feeds[i], theme)
+                    .child(match self.sign_in_waits.get(&cluster) {
+                        Some(wait) => render_member_wait(&cluster, wait, theme),
+                        None if signed_out => self.render_member_sign_in(&cluster, theme),
+                        None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
                     .when_some(self.shown.coverage[i].limit.as_ref(), |el, limit| {
                         let note = SharedString::from(model::limited_note(limit));
@@ -1379,6 +1398,7 @@ impl CombinedResourceList {
 
     /// A signed-out member's "Sign-in needed", which signs it in when clicked: on its own, so
     /// the chip's name and count still toggle the filter.
+    /// (A member whose click waits for the sign-in slot shows [`render_member_wait`] instead.)
     fn render_member_sign_in(&self, cluster: &str, theme: &Theme) -> AnyElement {
         let chip = sign_in_chip(theme);
         match &self.member_sign_in {
@@ -1395,16 +1415,19 @@ impl CombinedResourceList {
         }
     }
 
-    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`.
+    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`, and
+    /// those whose Sign in waits for the sign-in slot (`waits`, with what each waits for).
     pub(in super::super) fn set_signed_out(
         &mut self,
         members: HashSet<ClusterId>,
         sign_in: set_members::MemberSignIn,
+        waits: std::collections::HashMap<ClusterId, String>,
         cx: &mut Context<Self>,
     ) {
         self.member_sign_in = Some(sign_in);
-        if self.signed_out != members {
+        if self.signed_out != members || self.sign_in_waits != waits {
             self.signed_out = members;
+            self.sign_in_waits = waits;
             cx.notify();
         }
     }
@@ -1543,6 +1566,39 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
             list.find_row(member, &id.uid)
                 .is_some_and(|row| !keep.keeps(member, row))
         })
+}
+
+/// A member whose Sign in click waits for the sign-in slot: what it waits for (`wait`, "waiting
+/// for the sign-in of …"), and a Cancel that withdraws the click. The Cancel stops its click
+/// there, so it never also toggles the chip's filter.
+fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
+    let action = CancelSignIn {
+        cluster: cluster.to_owned(),
+    };
+    h_flex()
+        .gap_1()
+        .flex_none()
+        .child(
+            div()
+                .id(SharedString::from(format!("member-sign-in-wait-{cluster}")))
+                .text_color(theme.warning)
+                .child(wait.to_owned())
+                .aria_label(wait.to_owned())
+                .test_support(),
+        )
+        .child(
+            Button::new(SharedString::from(format!(
+                "member-cancel-sign-in-{cluster}"
+            )))
+            .xsmall()
+            .ghost()
+            .label("Cancel")
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                registry::on_click(action.clone())(event, window, cx);
+            }),
+        )
+        .into_any_element()
 }
 
 /// What a limited member's rows cover, in full. The set's list has no namespace filter of its

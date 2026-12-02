@@ -12,7 +12,7 @@ use kube::api::{Request, WatchParams};
 
 use crate::cluster;
 use crate::read::{KindInfo, ListQuery};
-use crate::table::{self, FetchError, WireEvent, WireObject};
+use crate::table::{self, FetchError, Include, WireEvent, WireObject};
 
 pub(crate) type EventStream = BoxStream<'static, Result<WireEvent, FetchError>>;
 
@@ -118,6 +118,7 @@ impl Source for KubeSource {
     ) -> BoxFuture<'static, Result<WireObject, FetchError>> {
         let client = self.client.clone();
         let path = table::collection_path(kind, namespace);
+        let include = Include::for_watch(kind);
         let query = ListQuery {
             limit,
             continue_token,
@@ -126,7 +127,7 @@ impl Source for KubeSource {
         let target = self.target.clone();
         async move {
             let path = path.map_err(|error| FetchError::Invalid(error.to_string()))?;
-            table::fetch_page(&client, &path, &query.to_params())
+            table::fetch_page(&client, &path, &query.to_params(), include)
                 .await
                 .map_err(|e| e.into_fetch(&target))
         }
@@ -142,6 +143,7 @@ impl Source for KubeSource {
         let client = self.client.clone();
         let target = self.target.clone();
         let path = table::collection_path(kind, namespace);
+        let include = Include::for_watch(kind);
         async move {
             let path = path.map_err(|error| FetchError::Invalid(error.to_string()))?;
             let mut params = WatchParams::default().timeout(request.timeout_secs);
@@ -151,7 +153,7 @@ impl Source for KubeSource {
             let req = Request::new(path)
                 .watch(&params, &request.resource_version)
                 .map_err(|e| FetchError::Other(cluster::error_chain(&e)))?;
-            let mut req = table::as_table_request(req)?;
+            let mut req = table::as_table_request(req, include)?;
             // As kube does for watches: Kubernetes 1.37 gzips watch streams one member per event,
             // which the client's decompression cannot read past the first member.
             req.headers_mut().insert(

@@ -83,6 +83,7 @@ fn pod_list(objects: CountedObjects) -> ProblemLists {
     let list = ProblemList {
         kind: "pods",
         filter: ObjectFilter {
+            found_by: Default::default(),
             label: "failing pods".to_owned(),
             objects: Arc::new(objects),
         },
@@ -236,6 +237,7 @@ async fn each_counted_kind_opens_its_own_list(cx: &mut TestAppContext) {
             ProblemList {
                 kind: "deployments",
                 filter: ObjectFilter {
+                    found_by: Default::default(),
                     label: "short Deployments".to_owned(),
                     objects: Arc::new(counted(&[("demo", "web", "uid-web")])),
                 },
@@ -243,6 +245,7 @@ async fn each_counted_kind_opens_its_own_list(cx: &mut TestAppContext) {
             ProblemList {
                 kind: "statefulsets",
                 filter: ObjectFilter {
+                    found_by: Default::default(),
                     label: "short StatefulSets".to_owned(),
                     objects: Arc::new(counted(&[("demo", "db", "uid-db")])),
                 },

@@ -1,10 +1,11 @@
 //! UI state kept in `state.toml`: the namespace filter and the last open kind of each cluster,
-//! the sort of each cluster's lists per kind, and the pane sizes (side pane widths and the
-//! dock's height).
+//! expanded navigation rows, list sorts and column widths, the ReplicaSet revision preference, and
+//! pane sizes.
 //!
 //! The file is read once at startup and written whole after each change, off the UI thread.
 //! The app is its only writer.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use flint_core::redact::safe_error_summary;
@@ -77,6 +78,32 @@ impl UiState {
         Some(self.to_save())
     }
 
+    /// The navigation's expanded more rows on `cluster`.
+    pub fn nav_more(&self, cluster: &str) -> BTreeSet<String> {
+        self.state
+            .nav_more
+            .get(cluster)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remembers the expanded more rows. Returns what to save, or `None` if nothing changed.
+    pub fn set_nav_more(
+        &mut self,
+        cluster: &str,
+        expanded: BTreeSet<String>,
+    ) -> Option<(PathBuf, State)> {
+        if expanded.is_empty() {
+            self.state.nav_more.remove(cluster)?;
+        } else {
+            if self.state.nav_more.get(cluster) == Some(&expanded) {
+                return None;
+            }
+            self.state.nav_more.insert(cluster.to_owned(), expanded);
+        }
+        Some(self.to_save())
+    }
+
     /// The sort remembered for `kind`'s list on `cluster`, if any.
     pub fn list_sort(&self, cluster: &str, kind: &str) -> Option<&ListSort> {
         self.state.list_sorts.get(cluster)?.get(kind)
@@ -109,6 +136,28 @@ impl UiState {
                     }
                 }
             }
+        }
+        Some(self.to_save())
+    }
+
+    /// Whether the Replica Sets list shows old revisions on `cluster`.
+    pub fn show_old_revisions(&self, cluster: &str) -> bool {
+        self.state.show_old_revisions.contains(cluster)
+    }
+
+    /// Remembers the revision preference. Returns what to save when it changes.
+    pub fn set_show_old_revisions(
+        &mut self,
+        cluster: &str,
+        show: bool,
+    ) -> Option<(PathBuf, State)> {
+        if self.show_old_revisions(cluster) == show {
+            return None;
+        }
+        if show {
+            self.state.show_old_revisions.insert(cluster.to_owned());
+        } else {
+            self.state.show_old_revisions.remove(cluster);
         }
         Some(self.to_save())
     }
@@ -234,6 +283,26 @@ pub fn toggle_namespace(current: &[String], namespace: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn old_revisions_default_to_hidden_and_remember_each_cluster_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert!(!ui.show_old_revisions("dev"));
+        assert!(ui.set_show_old_revisions("dev", false).is_none());
+
+        save(ui.set_show_old_revisions("dev", true).unwrap());
+        assert!(ui.set_show_old_revisions("dev", true).is_none());
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert!(ui.show_old_revisions("dev"));
+        assert!(!ui.show_old_revisions("prod"));
+
+        save(ui.set_show_old_revisions("prod", true).unwrap());
+        save(ui.set_show_old_revisions("dev", false).unwrap());
+        let ui = UiState::load(dir.path().to_owned());
+        assert!(!ui.show_old_revisions("dev"));
+        assert!(ui.show_old_revisions("prod"));
+    }
+
     // covers UP-21
     #[test]
     fn namespace_filter_is_remembered_per_cluster_across_restarts() {
@@ -311,6 +380,35 @@ mod tests {
         );
         assert_eq!(reloaded.last_view("other"), None);
         assert_eq!(reloaded.panes(), panes);
+    }
+
+    #[test]
+    fn nav_more_is_remembered_per_cluster_and_empty_expansions_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        let cluster = "kind-dev";
+        let expanded = BTreeSet::from([
+            "Workloads".to_owned(),
+            settings::EMPTY_GROUPS_KEY.to_owned(),
+        ]);
+        assert!(ui.nav_more(cluster).is_empty());
+        save(ui.set_nav_more(cluster, expanded.clone()).unwrap());
+
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert_eq!(ui.nav_more(cluster), expanded);
+        assert!(ui.nav_more("other").is_empty());
+        assert!(ui.set_nav_more(cluster, expanded).is_none());
+        save(ui.set_nav_more(cluster, BTreeSet::new()).unwrap());
+        assert!(
+            UiState::load(dir.path().to_owned())
+                .nav_more(cluster)
+                .is_empty()
+        );
+        assert!(
+            !std::fs::read_to_string(dir.path().join(settings::STATE_FILE))
+                .unwrap()
+                .contains("nav_more")
+        );
     }
 
     #[test]

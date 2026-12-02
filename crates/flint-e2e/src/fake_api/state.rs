@@ -59,10 +59,11 @@ pub struct Change {
     pub row: FakeRow,
     /// The row before a `MODIFIED`, so a watch with a selector can tell an object left it.
     pub previous: Option<FakeRow>,
-    /// The full object as of this change (plain watches send it): taken when the change is
-    /// made, so later changes do not leak into it. A `DELETED` carries the object's last state
-    /// at the deletion's resource version.
+    /// The object as of this change, synthesized from metadata for plain watches if needed.
+    /// A `DELETED` carries the object's last state at the deletion's resource version.
     pub object: Value,
+    /// Whether `object` came from a held full object, which Table watches can include.
+    pub has_full_object: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +380,7 @@ impl State {
     /// A change watches see: `ADDED` and `MODIFIED` add or replace the row (and update the
     /// object), `DELETED` removes both (an unknown row is still reported, at a new version).
     pub fn change(&mut self, gvr: &Gvr, ty: &'static str, row: FakeRow) -> Change {
+        let has_full_object = self.held_object(gvr, row.namespace(), row.name()).is_some();
         let (row, previous, object) = if ty == "DELETED" {
             let last = self
                 .row(gvr, row.namespace(), row.name())
@@ -409,6 +411,7 @@ impl State {
             row,
             previous,
             object,
+            has_full_object,
         })
     }
 
@@ -603,7 +606,13 @@ impl State {
         let rows: Vec<Value> = self
             .rows(gvr, namespace, query)
             .into_iter()
-            .map(|r| r.as_json().clone())
+            .map(|r| {
+                let object = query
+                    .include_object
+                    .then(|| self.held_object(gvr, r.namespace(), r.name()))
+                    .flatten();
+                r.table_json(object)
+            })
             .collect();
         if is_metrics(gvr) {
             return Ok(self.table(gvr, rows, json!({}), true));
@@ -630,8 +639,7 @@ impl State {
     /// The full object of a row: the recorded one, else a minimal one made from the row's
     /// metadata.
     pub fn object_of(&self, gvr: &Gvr, row: &FakeRow) -> Value {
-        let key = (row.namespace().map(str::to_owned), row.name().to_owned());
-        if let Some(object) = self.objects.get(gvr).and_then(|o| o.get(&key)) {
+        if let Some(object) = self.held_object(gvr, row.namespace(), row.name()) {
             return object.clone();
         }
         if is_metrics(gvr)

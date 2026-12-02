@@ -754,6 +754,154 @@ impl App {
         self.request("right_click", json!({ "id": id }))
     }
 
+    /// Presses the left button on the drawn element `id` (its center, or `offset` points from
+    /// its top-left corner) while holding `modifiers` (`shift`, `control`, `alt`, `secondary`),
+    /// without releasing it. Answers `[x, y]`, the window point pressed, for [`App::mouse_up`].
+    pub fn mouse_down(
+        &self,
+        id: &str,
+        offset: Option<(f32, f32)>,
+        modifiers: &[&str],
+    ) -> Result<(f32, f32), AppError> {
+        let mut args = json!({ "id": id, "modifiers": modifiers });
+        if let Some((dx, dy)) = offset {
+            args["dx"] = json!(dx);
+            args["dy"] = json!(dy);
+        }
+        self.pointer("mouse_down", args)
+    }
+
+    /// Presses the left button at window point `at` (points from the top-left corner).
+    pub fn mouse_down_at(
+        &self,
+        at: (f32, f32),
+        modifiers: &[&str],
+    ) -> Result<(f32, f32), AppError> {
+        self.pointer(
+            "mouse_down",
+            json!({ "x": at.0, "y": at.1, "modifiers": modifiers }),
+        )
+    }
+
+    /// Moves the pointer to window point `at` with the left button held (`pressed`, a drag after
+    /// [`App::mouse_down`]) or not (a hover), holding `modifiers`.
+    pub fn mouse_move_at(
+        &self,
+        at: (f32, f32),
+        pressed: bool,
+        modifiers: &[&str],
+    ) -> Result<(), AppError> {
+        self.pointer(
+            "mouse_move",
+            json!({ "x": at.0, "y": at.1, "pressed": pressed, "modifiers": modifiers }),
+        )
+        .map(drop)
+    }
+
+    /// Releases the left button at window point `at` (what [`App::mouse_down`] answered, or
+    /// another), holding `modifiers` for the release, then lets go of them.
+    pub fn mouse_up(&self, at: (f32, f32), modifiers: &[&str]) -> Result<(), AppError> {
+        self.pointer(
+            "mouse_up",
+            json!({ "x": at.0, "y": at.1, "modifiers": modifiers }),
+        )
+        .map(drop)
+    }
+
+    /// Turns the mouse wheel over the drawn element `id` (its center) by `by` points: positive
+    /// scrolls down, negative up.
+    pub fn scroll(&self, id: &str, by: f32) -> Result<(), AppError> {
+        self.pointer("scroll", json!({ "id": id, "by": by }))
+            .map(drop)
+    }
+
+    /// Scrolls `container` with the wheel until the point of the drawn element `id` that
+    /// [`App::click`] presses (its center) is inside `container`'s visible area, as a person
+    /// scrolls to what they want to click. While `id` is drawn out of view it scrolls down a
+    /// step at a time; once drawn, by what brings that point to the area's middle.
+    pub fn scroll_into_view(&self, container: &str, id: &str) -> Result<(), AppError> {
+        const STEP: f32 = 120.;
+        const STEPS: usize = 50;
+        let mut last = None;
+        for _ in 0..STEPS {
+            let by = match self.bounds(id) {
+                Ok([x, y, width, height]) => {
+                    let (center_x, center_y) = (x + width / 2., y + height / 2.);
+                    let [left, top, area_width, area_height] = self.bounds(container)?;
+                    let across = left < center_x && center_x < left + area_width;
+                    if across && top < center_y && center_y < top + area_height {
+                        return Ok(());
+                    }
+                    last = None;
+                    // Within the turn `scroll` takes.
+                    (center_y - (top + area_height / 2.)).clamp(-10_000., 10_000.)
+                }
+                Err(error) if error.message.contains("drawn out of view") => {
+                    last = Some(error);
+                    STEP
+                }
+                Err(error) => return Err(error),
+            };
+            self.scroll(container, by)?;
+        }
+        Err(last.unwrap_or_else(|| AppError {
+            code: "rejected".into(),
+            message: format!("{id}'s center stayed outside {container}'s visible area"),
+            data: None,
+            log_tail: String::new(),
+        }))
+    }
+
+    /// Where the drawn element `id` is: `[x, y, width, height]` in window points.
+    pub fn bounds(&self, id: &str) -> Result<[f32; 4], AppError> {
+        let answer = self.request("bounds", json!({ "id": id }))?;
+        let part = |key: &str| answer[key].as_f64().unwrap_or(f64::NAN) as f32;
+        Ok([part("x"), part("y"), part("width"), part("height")])
+    }
+
+    /// Waits until the drawn element `id` has had the same bounds on three reads 100 ms apart,
+    /// so a press does not land in a layout that is still moving.
+    pub fn wait_for_stable_bounds(&self, id: &str) -> Result<[f32; 4], AppError> {
+        let deadline = Instant::now() + WAIT;
+        let mut last = self.bounds(id)?;
+        let mut same = 0;
+        while same < 2 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = self.bounds(id)?;
+            same = if now == last { same + 1 } else { 0 };
+            last = now;
+            if Instant::now() > deadline {
+                return Err(AppError {
+                    code: "timeout".into(),
+                    message: format!("{id} kept moving: {last:?}"),
+                    data: None,
+                    log_tail: String::new(),
+                });
+            }
+        }
+        Ok(last)
+    }
+
+    /// A left click with real press and release events on `id`, holding `modifiers`.
+    pub fn click_with(&self, id: &str, modifiers: &[&str]) -> Result<(), AppError> {
+        let at = self.mouse_down(id, None, modifiers)?;
+        self.mouse_up(at, modifiers)
+    }
+
+    fn pointer(&self, cmd: &str, args: Value) -> Result<(f32, f32), AppError> {
+        let answer = self.request(cmd, args)?;
+        let coordinate = |key: &str| answer[key].as_f64().map(|v| v as f32);
+        match (coordinate("x"), coordinate("y")) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(AppError {
+                code: "bad_answer".into(),
+                message: format!("{cmd} answered {answer}"),
+                data: None,
+                log_tail: String::new(),
+            }),
+        }
+    }
+
     /// The visible view tree.
     pub fn state(&self) -> Result<Value, AppError> {
         self.request("state", Value::Null)

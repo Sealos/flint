@@ -799,6 +799,7 @@ mod tests {
             namespace: namespace.map(Into::into),
             resource_version: "1".into(),
             generation: None,
+            controller_owner: None,
             created,
             labels: Box::new([]),
             cells: Box::new([]),

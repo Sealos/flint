@@ -177,7 +177,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   cold.
 - **Cluster sets (super mode):** Cmd-click clusters, or open a saved named set, to combine 2 to 5 clusters in one
   view ([ADR-0014](./adr/0014-cluster-sets-and-combined-views.md)). Lists interleave the members' rows with a
-  sortable, filterable Cluster column, or group them by cluster with a toggle. Columns are the union by name (by column key once Flint computes columns of its own, #196); the
+  sortable, filterable Cluster column, or group them by cluster with a toggle. Columns are the union by name (by column key, so Flint's Ready never joins the server's); the
   resource tree lists every kind any member serves, with a `2/3` badge when only some do. Every member of an open set
   is connected and watched like the active cluster. Rows keep their cluster: details and actions act on the row's
   own cluster. Each cluster may have an optional colour tag, shown in the sidebar, the Cluster column and the detail
@@ -274,7 +274,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   namespace by namespace only know about the namespaces they list. In a cluster set, the state is the union of the
   members', and the tree folds only when every member is in mode All. In mode On view the tree is not folded and
   nothing is probed. The resource switcher finds every kind.
-- **Flint-computed columns (planned, #195, #196):** a few columns are computed by Flint and layered on the server's
+- **Flint-computed columns (#196 built, #195 planned):** a few columns are computed by Flint and layered on the server's
   Table. They are synthetic columns, built in `table.rs` beside the synthetic Namespace column (`Column::synthetic`,
   with their own `ColumnRole`). Each has an identity of its own, apart from its header text (`Column::key`: `flint:`
   and the role for Flint's columns, `server:` and the header for the server's), so a Flint column and a server column
@@ -335,7 +335,7 @@ Two modes, set globally with an optional per-cluster override ([ADR-0008](./adr/
   watched. Moving between lists is instant.
 - **On view:** Flint watches a kind only while a list or detail view for it is open. Uses less memory on very large
   clusters, but a list may need a moment to load when you open it. Problem detection still runs (#715): the
-  telemetry feed, with its eight kinds and per-kind caps, runs while the cluster is connected as the selected cluster
+  telemetry feed, with its eleven kinds (KEDA's ScaledObjects and Karpenter's NodePools and NodeClaims only where served) and per-kind caps, runs while the cluster is connected as the selected cluster
   or an open set member, overview open or not. It follows that connection and never makes one: a member whose
   sign-in runs a program has a feed in the background only with keep-watching consent.
 
@@ -468,9 +468,19 @@ history is not taken for a quiet pod (#254).
   task, with the same reconnect, backoff and dedup as a pod session.
   - Lines carry their source (`pod/container`, one shared `Arc` per stream). `display`, copy (`text_as`) and
     search (`SearchQuery::sources`) can include or leave out the `[pod/container]` prefix.
-  - Lines interleave in **arrival order**; there is no global timestamp sort. A reorder window would delay every
-    line and still misplace any line later than the window (a slow node, a replay after a reconnect), while line
-    ids must never change once assigned. Initial tails therefore show as one block per stream.
+  - Lines enter the buffer in **arrival order** and get their ids there; ids never change and there is no reorder
+    window, so a line shows as soon as it is read. Two display orders over the same buffer (`logs/order.rs`,
+    `LogLines::ordered`) switch at once on an open tab: **Merged** (the default for workload tabs) sorts by
+    timestamp, a late line takes its place, a line without a timestamp stays with the previous line of its stream,
+    ties keep arrival order, and a timestamp far ahead of the clock counts as none so it cannot pin the lines after it; **Grouped** keeps one block per pod (in the order
+    the pods first showed a line), containers together inside it. A line's key in each order is a number holding its
+    id in the low bits, kept in sorted `Arc`-shared blocks next to the line blocks, so an insert costs a block
+    search and one block copy whatever the line limit, and trimming drops the keys of evicted lines with their
+    blocks. Search matches, filter rows (context lines are neighbours in the display order), selection, copy and
+    save all follow the display order. The list takes the inserts and removals as steps (`RowEdit`) so a line
+    inserted above the viewport does not move what is read; following pins to the newest line in Merged and to the
+    end of the view in Grouped. The choice is a toolbar toggle (Grouped, key G, Group by Pod in the view menu) that
+    lives with the tab like Timestamps and Line Wrap.
   - **One budget** for the session: all streams fill the same buffer. Without `tail_lines`, the line limit is
     shared out between the containers found at start (those over the cap included); an explicit `tail_lines`
     applies per container (like `kubectl logs -l`). At most 32 streams read at once (`MAX_STREAMS`); further
@@ -546,11 +556,20 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
   refusal's sentence ("Can't restart the shell: alpha is not connected.", "Can't reconnect the logs: …";
   `detail::refused`). On a tab whose session runs, Cmd-R falls through to Refresh. The ended and failed banners of
-  log and shell tabs carry Reconnect and Restart shell buttons.
-- **Many tabs.** The strip scrolls the active tab into view whenever a tab opens, is shown or closes, and on the
-  frame after the tab bar changes width (the window or a pane was resized) or a kubeconfig reload changes chips. Show Dock Tabs (`dock::ShowTabList`,
-  Shift-Cmd-J, or the button at the strip's end) lists every tab with its cluster and status and shows the one
-  picked (`dock::ActivateTab`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  log and shell tabs carry Reconnect and Restart shell buttons, and a Copy error button (`dock::CopyTabError`) that
+  copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
+  want of permission offers no Restart shell, which would fail the same way.
+- **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
+  fitted from the first one shown, the wheel moves it a tab at a time, and chevrons at its ends with a `+N` count
+  button say how many are out of view. The room it leaves is the bar less the measured width of the buttons that end it.
+  The offset changes with the strip's width, so no tab is drawn cut for a frame.
+- **Keeping the active tab in view.** The strip brings it into view whenever a tab opens, is shown or closes, when the
+  tab bar changes width, and when the tabs' widths change (a kubeconfig reload changes chips). The request stays until
+  the tab is wholly in view of a layout whose tab widths no longer change.
+- **Listing and badges.** The count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the
+  strip's end) lists every tab with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar
+  cluster with shells, log streams (a Previous Logs tab still reading too) or port forwards open on it carries a
+  `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's
@@ -577,6 +596,21 @@ the default container at once, never a picker. The default is the one `kubectl` 
 open; the picker is one right-click or button away, and the buttons' tooltips say which container the key opens. For a
 Deployment, StatefulSet, DaemonSet, ReplicaSet or Job, Logs opens the workload session (all pods, prefixed) and Shell
 opens in its first ready pod by name.
+
+The menu also offers Copy Name (`row::CopyRowName`: the row's name, then "Copied" over the dock for a moment); on a
+workload, Show Pods (`row::ShowPods`: a current read of its pods when chosen, then the Pods list narrowed to them by
+UID, only on the open cluster; "no pods" is said after the read); and on a CronJob, Logs of its latest Job's pods
+(`row::OpenJobLogs`). The menu stays on the row it was opened on and closes once another row is shown. Its reads are
+bound to the connection the row was read on (`Workspace::row_pin`: the context's server and confirmed definition, a
+set's row only at the server its member was admitted on): each action carries it, is refused once the context has left
+it, and Show Pods reads through `CoreHandle::workload_pods_at`, which the core refuses in the step that hands over the
+client. A Show Pods answer that arrives after the person navigated is dropped. The latest Job is looked up each time
+the menu opens (`CoreHandle::latest_cronjob_job`: the Job whose controller is the CronJob by UID, with a 15 s deadline),
+kept only for the connection it was read on, and its pods are selected by the Job's UID label
+(`batch.kubernetes.io/controller-uid`, or `controller-uid` on older clusters), not by `job-name`. The entry is
+disabled with a reason while the CronJob has no Job, the Jobs could not be listed, or the Job's pods are gone. Only a
+single cluster's list has the row menu: a set's combined rows have none yet, so there these actions are reached only
+through the registry, with the same binding.
 
 - **Workload pods** (`ui/detail_pods.rs`, `CoreHandle::workload_pods`): never listed on each update of the workload.
   A cached list (`resourceVersion=0`) shows which pod a shell would open in: a moment after the row is selected (so
@@ -1284,8 +1318,9 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
 - `state.toml`: window layout (the widths of the cluster column, navigation and detail pane, and the dock's height,
   which the user drags), cluster order and pins in the sidebar, the last view open in each cluster, and the namespace
   filter of each cluster, and each list's sort per cluster and kind (`[list_sorts.<cluster>]`, the column's key and
-  direction; a column that is gone falls back to the kind's default order). Planned: per cluster, the expanded "… N
-  more" rows of the tree and the old-revisions toggle.
+  direction). A column that is gone falls back to the kind's default order. The expanded "… N more" rows are saved
+  per cluster in `[nav_more]`, keyed by context name, with section titles and `#empty-groups` for the empty groups
+  row. The old-revisions toggle is planned.
 - `agent-activity.jsonl` and `agent-activity.1.jsonl`: the agent activity log, written by `flint mcp` and rotated at
   1 MiB ([MCP server](#mcp-server)).
 - `flint.log`: process diagnostics from the app and MCP, in `~/Library/Logs/Flint/` on macOS and

@@ -41,6 +41,7 @@ mod helm_view;
 mod home;
 mod icons;
 mod keep_watching;
+mod keymap;
 mod list;
 mod list_model;
 #[cfg(test)]
@@ -72,6 +73,9 @@ mod set_kinds;
 mod set_members;
 mod settings_draft;
 mod settings_field;
+mod settings_keep_watching;
+#[cfg(test)]
+mod settings_keep_watching_tests;
 mod settings_logs_paths;
 #[cfg(test)]
 mod settings_logs_paths_tests;

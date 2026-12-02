@@ -137,3 +137,28 @@ async fn with_nothing_running_it_is_refused(cx: &mut TestAppContext) {
         .unwrap_err();
     assert!(error.to_string().contains("not connected"), "{error}");
 }
+
+// covers #270: a sidebar cluster with a live shell open on it carries a badge saying so, and
+// loses it once the shell ends.
+#[gpui_kit::test]
+async fn a_cluster_with_a_live_shell_carries_a_badge(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    let badge = |cx: &mut TestAppContext, cluster: &str| {
+        t.find(cx, format!("cluster-live-{cluster}"))
+            .map(|found| found.label().unwrap_or_default().to_owned())
+    };
+    assert_eq!(badge(cx, "kind-alpha"), None, "nothing open");
+    let (_tab, mut fake) = open_fake_shell_in(cx, &t, "web");
+    cx.run_until_parked();
+    let said = badge(cx, "kind-alpha").expect("a badge");
+    assert!(
+        said.starts_with("1 live: 1 shell open on this cluster"),
+        "{said}"
+    );
+    assert_eq!(badge(cx, "kind-beta"), None, "only the cluster it runs on");
+    fake.set_state(flint_core::ExecState::Exited { code: Some(0) });
+    cx.run_until_parked();
+    assert_eq!(badge(cx, "kind-alpha"), None, "an ended shell is not live");
+}

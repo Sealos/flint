@@ -17,9 +17,10 @@ use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
@@ -42,7 +43,7 @@ use super::detail::{
     DetailEvent, DetailTab, DetailView, ObjectRef, Opening, TakeFocus, protected_reason, refused,
 };
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
-use super::dock_model::{LiveSessions, TabCluster, confirmed_servers};
+use super::dock_model::{LiveBadge, LiveSessions, TabCluster, confirmed_servers};
 use super::external_secrets::ExternalSecretsView;
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
@@ -60,6 +61,7 @@ use super::registry::{
     ShowHelmReleases, ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster,
     UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
+use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
 use super::row_menu;
 use super::scope_picker::{self, ScopePicker};
@@ -71,7 +73,7 @@ use super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::ui_state::{self, UiState};
 use super::write_confirm;
 use flint_core::display::{self, ClusterNames};
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterTag;
 
 /// The height of the main area's header and the list's toolbar.
@@ -363,6 +365,11 @@ pub struct Workspace {
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
     pub(super) _copied_path: Task<()>,
+    /// The name last copied from a row's menu, shown as "Copied" for a moment.
+    pub(super) copied_name: Option<String>,
+    pub(super) _copied_name: Task<()>,
+    /// Lists the pods Show Pods opens a list of.
+    pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
@@ -413,6 +420,10 @@ impl Workspace {
             }
             NavEvent::OpenOverview => this.open_overview(window, cx),
             NavEvent::OpenExternalSecrets => this.open_external_secrets(window, cx),
+            NavEvent::MoreToggled { cluster, expanded } => {
+                let save = this.ui_state.set_nav_more(cluster, expanded.clone());
+                this.persist(save, cx);
+            }
         });
         // Quitting right after a drag (or another change) still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -460,6 +471,8 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.refresh_problems(cx);
+                    this.refresh_folding(cx);
+                    this.refresh_set_use(cx);
                     let Some(cluster) = this.cluster.clone() else {
                         return;
                     };
@@ -467,8 +480,17 @@ impl Workspace {
                     if this.model.read(cx).can_cancel_connection() {
                         cx.notify();
                     }
-                    let states = this.model.read(cx).core().sync_states(&cluster);
-                    if this.nav.update(cx, |nav, cx| nav.set_states(states, cx)) {
+                    let core = this.model.read(cx).core();
+                    let states = core.sync_states(&cluster);
+                    let counts = if this.nav.read(cx).folding() {
+                        core.object_counts(&cluster)
+                    } else {
+                        Vec::new()
+                    };
+                    if this
+                        .nav
+                        .update(cx, |nav, cx| nav.set_states(states, counts, cx))
+                    {
                         cx.notify();
                     }
                 });
@@ -546,6 +568,9 @@ impl Workspace {
             _action_error: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
+            copied_name: None,
+            _copied_name: Task::ready(()),
+            _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             startup_view,
             saving: None,
@@ -578,6 +603,16 @@ impl Workspace {
                 }));
         }
         this
+    }
+
+    /// The badge of a sidebar cluster for the shells, log streams and port forwards open on
+    /// it: its text and tooltip ([`super::dock_model::live_badge`]).
+    fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
+        let dock = self.dock.read(cx);
+        super::dock_model::live_badge(
+            dock.open_sessions_on(cluster, cx),
+            dock.live_forwards_on(cluster, cx),
+        )
     }
 
     /// The sessions closing this window would end: the dock's shells and following log tabs.
@@ -1353,9 +1388,10 @@ impl Workspace {
                 cx,
             );
             if cluster_changed {
-                nav.set_states(Vec::new(), cx);
+                nav.set_states(Vec::new(), Vec::new(), cx);
             }
         });
+        self.load_nav_more(cx);
         // The overview first: opening it closes a set, whose held members then need no feed.
         self.show_alert_overview(cluster_changed, window, cx);
         self.refresh_set_kinds(cx);
@@ -1733,6 +1769,7 @@ impl Workspace {
                 .list_sort(&cluster, entry.id.as_str())
                 .cloned(),
             widths: self.ui_state.list_widths(&cluster, entry.id.as_str()),
+            show_old_revisions: self.ui_state.show_old_revisions(&cluster),
         };
         let list = cx.new(|cx| {
             ResourceList::new(
@@ -1773,23 +1810,33 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ListEvent::Selected(None) => {
+            ListEvent::Selected(None) | ListEvent::OldRevisionHidden => {
+                let revision_hidden = matches!(event, ListEvent::OldRevisionHidden);
                 if self.unapplied_edit(cx).is_some() {
                     if list.update(cx, |list, cx| list.undo_selection(cx)) {
-                        let list = list.clone();
-                        self.asks_before_leaving(window, cx, move |_, _, cx| {
-                            list.update(cx, |list, cx| list.clear_selection(cx));
-                        });
+                        if !revision_hidden {
+                            let list = list.clone();
+                            self.asks_before_leaving(window, cx, move |_, _, cx| {
+                                list.update(cx, |list, cx| list.clear_selection(cx));
+                            });
+                        }
+                    } else {
+                        self.drop_pane_unless_edited(cx);
                     }
                     return;
                 }
                 self.menu_row_pending = false;
                 self.clear_action_error(cx);
+                let detail_focused = self.detail.as_ref().is_some_and(|detail| {
+                    detail.read(cx).focus_handle().contains_focused(window, cx)
+                });
                 self.detail = None;
                 self._detail_subscriptions.clear();
                 self.close_changed_confirmations(window, cx);
                 let focus = list.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
+                if !revision_hidden || detail_focused || focus.is_focused(window) {
+                    window.focus(&focus, cx);
+                }
                 // The closed pane's YAML, if it had focus.
                 release_unfocused_input(window, cx);
             }
@@ -1808,6 +1855,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|d| *d.read(cx).object() == object)
                 {
+                    self.held_edit = None;
                     return;
                 }
                 if self.unapplied_edit(cx).is_some() {
@@ -1846,6 +1894,7 @@ impl Workspace {
                     }
                     detail
                 });
+                list.update(cx, |list, _| list.track_revision_detail(&detail));
                 self._detail_subscriptions =
                     vec![
                         Self::close_confirmations_on_change(&detail, window, cx),
@@ -1876,6 +1925,12 @@ impl Workspace {
                 let save =
                     self.ui_state
                         .set_list_sort(list.cluster(), list.kind().as_str(), sort.clone());
+                self.persist(save, cx);
+            }
+            ListEvent::ShowOldRevisionsChanged(show) => {
+                let save = self
+                    .ui_state
+                    .set_show_old_revisions(list.read(cx).cluster(), *show);
                 self.persist(save, cx);
             }
             ListEvent::WidthsChanged(widths) => {
@@ -1986,10 +2041,7 @@ impl Workspace {
                 model.writes_paused(cluster),
             );
             let ring = cursor.as_deref() == Some(cluster.info.name.as_str());
-            let keep = model.keep_watching(&cluster.info.name).map_or(
-                (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
-                |view| (view.status, view.sign_in, view.may_need_browser),
-            );
+            let keep = model.keep_watching(&cluster.info.name).cloned();
             list = list.child(self.render_cluster_row(
                 cluster,
                 (
@@ -1998,6 +2050,7 @@ impl Workspace {
                     set_member,
                     presence,
                     cluster_details(model, cluster, states),
+                    self.live_badge(&cluster.info.name, cx),
                 ),
                 exposure,
                 protection,
@@ -2096,17 +2149,17 @@ impl Workspace {
     fn render_cluster_row(
         &self,
         cluster: &ClusterSummary,
-        (is_active, ring, set_member, presence, tooltip): (bool, bool, bool, Presence<'_>, String),
+        (is_active, ring, set_member, presence, tooltip, live): (
+            bool,
+            bool,
+            bool,
+            Presence<'_>,
+            String,
+            Option<LiveBadge>,
+        ),
         (exposure, ai_scope): (AiExposureState, Option<AiScope>),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
-        (
-            settings_ok,
-            names,
-            tag,
-            (keep, keep_sign_in, keep_browser),
-            can_disconnect,
-            subtitle_chars,
-        ): (
+        (settings_ok, names, tag, keep_view, can_disconnect, subtitle_chars): (
             bool,
             &ClusterNames,
             Option<ClusterTag>,
@@ -2119,6 +2172,12 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let server = cluster.info.server.clone();
         let title = names.of(&name);
+        let keep = keep_view
+            .as_ref()
+            .map_or(KeepWatching::Off, |view| view.status);
+        let keep_badge = keep_view.as_ref().and_then(keep_watching::session_badge);
+        let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
+        let session_items = keep_watching::session_items(keep_view.as_ref());
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
@@ -2227,11 +2286,11 @@ impl Workspace {
                             ))
                             .test_support(),
                     )
-                    .when_some(keep_watching::badge(keep), |col, badge| {
+                    .when_some(keep_badge, |col, badge| {
                         col.child(
                             div()
                                 .id(SharedString::from(format!("cluster-watching-{name}")))
-                                .aria_label(badge)
+                                .aria_label(badge.clone())
                                 .pt_0p5()
                                 .flex()
                                 .child(if keep == KeepWatching::Watching {
@@ -2240,8 +2299,22 @@ impl Workspace {
                                     Tag::warning().outline().xsmall().child(badge)
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(keep_watching::toggle_tip(keep, keep_browser))
-                                        .build(window, cx)
+                                    Tooltip::new(keep_tip.clone()).build(window, cx)
+                                })
+                                .test_support(),
+                        )
+                    })
+                    // The sessions open on this cluster: what disconnecting it would end.
+                    .when_some(live, |col, LiveBadge { label, tip }| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("cluster-live-{name}")))
+                                .aria_label(format!("{label}: {tip}"))
+                                .pt_0p5()
+                                .flex()
+                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .test_support(),
                         )
@@ -2329,12 +2402,13 @@ impl Workspace {
                 }),
             ));
             let menu = menu.item(
-                PopupMenuItem::new(keep_watching::toggle_label(keep, keep_sign_in)).on_click(
+                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
                     registry::on_click(ToggleKeepWatching {
                         cluster: rename.clone(),
                     }),
                 ),
             );
+            let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(
                     PopupMenuItem::new("Disconnect").on_click(registry::on_click(
@@ -2441,7 +2515,7 @@ impl Workspace {
         }
     }
 
-    fn render_nav_column(&self, width: f32, theme: &Theme) -> impl IntoElement {
+    fn render_nav_column(&self, width: f32, theme: &Theme, cx: &App) -> impl IntoElement {
         v_flex()
             .w(px(width))
             .h_full()
@@ -2453,7 +2527,22 @@ impl Workspace {
             .border_color(theme.sidebar_border)
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("RESOURCES", px(0.), theme))
-            .child(div().flex_1().min_h_0().child(self.nav.clone()))
+            .child(
+                // The scrollbar has a column of its own: clear of the rows, and of the resize
+                // handle's band at the pane's edge.
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(self.nav.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(Scrollbar::width())
+                            .h_full()
+                            .relative()
+                            .child(self.nav.read(cx).scrollbar()),
+                    ),
+            )
             .child(pane_handle(
                 "nav-edge",
                 Pane::Navigation,
@@ -2501,9 +2590,29 @@ impl Workspace {
         let two_rows = self.header_has_two_rows(window_width, cx);
         let namespaces =
             self.render_namespace_filter(&ns_summary, ns_label, controls.namespaces, cx);
-        let keep_watching = self
-            .render_keep_watching(&name, None, cx)
-            .disabled(!controls.keep_watching || self.model.read(cx).settings_error.is_some());
+        let keep_watching =
+            h_flex()
+                .flex_none()
+                .child(self.render_keep_watching(&name, None, cx).disabled(
+                    !controls.keep_watching || self.model.read(cx).settings_error.is_some(),
+                ))
+                .child(self.render_keep_watching_caret(&name, controls.keep_watching, cx))
+                // What the session's choice makes of it, apart from what the button does.
+                .when_some(
+                    keep_watching::session_state(self.model.read(cx).keep_watching(&name)),
+                    |el, state| {
+                        el.child(
+                            div()
+                                .id("keep-watching-session-state")
+                                .aria_label(state.clone())
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(state)
+                                .test_support(),
+                        )
+                    },
+                );
         let watch_mode = self.render_watch_mode(&name, two_rows, controls.watch_mode, cx);
         let access_mode = self.render_access_mode(cluster, two_rows, theme, cx);
         header_shell(
@@ -2597,20 +2706,39 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let model = self.model.read(cx);
-        let (status, sign_in, may_need_browser) = model.keep_watching(cluster).map_or(
-            (KeepWatching::Off, BackgroundSignIn::NotNeeded, false),
-            |view| (view.status, view.sign_in, view.may_need_browser),
-        );
+        let view = model.keep_watching(cluster);
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()
             .ghost()
-            .label(keep_watching::toggle_label(status, sign_in))
-            .tooltip(keep_watching::toggle_tip(status, may_need_browser))
+            .label(keep_watching::button_label(view))
+            .tooltip(keep_watching::view_tip(view, true))
             .disabled(!settings_ok)
             .on_click(registry::on_click(ToggleKeepWatching {
                 cluster: cluster.to_owned(),
             }))
+    }
+
+    /// The caret beside the overview's keep-watching toggle: keep watching for this session only,
+    /// or use the saved setting again ([`keep_watching::session_items`]). Nothing is written.
+    fn render_keep_watching_caret(
+        &self,
+        cluster: &str,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let items = keep_watching::session_items(self.model.read(cx).keep_watching(cluster));
+        let cluster = cluster.to_owned();
+        Button::new("keep-watching-session")
+            .accessibility_label("Keep watching for this session only")
+            .icon(IconName::ChevronDown)
+            .xsmall()
+            .ghost()
+            .tooltip("Keep watching for this session only")
+            .disabled(!enabled)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                session_menu(menu, &cluster, &items)
+            })
     }
 
     /// The overview's toggle for running this cluster's sign-in command in the background, naming
@@ -2985,7 +3113,7 @@ impl Workspace {
             .disabled(!settings_ok || !enabled)
             .tab_stop(false)
             .tooltip(format!(
-                "{label}\nAll kinds: every kind is watched. On view: the kinds of open views and the problem kinds are watched"
+                "{label}\nAll kinds watches every kind and folds unused kinds in the navigation. On view shows the full navigation and watches open views and problem kinds."
             ))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let settings = model.read(cx).settings.clone();
@@ -3233,7 +3361,12 @@ impl Workspace {
         let overview_notice = dashboard
             .filter(|_| matches!(cluster.state, ConnectionState::Connecting))
             .and_then(|_| {
-                connection_progress::connecting_notice(&cluster, model.active_progress(), theme)
+                connection_progress::connecting_notice(
+                    &cluster,
+                    model.active_progress(),
+                    model.sign_in_waits_for(&cluster.info.name).as_deref(),
+                    theme,
+                )
             });
         let external_secrets = self
             .external_secrets
@@ -3341,18 +3474,15 @@ impl Workspace {
                         theme,
                     ))
                     .child(
-                        div().pt_2().child(
-                            Button::new("connection-retry")
-                                .small()
-                                .outline()
-                                .label("Retry")
-                                .on_click(registry::on_click(RetryConnection)),
-                        ),
+                        div()
+                            .pt_2()
+                            .child(theme::retry_button("connection-retry", RetryConnection)),
                     ),
             ),
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
+                model.sign_in_waits_for(&cluster.info.name).as_deref(),
                 theme,
             )),
         };
@@ -3421,6 +3551,26 @@ pub(super) fn protection_text(
         }
         _ => text.to_owned(),
     }
+}
+
+/// `menu` with `items` ([`keep_watching::session_items`]) for `cluster`, each a registered action.
+fn session_menu(menu: PopupMenu, cluster: &str, items: &[keep_watching::SessionItem]) -> PopupMenu {
+    use keep_watching::SessionItem;
+    items.iter().fold(menu, |menu, item| {
+        let cluster = cluster.to_owned();
+        let entry = PopupMenuItem::new(item.label());
+        menu.item(match item {
+            SessionItem::KeepForSession => {
+                entry.on_click(registry::on_click(KeepWatchingForSession { cluster }))
+            }
+            SessionItem::StopForSession => {
+                entry.on_click(registry::on_click(StopWatchingForSession { cluster }))
+            }
+            SessionItem::UseSaved => {
+                entry.on_click(registry::on_click(UseSavedKeepWatching { cluster }))
+            }
+        })
+    })
 }
 
 /// A cluster as its row's controls name it: the title, then the full context when the title is
@@ -4400,18 +4550,23 @@ impl Render for Workspace {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         // With Home shown there is no header either.
-        let has_cluster = self.model.read(cx).active_cluster().is_some() && !self.home_shown(cx);
+        let home_shown = self.home_shown(cx);
+        let has_cluster = self.model.read(cx).active_cluster().is_some() && !home_shown;
+        // Home is drawn first in the main area, so a running set or a held edit under it draws
+        // nothing there: the strip is chosen from the view actually shown.
         let strip_shown = window_strip_shown(
             has_cluster,
             self.settings_page.open,
-            self.sets.running.is_some(),
-            self.edit_shown_alone(cx).is_some(),
+            self.sets.running.is_some() && !home_shown,
+            self.edit_shown_alone(cx).is_some() && !home_shown,
         );
         let widths = self.layout(window_width, cx);
         let traffic_lights = super::theme::traffic_light_inset(window);
         h_flex()
             .id("workspace")
-            .key_context(registry::WORKSPACE)
+            .key_context(super::keymap::workspace_context(
+                self.model.read(cx).settings.keymap,
+            ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))
@@ -4465,7 +4620,7 @@ impl Render for Workspace {
                 cx,
             ))
             .when(self.nav_shown(cx), |el| {
-                el.child(self.render_nav_column(widths.navigation, theme))
+                el.child(self.render_nav_column(widths.navigation, theme, cx))
             })
             .child(
                 // The main area over the dock, which spans it whichever cluster is active.
@@ -4498,6 +4653,9 @@ impl Render for Workspace {
                     ))
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
+                    })
+                    .when_some(self.copied_name.clone(), |el, name| {
+                        el.child(copied_strip(&name, theme))
                     })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(
@@ -4549,38 +4707,67 @@ impl Render for Workspace {
     }
 }
 
+/// What a row's Copy Name copied, as its strip and the window's state say it.
+pub(in crate::ui) fn copied_text(name: &str) -> String {
+    format!("Copied {name}")
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
+fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
+    status_strip(
+        "copied-name",
+        IconName::Check,
+        theme.info,
+        copied_text(name),
+        theme,
+    )
+    .test_support()
+}
+
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
 /// it covers neither the list nor the pane (they give up its height while it shows), one line
 /// high whatever it says (the full sentence is in its tooltip), with a warning icon.
 fn refusal_strip(why: String, theme: &Theme) -> impl IntoElement {
     let full: SharedString = why.clone().into();
+    status_strip(
+        "action-error",
+        IconName::TriangleAlert,
+        theme.warning,
+        why,
+        theme,
+    )
+    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+    .test_support()
+}
+
+/// A one-line strip between the main area and the dock: an icon in `color`, then `text`.
+fn status_strip(
+    id: &'static str,
+    icon: IconName,
+    color: Hsla,
+    text: String,
+    theme: &Theme,
+) -> Stateful<Div> {
     h_flex()
-        .id("action-error")
+        .id(id)
         .flex_none()
         .w_full()
         .gap_2()
         .px_3()
         .py_1()
         .text_xs()
-        .bg(theme.warning.opacity(0.1))
+        .bg(color.opacity(0.1))
         .border_t_1()
         .border_color(theme.border)
-        .child(
-            Icon::new(IconName::TriangleAlert)
-                .xsmall()
-                .flex_none()
-                .text_color(theme.warning),
-        )
+        .child(Icon::new(icon).xsmall().flex_none().text_color(color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(theme.foreground)
-                .child(why),
+                .child(text),
         )
-        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        .test_support()
 }
 
 /// How long the reason a Logs or Shell did not open stays shown.
@@ -4629,6 +4816,9 @@ mod settings_logs_paths;
 #[path = "workspace_settings_network.rs"]
 mod settings_network;
 
+#[path = "workspace_row_actions.rs"]
+mod row_actions;
+
 #[path = "workspace_sets.rs"]
 mod sets;
 
@@ -4654,9 +4844,8 @@ mod state;
 #[path = "workspace_unapplied.rs"]
 mod unapplied;
 
-/// A sidebar row's keep-watching state: its status, its background sign-in, and whether its
-/// sign-in may need a browser ([`flint_core::keep_watching::KeepWatchView::may_need_browser`]).
-type KeepRowState = (KeepWatching, BackgroundSignIn, bool);
+/// A sidebar row's keep-watching toggle, once the core has reported it.
+type KeepRowState = Option<KeepWatchView>;
 
 #[cfg(test)]
 #[path = "workspace_unapplied_tests.rs"]

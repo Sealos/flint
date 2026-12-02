@@ -40,6 +40,7 @@ use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Node
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::discovery::api_group;
 use crate::thresholds::ThresholdMetric;
 
 /// Restarts a container needs before a back-off counts as a crash loop.
@@ -120,16 +121,25 @@ pub const SCALER_CANNOT_SCALE_GRACE: SignedDuration = SignedDuration::from_secs(
 pub enum Scaler {
     /// A HorizontalPodAutoscaler.
     Hpa,
+    /// A KEDA ScaledObject, with the HorizontalPodAutoscaler it owns.
+    Keda,
+    /// A Karpenter NodePool, which launches nodes.
+    NodePool,
+    /// A Karpenter NodeClaim, one node a NodePool launched.
+    NodeClaim,
 }
 
 impl Scaler {
     /// Every autoscaler.
-    pub const ALL: [Self; 1] = [Self::Hpa];
+    pub const ALL: [Self; 4] = [Self::Hpa, Self::Keda, Self::NodePool, Self::NodeClaim];
 
     /// Its place in [`Self::ALL`], for an array with one entry per autoscaler.
     pub const fn index(self) -> usize {
         match self {
             Self::Hpa => 0,
+            Self::Keda => 1,
+            Self::NodePool => 2,
+            Self::NodeClaim => 3,
         }
     }
 
@@ -137,6 +147,8 @@ impl Scaler {
     pub const fn group(self) -> &'static str {
         match self {
             Self::Hpa => "autoscaling",
+            Self::Keda => keda::GROUP,
+            Self::NodePool | Self::NodeClaim => karpenter::GROUP,
         }
     }
 
@@ -144,6 +156,9 @@ impl Scaler {
     pub const fn kind(self) -> &'static str {
         match self {
             Self::Hpa => "HorizontalPodAutoscaler",
+            Self::Keda => keda::KIND,
+            Self::NodePool => karpenter::NODE_POOL,
+            Self::NodeClaim => karpenter::NODE_CLAIM,
         }
     }
 
@@ -151,6 +166,9 @@ impl Scaler {
     pub const fn resource(self) -> &'static str {
         match self {
             Self::Hpa => "horizontalpodautoscalers",
+            Self::Keda => keda::RESOURCE,
+            Self::NodePool => karpenter::NODE_POOLS,
+            Self::NodeClaim => karpenter::NODE_CLAIMS,
         }
     }
 }
@@ -158,9 +176,11 @@ impl Scaler {
 /// What is wrong with an autoscaler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ScalingIssue {
-    /// It cannot read its metrics or change its target's scale.
+    /// It cannot read its metrics or change its target's scale. For a Karpenter NodeClaim, its
+    /// node is stuck on the way into the cluster.
     CannotScale,
-    /// It has wanted more than its maximum for longer than the at-limit threshold.
+    /// It has wanted more than its maximum for longer than the at-limit threshold. For a
+    /// Karpenter NodePool, it has reached one of its resource limits.
     AtMaximum,
 }
 
@@ -187,7 +207,7 @@ pub enum ProblemKind {
 
 impl ProblemKind {
     /// Every kind of problem.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 14] = [
         Self::CrashLoop,
         Self::OomKilled,
         Self::ImagePull,
@@ -197,6 +217,11 @@ impl ProblemKind {
         Self::WorkloadShort,
         Self::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
         Self::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+        Self::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+        Self::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+        Self::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+        Self::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
+        Self::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
     ];
 
     /// The API groups this kind is read from. A pod's owner is read through its ReplicaSet.
@@ -207,6 +232,9 @@ impl ProblemKind {
             Self::JobFailed => &["batch"],
             Self::WorkloadShort => &["apps"],
             Self::Scaling(Scaler::Hpa, _) => &["autoscaling"],
+            // A ScaledObject's HPA reports its maximum and its metrics.
+            Self::Scaling(Scaler::Keda, _) => &[keda::GROUP, "autoscaling"],
+            Self::Scaling(Scaler::NodePool | Scaler::NodeClaim, _) => &[karpenter::GROUP],
         }
     }
 
@@ -292,6 +320,30 @@ pub enum ProblemReason {
     InvalidMetricSourceType,
     /// An autoscaler wants more replicas than its maximum.
     TooManyReplicas,
+    /// A ScaledObject is not valid, or its target does not exist.
+    ScaledObjectCheckFailed,
+    /// A ScaledObject could not read its target's replicas.
+    ErrorGettingCurrentReplicas,
+    /// A ScaledObject's triggers fail.
+    TriggerError,
+    /// A ScaledObject could not change its target's replicas.
+    ErrorScalingTarget,
+    /// A ScaledObject's triggers fail and it holds its fallback replicas.
+    FallbackExists,
+    /// A NodePool's NodeClass is not ready, or not found.
+    NodeClassNotReady,
+    /// A NodePool failed Karpenter's validation.
+    NodePoolValidationFailed,
+    /// The nodes a NodePool launches keep failing to launch or register.
+    NodeRegistrationUnhealthy,
+    /// What a NodePool's nodes add up to has reached one of its limits.
+    AtResourceLimit,
+    /// A NodeClaim's node registered but has not finished initializing.
+    NodeClaimNotInitialized,
+    /// A NodeClaim matches several nodes.
+    MultipleNodesFound,
+    /// A NodeClaim's registration failed.
+    NodeClaimNotRegistered,
 }
 
 impl ProblemReason {
@@ -326,6 +378,18 @@ impl ProblemReason {
             Self::FailedGetExternalMetric => "FailedGetExternalMetric",
             Self::InvalidMetricSourceType => "InvalidMetricSourceType",
             Self::TooManyReplicas => TOO_MANY_REPLICAS,
+            Self::ScaledObjectCheckFailed => "ScaledObjectCheckFailed",
+            Self::ErrorGettingCurrentReplicas => "ErrorGettingCurrentReplicas",
+            Self::TriggerError => "TriggerError",
+            Self::ErrorScalingTarget => "ErrorScalingTarget",
+            Self::FallbackExists => "FallbackExists",
+            Self::NodeClassNotReady => "NodeClassNotReady",
+            Self::NodePoolValidationFailed => "NodePoolValidationFailed",
+            Self::NodeRegistrationUnhealthy => "NodeRegistrationUnhealthy",
+            Self::AtResourceLimit => "AtResourceLimit",
+            Self::NodeClaimNotInitialized => "NotInitialized",
+            Self::MultipleNodesFound => "MultipleNodesFound",
+            Self::NodeClaimNotRegistered => "NotRegistered",
         }
     }
 
@@ -354,6 +418,17 @@ impl ProblemReason {
             "FailedGetExternalMetric" => Some(Self::FailedGetExternalMetric),
             "InvalidMetricSourceType" => Some(Self::InvalidMetricSourceType),
             TOO_MANY_REPLICAS => Some(Self::TooManyReplicas),
+            _ => None,
+        }
+    }
+
+    fn of_keda(reason: Option<&str>) -> Option<Self> {
+        match reason? {
+            "ScaledObjectCheckFailed" => Some(Self::ScaledObjectCheckFailed),
+            "ErrorGettingCurrentReplicas" => Some(Self::ErrorGettingCurrentReplicas),
+            "TriggerError" => Some(Self::TriggerError),
+            "ErrorScalingTarget" => Some(Self::ErrorScalingTarget),
+            "FallbackExists" => Some(Self::FallbackExists),
             _ => None,
         }
     }
@@ -705,13 +780,29 @@ impl Problem {
             }
             (ProblemKind::WorkloadShort, _) => "Workload has fewer ready replicas than desired",
             (ProblemKind::PodPending, _) => "Pod has been Pending longer than its threshold",
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FailedUpdateScale)) => {
-                "Autoscaler cannot change its target's replicas"
-            }
             (
                 ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::FailedGetScale | R::InvalidSelector | R::AmbiguousSelector),
+                Some(R::FailedUpdateScale | R::ErrorScalingTarget),
+            ) => "Autoscaler cannot change its target's replicas",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(
+                    R::FailedGetScale
+                    | R::InvalidSelector
+                    | R::AmbiguousSelector
+                    | R::ErrorGettingCurrentReplicas,
+                ),
             ) => "Autoscaler cannot read its target",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::ScaledObjectCheckFailed),
+            ) => "ScaledObject is not valid or its target does not exist",
+            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::TriggerError)) => {
+                "Autoscaler cannot read its triggers"
+            }
+            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FallbackExists)) => {
+                "Autoscaler holds its fallback replicas because its triggers fail"
+            }
             (
                 ProblemKind::Scaling(_, ScalingIssue::CannotScale),
                 Some(
@@ -723,7 +814,37 @@ impl Problem {
                     | R::InvalidMetricSourceType,
                 ),
             ) => "Autoscaler cannot read its metrics",
+            // Not ready, or its HPA failing, for a reason Flint does not know: KEDA's conditions
+            // carry the detail.
+            (ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale), None) => {
+                "ScaledObject cannot scale: see its conditions"
+            }
+            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::NodeClassNotReady)) => {
+                "NodePool cannot launch nodes: its NodeClass is not ready"
+            }
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::NodePoolValidationFailed),
+            ) => "NodePool cannot launch nodes: it failed validation",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::NodeRegistrationUnhealthy),
+            ) => "NodePool's nodes keep failing to launch or join the cluster",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::NodeClaimNotInitialized),
+            ) => "NodeClaim's node joined but has not finished initializing",
+            (
+                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+                Some(R::MultipleNodesFound | R::NodeClaimNotRegistered),
+            ) => "NodeClaim's node failed to register",
+            (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale), None) => {
+                "NodePool is not ready: see its conditions"
+            }
             (ProblemKind::Scaling(_, ScalingIssue::CannotScale), _) => "Autoscaler cannot scale",
+            (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum), _) => {
+                "NodePool has been at one of its resource limits for longer than its threshold"
+            }
             (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
                 "Autoscaler has wanted more than its maximum for longer than its threshold"
             }
@@ -1359,6 +1480,16 @@ impl ScalerHistory {
         self.seen.retain(|_, seen| seen.at == Some(now));
     }
 
+    /// Forgets when each autoscaler reached its maximum, for a pass that could not read them:
+    /// what happened meanwhile is not known, so a maximum seen again starts its wait anew. A
+    /// failure keeps its start, which the objects' conditions say again.
+    pub fn restart_maximum_clocks(&mut self) {
+        for seen in self.seen.values_mut() {
+            seen.at_maximum_since = None;
+            seen.below_maximum_at = None;
+        }
+    }
+
     /// How many autoscalers it remembers.
     pub fn len(&self) -> usize {
         self.seen.len()
@@ -1383,22 +1514,31 @@ struct ScalerSeen {
     at_maximum_since: Option<Timestamp>,
     /// The last pass that saw it not at its maximum.
     below_maximum_at: Option<Timestamp>,
+    /// A Karpenter NodePool: the last pass that saw one of its NodeClaims joining.
+    launching_at: Option<Timestamp>,
 }
 
 impl ScalerSeen {
     /// When the failure seen now started, given when its oldest failing condition says.
+    ///
+    /// A failure is over once it has stayed away for a whole [`SCALER_CANNOT_SCALE_GRACE`]: a
+    /// new one after that starts its own grace, and one after a shorter recovery goes on from the
+    /// first. That holds whether or not a pass ran while the recovery was a grace old.
     fn failing(&mut self, now: Option<Timestamp>, classifier: &Classifier) -> Option<Timestamp> {
+        let over = |back: Timestamp| !classifier.within(back, SCALER_CANNOT_SCALE_GRACE);
         let Some(since) = now else {
             // Nothing to recover from.
             self.failing_since?;
             let back = *self.recovered_at.get_or_insert(classifier.now);
-            if !classifier.within(back, SCALER_CANNOT_SCALE_GRACE) {
+            if over(back) {
                 self.failing_since = None;
                 self.recovered_at = None;
             }
             return None;
         };
-        self.recovered_at = None;
+        if self.recovered_at.take().is_some_and(over) {
+            self.failing_since = None;
+        }
         let since = self.failing_since.map_or(since, |first| first.min(since));
         self.failing_since = Some(since);
         Some(since)
@@ -1454,11 +1594,6 @@ fn is_scaling_disabled(condition: &HorizontalPodAutoscalerCondition) -> bool {
     condition.type_ == SCALING_ACTIVE
         && condition.status == "False"
         && condition.reason.as_deref() == Some(SCALING_DISABLED)
-}
-
-/// The API group of an `apiVersion`, empty for the core group.
-fn api_group(api_version: &str) -> &str {
-    api_version.rsplit_once('/').map_or("", |(group, _)| group)
 }
 
 /// The owner reference marked as an object's controller.
@@ -1585,6 +1720,14 @@ fn ran_for(terminated: &ContainerStateTerminated) -> Option<SignedDuration> {
 fn time(time: &Option<Time>) -> Option<Timestamp> {
     time.as_ref().map(|t| t.0)
 }
+
+mod karpenter;
+mod keda;
+pub use karpenter::{
+    KarpenterCondition, NODE_CLAIM_INITIALIZE_GRACE, NodeClaim, NodeClaimStatus, NodePool,
+    NodePoolSpec, NodePoolStatus, VERSION as KARPENTER_VERSION,
+};
+pub use keda::{ScaledObject, ScaledObjectCondition, ScaledObjectStatus};
 
 #[cfg(test)]
 #[path = "problems_tests.rs"]

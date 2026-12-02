@@ -89,6 +89,7 @@ fn row(name: &str, uid: &str) -> Row {
         namespace: Some("default".into()),
         resource_version: "1".into(),
         generation: None,
+        controller_owner: None,
         created: Some(0),
         labels: Box::new([]),
         cells: Box::new([Cell::Name]),
@@ -809,4 +810,340 @@ async fn an_hpa_at_its_maximum_is_badged_filtered_and_counted(cx: &mut TestAppCo
     })
     .await;
     assert!(server.writes().is_empty());
+}
+
+/// A ScaledObject in `demo`, ready, whose HPA `keda-hpa-<name>` it owns has been at its maximum
+/// for two hours.
+fn keda_objects(server: &FakeApiServer, name: &str) {
+    let scaled = serde_json::json!({
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": name, "namespace": "demo", "uid": format!("uid-{name}"),
+                     "resourceVersion": "1"},
+        "spec": {"scaleTargetRef": {"name": name}, "maxReplicaCount": 5},
+        "status": {"conditions": [
+            {"type": "Ready", "status": "True", "reason": "ScaledObjectReady"}]},
+    });
+    server.set_object(&flint_e2e::fake_api::fixtures::scaled_objects(), scaled);
+    let mut hpa = hpa_object(
+        &format!("keda-hpa-{name}"),
+        ("ScalingLimited", "True", "TooManyReplicas"),
+    );
+    hpa["metadata"]["ownerReferences"] = serde_json::json!([{
+        "apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": name,
+        "uid": format!("uid-{name}"), "controller": true}]);
+    let hpas = flint_e2e::fake_api::Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    server.set_object(&hpas, hpa);
+}
+
+// covers UP-136: on the fake API serving KEDA, a ScaledObject whose HPA sits at its maximum gets
+// the ScaledObjects navigation badge, not the HPA one, the Problems toggle keeps only it, and the
+// overview counts it under KEDA.
+#[gpui_kit::test]
+async fn a_scaled_object_at_its_maximum_is_badged_filtered_and_counted(cx: &mut TestAppContext) {
+    use flint_core::dashboard::ProblemCategory;
+    use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda};
+
+    cx.executor().allow_parking();
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(std::path::Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    keda_objects(&server, "busy");
+    let fine = serde_json::json!({
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": "calm", "namespace": "demo", "uid": "uid-calm",
+                     "resourceVersion": "1"},
+        "spec": {"scaleTargetRef": {"name": "calm"}},
+        "status": {"conditions": [
+            {"type": "Ready", "status": "True", "reason": "ScaledObjectReady"}]},
+    });
+    server.set_object(&flint_e2e::fake_api::fixtures::scaled_objects(), fine);
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+        .await;
+
+    let kind = KindId::new("keda.sh", "scaledobjects");
+    let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
+    let badged = kind.clone();
+    let watched_nav = nav.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched_nav
+            .read(cx)
+            .problem_badge(&badged)
+            .is_some_and(|badge| badge.text == "1")
+    })
+    .await;
+    let hpas = KindId::new("autoscaling", "horizontalpodautoscalers");
+    nav.read_with(cx, |nav, _| {
+        assert!(
+            nav.problem_badge(&hpas).is_none(),
+            "one problem, under KEDA"
+        );
+    });
+
+    t.dispatch(
+        cx,
+        "workspace::OpenView",
+        serde_json::json!({ "kind": "scaledobjects" }),
+    )
+    .unwrap();
+    let list = t.list(cx).expect("a list is open");
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched.read(cx).view_state().rows.len() == 2
+    })
+    .await;
+    t.dispatch(
+        cx,
+        "resource_list::ToggleProblemsOnly",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = watched.read(cx).view_state();
+        view.problems_only && view.banners.is_empty() && view.rows.len() == 1
+    })
+    .await;
+    let names: Vec<String> = list.read_with(cx, |list, _| {
+        list.view_state().rows.into_iter().map(|r| r.name).collect()
+    });
+    assert_eq!(names, ["busy"]);
+
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let dashboard = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .expect("the overview is open");
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let tiles = &dashboard.read(cx).model().tiles;
+        let count = |category| {
+            tiles
+                .iter()
+                .find(|tile| tile.category == category)
+                .and_then(|tile| tile.count)
+        };
+        count(ProblemCategory::Keda) == Some(1) && count(ProblemCategory::Hpas) == Some(0)
+    })
+    .await;
+    assert!(server.writes().is_empty());
+}
+
+// A ScaledObject's problems are its own and its HPA's: while HPAs cannot be read, its rows stay
+// with the toggle on and its count is unknown, never a healthy zero.
+#[test]
+fn scaled_objects_are_unchecked_while_hpas_cannot_be_read() {
+    let scaled_objects = KindId::new("keda.sh", "scaledobjects");
+    let mut read = snapshot(Vec::new(), Availability::Partial, KindCheck::Current);
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    assert!(filter.is_checked(&scaled_objects, "c"));
+
+    read.kinds[WatchedKind::HorizontalPodAutoscalers as usize].1 = KindCheck::Starting;
+    let problems = ClusterProblems::read(Some(&read));
+    let filter = filter_of("c", problems.clone());
+    assert!(!filter.is_checked(&scaled_objects, "c"));
+    let keep = filter.row_filter(&scaled_objects, "c").unwrap();
+    assert!(keep.keeps(&row("busy", "uid-busy")));
+    assert_eq!(nav_badges(&[problems], &[])[&scaled_objects].text, "?");
+
+    // Without KEDA there are none to check, whatever HPAs say.
+    read.kinds[WatchedKind::ScaledObjects as usize].1 =
+        KindCheck::Failed(flint_core::telemetry::CheckFailure {
+            cause: flint_core::telemetry::FailureCause::NotServed,
+            detail: flint_core::SafeErrorText::reduced("not served"),
+        });
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    assert!(filter.is_checked(&scaled_objects, "c"));
+}
+
+/// A NodeClaim of the NodePool `general`, registered two hours ago, initialized as `initialized`
+/// says.
+fn node_claim_object(name: &str, initialized: (&str, &str)) -> serde_json::Value {
+    let (status, reason) = initialized;
+    let since = Timestamp::from_second(flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS - 7200)
+        .unwrap()
+        .to_string();
+    let condition = |type_: &str, status: &str, reason: &str| {
+        serde_json::json!({"type": type_, "status": status, "reason": reason,
+                           "lastTransitionTime": since})
+    };
+    serde_json::json!({
+        "apiVersion": "karpenter.sh/v1",
+        "kind": "NodeClaim",
+        "metadata": {"name": name, "uid": format!("uid-{name}"), "creationTimestamp": since,
+                     "resourceVersion": "1",
+                     "ownerReferences": [{"apiVersion": "karpenter.sh/v1", "kind": "NodePool",
+                                          "name": "general", "uid": "uid-general"}]},
+        "status": {"conditions": [
+            condition("Launched", "True", "Launched"),
+            condition("Registered", "True", "Registered"),
+            condition("Initialized", status, reason),
+        ]},
+    })
+}
+
+// covers UP-137: on the fake API serving Karpenter, a NodeClaim whose node never initializes
+// gets the NodeClaims navigation badge, the Problems toggle keeps only it, and the overview
+// counts it under NodeClaims, apart from NodePools.
+#[gpui_kit::test]
+async fn a_stuck_node_claim_is_badged_filtered_and_counted(cx: &mut TestAppContext) {
+    use flint_core::dashboard::ProblemCategory;
+    use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_karpenter, node_claims};
+
+    cx.executor().allow_parking();
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_karpenter(std::path::Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    let stuck = node_claim_object("general-stuck", ("Unknown", "StartupTaintsExist"));
+    server.set_object(&node_claims(), stuck);
+    let done = node_claim_object("general-done", ("True", "Initialized"));
+    server.set_object(&node_claims(), done);
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+        .await;
+
+    let kind = KindId::new("karpenter.sh", "nodeclaims");
+    let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
+    let badged = kind.clone();
+    let watched_nav = nav.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched_nav
+            .read(cx)
+            .problem_badge(&badged)
+            .is_some_and(|badge| badge.text == "1")
+    })
+    .await;
+    let pools = KindId::new("karpenter.sh", "nodepools");
+    nav.read_with(cx, |nav, _| {
+        assert!(nav.problem_badge(&pools).is_none(), "counted apart");
+    });
+
+    t.dispatch(
+        cx,
+        "workspace::OpenView",
+        serde_json::json!({ "kind": "nodeclaims" }),
+    )
+    .unwrap();
+    let list = t.list(cx).expect("a list is open");
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        watched.read(cx).view_state().rows.len() == 2
+    })
+    .await;
+    t.dispatch(
+        cx,
+        "resource_list::ToggleProblemsOnly",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let watched = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = watched.read(cx).view_state();
+        view.problems_only && view.banners.is_empty() && view.rows.len() == 1
+    })
+    .await;
+    let names: Vec<String> = list.read_with(cx, |list, _| {
+        list.view_state().rows.into_iter().map(|r| r.name).collect()
+    });
+    assert_eq!(names, ["general-stuck"]);
+
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let dashboard = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .expect("the overview is open");
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let tiles = &dashboard.read(cx).model().tiles;
+        let count = |category| {
+            tiles
+                .iter()
+                .find(|tile| tile.category == category)
+                .and_then(|tile| tile.count)
+        };
+        count(ProblemCategory::Karpenter) == Some(1)
+    })
+    .await;
+    // No NodePool has a problem, so the Karpenter count opens the NodeClaims, by group.
+    let dashboard = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .expect("the overview is open");
+    let opens = dashboard.read_with(cx, |dashboard, _| {
+        dashboard
+            .problem_list(ProblemCategory::Karpenter)
+            .map(|list| (list.kind, list.filter.objects.len()))
+    });
+    assert_eq!(opens, Some(("nodeclaims.karpenter.sh", 1)));
+    t.dispatch(
+        cx,
+        "dashboard::OpenProblemList",
+        serde_json::json!({ "category": "karpenter" }),
+    )
+    .unwrap();
+    let list = t.list(cx).expect("the NodeClaims list is open");
+    let (opened, filter) =
+        list.read_with(cx, |list, _| (list.kind().clone(), list.only().cloned()));
+    assert_eq!(opened, kind);
+    assert_eq!(
+        filter.expect("narrowed").label,
+        "NodeClaims whose node is stuck joining"
+    );
+    assert!(server.writes().is_empty());
+}
+
+// A Karpenter kind the cluster does not serve has nothing to check; one it may not read keeps
+// its rows and is never a healthy zero.
+#[test]
+fn karpenter_lists_are_checked_only_when_read_or_not_served() {
+    let node_pools = KindId::new("karpenter.sh", "nodepools");
+    let mut read = snapshot(Vec::new(), Availability::Partial, KindCheck::Current);
+    read.kinds[WatchedKind::NodePools as usize].1 =
+        KindCheck::Failed(flint_core::telemetry::CheckFailure {
+            cause: flint_core::telemetry::FailureCause::Forbidden,
+            detail: flint_core::SafeErrorText::reduced("forbidden"),
+        });
+    let problems = ClusterProblems::read(Some(&read));
+    assert!(!filter_of("c", problems.clone()).is_checked(&node_pools, "c"));
+    assert_eq!(nav_badges(&[problems], &[])[&node_pools].text, "?");
+
+    read.kinds[WatchedKind::NodePools as usize].1 =
+        KindCheck::Failed(flint_core::telemetry::CheckFailure {
+            cause: flint_core::telemetry::FailureCause::NotServed,
+            detail: flint_core::SafeErrorText::reduced("not served"),
+        });
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    assert!(filter.is_checked(&node_pools, "c"));
 }
