@@ -1234,6 +1234,15 @@ pub fn declared_ports(object: &Value) -> Vec<DeclaredPort> {
     ports
 }
 
+/// Whether a port says it speaks HTTP: named `http`, `https` or `web`, or with `appProtocol` `http`
+/// or `https`. Only these get an Open in Browser button; any other port offers it from the menu.
+pub fn is_http_port(name: Option<&str>, app_protocol: Option<&str>) -> bool {
+    let is = |text: Option<&str>, words: &[&str]| {
+        text.is_some_and(|t| words.iter().any(|w| t.eq_ignore_ascii_case(w)))
+    };
+    is(name, &["http", "https", "web"]) || is(app_protocol, &["http", "https"])
+}
+
 /// The address to open a forwarded port at, by its name or `appProtocol`: `https` for a port
 /// that says so, `http` otherwise.
 pub fn browser_url(local_port: u16, name: Option<&str>, app_protocol: Option<&str>) -> String {
@@ -1745,6 +1754,19 @@ mod tests {
             browser_url(8443, Some("web"), Some("HTTPS")),
             "https://127.0.0.1:8443"
         );
+    }
+
+    // covers UP-74.
+    #[test]
+    fn only_ports_that_say_http_are_http_ports() {
+        assert!(is_http_port(Some("http"), None));
+        assert!(is_http_port(Some("Web"), None));
+        assert!(is_http_port(Some("https"), None));
+        assert!(is_http_port(Some("metrics"), Some("http")));
+        assert!(is_http_port(None, Some("HTTPS")));
+        assert!(!is_http_port(None, None));
+        assert!(!is_http_port(Some("postgres"), None));
+        assert!(!is_http_port(Some("grpc"), Some("h2c")));
     }
 
     // An endpoint without a uid can't be checked against the pod it names.
