@@ -22,6 +22,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         definition: Some(1),
         refusal: None,
         may_need_browser: false,
+        waiting_turn: false,
         session: None,
         saved: true,
         route: None,
@@ -71,7 +72,7 @@ fn watches_keep_flint_running_and_none_quits() {
 }
 
 // The selected cluster is let go on close only with no keep-watching choice: disconnecting would
-// also drop a saved or session choice.
+// end a choice for the session.
 #[test]
 fn only_a_selection_with_no_watch_choice_is_let_go() {
     use super::background::released_on_close;
