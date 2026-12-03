@@ -15,10 +15,9 @@ use super::overview::{
 };
 use super::sparkline::sparkline;
 use super::{
-    CANNOT_BE_CHECKED, DashboardModel, DashboardStatus, DrawnLinks, INSTALL_COMMAND, INSTALL_HINT,
-    MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
-    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, WARNINGS_UNAVAILABLE, WarningRow,
-    WarningsPanel,
+    CANNOT_BE_CHECKED, DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT, MAX_WARNING_ROWS,
+    METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList, OpenShortWorkloads,
+    ProblemList, ProblemLists, ProblemTile, WARNINGS_UNAVAILABLE, WarningRow, WarningsPanel,
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -230,7 +229,7 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
             theme.muted_foreground,
         )
         .into_any_element(),
-        MetricsPanel::NotInstalled => v_flex()
+        MetricsPanel::NotInstalled { install_command } => v_flex()
             .id("dashboard-metrics-hint")
             .aria_label(INSTALL_HINT)
             .gap_1()
@@ -239,13 +238,13 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
             .child(
                 div()
                     .id("dashboard-install-command")
-                    .aria_label(INSTALL_COMMAND)
+                    .aria_label(install_command.clone())
                     .p_2()
                     .rounded(theme.radius)
                     .bg(theme.muted)
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
-                    .child(INSTALL_COMMAND)
+                    .child(install_command.clone())
                     .test_support(),
             )
             .test_support()

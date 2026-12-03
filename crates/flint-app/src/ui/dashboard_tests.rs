@@ -529,7 +529,42 @@ fn a_failed_poll_keeps_the_history_without_a_current_value() {
 
 #[test]
 fn missing_metrics_server_is_its_own_state() {
-    assert_eq!(no_metrics_model().metrics, MetricsPanel::NotInstalled);
+    assert_eq!(
+        no_metrics_model().metrics,
+        MetricsPanel::NotInstalled {
+            install_command: install_command(CLUSTER)
+        }
+    );
+}
+
+#[test]
+fn the_install_command_names_the_shown_cluster_and_a_pinned_release() {
+    assert_eq!(
+        install_command("one"),
+        "kubectl --context one apply -f https://github.com/kubernetes-sigs/metrics-server/\
+         releases/download/v0.8.0/components.yaml"
+    );
+    assert!(!install_command("one").contains("latest"));
+}
+
+#[test]
+fn the_install_command_quotes_context_names_for_a_shell() {
+    let arn = "arn:aws:eks:eu-west-1:123456789012:cluster/prod";
+    assert!(install_command(arn).starts_with(&format!("kubectl --context {arn} apply")));
+    for (name, word) in [
+        ("my cluster", "'my cluster'"),
+        ("a'b", "'a'\\''b'"),
+        ("x; rm -rf ~", "'x; rm -rf ~'"),
+        ("$(id)", "'$(id)'"),
+        ("a\nb", "'a\nb'"),
+        ("--all", "'--all'"),
+        ("", "''"),
+    ] {
+        assert!(
+            install_command(name).starts_with(&format!("kubectl --context {word} apply -f ")),
+            "{name:?}"
+        );
+    }
 }
 
 #[test]
@@ -669,7 +704,7 @@ async fn draws_the_install_hint_without_metrics_server(cx: &mut TestAppContext) 
     );
     assert_eq!(
         label(cx, window, "dashboard-install-command").as_deref(),
-        Some(INSTALL_COMMAND)
+        Some(install_command(CLUSTER).as_str())
     );
     assert_eq!(label(cx, window, "dashboard-cpu"), None);
 }
