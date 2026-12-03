@@ -29,9 +29,9 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   cluster with no choice is disconnected, but one set for the session or saved (even when off) stays selected and
   connected until Quit, because disconnecting would end a choice for the session.
 - **Disconnect keeps a saved Keep Watching.** A cluster whose saved choice is on goes back to background watching,
-  with its saved background sign-in; Stop Watching ends that. A choice for the session alone, and a cluster with no
-  saved choice, end with the disconnect.
-- **Background sign-in consent survives a restart, with checks.** It is saved per cluster and server, and read back
+  with its saved background sign-in, unless you stopped it for this session (it then stays off). Stop Watching ends
+  it. A choice to watch for the session alone, and a cluster with no saved choice, end with the disconnect.
+- **Saved background sign-in consent survives a restart, with checks.** Consent given for one session only does not. It is saved per cluster and server, and read back
   at launch only if it still matches the sign-in program and its recorded checks; otherwise the cluster asks again.
 - **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
   keep-watching for a cluster with a static credential stay.

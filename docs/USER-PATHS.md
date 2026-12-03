@@ -692,7 +692,7 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Status:** built (#247 was replaced by per-cluster Keep Watching, UP-123).
 - **Given** clusters A and B are kept watching and I am using A.
 - **When** I switch to B, then back to A.
-- **Then** A's lists show current data at once, with no loading state. Changes made on A while I was away are already
+- **Then** A's lists for the kinds it kept watching (at most 8; not Events, Leases or EndpointSlices) show current data at once, with no loading state. Changes made on A while I was away are already
   there. A cluster that is not kept watching loads fresh data when I switch back. Relaunching Flint connects only the
   clusters kept watching, until I select another.
 - Tests: unit, ui, cluster.
@@ -700,8 +700,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 ### UP-79 Kept clusters stay bounded and quiet
 - **Status:** built (#247 was replaced by per-cluster Keep Watching, UP-123).
 - **When** I keep more than 32 clusters watching, or a kept cluster's credential expires.
-- **Then** Flint refuses the 33rd cluster. An expired credential shows a "sign-in needed" badge, and no sign-in
-  plugin runs until I click the cluster. Background errors show only in the sidebar, never as toasts. There is no idle
+- **Then** Flint refuses the 33rd cluster. A credential that cannot be refreshed in the background shows a "sign-in needed" badge, and no sign-in
+  plugin runs again until I click the cluster. A cluster that stays unreachable raises a Cluster unavailable alert;
+  other background errors show only in the sidebar, never as toasts. There is no idle
   limit: a kept cluster stays watched until I turn Keep Watching off.
 - Tests: unit, cluster.
 
