@@ -976,7 +976,7 @@ impl ClusterManager {
                 member,
                 disconnects,
                 subject,
-                options,
+                read,
                 snapshots,
                 paused,
                 budget,
@@ -1018,7 +1018,7 @@ impl ClusterManager {
                 );
                 let feed = logs::feed(
                     subject,
-                    options,
+                    read,
                     &config,
                     Arc::new(KubeLogSource::new(lookup.clone())),
                     Arc::new(KubePodSource::new(lookup)),
@@ -9100,7 +9100,7 @@ users:
             member: None,
             disconnects: 0,
             subject: LogSubject::Pod(target),
-            options: LogOptions::default(),
+            read: LogOptions::default().into(),
             snapshots,
             paused,
             budget: crate::logs::Budgeted::new(manager.log_budget(), 1),

@@ -651,6 +651,36 @@ fn up_40_pick_a_container_and_read_the_previous_instance() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn following_a_pod_stops_when_its_name_is_reused() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let pod = FakePod::new("demo", "web-1", &["app"]);
+    fake.add_pod(pod.clone());
+    let log = ContainerLog::new("demo", "web-1");
+    fake.set_container_log(&log, "original instance");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    open_live(&app, "pods", 18)?;
+    show(&app, "web-1")?;
+    let id = open_tab(&app, "detail::OpenLogs", Value::Null)?;
+    wait_line(&app, id, "original instance")?;
+    assert_eq!(fake.drop_log_streams(&log), 1);
+    fake.replace_pod("demo", "web-1", pod.sibling("web-1"));
+    fake.append_log(&log, "replacement instance");
+    let state = wait_tab_is(
+        &app,
+        id,
+        json!({"status": {
+            "state": "ended", "reason": "pod web-1 was replaced by a new instance"
+        }}),
+    )?;
+    assert_eq!(texts(tab(&state, id)), ["original instance"]);
+    assert_eq!(fake.log_requests().len(), 1);
+    Ok(())
+}
+
 // covers UP-40
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
