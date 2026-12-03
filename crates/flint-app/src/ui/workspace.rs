@@ -4921,7 +4921,7 @@ mod external_secrets_entry;
 mod es_refresh;
 
 #[path = "workspace_forwards.rs"]
-mod forwards;
+pub(in crate::ui) mod forwards;
 
 #[path = "workspace_home.rs"]
 mod home_entry;

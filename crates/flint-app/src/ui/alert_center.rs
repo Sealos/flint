@@ -19,7 +19,9 @@
 
 // module-tests: alert_center_tests.rs
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +44,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
+use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
@@ -1210,8 +1213,56 @@ impl AlertCenter {
         }
         if let Some((recent, context)) = self.checked_cluster(tag, cx) {
             let goal = AlertGoal::of(&recent.event);
-            self.activate(&recent.origin, context, AfterActivation::Show(goal), cx);
+            self.activate_asking(recent, context, AfterActivation::Show(goal), cx);
         }
+    }
+
+    /// [`Self::activate`], asking first in the window when that would end port forwards (#1086).
+    /// Cancel leaves everything as it was. Confirming activates then, under the same pinned
+    /// checks as an unasked click. Asked once the click's own update is over: a click or the
+    /// palette holds the window, which the question needs. When the window cannot be asked,
+    /// nothing switches and the notice says why.
+    fn activate_asking(
+        &mut self,
+        recent: RecentAlert,
+        context: String,
+        after: AfterActivation,
+        cx: &mut Context<Self>,
+    ) {
+        let center = cx.weak_entity();
+        // A navigation after the click makes an unasked click stale, as if it had gone at once.
+        let clicked = self.model.read(cx).navigation_epoch;
+        // Taken once: by the confirmed question, or when nothing asks.
+        let pending = Rc::new(RefCell::new(Some(after)));
+        let origin = recent.origin.clone();
+        // With the navigation the click counts from: the click's own, or a confirmation's.
+        let go = {
+            let (center, context) = (center.clone(), context.clone());
+            Rc::new(move |cx: &mut App, at: Option<u64>| {
+                let Some(after) = pending.borrow_mut().take() else {
+                    return;
+                };
+                forwards::expect_alert_switch(&context, cx);
+                let (origin, context) = (origin.clone(), context.clone());
+                let _ = center.update(cx, |center, cx| {
+                    let at = at.unwrap_or(center.model.read(cx).navigation_epoch);
+                    center.activate(&origin, context, after, at, cx)
+                });
+            })
+        };
+        let confirmed: Rc<dyn Fn(&mut App)> = {
+            let go = go.clone();
+            Rc::new(move |cx: &mut App| go(cx, None))
+        };
+        cx.defer(
+            move |cx| match forwards::alert_switch(&context, cx, confirmed) {
+                AlertSwitch::Go => go(cx, Some(clicked)),
+                AlertSwitch::Asked => {}
+                AlertSwitch::Refused(why) => {
+                    let _ = center.update(cx, |center, cx| center.refuse(why, cx));
+                }
+            },
+        );
     }
 
     /// The object being opened for an alert, if any.
@@ -1284,6 +1335,34 @@ impl AlertCenter {
         self.overview = None;
     }
 
+    /// Records a summary alert raised by `context` as listed now, and returns its tag.
+    #[cfg(test)]
+    pub(in crate::ui) fn summary_alert_for_test(&mut self, context: &str, cx: &App) -> String {
+        let summary = self
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == context)
+            .expect("the cluster is listed")
+            .clone();
+        let event = AlertEvent::Summary(flint_core::alerts::AlertSummary {
+            cluster: Arc::from(context),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: None,
+        });
+        let input = TrackerInput {
+            cluster: Arc::from(context),
+            origin: AlertOrigin::of(&summary),
+            label: context.to_owned(),
+            reading: Reading::Muted,
+            watching: false,
+        };
+        self.tracker.record(event, &input).tag
+    }
+
     #[cfg(test)]
     pub(in crate::ui) fn want_overview(&mut self, context: &str, generation: u64) {
         self.want(context, generation, AlertGoal::Overview);
@@ -1299,11 +1378,13 @@ impl AlertCenter {
     }
 
     /// Has the core activate `context` if it still is `origin`, and only then does `after`.
+    /// `epoch` is the navigation the click counts from: one after it makes the click stale.
     fn activate(
         &mut self,
         origin: &AlertOrigin,
         context: String,
         after: AfterActivation,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
         self.overview = None;
@@ -1311,7 +1392,6 @@ impl AlertCenter {
         let prompt = matches!(after, AfterActivation::CopyPrompt(_));
         let label = self.model.read(cx).names().exact(&context);
         // A person's navigation after this click makes it stale: its answer moves nothing.
-        let epoch = self.model.read(cx).navigation_epoch;
         let before = self.model.read(cx).active_cluster().map(|c| PickedCluster {
             name: c.info.name.clone(),
             pin: c.read_pin(),
@@ -1351,6 +1431,8 @@ impl AlertCenter {
                 }
                 Err(refused) => {
                     this.settle_activation(&context, epoch);
+                    // Refused: it ends no forward after all.
+                    forwards::withdraw_alert_switch(&context, cx);
                     this.refuse(refusal_text(refused, &label, prompt), cx)
                 }
             });
@@ -1435,7 +1517,7 @@ impl AlertCenter {
         match self.investigation(&recent, cx) {
             Ok(_) => {
                 let after = AfterActivation::CopyPrompt(Box::new(recent.clone()));
-                self.activate(&recent.origin, context, after, cx);
+                self.activate_asking(recent, context, after, cx);
             }
             Err(why) => self.refuse(why, cx),
         }
@@ -1531,7 +1613,16 @@ pub fn refusal(cx: &App) -> Option<String> {
 
 /// Starts notifications for the app and routes a click on one back to its alert.
 pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
-    let center = cx.new(|cx| AlertCenter::new(model.clone(), platform_sender(), cx));
+    install_with(model, platform_sender(), cx);
+}
+
+/// [`install`], sending through `sender`.
+pub(in crate::ui) fn install_with(
+    model: &Entity<ClustersModel>,
+    sender: Arc<dyn NotificationSender>,
+    cx: &mut App,
+) {
+    let center = cx.new(|cx| AlertCenter::new(model.clone(), sender, cx));
     cx.set_global(Alerts(center.clone()));
     pending_threshold::install(model, cx);
     let toggle_model = model.clone();

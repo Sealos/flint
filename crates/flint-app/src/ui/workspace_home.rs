@@ -35,6 +35,7 @@ use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
 };
 use super::Workspace;
+use super::forwards::{Confirmed, ForwardMove, SWITCH_QUESTION};
 
 /// How long a click waits for a discovery that vouches for its kind, after one that could not.
 pub(super) const PARTIAL_DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -573,6 +574,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_problem_confirmed(action, &Confirmed::none(), window, cx);
+    }
+
+    /// [`Self::open_cross_cluster_problem`], again after `confirmed` was: the row must still be
+    /// on the dashboard shown, for its cluster and server, and only a forward the question did
+    /// not name asks again.
+    fn open_problem_confirmed(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_confirmed(confirmed, |ws| {
+            ws.open_problem_checked(action, confirmed, window, cx)
+        });
+    }
+
+    fn open_problem_checked(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok((pin, slot)) = self.check_cross_cluster_problem(action, cx) else {
             return;
         };
@@ -588,7 +614,29 @@ impl Workspace {
         }) {
             return;
         }
+        let mv = self.problem_move(&action.object);
+        let again = action.clone();
+        if self.asks_before_ending_forwards(
+            &mv,
+            &SWITCH_QUESTION,
+            confirmed,
+            window,
+            cx,
+            move |ws, confirmed, window, cx| {
+                ws.open_problem_confirmed(&again, confirmed, window, cx);
+            },
+        ) {
+            return;
+        }
+        self.expect_forward_ends(&mv, cx);
         self.begin_problem(action.object.clone(), slot, pin, window, cx);
+    }
+
+    /// Opening a problem on `object`'s cluster: [`Self::begin_problem`] selects it and leaves an
+    /// open set.
+    pub(super) fn problem_move(&self, object: &OpenObject) -> ForwardMove {
+        let cluster = object.cluster.as_deref().unwrap_or_default();
+        self.switch_move(cluster, self.sets.is_open())
     }
 
     /// The click on a problem, once the dashboard it is on and anything open have agreed.
@@ -645,6 +693,7 @@ impl Workspace {
             self.home._activate_problem.clear();
         }
         self.home.activations_out += 1;
+        let refused_cluster = cluster.to_owned();
         let task = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |ws, window, cx| {
@@ -658,6 +707,9 @@ impl Workspace {
                 {
                     ws.home.opening_problem = None;
                     tracing::warn!(?error, "problem's cluster could not be selected");
+                    // It ends no forward after all.
+                    let doing = ws.switch_move(&refused_cluster, false).doing;
+                    ws.withdraw_forward_ends(&doing, cx);
                     ws.refuse(
                         "The problem's cluster could not be selected.".to_owned(),
                         cx,

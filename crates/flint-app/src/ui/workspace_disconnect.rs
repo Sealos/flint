@@ -12,6 +12,7 @@ use super::super::dock_model::LiveSessions;
 use super::super::port_forward_view;
 use super::super::registry::{ActionError, DisconnectCluster};
 use super::Workspace;
+use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed};
 
 /// What a shell's tab says once its cluster was disconnected.
 const SHELL_ENDED: &str = "Disconnected from this cluster. Select it to connect again.";
@@ -126,20 +127,44 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = self.check_disconnect(&action.cluster, cx) {
+        self.ask_disconnect_confirmed(&action.cluster, None, window, cx);
+    }
+
+    /// [`Self::ask_disconnect`], again after its question was confirmed with `confirmed`: it
+    /// disconnects unless more forwards would end by then, which asks again.
+    fn ask_disconnect_confirmed(
+        &mut self,
+        cluster: &str,
+        confirmed: Option<&Confirmed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.check_disconnect(cluster, cx) {
             tracing::warn!("{e}");
             return;
         }
         self.navigated(cx);
-        let cluster = action.cluster.clone();
+        let cluster = cluster.to_owned();
         let live = self.dock.read(cx).live_sessions_on(&cluster, cx);
         let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
-        // A watched cluster's forwards end too: only its background watch stays.
-        let groups = self.dock.read(cx).forward_groups(Some(&cluster), cx);
-        if live.shells == 0 && groups.is_empty() {
+        // A watched cluster's forwards end too: only its background watch stays. Disconnecting
+        // the selected cluster also ends those of every other cluster not kept watching, an
+        // open set's other members' among them.
+        let mv = self.disconnect_move(&cluster);
+        let none = Confirmed::none();
+        let ends = self.unconfirmed_ends(&mv, confirmed.unwrap_or(&none), cx);
+        // Asked once already: its shells were named then, and only more forwards ask again.
+        let asks = ends.is_some() || (confirmed.is_none() && live.shells > 0);
+        if !asks {
+            self.expect_forward_ends(&mv, cx);
             self.disconnect(&cluster, cx);
             return;
         }
+        if confirm::any_open(window, cx) {
+            self.refuse(ANOTHER_QUESTION_OPEN.to_owned(), cx);
+            return;
+        }
+        let (groups, named) = ends.unwrap_or_else(|| (Vec::new(), Confirmed::none()));
         let name = self.cluster_names(cx).exact(&cluster);
         let view = cx.weak_entity();
         let dialog = confirm_dialog(
@@ -148,8 +173,13 @@ impl Workspace {
             &port_forward_view::describe_forwards(&groups),
             watched,
         );
-        confirm::open(window, cx, dialog, move |_, cx| {
-            let _ = view.update(cx, |ws, cx| ws.disconnect(&cluster, cx));
+        confirm::open(window, cx, dialog, move |window, cx| {
+            let (cluster, named) = (cluster.clone(), named.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| {
+                    ws.ask_disconnect_confirmed(&cluster, Some(&named), window, cx);
+                });
+            });
         });
     }
 
