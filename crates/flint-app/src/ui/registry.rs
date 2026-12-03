@@ -39,8 +39,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use super::alert_center::{
-    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SetClusterAlerts,
-    ShowAlerts, ToggleDesktopNotifications,
+    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -188,6 +188,8 @@ actions!(
         SelectNextCluster,
         /// Make the cluster selected in the sidebar the active one, and connect to it.
         ActivateSelectedCluster,
+        /// While choosing several clusters, add the selected one to the choice or take it out.
+        ToggleSelectedClusterInChoice,
         /// Move focus to the sidebar's cluster filter.
         FocusClusterFilter
     ]
@@ -2261,6 +2263,8 @@ pub const SIDEBAR: &str = "ClusterSidebar";
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
+/// The sidebar's rows without its filter, where Space types a space.
+const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input";
 const SIDEBAR_KEYS: &str = "(ClusterSidebar && !Input) || (ClusterFilter > Input)";
 /// The navigation's key context, while it has focus.
 pub const NAVIGATION: &str = "Navigation";
@@ -2885,6 +2889,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Notify about new problems on clusters watching all kinds.",
         )
         .of(C::Flint, S::App),
+        Spec::unit::<SendTestNotification>(
+            "Send Test Notification",
+            "Post a notification that says it is a test, to check that notifications arrive.",
+        )
+        .of(C::Flint, S::App),
         Spec::unit::<ShowAlerts>(
             "Show Alerts",
             "Focus the alerts button. Press Enter to open the inbox.",
@@ -2893,6 +2902,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<AcknowledgeAlert>(
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
+            ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<SnoozeAlert>(
+            "Snooze Alert…",
+            "Snooze one alert for an hour.",
             ALERT,
         )
         .of(C::Flint, S::App)
@@ -3270,10 +3286,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["secondary-shift-f"], Some(WORKSPACE)),
         Spec::unit::<ActivateSelectedCluster>(
             "Connect to Selected Cluster",
-            "Make the cluster selected in the sidebar the active one, and connect to it.",
+            "Make the cluster selected in the sidebar the active one, and connect to it. While choosing several clusters, it does nothing.",
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["enter"], Some(SIDEBAR_KEYS)),
+        Spec::unit::<ToggleSelectedClusterInChoice>(
+            "Toggle Selected Cluster in Choice",
+            "While choosing several clusters, add the cluster selected in the sidebar to the choice or take it out.",
+        )
+        .of(C::Cluster, S::Sidebar)
+        .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",

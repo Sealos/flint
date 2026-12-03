@@ -198,6 +198,37 @@ fn acknowledging_a_crashing_pod_leaves_the_next_pods_alert_unacknowledged() -> R
     Ok(())
 }
 
+// covers #1065
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn snoozing_an_alert_and_sending_a_test_leave_the_incident_in_the_inbox() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = false\n"))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+    two.a.add_pod(crashing_pod("snoozed-crash"));
+    let state = app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    let tag = only_alert_tag(&state)?;
+    app.dispatch("workspace::SnoozeAlert", json!({"tag": tag}))?;
+    app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
+    let snoozed = app.wait_for(
+        "/alerts/recent",
+        Any(json!({"tag": tag, "acknowledged": false, "snoozed": true})),
+    )?;
+
+    app.dispatch("workspace::SendTestNotification", Value::Null)?;
+    let answered = app.wait_for(
+        "/settings/alerts_test",
+        Contains("Test notification: ".into()),
+    )?;
+    anyhow::ensure!(
+        answered["alerts"]["recent"] == snoozed["alerts"]["recent"],
+        "{answered}"
+    );
+    Ok(())
+}
+
 // covers #1065: turning notifications off leaves the incident in the inbox, unsent.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
