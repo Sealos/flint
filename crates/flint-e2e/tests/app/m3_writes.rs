@@ -196,23 +196,31 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         "{scaled}"
     );
 
-    // Scale to zero: cancelled at the count and at the confirmation, which names the object and
-    // says every pod stops; nothing is sent until Confirm, then one write.
+    // Scale to zero: cancelled at the count, and at the confirmation (which names the object and
+    // says every pod stops) by Escape and by Enter alike; nothing is sent until Confirm, then one
+    // write.
     let before = writes.len();
     confirmation(&app, "podinfo", "workspace::ScaleObject")?;
     dismiss(&app, "escape")?;
     assert_eq!(fake.writes().len(), before, "cancelled at the count");
-    let text = scale_review(&app, "podinfo", 0)?;
-    assert_names(&text, &cluster, "podinfo");
-    assert!(text.contains("Replicas: 5 to 0."), "{text}");
-    assert!(text.contains("Every pod of this workload stops."), "{text}");
-    assert_eq!(fake.writes().len(), before, "nothing before Confirm");
-    dismiss(&app, "escape")?;
-    assert_eq!(fake.writes().len(), before, "cancelled at the confirmation");
-    assert_eq!(
-        stored().context("no podinfo")?.pointer("/spec/replicas"),
-        Some(&json!(5))
-    );
+    for key in ["escape", "enter"] {
+        let text = scale_review(&app, "podinfo", 0)?;
+        assert_names(&text, &cluster, "podinfo");
+        assert!(text.contains("Replicas: 5 to 0."), "{text}");
+        assert!(text.contains("Every pod of this workload stops."), "{text}");
+        assert_eq!(fake.writes().len(), before, "nothing before Confirm");
+        dismiss(&app, key)?;
+        assert_eq!(
+            fake.writes().len(),
+            before,
+            "{key} cancelled the confirmation"
+        );
+        assert_eq!(
+            stored().context("no podinfo")?.pointer("/spec/replicas"),
+            Some(&json!(5)),
+            "{key}"
+        );
+    }
     scale_review(&app, "podinfo", 0)?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;

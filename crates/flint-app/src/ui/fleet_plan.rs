@@ -337,8 +337,8 @@ pub(in crate::ui) fn plan_dialog(
         ok: format!("{verb} on {}", title_clusters(acting.len())),
         cancel: "Cancel".to_owned(),
         id: "fleet-plan-description",
-        // A delete cannot be got back: as on one cluster, Enter cancels it.
-        default_cancel: matches!(action, FleetAction::Delete),
+        // A delete or a scale to 0 cannot be got back: as on one cluster, Enter cancels it.
+        default_cancel: matches!(action, FleetAction::Delete | FleetAction::Scale { to: 0 }),
     };
     (dialog, count)
 }

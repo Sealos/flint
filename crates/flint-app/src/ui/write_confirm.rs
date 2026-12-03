@@ -63,11 +63,13 @@ const CAREFUL: Wording = Wording {
 pub(in crate::ui) const COMPLETED_PODS: &str =
     "Completed and failed pods are removed whatever these options say.";
 
-/// How a resource action is worded. Delete and Drain cannot be got back: Enter cancels them.
+/// How a resource action is worded. Delete, Drain and a scale to 0 cannot be got back: Enter
+/// cancels them.
 fn change_wording(change: &ResourceChange) -> Wording {
     let (title, ok, deliberate) = match change {
         ResourceChange::Delete => ("Delete", "Delete", true),
-        ResourceChange::Scale { .. } => ("Scale", "Scale", false),
+        // A scale to 0 stops every pod of the workload.
+        ResourceChange::Scale { to, .. } => ("Scale", "Scale", *to == 0),
         ResourceChange::RolloutRestart => ("Restart", "Restart", false),
         ResourceChange::Cordon => ("Cordon", "Cordon", false),
         ResourceChange::Uncordon => ("Uncordon", "Uncordon", false),
@@ -992,8 +994,8 @@ mod tests {
         assert!(dialog_text(&target(), deliberate, &[], "prod").default_cancel);
     }
 
-    // covers UP-53: each action says what it does; Delete and Drain take the button, and Scale
-    // shows both counts.
+    // covers UP-53: each action says what it does; Delete, Drain and a scale to 0 take the button,
+    // and Scale shows both counts.
     #[test]
     fn a_finished_change_says_what_it_did_to_the_object() {
         use super::change_done;
@@ -1016,6 +1018,8 @@ mod tests {
         for (change, ok, deliberate) in [
             (ResourceChange::Delete, "Delete", true),
             (ResourceChange::Scale { from: 3, to: 5 }, "Scale", false),
+            (ResourceChange::Scale { from: 0, to: 2 }, "Scale", false),
+            (ResourceChange::Scale { from: 3, to: 0 }, "Scale", true),
             (ResourceChange::RolloutRestart, "Restart", false),
             (ResourceChange::Cordon, "Cordon", false),
             (ResourceChange::Uncordon, "Uncordon", false),

@@ -361,6 +361,9 @@ fn apply_and_delete_are_worded_as_such() {
     assert!(dialog.default_cancel, "Enter cancels a delete");
     let (dialog, _) = plan_dialog(&apply, &object(), &lines);
     assert!(!dialog.default_cancel);
+    let scale = |to| plan_dialog(&FleetAction::Scale { to }, &object(), &lines).0;
+    assert!(scale(0).default_cancel, "Enter cancels a scale to 0");
+    assert!(!scale(2).default_cancel, "Enter confirms a scale to 2");
     assert_eq!(
         run_dialog(&FleetAction::Delete, &object(), 2).title,
         "Deleting web on 2 clusters"
