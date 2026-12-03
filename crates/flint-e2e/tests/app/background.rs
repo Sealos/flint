@@ -69,6 +69,9 @@ fn up_159_watching_goes_on_with_no_window() -> Result<()> {
     // A first pass has taken what is there as the baseline: only what comes next is new.
     app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
 
+    // B is selected, not kept watching: closing the window disconnects it.
+    connect(&app, TwoClusters::B)?;
+
     // Closing the last window leaves the app running, and says so once.
     app.dispatch("flint::CloseWindow", Value::Null)?;
     app.wait_for("/background/windows", Equals(0.into()))?;
@@ -97,9 +100,26 @@ fn up_159_watching_goes_on_with_no_window() -> Result<()> {
     app.wait_for("/background/windows", Equals(1.into()))?;
     let state = app.wait_for("/clusters", Test::at_least(2))?;
     assert_eq!(state["background"]["watching"], 1, "{state}");
+    assert_eq!(
+        state["active_cluster"],
+        Value::Null,
+        "B was let go: {state}"
+    );
     assert_eq!(exit_code(app.pid())?, None, "still one app");
 
-    // The teardown quits, confirming the question that watching stops.
+    // Quit asks first, saying watching stops; Cancel keeps the app running.
+    app.dispatch("flint::Quit", Value::Null)?;
+    let state = app.wait_for("/dialog/title", Equals("Quit Flint?".into()))?;
+    let text = state["dialog"]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("stops watching 1 cluster in the background"),
+        "{text}"
+    );
+    app.dispatch("ui::Cancel", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    assert_eq!(exit_code(app.pid())?, None, "Cancel keeps the app");
+
+    // The teardown quits, confirming the same question.
     app.quit()?;
     assert!(two.a.writes().is_empty() && two.b.writes().is_empty());
     Ok(())

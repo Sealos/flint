@@ -29,10 +29,7 @@ pub const NOTICE_TAG: &str = "flint-background";
 /// read again, which resumes by itself. One waiting for a sign-in runs nothing until someone acts
 /// in a window, so it does not count.
 pub fn kept_watching(views: &BTreeMap<ClusterId, KeepWatchView>) -> usize {
-    views
-        .values()
-        .filter(|view| matches!(view.status, KeepWatching::Watching | KeepWatching::Paused))
-        .count()
+    views.values().filter(|view| keeps(Some(view))).count()
 }
 
 /// What closing the last window does.
@@ -79,6 +76,8 @@ pub struct Background {
     open: Opener,
     /// The notice's text, once posted in this run: it is not posted again.
     posted: Option<String>,
+    /// The app is quitting: windows closing on the way out post nothing.
+    quitting: bool,
     /// What the OS answered for the notice, once it did.
     #[cfg_attr(not(any(test, feature = "automation")), allow(dead_code))]
     delivery: Option<Result<(), DeliveryError>>,
@@ -99,12 +98,21 @@ pub fn install(
         sender,
         open: Rc::new(open),
         posted: None,
+        quitting: false,
         delivery: None,
     });
     cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
+        let quitting = cx.try_global::<Background>().is_some_and(|bg| bg.quitting);
+        if cx.windows().is_empty() && !quitting {
             last_window_closed(cx);
         }
+    })
+    .detach();
+    cx.on_app_quit(|cx| {
+        if cx.has_global::<Background>() {
+            cx.global_mut::<Background>().quitting = true;
+        }
+        async {}
     })
     .detach();
 }
@@ -124,9 +132,34 @@ fn last_window_closed(cx: &mut App) {
                 watching,
                 "the last window closed: running on for kept watches"
             );
+            release_foreground(cx);
             post_notice(watching, cx);
         }
     }
+}
+
+/// Whether `view` keeps its cluster watching ([`kept_watching`]).
+fn keeps(view: Option<&KeepWatchView>) -> bool {
+    view.is_some_and(|view| matches!(view.status, KeepWatching::Watching | KeepWatching::Paused))
+}
+
+/// Ends what only the window was holding: the running set, and the selected cluster unless it is
+/// kept watching. With no window nobody is looking at them, and only the clusters chosen to be
+/// kept watching may still be read (UP-91).
+fn release_foreground(cx: &mut App) {
+    let Some(model) = cx.try_global::<Background>().map(|bg| bg.model.clone()) else {
+        return;
+    };
+    model.update(cx, |model, _| {
+        // Members kept watching go on as kept watches; the others stop.
+        drop(model.core().admit_running_set(Vec::new()));
+        let active = model.active_cluster().map(|c| c.info.name.clone());
+        if let Some(active) = active
+            && !keeps(model.keep_watching(&active))
+        {
+            model.disconnect(active);
+        }
+    });
 }
 
 /// Posts the notice, once per run.
@@ -158,12 +191,18 @@ fn post_notice(watching: usize, cx: &mut App) {
 
 /// Brings a window forward: the first one, or a new main window while none is open.
 pub fn show_window(cx: &mut App) {
+    shows_window(cx);
+}
+
+/// [`show_window`], and whether a window is open after it.
+pub fn shows_window(cx: &mut App) -> bool {
     if let Some(window) = cx.windows().first().copied() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
     } else if let Some(open) = cx.try_global::<Background>().map(|bg| bg.open.clone()) {
         open(cx);
     }
     cx.activate(true);
+    !cx.windows().is_empty()
 }
 
 /// What the automation channel reports, with or without a window.

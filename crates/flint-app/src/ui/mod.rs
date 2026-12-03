@@ -201,7 +201,11 @@ pub fn run(boot: Bootstrap) {
     };
 
     let settings = boot.settings.clone();
-    let app = gpui_kit::application().with_assets(icons::FlintAssets);
+    // Closing the last window quits only while nothing is kept watching ([`background`]), on
+    // every platform: GPUI would quit by itself on Linux.
+    let app = gpui_kit::application()
+        .with_assets(icons::FlintAssets)
+        .with_quit_mode(QuitMode::Explicit);
     // macOS: a click on the Dock icon, or opening the app again, with no window open.
     app.on_reopen(background::show_window);
     app.run(move |cx| {
@@ -281,8 +285,20 @@ fn open_main_window(
 ) -> Result<(AnyWindowHandle, Entity<Workspace>)> {
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let (window, workspace) = gpui_kit::open_window(window_options(bounds), cx, |window, cx| {
-        cx.new(|cx| Workspace::new(model, ui_state, startup_view, forced_appearance, window, cx))
+        cx.new(|cx| {
+            Workspace::new(
+                model.clone(),
+                ui_state,
+                startup_view,
+                forced_appearance,
+                window,
+                cx,
+            )
+        })
     })?;
+    // A window opened again follows what the model already holds (the selected cluster), not
+    // only the changes after it.
+    model.update(cx, |_, cx| cx.notify());
     #[cfg(feature = "automation")]
     automation::track(window, &workspace, cx);
     Ok((window, workspace))
@@ -291,13 +307,18 @@ fn open_main_window(
 /// Serves the running app's socket: launching Flint again shows a window here
 /// ([`single_instance`]). Returns the socket file, removed on quit.
 fn serve_reopen(instance: single_instance::Instance, cx: &mut App) -> local_socket::SocketFile {
-    let (reopens, reopened) = async_channel::unbounded::<()>();
+    // Each request carries where to say whether a window is open once it was handled.
+    let (reopens, reopened) = async_channel::unbounded::<std::sync::mpsc::SyncSender<bool>>();
     let file = instance.serve(move || {
-        let _ = reopens.send_blocking(());
+        let (shown, answer) = std::sync::mpsc::sync_channel(1);
+        reopens.send_blocking(shown).is_ok()
+            && answer
+                .recv_timeout(single_instance::SHOW_WAIT)
+                .unwrap_or(false)
     });
     cx.spawn(async move |cx| {
-        while reopened.recv().await.is_ok() {
-            cx.update(background::show_window);
+        while let Ok(shown) = reopened.recv().await {
+            let _ = shown.send(cx.update(background::shows_window));
         }
     })
     .detach();

@@ -15,10 +15,17 @@ use super::local_socket::{self, SocketFile};
 /// The socket's file name in the config directory.
 pub const SOCKET_NAME: &str = "instance.sock";
 
+/// The lock launches take turns on while they claim the socket.
+const LOCK_NAME: &str = "instance.lock";
+
 /// What the second launch sends, and what the running app answers.
 const REOPEN: &str = "reopen";
 const DONE: &str = "ok";
+const NOT_SHOWN: &str = "failed";
 const UNKNOWN: &str = "unknown";
+
+/// How long the running app waits for its window to show before it answers.
+pub const SHOW_WAIT: Duration = Duration::from_secs(4);
 
 /// How long the second launch waits for the running app's answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
@@ -45,6 +52,12 @@ pub fn claim(dir: &Path) -> Claim {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Claim::Unavailable(e);
     }
+    // Two launches at once take turns: one cannot remove the socket the other just put in
+    // place, taking it for one left by a run that ended.
+    let _turn = match lock(dir) {
+        Ok(turn) => turn,
+        Err(e) => return Claim::Unavailable(e),
+    };
     match local_socket::bind(&path) {
         Ok((listener, file)) => Claim::First(Instance { listener, file }),
         // A live socket, or one another launch put in place a moment ago.
@@ -70,6 +83,29 @@ fn socket_path(dir: &Path) -> PathBuf {
     dir.join(SOCKET_NAME)
 }
 
+/// Holds `instance.lock` in `dir` exclusively until the returned file is dropped.
+fn lock(dir: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(LOCK_NAME))?;
+    loop {
+        // SAFETY: flock takes a file descriptor we own, open for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 /// Asks the Flint listening at `path` to show a window, and waits for its answer.
 fn ask_to_reopen(path: &Path) -> io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
@@ -86,16 +122,17 @@ fn ask_to_reopen(path: &Path) -> io::Result<()> {
 }
 
 impl Instance {
-    /// Serves the socket: each request to reopen runs `reopen` (from a socket thread). Returns
-    /// the file to remove when the app quits.
-    pub fn serve(self, reopen: impl Fn() + Send + Sync + 'static) -> SocketFile {
+    /// Serves the socket: each request to reopen runs `reopen` (from a socket thread), which says
+    /// whether a window is open now; the launch that asked is told so. Returns the file to remove
+    /// when the app quits.
+    pub fn serve(self, reopen: impl Fn() -> bool + Send + Sync + 'static) -> SocketFile {
         local_socket::serve(self.listener, "instance", move |line| {
-            if line == REOPEN {
-                reopen();
-                DONE.to_owned()
-            } else {
-                UNKNOWN.to_owned()
-            }
+            let answer = match line {
+                REOPEN if reopen() => DONE,
+                REOPEN => NOT_SHOWN,
+                _ => UNKNOWN,
+            };
+            answer.to_owned()
         });
         self.file
     }
@@ -120,6 +157,7 @@ mod tests {
         let count = reopened.clone();
         let file = first.serve(move || {
             count.fetch_add(1, Ordering::SeqCst);
+            true
         });
         assert!(matches!(claim(dir.path()), Claim::Handed));
         assert!(matches!(claim(dir.path()), Claim::Handed));
@@ -136,12 +174,54 @@ mod tests {
         assert!(!socket_path(dir.path()).exists());
     }
 
+    // A running app that could not show a window does not take the launch: it runs on its own.
+    #[test]
+    fn a_launch_is_not_handed_to_an_app_that_shows_no_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::First(first) = claim(dir.path()) else {
+            panic!("the first launch serves the socket");
+        };
+        let _file = first.serve(|| false);
+        assert!(matches!(claim(dir.path()), Claim::Unavailable(_)));
+    }
+
     // A socket left by a run that ended without removing it is taken over.
     #[test]
     fn a_stale_socket_is_taken_over() {
         let dir = tempfile::tempdir().unwrap();
         drop(UnixListener::bind(socket_path(dir.path())).unwrap());
         assert!(matches!(claim(dir.path()), Claim::First(_)));
+    }
+
+    // Launches at once over a stale socket: exactly one serves it, and every other one is
+    // handed to it.
+    #[test]
+    fn simultaneous_launches_over_a_stale_socket_make_one_app() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(socket_path(dir.path())).unwrap());
+        let path = dir.path().to_owned();
+        let launches: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || match claim(&path) {
+                    Claim::First(first) => {
+                        // Served at once, as the app does, and kept for the others.
+                        std::mem::forget(first.serve(|| true));
+                        "first"
+                    }
+                    Claim::Handed => "handed",
+                    Claim::Unavailable(_) => "unavailable",
+                })
+            })
+            .collect();
+        let mut outcomes: Vec<_> = launches.into_iter().map(|l| l.join().unwrap()).collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [
+                "first", "handed", "handed", "handed", "handed", "handed", "handed", "handed"
+            ]
+        );
     }
 
     // The config directory is made when missing.
