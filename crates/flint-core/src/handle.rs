@@ -342,6 +342,10 @@ pub(crate) enum Request {
     RunningSet {
         reply: oneshot::Sender<Vec<MemberReport>>,
     },
+    /// The connection of each context a write could be asked for on now.
+    ConnectionIdentities {
+        reply: oneshot::Sender<std::collections::BTreeMap<ClusterId, ConnectionIdentity>>,
+    },
     /// Makes the running set exactly these pins, or changes nothing if any does not hold.
     AdmitRunningSet {
         pins: Vec<ClusterPin>,
@@ -689,6 +693,31 @@ impl ClusterSummary {
             definition: self.definition,
         }
     }
+
+    /// Which connection of this context a write's dialogs are about now; `None` while no write
+    /// could be asked for on it (provisional or paused).
+    pub fn connection_identity(&self) -> Option<ConnectionIdentity> {
+        (!self.provisional && !self.paused).then(|| ConnectionIdentity {
+            generation: self.generation,
+            definition: self.definition,
+            endpoint: self.endpoint,
+            write_epoch: self.write_epoch,
+            server: self.info.server.clone(),
+        })
+    }
+}
+
+/// Which connection of a context a write was reviewed or confirmed on. The core's counters only
+/// go up, so a context moved and put back, or disconnected and connected again, never compares
+/// equal to what it was before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionIdentity {
+    generation: u64,
+    definition: u64,
+    endpoint: u64,
+    /// Moves on a disconnect: what was reviewed before it is never written after it.
+    write_epoch: u64,
+    server: Option<String>,
 }
 
 /// The slot and definition of a context a view shows ([`ClusterSummary::generation`] and
@@ -983,6 +1012,17 @@ impl CoreHandle {
     pub fn running_set(&self) -> impl Future<Output = Vec<MemberReport>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::RunningSet { reply });
+        async move { rx.await.unwrap_or_default() }
+    }
+
+    /// The connection of each context a write could be asked for on now, as the core holds it.
+    /// Empty if the core stopped: then no connection is the one anything was reviewed on.
+    pub fn connection_identities(
+        &self,
+    ) -> impl Future<Output = std::collections::BTreeMap<ClusterId, ConnectionIdentity>> + Send + 'static
+    {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.requests.push(Request::ConnectionIdentities { reply });
         async move { rx.await.unwrap_or_default() }
     }
 

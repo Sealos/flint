@@ -468,7 +468,7 @@ fn the_dialog_names_the_forwards_that_stop() {
         live: LiveSessions { shells, logs: 0 },
         forwards,
         edits,
-        watching: 0,
+        ..Losses::default()
     };
     assert_eq!(
         dialog(Ending::App, losses(1, 0, 0)).text,
@@ -506,6 +506,29 @@ fn the_quit_dialog_says_watching_stops() {
     assert_eq!(
         dialog(Ending::App, watching(1, 3)).text,
         "Quitting stops 1 running port forward, and stops watching 3 clusters in the background."
+    );
+}
+
+// covers UP-102: closing a window with a fleet run still going says the run stops and its
+// report is lost, after what else ends; Enter cancels.
+#[test]
+fn the_dialog_says_a_running_fleet_run_stops() {
+    let runs = |forwards, fleet_runs| Losses {
+        forwards,
+        fleet_runs,
+        ..Losses::default()
+    };
+    let window = dialog(Ending::Window, runs(0, 1));
+    assert_eq!(
+        window.text,
+        "Closing the window stops a fleet run still going before its next cluster and loses its \
+         report."
+    );
+    assert!(window.default_cancel);
+    assert_eq!(
+        dialog(Ending::App, runs(1, 2)).text,
+        "Quitting stops 1 running port forward, and stops 2 fleet runs still going before their \
+         next cluster and loses their reports."
     );
 }
 

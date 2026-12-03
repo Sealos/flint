@@ -406,6 +406,8 @@ pub struct Workspace {
     pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
     _write_review: Task<()>,
+    /// This window's fleet run and its report, until dismissed or replaced (#1066).
+    pub(super) fleet_run: Option<super::fleet_view::FleetRun>,
     /// The last write of `state.toml`; the next one waits for it, so writes land in order.
     saving: Option<Task<()>>,
     /// Writes the pane state once changes pause.
@@ -629,6 +631,7 @@ impl Workspace {
             _copied_name: Task::ready(()),
             _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
+            fleet_run: None,
             startup_view,
             saving: None,
             _save_panes: Task::ready(()),
@@ -4803,6 +4806,7 @@ impl Render for Workspace {
                         theme,
                         cx,
                     ))
+                    .children(super::fleet_view::run_strip(self, theme, cx))
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
@@ -4950,6 +4954,7 @@ mod row_actions;
 
 #[path = "workspace_sets.rs"]
 mod sets;
+pub(in crate::ui) use sets::OpenSet;
 
 #[path = "workspace_thresholds.rs"]
 mod thresholds_entry;

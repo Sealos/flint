@@ -61,7 +61,10 @@ use super::super::registry::{
     ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
     ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
-use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
+use super::super::registry::{
+    ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, RestartAcrossSet,
+    ScaleAcrossSet, ShowFleetRun, StopFleetRun,
+};
 use super::super::registry::{
     BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
     StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
@@ -238,6 +241,10 @@ impl Workspace {
         .bind::<DeleteAcrossSet>(|this, _, window, cx| {
             fleet_view::request(this, FleetChoice::Delete, window, cx)
         })
+        .bind::<ShowFleetRun>(|this, _, window, cx| fleet_view::show(this, window, cx))
+        .bind::<StopFleetRun>(|this, _, _, cx| fleet_view::stop(this, cx))
+        .bind::<ContinueFleetRun>(|this, _, window, cx| fleet_view::continue_run(this, window, cx))
+        .bind::<DismissFleetRun>(|this, _, _, cx| fleet_view::dismiss(this, cx))
         .bind::<CordonNode>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Cordon, window, cx)
         })
@@ -642,6 +649,10 @@ impl Workspace {
             .when::<DeleteAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::Delete, cx).is_ok()
             })
+            .when::<ShowFleetRun>(|ws, _| fleet_view::can_show(ws))
+            .when::<StopFleetRun>(fleet_view::can_stop)
+            .when::<ContinueFleetRun>(fleet_view::can_continue)
+            .when::<DismissFleetRun>(fleet_view::can_dismiss)
             .when::<CordonNode>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Cordon, cx).is_ok()
             })
@@ -1051,6 +1062,15 @@ impl Workspace {
 
     fn settings_ok(&self, cx: &App) -> bool {
         self.model.read(cx).settings_error.is_none()
+    }
+
+    /// Calls `changed` whenever the clusters' connections may have changed.
+    pub(in crate::ui) fn observe_connections(
+        &self,
+        cx: &mut Context<Self>,
+        changed: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Subscription {
+        cx.observe(&self.model, move |ws, _, cx| changed(ws, cx))
     }
 
     /// A guard on the connection `cluster` has now, for a write's dialogs.

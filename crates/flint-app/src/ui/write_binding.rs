@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use flint_core::ClusterSummary;
+use flint_core::{ClusterSummary, ConnectionIdentity};
 use gpui_kit::*;
 
 use super::clusters::ClustersModel;
@@ -16,30 +16,13 @@ pub(in crate::ui) fn connection_changed_text() -> String {
         .to_owned()
 }
 
-/// Which connection of a context a dialog was opened on. The core's counters only go up, so a
-/// context moved and put back never compares equal to what it was before the move.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConnectionIdentity {
-    generation: u64,
-    definition: u64,
-    endpoint: u64,
-    /// Moves on a disconnect: a dialog opened before it is never answered after it.
-    write_epoch: u64,
-    server: Option<String>,
-}
-
-impl ConnectionIdentity {
-    /// The connection of `cluster` now, if a write could be asked for on it.
-    fn of(clusters: &[ClusterSummary], cluster: &str) -> Option<Self> {
-        let summary = clusters.iter().find(|c| c.info.name == cluster)?;
-        (!summary.provisional && !summary.paused).then(|| Self {
-            generation: summary.generation,
-            definition: summary.definition,
-            endpoint: summary.endpoint,
-            write_epoch: summary.write_epoch,
-            server: summary.info.server.clone(),
-        })
-    }
+/// The connection of `cluster` now, if a write could be asked for on it: the core's
+/// [`ConnectionIdentity`], which a fleet run also checks before each member's turn.
+fn identity_of(clusters: &[ClusterSummary], cluster: &str) -> Option<ConnectionIdentity> {
+    clusters
+        .iter()
+        .find(|c| c.info.name == cluster)?
+        .connection_identity()
 }
 
 /// Answers whether the connection a dialog was opened on is still the current one.
@@ -53,11 +36,11 @@ impl ConnectionGuard {
         cluster: &str,
         cx: &App,
     ) -> Option<Self> {
-        let opened = ConnectionIdentity::of(&model.read(cx).clusters, cluster)?;
+        let opened = identity_of(&model.read(cx).clusters, cluster)?;
         let (model, cluster) = (model.downgrade(), cluster.to_owned());
         Some(Self(Rc::new(move |cx| {
             model.upgrade().is_some_and(|model| {
-                ConnectionIdentity::of(&model.read(cx).clusters, &cluster).as_ref() == Some(&opened)
+                identity_of(&model.read(cx).clusters, &cluster).as_ref() == Some(&opened)
             })
         })))
     }
@@ -109,7 +92,9 @@ mod tests {
     use flint_core::kubeconfig::ContextInfo;
     use flint_core::{ClusterSummary, ConnectionState};
 
-    use super::ConnectionIdentity;
+    use flint_core::ConnectionIdentity;
+
+    use super::identity_of;
 
     fn summary(generation: u64, definition: u64, server: &str) -> ClusterSummary {
         ClusterSummary {
@@ -134,7 +119,7 @@ mod tests {
     }
 
     fn identity(clusters: &[ClusterSummary]) -> Option<ConnectionIdentity> {
-        ConnectionIdentity::of(clusters, "dev")
+        identity_of(clusters, "dev")
     }
 
     // Moved, moved back, or its definition edited: never the connection a dialog was opened on.
