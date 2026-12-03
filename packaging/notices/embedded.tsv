@@ -16,7 +16,6 @@ regex-syntax	0.8.12	d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85
 ring	0.17.14	a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7	third_party/fiat/LICENSE	include	bundled fiat-crypto code
 ring	0.17.14	a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7	src/polyfill/once_cell/LICENSE-APACHE	include	bundled once_cell code
 ring	0.17.14	a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7	src/polyfill/once_cell/LICENSE-MIT	include	bundled once_cell code
-rustybuzz	0.20.1	fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702	scripts/ms-use/COPYING	include	source of generated tables
 security-framework	3.7.0	b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d	THIRD_PARTY	include	third-party notice
 tiff	0.11.3	b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52	tests/COPYRIGHT	exclude	test images
 tracing-core	0.1.36	db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a	src/spin/LICENSE	include	bundled spin code
@@ -33,3 +32,4 @@ granit-parser	2.2.0	9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f42
 granit-parser	2.2.0	9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8	.licenses/ChenYuheng-MIT	license	inherited notice named by LICENSE
 granit-parser	2.2.0	9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8	.licenses/Ethiraric-Apache	license	inherited notice named by LICENSE
 granit-parser	2.2.0	9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8	.licenses/Ethiraric-MIT	license	inherited notice named by LICENSE
+fontdb	0.24.0	2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f	tests/fonts/LICENSE.txt	exclude	test fixture
