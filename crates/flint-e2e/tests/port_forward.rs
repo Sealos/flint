@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::handle::{Command, ConnectionState, Event};
+use flint_core::handle::{Command, ConnectionState, Event, SlotBinding};
 use flint_core::port_forward::{
     ForwardFailureKind, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     wait_for,
@@ -31,7 +31,7 @@ fn request(target: ForwardTarget, remote_port: u16) -> ForwardRequest {
         local_port: None,
         server: None,
         uid: None,
-        definition: None,
+        on: None,
     }
 }
 
@@ -170,20 +170,23 @@ async fn a_re_pointed_context_ends_the_forward() {
     assert!(other.forward_requests().is_empty());
 }
 
-/// Reloads kubeconfig and waits until [`CONTEXT`] is connected; the definition the cluster list
-/// then shows for it, as the app pins a forward to.
-async fn reload_connected(core: &Core) -> u64 {
+/// Reloads kubeconfig and waits until [`CONTEXT`] is connected; the slot and definition the
+/// cluster list then shows for it, as the app pins a forward to.
+async fn reload_connected(core: &Core) -> SlotBinding {
     let events = core.handle.events();
     core.handle.send(Command::ReloadKubeconfig);
     tokio::time::timeout(WAIT, async {
-        let mut definition = None;
+        let mut on = None;
         let mut connected = false;
         loop {
             match events.recv().await.expect("core running") {
                 Event::ClustersChanged(snapshot) => {
                     if let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
                     {
-                        definition = Some(cluster.definition);
+                        on = Some(SlotBinding {
+                            generation: cluster.generation,
+                            definition: cluster.definition,
+                        });
                         connected = matches!(cluster.state, ConnectionState::Connected(_));
                     }
                 }
@@ -192,8 +195,8 @@ async fn reload_connected(core: &Core) -> u64 {
                 }
                 _ => {}
             }
-            if connected && let Some(definition) = definition {
-                break definition;
+            if connected && let Some(on) = on {
+                break on;
             }
         }
     })
@@ -209,12 +212,12 @@ async fn a_restart_on_a_moved_context_is_refused() {
     let server = FakeApiServer::start().await.unwrap();
     let other = FakeApiServer::start().await.unwrap();
     let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
-    let definition = Some(reload_connected(&core).await);
+    let on = Some(reload_connected(&core).await);
     let pinned = || ForwardRequest {
-        definition,
+        on,
         ..request(ForwardTarget::Pod(WEB.into()), 8080)
     };
-    // On its definition it starts.
+    // On its slot it starts.
     let first = core.handle.port_forward(pinned());
     listening(&first).await;
     first.stop();
@@ -224,16 +227,16 @@ async fn a_restart_on_a_moved_context_is_refused() {
     other.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
     core.handle.reload_kubeconfig().await.unwrap();
     server.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
-    assert_ne!(
-        Some(reload_connected(&core).await),
-        definition,
-        "moved back"
-    );
+    assert_ne!(Some(reload_connected(&core).await), on, "moved back");
     let sent = server.forward_requests().len();
 
     let again = core.handle.port_forward(pinned());
     let shown = until(&again, |s| s.state.is_finished()).await;
     assert!(ended_as(&shown, ForwardFailureKind::Refused), "{shown:?}");
+    assert!(
+        matches!(&shown.state, ForwardState::Failed(f) if f.message.contains("connection changed")),
+        "refused for its slot, not for a missing connection: {shown:?}"
+    );
     assert_eq!(shown.local_port, None, "it never listened");
     assert_eq!(
         server.forward_requests().len(),

@@ -3,7 +3,7 @@
 //! shell; the core's gate decides again ([`flint_core::port_forward`]).
 
 use flint_core::ClusterId;
-use flint_core::handle::AdmittedMember;
+use flint_core::handle::{AdmittedMember, SlotBinding};
 use gpui_kit::*;
 
 use super::super::confirm;
@@ -95,16 +95,15 @@ impl Workspace {
                 Some(member) => Some(member.server().to_owned()),
                 None => self.shown_server(cluster, cx),
             },
-            definition: self
-                .cluster_summary(cluster, cx)
-                .map_or(0, |c| c.definition),
+            on: self.slot_on(cluster, cx),
             member,
         }
     }
 
-    /// Why forward `id`, which started on `binding`, does not start again on `cluster`: the
-    /// context was re-pointed since, so the same name may reach another cluster. `None` while it
-    /// still has the server and definition the forward started on.
+    /// Why a forward started on `binding` does not start again on `cluster`: the context was
+    /// re-pointed or otherwise changed since (another user, say), so the same name may reach
+    /// another cluster or identity. `None` while it is still on the server, slot and definition
+    /// the forward started on.
     fn forward_restart_moved(
         &self,
         cluster: &str,
@@ -124,9 +123,17 @@ impl Workspace {
                 now.as_deref(),
             ));
         }
-        let definition = self.cluster_summary(cluster, cx).map(|c| c.definition);
-        (definition != Some(binding.definition))
-            .then(|| dock_model::forward_restart_moved_back(cluster, now.as_deref()))
+        let on = self.slot_on(cluster, cx);
+        (on.is_none() || on != binding.on)
+            .then(|| dock_model::forward_restart_context_changed(cluster, now.as_deref()))
+    }
+
+    /// The slot and definition `cluster` is on now, as the cluster list shows it.
+    fn slot_on(&self, cluster: &str, cx: &App) -> Option<SlotBinding> {
+        self.cluster_summary(cluster, cx).map(|c| SlotBinding {
+            generation: c.generation,
+            definition: c.definition,
+        })
     }
 
     /// Opens (or shows) `cluster`'s forwards tab.

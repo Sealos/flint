@@ -93,7 +93,7 @@ fn request() -> ForwardRequest {
         local_port: None,
         server: None,
         uid: None,
-        definition: None,
+        on: None,
     }
 }
 
@@ -950,9 +950,36 @@ async fn restart_refuses_a_re_pointed_context(cx: &mut TestAppContext) {
     let error = refused_restart(cx, &t, &view, id);
     assert!(
         error.starts_with(
-            "Can't forward a port: the context kind-alpha was re-pointed since this forward was \
-             started"
+            "Can't forward a port: the context kind-alpha changed since this forward was started"
         ),
         "{error}"
+    );
+}
+
+// Another user or credentials at the same server is another slot: Restart is refused too.
+#[gpui_kit::test]
+async fn restart_refuses_a_context_with_another_user(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18097);
+    let id = adopt_bound(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+
+    // Same server and definition, new slot: the context was replaced under its name.
+    change_alpha(cx, &t, |c| c.generation += 1);
+    let error = refused_restart(cx, &t, &view, id);
+    assert_eq!(
+        error,
+        format!(
+            "Can't forward a port: the context kind-alpha changed since this forward was started \
+             (it was re-pointed, or its user or credentials changed), even if it still shows {}. \
+             Forward the port again from the pod or service to reach the new server.",
+            t.server.trim_end_matches('/')
+        )
     );
 }

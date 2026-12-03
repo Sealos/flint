@@ -893,7 +893,7 @@ async fn proxy_change_child() {
         local_port: None,
         server: None,
         uid: None,
-        definition: None,
+        on: None,
     };
 
     let before = core.handle.port_forward(request.clone());

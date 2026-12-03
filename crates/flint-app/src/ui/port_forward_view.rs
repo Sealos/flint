@@ -9,7 +9,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use flint_core::handle::AdmittedMember;
+use flint_core::handle::{AdmittedMember, SlotBinding};
 use flint_core::port_forward::{
     DeclaredPort, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     browser_url, is_http_port,
@@ -136,9 +136,9 @@ pub struct FormTarget {
 pub struct FormBinding {
     pub core: CoreHandle,
     pub server: Option<String>,
-    /// The context's confirmed definition ([`flint_core::ClusterSummary::definition`]) when the
-    /// target was selected: a restart starts only while the context still has it.
-    pub definition: u64,
+    /// The context's slot and confirmed definition when the target was selected: a restart
+    /// starts only while the context is still on both. `None` for a context not listed.
+    pub on: Option<SlotBinding>,
     pub member: Option<AdmittedMember>,
 }
 
@@ -374,7 +374,7 @@ impl PortForwardsView {
             local_port,
             server: Some(binding.server.clone()),
             uid: form.uid,
-            definition: Some(binding.definition),
+            on: binding.on,
         });
         self.add_row(forward, declared, Some(binding), window, cx);
     }

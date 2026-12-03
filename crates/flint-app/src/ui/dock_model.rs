@@ -528,13 +528,13 @@ pub fn forward_restart_server_changed(
     restart_moved(context, was, now, "this forward was started", FORWARD_AGAIN)
 }
 
-/// Why Restart refuses a port forward whose context was moved since it started, though it
-/// points at the same server `now` again: another definition, which the forward did not start
-/// on.
-pub fn forward_restart_moved_back(context: &str, now: Option<&str>) -> String {
+/// Why Restart refuses a port forward whose context changed since it started though it points
+/// at the same server `now`: moved and back, or another user or credentials, so not what the
+/// forward started on.
+pub fn forward_restart_context_changed(context: &str, now: Option<&str>) -> String {
     format!(
-        "the context {} was re-pointed since this forward was started, even if it shows {} \
-         again. {FORWARD_AGAIN}",
+        "the context {} changed since this forward was started (it was re-pointed, or its user \
+         or credentials changed), even if it still shows {}. {FORWARD_AGAIN}",
         display::single_line(context),
         server_origin_text(now)
     )
@@ -942,10 +942,10 @@ mod tests {
              reach the new server."
         );
         assert_eq!(
-            forward_restart_moved_back("prod", Some("https://u:pw@10.0.0.1:6443")),
-            "the context prod was re-pointed since this forward was started, even if it shows \
-             https://10.0.0.1:6443 again. Forward the port again from the pod or service to \
-             reach the new server."
+            forward_restart_context_changed("prod", Some("https://u:pw@10.0.0.1:6443")),
+            "the context prod changed since this forward was started (it was re-pointed, or its \
+             user or credentials changed), even if it still shows https://10.0.0.1:6443. \
+             Forward the port again from the pod or service to reach the new server."
         );
     }
 }
