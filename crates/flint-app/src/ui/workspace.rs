@@ -30,6 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::alert_center::AlertGoal;
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
@@ -1638,17 +1639,29 @@ impl Workspace {
         let Some(wanted) = center.read(cx).wanted_overview().cloned() else {
             return;
         };
+        if wanted.goal == AlertGoal::Fleet {
+            // Home selects no cluster, so nothing waits for one.
+            center.update(cx, |center, _| center.clear_overview());
+            self.open_home(window, cx);
+            return;
+        }
         let here = self.cluster.as_deref() == Some(wanted.context.as_str())
             && self.generation == Some(wanted.generation);
         if here || moved {
             center.update(cx, |center, _| center.clear_overview());
         }
-        if here {
-            // Asked for by opening the alert: in front of Home too, and a problem click waiting
-            // on this cluster is over.
-            self.navigated(cx);
-            self.leave_home();
-            self.open_dashboard(window, cx);
+        if !here {
+            return;
+        }
+        match wanted.goal.clone() {
+            AlertGoal::Object(object) => self.open_alert_object(&wanted, object, window, cx),
+            AlertGoal::Overview | AlertGoal::Fleet => {
+                // Asked for by opening the alert: in front of Home too, and a problem click
+                // waiting on this cluster is over.
+                self.navigated(cx);
+                self.leave_home();
+                self.open_dashboard(window, cx);
+            }
         }
     }
 
