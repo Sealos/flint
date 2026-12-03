@@ -305,7 +305,11 @@ impl Workspace {
             return;
         };
         let seen = self.alert_object_seen(&following, cx);
-        center.update(cx, |center, cx| center.followed(seen, cx));
+        let gave_up = center.update(cx, |center, cx| center.followed(seen, cx));
+        if gave_up {
+            // Nothing may open the object later on its own.
+            self.home.opening_problem = None;
+        }
     }
 
     fn alert_object_seen(&self, following: &Following, cx: &App) -> Followed {

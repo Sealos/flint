@@ -1224,16 +1224,25 @@ impl AlertCenter {
 
     /// What the workspace saw of the followed object. A gone one is said, and the cluster's
     /// overview shown in its place.
-    pub(in crate::ui) fn followed(&mut self, seen: Followed, cx: &mut Context<Self>) {
+    /// Returns whether it gave up waiting: the workspace then drops the open it still holds.
+    pub(in crate::ui) fn followed(&mut self, seen: Followed, cx: &mut Context<Self>) -> bool {
         let Some(following) = self.following.as_mut() else {
-            return;
+            return false;
         };
         following.checks += 1;
         match seen {
             Followed::Waiting(opened_at) if following.checks < FOLLOW_CHECKS => {
                 following.opened_at = following.opened_at.or(opened_at);
             }
-            Followed::Waiting(_) | Followed::Over => self.following = None,
+            Followed::Waiting(_) => {
+                self.following = None;
+                self.refuse(
+                    "The alert's object did not open in time, so it was not opened.".to_owned(),
+                    cx,
+                );
+                return true;
+            }
+            Followed::Over => self.following = None,
             Followed::Gone(text) => {
                 let following = self.following.take().expect("checked above");
                 self.refuse(format!("{text} Showing the cluster's overview."), cx);
@@ -1245,6 +1254,7 @@ impl AlertCenter {
                 cx.notify();
             }
         }
+        false
     }
 
     /// The overview waiting for the workspace, if any.

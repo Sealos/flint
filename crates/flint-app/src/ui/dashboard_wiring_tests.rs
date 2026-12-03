@@ -1264,3 +1264,36 @@ async fn a_fleet_alert_opens_home_without_selecting_a_cluster(cx: &mut TestAppCo
     assert!(t.workspace.read_with(cx, |ws, cx| ws.home_shown(cx)));
     assert!(center.read_with(cx, |center, _| center.wanted_overview().is_none()));
 }
+
+// An alert whose object never opens is given up after a while: the open it held is dropped, so
+// nothing opens later on its own, and the person is told.
+#[gpui_kit::test]
+async fn an_alert_whose_object_never_opens_is_given_up(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    // The kind is served but its list is never fed: the object cannot be proven either way.
+    want_goal(
+        cx,
+        &t,
+        &center,
+        super::alert_center::AlertGoal::Object(super::alert_center::AlertObject {
+            kind: "widgets.example.com".into(),
+            namespace: Some("demo".into()),
+            name: "w".into(),
+        }),
+    );
+    for _ in 0..50 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    assert!(center.read_with(cx, |center, _| center.following().is_none()));
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+    );
+    let said = t.model.read_with(cx, |model, _| model.last_error.clone());
+    assert!(said.is_some_and(|said| said.contains("did not open in time")));
+}
