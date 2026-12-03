@@ -582,11 +582,12 @@ impl Workspace {
             Stop::Keymap(keymap) => self.edit_settings(Change::Keymap(keymap), cx),
             Stop::DesktopNotifications => {
                 let file = self.model.read(cx).settings.clone();
+                let watching = self.model.read(cx).any_kept_watching();
                 let on = self
                     .settings_page
                     .draft
                     .shown(&file)
-                    .global_alerts()
+                    .global_alerts_while(watching)
                     .is_on();
                 self.edit_settings(Change::DesktopNotifications(!on), cx)
             }
@@ -653,7 +654,14 @@ impl Workspace {
             &clusters,
             &model.keep_watching_views(),
         );
-        state.alerts_refusal = super::super::alert_center::refusal(cx);
+        let alerts = self
+            .settings_page
+            .draft
+            .shown(&model.settings)
+            .global_alerts_while(model.any_kept_watching());
+        state.desktop_notifications = alerts.is_on();
+        state.alerts = alerts.label();
+        state.alerts_refusal = super::super::alert_center::refusal(cx).filter(|_| alerts.is_on());
         state
     }
 

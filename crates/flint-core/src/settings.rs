@@ -694,19 +694,29 @@ impl Settings {
             .map(|e| e.enabled)
     }
 
-    /// The global desktop alerts state: the explicit choice, else on while a cluster is kept
-    /// watching.
+    /// The global desktop alerts state by the saved watch entries alone. The running app uses
+    /// [`Settings::global_alerts_while`] with the watches actually in effect, session-only ones
+    /// included.
     pub fn global_alerts(&self) -> GlobalAlerts {
-        GlobalAlerts::of(
-            self.desktop_notifications,
-            !self.watched_clusters.is_empty(),
-        )
+        self.global_alerts_while(!self.watched_clusters.is_empty())
     }
 
-    /// Whether `context` at `server` posts desktop alerts: its own choice, else the global one.
+    /// The global desktop alerts state: the explicit choice, else on while a cluster is kept
+    /// watching (`watching`).
+    pub fn global_alerts_while(&self, watching: bool) -> GlobalAlerts {
+        GlobalAlerts::of(self.desktop_notifications, watching)
+    }
+
+    /// Whether `context` at `server` posts desktop alerts by the saved watch entries alone.
     pub fn alerts_on(&self, context: &str, server: Option<&str>) -> bool {
+        self.alerts_on_while(context, server, !self.watched_clusters.is_empty())
+    }
+
+    /// Whether `context` at `server` posts desktop alerts: its own choice, else the global one
+    /// while a cluster is kept watching (`watching`).
+    pub fn alerts_on_while(&self, context: &str, server: Option<&str>, watching: bool) -> bool {
         self.cluster_alerts_choice(context, server)
-            .unwrap_or(self.global_alerts().is_on())
+            .unwrap_or(self.global_alerts_while(watching).is_on())
     }
 
     /// The dashboard thresholds in force for `context` at `server`. A context with no server gets
@@ -4723,6 +4733,10 @@ mod tests {
         .unwrap();
         assert_eq!(settings.global_alerts(), GlobalAlerts::OnBecauseWatched);
         assert!(settings.alerts_on("other", Some("https://o.example")));
+        // The watches in effect decide, so a session-only watch counts and a saved one switched
+        // off for the session does not.
+        assert!(!settings.alerts_on_while("other", Some("https://o.example"), false));
+        assert!(Settings::default().alerts_on_while("other", Some("https://o.example"), true));
         settings.desktop_notifications = Some(false);
         assert!(!settings.alerts_on("prod", Some("https://prod.example:6443")));
         settings.cluster_alerts.push(ClusterAlerts {

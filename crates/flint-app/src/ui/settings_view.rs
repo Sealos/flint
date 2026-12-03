@@ -748,7 +748,7 @@ fn section_body(
         )
         .into_any_element()),
         Section::Alerts => {
-            let alerts = shown.global_alerts();
+            let alerts = shown.global_alerts_while(super::clusters::any_watching(&keep.views));
             one(group(
             "Desktop notifications",
             "Post a notification when a watched cluster has a new problem. On by default once a \
@@ -775,9 +775,13 @@ fn section_body(
             div()
                 .id("settings-alerts-state")
                 .text_xs()
-                .child(format!("Alerts: {}", alerts.label())),
+                .child(if invalid {
+                    "Alerts: paused until settings.toml is readable".to_owned()
+                } else {
+                    format!("Alerts: {}", alerts.label())
+                }),
         )
-        .children(alerts_refusal.map(|why| {
+        .children(alerts_refusal.filter(|_| alerts.is_on() && !invalid).map(|why| {
             div()
                 .id("settings-alerts-refusal")
                 .text_xs()

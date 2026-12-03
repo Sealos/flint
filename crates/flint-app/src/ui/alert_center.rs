@@ -837,15 +837,18 @@ impl AlertCenter {
     fn sync_enabled(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let readable = model.settings_error.is_none();
-        let global = model.settings.global_alerts().is_on() && readable;
+        let watching = model.any_kept_watching();
+        let global = model.settings.global_alerts_while(watching).is_on() && readable;
         let muted: HashSet<String> = model
             .clusters
             .iter()
             .filter(|c| {
                 !readable
-                    || !model
-                        .settings
-                        .alerts_on(&c.info.name, c.info.server.as_deref())
+                    || !model.settings.alerts_on_while(
+                        &c.info.name,
+                        c.info.server.as_deref(),
+                        watching,
+                    )
             })
             .map(|c| c.info.name.clone())
             .collect();
@@ -951,7 +954,11 @@ impl AlertCenter {
             .map(|((summary, feed), label)| {
                 let id = summary.info.name.as_str();
                 let slot = verified_discovery(model.discovery.get(id), summary.generation);
-                let on = model.settings.alerts_on(id, summary.info.server.as_deref());
+                let on = model.settings.alerts_on_while(
+                    id,
+                    summary.info.server.as_deref(),
+                    model.any_kept_watching(),
+                );
                 TrackerInput {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
@@ -1320,7 +1327,10 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let toggle_model = model.clone();
     cx.on_action(move |_: &ToggleDesktopNotifications, cx| {
         toggle_model.update(cx, |model, _| {
-            let enabled = model.settings.global_alerts().is_on();
+            let enabled = model
+                .settings
+                .global_alerts_while(model.any_kept_watching())
+                .is_on();
             model.set_desktop_notifications(!enabled);
         });
     });
