@@ -458,3 +458,39 @@ fn a_cluster_with_unverified_alerts_is_not_called_fully_checked() {
         "No problems in the parts that could be checked."
     );
 }
+
+// covers UP-103: a workload with problem rows on several clusters is one group, each cluster once,
+// with the server and feed its row was read from; a row about one pod, or a workload with rows on
+// one cluster only, makes none.
+#[test]
+fn a_workload_with_rows_on_several_clusters_is_one_group() {
+    let crashing = |cluster: &str, owner: &str| {
+        vec![
+            crash(cluster, &format!("{owner}-1"), 100, Some(owner)),
+            crash(cluster, &format!("{owner}-2"), 110, Some(owner)),
+        ]
+    };
+    let cards = [
+        card("a", crashing("a", "web"), vec![]),
+        card("b", crashing("b", "web"), vec![]),
+        card("c", vec![crash("c", "lone", 100, None)], vec![]),
+        card("d", crashing("d", "api"), vec![]),
+    ];
+    let list = CrossClusterProblems::build(
+        cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
+        at(180),
+    );
+    let groups = list.workload_groups();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let group = &groups[0];
+    assert_eq!(group.workload.label(), "Deployment demo/web");
+    assert_eq!(group.workload.plural(), "deployments");
+    let mut on: Vec<(&str, Option<&str>)> = group
+        .on
+        .iter()
+        .map(|on| (on.cluster.as_str(), on.server.as_deref()))
+        .collect();
+    on.sort_unstable();
+    assert_eq!(on, [("a", Some("https://a")), ("b", Some("https://b"))]);
+    assert!(group.on.iter().all(|on| on.feed.is_some()));
+}

@@ -2393,3 +2393,89 @@ async fn a_dropped_preview_sends_no_writes_and_stops_its_reviews() {
         }
     }
 }
+
+// covers UP-103: a fleet action from Home's problem list admits its clusters as a cluster set's
+// members are admitted, on the servers Home showed, without opening a set or connecting
+// anything: the clusters already connected are reviewed and changed, one that is not is refused
+// at its review, left out and sent nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_from_home_runs_where_connected_without_a_running_set() {
+    let servers = [
+        FakeApiServer::start_with(finished()).await.unwrap(),
+        FakeApiServer::start_with(finished()).await.unwrap(),
+        FakeApiServer::start_with(finished()).await.unwrap(),
+    ];
+    for (index, server) in servers.iter().enumerate() {
+        server.set_object(&deployments(), deployment(&format!("uid-{index}"), 2));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kubeconfig");
+    write_config(&path, &[&servers[0], &servers[1], &servers[2]]);
+    let core = Core::start_on_context(dir, vec![path], Settings::default(), "a").await;
+    // Selected one after the other, as from the sidebar: `a` stays connected.
+    core.activate("b").await;
+    for (name, server) in NAMES.iter().zip(&servers) {
+        core.handle.unlock(name, &server.url());
+    }
+    let pins: Vec<ClusterPin> = NAMES
+        .iter()
+        .zip(&servers)
+        .map(|(name, server)| ClusterPin::new(*name, server.url()))
+        .collect();
+
+    let admitted = core.handle.preview_running_set(pins).await.unwrap();
+    assert!(admitted.left_out.is_empty(), "{:?}", admitted.left_out);
+    assert_eq!(admitted.members.len(), 3);
+    assert!(
+        core.handle.running_set().await.is_empty(),
+        "admitting opened no set"
+    );
+    let plan = FleetPlan::new(FleetAction::RolloutRestart, object(), admitted.members).unwrap();
+    let mut preview = core.handle.preview_fleet(plan).await;
+    assert_eq!(preview.drop_refused(), ["c"], "c is not connected");
+    let report = core
+        .handle
+        .run_fleet(preview, FleetCancel::new(), |_| {})
+        .await;
+    assert_eq!(
+        statuses(&report),
+        [
+            FleetStatus::Done,
+            FleetStatus::Done,
+            FleetStatus::Skipped(FleetSkip::Dropped),
+        ]
+    );
+    assert_eq!(real_writes(&servers[0]), 1);
+    assert_eq!(real_writes(&servers[1]), 1);
+    assert_eq!(all_writes(&servers[2]), 0, "nothing reached c");
+}
+
+// covers UP-103: a cluster whose context moved to another server after Home showed it is not
+// admitted on the server Home showed, so a fleet action from Home leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_from_home_leaves_out_a_cluster_that_moved_since_home_showed_it() {
+    let fleet = Fleet::start(&[]).await;
+    let elsewhere = FakeApiServer::start_with(finished()).await.unwrap();
+    let shown: Vec<ClusterPin> = NAMES
+        .iter()
+        .map(|name| ClusterPin::new(*name, fleet.server(name).url()))
+        .collect();
+    fleet.repoint_b(&elsewhere).await;
+
+    let admitted = fleet.core.handle.preview_running_set(shown).await.unwrap();
+    let members: Vec<&str> = admitted.members.iter().map(|m| m.context()).collect();
+    assert_eq!(members, ["a", "c"]);
+    let left: Vec<&str> = admitted
+        .left_out
+        .iter()
+        .map(|l| l.context.as_str())
+        .collect();
+    assert_eq!(left, ["b"]);
+    let plan = FleetPlan::new(FleetAction::RolloutRestart, object(), admitted.members).unwrap();
+    let mut preview = fleet.core.handle.preview_fleet(plan).await;
+    assert!(preview.drop_refused().is_empty());
+    let report = fleet.run(preview).await;
+    assert_eq!(statuses(&report), [FleetStatus::Done, FleetStatus::Done]);
+    assert_eq!(all_writes(&elsewhere), 0);
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}

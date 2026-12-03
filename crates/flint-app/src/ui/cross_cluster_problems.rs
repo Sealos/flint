@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
-use flint_core::problems::{ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject};
+use flint_core::problems::{
+    ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
+};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
@@ -36,9 +38,104 @@ pub(in crate::ui) struct CrossClusterProblems {
     expanded: bool,
 }
 
+/// The Deployment, StatefulSet or DaemonSet a problem row names: a fleet action from Home acts
+/// on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::ui) struct ProblemWorkload {
+    pub kind: WorkloadKind,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ProblemWorkload {
+    /// The workload `row` names, as it opens it: the row's own subject, or the controller a row
+    /// of several problems groups under. A row about one pod names no workload.
+    fn of(row: &problem_list::ProblemRow) -> Option<Self> {
+        let (_, _, namespace, _) = subject_parts(&row.subject);
+        let workload = match (&row.owner, &row.subject) {
+            (Some(owner), _) if row.count > 1 => Self {
+                kind: workload_kind(&owner.group, &owner.kind)?,
+                namespace: namespace.to_owned(),
+                name: owner.name.clone(),
+            },
+            (_, ProblemSubject::Workload { kind, name, .. }) => Self {
+                kind: *kind,
+                namespace: namespace.to_owned(),
+                name: name.clone(),
+            },
+            _ => return None,
+        };
+        (!workload.namespace.is_empty() && !workload.name.is_empty()).then_some(workload)
+    }
+
+    /// Its kind's plural, in the `apps` group.
+    pub fn plural(&self) -> &'static str {
+        workload_plural(self.kind)
+    }
+
+    /// "Deployment demo/web".
+    pub fn label(&self) -> String {
+        let kind = match self.kind {
+            WorkloadKind::Deployment => "Deployment",
+            WorkloadKind::StatefulSet => "StatefulSet",
+            WorkloadKind::DaemonSet => "DaemonSet",
+        };
+        object_label(kind, &self.namespace, &self.name)
+    }
+}
+
+/// The `apps` plural of a workload kind.
+pub(in crate::ui) fn workload_plural(kind: WorkloadKind) -> &'static str {
+    match kind {
+        WorkloadKind::Deployment => "deployments",
+        WorkloadKind::StatefulSet => "statefulsets",
+        WorkloadKind::DaemonSet => "daemonsets",
+    }
+}
+
+/// The workload kind a plural names, if it names one.
+pub(in crate::ui) fn workload_of_plural(plural: &str) -> Option<WorkloadKind> {
+    [
+        WorkloadKind::Deployment,
+        WorkloadKind::StatefulSet,
+        WorkloadKind::DaemonSet,
+    ]
+    .into_iter()
+    .find(|kind| workload_plural(*kind) == plural)
+}
+
+/// A controller of the `apps` group a fleet action can act on.
+fn workload_kind(group: &str, kind: &str) -> Option<WorkloadKind> {
+    match (group, kind) {
+        ("apps", "Deployment") => Some(WorkloadKind::Deployment),
+        ("apps", "StatefulSet") => Some(WorkloadKind::StatefulSet),
+        ("apps", "DaemonSet") => Some(WorkloadKind::DaemonSet),
+        _ => None,
+    }
+}
+
+/// A workload with a problem row on several clusters, and each of those clusters as the list
+/// shows it, in the list's order.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) struct WorkloadGroup {
+    pub workload: ProblemWorkload,
+    pub on: Vec<WorkloadOn>,
+}
+
+/// One cluster of a [`WorkloadGroup`]: the context, the server its row was read from, and the
+/// feed its card was read from.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) struct WorkloadOn {
+    pub cluster: String,
+    pub server: Option<String>,
+    pub feed: Option<FeedId>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     open: OpenObject,
+    /// The workload it names, if any.
+    workload: Option<ProblemWorkload>,
     feed: Option<FeedId>,
     cluster: String,
     object: String,
@@ -57,6 +154,7 @@ struct Row {
 
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
+        let workload = ProblemWorkload::of(&row);
         let scope = OpenScope {
             cluster: row.cluster,
             server: (!card.server.is_empty()).then(|| card.server.clone()),
@@ -85,6 +183,7 @@ impl Row {
             cluster: cleaned(&card.shown),
             object,
             open,
+            workload,
             kind: row.kind,
             container: match (&row.subject, grouped) {
                 (ProblemSubject::Container { container, .. }, false) => Some(container.clone()),
@@ -247,6 +346,35 @@ impl CrossClusterProblems {
                     .as_ref()
                     .is_none_or(|feed| row.feed.as_ref() == Some(feed))
         })
+    }
+
+    /// Each workload that has a problem row on more than one cluster, with those clusters in the
+    /// list's order, the worst first. Every row counts, shown or not: the plan names every
+    /// cluster before anything runs.
+    pub fn workload_groups(&self) -> Vec<WorkloadGroup> {
+        let mut groups: Vec<WorkloadGroup> = Vec::new();
+        for row in &self.rows {
+            let (Some(workload), Some(cluster)) = (&row.workload, &row.open.cluster) else {
+                continue;
+            };
+            let on = WorkloadOn {
+                cluster: cluster.clone(),
+                server: row.open.server.clone(),
+                feed: row.feed.clone(),
+            };
+            match groups.iter_mut().find(|g| g.workload == *workload) {
+                // A cluster with two rows about it (a stuck rollout and its crashing pods) is one
+                // cluster of the group.
+                Some(group) if group.on.iter().any(|o| o.cluster == *cluster) => {}
+                Some(group) => group.on.push(on),
+                None => groups.push(WorkloadGroup {
+                    workload: workload.clone(),
+                    on: vec![on],
+                }),
+            }
+        }
+        groups.retain(|group| group.on.len() > 1);
+        groups
     }
 
     /// Whether every cluster in scope was read in full, so an empty list means none.

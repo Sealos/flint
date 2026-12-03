@@ -26,8 +26,15 @@
 //! says so sooner), or once its window closes, which asks first while it goes. Continue with the
 //! remaining members is a new run, on the same cluster set only: they are reviewed and dry-run
 //! again, and confirmed again.
+//!
+//! Home's problem list starts the same flow on the clusters it shows a workload's problem on
+//! ([`home`], UP-103), with no set open; Continue of such a run plans on those clusters as they
+//! were admitted from Home.
 
 // module-tests: fleet_tests.rs
+
+#[path = "fleet_home.rs"]
+pub(in crate::ui) mod home;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -150,10 +157,30 @@ struct Planned {
     refused: Vec<(String, String)>,
     /// The selected row's member and the uid it shows: that member's review is bound to it.
     shown: Option<(String, String)>,
-    /// The cluster set it was planned from.
-    set: Option<OpenSet>,
+    /// Where it was started from.
+    origin: Origin,
     /// The ended run it continues, if it is a Continue.
     continues: Option<Continues>,
+}
+
+/// Where a fleet action was started, which says where Continue may plan the members left.
+#[derive(Clone)]
+enum Origin {
+    /// From a row of this cluster set.
+    Set(Option<OpenSet>),
+    /// From Home's problem list, on these clusters as they were admitted then: Continue plans on
+    /// them as they were, and the core refuses any that changed since.
+    Home(Vec<AdmittedMember>),
+}
+
+impl Origin {
+    /// How a dialog before the preview says where it runs.
+    fn across(&self) -> &'static str {
+        match self {
+            Origin::Set(_) => "across the set",
+            Origin::Home(_) => "on these clusters",
+        }
+    }
 }
 
 /// A Continue's hold on the ended run it continues, from its review to its run: while one is
@@ -232,7 +259,7 @@ fn plan_from(
         guards: Vec::new(),
         refused: Vec::new(),
         shown,
-        set: ws.open_set_identity(),
+        origin: Origin::Set(ws.open_set_identity()),
         continues: None,
     };
     for (member, why) in members {
@@ -320,13 +347,13 @@ fn object_lines(object: &FleetObject) -> Vec<String> {
     lines
 }
 
-fn scale_dialog(object: &FleetObject, members: usize) -> DialogText {
+fn scale_dialog(object: &FleetObject, members: usize, origin: &Origin) -> DialogText {
     let name = confirm::title_name(&flint_core::display::single_line(&object.name));
     DialogText {
-        title: format!("Scale {name} across the set"),
+        title: format!("Scale {name} {}", origin.across()),
         text: format!(
-            "The replica count for each of the {members} members it can run on. The next step \
-             shows each member's change to confirm.\n\n{}",
+            "The replica count for each of the {members} clusters it can run on. The next step \
+             shows each cluster's change to confirm.\n\n{}",
             object_lines(object).join("\n")
         ),
         ok: "Continue".into(),
@@ -344,7 +371,7 @@ fn ask_replicas(
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder("Replicas"));
     let field = scale_field(input, cx);
-    let text = scale_dialog(&object, planned.acting.len());
+    let text = scale_dialog(&object, planned.acting.len(), &planned.origin);
     let pinned = object_lines(&object).len();
     let guard = planned.guard();
     let this = cx.weak_entity();
@@ -724,7 +751,7 @@ fn confirm_plan(
     let preview = Rc::new(RefCell::new(Some(preview)));
     let started = Started {
         guards: planned.member_guards(),
-        set: planned.set.clone(),
+        origin: planned.origin.clone(),
         continues: planned.continues.clone(),
     };
     let on_ok = move |window: &mut Window, cx: &mut App| {
@@ -750,7 +777,7 @@ fn confirm_plan(
 struct Started {
     /// Each acting member's connection as reviewed: once one changes, the run stops.
     guards: Vec<(String, ConnectionGuard)>,
-    set: Option<OpenSet>,
+    origin: Origin,
     continues: Option<Continues>,
 }
 
@@ -896,7 +923,7 @@ fn start_run(
         );
         return;
     }
-    let Started { guards, set, .. } = started;
+    let Started { guards, origin, .. } = started;
     let keys: Vec<WriteKey> = lines
         .iter()
         .filter(|l| l.acts())
@@ -948,7 +975,7 @@ fn start_run(
         text,
         action,
         object: object.clone(),
-        set,
+        origin,
         open: RefCell::new(Weak::new()),
         _connections: connections,
     };
@@ -993,8 +1020,8 @@ pub(in crate::ui) struct FleetRun {
     text: DialogText,
     action: FleetAction,
     object: FleetObject,
-    /// The cluster set it was planned from: Continue plans only on that set.
-    set: Option<OpenSet>,
+    /// Where it was started from: Continue plans only there.
+    origin: Origin,
     /// Held by its results' dialog while that is open: gone once the dialog is, by whatever
     /// path, and `false` from the moment it is answered or dismissed.
     open: RefCell<Weak<Cell<bool>>>,
@@ -1118,18 +1145,25 @@ pub(in crate::ui) fn continue_run(
         return;
     }
     // Only on the set it ran on: another set opened since says nothing about these members.
-    let open = ws.open_set_identity();
-    if open.is_none() || open != run.set {
-        let why = match run.set.as_ref().and_then(OpenSet::saved_name) {
-            Some(name) => format!(
-                "open the cluster set {} again to continue",
-                single_line(name)
-            ),
-            None => "open the same clusters together again to continue".to_owned(),
-        };
-        ws.refuse(refusal(choice, &why), cx);
-        return;
-    }
+    // One started from Home plans on its clusters as they were admitted then.
+    let admitted = match &run.origin {
+        Origin::Set(set) => {
+            let open = ws.open_set_identity();
+            if open.is_none() || open != *set {
+                let why = match set.as_ref().and_then(OpenSet::saved_name) {
+                    Some(name) => format!(
+                        "open the cluster set {} again to continue",
+                        single_line(name)
+                    ),
+                    None => "open the same clusters together again to continue".to_owned(),
+                };
+                ws.refuse(refusal(choice, &why), cx);
+                return;
+            }
+            None
+        }
+        Origin::Home(admitted) => Some(admitted.clone()),
+    };
     if run.is_open() {
         confirm::close_newest(window, cx);
     }
@@ -1142,7 +1176,10 @@ pub(in crate::ui) fn continue_run(
         run: run.id,
         _held: held,
     };
-    let mut planned = plan_members(ws, &object, Some(&only), cx);
+    let mut planned = match admitted {
+        None => plan_members(ws, &object, Some(&only), cx),
+        Some(admitted) => home::plan_admitted(ws, admitted, &only, cx),
+    };
     planned.continues = Some(continues);
     cx.notify();
     if planned.acting.is_empty() {
