@@ -98,6 +98,7 @@ fn summary(metrics: UsageRead<PodKey, flint_core::metrics::PodSample>) -> Namesp
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     };

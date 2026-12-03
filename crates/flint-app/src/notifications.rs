@@ -125,6 +125,12 @@ fn subject_label(subject: &AlertSubject) -> String {
             format!("{}/{}", clean(namespace), clean(name))
         }
         AlertSubject::Node { name } => clean(name),
+        AlertSubject::ExternalSecrets {
+            namespace, name, ..
+        } => namespace.as_deref().map_or_else(
+            || clean(name),
+            |ns| format!("{}/{}", clean(ns), clean(name)),
+        ),
         AlertSubject::Scaler {
             scaler,
             namespace,
