@@ -279,9 +279,13 @@ fn events_and_claims_do_not_depend_on_the_watched_kinds() {
     let model = build(&snapshot, &TrendStore::new(), None, Some(&claims));
     assert_eq!(tile(&model, ProblemCategory::WarningEvents).count, None);
     assert_eq!(tile(&model, ProblemCategory::PendingClaims).count, Some(1));
+    // The events read failed on its own ("no permission") and the rollouts cannot be read because
+    // the feed is unavailable, so the panel gives both reasons.
     assert_eq!(
         model.warnings,
-        WarningsPanel::Unavailable(Missing::Because("no permission".into()))
+        WarningsPanel::Unavailable(Missing::Because(
+            "no permission. Deployment rollouts cannot be checked: cluster unavailable".into()
+        ))
     );
 }
 
