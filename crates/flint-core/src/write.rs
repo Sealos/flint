@@ -211,8 +211,8 @@ pub enum ResourceChange {
         delete_emptydir_data: bool,
         force: bool,
     },
-    /// From the state the review read: for a pause or a hold, another state by then is a
-    /// conflict. A resume removes the pause whatever it became.
+    /// From the state the review read: another pause, hold or range by then is a conflict, so a
+    /// resume never removes a pause or hold set after its review.
     Autoscaler {
         change: HoldChange,
         from: HoldState,

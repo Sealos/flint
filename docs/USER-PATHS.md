@@ -949,9 +949,10 @@ Deferred until cluster sets are scheduled (#199).
   any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
   stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
-  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  changed during the hold. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pause, hold or resume whose scaler's pause annotations differ from the ones reviewed (even two that read alike, or a
+  pause or held count set since a resume's review), a scaler
   pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
   conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
   and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting

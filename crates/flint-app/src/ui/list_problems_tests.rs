@@ -71,6 +71,7 @@ fn snapshot_judging(
         problems: problems.into(),
         unchecked: Vec::new(),
         unverified: Vec::new(),
+        partial: Vec::new(),
         settling: Vec::new(),
         checked: Arc::new(checked),
         grouped_external_secrets: Arc::default(),
