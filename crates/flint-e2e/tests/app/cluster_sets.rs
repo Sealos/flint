@@ -1163,3 +1163,43 @@ fn up_128_home_orders_worst_first_and_views_all_problems() -> Result<()> {
     assert_no_writes(&[&two.a, &two.b])?;
     Ok(())
 }
+
+// covers UP-85: Watch Set keeps every member watched, each with its own entry, and the set bar
+// shows each member's watch and alert state.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_85_watch_a_set_as_one_unit() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.wait_for(
+        "/sets/open/members",
+        Any(json!({"cluster": B, "watch": "not watched · alerts off"})),
+    )?;
+
+    app.dispatch("cluster_sets::WatchClusterSet", Value::Null)?;
+    app.wait_for(
+        "/sets/open/watch_note",
+        Equals("Keep Watching turned on for 2 members.".into()),
+    )?;
+    for cluster in [A, B] {
+        app.wait_for(
+            "/sets/open/members",
+            Any(json!({"cluster": cluster, "watch": "watching · alerts on"})),
+        )?;
+    }
+    let settings = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    ensure!(
+        settings.matches("[[watched_clusters]]").count() == 2
+            && [A, B]
+                .iter()
+                .all(|c| settings.contains(&format!("context = \"{c}\""))),
+        "each member saved as kept watching: {settings}"
+    );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}

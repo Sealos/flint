@@ -26,7 +26,7 @@ use super::registry::{
     ShowDrainReport, ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml,
     ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
     UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    WatchClusterSet, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -238,6 +238,7 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
         item(ToggleClusterPicking, enabled),
         item(OpenPickedClusters, enabled),
         item(OpenClusterSetDashboard, enabled),
+        item(WatchClusterSet, enabled),
         item(CloseClusterSet, enabled),
         MenuItem::separator(),
         item(OpenNamespaceFilter, enabled),

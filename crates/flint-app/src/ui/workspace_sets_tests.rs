@@ -2935,5 +2935,86 @@ async fn a_signed_out_member_beside_a_working_one_is_only_a_chip(cx: &mut TestAp
     );
 }
 
+// "Watch Set" turns Keep Watching on for a member whose credential runs nothing, and skips one
+// whose sign-in runs a command without its own consent, saying so: watching a set grants no
+// sign-in consent (#1067). The bar shows each member's watch and alert state.
+#[gpui_kit::test]
+async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.silent.as_str()),
+        ];
+        let yaml = kubeconfig_yaml(&contexts)
+            .replace(
+                "context: {cluster: \"c1-kind-beta\", user: u}",
+                "context: {cluster: \"c1-kind-beta\", user: p}",
+            )
+            .replace(
+                "contexts:\n",
+                "- name: p\n  user:\n    exec:\n      apiVersion: \
+                 client.authentication.k8s.io/v1\n      command: /usr/bin/false\n      \
+                 interactiveMode: Never\ncontexts:\n",
+            );
+        std::fs::write(&path, yaml).unwrap();
+        vec![path]
+    })
+    .await;
+    open_both(cx, &t).await;
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let m = model.read(cx);
+        ["kind-alpha", "kind-beta"]
+            .iter()
+            .all(|c| m.keep_watching(c).is_some_and(|v| v.definition.is_some()))
+    })
+    .await;
+    t.wait_for_element(cx, "watch-cluster-set").await;
+    assert_eq!(
+        t.label(cx, "set-member-watch-kind-alpha").as_deref(),
+        Some("kind-alpha: not watched · alerts off")
+    );
+
+    t.dispatch(cx, "cluster_sets::WatchClusterSet", Value::Null)
+        .unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .keep_watching("kind-alpha")
+            .is_some_and(|v| v.saved)
+    })
+    .await;
+    let note = t.label(cx, "set-watch-note").unwrap();
+    assert!(
+        note.starts_with("Keep Watching turned on for kind-alpha."),
+        "{note}"
+    );
+    let skipped = format!(
+        "kind-beta skipped: {}.",
+        crate::ui::set_watch::NEEDS_OWN_CONSENT
+    );
+    assert!(note.contains(&skipped), "{note}");
+    let beta = t
+        .model
+        .read_with(cx, |m, _| m.keep_watching("kind-beta").cloned())
+        .unwrap();
+    assert!(!beta.saved && beta.session.is_none(), "{beta:?}");
+    assert_eq!(
+        beta.sign_in,
+        flint_core::keep_watching::BackgroundSignIn::Off,
+        "no consent was given"
+    );
+    // Alerts turn on once a cluster is kept watching.
+    t.wait_for_label(
+        cx,
+        "set-member-watch-kind-alpha",
+        "kind-alpha: watching · alerts on",
+    )
+    .await;
+}
+
 #[path = "workspace_set_row_menu_tests.rs"]
 mod row_menu_tests;

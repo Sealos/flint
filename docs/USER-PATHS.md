@@ -734,8 +734,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 ### UP-85 Compare a cluster set at a glance
 - **When** I open the dashboard of a cluster set.
 - **Then** each member has a card with its colour tag, problem counts and usage sparklines, the unhealthiest first,
-  under a totals strip. Clicking a count opens the combined list filtered to it.
-- Tests: unit (ordering, totals), ui, e2e.
+  under a totals strip. Clicking a count opens the combined list filtered to it. The set bar shows each member's
+  watch, background sign-in and alert state ("watching · alerts on"). Watch Set turns Keep Watching (UP-123) on for
+  every member it can, each with its own entry: a member whose sign-in runs a command without its own consent is
+  skipped and named, since watching a set gives no consent, and a set that would pass the 32-cluster cap turns
+  nothing on.
+- Tests: unit (ordering, totals, watch plan), ui, e2e.
 
 ### UP-86 One row per namespace across a cluster set
 Deferred until cluster sets are scheduled (#199).
