@@ -17,15 +17,16 @@ use gpui_kit::*;
 use super::registry::{
     self, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
-    DisconnectCluster, DrainNode, EditYaml, ForwardPort, HoldReplicas, LockCluster, MaximizeDock,
-    OpenClusterOverview, OpenClusterSetDashboard, OpenLogs, OpenNamespaceFilter,
-    OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler, ProtectNode, Refresh,
-    RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler, RetryConnection, SaveLogs,
-    SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject, SelectCluster,
-    SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces, ShowDrainReport,
-    ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml, ToggleClusterPicking,
-    ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation, UncordonNode,
-    UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    DisconnectCluster, DrainNode, EditYaml, FocusClusterFilter, ForwardPort, HoldReplicas,
+    LockCluster, MaximizeDock, OpenClusterOverview, OpenClusterSetDashboard, OpenLogs,
+    OpenNamespaceFilter, OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler,
+    ProtectNode, Refresh, RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler,
+    RetryConnection, SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject,
+    SelectCluster, SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces,
+    ShowDrainReport, ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml,
+    ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
+    UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -232,6 +233,7 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
         item(SelectPreviousCluster, enabled),
         item(SelectNextCluster, enabled),
         item(ActivateSelectedCluster, enabled),
+        item(FocusClusterFilter, enabled),
         MenuItem::separator(),
         item(ToggleClusterPicking, enabled),
         item(OpenPickedClusters, enabled),

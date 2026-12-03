@@ -182,7 +182,9 @@ actions!(
         /// Move the cluster sidebar's selection down.
         SelectNextCluster,
         /// Make the cluster selected in the sidebar the active one, and connect to it.
-        ActivateSelectedCluster
+        ActivateSelectedCluster,
+        /// Move focus to the sidebar's cluster filter.
+        FocusClusterFilter
     ]
 );
 actions!(
@@ -3195,6 +3197,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["down"], Some(SIDEBAR_KEYS)),
+        Spec::unit::<FocusClusterFilter>(
+            "Focus Cluster Filter",
+            "Move focus to the sidebar's cluster filter.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["secondary-shift-f"], Some(WORKSPACE)),
         Spec::unit::<ActivateSelectedCluster>(
             "Connect to Selected Cluster",
             "Make the cluster selected in the sidebar the active one, and connect to it.",

@@ -76,6 +76,8 @@ pub static ALIASES: &[Alias] = &[
     // The same letters in the panes that have their own arrows.
     alias("sidebar::SelectNextCluster", &["j"], SIDEBAR),
     alias("sidebar::SelectPreviousCluster", &["k"], SIDEBAR),
+    // Deeper than the list's `/`, so it wins while the sidebar has focus.
+    alias("sidebar::FocusClusterFilter", &["/"], SIDEBAR),
     alias("navigation::SelectNextKind", &["j"], NAVIGATION),
     alias("navigation::SelectPreviousKind", &["k"], NAVIGATION),
     alias("dashboard::FocusNextLink", &["j"], DASHBOARD),

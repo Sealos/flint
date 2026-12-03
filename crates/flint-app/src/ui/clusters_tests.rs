@@ -831,3 +831,33 @@ async fn sidebar_badge_follows_the_feed_while_a_cluster_is_open(cx: &mut TestApp
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn the_cluster_filter_has_a_shortcut_and_a_tab_stop(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let in_filter = |cx: &mut TestAppContext| {
+        let ws = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            let filter = ws.read(cx).cluster_filter_focus_for_test(cx);
+            let sidebar = ws.read(cx).sidebar_focus_for_test();
+            (filter.is_focused(window), sidebar.is_focused(window))
+        })
+        .unwrap()
+    };
+    t.dispatch(cx, "sidebar::FocusClusterFilter", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (true, false));
+    // Back to the rows, then Tab: the filter is the next stop after them.
+    cx.update_window(t.window, |_, window, cx| {
+        let rows = t.workspace.read(cx).sidebar_focus_for_test();
+        window.focus(&rows, cx);
+    })
+    .unwrap();
+    t.dispatch(cx, "workspace::FocusNextPane", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (true, false));
+    t.dispatch(cx, "workspace::FocusPreviousPane", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (false, true));
+}

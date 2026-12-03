@@ -1606,6 +1606,11 @@ impl Workspace {
     }
 
     #[cfg(test)]
+    pub(in crate::ui) fn cluster_filter_focus_for_test(&self, cx: &App) -> FocusHandle {
+        self.cluster_filter.read(cx).focus_handle(cx)
+    }
+
+    #[cfg(test)]
     pub(in crate::ui) fn sidebar_focus_for_test(&self) -> FocusHandle {
         self.sidebar_focus.clone()
     }
@@ -2469,8 +2474,9 @@ impl Workspace {
                     div()
                         .id(SharedString::from(format!("cluster-pin-{name}")))
                         .aria_label("Pinned")
-                        .text_xs()
-                        .child("📌")
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(FlintIcon::Pin).size_3())
                         .test_support(),
                 )
             })

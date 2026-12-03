@@ -195,6 +195,7 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Sidebar,
+    ClusterFilter,
     Navigation,
     Overview,
     List,
@@ -209,6 +210,16 @@ impl Workspace {
         bind.bind::<SelectPreviousCluster>(|this, _, _, cx| this.move_sidebar_cursor(-1, cx))
             .bind::<SelectNextCluster>(|this, _, _, cx| this.move_sidebar_cursor(1, cx))
             .bind::<ActivateSelectedCluster>(Self::activate_sidebar_cursor)
+    }
+
+    /// Moves focus into the sidebar's cluster filter, from anywhere.
+    pub(super) fn focus_cluster_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panes.clusters_collapsed || self.sets.picking() {
+            return;
+        }
+        let focus = self.cluster_filter.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
     }
 
     pub(super) fn sidebar_rows<'a>(
@@ -280,6 +291,13 @@ impl Workspace {
     /// The panes shown now, in Tab order, with their focus.
     fn panes(&self, cx: &App) -> Vec<(Pane, FocusHandle)> {
         let mut panes = vec![(Pane::Sidebar, self.sidebar_focus.clone())];
+        // The filter is a stop of its own, right after the rows it narrows.
+        if !self.panes.clusters_collapsed && !self.sets.picking() {
+            panes.push((
+                Pane::ClusterFilter,
+                self.cluster_filter.read(cx).focus_handle(cx),
+            ));
+        }
         if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
         }
@@ -310,7 +328,8 @@ impl Workspace {
         let panes = self.panes(cx);
         let at = panes
             .iter()
-            .position(|(_, focus)| focus.contains_focused(window, cx));
+            // The last one that holds focus: the filter sits inside the sidebar.
+            .rposition(|(_, focus)| focus.contains_focused(window, cx));
         let next = match at {
             Some(at) => (at as isize + step).rem_euclid(panes.len() as isize) as usize,
             None if step > 0 => 0,

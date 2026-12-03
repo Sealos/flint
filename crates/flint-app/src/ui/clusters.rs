@@ -68,8 +68,17 @@ pub struct ClustersModel {
     /// The cluster the person last picked, as it was when picked: asked for again, pinned, when an
     /// older request's late answer moved the selection away from it.
     pub(in crate::ui) picked: Option<PickedCluster>,
+    /// Each cluster's problem counts, kept with the snapshot they were counted from: the feed
+    /// publishes a new snapshot when it changes, so a redraw of the same one reads these.
+    problem_counts: std::cell::RefCell<HashMap<ClusterId, CountedProblems>>,
     _events: Task<()>,
 }
+
+/// A cluster's problem counts with the snapshot they were counted from.
+type CountedProblems = (
+    Arc<flint_core::telemetry::TelemetrySnapshot>,
+    Option<ProblemBadge>,
+);
 
 /// A cluster the person picked, with the slot and identity they picked.
 #[derive(Debug, Clone)]
@@ -119,6 +128,7 @@ impl ClustersModel {
             startup_cluster,
             navigation_epoch: 0,
             picked: None,
+            problem_counts: Default::default(),
             _events: task,
         }
     }
@@ -504,7 +514,18 @@ impl ClustersModel {
             .core
             .telemetry(&cluster.info.name)
             .filter(|feed| feed.generation == cluster.generation)?;
-        sidebar_problem_counts(&feed.snapshot)
+        let mut cache = self.problem_counts.borrow_mut();
+        if let Some((seen, counts)) = cache.get(&cluster.info.name)
+            && Arc::ptr_eq(seen, &feed.snapshot)
+        {
+            return *counts;
+        }
+        let counts = sidebar_problem_counts(&feed.snapshot);
+        cache.insert(
+            cluster.info.name.clone(),
+            (Arc::clone(&feed.snapshot), counts),
+        );
+        counts
     }
 
     /// Sets the name shown for `cluster` (`None` removes it). Written to `settings.toml`; the
