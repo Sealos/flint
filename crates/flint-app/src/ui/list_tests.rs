@@ -1906,7 +1906,7 @@ async fn keys_drive_the_list_in_the_main_window(cx: &mut TestAppContext) {
     let filter_focused = cx
         .update_window(t.window, |_, window, cx| {
             window.render_frame(cx);
-            window.find("input-state").focused()
+            window.within("list-filter").find("input-state").focused()
         })
         .unwrap();
     assert_eq!(filter_focused, Some(true));
@@ -1954,7 +1954,7 @@ async fn down_from_the_filter_selects_the_first_row(cx: &mut TestAppContext) {
     let filter_focused = cx
         .update_window(t.window, |_, window, cx| {
             window.render_frame(cx);
-            window.find("input-state").focused()
+            window.within("list-filter").find("input-state").focused()
         })
         .unwrap();
     assert_ne!(filter_focused, Some(true), "focus left the filter");
