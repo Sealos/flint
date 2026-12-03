@@ -4,9 +4,10 @@
 //! a merge patch of `spec.suspend` alone, bound to the uid and to the version read just before.
 //!
 //! A run whose time passes while the CronJob is suspended counts as missed. Once resumed,
-//! Kubernetes starts a Job at once for the latest missed run, unless the CronJob's
-//! `startingDeadlineSeconds` says that run is too late by then: the review reads that deadline so
-//! the confirmation can say so.
+//! Kubernetes may start a Job at once for the latest missed run, unless the CronJob's
+//! `startingDeadlineSeconds` says that run is too late by then, and as its `concurrencyPolicy`
+//! allows: the review reads that deadline so the confirmation can say so, and binds the write to
+//! it, so a deadline changed since is a conflict.
 
 use serde_json::{Value, json};
 
@@ -101,9 +102,15 @@ pub fn active_jobs(object: &Value) -> usize {
 }
 
 /// What a review of a change to `live` binds it to, exactly as read: the raw `spec.suspend` (an
-/// absent field and `false` are told apart), so a change made elsewhere since is a conflict.
+/// absent field and `false` are told apart), so a change made elsewhere since is a conflict, and
+/// the raw `spec.startingDeadlineSeconds`, which the confirmation's promise about a missed run is
+/// read from: another deadline by the run, or none, is a conflict too.
 pub(crate) fn binding(live: &Value) -> Value {
-    json!({"suspend": raw(live).cloned().unwrap_or(Value::Null)})
+    let field = |pointer| live.pointer(pointer).cloned().unwrap_or(Value::Null);
+    json!({
+        "suspend": field("/spec/suspend"),
+        "startingDeadlineSeconds": field("/spec/startingDeadlineSeconds"),
+    })
 }
 
 /// The JSON Merge Patch of `change`, bound to the CronJob's `uid`: `spec.suspend` alone.
@@ -170,11 +177,35 @@ mod tests {
             patch("u", SuspendChange::Resume),
             json!({"metadata": {"uid": "u"}, "spec": {"suspend": false}})
         );
-        assert_eq!(binding(&cron_job(json!({}))), json!({"suspend": null}));
+        assert_eq!(
+            binding(&cron_job(json!({}))),
+            json!({"suspend": null, "startingDeadlineSeconds": null})
+        );
         assert_ne!(
             binding(&cron_job(json!({}))),
             binding(&cron_job(json!({"suspend": false})))
         );
+    }
+
+    // covers UP-160: the binding keeps the raw starting deadline the review read, so a deadline
+    // changed, added or removed since is a conflict, whatever `spec.suspend` says.
+    #[test]
+    fn the_binding_holds_the_starting_deadline() {
+        let with = |deadline: Value| {
+            let mut spec = json!({"suspend": true});
+            if !deadline.is_null() {
+                spec["startingDeadlineSeconds"] = deadline;
+            }
+            binding(&cron_job(spec))
+        };
+        assert_eq!(
+            with(json!(120)),
+            json!({"suspend": true, "startingDeadlineSeconds": 120})
+        );
+        assert_ne!(with(json!(120)), with(json!(300)));
+        assert_ne!(with(json!(120)), with(Value::Null));
+        assert_ne!(with(Value::Null), with(json!(120)));
+        assert_eq!(with(json!(120)), with(json!(120)));
     }
 
     // covers UP-160: the cluster kept a change only when the stored CronJob reads as it asked.

@@ -1203,14 +1203,16 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** a confirmation names the cluster, server, namespace and CronJob, after any GitOps warning, and says what the
   change does, read from the live CronJob at review. Suspend: Kubernetes starts no new Job on its schedule until it is
   resumed, and the Jobs it reports running now (counted) keep running. Resume: Kubernetes starts Jobs on its schedule
-  again, and a run missed while suspended starts at once, or, with a `startingDeadlineSeconds`, only if it was due
-  within that many seconds. Each sets `spec.suspend` (`true` or `false`) and nothing else. The server dry-runs the
-  change at review, so RBAC or a webhook refusing it shows before the confirmation. The write is one merge patch bound
-  to the CronJob's uid and to the version read just before it: a `spec.suspend` other than the reviewed one (an
-  absent field and `false` are told apart), or any change between that read and the write, is a conflict that opens a
-  new review, and nothing is overwritten or retried. A cluster that does not keep the value sent shows a warning, not
-  "Suspended". Enter confirms neither: both can be undone with the other. A protected cluster, a kubeconfig that
-  can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+  again, and Kubernetes may start a Job at once for the latest run missed while suspended, with a
+  `startingDeadlineSeconds` only if it was due within that many seconds, and as its `concurrencyPolicy` allows
+  (`Forbid` skips it while a Job of it runs). Each sets `spec.suspend` (`true` or `false`) and nothing else. The
+  server dry-runs the change at review, so RBAC or a webhook refusing it shows before the confirmation. The write is
+  one merge patch bound to the CronJob's uid and to the version read just before it: a `spec.suspend` other than the
+  reviewed one (an absent field and `false` are told apart), a `startingDeadlineSeconds` other than the reviewed one
+  (changed, added or removed), or any change between that read and the write, is a conflict that opens a new review,
+  and nothing is overwritten or retried. A cluster that does not keep the value sent shows a warning, not
+  "Suspended". Enter confirms neither: Enter cancels both, and only the button confirms. A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
 - **Offered.** Only once the CronJob has loaded: Suspend when `spec.suspend` is absent or `false`, Resume Schedule when
   it is `true`, neither when it holds anything else.
 - The actions are for one CronJob on one cluster: none runs across a cluster set.

@@ -282,3 +282,61 @@ async fn a_failed_patch_is_sent_once() {
     assert!(!sent[0].0, "the one PATCH is the write");
     assert_eq!(suspend_field(&server), Value::Null);
 }
+
+// covers UP-160: a Resume is bound to the `startingDeadlineSeconds` its review read, which its
+// confirmation's promise about a missed run comes from. A deadline changed or removed elsewhere
+// since the review is a conflict before any PATCH, and the CronJob stays suspended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_deadline_changed_since_the_review_is_a_conflict() {
+    for deadline in [json!(300), Value::Null] {
+        let server = server_with(json!(true)).await;
+        let core = Core::start_with(&server, None, Settings::default()).await;
+        let review = review(&core, &server, SuspendChange::Resume).await;
+        let mut changed = live(&server);
+        changed["metadata"]["resourceVersion"] = json!("900");
+        let spec = changed["spec"].as_object_mut().unwrap();
+        match &deadline {
+            Value::Null => spec.remove("startingDeadlineSeconds"),
+            value => spec.insert("startingDeadlineSeconds".to_owned(), value.clone()),
+        };
+        server.set_object(&cron_jobs(), changed);
+        let before = server.writes().len();
+        let result = core.handle.run_write(review.into_intent()).await;
+        assert_eq!(result.unwrap_err(), WriteError::Conflict, "{deadline}");
+        assert!(patches(&server, before).is_empty(), "{deadline}: no PATCH");
+        assert_eq!(suspend_field(&server), json!(true), "{deadline}");
+    }
+}
+
+// covers UP-160: a cluster that answers the Suspend PATCH without keeping `spec.suspend: true`
+// (a mutating webhook resetting it) is told as altered, not as suspended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_the_cluster_did_not_keep_is_an_altered_outcome() {
+    let server = server_with(Value::Null).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server, SuspendChange::Suspend).await;
+    let mut answer = live(&server);
+    answer["metadata"]["resourceVersion"] = json!("901");
+    answer["spec"]["suspend"] = json!(false);
+    server.inject(
+        Fault::body(&answer.to_string())
+            .on(&cron_jobs())
+            .verb(Verb::Other)
+            .times(1),
+    );
+    let before = server.writes().len();
+    let outcome = core.handle.run_write(review.into_intent()).await.unwrap();
+    assert!(
+        matches!(&outcome.stored, Stored::Altered(why) if why.contains("spec.suspend")),
+        "{:?}",
+        outcome.stored
+    );
+    let sent = server.writes()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "one PATCH, never retried");
+    assert!(!sent[0].is_dry_run());
+    assert_eq!(
+        suspend_field(&server),
+        Value::Null,
+        "the answer stored nothing"
+    );
+}

@@ -238,8 +238,8 @@ pub enum ResourceChange {
         /// reads from by the run is a conflict.
         store: Option<crate::external_secrets::StoreKey>,
     },
-    /// Set a CronJob's `spec.suspend`, from the raw value the review read: another one by then
-    /// is a conflict. What the confirmation says, read from the same object: its
+    /// Set a CronJob's `spec.suspend`, from the raw value the review read: another one by then,
+    /// or another `startingDeadlineSeconds`, is a conflict. What the confirmation says, read from the same object: its
     /// `startingDeadlineSeconds`, which says whether a run missed while suspended starts once
     /// resumed, and how many Jobs it reported running, which a suspension leaves running.
     Suspend {

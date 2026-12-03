@@ -67,7 +67,7 @@ pub(in crate::ui) const COMPLETED_PODS: &str =
     "Completed and failed pods are removed whatever these options say.";
 
 /// How a resource action is worded. Delete, Drain, a scale to 0 and a hold at 0 cannot be got
-/// back: Enter cancels them.
+/// back: Enter cancels them. Enter cancels a CronJob's Suspend and Resume too.
 fn change_wording(change: &ResourceChange) -> Wording {
     let (title, ok, deliberate) = match change {
         ResourceChange::Delete => ("Delete", "Delete", true),
@@ -88,9 +88,11 @@ fn change_wording(change: &ResourceChange) -> Wording {
             ProtectChange::Unprotect => ("Allow disruption of", "Allow Disruption", false),
         },
         ResourceChange::RefreshExternalSecret { .. } => ("Refresh", "Refresh", false),
+        // A CronJob's suspension stops or starts Jobs on a schedule, and a resume may start a
+        // missed run at once: Enter cancels both, as a conservative default.
         ResourceChange::Suspend { change, .. } => match change {
-            SuspendChange::Suspend => ("Suspend", "Suspend", false),
-            SuspendChange::Resume => ("Resume", "Resume", false),
+            SuspendChange::Suspend => ("Suspend", "Suspend", true),
+            SuspendChange::Resume => ("Resume", "Resume", true),
         },
         _ => return CAREFUL,
     };
@@ -177,8 +179,8 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
 }
 
 /// What suspending or resuming a CronJob does, as its live object said at review: the Jobs it
-/// reported running for a suspension, and for a resume whether a run missed while suspended
-/// starts at once, by its `startingDeadlineSeconds`.
+/// reported running for a suspension, and for a resume whether a run missed while suspended may
+/// start at once, by its `startingDeadlineSeconds` and subject to its `concurrencyPolicy`.
 fn suspend_lines(
     change: SuspendChange,
     starting_deadline: Option<i64>,
@@ -197,14 +199,18 @@ fn suspend_lines(
         SuspendChange::Resume => vec![
             "Kubernetes starts Jobs on its schedule again.".to_owned(),
             match starting_deadline {
-                None => "If a run was missed while it was suspended, Kubernetes starts a Job for \
-                         the latest one at once."
+                None => "If a run was missed while it was suspended, Kubernetes may start a Job \
+                         for the latest one at once."
                     .to_owned(),
                 Some(seconds) => format!(
-                    "A run missed while it was suspended starts at once only if it was due in \
-                     the last {seconds} s (its startingDeadlineSeconds)."
+                    "If a run was missed while it was suspended, Kubernetes may start a Job for \
+                     the latest one at once, only if it was due in the last {seconds} s (its \
+                     startingDeadlineSeconds)."
                 ),
             },
+            "Its concurrencyPolicy still applies: Forbid skips that run while a Job of it runs, \
+             Replace stops the running Job."
+                .to_owned(),
             "Sets spec.suspend: false. Nothing else changes.".to_owned(),
         ],
     }
@@ -1347,7 +1353,7 @@ mod tests {
 
     // covers UP-160: a CronJob's Suspend and Resume say what they do from what the review read:
     // the Jobs running now keep running, and whether a run missed while suspended starts at once.
-    // Neither takes the button, and a value the cluster did not keep is not called suspended.
+    // Enter cancels both, and a value the cluster did not keep is not called suspended.
     #[test]
     fn a_cron_jobs_suspension_is_worded_with_what_it_does() {
         use flint_core::cronjob_suspend::SuspendChange;
@@ -1366,9 +1372,10 @@ mod tests {
             (&resume, "Resume", "Resume web on prod?"),
         ] {
             let wording = change_wording(change);
-            assert_eq!((wording.ok, wording.deliberate), (ok, false));
+            assert_eq!((wording.ok, wording.deliberate), (ok, true));
             let text = dialog_text_saying(&target(), wording, &[], &change_lines(change), "prod");
             assert_eq!(text.title, title);
+            assert!(text.default_cancel, "{ok}: Enter cancels");
         }
         assert_eq!(
             change_lines(&suspend),
@@ -1383,14 +1390,23 @@ mod tests {
             "No Job it started is running now."
         );
         assert!(
-            change_lines(&resume)[1].contains("starts a Job for the latest one at once"),
+            change_lines(&resume)[1].contains("may start a Job for the latest one at once"),
             "{:?}",
             change_lines(&resume)
         );
         assert_eq!(
             change_lines(&change(SuspendChange::Resume, Some(300), 0))[1],
-            "A run missed while it was suspended starts at once only if it was due in the last \
-             300 s (its startingDeadlineSeconds)."
+            "If a run was missed while it was suspended, Kubernetes may start a Job for the \
+             latest one at once, only if it was due in the last 300 s (its \
+             startingDeadlineSeconds)."
+        );
+        assert_eq!(
+            change_lines(&resume)[2..],
+            [
+                "Its concurrencyPolicy still applies: Forbid skips that run while a Job of it \
+                 runs, Replace stops the running Job.",
+                "Sets spec.suspend: false. Nothing else changes.",
+            ]
         );
         let name = "default/nightly on prod";
         assert_eq!(
