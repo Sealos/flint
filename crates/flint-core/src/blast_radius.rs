@@ -6,8 +6,10 @@
 //! These reads are only reads, and only for the confirmation to say: nothing here decides or
 //! allows anything, and the write's own re-read and the gate are unchanged. Every request still
 //! asks the review's gate for its client, so a review whose connection moved stops here as it
-//! would anywhere else. A read that fails, is refused or takes too long is kept as a [`Gap`]: it
-//! never reads as "nothing affected". All of them together take at most [`BUDGET`].
+//! would anywhere else; no client is kept. A read that fails, is refused by RBAC or takes too
+//! long is kept as a [`Gap`]: it never reads as "nothing affected", and never fails the review.
+//! All of them together, asking the gate included, take at most [`BUDGET`]. Only
+//! `CoreHandle::review_write_with_blast` makes them; fleet reviews do not.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -34,7 +36,9 @@ use crate::autoscaler_hold::{self, HoldState};
 use crate::cluster::ClusterError;
 use crate::read::{KindId, KindInfo};
 use crate::write::{ResourceChange, WriteError, WriteTarget};
-use crate::write_actions::{self, ActionGate, BlockedReason, DrainOptions, PodName, PodPlan};
+use crate::write_actions::{
+    self, ActionError, ActionGate, BlockedReason, DrainOptions, PodName, PodPlan,
+};
 
 /// How long all the reads of one review may take together: past it, what is left unread is a
 /// [`Gap::TimedOut`], and the confirmation opens.
@@ -45,6 +49,8 @@ const PAGE: u32 = 500;
 const MAX_PAGES: usize = 4;
 /// How many objects a count names.
 pub const NAMED: usize = 5;
+/// The `kind` of a metadata-only list's answer.
+const METADATA_LIST: &str = "PartialObjectMetadataList";
 
 /// Why something was not read: said as it is, never as nothing found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +127,9 @@ pub enum Volume {
     /// Bound to `name`, whose reclaim policy is `policy` (`Delete`, `Retain`, `Recycle`, or
     /// whatever the volume says).
     Bound { name: String, policy: String },
+    /// The claim names `name`, but that volume's `claimRef` is not this claim (another claim, or
+    /// none): deleting the claim does not set off its reclaim policy.
+    NotBoundToIt { name: String },
 }
 
 /// Which kind of autoscaler sets a workload's replicas.
@@ -142,7 +151,8 @@ pub struct Autoscaler {
 /// What a drain does with the node's pods, as listed for the review.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainPods {
-    pub evicted: usize,
+    /// Pods the drain asks to evict: how many of them go is the budgets' to say ([`Budgets`]).
+    pub attempted: usize,
     /// Left on the node: no controller, and Force is off.
     pub unmanaged: usize,
     /// Left on the node: `emptyDir` data, and Delete emptyDir data is off.
@@ -151,16 +161,61 @@ pub struct DrainPods {
     pub skipped: usize,
 }
 
+/// What a PodDisruptionBudget allows now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allowance {
+    /// This many disruptions.
+    Allows(u32),
+    /// Its status is older than its spec (`observedGeneration` behind `generation`): Kubernetes
+    /// refuses every eviction it covers until it is processed.
+    Processing,
+}
+
 /// A PodDisruptionBudget that does not allow evicting every pod it covers that the drain would
-/// evict: some of them stay on the node.
+/// try to evict, counting only pods whose eviction uses its allowance: some of them stay on the
+/// node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
     pub namespace: String,
     pub name: String,
-    /// Disruptions it allows now.
-    pub allowed: u32,
-    /// The pods it covers that the drain would evict, by `namespace/name`.
+    pub allowance: Allowance,
+    /// The pods it covers whose eviction uses its allowance, by `namespace/name`.
     pub pods: Vec<String>,
+}
+
+impl Budget {
+    /// How many of its pods its allowance keeps on the node.
+    pub fn kept(&self) -> usize {
+        match self.allowance {
+            Allowance::Allows(allowed) => self.pods.len().saturating_sub(allowed as usize),
+            Allowance::Processing => self.pods.len(),
+        }
+    }
+}
+
+/// A pod more than one PodDisruptionBudget covers: Kubernetes refuses to evict it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlap {
+    /// `namespace/name`.
+    pub pod: String,
+    /// The budgets' names, in the pod's namespace.
+    pub budgets: Vec<String>,
+}
+
+/// What the PodDisruptionBudgets do to a drain's evictions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Budgets {
+    /// The budgets that keep some of their pods on the node.
+    pub blocking: Vec<Budget>,
+    /// Pods whose eviction is refused because more than one budget covers them.
+    pub overlapping: Vec<Overlap>,
+}
+
+impl Budgets {
+    /// How many of the attempted evictions the budgets are expected to refuse.
+    pub fn kept(&self) -> usize {
+        self.blocking.iter().map(Budget::kept).sum::<usize>() + self.overlapping.len()
+    }
 }
 
 /// One kind a Namespace holds, as counted.
@@ -187,16 +242,17 @@ pub enum BlastRadius {
     },
     /// Deleting a PersistentVolumeClaim, and what that does to its volume.
     Claim(Reading<Volume>),
-    /// A scale, and the autoscalers that will set the count back. `scaled_objects` is `None`
-    /// where the cluster serves no KEDA ScaledObjects.
+    /// A scale to `to` replicas, and the autoscalers that may set another count.
+    /// `scaled_objects` is `None` where the cluster serves no KEDA ScaledObjects.
     Scale {
+        to: u32,
         autoscalers: Reading<Vec<Autoscaler>>,
         scaled_objects: Option<Reading<Vec<Autoscaler>>>,
     },
     /// A drain: its pods, and the budgets that keep some of them on the node.
     Drain {
         pods: Reading<DrainPods>,
-        budgets: Reading<Vec<Budget>>,
+        budgets: Reading<Budgets>,
     },
 }
 
@@ -260,7 +316,9 @@ pub(crate) async fn read(
         ResourceChange::Delete if id == KindId::new("", "persistentvolumeclaims") => {
             BlastRadius::Claim(claim(gate, &clock, live).await?)
         }
-        ResourceChange::Scale { .. } => scale(gate, &clock, kind, target, scaled_objects).await?,
+        ResourceChange::Scale { to, .. } => {
+            scale(gate, &clock, kind, target, *to, scaled_objects).await?
+        }
         ResourceChange::Drain {
             delete_emptydir_data,
             force,
@@ -276,13 +334,46 @@ pub(crate) async fn read(
     })
 }
 
-/// A page of a list: only what is read of it is kept.
+/// A page of a list: only what is read of it is kept. `items` is `None` when the answer has no
+/// `items` at all, which is not an empty list; a `null` one is, as the API server writes it.
 #[derive(Deserialize)]
+#[serde(bound = "T: Deserialize<'de>")]
 struct Page<T> {
     #[serde(default)]
     metadata: ListMeta,
-    #[serde(default = "Vec::new")]
-    items: Vec<T>,
+    #[serde(default, deserialize_with = "present")]
+    items: Option<Vec<T>>,
+}
+
+/// `Some` whenever the field is there, `null` included.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(
+        Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
+/// The `kind` of an answer, and nothing else of it.
+#[derive(Deserialize)]
+struct Head {
+    #[serde(default)]
+    kind: String,
+}
+
+/// What a list asks the API server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Whole objects.
+    Full,
+    /// Metadata only; whole objects from a server that ignores the ask are read for their
+    /// names alone.
+    Metadata,
+    /// Metadata only, and never anything more: a server that sends whole objects (a Secret's
+    /// data) is a [`Gap`], and what it sent is not parsed.
+    MetadataOnly,
 }
 
 #[derive(Deserialize, Default)]
@@ -314,36 +405,66 @@ impl Named {
     }
 }
 
-/// Sends `request` through a client the gate gives now, and parses the answer within the time
-/// left. The answer is fetched as text and dropped once parsed, and a parse error is not kept:
-/// it can quote the answer.
+/// What the gate's refusal to give a client means here: a refusal (the connection moved, the
+/// credential changed, the cluster is protected) ends the review as anywhere else; anything else
+/// only leaves this read undone.
+fn refused_or_gap(error: ActionError) -> Result<Gap, WriteError> {
+    match error {
+        refusal @ (ActionError::Refused(_)
+        | ActionError::ConnectionChanged
+        | ActionError::KubeconfigUnreadable
+        | ActionError::Credential(_)) => Err(refusal.into()),
+        ActionError::Failed(text) => Ok(Gap::failed(&text)),
+        _ => Ok(Gap::failed("Flint could not make the request")),
+    }
+}
+
+/// Sends `request` through a client the gate gives now, all within the time left of the
+/// review's one deadline: asking the gate (which can present a credential and confirm who it
+/// is) counts against it as the request does, and nothing is kept past it.
+async fn fetch_text(
+    gate: &mut impl ActionGate,
+    clock: &Clock,
+    request: http::Request<Vec<u8>>,
+) -> Result<Reading<String>, WriteError> {
+    if clock.left().is_none() {
+        return Ok(Err(Gap::TimedOut));
+    }
+    let sent = async {
+        let client = gate.client().await?;
+        Ok::<_, ActionError>(client.request_text(request).await)
+    };
+    Ok(match tokio::time::timeout_at(clock.until, sent).await {
+        Err(_) => Err(Gap::TimedOut),
+        Ok(Err(refused)) => Err(refused_or_gap(refused)?),
+        Ok(Ok(Err(error))) => Err(Gap::of(&error)),
+        Ok(Ok(Ok(text))) => Ok(text),
+    })
+}
+
+/// [`fetch_text`], parsed. The answer is dropped once parsed, and a parse error is not kept: it
+/// can quote the answer.
 async fn fetch<T: DeserializeOwned>(
     gate: &mut impl ActionGate,
     clock: &Clock,
     request: http::Request<Vec<u8>>,
 ) -> Result<Reading<T>, WriteError> {
-    let Some(left) = clock.left() else {
-        return Ok(Err(Gap::TimedOut));
-    };
-    let client = gate.client().await?;
-    let text = match tokio::time::timeout(left, client.request_text(request)).await {
-        Err(_) => return Ok(Err(Gap::TimedOut)),
-        Ok(Err(error)) => return Ok(Err(Gap::of(&error))),
-        Ok(Ok(text)) => text,
-    };
-    let parsed = serde_json::from_str(&text);
-    drop(text);
-    Ok(parsed.map_err(|_| unreadable()))
+    Ok(fetch_text(gate, clock, request)
+        .await?
+        .and_then(|text| parse(&text)))
+}
+
+fn parse<T: DeserializeOwned>(text: &str) -> Reading<T> {
+    serde_json::from_str(text).map_err(|_| unreadable())
 }
 
 /// Every item of a list at `url`, up to [`MAX_PAGES`] pages: `true` when that was all of it.
-/// `metadata` asks for metadata only.
 async fn list<T: DeserializeOwned>(
     gate: &mut impl ActionGate,
     clock: &Clock,
     url: &str,
     params: ListParams,
-    metadata: bool,
+    shape: Shape,
 ) -> Result<Reading<(Vec<T>, bool)>, WriteError> {
     let mut items = Vec::new();
     let mut token: Option<String> = None;
@@ -353,20 +474,35 @@ async fn list<T: DeserializeOwned>(
             params = params.continue_token(token);
         }
         let request = kube::core::Request::new(url);
-        let request = if metadata {
-            request.list_metadata(&params)
-        } else {
-            request.list(&params)
+        let request = match shape {
+            Shape::Full => request.list(&params),
+            Shape::Metadata | Shape::MetadataOnly => request.list_metadata(&params),
         };
         let request = match request {
             Ok(request) => request,
             Err(error) => return Ok(Err(Gap::failed(&error.to_string()))),
         };
-        let page: Page<T> = match fetch(gate, clock, request).await? {
+        let text = match fetch_text(gate, clock, request).await? {
+            Ok(text) => text,
+            Err(gap) => return Ok(Err(gap)),
+        };
+        if shape == Shape::MetadataOnly
+            && !parse::<Head>(&text).is_ok_and(|head| head.kind == METADATA_LIST)
+        {
+            drop(text);
+            return Ok(Err(Gap::failed(
+                "the API server would only send them with their data",
+            )));
+        }
+        let page: Page<T> = match parse(&text) {
             Ok(page) => page,
             Err(gap) => return Ok(Err(gap)),
         };
-        items.extend(page.items);
+        drop(text);
+        let Some(page_items) = page.items else {
+            return Ok(Err(Gap::failed("the API server's answer held no list")));
+        };
+        items.extend(page_items);
         token = page.metadata.continue_.filter(|t| !t.is_empty());
         if token.is_none() {
             return Ok(Ok((items, true)));
@@ -386,7 +522,13 @@ async fn found(
         return Ok(Err(Gap::failed(&error.to_string())));
     }
     let url = DynamicObject::url_path(resource, namespace);
-    let listed = list::<Named>(gate, clock, &url, ListParams::default(), true).await?;
+    // A Secret's data is never read to count it.
+    let shape = if resource.group.is_empty() && resource.plural == "secrets" {
+        Shape::MetadataOnly
+    } else {
+        Shape::Metadata
+    };
+    let listed = list::<Named>(gate, clock, &url, ListParams::default(), shape).await?;
     Ok(listed.map(|(items, all)| Found {
         count: Count {
             n: items.len(),
@@ -482,6 +624,9 @@ async fn claim(
     };
     Ok(
         match fetch::<PersistentVolume>(gate, clock, request).await? {
+            Ok(volume) if !claimed_by(&volume, live) => Ok(Volume::NotBoundToIt {
+                name: name.to_owned(),
+            }),
             Ok(volume) => Ok(Volume::Bound {
                 name: name.to_owned(),
                 // Kubernetes defaults it to Retain for a volume made by hand.
@@ -498,15 +643,47 @@ async fn claim(
     )
 }
 
+/// Whether `volume`'s `claimRef` is the claim `live`, by namespace, name and uid: only then is
+/// its reclaim policy what deleting the claim sets off.
+fn claimed_by(volume: &PersistentVolume, live: &Value) -> bool {
+    let Some(claim) = volume
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.claim_ref.as_ref())
+    else {
+        return false;
+    };
+    let text = |pointer: &str| {
+        live.pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let (Some(namespace), Some(name), Some(uid)) = (
+        text("/metadata/namespace"),
+        text("/metadata/name"),
+        text("/metadata/uid"),
+    ) else {
+        return false;
+    };
+    claim.namespace.as_deref() == Some(namespace)
+        && claim.name.as_deref() == Some(name)
+        && claim.uid.as_deref() == Some(uid)
+}
+
 /// The group of an `apiVersion` (`apps/v1` is `apps`, `v1` the core group).
 fn group_of(api_version: &str) -> &str {
     api_version.split_once('/').map_or("", |(group, _)| group)
 }
 
 /// Whether `reference` (a `scaleTargetRef`) names `kind`'s object `name`. A KEDA reference
-/// without a kind or `apiVersion` means a Deployment, as KEDA reads it.
+/// without a kind or `apiVersion`, or with an empty one, means a Deployment, as KEDA reads it.
 fn targets(reference: &Value, kind: &KindInfo, name: &str, keda: bool) -> bool {
-    let text = |key: &str| reference.get(key).and_then(Value::as_str);
+    let text = |key: &str| {
+        reference
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
     let default = |value: Option<&'static str>| if keda { value } else { None };
     let (Some(ref_name), Some(ref_kind), Some(api_version)) = (
         text("name"),
@@ -532,7 +709,7 @@ async fn autoscalers(
         return Ok(Err(Gap::failed(&error.to_string())));
     }
     let url = DynamicObject::url_path(resource, namespace);
-    let listed = list::<Value>(gate, clock, &url, ListParams::default(), false).await?;
+    let listed = list::<Value>(gate, clock, &url, ListParams::default(), Shape::Full).await?;
     let keda = of == AutoscalerKind::ScaledObject;
     let id = KindId::new(&resource.group, &resource.plural);
     Ok(listed.and_then(|(items, all)| {
@@ -562,6 +739,7 @@ async fn scale(
     clock: &Clock,
     kind: &KindInfo,
     target: &WriteTarget,
+    to: u32,
     scaled_objects: Option<&KindInfo>,
 ) -> Result<BlastRadius, WriteError> {
     let hpa = ApiResource::erase::<HorizontalPodAutoscaler>(&());
@@ -595,6 +773,7 @@ async fn scale(
         hpas.retain(|hpa| hpa.state != HoldState::ScaledByKeda);
     }
     Ok(BlastRadius::Scale {
+        to,
         autoscalers: found,
         scaled_objects,
     })
@@ -613,7 +792,7 @@ async fn drain(
 ) -> Result<BlastRadius, WriteError> {
     let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
     let url = Pod::url_path(&(), None);
-    let listed = list::<Pod>(gate, clock, &url, params, false).await?;
+    let listed = list::<Pod>(gate, clock, &url, params, Shape::Full).await?;
     let pods = match listed {
         Ok((pods, true)) => pods,
         Ok((_, false)) => {
@@ -631,26 +810,32 @@ async fn drain(
         }
     };
     let mut counted = DrainPods::default();
-    let mut evicted = Vec::new();
+    let mut attempted = Vec::new();
     for pod in &pods {
         match write_actions::plan(pod, options) {
             PodPlan::Evict => {
-                counted.evicted += 1;
-                evicted.push(pod);
+                counted.attempted += 1;
+                attempted.push(pod);
             }
             PodPlan::Skip => counted.skipped += 1,
             PodPlan::Block(BlockedReason::Unmanaged) => counted.unmanaged += 1,
             PodPlan::Block(_) => counted.local_storage += 1,
         }
     }
-    let budgets = if evicted.is_empty() {
-        Ok(Vec::new())
+    // Only an eviction a budget is checked for can be refused by one.
+    let checked: Vec<&Pod> = attempted
+        .into_iter()
+        .filter(|pod| !ignores_budgets(pod))
+        .collect();
+    let budgets = if checked.is_empty() {
+        Ok(Budgets::default())
     } else {
         let url = PodDisruptionBudget::url_path(&(), None);
         let listed =
-            list::<PodDisruptionBudget>(gate, clock, &url, ListParams::default(), false).await?;
+            list::<PodDisruptionBudget>(gate, clock, &url, ListParams::default(), Shape::Full)
+                .await?;
         match listed {
-            Ok((budgets, true)) => Ok(blocking(&budgets, &evicted)),
+            Ok((budgets, true)) => Ok(blocking(&budgets, &checked)),
             Ok((_, false)) => Err(Gap::failed("too many PodDisruptionBudgets to read")),
             Err(gap) => Err(gap),
         }
@@ -661,40 +846,130 @@ async fn drain(
     })
 }
 
-/// The budgets that allow fewer disruptions now than the pods of `evicted` they cover.
-fn blocking(budgets: &[PodDisruptionBudget], evicted: &[&Pod]) -> Vec<Budget> {
-    let mut blocking = Vec::new();
-    for budget in budgets {
-        let namespace = budget.namespace().unwrap_or_default();
-        // A budget with no selector covers no pod; an empty one covers its whole namespace.
-        let Some(selector) = budget.spec.as_ref().and_then(|s| s.selector.clone()) else {
-            continue;
+/// Whether the Eviction API evicts `pod` without asking any budget: it has finished
+/// (`Succeeded`, `Failed`), never started (`Pending`), or is already being deleted.
+fn ignores_budgets(pod: &Pod) -> bool {
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    matches!(phase, Some("Succeeded" | "Failed" | "Pending"))
+        || pod.metadata.deletion_timestamp.is_some()
+}
+
+/// Whether `pod`'s `Ready` condition is `True`.
+fn ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "True")
+        })
+}
+
+/// Whether `budget` lets unready `pod` go without using its allowance, as the Eviction API
+/// does: always under `AlwaysAllow`, and under `IfHealthyBudget` (the default) while the budget
+/// has as many healthy pods as it wants.
+fn evicts_unready_freely(budget: &PodDisruptionBudget, pod: &Pod) -> bool {
+    if ready(pod) {
+        return false;
+    }
+    let policy = budget
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.unhealthy_pod_eviction_policy.as_deref());
+    match policy {
+        Some("AlwaysAllow") => true,
+        None | Some("IfHealthyBudget") => budget.status.as_ref().is_some_and(|status| {
+            let desired = status.desired_healthy.unwrap_or(0);
+            desired > 0 && status.current_healthy.unwrap_or(0) >= desired
+        }),
+        Some(_) => false,
+    }
+}
+
+/// What `budget` allows now: nothing it has not processed yet.
+fn allowance(budget: &PodDisruptionBudget) -> Allowance {
+    let generation = budget.metadata.generation.unwrap_or(0);
+    let Some(status) = budget.status.as_ref() else {
+        return if generation > 0 {
+            Allowance::Processing
+        } else {
+            Allowance::Allows(0)
         };
-        let Ok(selector) = Selector::try_from(selector) else {
-            continue;
-        };
-        let empty = BTreeMap::new();
-        let mut covered: Vec<String> = evicted
-            .iter()
-            .filter(|pod| pod.namespace().as_deref() == Some(namespace.as_str()))
-            .filter(|pod| selector.matches(pod.metadata.labels.as_ref().unwrap_or(&empty)))
-            .map(|pod| pod_shown(&write_actions::pod_name(pod)))
-            .collect();
-        let allowed = budget.status.as_ref().map_or(0, |s| {
-            u32::try_from(s.disruptions_allowed.unwrap_or(0)).unwrap_or(0)
-        });
-        if covered.len() > allowed as usize {
-            covered.sort();
-            blocking.push(Budget {
-                namespace,
-                name: budget.name_any(),
-                allowed,
-                pods: covered,
-            });
+    };
+    if status.observed_generation.unwrap_or(0) < generation {
+        return Allowance::Processing;
+    }
+    Allowance::Allows(u32::try_from(status.disruptions_allowed.unwrap_or(0)).unwrap_or(0))
+}
+
+/// The budgets that cover `pod`, as the Eviction API finds them: in its namespace, by a valid
+/// selector. A budget without a selector covers no pod; an empty one covers its namespace.
+fn covering<'a>(budgets: &'a [PodDisruptionBudget], pod: &Pod) -> Vec<&'a PodDisruptionBudget> {
+    let empty = BTreeMap::new();
+    let labels = pod.metadata.labels.as_ref().unwrap_or(&empty);
+    budgets
+        .iter()
+        .filter(|budget| budget.namespace() == pod.namespace())
+        .filter(|budget| {
+            budget
+                .spec
+                .as_ref()
+                .and_then(|s| s.selector.clone())
+                .and_then(|selector| Selector::try_from(selector).ok())
+                .is_some_and(|selector| selector.matches(labels))
+        })
+        .collect()
+}
+
+/// What `budgets` do to the evictions of `checked` (pods whose eviction asks a budget): the
+/// budgets that keep some of them, counting only pods whose eviction uses an allowance, and the
+/// pods more than one budget covers.
+fn blocking(budgets: &[PodDisruptionBudget], checked: &[&Pod]) -> Budgets {
+    let mut using: BTreeMap<(String, String), (Allowance, Vec<String>)> = BTreeMap::new();
+    let mut overlapping = Vec::new();
+    for pod in checked {
+        let shown = pod_shown(&write_actions::pod_name(pod));
+        match covering(budgets, pod).as_slice() {
+            [] => {}
+            [budget] => {
+                if evicts_unready_freely(budget, pod) {
+                    continue;
+                }
+                using
+                    .entry((budget.namespace().unwrap_or_default(), budget.name_any()))
+                    .or_insert_with(|| (allowance(budget), Vec::new()))
+                    .1
+                    .push(shown);
+            }
+            several => {
+                let mut names: Vec<String> = several.iter().map(|b| b.name_any()).collect();
+                names.sort();
+                overlapping.push(Overlap {
+                    pod: shown,
+                    budgets: names,
+                });
+            }
         }
     }
-    blocking.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
-    blocking
+    let blocking = using
+        .into_iter()
+        .map(|((namespace, name), (allowance, mut pods))| {
+            pods.sort();
+            Budget {
+                namespace,
+                name,
+                allowance,
+                pods,
+            }
+        })
+        .filter(|budget| budget.kept() > 0)
+        .collect();
+    overlapping.sort_by(|a: &Overlap, b: &Overlap| a.pod.cmp(&b.pod));
+    Budgets {
+        blocking,
+        overlapping,
+    }
 }
 
 #[cfg(test)]

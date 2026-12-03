@@ -4,8 +4,8 @@
 
 use flint_core::autoscaler_hold::HoldState;
 use flint_core::blast_radius::{
-    Autoscaler, AutoscalerKind, BlastRadius, Budget, Count, DrainPods, Found, Gap, Held, NAMED,
-    Reading, Volume,
+    Allowance, Autoscaler, AutoscalerKind, BlastRadius, Budget, Budgets, Count, DrainPods, Found,
+    Gap, Held, NAMED, Overlap, Reading, Volume,
 };
 use flint_core::display::single_line;
 
@@ -18,9 +18,10 @@ pub(in crate::ui) fn lines(blast: &BlastRadius) -> Vec<String> {
         BlastRadius::Definition { kind, objects } => vec![definition_line(kind, objects)],
         BlastRadius::Claim(volume) => vec![claim_line(volume)],
         BlastRadius::Scale {
+            to,
             autoscalers,
             scaled_objects,
-        } => scale_lines(autoscalers, scaled_objects.as_ref()),
+        } => scale_lines(*to, autoscalers, scaled_objects.as_ref()),
         BlastRadius::Drain { pods, budgets } => drain_lines(pods, budgets),
         _ => Vec::new(),
     }
@@ -148,6 +149,11 @@ fn claim_line(volume: &Reading<Volume>) -> String {
                 ),
             }
         }
+        Ok(Volume::NotBoundToIt { name }) => format!(
+            "It names volume {}, but that volume is not bound to it now: its reclaim policy does \
+             not apply to this deletion.",
+            single_line(name)
+        ),
         Ok(_) => "What happens to its volume is not known: its data may be lost.".to_owned(),
         Err(gap) => format!(
             "Could not read its volume ({}): whether its data is kept is not known.",
@@ -168,17 +174,44 @@ fn autoscaler_name(autoscaler: &Autoscaler) -> String {
     )
 }
 
-/// What one autoscaler does to a count set by hand.
-fn autoscaler_line(autoscaler: &Autoscaler) -> String {
+/// An autoscaler holding the count at `n`, against the count `to` asked for.
+fn held_line(name: &str, n: u32, to: u32) -> String {
+    if n == to {
+        format!("{name} holds it at {n} replicas, the count asked for.")
+    } else {
+        format!("{name} holds it at {n} replicas: it will set {n} back.")
+    }
+}
+
+/// What one autoscaler does to the count `to` set by hand. At 0 a HorizontalPodAutoscaler with
+/// a minimum of 1 or more stops acting (Kubernetes turns scaling off for a target at 0), so the
+/// count stays at 0 until raised by hand; KEDA can still scale up from 0.
+fn autoscaler_line(autoscaler: &Autoscaler, to: u32) -> String {
     let name = autoscaler_name(autoscaler);
     match autoscaler.state {
+        HoldState::Range { now, .. } if to == 0 && now.min > 0 => format!(
+            "{name} stops acting while it is at 0: Kubernetes turns its scaling off then, so it \
+             stays at 0 until its replicas are raised by hand."
+        ),
+        HoldState::Range { now, .. } if to == 0 => format!(
+            "{name} scales it between {}: it may scale it up from 0.",
+            range_text(now)
+        ),
         HoldState::Range { now, .. } => match now.fixed() {
-            Some(n) => format!("{name} holds it at {n} replicas: it will set {n} back."),
+            Some(n) => held_line(&name, n, to),
             None => format!(
                 "{name} scales it between {}: it will override this count.",
                 range_text(now)
             ),
         },
+        HoldState::ScaledByKeda | HoldState::Scaling if to == 0 => {
+            let by = if autoscaler.state == HoldState::ScaledByKeda {
+                ", run by KEDA,"
+            } else {
+                ""
+            };
+            format!("{name}{by} scales it: it may scale it up from 0.")
+        }
         HoldState::ScaledByKeda => {
             format!("{name}, run by KEDA, scales it: it will override this count.")
         }
@@ -186,12 +219,13 @@ fn autoscaler_line(autoscaler: &Autoscaler) -> String {
         HoldState::Paused => {
             format!("{name} is paused: it keeps this count until it is resumed.")
         }
-        HoldState::Held(n) => format!("{name} holds it at {n} replicas: it will set {n} back."),
+        HoldState::Held(n) => held_line(&name, n, to),
         _ => format!("{name} targets it, in a state Flint can't read: it may override this count."),
     }
 }
 
 fn scale_lines(
+    to: u32,
     autoscalers: &Reading<Vec<Autoscaler>>,
     scaled_objects: Option<&Reading<Vec<Autoscaler>>>,
 ) -> Vec<String> {
@@ -206,7 +240,7 @@ fn scale_lines(
             None => {}
             Some(Ok(found)) => {
                 any |= !found.is_empty();
-                lines.extend(found.iter().map(autoscaler_line));
+                lines.extend(found.iter().map(|a| autoscaler_line(a, to)));
             }
             Some(Err(gap)) => {
                 all_read = false;
@@ -254,22 +288,48 @@ fn budget_line(budget: &Budget) -> String {
         single_line(&budget.name)
     );
     let covered = budget.pods.len();
-    match budget.allowed {
-        0 => format!(
+    match budget.allowance {
+        Allowance::Processing => format!(
+            "{name} is still being processed by Kubernetes: evicting the {} it covers is \
+             refused until it is ({}).",
+            pods(covered),
+            budget_pods(budget)
+        ),
+        Allowance::Allows(0) => format!(
             "{name} allows no disruption now: {} it covers stay on the node ({}).",
             pods(covered),
             budget_pods(budget)
         ),
-        allowed => format!(
+        Allowance::Allows(allowed) => format!(
             "{name} allows {allowed} now for {} it covers: {} may stay on the node ({}).",
             pods(covered),
-            covered - allowed as usize,
+            budget.kept(),
             budget_pods(budget)
         ),
     }
 }
 
-fn drain_lines(counted: &Reading<DrainPods>, budgets: &Reading<Vec<Budget>>) -> Vec<String> {
+/// The pods more than one budget covers, which Kubernetes refuses to evict.
+fn overlap_line(overlapping: &[Overlap]) -> String {
+    let mut named: Vec<String> = overlapping
+        .iter()
+        .take(NAMED)
+        .map(|o| {
+            let budgets: Vec<String> = o.budgets.iter().map(|b| single_line(b)).collect();
+            format!("{} ({})", single_line(&o.pod), budgets.join(", "))
+        })
+        .collect();
+    if overlapping.len() > NAMED {
+        named.push(format!("and {} more", overlapping.len() - NAMED));
+    }
+    format!(
+        "Kubernetes refuses to evict {} covered by more than one PodDisruptionBudget: {}.",
+        pods(overlapping.len()),
+        named.join(", ")
+    )
+}
+
+fn drain_lines(counted: &Reading<DrainPods>, budgets: &Reading<Budgets>) -> Vec<String> {
     let counted = match counted {
         Ok(counted) => counted,
         Err(gap) => {
@@ -279,7 +339,7 @@ fn drain_lines(counted: &Reading<DrainPods>, budgets: &Reading<Vec<Budget>>) -> 
             )];
         }
     };
-    let mut lines = vec![format!("Evicts {} now.", pods(counted.evicted))];
+    let mut lines = vec![format!("Tries to evict {} now.", pods(counted.attempted))];
     let mut left = Vec::new();
     if counted.unmanaged > 0 {
         left.push(format!("{} without a controller", pods(counted.unmanaged)));
@@ -299,15 +359,28 @@ fn drain_lines(counted: &Reading<DrainPods>, budgets: &Reading<Vec<Budget>>) -> 
     if !left.is_empty() {
         lines.push(format!("Leaves {} on the node.", left.join(", ")));
     }
+    if counted.attempted == 0 {
+        return lines;
+    }
     match budgets {
-        Ok(budgets) if budgets.is_empty() => {
-            if counted.evicted > 0 {
-                lines.push("No PodDisruptionBudget blocks them now.".to_owned());
-            }
+        Ok(budgets) if budgets.kept() == 0 => {
+            lines.push("No PodDisruptionBudget blocks them now.".to_owned());
         }
-        Ok(budgets) => lines.extend(budgets.iter().map(budget_line)),
+        Ok(budgets) => {
+            lines.extend(budgets.blocking.iter().map(budget_line));
+            if !budgets.overlapping.is_empty() {
+                lines.push(overlap_line(&budgets.overlapping));
+            }
+            let kept = budgets.kept().min(counted.attempted);
+            lines.push(format!(
+                "Expected now: {} evicted, {} kept on the node by PodDisruptionBudgets.",
+                pods(counted.attempted - kept),
+                pods(kept)
+            ));
+        }
         Err(gap) => lines.push(format!(
-            "Could not read PodDisruptionBudgets ({}): some pods may stay on the node.",
+            "Could not read PodDisruptionBudgets ({}): how many of them are evicted is not \
+             known, and some may stay on the node.",
             gap_text(gap)
         )),
     }

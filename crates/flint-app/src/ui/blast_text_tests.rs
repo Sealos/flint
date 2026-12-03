@@ -1,7 +1,8 @@
 use flint_core::SafeErrorText;
 use flint_core::autoscaler_hold::{HoldState, ReplicaRange};
 use flint_core::blast_radius::{
-    Autoscaler, AutoscalerKind, BlastRadius, Budget, Count, DrainPods, Found, Gap, Held, Volume,
+    Allowance, Autoscaler, AutoscalerKind, BlastRadius, Budget, Budgets, Count, DrainPods, Found,
+    Gap, Held, Overlap, Volume,
 };
 
 use super::lines;
@@ -118,6 +119,13 @@ fn a_claim_says_whether_its_data_is_kept() {
         lines(&BlastRadius::Claim(Ok(Volume::Unbound))),
         ["No volume is bound to it."]
     );
+    let elsewhere = lines(&BlastRadius::Claim(Ok(Volume::NotBoundToIt {
+        name: "pv-1".into(),
+    })))
+    .join("\n");
+    assert!(elsewhere.contains("not bound to it now"), "{elsewhere}");
+    assert!(!elsewhere.contains("lost"), "{elsewhere}");
+    assert!(!elsewhere.contains("kept"), "{elsewhere}");
     let unread = lines(&BlastRadius::Claim(Err(Gap::Forbidden))).join("\n");
     assert!(
         unread.contains("whether its data is kept is not known"),
@@ -143,6 +151,7 @@ fn a_scale_warns_of_its_autoscalers() {
         saved: None,
     };
     let blast = BlastRadius::Scale {
+        to: 5,
         autoscalers: Ok(vec![autoscaler(
             AutoscalerKind::HorizontalPodAutoscaler,
             range,
@@ -164,11 +173,13 @@ fn a_scale_warns_of_its_autoscalers() {
         "KEDA ScaledObject shop/web is paused: it keeps this count until it is resumed."
     );
     let none = BlastRadius::Scale {
+        to: 5,
         autoscalers: Ok(Vec::new()),
         scaled_objects: None,
     };
     assert_eq!(lines(&none), ["No HorizontalPodAutoscaler targets it."]);
     let unread = BlastRadius::Scale {
+        to: 5,
         autoscalers: Ok(Vec::new()),
         scaled_objects: Some(Err(Gap::TimedOut)),
     };
@@ -181,41 +192,133 @@ fn a_scale_warns_of_its_autoscalers() {
     );
 }
 
-// covers #1072: a drain counts what it evicts and leaves, and names the budgets that keep pods
-// on the node.
+// covers #1072: a scale to 0 never says an HPA with a minimum of 1 or more restores a count:
+// Kubernetes turns its scaling off while the target is at 0. KEDA's pause and held count stay
+// as they are, and what can scale up from 0 says it may.
+#[test]
+fn a_scale_to_zero_says_what_each_autoscaler_does_at_zero() {
+    let at_zero = |kind, state| {
+        lines(&BlastRadius::Scale {
+            to: 0,
+            autoscalers: Ok(vec![autoscaler(kind, state)]),
+            scaled_objects: None,
+        })
+        .join("\n")
+    };
+    let hpa = AutoscalerKind::HorizontalPodAutoscaler;
+    let keda = AutoscalerKind::ScaledObject;
+    for now in [
+        ReplicaRange { min: 2, max: 10 },
+        ReplicaRange { min: 3, max: 3 },
+    ] {
+        let text = at_zero(hpa, HoldState::Range { now, saved: None });
+        assert_eq!(
+            text,
+            "HorizontalPodAutoscaler shop/web stops acting while it is at 0: Kubernetes turns its \
+             scaling off then, so it stays at 0 until its replicas are raised by hand."
+        );
+        assert!(!text.contains("set 3 back") && !text.contains("override"));
+    }
+    let from_zero = at_zero(
+        hpa,
+        HoldState::Range {
+            now: ReplicaRange { min: 0, max: 4 },
+            saved: None,
+        },
+    );
+    assert!(
+        from_zero.ends_with("it may scale it up from 0."),
+        "{from_zero}"
+    );
+    assert_eq!(
+        at_zero(keda, HoldState::Scaling),
+        "KEDA ScaledObject shop/web scales it: it may scale it up from 0."
+    );
+    assert_eq!(
+        at_zero(hpa, HoldState::ScaledByKeda),
+        "HorizontalPodAutoscaler shop/web, run by KEDA, scales it: it may scale it up from 0."
+    );
+    assert_eq!(
+        at_zero(keda, HoldState::Paused),
+        "KEDA ScaledObject shop/web is paused: it keeps this count until it is resumed."
+    );
+    assert_eq!(
+        at_zero(keda, HoldState::Held(2)),
+        "KEDA ScaledObject shop/web holds it at 2 replicas: it will set 2 back."
+    );
+    assert_eq!(
+        at_zero(keda, HoldState::Held(0)),
+        "KEDA ScaledObject shop/web holds it at 0 replicas, the count asked for."
+    );
+}
+
+// covers #1072: a drain says what it tries to evict apart from what is expected to go, and
+// names the budgets that keep pods on the node, the pods more than one budget covers and the
+// budgets still being processed.
 #[test]
 fn a_drain_counts_and_names_its_budgets() {
     let blast = BlastRadius::Drain {
         pods: Ok(DrainPods {
-            evicted: 3,
+            attempted: 6,
             unmanaged: 1,
             local_storage: 0,
             skipped: 2,
         }),
-        budgets: Ok(vec![
-            Budget {
-                namespace: "shop".into(),
-                name: "web".into(),
-                allowed: 0,
-                pods: vec!["shop/web-1".into(), "shop/web-2".into()],
-            },
-            Budget {
-                namespace: "shop".into(),
-                name: "api".into(),
-                allowed: 1,
-                pods: vec!["shop/api-1".into(), "shop/api-2".into()],
-            },
-        ]),
+        budgets: Ok(Budgets {
+            blocking: vec![
+                Budget {
+                    namespace: "shop".into(),
+                    name: "web".into(),
+                    allowance: Allowance::Allows(0),
+                    pods: vec!["shop/web-1".into(), "shop/web-2".into()],
+                },
+                Budget {
+                    namespace: "shop".into(),
+                    name: "api".into(),
+                    allowance: Allowance::Allows(1),
+                    pods: vec!["shop/api-1".into(), "shop/api-2".into()],
+                },
+                Budget {
+                    namespace: "shop".into(),
+                    name: "new".into(),
+                    allowance: Allowance::Processing,
+                    pods: vec!["shop/new-1".into()],
+                },
+            ],
+            overlapping: vec![Overlap {
+                pod: "shop/both".into(),
+                budgets: vec!["front".into(), "web".into()],
+            }],
+        }),
     };
     assert_eq!(
         lines(&blast),
         [
-            "Evicts 3 pods now.",
+            "Tries to evict 6 pods now.",
             "Leaves 1 pod without a controller, 2 pods of DaemonSets or mirrors on the node.",
             "PodDisruptionBudget shop/web allows no disruption now: 2 pods it covers stay on the \
              node (shop/web-1, shop/web-2).",
             "PodDisruptionBudget shop/api allows 1 now for 2 pods it covers: 1 may stay on the \
              node (shop/api-1, shop/api-2).",
+            "PodDisruptionBudget shop/new is still being processed by Kubernetes: evicting the 1 \
+             pod it covers is refused until it is (shop/new-1).",
+            "Kubernetes refuses to evict 1 pod covered by more than one PodDisruptionBudget: \
+             shop/both (front, web).",
+            "Expected now: 1 pod evicted, 5 pods kept on the node by PodDisruptionBudgets.",
+        ]
+    );
+    let clear = BlastRadius::Drain {
+        pods: Ok(DrainPods {
+            attempted: 2,
+            ..DrainPods::default()
+        }),
+        budgets: Ok(Budgets::default()),
+    };
+    assert_eq!(
+        lines(&clear),
+        [
+            "Tries to evict 2 pods now.",
+            "No PodDisruptionBudget blocks them now."
         ]
     );
 }
@@ -236,19 +339,21 @@ fn a_drain_that_could_not_be_read_says_so() {
     );
     let no_budgets = BlastRadius::Drain {
         pods: Ok(DrainPods {
-            evicted: 1,
+            attempted: 1,
             ..DrainPods::default()
         }),
         budgets: Err(Gap::TimedOut),
     };
+    let text = lines(&no_budgets);
     assert_eq!(
-        lines(&no_budgets),
+        text,
         [
-            "Evicts 1 pod now.",
-            "Could not read PodDisruptionBudgets (no answer in time): some pods may stay on the \
-             node.",
+            "Tries to evict 1 pod now.",
+            "Could not read PodDisruptionBudgets (no answer in time): how many of them are \
+             evicted is not known, and some may stay on the node.",
         ]
     );
+    assert!(!text.join("\n").contains("Expected"), "{text:?}");
 }
 
 #[test]

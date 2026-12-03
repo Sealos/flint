@@ -352,10 +352,13 @@ async fn claim_volume(
 // live; a volume that could not be read is said as such.
 #[tokio::test]
 async fn a_claim_says_what_happens_to_its_volume() {
-    let bound = json!({"spec": {"volumeName": "pv-1"}});
+    let bound = json!({"metadata": {"name": "data", "namespace": "shop", "uid": "uid-data"},
+                       "spec": {"volumeName": "pv-1"}});
     let volume = |policy: Option<&str>| {
         let mut pv = json!({"apiVersion": "v1", "kind": "PersistentVolume",
-                            "metadata": {"name": "pv-1"}, "spec": {}});
+                            "metadata": {"name": "pv-1"},
+                            "spec": {"claimRef": {"namespace": "shop", "name": "data",
+                                                  "uid": "uid-data"}}});
         if let Some(policy) = policy {
             pv["spec"]["persistentVolumeReclaimPolicy"] = json!(policy);
         }
@@ -384,6 +387,25 @@ async fn a_claim_says_what_happens_to_its_volume() {
             policy: "Retain".into()
         })
     );
+    // Bound to another claim, to one of the same name made again, or to none: deleting this
+    // claim does not set off the volume's reclaim policy.
+    for claim_ref in [
+        json!({"namespace": "shop", "name": "other", "uid": "uid-data"}),
+        json!({"namespace": "shop", "name": "data", "uid": "uid-old"}),
+        json!({"namespace": "other", "name": "data", "uid": "uid-data"}),
+        json!({"namespace": "shop", "name": "data"}),
+        Value::Null,
+    ] {
+        let mut pv = volume(Some("Delete"));
+        pv["spec"]["claimRef"] = claim_ref.clone();
+        assert_eq!(
+            claim_volume(move |_| (200, pv.clone()), bound.clone()).await,
+            Ok(Volume::NotBoundToIt {
+                name: "pv-1".into()
+            }),
+            "{claim_ref}"
+        );
+    }
     assert_eq!(
         claim_volume(|_| status(404, "NotFound"), bound.clone()).await,
         Ok(Volume::Missing {
@@ -468,12 +490,14 @@ async fn a_scale_names_the_autoscalers_that_override_it() {
     .await
     .unwrap();
     let BlastRadius::Scale {
+        to,
         autoscalers,
         scaled_objects,
     } = blast
     else {
         panic!("{blast:?}");
     };
+    assert_eq!(to, 5);
     let autoscalers = autoscalers.unwrap();
     assert_eq!(autoscalers.len(), 1, "{autoscalers:?}");
     assert_eq!(autoscalers[0].name, "web");
@@ -501,6 +525,7 @@ async fn a_scale_whose_autoscalers_cannot_be_read_says_so() {
     assert_eq!(
         blast,
         BlastRadius::Scale {
+            to: 0,
             autoscalers: Err(Gap::Forbidden),
             scaled_objects: None,
         }
@@ -518,6 +543,16 @@ fn a_reference_names_its_target_by_kind_group_and_name() {
     // An HPA's reference without a kind names nothing; KEDA's means a Deployment.
     assert!(!targets(&json!({"name": "web"}), &kind, "web", false));
     assert!(targets(&json!({"name": "web"}), &kind, "web", true));
+    // An empty kind or apiVersion is read as an absent one.
+    let empty = json!({"name": "web", "kind": "", "apiVersion": ""});
+    assert!(!targets(&empty, &kind, "web", false));
+    assert!(targets(&empty, &kind, "web", true));
+    let empty_kind = json!({"name": "web", "kind": "", "apiVersion": "apps/v1"});
+    assert!(targets(&empty_kind, &kind, "web", true));
+    let empty_version = json!({"name": "web", "kind": "Deployment", "apiVersion": ""});
+    assert!(targets(&empty_version, &kind, "web", true));
+    let statefulset = kind_info("apps", "v1", "StatefulSet", "statefulsets", true);
+    assert!(!targets(&empty, &statefulset, "web", true));
 }
 
 fn pod(name: &str, owner: Option<&str>, labels: Value, extra: Value) -> Value {
@@ -526,7 +561,7 @@ fn pod(name: &str, owner: Option<&str>, labels: Value, extra: Value) -> Value {
         "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"),
                      "labels": labels},
         "spec": {"containers": [{"name": "c"}], "nodeName": "worker"},
-        "status": {"phase": "Running"},
+        "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
     });
     if let Some(kind) = owner {
         pod["metadata"]["ownerReferences"] = json!([{
@@ -535,6 +570,12 @@ fn pod(name: &str, owner: Option<&str>, labels: Value, extra: Value) -> Value {
     }
     if let Some(volumes) = extra.get("volumes") {
         pod["spec"]["volumes"] = volumes.clone();
+    }
+    if let Some(status) = extra.get("status") {
+        pod["status"] = status.clone();
+    }
+    if let Some(deleting) = extra.get("deletionTimestamp") {
+        pod["metadata"]["deletionTimestamp"] = deleting.clone();
     }
     pod
 }
@@ -623,17 +664,20 @@ async fn a_drain_counts_its_pods_and_the_budgets_that_block_them() {
         blast,
         BlastRadius::Drain {
             pods: Ok(DrainPods {
-                evicted: 3,
+                attempted: 3,
                 unmanaged: 1,
                 local_storage: 1,
                 skipped: 1,
             }),
-            budgets: Ok(vec![Budget {
-                namespace: "shop".into(),
-                name: "web".into(),
-                allowed: 0,
-                pods: vec!["shop/web-1".into(), "shop/web-2".into()],
-            }]),
+            budgets: Ok(Budgets {
+                blocking: vec![Budget {
+                    namespace: "shop".into(),
+                    name: "web".into(),
+                    allowance: Allowance::Allows(0),
+                    pods: vec!["shop/web-1".into(), "shop/web-2".into()],
+                }],
+                overlapping: Vec::new(),
+            }),
         }
     );
 }
@@ -660,7 +704,7 @@ async fn a_drain_whose_budgets_cannot_be_read_says_so() {
     let BlastRadius::Drain { pods, budgets } = blast else {
         panic!("{blast:?}");
     };
-    assert_eq!(pods.unwrap().evicted, 1);
+    assert_eq!(pods.unwrap().attempted, 1);
     assert_eq!(budgets, Err(Gap::Forbidden));
 }
 
@@ -729,4 +773,302 @@ async fn other_changes_read_nothing() {
         assert_eq!(blast, BlastRadius::None);
     }
     assert_eq!(gate.asked, 0);
+}
+
+/// A gate that takes `slow` to give the fake's client, or fails with `error`.
+struct SlowGate {
+    client: Client,
+    slow: Duration,
+    error: Option<fn() -> ActionError>,
+    asked: usize,
+}
+
+impl ActionGate for SlowGate {
+    async fn client(&mut self) -> Result<Client, ActionError> {
+        self.asked += 1;
+        tokio::time::sleep(self.slow).await;
+        match self.error {
+            Some(error) => Err(error()),
+            None => Ok(self.client.clone()),
+        }
+    }
+}
+
+fn slow_gate(slow: Duration, error: Option<fn() -> ActionError>) -> SlowGate {
+    let (client, _) = fake(Arc::new(|_: &Seen| list_of(Vec::new())), Duration::ZERO);
+    SlowGate {
+        client,
+        slow,
+        error,
+        asked: 0,
+    }
+}
+
+async fn namespace_counts(gate: &mut impl ActionGate) -> Result<Vec<Held>, WriteError> {
+    let kind = kind_info("", "v1", "Namespace", "namespaces", false);
+    let change = ResourceChange::Delete;
+    let target = target(&kind, None, "shop");
+    match read(gate, &kind, &target, &json!({}), &change, None).await? {
+        BlastRadius::Namespace(held) => Ok(held),
+        other => panic!("{other:?}"),
+    }
+}
+
+// covers #1072: the one deadline covers asking the gate for a client (which can present a
+// credential and confirm who it is) as well as the request: a slow gate leaves the reads
+// undone in time, and the review is not held past the budget.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_covers_asking_the_gate() {
+    let mut slow = slow_gate(BUDGET * 2, None);
+    let started = Instant::now();
+    let held = namespace_counts(&mut slow).await.unwrap();
+    assert!(
+        held.iter().all(|h| h.count == Err(Gap::TimedOut)),
+        "{held:?}"
+    );
+    assert_eq!(slow.asked, 1, "no gate is asked once the time is up");
+    assert!(started.elapsed() <= BUDGET + Duration::from_millis(1));
+
+    // Each read asks the gate, and every ask counts against the one deadline.
+    let mut slow = slow_gate(BUDGET * 3 / 10, None);
+    let held = namespace_counts(&mut slow).await.unwrap();
+    let read = held.iter().filter(|h| h.count.is_ok()).count();
+    assert_eq!(read, 3, "{held:?}");
+    assert!(held[read..].iter().all(|h| h.count == Err(Gap::TimedOut)));
+}
+
+// covers #1072: a gate that fails to give a client for something other than a refusal leaves
+// the read undone; a refusal of any kind still ends the review.
+#[tokio::test]
+async fn a_gate_failure_is_a_gap_and_a_refusal_ends_the_review() {
+    let mut failing = slow_gate(
+        Duration::ZERO,
+        Some(|| ActionError::Failed("could not reach it".into())),
+    );
+    let held = namespace_counts(&mut failing).await.unwrap();
+    assert!(
+        held.iter().all(|h| matches!(h.count, Err(Gap::Failed(_)))),
+        "{held:?}"
+    );
+    let refusals: [fn() -> ActionError; 4] = [
+        || ActionError::ConnectionChanged,
+        || ActionError::KubeconfigUnreadable,
+        || ActionError::Credential(WriteError::IdentityUnverified),
+        || {
+            ActionError::Refused(WriteRefusal::Protected {
+                cluster: "dev".into(),
+            })
+        },
+    ];
+    for refusal in refusals {
+        let mut refusing = slow_gate(Duration::ZERO, Some(refusal));
+        let result = namespace_counts(&mut refusing).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(refusing.asked, 1);
+    }
+}
+
+// covers #1072: a list answer without `items` is not an empty list; a `null` one is.
+#[tokio::test]
+async fn a_list_without_items_is_not_empty() {
+    let resource = ApiResource::erase::<Pod>(&());
+    let mut missing = gate(|_| (200, json!({"kind": "PodList", "metadata": {}})));
+    let result = found(&mut missing, &Clock::start(), &resource, Some("shop"))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Gap::Failed(_))), "{result:?}");
+    let mut null = gate(|_| {
+        (
+            200,
+            json!({"kind": "PodList", "metadata": {}, "items": null}),
+        )
+    });
+    let result = found(&mut null, &Clock::start(), &resource, Some("shop"))
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap().count.n, 0);
+}
+
+// covers #1072: Secrets are counted from a metadata list only; a server that sends whole
+// Secrets instead leaves them uncounted rather than read with their data.
+#[tokio::test]
+async fn secrets_are_never_counted_from_their_data() {
+    let secrets = ApiResource::erase::<Secret>(&());
+    let mut whole = gate(|_| {
+        (
+            200,
+            json!({"kind": "SecretList", "metadata": {},
+                   "items": [{"metadata": {"name": "token", "namespace": "shop"},
+                              "data": {"key": "c2VjcmV0"}}]}),
+        )
+    });
+    let result = found(&mut whole, &Clock::start(), &secrets, Some("shop"))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Gap::Failed(_))), "{result:?}");
+    let mut metadata = gate(|_| {
+        (
+            200,
+            json!({"kind": "PartialObjectMetadataList", "apiVersion": "meta.k8s.io/v1",
+                   "metadata": {}, "items": [named("shop", "token")]}),
+        )
+    });
+    let counted = found(&mut metadata, &Clock::start(), &secrets, Some("shop"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(counted.count.n, 1);
+    // Other kinds a server sends whole are still counted by name.
+    let config_maps = ApiResource::erase::<ConfigMap>(&());
+    let mut whole = gate(|_| {
+        (
+            200,
+            json!({"kind": "ConfigMapList", "metadata": {}, "items": [named("shop", "a")]}),
+        )
+    });
+    let counted = found(&mut whole, &Clock::start(), &config_maps, Some("shop"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(counted.count.n, 1);
+}
+
+fn budget_with(name: &str, selector: Value, extra: Value) -> Value {
+    let mut budget = budget(name, selector, 0);
+    for (key, value) in extra.as_object().unwrap() {
+        match key.as_str() {
+            "generation" => budget["metadata"]["generation"] = value.clone(),
+            "unhealthyPodEvictionPolicy" => {
+                budget["spec"]["unhealthyPodEvictionPolicy"] = value.clone();
+            }
+            status => budget["status"][status] = value.clone(),
+        }
+    }
+    budget
+}
+
+async fn drain_budgets(pods: Vec<Value>, budgets: Vec<Value>) -> (DrainPods, Reading<Budgets>) {
+    let mut gate = gate(move |seen| match seen.path.as_str() {
+        "/api/v1/pods" => list_of(pods.clone()),
+        "/apis/policy/v1/poddisruptionbudgets" => list_of(budgets.clone()),
+        path => panic!("{path}"),
+    });
+    let kind = node_kind();
+    let blast = read_for(
+        &mut gate,
+        &kind,
+        &target(&kind, None, "worker"),
+        &json!({}),
+        drain_change(),
+        None,
+    )
+    .await
+    .unwrap();
+    let BlastRadius::Drain { pods, budgets } = blast else {
+        panic!("{blast:?}");
+    };
+    (pods.unwrap(), budgets)
+}
+
+// covers #1072: only evictions that use a budget's allowance count against it: finished,
+// pending and terminating pods are evicted without asking a budget, as are unready pods under
+// AlwaysAllow, or under IfHealthyBudget while the budget is healthy.
+#[tokio::test]
+async fn a_budget_counts_only_evictions_that_use_its_allowance() {
+    let web = || json!({"app": "web"});
+    let rs = Some("ReplicaSet");
+    let unready = json!({"status": {"phase": "Running",
+                                    "conditions": [{"type": "Ready", "status": "False"}]}});
+    let pods = vec![
+        pod("ready", rs, web(), json!({})),
+        pod("done", rs, web(), json!({"status": {"phase": "Succeeded"}})),
+        pod("failed", rs, web(), json!({"status": {"phase": "Failed"}})),
+        pod(
+            "pending",
+            rs,
+            web(),
+            json!({"status": {"phase": "Pending"}}),
+        ),
+        pod(
+            "leaving",
+            rs,
+            web(),
+            json!({"deletionTimestamp": "2026-01-01T00:00:00Z"}),
+        ),
+        pod("unready", rs, web(), unready),
+    ];
+    let selector = || json!({"matchLabels": {"app": "web"}});
+    // A healthy budget under the default policy: the unready pod goes freely.
+    let (counted, budgets) = drain_budgets(
+        pods.clone(),
+        vec![budget_with("web", selector(), json!({}))],
+    )
+    .await;
+    assert_eq!(counted.attempted, 6);
+    let budgets = budgets.unwrap();
+    assert_eq!(budgets.blocking.len(), 1);
+    assert_eq!(budgets.blocking[0].pods, ["shop/ready"]);
+    assert_eq!(budgets.kept(), 1);
+    // AlwaysAllow, even while unhealthy.
+    let always = budget_with(
+        "web",
+        selector(),
+        json!({"unhealthyPodEvictionPolicy": "AlwaysAllow", "currentHealthy": 1}),
+    );
+    let budgets = drain_budgets(pods.clone(), vec![always]).await.1.unwrap();
+    assert_eq!(budgets.blocking[0].pods, ["shop/ready"]);
+    // IfHealthyBudget while unhealthy: the unready pod uses the allowance too.
+    let unhealthy = budget_with(
+        "web",
+        selector(),
+        json!({"unhealthyPodEvictionPolicy": "IfHealthyBudget", "currentHealthy": 1}),
+    );
+    let budgets = drain_budgets(pods, vec![unhealthy]).await.1.unwrap();
+    assert_eq!(budgets.blocking[0].pods, ["shop/ready", "shop/unready"]);
+    assert_eq!(budgets.kept(), 2);
+}
+
+// covers #1072: a pod more than one budget covers is refused by the Eviction API, and a budget
+// whose status is older than its spec is still being processed, not an allowance.
+#[tokio::test]
+async fn overlapping_and_unprocessed_budgets_block_evictions() {
+    let rs = Some("ReplicaSet");
+    let pods = vec![
+        pod(
+            "both",
+            rs,
+            json!({"app": "web", "tier": "front"}),
+            json!({}),
+        ),
+        pod("api-1", rs, json!({"app": "api"}), json!({})),
+        pod("api-2", rs, json!({"app": "api"}), json!({})),
+    ];
+    let generous =
+        |name: &str, selector: Value| budget_with(name, selector, json!({"disruptionsAllowed": 5}));
+    let budgets = vec![
+        generous("web", json!({"matchLabels": {"app": "web"}})),
+        generous("front", json!({"matchLabels": {"tier": "front"}})),
+        budget_with(
+            "api",
+            json!({"matchLabels": {"app": "api"}}),
+            json!({"disruptionsAllowed": 5, "generation": 3, "observedGeneration": 2}),
+        ),
+    ];
+    let (counted, budgets) = drain_budgets(pods, budgets).await;
+    assert_eq!(counted.attempted, 3);
+    assert_eq!(
+        budgets.unwrap(),
+        Budgets {
+            blocking: vec![Budget {
+                namespace: "shop".into(),
+                name: "api".into(),
+                allowance: Allowance::Processing,
+                pods: vec!["shop/api-1".into(), "shop/api-2".into()],
+            }],
+            overlapping: vec![Overlap {
+                pod: "shop/both".into(),
+                budgets: vec!["front".into(), "web".into()],
+            }],
+        }
+    );
 }
