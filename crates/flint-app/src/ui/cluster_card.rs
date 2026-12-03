@@ -322,7 +322,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
     let (cpu, memory, metrics_notice) = match (usable, model.metrics) {
         (None, _) => (None, None, None),
         (Some(_), MetricsPanel::Waiting) => (None, None, Some(METRICS_WAITING.to_owned())),
-        (Some(_), MetricsPanel::NotInstalled) => {
+        (Some(_), MetricsPanel::NotInstalled { .. }) => {
             (None, None, Some("No metrics-server installed.".to_owned()))
         }
         (

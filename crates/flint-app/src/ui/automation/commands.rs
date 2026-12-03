@@ -624,10 +624,29 @@ fn action_error(error: ActionError) -> Error {
 
 /// The visible view tree as JSON, from a frame drawn now: menus and dialogs are read from the
 /// drawn elements, and a window in the background may get no frames of its own.
+///
+/// `background` is always there ([`super::super::background::BackgroundState`]). With no window
+/// open (Flint runs on for clusters kept watching), it is all there is besides `alerts`.
 fn state(target: &Target, cx: &mut AsyncApp) -> Result<Value, Error> {
     draw(target, cx);
-    let state = with_workspace(target, cx, |ws, window, cx| ws.view_state(window, cx))?;
-    serde_json::to_value(state).map_err(|e| failed("could not serialize the state", &e.to_string()))
+    let background = cx.update(|cx| {
+        serde_json::to_value(super::super::background::view_state(cx))
+            .map_err(|e| failed("could not serialize the state", &e.to_string()))
+    })?;
+    let mut state = match with_workspace(target, cx, |ws, window, cx| ws.view_state(window, cx)) {
+        Ok(state) => serde_json::to_value(state)
+            .map_err(|e| failed("could not serialize the state", &e.to_string()))?,
+        Err(e) if e.message == WINDOW_CLOSED && cx.update(|cx| cx.windows().is_empty()) => {
+            let alerts = cx.update(|cx| {
+                cx.try_global::<super::super::alert_center::Alerts>()
+                    .map(|alerts| alerts.0.read(cx).view_state())
+            });
+            json!({ "alerts": alerts })
+        }
+        Err(e) => return Err(e),
+    };
+    state["background"] = background;
+    Ok(state)
 }
 
 /// Reads the open dialog and, with none open, dispatches Quit. Nothing awaits between the two, so
@@ -636,11 +655,31 @@ fn state(target: &Target, cx: &mut AsyncApp) -> Result<Value, Error> {
 fn quit_unless_dialog(target: &Target, cx: &mut AsyncApp) -> Result<Value, Error> {
     let title = state(target, cx)?["dialog"]["title"].clone();
     if title.is_null() {
-        in_window(target, cx, |window, cx| {
+        let dispatched = in_window(target, cx, |window, cx| {
             let _ = registry::dispatch("flint::Quit", Value::Null, window, cx);
-        })?;
+        });
+        // With no window open (Flint runs on for kept watches), Quit goes to the app, as from
+        // the menu bar.
+        if dispatched.is_err() && cx.update(|cx| cx.windows().is_empty()) {
+            cx.update(|cx| cx.dispatch_action(&registry::Quit));
+        } else {
+            dispatched?;
+        }
     }
     Ok(json!({ "dialog": title }))
+}
+
+/// The window and workspace commands act on: the target's while its window is open, else the
+/// newest main window ([`super::MainWindow`]), opened after the target's closed.
+fn current(target: &Target, cx: &mut AsyncApp) -> (AnyWindowHandle, WeakEntity<Workspace>) {
+    cx.update(|cx| {
+        if cx.windows().contains(&target.window) {
+            return None;
+        }
+        cx.try_global::<super::MainWindow>()
+            .map(|main| (main.window, main.workspace.clone()))
+    })
+    .unwrap_or_else(|| (target.window, target.workspace.clone()))
 }
 
 fn in_window<R>(
@@ -648,18 +687,21 @@ fn in_window<R>(
     cx: &mut AsyncApp,
     f: impl FnOnce(&mut Window, &mut App) -> R,
 ) -> Result<R, Error> {
-    target
-        .window
+    current(target, cx)
+        .0
         .update(cx, |_, window, cx| f(window, cx))
-        .map_err(|_| Error::new(ErrorCode::Failed, "the window is closed"))
+        .map_err(|_| Error::new(ErrorCode::Failed, WINDOW_CLOSED))
 }
+
+/// What a command that needs a window answers while none is open.
+const WINDOW_CLOSED: &str = "the window is closed";
 
 fn with_workspace<R>(
     target: &Target,
     cx: &mut AsyncApp,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
 ) -> Result<R, Error> {
-    let workspace = target.workspace.clone();
+    let workspace = current(target, cx).1;
     in_window(target, cx, |window, cx| {
         workspace
             .update(cx, |ws, cx| f(ws, window, cx))

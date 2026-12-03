@@ -13,8 +13,8 @@ use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
 use flint_core::write::{
-    DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
-    WriteTarget, WriteWarning,
+    DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
+    WriteReview, WriteTarget, WriteWarning,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
@@ -38,10 +38,11 @@ struct Wording {
 
 fn wording(action: &WriteAction) -> Wording {
     match action {
-        WriteAction::ApplyYaml(_) => Wording {
+        WriteAction::ApplyYaml(edit) => Wording {
             title: "Apply changes to",
             ok: "Apply",
-            deliberate: false,
+            // Reviewed to stop every pod of a workload, as a scale to 0 does, or perhaps to.
+            deliberate: edit.stops_workload() != WorkloadStop::No,
             at_replicas: None,
         },
         WriteAction::Resource(action) => change_wording(action.change()),
@@ -63,18 +64,21 @@ const CAREFUL: Wording = Wording {
 pub(in crate::ui) const COMPLETED_PODS: &str =
     "Completed and failed pods are removed whatever these options say.";
 
-/// How a resource action is worded. Delete and Drain cannot be got back: Enter cancels them.
+/// How a resource action is worded. Delete, Drain, a scale to 0 and a hold at 0 cannot be got
+/// back: Enter cancels them.
 fn change_wording(change: &ResourceChange) -> Wording {
     let (title, ok, deliberate) = match change {
         ResourceChange::Delete => ("Delete", "Delete", true),
-        ResourceChange::Scale { .. } => ("Scale", "Scale", false),
+        // A scale to 0 stops every pod of the workload.
+        ResourceChange::Scale { to, .. } => ("Scale", "Scale", *to == 0),
         ResourceChange::RolloutRestart => ("Restart", "Restart", false),
         ResourceChange::Cordon => ("Cordon", "Cordon", false),
         ResourceChange::Uncordon => ("Uncordon", "Uncordon", false),
         ResourceChange::Drain { .. } => ("Drain", "Drain", true),
         ResourceChange::Autoscaler { change, .. } => match change {
             HoldChange::Pause => ("Pause", "Pause", false),
-            HoldChange::Hold { .. } => ("Hold", "Hold", false),
+            // A hold at 0 (KEDA) stops every pod of its workload, as a scale to 0 does.
+            HoldChange::Hold { replicas } => ("Hold", "Hold", *replicas == 0),
             HoldChange::Resume => ("Resume", "Resume", false),
         },
         ResourceChange::Disruption { change, .. } => match change {
@@ -281,7 +285,25 @@ fn hold_lines(change: HoldChange) -> Vec<String> {
 fn action_lines(action: &WriteAction) -> Vec<String> {
     match action {
         WriteAction::Resource(action) => change_lines(action.change()),
+        WriteAction::ApplyYaml(edit) => stop_lines(edit.stops_workload()),
         _ => Vec::new(),
+    }
+}
+
+/// What an apply reviewed to set a workload's replicas to 0 says.
+pub(in crate::ui) const STOPS_WORKLOAD: &str =
+    "Replicas go to 0: every pod of this workload stops.";
+
+/// What an apply that changes a kind whose replica count could not be located says.
+pub(in crate::ui) const MAY_STOP_WORKLOAD: &str =
+    "Its replica count could not be confirmed: this may stop every pod of the workload.";
+
+/// What an apply says about stopping a workload, as its review found.
+pub(in crate::ui) fn stop_lines(stop: WorkloadStop) -> Vec<String> {
+    match stop {
+        WorkloadStop::No => Vec::new(),
+        WorkloadStop::Yes => vec![STOPS_WORKLOAD.to_owned()],
+        WorkloadStop::Unverified => vec![MAY_STOP_WORKLOAD.to_owned()],
     }
 }
 
@@ -992,8 +1014,8 @@ mod tests {
         assert!(dialog_text(&target(), deliberate, &[], "prod").default_cancel);
     }
 
-    // covers UP-53: each action says what it does; Delete and Drain take the button, and Scale
-    // shows both counts.
+    // covers UP-53: each action says what it does; Delete, Drain and a scale to 0 take the button,
+    // and Scale shows both counts.
     #[test]
     fn a_finished_change_says_what_it_did_to_the_object() {
         use super::change_done;
@@ -1016,6 +1038,8 @@ mod tests {
         for (change, ok, deliberate) in [
             (ResourceChange::Delete, "Delete", true),
             (ResourceChange::Scale { from: 3, to: 5 }, "Scale", false),
+            (ResourceChange::Scale { from: 0, to: 2 }, "Scale", false),
+            (ResourceChange::Scale { from: 3, to: 0 }, "Scale", true),
             (ResourceChange::RolloutRestart, "Restart", false),
             (ResourceChange::Cordon, "Cordon", false),
             (ResourceChange::Uncordon, "Uncordon", false),
@@ -1043,6 +1067,37 @@ mod tests {
             change_lines(&ResourceChange::Scale { from: 3, to: 0 }),
             ["Replicas: 3 to 0.", "Every pod of this workload stops."]
         );
+        // A KEDA hold at 0 stops every pod as a scale to 0 does: Enter cancels it. A hold at
+        // another count, a pause and a resume keep Enter.
+        use flint_core::autoscaler_hold::{HoldChange, HoldState};
+        let hold = |change| {
+            let change = ResourceChange::Autoscaler {
+                change,
+                from: HoldState::Scaling,
+            };
+            let wording = change_wording(&change);
+            let text = dialog_text_saying(&target(), wording, &[], &[], "prod");
+            assert_eq!(text.default_cancel, wording.deliberate);
+            wording.deliberate
+        };
+        assert!(
+            hold(HoldChange::Hold { replicas: 0 }),
+            "Enter cancels a hold at 0"
+        );
+        // An apply says whether it stops a workload, or may.
+        use flint_core::write::WorkloadStop;
+        assert!(super::stop_lines(WorkloadStop::No).is_empty());
+        assert_eq!(
+            super::stop_lines(WorkloadStop::Yes),
+            [super::STOPS_WORKLOAD]
+        );
+        assert_eq!(
+            super::stop_lines(WorkloadStop::Unverified),
+            [super::MAY_STOP_WORKLOAD]
+        );
+        assert!(!hold(HoldChange::Hold { replicas: 2 }));
+        assert!(!hold(HoldChange::Pause));
+        assert!(!hold(HoldChange::Resume));
     }
 
     // covers UP-135: an HPA's hold says the range it sets and the one it saves, or keeps from the

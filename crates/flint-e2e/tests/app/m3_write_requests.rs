@@ -222,7 +222,11 @@ fn up_53_each_action_sends_its_exact_request() -> Result<()> {
         ]),
     );
 
-    // Delete: bound to the object's uid.
+    // Delete: bound to the object's uid and to the version reviewed, the one the scale left.
+    let version = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("no web")?["metadata"]["resourceVersion"]
+        .clone();
     run(&app, "workspace::DeleteObject")?;
     let writes = answered(fake, 3)?;
     assert_sent(
@@ -231,7 +235,7 @@ fn up_53_each_action_sends_its_exact_request() -> Result<()> {
         WEB,
         "",
         JSON,
-        &json!({"preconditions": {"uid": web_uid}}),
+        &json!({"preconditions": {"uid": web_uid, "resourceVersion": version}}),
     );
 
     // Cordon and uncordon: a merge patch bound to the node's uid.

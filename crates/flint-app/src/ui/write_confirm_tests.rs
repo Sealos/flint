@@ -406,6 +406,7 @@ async fn enter_on_delete_sends_no_mutating_request(cx: &mut TestAppContext) {
         t.press(cx, "escape");
         draw(cx, &t);
     }
+    let reviewed = act(&server).resource_version;
     let flow = open_on(cx, &t, act(&server), WriteProposal::Delete, true).await;
     t.click(cx, "ok");
     wait_done(cx, &flow);
@@ -416,7 +417,85 @@ async fn enter_on_delete_sends_no_mutating_request(cx: &mut TestAppContext) {
     assert_eq!(write.path, ACT_PATH);
     assert!(!write.is_dry_run());
     assert_eq!(write.json().unwrap()["preconditions"]["uid"], "uid-act");
+    assert_eq!(
+        write.json().unwrap()["preconditions"]["resourceVersion"].as_str(),
+        reviewed.as_deref(),
+        "the delete is for the version reviewed"
+    );
     assert!(server.object(&deployments(), Some("demo"), "act").is_none());
+}
+
+// covers UP-53: an object changed while its delete's confirmation was open, a status update too,
+// is not deleted: Confirm sends no delete and reports a conflict, for a new review.
+#[gpui_kit::test]
+async fn a_delete_of_an_object_changed_since_review_sends_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api();
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+
+    let flow = open_on(cx, &t, act(&server), WriteProposal::Delete, true).await;
+    let mut changed = server.object(&deployments(), Some("demo"), "act").unwrap();
+    changed["metadata"]["resourceVersion"] = json!("5999");
+    changed["status"] = json!({"observedGeneration": 2});
+    server.set_object(&deployments(), changed);
+    t.click(cx, "ok");
+    wait_done(cx, &flow);
+
+    assert_eq!(flow.result(), Err(WriteError::Conflict));
+    let writes = server.writes();
+    assert!(
+        writes.is_empty(),
+        "no delete reached the server: {writes:?}"
+    );
+    assert!(server.object(&deployments(), Some("demo"), "act").is_some());
+}
+
+// covers UP-53: an apply whose reviewed object sets the workload's replicas to 0 says so, and
+// Enter cancels it as on a scale to 0; an apply to another count keeps Enter.
+#[gpui_kit::test]
+async fn enter_cancels_an_apply_to_zero_replicas(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api();
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+    let live = server.object(&deployments(), Some("demo"), "act").unwrap();
+    let apply = |replicas: u32| {
+        let mut edited = live.clone();
+        edited["spec"]["replicas"] = json!(replicas);
+        WriteProposal::ApplyYaml {
+            yaml: serde_saphyr::to_string(&edited).unwrap(),
+        }
+    };
+    let default_cancels = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx).map(|dialog| dialog.default_cancel)
+        })
+        .unwrap()
+    };
+
+    let flow = open_on(cx, &t, act(&server), apply(0), true).await;
+    let text = shown_confirmation(cx, &t);
+    assert!(text.contains(write_confirm::STOPS_WORKLOAD), "{text}");
+    assert_eq!(default_cancels(cx), Some(true));
+    t.press(cx, "enter");
+    std::thread::sleep(SETTLE);
+    draw(cx, &t);
+    assert_eq!(flow.begun.get(), 0, "Enter does not apply it");
+    let writes = server.writes();
+    assert!(writes.iter().all(|w| w.is_dry_run()), "{writes:?}");
+    if t.has_dialog(cx) {
+        t.press(cx, "escape");
+        draw(cx, &t);
+    }
+
+    let flow = open_on(cx, &t, act(&server), apply(3), true).await;
+    let text = shown_confirmation(cx, &t);
+    assert!(!text.contains(write_confirm::STOPS_WORKLOAD), "{text}");
+    assert_eq!(default_cancels(cx), Some(false));
+    t.click(cx, "cancel");
+    draw(cx, &t);
+    assert_eq!(flow.begun.get(), 0);
+    let live = server.object(&deployments(), Some("demo"), "act").unwrap();
+    assert_eq!(live["spec"]["replicas"], 2);
 }
 
 // covers UP-53: Confirm twice before the dialog redraws is still one write.

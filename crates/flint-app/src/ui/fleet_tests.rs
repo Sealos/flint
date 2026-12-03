@@ -29,6 +29,7 @@ fn acts(cluster: &str, change: &str) -> PlanLine {
             change: vec![change.to_owned()],
             warnings: Vec::new(),
             diff: Vec::new(),
+            stops_workload: false,
         },
     }
 }
@@ -330,6 +331,7 @@ fn the_plan_shows_each_members_diff() {
                 "-a: 1".to_owned(),
                 "+a: 2".to_owned(),
             ],
+            stops_workload: false,
         },
     };
     let apply = FleetAction::ApplyYaml {
@@ -360,6 +362,23 @@ fn apply_and_delete_are_worded_as_such() {
     assert_eq!(dialog.ok, "Delete on 1 Cluster");
     assert!(dialog.default_cancel, "Enter cancels a delete");
     let (dialog, _) = plan_dialog(&apply, &object(), &lines);
+    assert!(!dialog.default_cancel);
+    let scale = |to| plan_dialog(&FleetAction::Scale { to }, &object(), &lines).0;
+    assert!(scale(0).default_cancel, "Enter cancels a scale to 0");
+    assert!(!scale(2).default_cancel, "Enter confirms a scale to 2");
+    // An apply reviewed to set the workload's replicas to 0 on any member takes the button.
+    let mut stopping = acts("prod", "Changes it: 1 line added, 1 line removed.");
+    if let Verdict::Acts { stops_workload, .. } = &mut stopping.verdict {
+        *stops_workload = true;
+    }
+    let (dialog, _) = plan_dialog(&apply, &object(), &[lines[0].clone(), stopping.clone()]);
+    assert!(
+        dialog.default_cancel,
+        "Enter cancels an apply to 0 replicas"
+    );
+    // A member left out does not count.
+    stopping.verdict = Verdict::Refused("you left it out".to_owned());
+    let (dialog, _) = plan_dialog(&apply, &object(), &[lines[0].clone(), stopping]);
     assert!(!dialog.default_cancel);
     assert_eq!(
         run_dialog(&FleetAction::Delete, &object(), 2).title,

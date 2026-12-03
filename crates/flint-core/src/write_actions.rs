@@ -9,9 +9,11 @@
 //! to open again. Before an action runs, the live object is read again: another uid or GitOps
 //! manager than the review saw is a conflict too. A fleet action also holds its write to the
 //! `resourceVersion` of that read ([`Held`]), which a single-cluster action does not, for the
-//! reason above, except an autoscaler's pause, a node's protection and a refresh: a merge patch of
-//! annotations has no test of its own, so it is bound to that version, and even a status update
-//! between the read and the write is a conflict. Nothing here retries.
+//! reason above, except a delete, an autoscaler's pause, a node's protection and a refresh. A
+//! delete cannot be got back, so it removes only the version reviewed: any change since, a status
+//! update too, is a conflict and a new review. A merge patch of annotations has no test of its
+//! own, so it is bound to that version, and even a status update between the read and the write
+//! is a conflict. Nothing here retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -273,6 +275,25 @@ pub(crate) async fn current_scale_paths(
     }
 }
 
+/// Where an apply's review reads the replica count of `kind`, to tell whether it stops the
+/// workload: a built-in kind's paths; for a custom resource whose discovery lists a `scale`
+/// subresource, the paths its definition names now (as Scale reads them). `None` when that
+/// definition could not be read, or names paths Flint can't read: the count is not known.
+pub(crate) async fn apply_scale_paths(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+) -> Result<Option<ScalePaths>, WriteError> {
+    if action_kinds::scales_built_in(&kind.id())
+        || kind.scale == action_kinds::ScaleSubresource::Absent
+    {
+        return Ok(Some(ScalePaths::built_in()));
+    }
+    let client = gate.client().await?;
+    // A definition that could not be read is no paths: the count is not known.
+    let read = action_kinds::definition_scale_paths(&client, &kind.resource, REQUEST_TIMEOUT).await;
+    Ok(read.unwrap_or_default())
+}
+
 /// A live object's `spec`. Never printed: it can hold environment values.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct ReviewedSpec(Option<Value>);
@@ -392,10 +413,9 @@ async fn recheck(
         .pointer("/metadata/resourceVersion")
         .and_then(Value::as_str);
     let paused = live.pointer("/spec/paused").and_then(Value::as_bool) == Some(true);
-    // A held delete is for the object exactly as reviewed: any change since stops it.
-    let changed_before_delete = reviewed.hold_spec
-        && *change == ResourceChange::Delete
-        && version != target.resource_version.as_deref();
+    // A delete is for the object exactly as reviewed: any change since stops it.
+    let deletes = *change == ResourceChange::Delete;
+    let changed_before_delete = deletes && version != target.resource_version.as_deref();
     if uid != target.uid.as_deref()
         || gitops::managed_by_live_object(&live) != reviewed.managed
         || ((paused || updates_on_delete(&live)) && *change == ResourceChange::RolloutRestart)
@@ -421,7 +441,10 @@ async fn recheck(
             return Err(WriteError::Conflict);
         }
     }
-    let held = reviewed.hold_spec.then(|| Held::of(&live)).transpose()?;
+    // A delete sends the version too, so a change after this read is a 409, not a deletion.
+    let held = (reviewed.hold_spec || deletes)
+        .then(|| Held::of(&live))
+        .transpose()?;
     Ok(Rechecked { live, held })
 }
 
@@ -965,8 +988,8 @@ pub(crate) async fn delete(
     send_delete(gate, object, PatchMode::default()).await
 }
 
-/// Deletes `object`, if it is still the one with its uid, and for a held delete still at the
-/// version its recheck read.
+/// Deletes `object`, if it is still the one with its uid, and still at the version its recheck
+/// read (the version reviewed) when `mode` holds one.
 async fn send_delete(
     gate: &mut impl ActionGate,
     object: &ActionObject,
@@ -2684,6 +2707,60 @@ mod tests {
         let mut restarted = live.clone();
         restarted["spec"]["template"]["metadata"]["annotations"][RESTARTED_AT] = json!("t2");
         assert_eq!(run_on(restarted).await, (Err(WriteError::Conflict), 0));
+    }
+
+    // covers UP-53: a single delete removes only the version reviewed. It sends that version as
+    // a precondition, and an object changed since the review, a status update too, is a
+    // conflict that sends no delete. A 409 from the server is a conflict too.
+    #[tokio::test]
+    async fn a_single_delete_is_bound_to_the_reviewed_version() {
+        let run_on = |live: Value, answer: u16| async move {
+            let reply: Reply = Arc::new(move |seen| match seen.method.as_str() {
+                "GET" => (200, live.clone()),
+                _ if answer == 409 => (409, status(409, "Conflict")),
+                _ => ok(seen),
+            });
+            let (client, log) = fake(reply);
+            let kind = kind_info(resource("apps", "v1", "Deployment", "deployments"));
+            let target = WriteTarget {
+                resource_version: Some("42".into()),
+                ..held_target()
+            };
+            let result = run(
+                &mut writes(client, open()),
+                &kind,
+                &target,
+                &ResourceChange::Delete,
+                &Reviewed::default(),
+                None,
+            )
+            .await
+            .map(drop);
+            let deletes: Vec<Value> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.method == "DELETE")
+                .map(|s| s.body["preconditions"].clone())
+                .collect();
+            (result, deletes)
+        };
+        let (result, deletes) = run_on(held_live(), 200).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            deletes,
+            [json!({"uid": "uid-web", "resourceVersion": "42"})]
+        );
+        let mut status_update = held_live();
+        status_update["metadata"]["resourceVersion"] = json!("43");
+        status_update["status"] = json!({"observedGeneration": 3});
+        assert_eq!(
+            run_on(status_update, 200).await,
+            (Err(WriteError::Conflict), vec![])
+        );
+        let (result, deletes) = run_on(held_live(), 409).await;
+        assert_eq!(result, Err(WriteError::Conflict));
+        assert_eq!(deletes.len(), 1, "sent once, never again by itself");
     }
 
     // covers UP-53: a custom resource's scale reads its definition again before the patch: other

@@ -135,7 +135,8 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     lift_protection(&app, &cluster.context, "UnlockCluster", "unlocked")?;
     open_live(&app, "deployments", 5)?;
 
-    // Delete: Escape and Enter both cancel it, and nothing is sent before Confirm.
+    // Delete: Escape and Enter both cancel it, and nothing is sent before Confirm; Confirm deletes
+    // the version reviewed.
     for key in ["escape", "enter"] {
         let text = confirmation(&app, "web", "workspace::DeleteObject")?;
         assert_names(&text, &cluster, "web");
@@ -143,6 +144,10 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         dismiss(&app, key)?;
         assert!(fake.writes().is_empty(), "{key}: {:?}", fake.writes());
     }
+    let deployments = fake.gvr("deployments");
+    let web = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("no web")?;
     confirmation(&app, "web", "workspace::DeleteObject")?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
@@ -150,10 +155,43 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     let delete = one_write(&writes, 0);
     assert_eq!(delete.method, Method::DELETE);
     assert_eq!(delete.path, "/apis/apps/v1/namespaces/demo/deployments/web");
+    // Only the version reviewed is deleted.
+    let sent: Value = serde_json::from_slice(&delete.body)?;
+    assert_eq!(
+        sent["preconditions"]["uid"], web["metadata"]["uid"],
+        "{sent}"
+    );
+    assert_eq!(
+        sent["preconditions"]["resourceVersion"], web["metadata"]["resourceVersion"],
+        "{sent}"
+    );
     app.wait_for("/list/rows", Test::at_most(4))?;
 
+    // Delete after a change: podinfo changes (a status update) while its confirmation is open.
+    // Confirm deletes nothing and reviews it again, saying it changed; that review is cancelled.
+    confirmation(&app, "podinfo", "workspace::DeleteObject")?;
+    let mut changed = fake
+        .object(&deployments, Some("demo"), "podinfo")
+        .context("no podinfo")?;
+    changed["metadata"]["resourceVersion"] = "9001".into();
+    changed["status"]["observedGeneration"] = 9001.into();
+    fake.set_object(&deployments, changed);
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for(
+        "/dialog/text",
+        Contains("podinfo changed since the last review".into()),
+    )?;
+    assert_eq!(
+        fake.writes().len(),
+        1,
+        "no delete sent: {:?}",
+        fake.writes()
+    );
+    dismiss(&app, "escape")?;
+    assert_eq!(fake.writes().len(), 1, "{:?}", fake.writes());
+    assert!(fake.object(&deployments, Some("demo"), "podinfo").is_some());
+
     // Rollout restart: cancelled, then sent once, to podinfo alone.
-    let deployments = fake.gvr("deployments");
     let stored = || fake.object(&deployments, Some("demo"), "podinfo");
     let original = stored().context("no podinfo")?;
     assert!(original.pointer(RESTARTED_AT).is_none(), "{original}");
@@ -196,23 +234,31 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         "{scaled}"
     );
 
-    // Scale to zero: cancelled at the count and at the confirmation, which names the object and
-    // says every pod stops; nothing is sent until Confirm, then one write.
+    // Scale to zero: cancelled at the count, and at the confirmation (which names the object and
+    // says every pod stops) by Escape and by Enter alike; nothing is sent until Confirm, then one
+    // write.
     let before = writes.len();
     confirmation(&app, "podinfo", "workspace::ScaleObject")?;
     dismiss(&app, "escape")?;
     assert_eq!(fake.writes().len(), before, "cancelled at the count");
-    let text = scale_review(&app, "podinfo", 0)?;
-    assert_names(&text, &cluster, "podinfo");
-    assert!(text.contains("Replicas: 5 to 0."), "{text}");
-    assert!(text.contains("Every pod of this workload stops."), "{text}");
-    assert_eq!(fake.writes().len(), before, "nothing before Confirm");
-    dismiss(&app, "escape")?;
-    assert_eq!(fake.writes().len(), before, "cancelled at the confirmation");
-    assert_eq!(
-        stored().context("no podinfo")?.pointer("/spec/replicas"),
-        Some(&json!(5))
-    );
+    for key in ["escape", "enter"] {
+        let text = scale_review(&app, "podinfo", 0)?;
+        assert_names(&text, &cluster, "podinfo");
+        assert!(text.contains("Replicas: 5 to 0."), "{text}");
+        assert!(text.contains("Every pod of this workload stops."), "{text}");
+        assert_eq!(fake.writes().len(), before, "nothing before Confirm");
+        dismiss(&app, key)?;
+        assert_eq!(
+            fake.writes().len(),
+            before,
+            "{key} cancelled the confirmation"
+        );
+        assert_eq!(
+            stored().context("no podinfo")?.pointer("/spec/replicas"),
+            Some(&json!(5)),
+            "{key}"
+        );
+    }
     scale_review(&app, "podinfo", 0)?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
