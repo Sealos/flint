@@ -216,7 +216,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Tab stops; they work by mouse and from the command palette. The namespace picker takes focus as it opens, Tab,
   Shift-Tab and the arrows go round its controls, and Esc closes it and returns focus to its button; a dialog closes
   it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor; Cmd-Shift-F (or `/`
-  with the terminal keymap) moves to the cluster filter, and Esc clears it. In the
+  with the terminal keymap) moves to the cluster filter; Esc clears it, and with it empty Esc returns to the rows. In the
   navigation the arrows move over sections and kinds, Enter opens a kind (its list takes focus) or opens and closes a
   section, Right opens a section and Left closes it (from a kind, its own section). In a list, Cmd-F moves to its text
   filter, and Esc, Enter or Down there moves back to the rows, keeping the filter. With nothing selected, Down also
