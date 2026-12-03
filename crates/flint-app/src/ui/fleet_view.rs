@@ -94,7 +94,7 @@ pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) ->
                 && ws.kind_deletable(&object.cluster, &object.kind, cx);
             // A set's members may define a custom resource differently: built-in kinds only.
             let scalable = action_kinds::scales_built_in(&object.kind);
-            if !offered_for(&object.kind, scalable, deletable, None, None).contains(&action) {
+            if !offered_for(&object.kind, scalable, deletable, None, None, None).contains(&action) {
                 return Err(format!("{} has no such action", object.kind_label));
             }
         }

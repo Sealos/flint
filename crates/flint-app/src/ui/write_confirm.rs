@@ -9,6 +9,7 @@ use flint_core::CoreHandle;
 use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
 };
+use flint_core::cronjob_suspend::SuspendChange;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
@@ -87,6 +88,10 @@ fn change_wording(change: &ResourceChange) -> Wording {
             ProtectChange::Unprotect => ("Allow disruption of", "Allow Disruption", false),
         },
         ResourceChange::RefreshExternalSecret { .. } => ("Refresh", "Refresh", false),
+        ResourceChange::Suspend { change, .. } => match change {
+            SuspendChange::Suspend => ("Suspend", "Suspend", false),
+            SuspendChange::Resume => ("Resume", "Resume", false),
+        },
         _ => return CAREFUL,
     };
     let at_replicas = match change {
@@ -162,7 +167,46 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             "The External Secrets operator syncs it from its store again now: Flint sets its \
                  {FORCE_SYNC} annotation to the current time. Nothing else changes."
         )],
+        ResourceChange::Suspend {
+            change,
+            starting_deadline,
+            active_jobs,
+        } => suspend_lines(*change, *starting_deadline, *active_jobs),
         _ => Vec::new(),
+    }
+}
+
+/// What suspending or resuming a CronJob does, as its live object said at review: the Jobs it
+/// reported running for a suspension, and for a resume whether a run missed while suspended
+/// starts at once, by its `startingDeadlineSeconds`.
+fn suspend_lines(
+    change: SuspendChange,
+    starting_deadline: Option<i64>,
+    active_jobs: usize,
+) -> Vec<String> {
+    match change {
+        SuspendChange::Suspend => vec![
+            "Kubernetes starts no new Job on its schedule until it is resumed.".to_owned(),
+            match active_jobs {
+                0 => "No Job it started is running now.".to_owned(),
+                1 => "The 1 Job it started that is running now keeps running.".to_owned(),
+                n => format!("The {n} Jobs it started that are running now keep running."),
+            },
+            "Sets spec.suspend: true. Nothing else changes.".to_owned(),
+        ],
+        SuspendChange::Resume => vec![
+            "Kubernetes starts Jobs on its schedule again.".to_owned(),
+            match starting_deadline {
+                None => "If a run was missed while it was suspended, Kubernetes starts a Job for \
+                         the latest one at once."
+                    .to_owned(),
+                Some(seconds) => format!(
+                    "A run missed while it was suspended starts at once only if it was due in \
+                     the last {seconds} s (its startingDeadlineSeconds)."
+                ),
+            },
+            "Sets spec.suspend: false. Nothing else changes.".to_owned(),
+        ],
     }
 }
 
@@ -615,6 +659,10 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
             ProtectChange::Unprotect => format!("Allowed Karpenter disruption of {name}."),
         },
         ResourceChange::RefreshExternalSecret { .. } => format!("Refresh of {name} requested."),
+        ResourceChange::Suspend { change, .. } => match change {
+            SuspendChange::Suspend => format!("Suspended {name}: no new Jobs start."),
+            SuspendChange::Resume => format!("Resumed {name}: Jobs start on its schedule again."),
+        },
         _ => format!("Changed {name}."),
     }
 }
@@ -1295,6 +1343,65 @@ mod tests {
         let (text, warning) = stored_text(name, &altered, change_done(&protect, name));
         assert!(warning);
         assert!(!text.contains("Protected"), "{text}");
+    }
+
+    // covers UP-160: a CronJob's Suspend and Resume say what they do from what the review read:
+    // the Jobs running now keep running, and whether a run missed while suspended starts at once.
+    // Neither takes the button, and a value the cluster did not keep is not called suspended.
+    #[test]
+    fn a_cron_jobs_suspension_is_worded_with_what_it_does() {
+        use flint_core::cronjob_suspend::SuspendChange;
+        use flint_core::write::Stored;
+
+        use super::{change_done, stored_text};
+        let change = |change, starting_deadline, active_jobs| ResourceChange::Suspend {
+            change,
+            starting_deadline,
+            active_jobs,
+        };
+        let suspend = change(SuspendChange::Suspend, None, 2);
+        let resume = change(SuspendChange::Resume, None, 0);
+        for (change, ok, title) in [
+            (&suspend, "Suspend", "Suspend web on prod?"),
+            (&resume, "Resume", "Resume web on prod?"),
+        ] {
+            let wording = change_wording(change);
+            assert_eq!((wording.ok, wording.deliberate), (ok, false));
+            let text = dialog_text_saying(&target(), wording, &[], &change_lines(change), "prod");
+            assert_eq!(text.title, title);
+        }
+        assert_eq!(
+            change_lines(&suspend),
+            [
+                "Kubernetes starts no new Job on its schedule until it is resumed.",
+                "The 2 Jobs it started that are running now keep running.",
+                "Sets spec.suspend: true. Nothing else changes.",
+            ]
+        );
+        assert_eq!(
+            change_lines(&change(SuspendChange::Suspend, None, 0))[1],
+            "No Job it started is running now."
+        );
+        assert!(
+            change_lines(&resume)[1].contains("starts a Job for the latest one at once"),
+            "{:?}",
+            change_lines(&resume)
+        );
+        assert_eq!(
+            change_lines(&change(SuspendChange::Resume, Some(300), 0))[1],
+            "A run missed while it was suspended starts at once only if it was due in the last \
+             300 s (its startingDeadlineSeconds)."
+        );
+        let name = "default/nightly on prod";
+        assert_eq!(
+            change_done(&suspend, name),
+            "Suspended default/nightly on prod: no new Jobs start."
+        );
+        let altered =
+            Stored::Altered("the cluster did not keep the spec.suspend value sent".to_owned());
+        let (text, warning) = stored_text(name, &altered, change_done(&suspend, name));
+        assert!(warning);
+        assert!(!text.contains("Suspended"), "{text}");
     }
 
     // covers UP-140: protecting a node Karpenter had already chosen to disrupt is allowed, but
