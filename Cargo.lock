@@ -3024,7 +3024,6 @@ checksum = "43d918654cdd31b25a23a0a200239dafb8e5fbdb96da7299eecafc18ddbe5506"
 dependencies = [
  "anyhow",
  "gpui-fast",
- "gpui-pre",
  "gpui-pre-reqwest",
  "log",
  "rust-embed",
