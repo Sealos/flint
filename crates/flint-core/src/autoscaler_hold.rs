@@ -6,7 +6,8 @@
 //! A KEDA ScaledObject is paused and held by KEDA's own annotations: `paused` stops scaling at
 //! the current count, `paused-replicas` scales its workload to a count and stops there, and wins
 //! when both are set. Resume removes both, and only them: anything else changed during a hold
-//! (the held count included) is kept.
+//! (the held count included) is kept. Like every change here, it is bound to the pause its review
+//! read: a pause or hold set since, by anyone, is a conflict, not removed unseen.
 //!
 //! KEDA versions read `paused` differently: up to 2.12 its mere presence pauses, later ones read
 //! it with Go's `ParseBool` and pause on a value that is not a boolean. So any value but a false
@@ -145,9 +146,6 @@ struct Definition {
     least_held: u32,
     /// The most it can hold at.
     most_held: u32,
-    /// Whether a resume, as a pause and a hold do, needs the live state to be the one reviewed
-    /// when it runs: what it writes depends on that state.
-    resume_binds: bool,
     /// The annotations its state is read from, which a change bound to the state binds to.
     annotations: &'static [&'static str],
     /// The `spec` fields its state is read from, bound as its annotations are.
@@ -167,7 +165,6 @@ const KEDA_SCALED_OBJECT: Definition = Definition {
     least_held: 0,
     // KEDA reads the count as an `int32`.
     most_held: i32::MAX as u32,
-    resume_binds: false,
     annotations: &[KEDA_PAUSED, KEDA_PAUSED_REPLICAS],
     spec: &[],
     state: keda_state,
@@ -181,7 +178,6 @@ const HORIZONTAL_POD_AUTOSCALER: Definition = Definition {
     // `maxReplicas` is at least 1.
     least_held: 1,
     most_held: MOST_SAVED,
-    resume_binds: true,
     annotations: &[HPA_HELD],
     spec: &["minReplicas", "maxReplicas"],
     state: hpa_state,
@@ -279,31 +275,23 @@ pub(crate) fn invalid(kind: &KindId, change: HoldChange, from: HoldState) -> Opt
     Some(format!("Can't {} it: {why}.", change.verb()))
 }
 
-/// What a review of `change` to `live`, of `kind`, binds the change to, exactly as read: the
-/// scale target always (a retargeted autoscaler would hold another workload), and for a change
-/// bound to the state ([`binds_to_state`]) the raw annotations and `spec` fields that state is
-/// read from, so two values that read alike are still told apart. None for a kind without
-/// these actions.
-pub(crate) fn binding(kind: &KindId, change: HoldChange, live: &Value) -> Option<Value> {
+/// What a review of a change to `live`, of `kind`, binds the change to, exactly as read: the
+/// scale target (a retargeted autoscaler would hold another workload), and the raw annotations
+/// and `spec` fields its state is read from, so two values that read alike are still told apart.
+/// Every change is bound to the state: a pause or a hold replaces what it reviewed, an HPA's
+/// resume writes what its reviewed state says, and a KEDA resume must not remove a pause or hold
+/// set after its review. None for a kind without these actions.
+pub(crate) fn binding(kind: &KindId, live: &Value) -> Option<Value> {
     let definition = definition(kind)?;
     let read = |value: Option<&Value>| value.cloned().unwrap_or(Value::Null);
     let mut bound = json!({"scaleTargetRef": read(live.pointer("/spec/scaleTargetRef"))});
-    if binds_to_state(kind, change) {
-        for name in definition.annotations {
-            bound["annotations"][*name] = read(annotation(live, name));
-        }
-        for field in definition.spec {
-            bound["spec"][*field] = read(live.get("spec").and_then(|spec| spec.get(*field)));
-        }
+    for name in definition.annotations {
+        bound["annotations"][*name] = read(annotation(live, name));
+    }
+    for field in definition.spec {
+        bound["spec"][*field] = read(live.get("spec").and_then(|spec| spec.get(*field)));
     }
     Some(bound)
-}
-
-/// Whether `change` to an object of `kind` needs the live state to be the one reviewed when it
-/// runs. A pause or a hold replaces what it reviewed; a KEDA resume removes the pause whatever it
-/// became since, and an HPA's resume writes what its reviewed state says.
-pub(crate) fn binds_to_state(kind: &KindId, change: HoldChange) -> bool {
-    change != HoldChange::Resume || definition(kind).is_some_and(|d| d.resume_binds)
 }
 
 /// The JSON Merge Patch of `change` to `live`, of `kind`, bound to the object's `uid`: none for
@@ -690,11 +678,6 @@ mod tests {
         assert!(refused(HoldAction::Hold, HoldState::Unreadable).is_none());
         assert!(refused(HoldAction::Resume, HoldState::Unreadable).is_none());
         assert!(refused(HoldAction::Resume, HoldState::Scaling).is_some());
-        let kind = scaled_objects();
-        assert!(binds_to_state(&kind, HoldChange::Pause));
-        assert!(binds_to_state(&kind, HoldChange::Hold { replicas: 1 }));
-        assert!(!binds_to_state(&kind, HoldChange::Resume));
-        assert!(binds_to_state(&hpas(), HoldChange::Resume));
     }
 
     fn hpa(min: Option<i64>, max: i64, annotations: Value) -> Value {
@@ -987,9 +970,10 @@ mod tests {
         }
     }
 
-    // covers UP-134, UP-135: a review binds a change to the scale target always, and a change
-    // bound to the state to the raw annotations and range it read: two pauses that read alike
-    // (`paused: "false"` and `"0"`) bind differently.
+    // covers UP-134, UP-135: a review binds every change, a KEDA resume included, to the scale
+    // target and to the raw annotations and range it read: two pauses that read alike
+    // (`paused: "false"` and `"0"`) bind differently, and a hold set since a resume's review no
+    // longer matches it.
     #[test]
     fn a_review_binds_the_target_and_the_raw_pause() {
         let keda = scaled_objects();
@@ -1001,39 +985,29 @@ mod tests {
         let falsy = object(json!({KEDA_PAUSED: "false"}), "web");
         let zero = object(json!({KEDA_PAUSED: "0"}), "web");
         assert_eq!(state(&keda, &falsy), state(&keda, &zero));
-        let hold = HoldChange::Hold { replicas: 0 };
-        assert_ne!(binding(&keda, hold, &falsy), binding(&keda, hold, &zero));
+        assert_ne!(binding(&keda, &falsy), binding(&keda, &zero));
         assert_eq!(
-            binding(&keda, hold, &falsy),
+            binding(&keda, &falsy),
             Some(json!({
                 "scaleTargetRef": {"name": "web"},
                 "annotations": {KEDA_PAUSED: "false", KEDA_PAUSED_REPLICAS: null},
             }))
         );
-        // A KEDA resume removes the pause whatever it became, but not of another target.
-        let resume = HoldChange::Resume;
-        assert_eq!(
-            binding(&keda, resume, &falsy),
-            binding(&keda, resume, &zero)
-        );
         let retargeted = object(json!({KEDA_PAUSED: "false"}), "other");
-        assert_ne!(
-            binding(&keda, resume, &falsy),
-            binding(&keda, resume, &retargeted)
-        );
+        assert_ne!(binding(&keda, &falsy), binding(&keda, &retargeted));
+        let paused = object(json!({KEDA_PAUSED: "true"}), "web");
+        let held_since = object(json!({KEDA_PAUSED_REPLICAS: "0"}), "web");
+        assert_ne!(binding(&keda, &paused), binding(&keda, &held_since));
         let held = object(json!({HPA_HELD: record(2, 10, 3)}), "web");
         assert_eq!(
-            binding(&hpas(), resume, &held),
+            binding(&hpas(), &held),
             Some(json!({
                 "scaleTargetRef": {"name": "web"},
                 "annotations": {HPA_HELD: record(2, 10, 3)},
                 "spec": {"minReplicas": 2, "maxReplicas": 10},
             }))
         );
-        assert_eq!(
-            binding(&KindId::new("apps", "deployments"), resume, &held),
-            None
-        );
+        assert_eq!(binding(&KindId::new("apps", "deployments"), &held), None);
     }
 
     // covers UP-134: a change is kept only with every annotation as sent: `paused` put back

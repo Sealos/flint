@@ -460,6 +460,7 @@ fn run_scenarios(cases: Vec<(&str, AlertConfig, Vec<Step>)>) {
                     problems,
                     unchecked,
                     unverified: &[],
+                    partial: &[],
                 },
                 Down => ClusterSnapshot::Unavailable,
             };
@@ -796,6 +797,7 @@ fn a_pass_that_verified_nothing_is_not_a_recovery() {
                 problems: &[],
                 unchecked: &ALL_KINDS,
                 unverified: &[],
+                partial: &[],
             },
         )
         .unwrap();
@@ -1231,9 +1233,15 @@ fn a_partial_replica_set_read_does_not_split_a_deployment() {
     ];
     let mut owners = OwnerHarness::new();
     assert!(owners.pass(0, &[], Some(&full)).is_empty());
-    owners.quiet(1..=14, &pods, Some(&partial));
-    assert!(owners.open_names().is_empty(), "nothing raises on a guess");
-    assert_eq!(owners.pass(15, &pods, Some(&full)), ["raise web x2"]);
+    // The pod whose owner is known raises; the other is never taken for a ReplicaSet's own.
+    assert_eq!(owners.pass(1, &pods, Some(&partial)), ["raise web x1"]);
+    owners.quiet(2..=14, &pods, Some(&partial));
+    assert_eq!(
+        owners.open_names(),
+        ["Deployment web"],
+        "nothing raises on a guess"
+    );
+    owners.quiet(15..=15, &pods, Some(&full));
     owners.quiet(16..=20, &pods, Some(&partial));
     owners.quiet(21..=40, &pods, Some(&full));
     assert_eq!(owners.open_names(), ["Deployment web"]);
@@ -1319,7 +1327,7 @@ fn a_real_recovery_in_an_outage_resolves_once_owners_are_known() {
         owners.pass(1, std::slice::from_ref(&web), Some(&read)),
         ["raise web x1"]
     );
-    // Web recovers, while another pod of the kind keeps the kind unchecked.
+    // Web recovers, while a pod of unknown owner in its namespace may still be web's.
     let rest = [api];
     owners.quiet(2..=40, &rest, None);
     assert_eq!(owners.open_states(), [OpenAlertState::Unknown]);
@@ -1373,8 +1381,210 @@ fn an_unknown_owner_leaves_other_kinds_checked() {
 fn an_unknown_owner_in_another_cluster_changes_nothing() {
     let pods = [replica_set_pod("web-abc12-1", "web-abc12")];
     let foreign = Classifier::new("cluster-b", at(1)).pods(&pods);
-    let unchecked = unchecked_kinds(&cluster(), &foreign, &[]);
-    assert!(unchecked.is_empty());
+    let pass = ReadPass {
+        problems: &foreign,
+        unchecked: &[],
+        unverified: &[],
+        partial: &[],
+    };
+    let coverage = Coverage::of(&cluster(), &pass, &HashSet::new());
+    assert!(coverage.unchecked.is_empty());
+    assert!(coverage.unknown_owners.is_empty());
+}
+
+/// A crash loop in pod `pod` of Deployment `owner` in `namespace`.
+fn crash_in(namespace: &str, owner: &str, pod: &str) -> Problem {
+    let mut problem = crash(owner, pod);
+    if let ProblemSubject::Container { namespace: ns, .. } = &mut problem.id.subject {
+        *ns = namespace.into();
+    }
+    problem
+}
+
+/// A crash loop in a pod of ReplicaSet `web-abc12`, which could not be read, in namespace `ns`.
+fn unknown_owner_crash() -> Problem {
+    let pods = [replica_set_pod("web-abc12-1", "web-abc12")];
+    let mut problems = Classifier::new(CLUSTER, at(0))
+        .pods_with_replica_sets(&pods, &ReplicaSetIndex::unavailable());
+    assert_eq!(problems.len(), 1);
+    assert!(!problems[0].owner_known);
+    problems.remove(0)
+}
+
+fn rendered(engine: &mut AlertEngine, minute: i64, problems: &[Problem]) -> Vec<String> {
+    let events = engine
+        .observe(&cluster(), at(minute), ClusterSnapshot::complete(problems))
+        .unwrap();
+    events.iter().map(render).collect()
+}
+
+// One crash loop whose owner cannot be resolved defers only what it could belong to: a new crash
+// loop of a known owner raises, and one that recovers elsewhere resolves.
+#[test]
+fn an_unknown_owner_defers_only_the_groups_it_could_belong_to() {
+    let unknown = unknown_owner_crash();
+    let mut engine = AlertEngine::new(config());
+    assert!(rendered(&mut engine, 0, &[]).is_empty());
+    let db = crash_in("data", "db", "db-1");
+    assert_eq!(rendered(&mut engine, 1, &[db]), ["raise db x1"]);
+
+    // The unknown pod arrives; a new crash loop in its own namespace and one elsewhere both raise.
+    let api = crash_in("ns", "api", "api-1");
+    let jobs = crash_in("batch", "jobs", "jobs-1");
+    let both = [unknown.clone(), api.clone(), jobs.clone()];
+    let mut got = rendered(&mut engine, 2, &both);
+    got.sort();
+    assert_eq!(got, ["raise api x1", "raise jobs x1"]);
+
+    // Db, in another namespace, recovers and resolves after its cooldown.
+    for minute in 3..12 {
+        assert!(
+            rendered(&mut engine, minute, &both).is_empty(),
+            "minute {minute}"
+        );
+    }
+    assert_eq!(rendered(&mut engine, 12, &both), ["resolve db"]);
+
+    // Api, in the unknown pod's namespace, may be that pod's: it never resolves meanwhile.
+    for minute in 13..40 {
+        let rest = [unknown.clone(), jobs.clone()];
+        assert!(
+            rendered(&mut engine, minute, &rest).is_empty(),
+            "minute {minute}"
+        );
+    }
+    let states: Vec<(String, OpenAlertState)> = engine
+        .open(CLUSTER)
+        .into_iter()
+        .map(|alert| match alert.key.subject {
+            AlertSubject::Workload { owner, .. } => (owner.name, alert.state),
+            other => (format!("{other:?}"), alert.state),
+        })
+        .collect();
+    assert!(
+        states.contains(&("api".to_owned(), OpenAlertState::Unknown)),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("jobs".to_owned(), OpenAlertState::Open)),
+        "{states:?}"
+    );
+
+    // Once the unknown pod is gone, api clears and resolves as usual.
+    let jobs_only = [jobs];
+    for minute in 40..50 {
+        assert!(
+            rendered(&mut engine, minute, &jobs_only).is_empty(),
+            "minute {minute}"
+        );
+    }
+    assert_eq!(rendered(&mut engine, 50, &jobs_only), ["resolve api"]);
+}
+
+// An outage reported while one kind can never be read ends at the first pass that reads the
+// cluster, so the next outage is reported too.
+#[test]
+fn a_cluster_with_a_kind_it_never_reads_reports_each_outage() {
+    let hpas = [
+        ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::CannotScale),
+        ProblemKind::Scaling(Scaler::Hpa, ScalingIssue::AtMaximum),
+    ];
+    let restricted = || Partial(vec![], hpas.to_vec());
+    run_scenarios(vec![(
+        "outage, recovery, outage",
+        config(),
+        vec![
+            Step(0, restricted(), &[]),
+            Step(1, Down, &[]),
+            Step(3, Down, &["unavailable open=0"]),
+            Step(4, restricted(), &["available"]),
+            Step(10, Down, &[]),
+            Step(12, Down, &["unavailable open=0"]),
+            Step(13, restricted(), &["available"]),
+        ],
+    )]);
+}
+
+fn observe_partial(
+    engine: &mut AlertEngine,
+    minute: i64,
+    problems: &[Problem],
+    partial: &[ProblemKind],
+) -> Vec<String> {
+    let events = engine
+        .observe(
+            &cluster(),
+            at(minute),
+            ClusterSnapshot::Available {
+                problems,
+                unchecked: partial,
+                unverified: &[],
+                partial,
+            },
+        )
+        .unwrap();
+    events.iter().map(render).collect()
+}
+
+const KEDA: [ProblemKind; 2] = [
+    ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+    ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+];
+
+// A ScaledObject's own failure is certain while its HPA cannot be read: it raises, even if the
+// kind's first check was partial, and nothing of the kind resolves until it is fully checked.
+#[test]
+fn a_partly_checked_kind_raises_what_it_finds_and_resolves_nothing() {
+    let mut engine = AlertEngine::new(config());
+    assert!(observe_partial(&mut engine, 0, &[], &KEDA).is_empty());
+    let failing = [scaled_object("orders", ScalingIssue::CannotScale)];
+    assert_eq!(
+        observe_partial(&mut engine, 1, &failing, &KEDA),
+        ["raise orders x1"]
+    );
+    for minute in 2..30 {
+        assert!(
+            observe_partial(&mut engine, minute, &[], &KEDA).is_empty(),
+            "minute {minute}"
+        );
+    }
+    assert_eq!(
+        engine
+            .open(CLUSTER)
+            .iter()
+            .map(|a| a.state)
+            .collect::<Vec<_>>(),
+        [OpenAlertState::Unknown]
+    );
+    // Fully checked again: it clears and resolves after its cooldown.
+    assert!(rendered(&mut engine, 30, &[]).is_empty());
+    assert_eq!(rendered(&mut engine, 40, &[]), ["resolve orders"]);
+}
+
+// A partial kind listed by the caller but not unchecked is simply checked.
+#[test]
+fn partial_means_nothing_for_a_kind_that_was_checked() {
+    let mut engine = AlertEngine::new(config());
+    let observe = |engine: &mut AlertEngine, minute, problems: &[Problem]| {
+        let events = engine
+            .observe(
+                &cluster(),
+                at(minute),
+                ClusterSnapshot::Available {
+                    problems,
+                    unchecked: &[],
+                    unverified: &[],
+                    partial: &KEDA,
+                },
+            )
+            .unwrap();
+        events.iter().map(render).collect::<Vec<_>>()
+    };
+    assert!(observe(&mut engine, 0, &[]).is_empty());
+    let failing = [scaled_object("orders", ScalingIssue::CannotScale)];
+    assert_eq!(observe(&mut engine, 1, &failing), ["raise orders x1"]);
+    assert!(observe(&mut engine, 2, &[]).is_empty());
+    assert_eq!(observe(&mut engine, 12, &[]), ["resolve orders"]);
 }
 
 #[test]
@@ -1579,6 +1789,7 @@ fn an_outage_of_one_kind_does_not_resend_its_overflow() {
         problems: &[],
         unchecked: &[ProblemKind::JobFailed],
         unverified: &[],
+        partial: &[],
     };
     assert!(
         engine
@@ -1623,6 +1834,7 @@ fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
                     problems,
                     unchecked: &[],
                     unverified: &[],
+                    partial: &[],
                 },
             )
             .unwrap()
@@ -1708,6 +1920,7 @@ fn up_141_an_unverified_target_holds_only_its_own_alert() {
                         problems,
                         unchecked: &[],
                         unverified,
+                        partial: &[],
                     },
                 )
                 .unwrap()
@@ -1767,6 +1980,7 @@ fn observe_unverified(
                 problems,
                 unchecked: &[],
                 unverified,
+                partial: &[],
             },
         )
         .unwrap()
@@ -1819,4 +2033,50 @@ fn up_141_alert_on_existing_raises_a_target_unverified_at_the_first_check() {
     assert!(observe_unverified(&mut engine, 0, &[], &[a_key]).is_empty());
     let raised = observe_unverified(&mut engine, 1, &[a], &[]);
     assert!(matches!(raised.as_slice(), [AlertEvent::Raised(_)]));
+}
+
+// A ScaledObject at its maximum all along, hidden while HPAs could not be read at the first
+// check, is baseline when the first full check shows it. One that fails later still raises.
+#[test]
+fn the_first_full_check_after_a_partial_one_is_a_baseline_for_what_it_reveals() {
+    let mut engine = AlertEngine::new(config());
+    assert!(observe_partial(&mut engine, 0, &[], &KEDA).is_empty());
+    let full = [scaled_object("orders", ScalingIssue::AtMaximum)];
+    assert!(rendered(&mut engine, 1, &full).is_empty());
+    assert_eq!(engine.open(CLUSTER).len(), 1);
+    let more = [
+        scaled_object("orders", ScalingIssue::AtMaximum),
+        scaled_object("payments", ScalingIssue::CannotScale),
+    ];
+    assert_eq!(rendered(&mut engine, 2, &more), ["raise payments x1"]);
+}
+
+// Groups that do not fit are reported while a pod of unknown owner defers part of the kind, and
+// a lower count shown meanwhile is not taken for fewer.
+#[test]
+fn overflow_is_reported_while_part_of_a_kind_is_deferred() {
+    let over = MAX_TRACKED_PER_CLUSTER + 2;
+    let crashes = |n: usize| -> Vec<Problem> {
+        (0..n)
+            .map(|i| crash_in("other", &format!("app-{i}"), &format!("app-{i}-1")))
+            .collect()
+    };
+    let mut engine = AlertEngine::new(AlertConfig {
+        burst_limit: 1000,
+        ..config()
+    });
+    assert!(rendered(&mut engine, 0, &[]).is_empty());
+    let mut first = crashes(over);
+    first.push(unknown_owner_crash());
+    let got = rendered(&mut engine, 1, &first);
+    assert!(
+        got.iter().any(|e| e.contains("untracked=2")),
+        "overflow reported with an unknown owner present: {got:?}"
+    );
+    // The same overflow shown again later is nothing new to report.
+    let mut fewer = crashes(over - 1);
+    fewer.push(unknown_owner_crash());
+    let _ = rendered(&mut engine, 7, &fewer);
+    let again = rendered(&mut engine, 13, &first);
+    assert!(!again.iter().any(|e| e.contains("untracked=")), "{again:?}");
 }

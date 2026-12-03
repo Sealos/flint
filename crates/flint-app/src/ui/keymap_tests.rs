@@ -104,8 +104,8 @@ async fn the_keys_move_over_the_rows_and_open_logs_and_a_shell(cx: &mut TestAppC
     assert_eq!(dock_tabs(cx, &t).0, ["web · app"]);
     focus_list(cx, &t);
     t.press(cx, "s");
-    // Both tabs read `web · app`; the kind tells a shell from logs.
-    assert_eq!(dock_tabs(cx, &t).0, ["web · app", "web · app"]);
+    // The shell names the namespace too; the kind tells a shell from logs.
+    assert_eq!(dock_tabs(cx, &t).0, ["web · app", "demo/web · app"]);
     assert_eq!(dock_tab_kinds(cx, &t), [Some("Logs"), Some("Shell")]);
     assert!(!t.has_dialog(cx), "opening logs and a shell asks nothing");
 

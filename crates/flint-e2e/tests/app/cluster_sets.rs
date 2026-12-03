@@ -992,10 +992,7 @@ fn up_128_problems_on_home_and_the_set_dashboard() -> Result<()> {
         FakePod::new("demo", "home-crash", &["app"]),
     );
     app.dispatch("workspace::OpenHome", Value::Null)?;
-    app.wait_for(
-        "/main/problems/status",
-        Equals("No problems found in available data.".into()),
-    )?;
+    app.wait_for("/main/problems/status", Equals("No problems found.".into()))?;
     app.wait_for("/main/problems/total", Equals(0.into()))?;
 
     pick(&app, &[A, B])?;
@@ -1107,6 +1104,59 @@ fn disconnect_keeps_a_watched_cluster_watching() -> Result<()> {
         two.b.requests().len() == before,
         "the disconnected cluster was reached"
     );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
+// covers UP-128
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_128_home_orders_worst_first_and_views_all_problems() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_workloads(&two.a, &[], &["ok-a"]);
+    let crashing: [String; 21] = std::array::from_fn(|i| format!("crash-b-{i}"));
+    seed_workloads(&two.b, &crashing.each_ref().map(String::as_str), &[]);
+
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{}\"\n\
+         [[watched_clusters]]\ncontext = \"{B}\"\nserver = \"{}\"\n",
+        two.a.url(),
+        two.b.url()
+    );
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&settings)
+            .kept_watching(A)
+            .kept_watching(B),
+    )?;
+    let coverage = "2 watched · 2 fully checked";
+    app.wait_for("/main/coverage", Contains(coverage.into()))?;
+    let state = app.wait_for("/main/problems/total", Equals(crashing.len().into()))?;
+    let home = &state["main"];
+    assert!(text(&home["coverage"]).starts_with(coverage), "{home}");
+    assert_eq!(home["worst_first"], true);
+    assert_eq!(home["watched"][0]["cluster"], B);
+    assert_eq!(home["watched"][1]["cluster"], A);
+    for i in 0..2 {
+        let card = &home["watched"][i];
+        assert!(card["updated"].is_string(), "{card}");
+        assert_eq!(card["stale"], false, "{card}");
+    }
+    let problems = &home["problems"];
+    assert_eq!(problems["expanded"], false);
+    assert_eq!(problems["rows"].as_array().map(Vec::len), Some(20));
+
+    app.dispatch("workspace::ToggleHomeOrder", Value::Null)?;
+    let state = app.wait_for("/main/worst_first", Equals(false.into()))?;
+    assert_eq!(state["main"]["watched"][0]["cluster"], A);
+
+    app.dispatch("workspace::ToggleHomeProblems", Value::Null)?;
+    let state = app.wait_for("/main/problems/expanded", Equals(true.into()))?;
+    let rows = &state["main"]["problems"]["rows"];
+    assert_eq!(rows.as_array().map(Vec::len), Some(crashing.len()));
 
     app.quit()?;
     drain_after_quit();

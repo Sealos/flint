@@ -98,6 +98,7 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         problems: problems.into(),
         unchecked: Vec::new(),
         unverified: Vec::new(),
+        partial: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
@@ -1561,4 +1562,94 @@ async fn up_141_a_kept_external_secrets_store_raises_one_alert_with_its_affected
     assert!(alerts[0].contains("2 affected"), "{alerts:?}");
     assert!(!alerts[0].contains("sensitive provider detail"));
     assert!(server.writes().is_empty());
+}
+
+fn alert_for(subject: flint_core::alerts::AlertSubject, kind: ProblemKind) -> AlertEvent {
+    AlertEvent::Raised(flint_core::alerts::Alert {
+        cluster: Arc::from(PROD),
+        key: flint_core::alerts::AlertKey { kind, subject },
+        affected: 1,
+        summary: "x",
+    })
+}
+
+#[test]
+fn an_alert_opens_the_object_it_is_about() {
+    use super::{AlertGoal, AlertObject};
+    use flint_core::alerts::AlertSubject;
+    use flint_core::problems::ProblemOwner;
+
+    let goal = |subject, kind| AlertGoal::of(&alert_for(subject, kind));
+    let object = |kind: &str, namespace: Option<&str>, name: &str| {
+        AlertGoal::Object(AlertObject {
+            kind: kind.into(),
+            namespace: namespace.map(Into::into),
+            name: name.into(),
+        })
+    };
+    assert_eq!(
+        goal(
+            AlertSubject::Pod {
+                namespace: "demo".into(),
+                name: "web-0".into()
+            },
+            ProblemKind::CrashLoop
+        ),
+        object("pods", Some("demo"), "web-0")
+    );
+    assert_eq!(
+        goal(
+            AlertSubject::Node { name: "n1".into() },
+            ProblemKind::NodeNotReady
+        ),
+        object("nodes", None, "n1")
+    );
+    // A workload's pods are one alert, and it opens the workload.
+    let owner = |group: &str, kind: &str| ProblemOwner {
+        group: group.into(),
+        kind: kind.into(),
+        name: "web".into(),
+    };
+    assert_eq!(
+        goal(
+            AlertSubject::Workload {
+                namespace: "demo".into(),
+                owner: owner("apps", "Deployment")
+            },
+            ProblemKind::CrashLoop
+        ),
+        object("Deployment.apps", Some("demo"), "web")
+    );
+    assert_eq!(
+        goal(
+            AlertSubject::Workload {
+                namespace: "demo".into(),
+                owner: owner("", "ReplicationController")
+            },
+            ProblemKind::CrashLoop
+        ),
+        object("ReplicationController.v1", Some("demo"), "web")
+    );
+}
+
+#[test]
+fn an_alert_about_many_opens_the_list_of_problems() {
+    use super::AlertGoal;
+    let summary = AlertEvent::Summary(AlertSummary {
+        cluster: Arc::from(PROD),
+        new: 3,
+        resolved: 0,
+        untracked: 0,
+        highest: Some(ProblemSeverity::Critical),
+    });
+    assert_eq!(AlertGoal::of(&summary), AlertGoal::Overview);
+    let fleet = AlertEvent::FleetSummary(flint_core::alerts::FleetSummary {
+        first: Arc::from(PROD),
+        clusters: 2,
+        new: 3,
+        resolved: 0,
+        untracked: 0,
+        highest: None,
+    });
+    assert_eq!(AlertGoal::of(&fleet), AlertGoal::Fleet);
 }

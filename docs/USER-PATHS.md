@@ -49,6 +49,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   is listed as not watched, with Open and Keep Watching; Keep Watching asks for background sign-in consent as the row
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
+- A line on top says how the watched clusters stand: "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable"
+  (clusters read in part or still starting get a count of their own). Each card says how old its data is ("updated just now" while its cluster is read, "updated
+  12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
+  the Worst first button on the Watched heading switches to the sidebar's order and back.
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context
   name; kubeconfig is never written (UP-90). The row's second line still starts with the real name, the tooltip has the
   full context and server, and an unlock or trust confirmation names both. A name that reads like another context's name
@@ -263,16 +267,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
   in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
   hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
-  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
-  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
-  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
-  API server, the shell ends and says why.
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
+  opened on: if the context points at another server since, Restart shell is refused, naming both. The tab, the tab
+  list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
+  Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
+  asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
+  refused. If the context is re-pointed at another API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
-  and Shift-Cmd-W always does). A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
+  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -281,8 +288,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
-  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
+  shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
@@ -869,6 +876,9 @@ Deferred until cluster sets are scheduled (#199).
 - Home uses the existing feeds of kept-watching clusters. The set dashboard uses the data its cards already have.
 - I can see up to 20 rows, most severe then newest, and the total. Each row names the cluster and object, with
   Flint's summary, a known reason when available, age and the count for a group. Clusters without data are named.
+- On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
+  problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
+  that could be checked." and names the clusters without data or read in part.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
@@ -947,9 +957,10 @@ Deferred until cluster sets are scheduled (#199).
   any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
   stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
-  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  changed during the hold. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pause, hold or resume whose scaler's pause annotations differ from the ones reviewed (even two that read alike, or a
+  pause or held count set since a resume's review), a scaler
   pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
   conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
   and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting

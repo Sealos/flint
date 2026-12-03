@@ -548,7 +548,7 @@ async fn a_pod_rows_menu_opens_logs_previous_logs_and_a_shell(cx: &mut TestAppCo
     click_entry(cx, &t, 2);
     assert_eq!(submenu(cx, &t), ["app (default)", "sidecar"]);
     click_submenu(cx, &t, 2);
-    assert_eq!(dock_tabs(cx, &t).0[2], "web · sidecar");
+    assert_eq!(dock_tabs(cx, &t).0[2], "demo/web · sidecar");
 
     // Logs again from the menu shows the open tab, not a second one; so does Previous Logs
     // (Shift-Cmd-L) from the list.
@@ -594,7 +594,7 @@ async fn keys_open_the_default_container_and_the_menu_picks(cx: &mut TestAppCont
     press(cx, &t, "secondary-l");
     focus_list(cx, &t);
     press(cx, &t, "secondary-shift-e");
-    assert_eq!(dock_tabs(cx, &t).0, ["web · sidecar", "web · sidecar"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["web · sidecar", "demo/web · sidecar"]);
     right_click(cx, &t, "web").await;
     click_entry(cx, &t, 0);
     assert_eq!(submenu(cx, &t), ["app", "sidecar (default)"]);
@@ -604,7 +604,7 @@ async fn keys_open_the_default_container_and_the_menu_picks(cx: &mut TestAppCont
     click_entry(cx, &t, 2);
     assert_eq!(submenu(cx, &t), ["app", "sidecar (default)"]);
     click_submenu(cx, &t, 1);
-    assert_eq!(dock_tabs(cx, &t).0[3], "web · app");
+    assert_eq!(dock_tabs(cx, &t).0[3], "demo/web · app");
     // The default container never restarted: the key says so, while the menu offers the one
     // that did.
     focus_list(cx, &t);
@@ -691,7 +691,7 @@ async fn keys_act_on_the_selected_pod_row(cx: &mut TestAppContext) {
     // Shift-Cmd-E opens a shell in the only container.
     focus_list(cx, &t);
     press(cx, &t, "secondary-shift-e");
-    assert_eq!(dock_tabs(cx, &t).0, ["api · app", "api · app"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["api · app", "demo/api · app"]);
     // Keys reach the action even when it cannot run: it says why.
     assert_eq!(refusal(cx, &t), None);
     focus_list(cx, &t);
@@ -923,7 +923,7 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
         &t,
         Ok(vec![workload_pod("web-c", true, &["app", "proxy"])]),
     );
-    assert_eq!(dock_tabs(cx, &t).0, ["web-c · app"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web-c · app"]);
     let request = t.workspace.read_with(cx, |ws, cx| {
         ws.dock
             .read(cx)
@@ -952,7 +952,10 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
         &t,
         Ok(vec![workload_pod("web-c", true, &["app", "proxy"])]),
     );
-    assert_eq!(dock_tabs(cx, &t).0, ["web-c · app", "web-c · proxy"]);
+    assert_eq!(
+        dock_tabs(cx, &t).0,
+        ["demo/web-c · app", "demo/web-c · proxy"]
+    );
     // One the pod lacks is refused at once.
     assert_eq!(
         dispatch(
@@ -1193,7 +1196,7 @@ async fn a_container_shell_waits_for_the_pod(cx: &mut TestAppContext) {
     .unwrap();
     assert_eq!(dock_tabs(cx, &t).0, Vec::<String>::new());
     show_fetched(cx, &t, pod_detail("web"));
-    assert_eq!(dock_tabs(cx, &t).0, ["web · sidecar"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web · sidecar"]);
 
     feed(cx, &t, pods(&[])).await;
     assert_eq!(
@@ -1932,7 +1935,7 @@ async fn a_cluster_that_is_not_connected_disables_the_actions(cx: &mut TestAppCo
         reason.as_deref(),
         Some("kind-alpha is not connected: connection refused")
     );
-    assert_eq!(dock_tabs(cx, &t).0, ["web · app"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web · app"]);
     // Every entry is unavailable, saying why.
     let why = "kind-alpha is not connected: connection refused";
     assert_eq!(
@@ -2253,7 +2256,7 @@ async fn a_shell_that_gave_up_drops_its_list(cx: &mut TestAppContext) {
     dispatch(cx, &t, "detail::OpenShell", Value::Null).unwrap();
     assert_eq!(pods.waiting(), [Freshness::Current], "a list of its own");
     pods.answer(cx, &t, Ok(vec![workload_pod("web-a", true, &["app"])]));
-    assert_eq!(dock_tabs(cx, &t).0, ["web-a · app"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web-a · app"]);
 }
 
 // covers UP-47, UP-40: the reason an action did not open goes once it no longer applies: when
@@ -2494,7 +2497,7 @@ async fn the_key_refuses_a_default_container_that_is_not_running(cx: &mut TestAp
     click_entry(cx, &t, 3); // After Logs, Previous Logs and its reason.
     assert_eq!(submenu(cx, &t), ["app (default, not running)", "sidecar"]);
     click_submenu(cx, &t, 2);
-    assert_eq!(dock_tabs(cx, &t).0, ["web · sidecar"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web · sidecar"]);
 }
 
 // covers UP-47: the strip that says why takes a row of its own under the list and the pane,
@@ -2573,7 +2576,7 @@ async fn a_late_tab_opens_behind_the_dock_tab_in_use(cx: &mut TestAppContext) {
     draw(cx, &t);
     show_fetched(cx, &t, pod_detail("web"));
     let (titles, _) = dock_tabs(cx, &t);
-    assert_eq!(titles, ["api · app", "web · app"], "opened");
+    assert_eq!(titles, ["demo/api · app", "web · app"], "opened");
     let active = t
         .workspace
         .read_with(cx, |ws, cx| ws.dock.read(cx).active_id());
@@ -2706,7 +2709,7 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
     click_submenu(cx, &t, 3);
     assert_eq!(pods.waiting(), [Freshness::Current]);
     pods.answer(cx, &t, listed());
-    assert_eq!(dock_tabs(cx, &t).0, ["web-c \u{b7} sidecar"]);
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web-c \u{b7} sidecar"]);
 
     // A pod that is not ready is refused, saying so.
     let refused = dispatch(

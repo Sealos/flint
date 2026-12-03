@@ -23,7 +23,8 @@
 //!   [`AlertConfig::alert_on_existing`] is set.
 //! - Availability changes are rate-limited: a cluster reports unavailable at most once per
 //!   [`AlertConfig::burst_window`], all clusters share [`AlertConfig::burst_limit`] changes per
-//!   window, and recovery is reported only by a pass that checked every kind.
+//!   window. Recovery is reported by the first pass that checked any kind, as the outage ends
+//!   there: a cluster with a kind it can never read still reports its next outage.
 //! - A cluster that has never been read starts no outage, unless the caller expects it to be
 //!   readable ([`AlertEngine::observe_expected_unavailable`]), as for one kept watching.
 //!
@@ -37,23 +38,34 @@
 //! - A group already open is not held back, including one in its cooldown.
 //! - A problem at the first check of its kind is baseline at once, so it never raises later.
 //!
+//! # Partly checked kinds
+//!
+//! A kind in [`ClusterSnapshot::Available::partial`] is one whose problems found are certain,
+//! though others may be missing, such as a KEDA ScaledObject's own failure while its HPA cannot
+//! be read. Its problems raise and update alerts as usual. A group of it not seen is
+//! [`OpenAlertState::Unknown`] instead of clearing, so nothing of it resolves.
+//!
+//! A first check that is partial is a baseline for what it found, and the first full check after
+//! it is a baseline for what only that one could see: a ScaledObject at its maximum all along,
+//! shown once its HPA is read, does not raise as new.
+//!
 //! # Unknown owners
 //!
 //! A pod names only its ReplicaSet, which changes on each rollout, so its alert group is known
 //! only once the ReplicaSet has been read. A problem whose owner is not known
-//! ([`Problem::owner_known`] is false) makes its whole kind unchecked for that pass, exactly as
-//! if the caller had listed it in [`ClusterSnapshot::Available`]: nothing of that kind raises or
-//! resolves, and its groups are [`OpenAlertState::Unknown`]. Owners are never guessed from names.
+//! ([`Problem::owner_known`] is false) is left out of the pass, and since it may belong to any
+//! workload in its namespace, the groups of its kind there that are not seen are
+//! [`OpenAlertState::Unknown`]: they neither clear nor resolve. Owners are never guessed from
+//! names. Everything else of the kind raises and resolves as usual, so one pod of unknown owner
+//! does not silence a new crash loop elsewhere.
 //!
-//! Once every problem of the kind has a known owner, normal transitions continue. A group still
-//! seen is open again without an event, one no longer seen starts a full cooldown, and a new
-//! group raises, unless the kind has never been checked, when that pass is its baseline.
+//! Once its owner is known, the problem joins its group: one still open is open again without an
+//! event, one no longer tracked raises, and one not seen any more starts a full cooldown.
 //!
-//! The limit this accepts: while ReplicaSets cannot be read, crash, OOM and image-pull alerts for
-//! ReplicaSet-owned pods wait, and the cluster's "could not be checked" state is what the person
-//! sees. Other owners with a problem of that kind wait too, because the kind is the unit of
-//! checking. A pass with no problem of a kind has nothing of unknown owner, so it still counts
-//! as a check of that kind.
+//! A kind that has not had its first check yet waits for every owner: the whole kind is
+//! unchecked in a pass with a problem of unknown owner, so the baseline is never taken without
+//! one. A pass with no problem of a kind has nothing of unknown owner, so it still counts as a
+//! check of that kind.
 //!
 //! # Text
 //!
@@ -334,6 +346,10 @@ pub enum ClusterSnapshot<'a> {
         /// Alerts of a checked kind that this pass could not judge: any standing for them is
         /// kept as unknown, and nothing raises for them.
         unverified: &'a [AlertKey],
+        /// Of the `unchecked` kinds, those whose problems listed are certain, though others may
+        /// be missing: see [partly checked kinds](self#partly-checked-kinds). The two issues of a
+        /// ScaledObject or of a NodePool are one alert, so they are listed together.
+        partial: &'a [ProblemKind],
     },
     /// The cluster could not be read.
     Unavailable,
@@ -346,6 +362,7 @@ impl<'a> ClusterSnapshot<'a> {
             problems,
             unchecked: &[],
             unverified: &[],
+            partial: &[],
         }
     }
 }
@@ -603,6 +620,9 @@ struct ClusterState {
     /// Targets that could not be verified when their kind had its first check: a problem found
     /// there later was already present at that check, so it is baseline too.
     baseline_pending: HashSet<AlertKey>,
+    /// The alert kinds whose first check was partial and that have not been fully checked since:
+    /// a group the first full check finds was hidden at the first, so it is baseline too.
+    baseline_partial: HashSet<ProblemKind>,
     /// When each present problem with a hold-down was first seen.
     first_seen: HashMap<ProblemId, Timestamp>,
     window: RateWindow,
@@ -761,6 +781,7 @@ impl ClusterState {
             tracked: HashMap::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
+            baseline_partial: HashSet::new(),
             first_seen: HashMap::new(),
             window: RateWindow::new(now),
             unavailable_since: None,
@@ -851,12 +872,19 @@ impl AlertEngine {
                 problems,
                 unchecked,
                 unverified,
+                partial,
             } => {
                 self.admit(cluster, now)?;
                 if let Some(state) = self.clusters.get_mut(cluster) {
                     state.read = true;
                 }
-                Ok(self.observe_available(cluster, now, problems, unchecked, unverified))
+                let pass = ReadPass {
+                    problems,
+                    unchecked,
+                    unverified,
+                    partial,
+                };
+                Ok(self.observe_available(cluster, now, &pass))
             }
         }
     }
@@ -964,9 +992,7 @@ impl AlertEngine {
         &mut self,
         cluster: &Arc<str>,
         now: Timestamp,
-        problems: &[Problem],
-        unchecked: &[ProblemKind],
-        unverified: &[AlertKey],
+        pass: &ReadPass<'_>,
     ) -> Vec<AlertEvent> {
         let config = self.config;
         let Some(state) = self.clusters.get_mut(cluster) else {
@@ -977,29 +1003,28 @@ impl AlertEngine {
         self.fleet.roll(now, &config);
 
         let mut events = Vec::new();
-        let unchecked = unchecked_kinds(cluster, problems, unchecked);
-        let unchecked = unchecked.as_slice();
-        // A pass that verified no kind says nothing about the cluster being readable, and only
-        // one that verified every kind is reported as recovery.
-        if ALL_KINDS.iter().any(|kind| !unchecked.contains(kind)) {
+        let (problems, unverified) = (pass.problems, pass.unverified);
+        let coverage = Coverage::of(cluster, pass, &state.baselined);
+        let unchecked = coverage.unchecked.as_slice();
+        // A pass that verified no kind says nothing about the cluster being readable. One that
+        // verified any ends the outage, and reports the recovery of one that was reported.
+        let readable = ALL_KINDS.iter().any(|kind| !unchecked.contains(kind));
+        if readable {
             state.unavailable_since = None;
         }
-        if state.unavailable_reported
-            && unchecked.is_empty()
-            && self.availability.take(now, &config)
-        {
+        if state.unavailable_reported && readable && self.availability.take(now, &config) {
             state.unavailable_reported = false;
             events.push(AlertEvent::ClusterAvailable {
                 cluster: Arc::clone(cluster),
             });
         }
 
-        let waiting = update_hold_downs(state, cluster, problems, unchecked, now, &config);
+        let waiting = update_hold_downs(state, cluster, problems, &coverage, now, &config);
         let (mut seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
         let resolved = update_tracked(
             state,
             &mut seen,
-            unchecked,
+            &coverage,
             unverified,
             now,
             config.cooldown,
@@ -1030,7 +1055,10 @@ impl AlertEngine {
                 continue;
             }
             let baseline = !config.alert_on_existing
-                && (!state.baselined.contains(&key.kind) || state.baseline_pending.contains(&key));
+                && (!state.baselined.contains(&key.kind)
+                    || state.baseline_pending.contains(&key)
+                    || (state.baseline_partial.contains(&key.kind)
+                        && !coverage.partial.contains(&key.kind)));
             let mut raised = false;
             if !baseline {
                 if state.window.raised < config.burst_limit
@@ -1065,14 +1093,27 @@ impl AlertEngine {
         state
             .baseline_pending
             .retain(|key| unverified.contains(key));
+        state.baseline_partial.extend(
+            first_checked
+                .iter()
+                .map(|kind| alert_kind(*kind))
+                .filter(|kind| coverage.partial.contains(kind)),
+        );
+        state.baseline_partial.retain(|kind| {
+            coverage.partial.contains(kind) || unchecked.iter().any(|k| alert_kind(*k) == *kind)
+        });
         for kind in ALL_KINDS {
             if !unchecked.contains(&kind) {
                 state.baselined.insert(kind);
             }
         }
+        // A kind judged only in part may hold more than it shows: its count only grows.
         for kind in ALL_KINDS.into_iter().filter(|k| !unchecked.contains(k)) {
             let count = untracked.get(&kind).copied().unwrap_or(0);
-            let last = state.last_untracked.insert(kind, count).unwrap_or(0);
+            let last = state.last_untracked.get(&kind).copied().unwrap_or(0);
+            if count >= last || !coverage.partly(kind) {
+                state.last_untracked.insert(kind, count);
+            }
             if count > last {
                 state.window.pending_untracked += count - last;
                 if over_capacity.contains(&kind) {
@@ -1099,23 +1140,91 @@ fn tracking_limit(severity: ProblemSeverity) -> usize {
     }
 }
 
-/// The kinds this pass cannot judge: those the caller named, and any with a problem whose owner
-/// is unknown. See [unknown owners](self#unknown-owners).
-fn unchecked_kinds(
-    cluster: &Arc<str>,
-    problems: &[Problem],
-    unchecked: &[ProblemKind],
-) -> Vec<ProblemKind> {
-    let mut kinds = unchecked.to_vec();
-    for problem in problems {
-        if !problem.owner_known
-            && *problem.id.cluster == **cluster
-            && !kinds.contains(&problem.kind())
-        {
-            kinds.push(problem.kind());
+/// One pass over an available cluster, as [`ClusterSnapshot::Available`] holds it.
+struct ReadPass<'a> {
+    problems: &'a [Problem],
+    unchecked: &'a [ProblemKind],
+    unverified: &'a [AlertKey],
+    partial: &'a [ProblemKind],
+}
+
+/// What a pass can judge.
+struct Coverage<'a> {
+    /// The kinds of which nothing is judged: those the caller named and did not list as partial,
+    /// and one not yet baselined with a problem of unknown owner. See
+    /// [unknown owners](self#unknown-owners).
+    unchecked: Vec<ProblemKind>,
+    /// The alert kinds whose problems found are certain, though others may be missing. See
+    /// [partly checked kinds](self#partly-checked-kinds).
+    partial: Vec<ProblemKind>,
+    /// The kinds and namespaces with a problem of unknown owner, which may be any workload's
+    /// there.
+    unknown_owners: HashSet<(ProblemKind, &'a str)>,
+}
+
+impl<'a> Coverage<'a> {
+    fn of(cluster: &Arc<str>, pass: &ReadPass<'a>, baselined: &HashSet<ProblemKind>) -> Self {
+        let mut unchecked: Vec<ProblemKind> = pass
+            .unchecked
+            .iter()
+            .filter(|kind| !pass.partial.contains(kind))
+            .copied()
+            .collect();
+        let partial = pass
+            .partial
+            .iter()
+            .filter(|kind| pass.unchecked.contains(kind))
+            .map(|kind| alert_kind(*kind))
+            .collect();
+        let mut unknown_owners = HashSet::new();
+        for problem in pass.problems {
+            let kind = problem.kind();
+            if problem.owner_known || *problem.id.cluster != **cluster || unchecked.contains(&kind)
+            {
+                continue;
+            }
+            match problem_namespace(problem) {
+                Some(namespace) if baselined.contains(&kind) => {
+                    unknown_owners.insert((alert_kind(kind), namespace));
+                }
+                _ => unchecked.push(kind),
+            }
+        }
+        Self {
+            unchecked,
+            partial,
+            unknown_owners,
         }
     }
-    kinds
+
+    /// Whether a group of `key` may be present although this pass did not see it.
+    fn may_hide(&self, key: &AlertKey) -> bool {
+        if self.partial.contains(&key.kind) {
+            return true;
+        }
+        match &key.subject {
+            AlertSubject::Workload { namespace, .. } => self
+                .unknown_owners
+                .contains(&(key.kind, namespace.as_str())),
+            _ => false,
+        }
+    }
+
+    /// Whether `kind` was judged only in part.
+    fn partly(&self, kind: ProblemKind) -> bool {
+        let kind = alert_kind(kind);
+        self.partial.contains(&kind) || self.unknown_owners.iter().any(|(k, _)| *k == kind)
+    }
+}
+
+/// The namespace of a pod or container problem, the only ones whose owner can be unknown.
+fn problem_namespace(problem: &Problem) -> Option<&str> {
+    match &problem.id.subject {
+        ProblemSubject::Pod { namespace, .. } | ProblemSubject::Container { namespace, .. } => {
+            Some(namespace)
+        }
+        _ => None,
+    }
 }
 
 /// Updates the [hold-down](self#hold-down) waits from a pass, returning the problems still held.
@@ -1123,10 +1232,11 @@ fn update_hold_downs<'a>(
     state: &mut ClusterState,
     cluster: &Arc<str>,
     problems: &'a [Problem],
-    unchecked: &[ProblemKind],
+    coverage: &Coverage<'_>,
     now: Timestamp,
     config: &AlertConfig,
 ) -> HashSet<&'a ProblemId> {
+    let unchecked = coverage.unchecked.as_slice();
     let mut present = HashSet::new();
     let mut waiting = HashSet::new();
     for problem in problems {
@@ -1150,14 +1260,14 @@ fn update_hold_downs<'a>(
             waiting.insert(&problem.id);
         }
     }
-    state
-        .first_seen
-        .retain(|id, _| present.contains(id) || unchecked.contains(&id.kind));
+    state.first_seen.retain(|id, _| {
+        present.contains(id) || unchecked.contains(&id.kind) || coverage.partly(id.kind)
+    });
     waiting
 }
 
 /// Groups a pass by key, returning the groups and how many problems of each kind cannot be kept.
-/// Problems in `waiting` are left out, as if not yet seen.
+/// Problems in `waiting`, and those of unknown owner, are left out, as if not yet seen.
 fn group(
     cluster: &Arc<str>,
     problems: &[Problem],
@@ -1168,6 +1278,7 @@ fn group(
     let mut oversized: HashMap<ProblemKind, u32> = HashMap::new();
     for problem in problems {
         if *problem.id.cluster != **cluster
+            || !problem.owner_known
             || unchecked.contains(&problem.kind())
             || waiting.contains(&problem.id)
         {
@@ -1198,20 +1309,20 @@ fn group(
 fn update_tracked(
     state: &mut ClusterState,
     seen: &mut HashMap<AlertKey, Seen>,
-    unchecked: &[ProblemKind],
+    coverage: &Coverage<'_>,
     unverified: &[AlertKey],
     now: Timestamp,
     cooldown: SignedDuration,
 ) -> Vec<(AlertKey, Tracked)> {
     let mut resolved = Vec::new();
     state.tracked.retain(|key, entry| {
-        if unchecked.contains(&key.kind) {
+        if coverage.unchecked.contains(&key.kind) {
             entry.status = Status::Unknown;
             return true;
         }
-        if unverified.contains(key) {
-            // A problem the operator itself reports is established even if the rest could not
-            // be verified: it updates the alert instead of raising it again.
+        if unverified.contains(key) || coverage.may_hide(key) {
+            // A problem found is established even if the rest could not be verified, such as
+            // one the operator itself reports: it updates the alert instead of raising it again.
             match seen.remove(key) {
                 Some(group) => {
                     entry.status = Status::Open;

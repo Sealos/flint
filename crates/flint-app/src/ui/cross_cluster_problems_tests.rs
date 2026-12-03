@@ -196,7 +196,10 @@ fn names_uncovered_clusters_and_qualifies_an_empty_list(cx: &mut TestAppContext)
         let coverage = window.try_find("cross-cluster-problem-coverage").unwrap();
         assert_eq!(coverage.label(), Some("Not covered: west"));
         let status = window.try_find("cross-cluster-problem-status").unwrap();
-        assert_eq!(status.label(), Some("No problems found in available data."));
+        assert_eq!(
+            status.label(),
+            Some("No problems in the parts that could be checked.")
+        );
     })
     .unwrap();
 }
@@ -327,10 +330,83 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
     let cleared = only_deployments(Vec::new().into());
     let list = CrossClusterProblems::build([("east", Some(&cleared))], at(180));
     assert!(list.view_state().not_covered.is_empty());
+    let state = list.view_state();
     assert_eq!(
-        list.view_state().status,
-        "No problems found in available data."
+        state.status,
+        "No problems in the parts that could be checked."
     );
+    assert_eq!(state.partial, ["east"]);
+}
+
+// covers UP-128
+#[test]
+fn no_problems_found_only_when_every_cluster_was_fully_checked() {
+    let east = card("east", vec![], vec![]);
+    let west = card("west", vec![], vec![]);
+    let all = CrossClusterProblems::build([("east", Some(&east)), ("west", Some(&west))], at(180));
+    let state = all.view_state();
+    assert_eq!(state.status, "No problems found.");
+    assert!(state.partial.is_empty() && state.not_covered.is_empty());
+    // One cluster with no data: the empty list says what was checked, and names the other.
+    let gap = CrossClusterProblems::build([("east", Some(&east)), ("west", None)], at(180));
+    let state = gap.view_state();
+    assert_eq!(
+        state.status,
+        "No problems in the parts that could be checked."
+    );
+    assert_eq!(state.not_covered, ["west"]);
+}
+
+// covers UP-128
+#[gpui_kit::test]
+fn a_partly_read_cluster_is_named_beside_the_list(cx: &mut TestAppContext) {
+    let mut partial = card("east", vec![], vec![]);
+    partial.state = cluster_card::CardState::Partial("Pods could not be read.".into());
+    let west = card("west", vec![crash("west", "web", 100, None)], vec![]);
+    let problems =
+        CrossClusterProblems::build([("east", Some(&partial)), ("west", Some(&west))], at(180));
+    assert_eq!(problems.view_state().partial, ["east"]);
+    let (window, _) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let partly = window.try_find("cross-cluster-problem-partial").unwrap();
+        assert_eq!(partly.label(), Some("Partly checked: east"));
+    })
+    .unwrap();
+}
+
+// covers UP-128
+#[test]
+fn a_list_past_the_cap_shows_every_row_only_where_it_is_expandable() {
+    let many = card(
+        "east",
+        (0..MAX_PROBLEM_ROWS as i64 + 3)
+            .map(|n| crash("east", &format!("pod-{n}"), n, None))
+            .collect(),
+        vec![],
+    );
+    let build = || CrossClusterProblems::build([("east", Some(&many))], at(180));
+    // A list that does not offer more stays at the cap, whatever its flag says.
+    let capped = build().view_state();
+    assert_eq!(capped.rows.len(), MAX_PROBLEM_ROWS);
+    assert_eq!(capped.total, MAX_PROBLEM_ROWS + 3);
+    assert_eq!(capped.status, "Showing 20 of 23 problem rows.");
+    let offered = build().expandable(false).view_state();
+    assert_eq!(offered.rows.len(), MAX_PROBLEM_ROWS);
+    assert!(!offered.expanded);
+    let all = build().expandable(true).view_state();
+    assert_eq!(all.rows.len(), MAX_PROBLEM_ROWS + 3);
+    assert!(all.expanded);
+    assert_eq!(all.status, "23 problem rows.");
+    // A row past the cap opens only once it is shown.
+    let hidden = build().expandable(false);
+    let last = build().expandable(true).rows.pop().unwrap();
+    let action = OpenCrossClusterProblem {
+        object: last.open,
+        feed: last.feed,
+    };
+    assert!(!hidden.contains(&action));
+    assert!(build().expandable(true).contains(&action));
 }
 
 fn crash_of(namespace: &str, pod: &str, container: &str) -> Problem {
@@ -367,4 +443,18 @@ fn row_ids_stay_apart_whatever_the_names_hold() {
         .map(|row| row.id)
         .collect();
     assert_eq!(ids.len(), 6, "{ids:?}");
+}
+
+// covers UP-128
+#[test]
+fn a_cluster_with_unverified_alerts_is_not_called_fully_checked() {
+    let mut east = card("east", vec![], vec![]);
+    east.complete = false;
+    let list = CrossClusterProblems::build([("east", Some(&east))], at(180));
+    let state = list.view_state();
+    assert_eq!(state.partial, ["east"]);
+    assert_eq!(
+        state.status,
+        "No problems in the parts that could be checked."
+    );
 }
