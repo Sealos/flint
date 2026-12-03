@@ -67,7 +67,7 @@ pub(in crate::ui) const COMPLETED_PODS: &str =
     "Completed and failed pods are removed whatever these options say.";
 
 /// How a resource action is worded. Delete, Drain, a scale to 0 and a hold at 0 cannot be got
-/// back: Enter cancels them. Enter cancels a CronJob's Suspend and Resume too.
+/// back: Enter cancels them.
 fn change_wording(change: &ResourceChange) -> Wording {
     let (title, ok, deliberate) = match change {
         ResourceChange::Delete => ("Delete", "Delete", true),
@@ -88,11 +88,10 @@ fn change_wording(change: &ResourceChange) -> Wording {
             ProtectChange::Unprotect => ("Allow disruption of", "Allow Disruption", false),
         },
         ResourceChange::RefreshExternalSecret { .. } => ("Refresh", "Refresh", false),
-        // A CronJob's suspension stops or starts Jobs on a schedule, and a resume may start a
-        // missed run at once: Enter cancels both, as a conservative default.
+        // Each undoes the other: Enter confirms both, as for Pause and Cordon.
         ResourceChange::Suspend { change, .. } => match change {
-            SuspendChange::Suspend => ("Suspend", "Suspend", true),
-            SuspendChange::Resume => ("Resume", "Resume", true),
+            SuspendChange::Suspend => ("Suspend", "Suspend", false),
+            SuspendChange::Resume => ("Resume", "Resume", false),
         },
         _ => return CAREFUL,
     };
@@ -1353,7 +1352,7 @@ mod tests {
 
     // covers UP-160: a CronJob's Suspend and Resume say what they do from what the review read:
     // the Jobs running now keep running, and whether a run missed while suspended starts at once.
-    // Enter cancels both, and a value the cluster did not keep is not called suspended.
+    // Enter confirms both, and a value the cluster did not keep is not called suspended.
     #[test]
     fn a_cron_jobs_suspension_is_worded_with_what_it_does() {
         use flint_core::cronjob_suspend::SuspendChange;
@@ -1372,10 +1371,10 @@ mod tests {
             (&resume, "Resume", "Resume web on prod?"),
         ] {
             let wording = change_wording(change);
-            assert_eq!((wording.ok, wording.deliberate), (ok, true));
+            assert_eq!((wording.ok, wording.deliberate), (ok, false));
             let text = dialog_text_saying(&target(), wording, &[], &change_lines(change), "prod");
             assert_eq!(text.title, title);
-            assert!(text.default_cancel, "{ok}: Enter cancels");
+            assert!(!text.default_cancel, "{ok}: Enter confirms");
         }
         assert_eq!(
             change_lines(&suspend),

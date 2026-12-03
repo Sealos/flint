@@ -1211,7 +1211,7 @@ Deferred until cluster sets are scheduled (#199).
   reviewed one (an absent field and `false` are told apart), a `startingDeadlineSeconds` other than the reviewed one
   (changed, added or removed), or any change between that read and the write, is a conflict that opens a new review,
   and nothing is overwritten or retried. A cluster that does not keep the value sent shows a warning, not
-  "Suspended". Enter confirms neither: Enter cancels both, and only the button confirms. A protected cluster, a
+  "Suspended". Enter confirms both, as for Pause: each can be undone with the other. A protected cluster, a
   kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
 - **Offered.** Only once the CronJob has loaded: Suspend when `spec.suspend` is absent or `false`, Resume Schedule when
   it is `true`, neither when it holds anything else.
