@@ -339,6 +339,8 @@ fn cluster_picker_and_resource_short_names_by_key() -> Result<()> {
     open_palette(&app, "secondary-k", "clusters")?;
     app.type_text("fake-b")?;
     app.wait_for("/palette/rows/0/label", Equals(TwoClusters::B.into()))?;
+    // The picker's Enter selects the cluster, as the sidebar's does.
+    app.mark_selected(TwoClusters::B);
     press(&app, "enter", "/active_cluster", TwoClusters::B)?;
     app.wait_for("/palette", Equals(Value::Null))?;
     app.wait_for("/nav/status", Equals("ready".into()))?;
