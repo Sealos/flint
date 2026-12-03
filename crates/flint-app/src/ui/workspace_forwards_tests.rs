@@ -580,3 +580,28 @@ async fn closing_the_window_with_a_forward_running_asks_first(cx: &mut TestAppCo
     cx.run_until_parked();
     assert!(cx.update_window(t.window, |_, _, _| ()).is_ok());
 }
+
+#[gpui_kit::test]
+async fn hiding_the_dock_closes_a_forward_row_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18081);
+    adopt_forward(cx, &t, &view, forward);
+    let panel_focus = view.read_with(cx, |v, _| v.tab_focus());
+    cx.update_window(t.window, |_, window, cx| {
+        window.focus(&panel_focus, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    t.press(cx, "down");
+    t.press(cx, "menu");
+    t.find(cx, "popup-menu").expect("the row's menu is open");
+
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+    assert!(t.find(cx, "popup-menu").is_none(), "no menu comes back");
+}

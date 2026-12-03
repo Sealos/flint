@@ -318,6 +318,11 @@ impl PortForwardsView {
         }
     }
 
+    /// Closes the open row menu, if any.
+    pub(in crate::ui) fn dismiss_menu(&self, cx: &mut App) {
+        row_menu::dismiss_open_menu(self, cx);
+    }
+
     fn add_row(
         &mut self,
         forward: PortForward,
