@@ -56,6 +56,9 @@ pub(in crate::ui) struct HomePage {
     /// What the main area showed when it opened: another cluster or set opened meanwhile
     /// leaves it.
     opened_over: Option<MainKey>,
+    /// When each watched cluster's feed was last seen reading it, for the age of values the feed
+    /// no longer refreshes.
+    last_read: std::collections::HashMap<String, Timestamp>,
     /// The cards last read, in sidebar order.
     cards: Vec<HomeCard>,
     problems: CrossClusterProblems,
@@ -316,6 +319,7 @@ impl Workspace {
                 let blocked = home::blocked_reason(*status, may_need_browser);
                 let server = summary.info.server.clone();
                 Some(HomeRead {
+                    last_read: self.home.last_read.get(cluster.as_str()).copied(),
                     read: ClusterRead {
                         cluster: cluster.clone(),
                         shown: names.exact(cluster),
@@ -347,6 +351,17 @@ impl Workspace {
             return;
         }
         let watched = self.home_plan(cx).watched;
+        let seen = Timestamp::now();
+        let model = self.model.read(cx);
+        for (cluster, _) in &watched {
+            if model
+                .core()
+                .telemetry(cluster)
+                .is_some_and(|telemetry| home::is_reading(&telemetry))
+            {
+                self.home.last_read.insert(cluster.clone(), seen);
+            }
+        }
         let reads = self.home_reads(&watched, cx);
         self.home.reading = true;
         self.home.dirty = false;
@@ -375,7 +390,10 @@ impl Workspace {
                         });
                         if !stale {
                             ws.home.cards = cards;
-                            let problems = problems.with_focus(&ws.home.problems, cx);
+                            // The list may have been expanded or collapsed while this read ran.
+                            let problems = problems
+                                .expandable(ws.home.problems_expanded)
+                                .with_focus(&ws.home.problems, cx);
                             // Only a row that held focus gives it back.
                             if ws.home.held_row.as_ref().is_some_and(|held| {
                                 problems.dropped_row_held(&ws.home.problems, held)

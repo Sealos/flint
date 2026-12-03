@@ -147,7 +147,9 @@ impl CrossClusterProblems {
         let mut partial: Vec<String> = cards
             .iter()
             .filter(|(_, card)| {
-                card.is_some_and(|card| card.problems.is_some() && card.state != CardState::Live)
+                card.is_some_and(|card| {
+                    card.problems.is_some() && (card.state != CardState::Live || !card.complete)
+                })
             })
             .map(|(&cluster, _)| cluster.to_owned())
             .collect();

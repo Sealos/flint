@@ -200,8 +200,19 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
     }
 }
 
+/// Whether a feed reads its cluster now: it passes every few seconds, and what it holds is current.
+pub(super) fn is_reading(telemetry: &flint_core::telemetry::ClusterTelemetry) -> bool {
+    !telemetry.stopped
+        && matches!(
+            telemetry.snapshot.availability,
+            Availability::Checked | Availability::Partial
+        )
+}
+
 /// A watched cluster as the workspace found it, for [`build`].
 pub(super) struct HomeRead {
+    /// When Home last saw its feed reading it, before now.
+    pub last_read: Option<Timestamp>,
     pub read: ClusterRead,
     pub status: KeepWatching,
     /// The text of its newest alert.
@@ -286,26 +297,16 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 let inventory = &t.snapshot.inventory;
                 Some((inventory.nodes?, inventory.pods?))
             });
-            let age = telemetry
-                .filter(|t| t.snapshot.availability != Availability::Starting)
-                .map(|t| {
-                    // A feed that reads the cluster passes every few seconds, but `at` moves only
-                    // when what it read changed: it is the age only of values the feed no longer
-                    // refreshes (the cluster can't be read, or the feed stopped).
-                    let reading = !t.stopped
-                        && matches!(
-                            t.snapshot.availability,
-                            Availability::Checked | Availability::Partial
-                        );
-                    if reading {
-                        0
-                    } else {
-                        now.duration_since(t.snapshot.at)
-                            .as_secs()
-                            .max(0)
-                            .unsigned_abs()
-                    }
-                });
+            // `at` moves only when what a feed read changed, so it is no read time: the age of
+            // values a feed no longer refreshes counts from when Home last saw it reading.
+            let age = telemetry.and_then(|t| {
+                if is_reading(t) {
+                    Some(0)
+                } else {
+                    let seen = home.last_read?;
+                    Some(now.duration_since(seen).as_secs().max(0).unsigned_abs())
+                }
+            });
             let card = cluster_card::card(home.read, now);
             let live = card.state.counts();
             HomeCard {
@@ -385,7 +386,10 @@ impl Coverage {
                     &mut coverage.sign_in
                 }
                 (KeepWatching::Paused, _) => &mut coverage.unavailable,
-                (_, Some(CardState::Live)) => &mut coverage.checked,
+                (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
+                    &mut coverage.checked
+                }
+                (_, Some(CardState::Live)) => &mut coverage.partial,
                 (_, Some(CardState::Partial(_))) => &mut coverage.partial,
                 (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
                     &mut coverage.unavailable
@@ -1070,11 +1074,13 @@ mod tests {
                     read: read("prod", None),
                     status: KeepWatching::Watching,
                     latest_alert: Some("Pod web failed".to_owned()),
+                    last_read: None,
                 },
                 HomeRead {
                     read: read("eks", blocked_reason(KeepWatching::NeedsConfirming, false)),
                     status: KeepWatching::NeedsConfirming,
                     latest_alert: None,
+                    last_read: None,
                 },
             ],
             Timestamp::now(),
@@ -1157,6 +1163,7 @@ mod tests {
                 read: read("prod", None),
                 status: KeepWatching::Watching,
                 latest_alert: None,
+                last_read: None,
             }],
             Timestamp::now(),
         )
@@ -1211,6 +1218,7 @@ mod tests {
                         read: read(cluster, None),
                         status: *status,
                         latest_alert: None,
+                        last_read: None,
                     }],
                     Timestamp::now(),
                 )
@@ -1264,11 +1272,12 @@ mod tests {
         assert!(card.stale());
     }
 
-    fn card_with_feed(availability: Availability, age_secs: i64) -> HomeCard {
+    fn card_with_feed(availability: Availability, seen_secs_ago: Option<i64>) -> HomeCard {
         let mut telemetry = ClusterTelemetry::for_tests(availability, Default::default(), false);
         let now = Timestamp::now();
+        // Far in the past: `at` is when the values last changed, and no read time.
         std::sync::Arc::make_mut(&mut telemetry.snapshot).at = now
-            .checked_sub(jiff::SignedDuration::from_secs(age_secs))
+            .checked_sub(jiff::SignedDuration::from_secs(86400))
             .unwrap();
         let mut feed = read("a", None);
         feed.telemetry = Some(telemetry);
@@ -1277,6 +1286,10 @@ mod tests {
                 read: feed,
                 status: KeepWatching::Watching,
                 latest_alert: None,
+                last_read: seen_secs_ago.map(|secs| {
+                    now.checked_sub(jiff::SignedDuration::from_secs(secs))
+                        .unwrap()
+                }),
             }],
             now,
         )
@@ -1286,14 +1299,13 @@ mod tests {
     #[test]
     fn a_feed_that_read_the_cluster_gives_its_card_an_age() {
         // Values a feed still refreshes are current, however long ago they last changed.
-        assert_eq!(card_with_feed(Availability::Checked, 90).age, Some(0));
-        // The age of values kept after the cluster went away keeps growing.
-        assert_eq!(
-            card_with_feed(Availability::CannotBeChecked(None), 400).age,
-            Some(400)
-        );
-        // A feed that has read nothing yet has no age.
-        assert_eq!(card_with_feed(Availability::Starting, 0).age, None);
+        assert_eq!(card_with_feed(Availability::Checked, None).age, Some(0));
+        // Values kept after the cluster went away age from when Home last saw it read.
+        let lost = Availability::CannotBeChecked(None);
+        assert_eq!(card_with_feed(lost.clone(), Some(400)).age, Some(400));
+        // A cluster never seen read has no age, and nor has one that has read nothing yet.
+        assert_eq!(card_with_feed(lost, None).age, None);
+        assert_eq!(card_with_feed(Availability::Starting, None).age, None);
     }
 
     #[test]
