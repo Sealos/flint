@@ -562,7 +562,7 @@ fn coverage_follows_the_running_watch_and_any_sign_in_wait() {
     }
     assert_eq!(
         background(&down, KeepWatching::Watching, None, false),
-        Coverage::NotWatched
+        Coverage::Watching
     );
     assert_eq!(
         background(&down, KeepWatching::Off, None, true),

@@ -1361,23 +1361,23 @@ pub fn set_pinned_cluster(
     context: &str,
     pinned: bool,
 ) -> Result<Settings, SettingsError> {
-    let current = load_settings(dir)?;
-    if current.pinned_clusters.iter().any(|name| name == context) == pinned {
-        return Ok(current);
-    }
-    edit_settings(dir, |table, _| {
+    edit_settings_if_changed(dir, |table, _| {
         let mut pins = match table.remove("pinned_clusters") {
             Some(toml::Value::Array(pins)) => pins,
             _ => Vec::new(),
         };
-        pins.retain(|entry| entry.as_str() != Some(context));
-        if pinned {
-            pins.push(toml::Value::String(context.to_owned()));
+        let was = pins.iter().any(|entry| entry.as_str() == Some(context));
+        if was != pinned {
+            pins.retain(|entry| entry.as_str() != Some(context));
+            if pinned {
+                pins.push(toml::Value::String(context.to_owned()));
+            }
         }
+        let changed = was != pinned;
         if !pins.is_empty() {
             table.insert("pinned_clusters".into(), toml::Value::Array(pins));
         }
-        Ok(())
+        Ok(changed)
     })
 }
 

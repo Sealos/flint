@@ -850,7 +850,11 @@ impl<'a> Coverage<'a> {
             return Self::Paused;
         }
         match view.map(|view| view.status) {
-            Some(KeepWatching::Watching) if connected => Self::Watching,
+            // The core keeps it watched without the foreground slot ever connecting, so its own
+            // status counts, not the slot's.
+            Some(KeepWatching::Watching) if !matches!(state, ConnectionState::Failed(_)) => {
+                Self::Watching
+            }
             _ if sign_in_waits => Self::NeedsSignIn,
             Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming) => Self::NeedsSignIn,
             Some(KeepWatching::Paused) => Self::Paused,
