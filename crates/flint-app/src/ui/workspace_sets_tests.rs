@@ -2081,9 +2081,10 @@ async fn close_fleet_results(cx: &mut TestAppContext, t: &TestWorkspace) {
     })
     .await;
     t.click(cx, "ok");
+    // Its exit animation over too: no OK of it is left drawn.
     cx.wait_for(t.window, WAIT, |window, cx| {
         window.render_frame(cx);
-        !confirm::any_open(window, cx)
+        window.find_all("ok").is_empty() && !confirm::any_open(window, cx)
     })
     .await;
 }
@@ -2221,8 +2222,11 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     );
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
-    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
-        .await;
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1 && confirm::any_open(window, cx)
+    })
+    .await;
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     let plan = cx
