@@ -241,20 +241,29 @@ impl Clipboard {
     fn text() -> Result<String> {
         Ok(String::from_utf8(Command::new("pbpaste").output()?.stdout)?)
     }
-}
 
-impl Drop for Clipboard {
-    fn drop(&mut self) {
-        let restored = Command::new("pbcopy")
+    /// Puts `bytes` on the clipboard, as a copy from another app does.
+    fn set(bytes: &[u8]) -> std::io::Result<()> {
+        let status = Command::new("pbcopy")
             .stdin(Stdio::piped())
             .spawn()
             .and_then(|mut child| {
                 if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(&self.0)?;
+                    stdin.write_all(bytes)?;
                 }
                 child.wait()
-            });
-        if let Err(e) = restored {
+            })?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("pbcopy: {status}")))
+        }
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        if let Err(e) = Clipboard::set(&self.0) {
             eprintln!("could not restore the clipboard: {e}");
         }
     }
@@ -338,7 +347,7 @@ fn up_41_shell_into_a_container() -> Result<()> {
         json!({"state": "running", "command": "bash"})
     );
     assert_eq!(tab["status_text"], "Running bash");
-    assert_eq!(tab["title"], format!("{WEB} · nginx"));
+    assert_eq!(tab["title"], format!("demo/{WEB} · nginx"));
     // The tab names its cluster.
     assert_eq!(tab["cluster"]["context"], cluster.context.as_str());
     assert_eq!(tab["cluster"]["chip"], FAKE_CHIP);
@@ -516,7 +525,7 @@ fn up_41_shell_into_a_container() -> Result<()> {
 
     // Closing the tabs ends their sessions.
     for id in [restarted, shell, logs] {
-        app.dispatch("dock::CloseTab", json!({"tab": id}))?;
+        close_tab(&app, id)?;
     }
     app.wait_for("/dock/tabs", Equals(json!([])))?;
     until("no open exec", || fake.open_exec_sessions(), |n| *n == 0)?;
@@ -559,7 +568,10 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         &at(i, "status"),
         Equals(json!({"state": "running", "command": "/bin/sh"})),
     )?;
-    assert_eq!(tab_at(&state, i)["title"], format!("{PODINFO} · podinfo"));
+    assert_eq!(
+        tab_at(&state, i)["title"],
+        format!("demo/{PODINFO} · podinfo")
+    );
     wait_for_row(&app, i, "~ $")?;
     assert_eq!(exec_commands(fake), [["bash"], ["/bin/sh"]]);
     let sessions = fake.exec_sessions();
@@ -604,6 +616,36 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("enter")?;
     wait_for_row(&app, i, "two")?;
+
+    // One line ending in Return would run at once too: it asks the same way, naming the pod,
+    // namespace and cluster and showing the line. Enter cancels and sends nothing; only Paste
+    // sends it.
+    Clipboard::set(b"echo three\n")?;
+    app.dispatch("terminal::PasteText", Value::Null)?;
+    let state = app.wait_for("/dialog/title", Equals("Paste and run 1 line?".into()))?;
+    let text = state["dialog"]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with(&format!(
+            "Into pod {PODINFO}, container podinfo, in namespace demo on {}:\n\n│ echo three\n",
+            cluster.context
+        )),
+        "{text}"
+    );
+    assert_eq!(state["dialog"]["buttons"], json!(["Paste", "Cancel"]));
+    app.screenshot_themes("up41-shell-paste-one-line-question")?;
+    dismiss(&app, "enter")?;
+    app.wait_for("/focus", Equals("shell".into()))?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !String::from_utf8_lossy(&exec.stdin()).contains("echo three"),
+        "Enter cancelled the paste"
+    );
+    app.dispatch("terminal::PasteText", Value::Null)?;
+    app.wait_for("/dialog/title", Equals("Paste and run 1 line?".into()))?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    wait_for_stdin(&exec, b"echo three\r")?;
+    wait_for_row(&app, i, "three")?;
     drop(clipboard);
 
     // A pod with several containers: the row menu's Shell picks one, the default marked and
@@ -647,7 +689,10 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         &at(j, "status"),
         Equals(json!({"state": "running", "command": "/bin/sh"})),
     )?;
-    assert_eq!(tab_at(&state, j)["title"], format!("{MULTI} · sidecar"));
+    assert_eq!(
+        tab_at(&state, j)["title"],
+        format!("demo/{MULTI} · sidecar")
+    );
     wait_for_row(&app, j, "/ #")?;
     let requests = fake.exec_requests();
     let picked: Vec<(Option<String>, Vec<String>)> = requests[2..]
@@ -670,13 +715,13 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
         Ok(())
     })?;
     let state = app.wait_for(&at(k, "status/state"), Equals("running".into()))?;
-    assert_eq!(tab_at(&state, k)["title"], format!("{MULTI} · app"));
+    assert_eq!(tab_at(&state, k)["title"], format!("demo/{MULTI} · app"));
     assert_eq!(state["menu"], Value::Null);
     wait_for_row(&app, k, &format!("root@{MULTI}:/#"))?;
     assert_eq!(fake.last_exec().context("an exec")?.container(), "app");
 
     for id in [sh, sidecar, default] {
-        app.dispatch("dock::CloseTab", json!({"tab": id}))?;
+        close_tab(&app, id)?;
     }
     app.wait_for("/dock/tabs", Equals(json!([])))?;
     until("no open exec", || fake.open_exec_sessions(), |n| *n == 0)?;
@@ -805,10 +850,74 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
         "every failed tab stays until closed"
     );
     for id in tab_ids(&state) {
-        app.dispatch("dock::CloseTab", json!({"tab": id}))?;
+        close_tab(&app, id)?;
     }
     app.wait_for("/dock/tabs", Equals(json!([])))?;
     until("no open exec", || fake.open_exec_sessions(), |n| *n == 0)?;
+    Ok(())
+}
+
+// covers UP-41: Restart Shell goes back only to the server its tab was opened on. Once the
+// context points at another server, it is refused, naming both, and no exec reaches either.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_41_restart_stays_on_the_shells_server() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let other = FakeApiServer::start_blocking(Options::default())?;
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    open_live(&app, "pods", 17)?;
+    app.select_row(Some("demo"), WEB)?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    let (shell, i) = open_web_shell(&app)?;
+    run(&app, "exit 0")?;
+    app.wait_for(&at(i, "status/state"), Equals("exited".into()))?;
+
+    // The context moves to another server; the app reconnects to it.
+    app.edit_kubeconfig([&cluster.kubeconfig], || {
+        other.write_kubeconfig(&cluster.kubeconfig, None)
+    })?;
+    until(
+        "a request to the second server",
+        || other.requests().len(),
+        |count| *count > 0,
+    )?;
+    app.wait_for(
+        "/clusters",
+        Any(json!({"name": cluster.context, "connection": "connected"})),
+    )?;
+
+    // Restart Shell on the ended tab is refused, saying why: no tab opens and no exec is made.
+    app.dispatch("dock::ActivateTab", json!({"tab": shell}))?;
+    app.wait_for("/dock/active", Equals(shell.into()))?;
+    app.dispatch("dock::RestartShell", Value::Null)?;
+    let state = app.wait_for("/banners", Any(json!({"id": "action-error"})))?;
+    let banner = state["banners"]
+        .as_array()
+        .and_then(|b| b.iter().find(|b| b["id"] == "action-error"))
+        .context("the refusal")?;
+    let text = banner["text"].as_str().unwrap_or_default();
+    let server = |url: &str| url.trim_end_matches('/').to_owned();
+    assert_eq!(
+        text,
+        format!(
+            "Can't restart the shell: the context {} now points at {}, not {}, where this shell \
+             was opened. Open a new shell from the pod to reach the new server.",
+            cluster.context,
+            server(&other.url()),
+            server(&cluster.server)
+        )
+    );
+    assert_eq!(tab_ids(&state), [shell], "no new tab");
+    app.screenshot_themes("up41-shell-restart-repointed")?;
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fake.exec_requests().len(), 1, "only the first shell");
+    assert!(
+        other.exec_requests().is_empty(),
+        "nothing on the new server"
+    );
+    close_tab(&app, shell)?;
     Ok(())
 }
 
@@ -907,10 +1016,30 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
     app.wait_for("/dock/height", Equals((kept as u64).into()))?;
 
     // Closing the tabs ends their sessions: Cmd-W with the dock focused, Cmd-W with focus in the
-    // list (it closes the active tab there too, not the window: #177), and Close Dock Tab.
+    // list (it closes the active tab there too, not the window: #177), and Close Dock Tab. The
+    // running shell asks first, naming its pod and cluster; Enter keeps it.
     app.dispatch("dock::ActivateTab", json!({"tab": shell}))?;
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("secondary-w")?;
+    let state = app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    let text = state["dialog"]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains(&format!(
+            "pod {WEB}, container nginx, in namespace demo on {}",
+            TwoClusters::A
+        )),
+        "{text}"
+    );
+    assert_eq!(state["dialog"]["buttons"], json!(["End Shell", "Cancel"]));
+    app.screenshot_themes("up42-close-running-shell")?;
+    dismiss(&app, "enter")?;
+    let state = app.state()?;
+    assert_eq!(tab_ids(&state).len(), 3, "Enter keeps the shell");
+    assert_eq!(a.open_exec_sessions(), 1);
+    app.wait_for("/focus", Equals("shell".into()))?;
+    app.press_key("secondary-w")?;
+    app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    app.dispatch("ui::Confirm", Value::Null)?;
     let state = app.wait_for("/dock/tabs", Test::at_most(2))?;
     assert_eq!(tab_ids(&state), [logs, b_logs]);
     until(
@@ -1140,7 +1269,7 @@ fn up_41_shell_on_kind() -> Result<()> {
     wait_for_row(&app, j, "from-sh")?;
 
     for id in [bash, sh] {
-        app.dispatch("dock::CloseTab", json!({"tab": id}))?;
+        close_tab(&app, id)?;
     }
     app.wait_for("/dock/tabs", Equals(json!([])))?;
     drop(app);

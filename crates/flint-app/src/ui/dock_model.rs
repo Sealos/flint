@@ -504,6 +504,22 @@ pub fn repointed_note(context: &str) -> String {
     )
 }
 
+/// Why Restart Shell refuses a tab opened on server `was` of `context`, which points at `now`
+/// instead (`None`: no server).
+pub fn restart_server_changed(context: &str, was: Option<&str>, now: Option<&str>) -> String {
+    let server = |s: Option<&str>| {
+        s.map_or("no API server".to_owned(), |s| {
+            flint_core::redact::server_url(&normalize_server(s))
+        })
+    };
+    format!(
+        "the context {context} now points at {}, not {}, where this shell was opened. Open a \
+         new shell from the pod to reach the new server.",
+        server(now),
+        server(was)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +846,24 @@ mod tests {
         assert!(!tip.contains("Disconnecting ends"), "{tip}");
         let LiveBadge { tip, .. } = live_badge(LiveSessions { shells: 1, logs: 0 }, 0).unwrap();
         assert!(tip.ends_with("Disconnecting ends them."), "{tip}");
+    }
+
+    // covers UP-41: Restart Shell names both servers when the context moved, credentials left
+    // out.
+    #[test]
+    fn a_moved_context_refusal_names_both_servers() {
+        assert_eq!(
+            restart_server_changed(
+                "prod",
+                Some("https://10.0.0.1:6443/"),
+                Some("https://admin:pw@10.0.0.9:6443")
+            ),
+            "the context prod now points at https://10.0.0.9:6443, not https://10.0.0.1:6443, \
+             where this shell was opened. Open a new shell from the pod to reach the new server."
+        );
+        assert!(
+            restart_server_changed("prod", Some("https://a"), None)
+                .starts_with("the context prod now points at no API server, not https://a,")
+        );
     }
 }

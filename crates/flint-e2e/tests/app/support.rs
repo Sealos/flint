@@ -239,6 +239,30 @@ pub fn open_dialog(app: &App, action: &str) -> Result<String> {
         .to_owned())
 }
 
+/// Closes dock tab `id` (Close Tab), confirming the question a running shell's tab asks first,
+/// and waits until it is gone.
+pub fn close_tab(app: &App, id: u64) -> Result<()> {
+    let tab = |state: &Value| -> Option<Value> {
+        state["dock"]["tabs"]
+            .as_array()
+            .and_then(|tabs| tabs.iter().find(|t| t["id"] == id).cloned())
+    };
+    let live_shell =
+        tab(&app.state()?).is_some_and(|t| t["kind"] == "shell" && t["shell"]["live"] == true);
+    app.dispatch("dock::CloseTab", json!({ "tab": id }))?;
+    if live_shell {
+        app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+        app.dispatch("ui::Confirm", Value::Null)?;
+        app.wait_for("/dialog", Equals(Value::Null))?;
+    }
+    until(
+        "the tab to close",
+        || app.state().map(|s| tab(&s).is_none()),
+        |closed| matches!(closed, Ok(true)),
+    )??;
+    Ok(())
+}
+
 /// Closes the open dialog with `key` and waits until it is gone.
 pub fn dismiss(app: &App, key: &str) -> Result<()> {
     app.press_key(key)?;

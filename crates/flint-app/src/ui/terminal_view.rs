@@ -232,7 +232,7 @@ impl TerminalView {
         }
     }
 
-    #[cfg(test)]
+    /// What the tab runs: the cluster, namespace, pod and container.
     pub fn request(&self) -> &ShellRequest {
         &self.request
     }
@@ -615,6 +615,20 @@ impl TerminalView {
                 Some(self.chip.1.clone()),
                 theme,
             ))
+            // And where in it: the namespace, pod and container, whatever the program titles
+            // itself.
+            .child({
+                let tooltip = SharedString::from(self.request.tooltip());
+                div()
+                    .id("terminal-target")
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .truncate()
+                    .aria_label(tooltip.clone())
+                    .child(self.request.title())
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .test_support()
+            })
             .when_some(title, |el, title| {
                 el.child(
                     div()

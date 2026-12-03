@@ -38,6 +38,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::compare::CompareView;
+use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
 use super::dock_model::{self, LiveSessions, StripFit, TabCluster, chip_labels, chip_tooltip};
 use super::focus::release_unfocused_input;
@@ -50,7 +51,7 @@ use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
     PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
-use super::terminal_model::ShellRequest;
+use super::terminal_model::{self, ShellRequest};
 use super::terminal_view::TerminalView;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
@@ -875,9 +876,44 @@ impl Dock {
         }
     }
 
+    /// Closes tab `id` (its close button, Close Tab, Cmd-W and the File menu's Close Dock Tab
+    /// all come here), asking first if it holds a shell still running: closing ends it, and
+    /// whatever runs in it, in the pod. Enter cancels that question; only its OK closes the tab.
+    fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.close_question(id, cx) else {
+            self.close_now(id, window, cx);
+            return;
+        };
+        let dock = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |window, cx| {
+            let _ = dock.update(cx, |dock, cx| dock.close_now(id, window, cx));
+        });
+    }
+
+    /// What closing tab `id` asks first, if anything: whether to end its shell, while that shell
+    /// runs (or is still connecting). Other tabs, and a shell that ended, close at once.
+    pub(in crate::ui) fn close_question(&self, id: u64, cx: &App) -> Option<DialogText> {
+        let DockTab::Shell(view) = self.tab(id)? else {
+            return None;
+        };
+        let view = view.read(cx);
+        if !view.is_live() {
+            return None;
+        }
+        let (title, text) = terminal_model::close_question(view.request());
+        Some(DialogText {
+            title,
+            text,
+            ok: "End Shell".into(),
+            cancel: "Cancel".into(),
+            id: "close-shell-description",
+            default_cancel: true,
+        })
+    }
+
     /// Closes tab `id`, ending its session. The tab next to it is shown; closing the last one
     /// hides the dock.
-    fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_now(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
