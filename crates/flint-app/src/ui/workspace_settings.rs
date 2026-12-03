@@ -22,14 +22,15 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
 use gpui_kit::*;
 
+use super::super::alert_center::SendTestNotification;
 use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
 use super::super::settings_keep_watching::KeepWatchingColumn;
 use super::super::settings_view::{
-    self, ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications,
-    EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl,
-    RevertSettings, SaveSettings, Saving, ShowSettingsSection, Stop, Then,
+    self, ActivateSettingsControl, AlertsNotes, CloseSettings, EditAppearance,
+    EditDesktopNotifications, EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings,
+    PreviousSettingsControl, RevertSettings, SaveSettings, Saving, ShowSettingsSection, Stop, Then,
 };
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::SettingsState;
@@ -591,6 +592,9 @@ impl Workspace {
                     .is_on();
                 self.edit_settings(Change::DesktopNotifications(!on), cx)
             }
+            Stop::SendTestNotification => {
+                window.dispatch_action(Box::new(SendTestNotification), cx)
+            }
             Stop::WatchMode(mode) => self.edit_settings(Change::WatchMode(mode), cx),
             Stop::Threshold(stop) => self.activate_threshold_stop(stop, window, cx),
             Stop::Network(stop) => self.activate_network_stop(stop, window, cx),
@@ -634,7 +638,7 @@ impl Workspace {
             model.settings_error.is_some(),
             &clusters,
             &keep,
-            super::super::alert_center::refusal(cx),
+            AlertsNotes::from_center(cx),
             theme,
         ))
     }
@@ -661,7 +665,10 @@ impl Workspace {
             .global_alerts_while(model.any_kept_watching());
         state.desktop_notifications = alerts.is_on();
         state.alerts = alerts.label();
-        state.alerts_refusal = super::super::alert_center::refusal(cx).filter(|_| alerts.is_on());
+        let notes = AlertsNotes::from_center(cx);
+        state.alerts_refusal = notes.refusal.filter(|_| alerts.is_on());
+        state.alerts_delivery = notes.delivery;
+        state.alerts_test = notes.test;
         state
     }
 
