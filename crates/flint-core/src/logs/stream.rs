@@ -20,6 +20,7 @@ use tokio::time::Sleep;
 use super::line::{LineSource, LogLine, MAX_LINE_BYTES, Severity};
 use super::session::{
     ContainerWait, FailedHop, LogOptions, LogSince, LogState, LogTarget, PREVIOUS_NOT_AVAILABLE,
+    PodPin, SessionRead,
 };
 use super::source::{
     AfterEnd, CRASH_LOOP, ErrorKind, LogError, LogRequest, LogSource, RawLine, RawLines,
@@ -206,7 +207,10 @@ fn fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
+const UNPINNED_NOTICE: &str = "Following by name because the pod UID could not be read. A replacement pod cannot be detected.";
+
 enum Phase {
+    Identify(BoxFuture<'static, Result<Option<String>, LogError>>),
     Connect(BoxFuture<'static, Result<RawLines, LogError>>),
     Read(RawLines),
     CheckEnd(BoxFuture<'static, Result<AfterEnd, LogError>>),
@@ -216,6 +220,7 @@ enum Phase {
 
 /// The next outcome of a stream, from [`Stream::poll_step`].
 pub(crate) enum Step {
+    Identified(Result<Option<String>, LogError>),
     Opened(Result<RawLines, LogError>),
     Line(Result<RawLine, LogError>),
     Eof,
@@ -240,6 +245,7 @@ pub(crate) struct Stream {
     start_wait: Retry,
     /// The pod set this stream belongs to (workload sessions).
     member: Option<Member>,
+    single_pin: Option<PodPin>,
     phase: Phase,
     state: LogState,
     /// The state changed in the current [`Stream::handle`].
@@ -292,15 +298,17 @@ impl Stream {
     pub fn new(
         source: Arc<dyn LogSource>,
         target: LogTarget,
-        options: LogOptions,
+        read: SessionRead,
         tail: i64,
         backoff: Backoff,
         member: Option<Member>,
     ) -> Self {
+        let single_pin = member.is_none().then_some(read.pod_pin);
         let mut stream = Stream {
+            single_pin,
             source,
             target,
-            options,
+            options: read.options,
             tail,
             retry: Retry::new(backoff),
             start_wait: Retry::new(backoff),
@@ -323,8 +331,11 @@ impl Stream {
             cluster_error: false,
             confirm_uid: false,
         };
-        let first = stream.first_request();
-        stream.phase = Phase::Connect(stream.source.open(&first));
+        stream.phase = if stream.needs_uid() {
+            Phase::Identify(stream.source.pod_uid(&stream.target))
+        } else {
+            stream.reopen()
+        };
         stream
     }
 
@@ -355,13 +366,43 @@ impl Stream {
         self.phase = self.end_with(error);
     }
 
+    fn needs_uid(&self) -> bool {
+        self.single_pin
+            .as_ref()
+            .is_some_and(|pin| pin.get().is_none())
+    }
+
+    fn unpinned(&self) -> bool {
+        matches!(
+            self.single_pin.as_ref().and_then(|pin| pin.get()),
+            Some(None)
+        )
+    }
+
+    fn follows(&self) -> bool {
+        self.options.follow && !self.options.previous
+    }
+
+    pub fn follow_notice(&self) -> Option<&'static str> {
+        (self.unpinned() && self.follows()).then_some(UNPINNED_NOTICE)
+    }
+
+    fn single_uid(&self) -> Option<&str> {
+        self.single_pin.as_ref()?.get()?.as_deref()
+    }
+
+    fn uid(&self) -> Option<&str> {
+        self.single_uid()
+            .or_else(|| self.member.as_ref().map(|member| member.uid.as_str()))
+    }
+
     /// The first request: as asked, with the tail as given.
     fn first_request(&self) -> LogRequest {
         LogRequest {
             target: self.target.clone(),
-            uid: self.member.as_ref().map(|m| m.uid.clone()),
-            confirm_uid: self.confirm_uid,
-            follow: self.options.follow && !self.options.previous && !self.draining,
+            uid: self.uid().map(str::to_owned),
+            confirm_uid: self.confirm_uid || self.single_uid().is_some(),
+            follow: self.follows() && !self.draining,
             tail_lines: Some(self.tail),
             since: self.options.since,
             previous: self.options.previous,
@@ -394,6 +435,7 @@ impl Stream {
             return Poll::Ready(Step::Expired);
         }
         match &mut self.phase {
+            Phase::Identify(lookup) => lookup.poll_unpin(cx).map(Step::Identified),
             Phase::Connect(open) => open.poll_unpin(cx).map(Step::Opened),
             Phase::Read(lines) => {
                 // A line that is ready goes first: it may complete the overlap.
@@ -438,6 +480,17 @@ impl Stream {
             }
         );
         let next = match step {
+            Step::Identified(Ok(uid)) => {
+                let request = self.first_request();
+                let pin = self.single_pin.as_ref().expect("single-pod lookup");
+                if pin.set(uid).is_ok() {
+                    // A known UID is checked again after opening, before delivery.
+                    self.connect(&request)
+                } else {
+                    // An overlapping range read established the pin first.
+                    self.reopen()
+                }
+            }
             // The kubelet could not read the log. For the previous instance that is the end.
             // For the current one it is an end of stream like any other, with the kubelet's
             // words as the error: not following, it ends; following, the pod's status decides
@@ -469,12 +522,33 @@ impl Stream {
                 Phase::Read(lines)
             }
             // Before anything else, even a drain or a deleted pod: the session must hear of it.
-            Step::Opened(Err(e)) | Step::AfterEnd(Err(e)) if e.is_cluster() => {
+            Step::Identified(Err(e)) | Step::Opened(Err(e)) | Step::AfterEnd(Err(e))
+                if e.is_cluster() =>
+            {
                 self.cluster_error = true;
                 self.end_with(e)
             }
             // The pod by this name is not the stream's pod any more: nothing of it is read.
-            Step::Opened(Err(e)) if e.kind == ErrorKind::PodGone => self.end(None),
+            Step::Opened(Err(LogError {
+                kind: ErrorKind::PodReplaced,
+                ..
+            }))
+            | Step::AfterEnd(Ok(AfterEnd::Replaced)) => {
+                if self.member.is_some() {
+                    self.end(None)
+                } else {
+                    self.finish(LogState::PodReplaced {
+                        pod: self.target.pod.clone(),
+                    })
+                }
+            }
+            Step::Opened(Err(e)) if e.kind == ErrorKind::PodGone => {
+                if self.member.is_some() {
+                    self.end(None)
+                } else {
+                    self.end_deleted()
+                }
+            }
             // A deleted pod's stream ends at whatever comes next.
             Step::Expired
             | Step::Eof
@@ -519,10 +593,15 @@ impl Stream {
             Step::AfterEnd(Err(_) | Ok(AfterEnd::Restarts)) if starting.is_some() => {
                 self.wait_for_container(ContainerWait::NotStarted(None))
             }
-            Step::Opened(Err(e)) | Step::AfterEnd(Err(e)) if e.is_fatal() => self.end_with(e),
-            Step::Opened(Err(e)) | Step::AfterEnd(Err(e)) | Step::Line(Err(e)) => {
-                self.retry(Some(e))
+            Step::Identified(Err(e)) | Step::Opened(Err(e)) | Step::AfterEnd(Err(e))
+                if e.is_fatal() =>
+            {
+                self.end_with(e)
             }
+            Step::Identified(Err(e))
+            | Step::Opened(Err(e))
+            | Step::AfterEnd(Err(e))
+            | Step::Line(Err(e)) => self.retry(Some(e)),
             Step::Eof => self.at_end(),
             // It left the unscheduled wait, where no log was opened: open it now.
             Step::AfterEnd(Ok(AfterEnd::Restarts)) if unscheduled => self.reopen(),
@@ -543,6 +622,7 @@ impl Stream {
             // Pods of a workload come and go; that is no error.
             Step::AfterEnd(Ok(AfterEnd::Gone)) if self.member.is_some() => self.end(None),
             Step::AfterEnd(Ok(AfterEnd::Gone)) => self.end_deleted(),
+            Step::Retry if self.needs_uid() => Phase::Identify(self.source.pod_uid(&self.target)),
             // An unscheduled pod's log answers with an empty stream: asking the status instead
             // keeps the tab from flashing "Streaming" at each poll.
             Step::Retry if unscheduled => self.check_pod(),
@@ -740,7 +820,7 @@ impl Stream {
     fn at_end(&mut self) -> Phase {
         if self.draining {
             self.drained()
-        } else if !self.options.follow || self.options.previous {
+        } else if !self.follows() {
             let notice = self.notice.take();
             self.end(notice)
         } else {
@@ -750,14 +830,47 @@ impl Stream {
 
     /// Asks the pod's status what became of the container.
     fn check_pod(&self) -> Phase {
-        let uid = self.member.as_ref().map(|m| m.uid.as_str());
-        Phase::CheckEnd(self.source.after_end(&self.target, uid))
+        Phase::CheckEnd(self.source.after_end(&self.target, self.uid()))
+    }
+
+    /// The log endpoint addresses a pod by name. Verify the uid after opening too, before
+    /// consuming any bytes, in case the pod changed between the lookup and the open.
+    fn connect(&self, request: &LogRequest) -> Phase {
+        let open = self.source.open(request);
+        let Some(uid) = self.single_uid() else {
+            return Phase::Connect(open);
+        };
+        let uid = uid.to_owned();
+        let target = self.target.clone();
+        let source = self.source.clone();
+        Phase::Connect(
+            async move {
+                let lines = open.await?;
+                match source.pod_uid(&target).await? {
+                    Some(found) if found == uid => Ok(lines),
+                    Some(_) => Err(LogError::pod_replaced()),
+                    None => Err(LogError::fatal(
+                        "Could not verify the pod UID after opening its logs.",
+                    )),
+                }
+            }
+            .boxed(),
+        )
     }
 
     /// Opens the log again, from where it was left.
     fn reopen(&mut self) -> Phase {
+        // Only a follow opts into continuing by name. A one-shot range still needs its original pod.
+        if self.unpinned() && !self.follows() {
+            return Phase::Connect(
+                futures::future::ready(Err(LogError::fatal(
+                    "Cannot reopen this log read because the original pod UID is unavailable.",
+                )))
+                .boxed(),
+            );
+        }
         let request = self.resume_request();
-        Phase::Connect(self.source.open(&request))
+        self.connect(&request)
     }
 
     /// Polls for a container that has not started, at a delay that grows on its own count:
@@ -822,6 +935,10 @@ mod tests {
     }
 
     impl LogSource for Fixed {
+        fn pod_uid(&self, _: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+            async { Ok(Some("u1".to_owned())) }.boxed()
+        }
+
         fn open(&self, _: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
             let ends = self.ends;
             let lines: Vec<_> = self
@@ -877,7 +994,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),
@@ -1336,7 +1453,7 @@ mod tests {
                 pod_deleted: true,
             }
         );
-        assert_eq!(*plain.uids.lock().unwrap(), [None]);
+        assert_eq!(*plain.uids.lock().unwrap(), [Some("u1".to_owned())]);
     }
 
     /// A stream reading the previous instance (`previous`) or following the current one.
@@ -1397,6 +1514,10 @@ mod tests {
     }
 
     impl LogSource for Fated {
+        fn pod_uid(&self, _: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+            async { Ok(Some("u1".to_owned())) }.boxed()
+        }
+
         fn open(&self, _: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
             let lines: Vec<_> = self
                 .lines
@@ -1439,7 +1560,7 @@ mod tests {
                     pod: "p".into(),
                     container: Some("c".into()),
                 },
-                LogOptions::default(),
+                LogOptions::default().into(),
                 10,
                 Backoff {
                     first: Duration::from_secs(1),
@@ -1483,7 +1604,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),
@@ -1692,7 +1813,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),
@@ -1909,6 +2030,25 @@ mod tests {
         assert!(!d.ended_on_cluster_error());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn logs_only_access_keeps_following_by_name_after_a_disconnect() {
+        let mut s = stream(&["from the pod"], None);
+        s.handle(Step::Identified(Ok(None)), &mut |_| {});
+        assert_eq!(texts(&drain(&mut s).await), ["from the pod"]);
+        for _ in 0..2 {
+            s.handle(Step::Line(Err(LogError::retry("reset"))), &mut |_| {});
+            assert!(matches!(s.state(), LogState::Reconnecting { .. }));
+            let retry = futures::future::poll_fn(|cx| s.poll_step(cx)).await;
+            assert!(matches!(retry, Step::Retry));
+            s.handle(retry, &mut |_| {});
+            assert_eq!(texts(&drain(&mut s).await), ["from the pod"]);
+            assert_eq!(s.state(), &LogState::Streaming);
+            assert_eq!(s.follow_notice(), Some(UNPINNED_NOTICE));
+            let request = s.first_request();
+            assert!(request.follow && !request.confirm_uid && request.uid.is_none());
+        }
+    }
+
     // covers UP-45
     #[tokio::test(start_paused = true)]
     async fn a_reopen_never_reads_a_pod_recreated_under_the_name() {
@@ -1920,10 +2060,7 @@ mod tests {
         assert_eq!(stream(&[], None).first_request().uid, None);
         // The source found another pod by that name: the stream ends without reading it.
         s.handle(Step::Line(Err(LogError::retry("reset"))), &mut |_| {});
-        let changed = s.handle(
-            Step::Opened(Err(LogError::pod_gone("replaced"))),
-            &mut |_| {},
-        );
+        let changed = s.handle(Step::Opened(Err(LogError::pod_replaced())), &mut |_| {});
         assert!(changed && s.is_done());
         assert_eq!(
             s.state(),

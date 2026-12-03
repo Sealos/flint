@@ -82,7 +82,7 @@ impl Dock {
                 TabState {
                     id: tab.id,
                     kind: tab_kind(&item.tab_key()),
-                    title: item.tab_title().to_string(),
+                    title: self.title(tab, cx).to_string(),
                     active: self.active == Some(tab.id),
                     focused: item.tab_focus().contains_focused(window, cx),
                     cluster: TabClusterState {

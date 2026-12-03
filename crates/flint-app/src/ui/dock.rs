@@ -578,12 +578,28 @@ impl Dock {
         Some(new)
     }
 
+    fn title(&self, tab: &Tab, cx: &App) -> SharedString {
+        let title = &tab.shown.0;
+        if let DockTab::Logs(view) = &tab.tab {
+            let namespace = view.read(cx).request().subject.namespace();
+            if self.tabs.iter().any(|other| {
+                other.id != tab.id
+                    && other.copy == tab.copy
+                    && other.shown.0 == *title
+                    && matches!(other.tab, DockTab::Logs(_))
+            }) {
+                return format!("{title} ({namespace})").into();
+            }
+        }
+        title.clone()
+    }
+
     /// Tab `id`'s title and cluster, as its accessible label names them.
     #[cfg(test)]
     pub fn full_title(&self, id: u64, cx: &App) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let item = tab.tab.item(cx);
-        let title = dock_model::copy_title(&item.tab_title(), tab.copy);
+        let title = dock_model::copy_title(&self.title(tab, cx), tab.copy);
         Some(dock_model::full_title(
             item.tab_kind().map(|(_, kind)| kind),
             &title,
@@ -597,7 +613,7 @@ impl Dock {
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
             item.tab_kind().map(|(_, kind)| kind),
-            &item.tab_title(),
+            &self.title(tab, cx),
             tab.copy,
             &self.label(&tab.cluster.context),
             &item.tab_status_text(),
@@ -1106,7 +1122,7 @@ impl Dock {
     fn render_tab(&self, tab: &Tab, theme: &Theme, cx: &App) -> AnyElement {
         let item = tab.tab.item(cx);
         let active = self.active == Some(tab.id);
-        let title = item.tab_title();
+        let title = self.title(tab, cx);
         let kind = item.tab_kind();
         let label = dock_model::full_title(
             kind.as_ref().map(|(_, word)| *word),

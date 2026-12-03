@@ -253,8 +253,9 @@ each filtered match.
 
 A log tab's range button (in the "⋯" menu of a narrow tab, and **Set Log Range…** in the palette) chooses how far back
 it reads: all lines the buffer holds, the newest 100 or 1,000 lines (per container in a workload tab), or the last 5
-minutes, hour or 24 hours. Choosing one opens the stream again and replaces the lines shown; the search, the filters and
-Pause stay. In a workload tab the streams button
+minutes, hour or 24 hours. The earlier lines, selection and matches stay visible until the new range delivers lines.
+If the read fails or finds nothing, a notice explains why the earlier lines are still shown. The search, filters and
+Pause carry over to the new range. In a workload tab the streams button
 (`3 pods · 2 live · 1 failed`) lists each pod's container with its state and, for a failed one, what the error means;
 choosing a row opens that pod's logs in a tab of its own.
 

@@ -469,6 +469,7 @@ impl LogView {
     /// [`SaveLines`] needs lines in the chosen scope: a search with matches, or a selection.
     pub(in crate::ui) fn check_save(&self, scope: SaveScope) -> Result<(), ActionError> {
         let reason = match scope {
+            _ if self.filter_pending() => Some("still filtering…"),
             _ if !self.has_lines() => Some("no lines are shown"),
             SaveScope::All => None,
             SaveScope::Matches if self.searching => Some("still searching…"),

@@ -462,6 +462,23 @@ fn assert_tab_title(
     .unwrap();
 }
 
+#[gpui_kit::test]
+async fn colliding_log_tabs_show_their_namespaces_until_one_closes(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, dock) = open_dock(cx);
+    let first = open_logs(cx, window, &dock, &core);
+    let mut other = log_request();
+    let LogSubject::Pod(target) = &mut other.subject else {
+        unreachable!()
+    };
+    target.namespace = "staging".into();
+    let second = open_logs_for(cx, window, &dock, &core, other);
+    assert_tab_title(cx, window, &dock, first, "Logs", "web-1 · app (demo)");
+    assert_tab_title(cx, window, &dock, second, "Logs", "web-1 · app (staging)");
+    close(cx, window, second);
+    assert_tab_title(cx, window, &dock, first, "Logs", "web-1 · app");
+}
+
 // covers #269: every session tab draws the object and its qualifiers and names its kind.
 #[gpui_kit::test]
 async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
