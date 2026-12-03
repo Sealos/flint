@@ -898,10 +898,6 @@ fn up_41_restart_stays_on_the_shells_server() -> Result<()> {
         |opened| *opened,
     )?;
     let state = app.wait_for("/dock/active", Equals(shell.into()))?;
-    eprintln!(
-        "focus {} dialog {} dock {}",
-        state["focus"], state["dialog"], state["dock"]["visible"]
-    );
     if state["dock"]["visible"] != true {
         app.dispatch("dock::ToggleDock", Value::Null)?;
         app.wait_for("/dock/visible", Equals(true.into()))?;
