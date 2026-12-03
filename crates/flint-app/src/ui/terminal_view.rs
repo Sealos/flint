@@ -1324,7 +1324,16 @@ impl InputHandler for TerminalInput {
         self.with(cx, |view, cx| {
             view.marked = None;
             if view.holds_focus(window, cx) {
-                view.send(text.as_bytes().to_vec(), cx);
+                // Return is a key (`terminal_keys`), never committed text: committed text with a
+                // line break (dictation, text services, a text replacement) would run what comes
+                // before it, so it takes the paste's path and asks first.
+                if text.contains(['\r', '\n']) {
+                    if view.is_live() {
+                        view.paste(text.to_owned(), window, cx);
+                    }
+                } else {
+                    view.send(text.as_bytes().to_vec(), cx);
+                }
             }
             cx.notify();
         });

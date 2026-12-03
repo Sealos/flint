@@ -50,7 +50,7 @@ impl TerminalView {
     /// what runs, since each line break is a Return; never when it is larger than
     /// [`terminal_model::MAX_PASTE_BYTES`], nor while the shell is not reading what it was
     /// sent (the tab says so either way).
-    fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         match terminal_model::paste_check(&text) {
             PasteCheck::Paste => {
                 let sent = self.session.paste(text);

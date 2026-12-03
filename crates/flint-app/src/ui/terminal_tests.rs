@@ -914,6 +914,56 @@ async fn a_late_paste_question_is_dropped_once_focus_left(cx: &mut TestAppContex
     assert_eq!(shell.sent(cx), b"");
 }
 
+// covers UP-41: text the input method commits with a line break in it (dictation, a text
+// replacement) would run like a pasted line, so it asks first the same way: the same preview,
+// Enter cancels, and only Paste sends it. Text without one is typed at once.
+#[gpui_kit::test]
+async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.input(cx, "ls");
+    assert_eq!(shell.sent(cx), b"ls");
+
+    shell.input(cx, "rm -rf /data\n");
+    assert_eq!(shell.sent(cx), b"", "nothing before the answer");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    let dialog = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question");
+    assert_eq!(dialog.title, "Paste and run 1 line?");
+    assert!(dialog.default_cancel, "Enter cancels");
+    assert!(
+        dialog.text.starts_with(
+            "Into pod web-1, container app, in namespace demo on test:\n\n│ rm -rf /data\n"
+        ),
+        "{}",
+        dialog.text
+    );
+    cx.update_window(shell.window, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!shell.has_dialog(cx), "Enter closed the question");
+    assert_eq!(shell.sent(cx), b"", "Enter sent nothing");
+
+    let view = shell.view.clone();
+    cx.wait_for(shell.window, WAIT, move |window, cx| {
+        view.read(cx).focus.is_focused(window)
+    })
+    .await;
+    shell.input(cx, "rm -rf /data\n");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"rm -rf /data\r");
+}
+
 // Paste goes to the tab only while it has focus; its own button gives it focus first.
 #[gpui_kit::test]
 async fn paste_needs_the_tab_focused(cx: &mut TestAppContext) {
