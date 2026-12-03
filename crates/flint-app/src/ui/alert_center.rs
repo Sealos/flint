@@ -1481,8 +1481,9 @@ impl AlertCenter {
             cluster: Arc::from(context),
             origin: AlertOrigin::of(&summary),
             label: context.to_owned(),
-            reading: Reading::Muted,
+            reading: Reading::NotWatched,
             watching: false,
+            deliver: false,
         };
         self.tracker.record(event, &input).tag
     }
