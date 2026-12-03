@@ -228,7 +228,8 @@ pub(super) const STALE_AFTER_SECS: u64 = 120;
 /// How old a card's data is, in a few words: "updated 12 s ago".
 pub(super) fn age_text(seconds: u64) -> String {
     match seconds {
-        0..60 => format!("updated {seconds} s ago"),
+        0 => "updated just now".to_owned(),
+        1..60 => format!("updated {seconds} s ago"),
         60..3600 => format!("updated {} min ago", seconds / 60),
         3600..86400 => format!("updated {} h ago", seconds / 3600),
         _ => format!("updated {} d ago", seconds / 86400),
@@ -288,10 +289,22 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
             let age = telemetry
                 .filter(|t| t.snapshot.availability != Availability::Starting)
                 .map(|t| {
-                    now.duration_since(t.snapshot.at)
-                        .as_secs()
-                        .max(0)
-                        .unsigned_abs()
+                    // A feed that reads the cluster passes every few seconds, but `at` moves only
+                    // when what it read changed: it is the age only of values the feed no longer
+                    // refreshes (the cluster can't be read, or the feed stopped).
+                    let reading = !t.stopped
+                        && matches!(
+                            t.snapshot.availability,
+                            Availability::Checked | Availability::Partial
+                        );
+                    if reading {
+                        0
+                    } else {
+                        now.duration_since(t.snapshot.at)
+                            .as_secs()
+                            .max(0)
+                            .unsigned_abs()
+                    }
                 });
             let card = cluster_card::card(home.read, now);
             let live = card.state.counts();
@@ -1228,7 +1241,7 @@ mod tests {
 
     #[test]
     fn the_age_line_counts_in_the_largest_whole_unit() {
-        assert_eq!(age_text(0), "updated 0 s ago");
+        assert_eq!(age_text(0), "updated just now");
         assert_eq!(age_text(12), "updated 12 s ago");
         assert_eq!(age_text(59), "updated 59 s ago");
         assert_eq!(age_text(60), "updated 1 min ago");
@@ -1272,7 +1285,8 @@ mod tests {
 
     #[test]
     fn a_feed_that_read_the_cluster_gives_its_card_an_age() {
-        assert_eq!(card_with_feed(Availability::Checked, 90).age, Some(90));
+        // Values a feed still refreshes are current, however long ago they last changed.
+        assert_eq!(card_with_feed(Availability::Checked, 90).age, Some(0));
         // The age of values kept after the cluster went away keeps growing.
         assert_eq!(
             card_with_feed(Availability::CannotBeChecked(None), 400).age,

@@ -50,8 +50,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
 - A line on top says how the watched clusters stand: "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable"
-  (clusters read in part or still starting get a count of their own). Each card says how old its data is ("updated
-  12 s ago"), in amber once it is two minutes old or more. Cards are ordered worst problem first, then by problem count;
+  (clusters read in part or still starting get a count of their own). Each card says how old its data is ("updated just now" while its cluster is read, "updated
+  12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
   the Worst first button on the Watched heading switches to the sidebar's order and back.
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context
   name; kubeconfig is never written (UP-90). The row's second line still starts with the real name, the tooltip has the
