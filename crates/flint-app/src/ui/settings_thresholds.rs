@@ -1286,16 +1286,18 @@ mod unit_tests {
             rows: 2,
             candidates: Some(3),
         });
-        assert_eq!(stops.len(), 2 * 11 + 1 + 3);
+        // A cell per metric, then Alerts, Watch, Keep and Reset.
+        const PER_ROW: usize = ThresholdMetric::ALL.len() + 4;
+        assert_eq!(stops.len(), 2 * PER_ROW + 1 + 3);
         assert_eq!(
             stops[0],
             ThresholdStop::Cell(0, ThresholdMetric::CpuPercent)
         );
         assert_eq!(
-            stops[11],
+            stops[PER_ROW],
             ThresholdStop::Cell(1, ThresholdMetric::CpuPercent)
         );
-        assert_eq!(stops[22], ThresholdStop::Add);
+        assert_eq!(stops[2 * PER_ROW], ThresholdStop::Add);
         assert_eq!(global_stops().len(), ThresholdMetric::ALL.len());
         let ids: std::collections::BTreeSet<_> = stops.iter().map(|s| s.id()).collect();
         assert_eq!(ids.len(), stops.len(), "ids are unique");
