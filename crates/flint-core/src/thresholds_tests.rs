@@ -402,6 +402,7 @@ fn the_retired_restarts_threshold_is_ignored_and_not_written_back() {
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(settings.for_cluster("dev", Some(A)).get(CpuPercent), 80);
 
+    let text = text.replace("[[clusters]]", "[[thresholds.clusters]]");
     let mut root: toml::Table = toml::from_str(&format!("[thresholds]\n{text}")).unwrap();
     let pin = ClusterPin::new("dev", A);
     write_value(&mut root, Some(&pin), MemoryPercent, Some(60)).unwrap();
@@ -409,4 +410,20 @@ fn the_retired_restarts_threshold_is_ignored_and_not_written_back() {
     let written = toml::to_string(&root).unwrap();
     assert!(!written.contains("restarts_last_hour"), "{written}");
     assert!(written.contains("memory_percent = 60"), "{written}");
+}
+
+// covers UP-67: a write that sets what is already set still counts as a change when it removes the
+// retired key, and an entry that held only that key goes with it.
+#[test]
+fn removing_the_retired_key_counts_as_a_change_and_prunes_empty_entries() {
+    let mut root: toml::Table = toml::from_str(&format!(
+        "[thresholds]\ncpu_percent = 70\nrestarts_last_hour = 3\n\
+         [[thresholds.clusters]]\ncontext = \"dev\"\nserver = \"{A}\"\nrestarts_last_hour = 2\n"
+    ))
+    .unwrap();
+    assert!(write_value(&mut root, None, CpuPercent, Some(70)).unwrap());
+    let written = toml::to_string(&root).unwrap();
+    assert!(!written.contains("restarts_last_hour"), "{written}");
+    assert!(!written.contains("clusters"), "{written}");
+    assert!(!write_value(&mut root, None, CpuPercent, Some(70)).unwrap());
 }
