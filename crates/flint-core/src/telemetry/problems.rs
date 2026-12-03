@@ -14,7 +14,9 @@ use super::{
     Availability, CheckFailure, KindCheck, MetricsCheck, Shared, TelemetrySnapshot,
     TelemetryTiming, VersionCheck, WatchedKind,
 };
+use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
+use crate::external_secrets::{EsKind, health::needs_target_check};
 use crate::problems::{
     Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
     ScalerHistory,
@@ -131,6 +133,11 @@ fn evaluate(
         problems.extend(classifier.node_claims(claims, claim_history));
     }
 
+    let (external_secrets, unverified_targets) = stores.external_secrets_inventory(now);
+    let targets_unchecked = !unverified_targets.is_empty();
+    let (found, grouped_external_secrets) = classifier.external_secrets(&external_secrets);
+    problems.extend(found);
+
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
     // An optional kind the cluster does not serve, while something else can be read: a cluster
@@ -138,10 +145,25 @@ fn evaluate(
     let readable = kinds.iter().any(|(_, check)| *check == KindCheck::Current);
     let absent =
         |kind: WatchedKind| readable && kinds[kind as usize].1.known(kind) && !current(kind);
-    let unchecked_categories = unchecked_categories(&current, &absent);
+    let mut unchecked_categories = unchecked_categories(&current, &absent);
+    let eso_known = |kind| {
+        let watched = WatchedKind::of_external_secrets(kind);
+        current(watched) || absent(watched)
+    };
+    let all_eso_known = EsKind::ALL.into_iter().all(eso_known);
+    if !all_eso_known || targets_unchecked {
+        unchecked_categories.push(ProblemCategory::ExternalSecrets);
+    }
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
-        .filter(|kind| unchecked_categories.contains(&ProblemCategory::of_kind(*kind)))
+        .filter(|kind| match *kind {
+            // A target that could not be verified marks its own ExternalSecret unverified
+            // (below), not every missing target of the cluster.
+            ProblemKind::ExternalSecrets(EsKind::ExternalSecret, _) => !all_eso_known,
+            // A store or parent can report its own fault even if some children cannot be read.
+            ProblemKind::ExternalSecrets(es, _) => !eso_known(es),
+            _ => unchecked_categories.contains(&ProblemCategory::of_kind(*kind)),
+        })
         .collect();
     let summariser = &mut memory.summariser;
     let counts = summariser.summarise(
@@ -169,6 +191,36 @@ fn evaluate(
     checked.record(WatchedKind::ScaledObjects, stores.scaled_objects.current());
     checked.record(WatchedKind::NodePools, stores.node_pools.current());
     checked.record(WatchedKind::NodeClaims, stores.node_claims.current());
+    checked.record_uids(
+        WatchedKind::ExternalSecrets,
+        external_secrets
+            .external_secrets
+            .items()
+            .iter()
+            .filter(|es| {
+                !needs_target_check(es, now)
+                    || es.operator_reports_target_missing()
+                    || external_secrets
+                        .secrets
+                        .exists(&es.namespace, &es.target)
+                        .is_some()
+            })
+            .map(|es| {
+                es.uid.as_deref().filter(|uid| !uid.is_empty()).map_or_else(
+                    || std::borrow::Cow::Owned(format!("{}/{}", es.namespace, es.name)),
+                    std::borrow::Cow::Borrowed,
+                )
+            }),
+    );
+    checked.record(
+        WatchedKind::ClusterExternalSecrets,
+        stores.cluster_external_secrets.current(),
+    );
+    checked.record(WatchedKind::SecretStores, stores.secret_stores.current());
+    checked.record(
+        WatchedKind::ClusterSecretStores,
+        stores.cluster_secret_stores.current(),
+    );
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -176,8 +228,13 @@ fn evaluate(
         kinds,
         problems: problems.into(),
         unchecked,
+        unverified: unverified_targets
+            .iter()
+            .map(AlertKey::external_secret_target)
+            .collect(),
         settling,
         checked: Arc::new(checked),
+        grouped_external_secrets: grouped_external_secrets.into(),
         counts,
         metrics,
         capacity: capacity_of(stores),
@@ -280,6 +337,7 @@ fn first_failure<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::problems::ExternalSecretsIssue;
     use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -313,6 +371,10 @@ mod tests {
         stores.scaled_objects.check = KindCheck::Current;
         stores.node_pools.check = KindCheck::Current;
         stores.node_claims.check = KindCheck::Current;
+        stores.external_secrets.check = KindCheck::Current;
+        stores.cluster_external_secrets.check = KindCheck::Current;
+        stores.secret_stores.check = KindCheck::Current;
+        stores.cluster_secret_stores.check = KindCheck::Current;
         stores
     }
 
@@ -861,7 +923,11 @@ mod tests {
         stores.hpas.invalidate(login.clone());
         stores.scaled_objects.invalidate(login.clone());
         stores.node_pools.invalidate(login.clone());
-        stores.node_claims.invalidate(login);
+        stores.node_claims.invalidate(login.clone());
+        stores.external_secrets.invalidate(login.clone());
+        stores.cluster_external_secrets.invalidate(login.clone());
+        stores.secret_stores.invalidate(login.clone());
+        stores.cluster_secret_stores.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);
@@ -902,5 +968,42 @@ mod tests {
         assert_eq!(snapshot.problems.len(), 1);
         assert_eq!(snapshot.problems[0].kind(), ProblemKind::NodeNotReady);
         assert_eq!(snapshot.counts.get(ProblemCategory::NotReadyNodes), Some(1));
+    }
+
+    // covers UP-141
+    #[test]
+    fn up_141_optional_kinds_distinguish_absent_and_unreadable() {
+        let mut stores = all_current();
+        for check in [
+            &mut stores.external_secrets.check,
+            &mut stores.cluster_external_secrets.check,
+            &mut stores.secret_stores.check,
+            &mut stores.cluster_secret_stores.check,
+        ] {
+            *check = failure(FailureCause::NotServed);
+        }
+        for kind in EsKind::ALL {
+            assert!(WatchedKind::of_external_secrets(kind).optional());
+        }
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Checked);
+        assert_eq!(
+            snapshot.counts.get(ProblemCategory::ExternalSecrets),
+            Some(0)
+        );
+        assert!(snapshot.unchecked.is_empty());
+
+        stores.secret_stores.check = failure(FailureCause::Forbidden);
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.availability, Availability::Partial);
+        assert_eq!(snapshot.counts.get(ProblemCategory::ExternalSecrets), None);
+        assert!(snapshot.unchecked.contains(&ProblemKind::ExternalSecrets(
+            EsKind::SecretStore,
+            ExternalSecretsIssue::StoreNotReady,
+        )));
+        assert!(!snapshot.unchecked.contains(&ProblemKind::ExternalSecrets(
+            EsKind::ClusterSecretStore,
+            ExternalSecretsIssue::StoreNotReady,
+        )));
     }
 }

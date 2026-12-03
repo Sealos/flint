@@ -93,7 +93,20 @@ async fn the_active_cluster_shows_reconnecting_until_a_watch_recovers(cx: &mut T
 
     // The three listed kinds, and the telemetry feed's own typed watch of each kind it follows.
     const VIEW_WATCHES: usize = 3;
-    let expected_watches = VIEW_WATCHES + flint_core::telemetry::WatchedKind::ALL.len();
+    // This server serves no External Secrets types, so the feed never watches those four.
+    let expected_watches = VIEW_WATCHES
+        + flint_core::telemetry::WatchedKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                !matches!(
+                    kind,
+                    flint_core::telemetry::WatchedKind::ExternalSecrets
+                        | flint_core::telemetry::WatchedKind::ClusterExternalSecrets
+                        | flint_core::telemetry::WatchedKind::SecretStores
+                        | flint_core::telemetry::WatchedKind::ClusterSecretStores
+                )
+            })
+            .count();
     let model = t.model.clone();
     cx.wait_for(t.window, WAIT, |_, cx| {
         let states = model.read(cx).core().sync_states("kind-alpha");

@@ -14,10 +14,14 @@ use k8s_openapi::api::core::v1::{
     Container, ContainerState, ContainerStatus, Node, NodeStatus, Pod, PodSpec, PodStatus,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::Resource;
+use kube::{Client, Resource, api::Api};
 use serde::de::DeserializeOwned;
 
 use super::capacity::ALLOCATABLE_KEYS;
+use super::external_secrets::{
+    TargetChecks, WatchedClusterExternalSecret, WatchedClusterSecretStore, WatchedExternalSecret,
+    WatchedSecretStore,
+};
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
 use super::served::AddOnKind;
 use super::{KindCheck, WatchedKind};
@@ -162,6 +166,11 @@ pub(super) struct Stores {
     pub(super) scaled_objects: KindStore<ScaledObject>,
     pub(super) node_pools: KindStore<NodePool>,
     pub(super) node_claims: KindStore<NodeClaim>,
+    pub(super) external_secrets: KindStore<WatchedExternalSecret>,
+    pub(super) cluster_external_secrets: KindStore<WatchedClusterExternalSecret>,
+    pub(super) secret_stores: KindStore<WatchedSecretStore>,
+    pub(super) cluster_secret_stores: KindStore<WatchedClusterSecretStore>,
+    pub(super) secret_targets: TargetChecks,
 }
 
 impl Stores {
@@ -180,6 +189,10 @@ impl Stores {
                 WatchedKind::ScaledObjects => &self.scaled_objects.check,
                 WatchedKind::NodePools => &self.node_pools.check,
                 WatchedKind::NodeClaims => &self.node_claims.check,
+                WatchedKind::ExternalSecrets => &self.external_secrets.check,
+                WatchedKind::ClusterExternalSecrets => &self.cluster_external_secrets.check,
+                WatchedKind::SecretStores => &self.secret_stores.check,
+                WatchedKind::ClusterSecretStores => &self.cluster_secret_stores.check,
             };
             (kind, check.clone())
         })
@@ -188,7 +201,7 @@ impl Stores {
 
 /// A kind the feed watches.
 pub(super) trait Tracked:
-    Resource<DynamicType = ()> + Clone + DeserializeOwned + Debug + Send + Sync + 'static
+    Resource<DynamicType: Default> + Clone + DeserializeOwned + Debug + Send + Sync + 'static
 {
     /// What trimming reads for [`Self::Totals`]. Handed to the store and not kept.
     type Extra: Clone + Debug + Send + Sync + 'static;
@@ -202,6 +215,12 @@ pub(super) trait Tracked:
     /// Set for a kind an add-on serves, which the feed lists only where discovery says it is
     /// served.
     const ADD_ON: Option<AddOnKind> = None;
+
+    const EXTERNAL_SECRETS: Option<crate::external_secrets::EsKind> = None;
+
+    fn api(client: Client, _version: Option<&str>) -> Api<Self> {
+        Api::all_with(client, &Self::DynamicType::default())
+    }
 
     /// This kind's store.
     fn store(stores: &mut Stores) -> &mut KindStore<Self>;

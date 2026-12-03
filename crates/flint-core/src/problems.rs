@@ -41,6 +41,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference,
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::discovery::api_group;
+use crate::external_secrets::EsKind;
 use crate::thresholds::ThresholdMetric;
 
 /// Restarts a container needs before a back-off counts as a crash loop.
@@ -203,11 +204,22 @@ pub enum ProblemKind {
     PodPending,
     /// An autoscaler cannot scale, or has stayed at its maximum past its threshold.
     Scaling(Scaler, ScalingIssue),
+    /// An External Secrets resource that needs attention.
+    ExternalSecrets(crate::external_secrets::EsKind, ExternalSecretsIssue),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ExternalSecretsIssue {
+    SyncFailed,
+    StoreNotReady,
+    NamespacesFailing,
+    TargetMissing,
+    Stale,
 }
 
 impl ProblemKind {
     /// Every kind of problem.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 21] = [
         Self::CrashLoop,
         Self::OomKilled,
         Self::ImagePull,
@@ -222,6 +234,22 @@ impl ProblemKind {
         Self::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
         Self::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum),
         Self::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale),
+        Self::ExternalSecrets(EsKind::ExternalSecret, ExternalSecretsIssue::SyncFailed),
+        Self::ExternalSecrets(EsKind::ExternalSecret, ExternalSecretsIssue::TargetMissing),
+        Self::ExternalSecrets(EsKind::ExternalSecret, ExternalSecretsIssue::Stale),
+        Self::ExternalSecrets(
+            EsKind::ClusterExternalSecret,
+            ExternalSecretsIssue::SyncFailed,
+        ),
+        Self::ExternalSecrets(
+            EsKind::ClusterExternalSecret,
+            ExternalSecretsIssue::NamespacesFailing,
+        ),
+        Self::ExternalSecrets(EsKind::SecretStore, ExternalSecretsIssue::StoreNotReady),
+        Self::ExternalSecrets(
+            EsKind::ClusterSecretStore,
+            ExternalSecretsIssue::StoreNotReady,
+        ),
     ];
 
     /// The API groups this kind is read from. A pod's owner is read through its ReplicaSet.
@@ -235,6 +263,7 @@ impl ProblemKind {
             // A ScaledObject's HPA reports its maximum and its metrics.
             Self::Scaling(Scaler::Keda, _) => &[keda::GROUP, "autoscaling"],
             Self::Scaling(Scaler::NodePool | Scaler::NodeClaim, _) => &[karpenter::GROUP],
+            Self::ExternalSecrets(..) => &[crate::external_secrets::GROUP],
         }
     }
 
@@ -247,7 +276,8 @@ impl ProblemKind {
             | Self::JobFailed
             | Self::WorkloadShort
             | Self::PodPending
-            | Self::Scaling(..) => ProblemSeverity::Warning,
+            | Self::Scaling(..)
+            | Self::ExternalSecrets(..) => ProblemSeverity::Warning,
         }
     }
 }
@@ -344,6 +374,10 @@ pub enum ProblemReason {
     MultipleNodesFound,
     /// A NodeClaim's registration failed.
     NodeClaimNotRegistered,
+    /// The operator could not sync data from its provider.
+    SecretSyncedError,
+    /// The operator could not initialize its provider's client.
+    InvalidProviderConfig,
 }
 
 impl ProblemReason {
@@ -390,6 +424,8 @@ impl ProblemReason {
             Self::NodeClaimNotInitialized => "NotInitialized",
             Self::MultipleNodesFound => "MultipleNodesFound",
             Self::NodeClaimNotRegistered => "NotRegistered",
+            Self::SecretSyncedError => "SecretSyncedError",
+            Self::InvalidProviderConfig => "InvalidProviderConfig",
         }
     }
 
@@ -418,6 +454,14 @@ impl ProblemReason {
             "FailedGetExternalMetric" => Some(Self::FailedGetExternalMetric),
             "InvalidMetricSourceType" => Some(Self::InvalidMetricSourceType),
             TOO_MANY_REPLICAS => Some(Self::TooManyReplicas),
+            _ => None,
+        }
+    }
+
+    fn of_external_secrets(reason: Option<&str>) -> Option<Self> {
+        match reason? {
+            "SecretSyncedError" => Some(Self::SecretSyncedError),
+            "InvalidProviderConfig" => Some(Self::InvalidProviderConfig),
             _ => None,
         }
     }
@@ -494,7 +538,10 @@ pub enum ProblemSubject {
         uid: Option<String>,
     },
     /// A node.
-    Node { name: String, uid: Option<String> },
+    Node {
+        name: String,
+        uid: Option<String>,
+    },
     /// A Job.
     Job {
         namespace: String,
@@ -515,6 +562,7 @@ pub enum ProblemSubject {
         name: String,
         uid: Option<String>,
     },
+    ExternalSecrets(crate::external_secrets::Subject),
 }
 
 /// The controller a problem belongs to, for grouping.
@@ -681,6 +729,8 @@ pub struct Problem {
     /// complete read: `owner` then names that ReplicaSet, though a Deployment may control it, and
     /// must not be used as an identity. The alert engine treats the kind as unchecked.
     pub owner_known: bool,
+    /// Failing ExternalSecrets grouped under this resource.
+    pub affected: usize,
     /// The known reason code, if the object gave one.
     pub reason: Option<ProblemReason>,
     /// When this was last known to start, if the object says.
@@ -848,6 +898,7 @@ impl Problem {
             (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
                 "Autoscaler has wanted more than its maximum for longer than its threshold"
             }
+            (ProblemKind::ExternalSecrets(_, issue), _) => issue.summary(),
         }
     }
 }
@@ -1427,6 +1478,7 @@ impl Classifier {
             },
             owner,
             owner_known: true,
+            affected: 0,
             reason,
             since,
         }
@@ -1732,3 +1784,5 @@ pub use keda::{ScaledObject, ScaledObjectCondition, ScaledObjectStatus};
 #[cfg(test)]
 #[path = "problems_tests.rs"]
 mod tests;
+
+mod external_secrets;

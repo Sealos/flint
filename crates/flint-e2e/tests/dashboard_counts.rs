@@ -271,6 +271,13 @@ fn subject_name(subject: &ProblemSubject) -> String {
         ProblemSubject::Job { name, .. } => format!("job/{name}"),
         ProblemSubject::Workload { name, .. } => format!("workload/{name}"),
         ProblemSubject::Scaler { name, .. } => format!("scaler/{name}"),
+        ProblemSubject::ExternalSecrets(subject) => {
+            let kind = subject.kind.qualified_plural();
+            match &subject.namespace {
+                Some(namespace) => format!("{kind}/{namespace}/{}", subject.name),
+                None => format!("{kind}/{}", subject.name),
+            }
+        }
     }
 }
 
@@ -543,5 +550,122 @@ async fn up_136_keda_problems_are_counted_apart_from_hpas() {
     assert_eq!(named(&snapshot, hpa_at_max), ["scaler/keda-hpa-lookalike"]);
     let keda_cannot = ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale);
     assert!(named(&snapshot, keda_cannot).is_empty());
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-141
+#[tokio::test]
+async fn up_141_dashboard_groups_large_inventory_and_checks_only_eligible_targets() {
+    use flint_core::external_secrets::EsKind;
+    use flint_core::problems::ExternalSecretsIssue;
+    use flint_e2e::fake_api::Verb;
+    use flint_e2e::fake_api::fixtures::{
+        copy_with_external_secrets, external_secrets_gvr, external_secrets_object,
+    };
+
+    let fixtures = tempfile::tempdir().unwrap();
+    let version = "v1beta1";
+    copy_with_external_secrets(Path::new(FIXTURES_DIR), fixtures.path(), version).unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let condition = |ready| {
+        json!({"conditions": [{
+        "type": "Ready", "status": if ready { "True" } else { "False" },
+        "reason": if ready { "SecretSynced" } else { "SecretSyncedError" },
+        "message": "provider message sentinel",
+    }], "refreshTime": ago(10)})
+    };
+    let stores = external_secrets_gvr(version, EsKind::SecretStore);
+    let external = external_secrets_gvr(version, EsKind::ExternalSecret);
+    for i in 0..50 {
+        server.set_object(
+            &stores,
+            external_secrets_object(
+                version,
+                EsKind::SecretStore,
+                &format!("vault-{i}"),
+                condition(false),
+            ),
+        );
+    }
+    for i in 0..2000 {
+        let eligible = i < 100;
+        let mut row = external_secrets_object(
+            version,
+            EsKind::ExternalSecret,
+            &format!("secret-{i:04}"),
+            condition(eligible),
+        );
+        row["spec"] = json!({
+            "secretStoreRef": {"name": format!("vault-{}", i % 50)},
+            "target": {"name": format!("target-{}", if eligible { i % 4 } else { i })},
+            "refreshInterval": "1h",
+        });
+        server.set_object(&external, row);
+    }
+
+    let mut feed = start(&server).await;
+    let snapshot = until(&mut feed, "complete External Secrets counts", |s| {
+        s.counts.get(ProblemCategory::ExternalSecrets) == Some(50)
+            && s.grouped_external_secrets.len() == 2000
+    })
+    .await;
+    let grouped: Vec<_> = snapshot
+        .problems
+        .iter()
+        .filter(|p| {
+            p.kind()
+                == ProblemKind::ExternalSecrets(
+                    EsKind::SecretStore,
+                    ExternalSecretsIssue::StoreNotReady,
+                )
+        })
+        .collect();
+    assert_eq!(grouped.len(), 50);
+    assert!(grouped.iter().all(|p| p.affected == 40));
+    assert!(!format!("{grouped:?}").contains("provider message sentinel"));
+    feed.stop().await;
+
+    let requests = server.requests();
+    let secret_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.is_about(&Gvr::core("secrets")))
+        .collect();
+    assert_eq!(
+        secret_requests.len(),
+        4,
+        "unexpected number of list requests"
+    );
+    let mut selectors = Vec::new();
+    for request in secret_requests {
+        assert_eq!(request.verb, Verb::List);
+        assert_eq!(request.path, "/api/v1/namespaces/demo/secrets");
+        assert!(request.accept.contains("as=PartialObjectMetadataList"));
+        selectors.push(request.parsed_query().field_selector.unwrap());
+    }
+    selectors.sort_unstable();
+    assert_eq!(
+        selectors,
+        (0..4)
+            .map(|i| format!("metadata.name=target-{i}"))
+            .collect::<Vec<_>>()
+    );
+    // 2,000 items fit in four pages of the preferred-version list.
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.is_about(&external) && r.verb == Verb::List)
+            .count(),
+        4
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.path.starts_with("/apis/external-secrets.io/v1/"))
+    );
     assert!(server.writes().is_empty());
 }

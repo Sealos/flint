@@ -2,8 +2,10 @@ name: PR title
 
 # PRs are squash-merged and release-please reads the squashed subject, so the PR title must be a
 # Conventional Commit (feat:, fix:, docs:, ci:, …).
+# `pull_request` rather than `pull_request_target`: the check only reads the title with a read-only
+# token, so it needs nothing from the base branch's context.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
   # A merge group has no PR title to read. The title was checked on the PR; this event only makes
   # the required check report, so the queue does not wait for it forever.
