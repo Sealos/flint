@@ -13,8 +13,8 @@ use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
 use flint_core::write::{
-    DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
-    WriteTarget, WriteWarning,
+    DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
+    WriteReview, WriteTarget, WriteWarning,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
@@ -41,8 +41,8 @@ fn wording(action: &WriteAction) -> Wording {
         WriteAction::ApplyYaml(edit) => Wording {
             title: "Apply changes to",
             ok: "Apply",
-            // Reviewed to stop every pod of a workload, as a scale to 0 does.
-            deliberate: edit.stops_workload(),
+            // Reviewed to stop every pod of a workload, as a scale to 0 does, or perhaps to.
+            deliberate: edit.stops_workload() != WorkloadStop::No,
             at_replicas: None,
         },
         WriteAction::Resource(action) => change_wording(action.change()),
@@ -285,7 +285,7 @@ fn hold_lines(change: HoldChange) -> Vec<String> {
 fn action_lines(action: &WriteAction) -> Vec<String> {
     match action {
         WriteAction::Resource(action) => change_lines(action.change()),
-        WriteAction::ApplyYaml(edit) if edit.stops_workload() => vec![STOPS_WORKLOAD.to_owned()],
+        WriteAction::ApplyYaml(edit) => stop_lines(edit.stops_workload()),
         _ => Vec::new(),
     }
 }
@@ -293,6 +293,19 @@ fn action_lines(action: &WriteAction) -> Vec<String> {
 /// What an apply reviewed to set a workload's replicas to 0 says.
 pub(in crate::ui) const STOPS_WORKLOAD: &str =
     "Replicas go to 0: every pod of this workload stops.";
+
+/// What an apply that changes a kind whose replica count could not be located says.
+pub(in crate::ui) const MAY_STOP_WORKLOAD: &str =
+    "Its replica count could not be confirmed: this may stop every pod of the workload.";
+
+/// What an apply says about stopping a workload, as its review found.
+pub(in crate::ui) fn stop_lines(stop: WorkloadStop) -> Vec<String> {
+    match stop {
+        WorkloadStop::No => Vec::new(),
+        WorkloadStop::Yes => vec![STOPS_WORKLOAD.to_owned()],
+        WorkloadStop::Unverified => vec![MAY_STOP_WORKLOAD.to_owned()],
+    }
+}
 
 /// How many managed pods a drain's warning names.
 const WARNED_PODS: usize = 5;
@@ -1070,6 +1083,17 @@ mod tests {
         assert!(
             hold(HoldChange::Hold { replicas: 0 }),
             "Enter cancels a hold at 0"
+        );
+        // An apply says whether it stops a workload, or may.
+        use flint_core::write::WorkloadStop;
+        assert!(super::stop_lines(WorkloadStop::No).is_empty());
+        assert_eq!(
+            super::stop_lines(WorkloadStop::Yes),
+            [super::STOPS_WORKLOAD]
+        );
+        assert_eq!(
+            super::stop_lines(WorkloadStop::Unverified),
+            [super::MAY_STOP_WORKLOAD]
         );
         assert!(!hold(HoldChange::Hold { replicas: 2 }));
         assert!(!hold(HoldChange::Pause));
