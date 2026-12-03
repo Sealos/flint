@@ -1175,7 +1175,7 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     open_together(&app, &[A, B])?;
     app.wait_for(
         "/sets/open/members",
-        Any(json!({"cluster": B, "watch": "not watched · alerts off"})),
+        Any(json!({"cluster": B, "watch": "not watched"})),
     )?;
 
     app.dispatch("cluster_sets::WatchClusterSet", Value::Null)?;

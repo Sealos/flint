@@ -132,8 +132,11 @@ pub(super) struct RunningSet {
     external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
     reports: Vec<MemberReport>,
-    /// What "Watch Set" last did for this view, shown in the set bar.
-    watch_note: Option<String>,
+    /// What "Watch Set" last did for this view, shown in the set bar until it goes stale.
+    watch_note: Option<set_watch::WatchNote>,
+    /// How many times "Watch Set" was asked for in this view: only the latest ask's answer is
+    /// shown.
+    watch_ask: u64,
     building: bool,
     rebuild: bool,
     pub(super) _feeds: Vec<Task<()>>,
@@ -1180,6 +1183,7 @@ impl Workspace {
             snapshots,
             reports: Vec::new(),
             watch_note: None,
+            watch_ask: 0,
             building: false,
             rebuild: false,
             _feeds: feeds,
@@ -1277,6 +1281,11 @@ impl Workspace {
         if !run.changed.insert(cluster.to_owned()) {
             return;
         }
+        // A "Watch Set" note about it no longer holds.
+        self.check_set_watch_note(cx);
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
         if let Some(at) = run.snapshots.iter().position(|s| s.cluster == cluster) {
             run.snapshots[at] = without_rows(&run.snapshots[at], SyncState::Idle);
         }
@@ -2004,7 +2013,7 @@ impl Workspace {
                         SetMemberState {
                             cluster: cluster.to_owned(),
                             note: self.set_member_note(run, cluster, cx),
-                            watch: self.set_member_watch(cluster, cx),
+                            watch: self.set_member_watch(run, member, cx),
                             tag: shown
                                 .iter()
                                 .find(|m| m.cluster() == cluster)
@@ -2023,7 +2032,7 @@ impl Workspace {
                     })
                     .collect(),
                 left_out: run.left_out.iter().map(|m| m.context.clone()).collect(),
-                watch_note: run.watch_note.clone(),
+                watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
                 dashboard: self
                     .set_dashboard()
@@ -2079,7 +2088,7 @@ impl Workspace {
                 let text = format!(
                     "{}: {}",
                     names.exact(context),
-                    self.set_member_watch(context, cx)
+                    self.set_member_watch(run, member, cx)
                 );
                 div()
                     .id(SharedString::from(format!("set-member-watch-{context}")))
@@ -2139,16 +2148,19 @@ impl Workspace {
                     .label("Close Set")
                     .on_click(registry::on_click(CloseClusterSet)),
             )
-            .when_some(run.watch_note.clone(), |el, note| {
-                el.child(
-                    div()
-                        .id("set-watch-note")
-                        .w_full()
-                        .aria_label(note.clone())
-                        .child(note)
-                        .test_support(),
-                )
-            })
+            .when_some(
+                run.watch_note.as_ref().map(|note| note.text.clone()),
+                |el, note| {
+                    el.child(
+                        div()
+                            .id("set-watch-note")
+                            .w_full()
+                            .aria_label(note.clone())
+                            .child(note)
+                            .test_support(),
+                    )
+                },
+            )
     }
 
     /// A cluster row's checkbox, while choosing clusters.

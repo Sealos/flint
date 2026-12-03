@@ -38,6 +38,20 @@ pub fn too_many_watched() -> String {
     format!("Flint can keep watching at most {MAX_WATCHED_CLUSTERS} clusters. Turn one off first.")
 }
 
+/// How keeping a cluster set's members watched went ([`crate::CoreHandle::watch_set`], #1067):
+/// the members whose entries were written, in one settings write, and those refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetWatchOutcome {
+    /// Members now saved as kept watching.
+    pub saved: Vec<crate::ClusterId>,
+    /// Members refused one by one, and why: changed since the set opened, turned off since the
+    /// request, or one Flint can't keep watching now.
+    pub refused: Vec<(crate::ClusterId, String)>,
+    /// Why nothing was written for the members that passed, if so: the cap, or `settings.toml`
+    /// can't be written. Then none of them is saved.
+    pub not_written: Option<String>,
+}
+
 const SALT_BYTES: usize = 16;
 
 /// A cluster kept watched in the background.

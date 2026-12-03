@@ -764,6 +764,11 @@ async fn a_member_that_changed_loses_its_rows_and_offers_no_action(cx: &mut Test
     assert_eq!(rows, 0);
     assert!(refused.contains("changed"), "{refused}");
     assert_eq!(member_note(cx, &t, "kind-beta").as_deref(), Some("Changed"));
+    // Its watch state is not looked up by name, which may be another server's now.
+    assert_eq!(
+        t.label(cx, "set-member-watch-kind-beta").as_deref(),
+        Some(format!("kind-beta: {}", crate::ui::set_watch::MEMBER_CHANGED).as_str())
+    );
 }
 
 #[gpui_kit::test]
@@ -2974,7 +2979,7 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
     t.wait_for_element(cx, "watch-cluster-set").await;
     assert_eq!(
         t.label(cx, "set-member-watch-kind-alpha").as_deref(),
-        Some("kind-alpha: not watched · alerts off")
+        Some("kind-alpha: not watched")
     );
 
     t.dispatch(cx, "cluster_sets::WatchClusterSet", Value::Null)
@@ -2987,16 +2992,12 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
             .is_some_and(|v| v.saved)
     })
     .await;
-    let note = t.label(cx, "set-watch-note").unwrap();
-    assert!(
-        note.starts_with("Keep Watching turned on for kind-alpha."),
-        "{note}"
-    );
-    let skipped = format!(
-        "kind-beta skipped: {}.",
+    // The core's answer, not the request: what it saved, and each member skipped with why.
+    let answered = format!(
+        "Keep Watching turned on for kind-alpha. kind-beta skipped: {}.",
         crate::ui::set_watch::NEEDS_OWN_CONSENT
     );
-    assert!(note.contains(&skipped), "{note}");
+    t.wait_for_label(cx, "set-watch-note", &answered).await;
     let beta = t
         .model
         .read_with(cx, |m, _| m.keep_watching("kind-beta").cloned())
@@ -3014,6 +3015,20 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
         "kind-alpha: watching · alerts on",
     )
     .await;
+
+    // Turned off from the cluster afterwards: the note no longer says what is so, and goes.
+    t.model.update(cx, |m, _| {
+        m.set_keep_watching("kind-alpha".to_owned(), None)
+    });
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("set-watch-note").is_none()
+    })
+    .await;
+    assert!(
+        !t.model
+            .read_with(cx, |m, _| m.keep_watching("kind-alpha").map(|v| v.saved))
+            .unwrap_or(true)
+    );
 }
 
 #[path = "workspace_set_row_menu_tests.rs"]

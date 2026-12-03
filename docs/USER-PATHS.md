@@ -735,11 +735,16 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** I open the dashboard of a cluster set.
 - **Then** each member has a card with its colour tag, problem counts and usage sparklines, the unhealthiest first,
   under a totals strip. Clicking a count opens the combined list filtered to it. The set bar shows each member's
-  watch, background sign-in and alert state ("watching · alerts on"). Watch Set turns Keep Watching (UP-123) on for
-  every member it can, each with its own entry: a member whose sign-in runs a command without its own consent is
-  skipped and named, since watching a set gives no consent, and a set that would pass the 32-cluster cap turns
-  nothing on.
-- Tests: unit (ordering, totals, watch plan), ui, e2e.
+  watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
+  that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
+  it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
+  credentials or route changed since, or that was turned off since the click, is refused and named. A member whose
+  sign-in runs a command without its own consent is skipped and named, since watching a set gives no consent, and
+  so is one kept watching that is not watching (sign-in consent or a sign-in needed, or paused), with what to do.
+  The members are saved in one settings write, or none: past the 32-cluster cap (every saved entry counts) or with
+  `settings.toml` unwritable, nothing is saved and the bar says why. The bar says it is asking until Flint answers,
+  then what was saved, refused and skipped; the note goes once a member is turned off, paused or changed.
+- Tests: unit (ordering, totals, watch plan, set watch binding and cap), ui, e2e.
 
 ### UP-86 One row per namespace across a cluster set
 Deferred until cluster sets are scheduled (#199).
