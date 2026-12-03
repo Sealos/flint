@@ -201,6 +201,44 @@ fn up_67_thresholds_typed_in_settings_toml_are_loaded_and_kept() -> Result<()> {
     Ok(())
 }
 
+// covers UP-67: saving an unrelated setting keeps what was typed by hand. The global CPU value
+// and the cluster's override stay in the file as typed. The out-of-range memory value is ignored
+// at run time (the field falls back to its default) but a save leaves it in the file untouched.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_67_saving_an_unrelated_setting_keeps_the_typed_thresholds() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let server = cluster.fake_server().expect("a fake server").url();
+    let typed = format!(
+        "[thresholds]\ncpu_percent = 90\nmemory_percent = 500\n\n\
+         [[thresholds.clusters]]\ncontext = \"{}\"\nserver = \"{server}\"\ncpu_percent = 80\n",
+        cluster.context
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig).settings(&typed))?;
+    connect(&app, &cluster.context)?;
+
+    app.press_key("secondary-,")?;
+    app.wait_for("/settings/open", Equals(true.into()))?;
+    app.dispatch(
+        "settings::ShowSettingsSection",
+        json!({ "section": "logs" }),
+    )?;
+    app.dispatch("settings::EditLogBufferLines", json!({ "lines": 20000 }))?;
+    let state = app.wait_for("/settings/can_save", Equals(true.into()))?;
+    assert_eq!(state["settings"]["edited"], json!(["log_buffer_lines"]));
+    app.dispatch("settings::SaveSettings", Value::Null)?;
+    app.wait_for("/settings/dirty", Equals(false.into()))?;
+
+    let stored = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    assert!(stored.contains("log_buffer_lines = 20000"), "{stored}");
+    // The thresholds table is as typed: both CPU values in their scopes, the override's server
+    // pin, and the out-of-range value, which is ignored at run time but left in the file.
+    let saved: toml::Table = stored.parse()?;
+    let typed: toml::Table = typed.parse()?;
+    assert_eq!(saved["thresholds"], typed["thresholds"], "{stored}");
+    Ok(())
+}
+
 // covers UP-127
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]

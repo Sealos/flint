@@ -71,6 +71,11 @@ fn up_61_with_metrics_server_the_pod_and_workload_lists_show_cpu_and_memory() ->
         "/list/rows",
         Any(json!({"name": "crash-loop", "cells_by_column": {"CPU": "30m", "Memory": "20Mi"}})),
     )?;
+    // A pod the metrics-server has no reading for says "unknown", never 0.
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": "broken-image", "cells_by_column": {"CPU": "unknown", "Memory": "unknown"}})),
+    )?;
     app.screenshot_themes("up61-pod-usage-bars")?;
 
     // The workload lists carry the same columns, as totals over their pods.
