@@ -725,6 +725,7 @@ fn keep_view(status: KeepWatching) -> KeepWatchView {
     KeepWatchView {
         status,
         may_need_browser: false,
+        waiting_turn: false,
         sign_in: BackgroundSignIn::NotNeeded,
         command: None,
         shown_sign_in: None,
@@ -856,6 +857,40 @@ fn an_expected_outage_restarts_after_a_pause_in_watching() {
     }
     let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(245));
     assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[test]
+fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
+    let mut queued = keep_view(KeepWatching::Watching);
+    queued.waiting_turn = true;
+    assert!(!kept_watching(Some(&queued)));
+    let tried = keep_view(KeepWatching::Watching);
+
+    // A slow first cluster holds the connections; the second waits its turn for five minutes.
+    let second = summary("second", ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    for at_second in [0, 120, 300] {
+        let input = TrackerInput {
+            watching: kept_watching(Some(&queued)),
+            ..input(&second, Reading::NotWatched)
+        };
+        let sent = tracker.observe(&[input], at(at_second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    // Its turn comes and it still cannot be reached: the outage runs from then.
+    for at_second in [310, 400] {
+        let input = TrackerInput {
+            watching: kept_watching(Some(&tried)),
+            ..input(&second, Reading::NotWatched)
+        };
+        let sent = tracker.observe(&[input], at(at_second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    let input = TrackerInput {
+        watching: kept_watching(Some(&tried)),
+        ..input(&second, Reading::NotWatched)
+    };
+    assert_eq!(tracker.observe(&[input], at(430)).len(), 1);
 }
 
 #[test]

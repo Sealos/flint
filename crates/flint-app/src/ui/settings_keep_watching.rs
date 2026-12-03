@@ -381,6 +381,7 @@ mod tests {
         KeepWatchView {
             status: KeepWatching::Off,
             may_need_browser: false,
+            waiting_turn: false,
             sign_in,
             command: None,
             shown_sign_in: shown,

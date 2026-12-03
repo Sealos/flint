@@ -52,6 +52,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         definition: Some(1),
         refusal: None,
         may_need_browser: false,
+        waiting_turn: false,
         session: None,
         saved: false,
         route: None,

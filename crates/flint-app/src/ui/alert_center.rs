@@ -316,10 +316,11 @@ fn feed_reading<'a>(
 }
 
 /// Whether a cluster with keep-watching toggle `kept` is being watched, so it should be readable
-/// from the launch on ([`TrackerInput::watching`]). One that needs a sign-in or a confirmation is
-/// not: it says so itself, and nothing runs for it until the person acts, so it has no outage.
+/// ([`TrackerInput::watching`]). One that needs a sign-in or a confirmation is not: it says so
+/// itself, and nothing runs for it until the person acts, so it has no outage. Nor is one whose
+/// first connection still waits its turn behind others': its outage starts once it is tried.
 pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
-    kept.is_some_and(|view| view.status == KeepWatching::Watching)
+    kept.is_some_and(|view| view.status == KeepWatching::Watching && !view.waiting_turn)
 }
 
 /// The kinds of problem discovery cannot vouch for: all of them until it has run.
