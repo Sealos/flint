@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use flint_core::Settings;
+use flint_core::handle::{Command, Event};
 use flint_core::port_forward::{
     ForwardFailureKind, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     wait_for,
@@ -169,6 +170,23 @@ async fn a_re_pointed_context_ends_the_forward() {
     assert!(other.forward_requests().is_empty());
 }
 
+/// The definition the cluster list shows for [`CONTEXT`], as the app pins a forward to.
+async fn shown_definition(core: &Core) -> u64 {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
+            {
+                break cluster.definition;
+            }
+        }
+    })
+    .await
+    .expect("the cluster list")
+}
+
 // A forward asked for on the definition it first started on (a restart) is refused once the
 // context was moved, also after a move back to the same server, before anything reaches either
 // server; the same request without a definition takes the context as it is now.
@@ -177,8 +195,7 @@ async fn a_restart_on_a_moved_context_is_refused() {
     let server = FakeApiServer::start().await.unwrap();
     let other = FakeApiServer::start().await.unwrap();
     let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
-    let definition = core.handle.keep_watching().await[CONTEXT].definition;
-    assert!(definition.is_some());
+    let definition = Some(shown_definition(&core).await);
     let pinned = || ForwardRequest {
         definition,
         ..request(ForwardTarget::Pod(WEB.into()), 8080)
