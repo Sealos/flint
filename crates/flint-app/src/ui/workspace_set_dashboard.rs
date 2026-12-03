@@ -40,6 +40,10 @@ fn pick_list<'a>(
                 .then(|| lists.first())
                 .flatten()
         }),
+        None if category == ProblemCategory::ExternalSecrets => lists
+            .iter()
+            .find(|list| list.filter.objects.len() > 0)
+            .or_else(|| lists.first()),
         None => match lists.as_slice() {
             [list] => Some(list),
             _ => None,
@@ -407,7 +411,7 @@ impl Workspace {
             self.rebuild_set_dashboard(cx);
             return;
         }
-        let (targets, members): (Vec<SetCard>, usize) = {
+        let (targets, members, set_kind): (Vec<SetCard>, usize, _) = {
             let model = &view.read(cx).model;
             let targets = model
                 .cards
@@ -416,8 +420,13 @@ impl Workspace {
                 .filter(|card| card.state.counts() && card.counts.get(category).is_some())
                 .cloned()
                 .collect();
-            (targets, model.cards.len())
+            let set_kind = (action.cluster.is_none()
+                && category == ProblemCategory::ExternalSecrets)
+                .then(|| set::total_kind(&model.cards, category))
+                .flatten();
+            (targets, model.cards.len(), set_kind)
         };
+        let requested_kind = action.kind.as_deref().or(set_kind);
         if targets.is_empty() {
             self.rebuild_set_dashboard(cx);
             return;
@@ -432,7 +441,7 @@ impl Workspace {
             let Some(list) = lists
                 .as_ref()
                 .filter(|lists| shows_drawn_kinds(lists, category, card))
-                .and_then(|lists| pick_list(lists, category, action.kind.as_deref()))
+                .and_then(|lists| pick_list(lists, category, requested_kind))
             else {
                 self.rebuild_set_dashboard(cx);
                 return;
@@ -454,7 +463,7 @@ impl Workspace {
         let Some((kind, label)) = opened else {
             return;
         };
-        if action.kind.as_deref().is_some_and(|pinned| pinned != kind) && !objects.is_empty() {
+        if requested_kind.is_some_and(|pinned| pinned != kind) && !objects.is_empty() {
             self.rebuild_set_dashboard(cx);
             return;
         }

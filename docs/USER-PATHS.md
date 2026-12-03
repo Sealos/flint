@@ -144,7 +144,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's fifteen kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -546,9 +546,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
-  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
-  list filtered to exactly those objects. Counts update live.
+  and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
+  present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -583,7 +582,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full
-- **Status:** planned (#195, After 1.0), not built yet.
+- **Status:** built (#195).
 - **When** I open Namespaces.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
@@ -592,7 +591,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
   remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
-  metrics, #129).
+  metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 
 M4 used every number in the 6x block, so its later paths continue at UP-120.
 
@@ -744,8 +743,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
-  NodePools or NodeClaims (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
+  NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -879,6 +878,13 @@ Deferred until cluster sets are scheduled (#199).
   one cluster.
 - **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
   cluster set.
+- A refresh sets the operator's `force-sync` annotation to the current Unix time, as its documentation does, and
+  nothing else. Each is dry-run by the server at review and bound to the connection the screen read the rows on: a
+  context that changed since refuses it before any request.
+- A store's refresh lists every target in one confirmation, with why any will not be refreshed, and names the
+  context, server and store. It runs one target at a time and says what became of each. A target that fails does not
+  stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
+  retried.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret
@@ -1039,6 +1045,27 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`problems/karpenter_tests.rs`, `telemetry/problems.rs`, `telemetry/objects.rs`,
   `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
+
+### UP-141 See broken External Secrets stores and failing secrets
+
+- **When** a watched cluster has an External Secrets sync failure, a store that is not ready, a ClusterExternalSecret
+  with failed namespaces, a missing target Secret, or a stale periodic sync.
+- **Then** the cluster and set dashboards show one **External Secrets problems** count, hidden at zero. Clicking it
+  opens the relevant problem rows in a group-qualified list, prioritizing stores, then ClusterExternalSecrets, then
+  ExternalSecrets. Each of the four resource lists has its own badge and supports the Problems toggle.
+- Each broken store and failing ClusterExternalSecret has one problem and one alert with the number of failing
+  ExternalSecrets grouped under it. Those ExternalSecrets still appear in their own list. Namespaced and cluster
+  stores stay distinct. Changes to the affected count update the open alert silently. Recovery clears the alert
+  according to the usual cooldown.
+- Flint checks discovery before watching any kind and checks again after ten minutes if it is absent. A kind the
+  cluster serves but Flint cannot read leaves the count unknown. An unreadable target is unchecked. Target checks
+  request only the metadata of the named Secret.
+- Left out on purpose: a target the operator deleted on purpose or which has not passed the one-minute grace after
+  sync. Created-once, on-change and windowed resources do not count as stale. Alerts omit condition messages and
+  Secret values.
+- Tests: unit (health and grouping, alert lifecycle, target-check budget and discovery), UI
+  (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`, `alert_center_tests.rs`), and
+  fake API (`dashboard_counts.rs`, `telemetry.rs`).
 
 ### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.

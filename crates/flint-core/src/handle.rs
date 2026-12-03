@@ -681,7 +681,8 @@ pub struct SlotBinding {
 
 /// A context's identity when a read-only view opened on it: its confirmed definition and exact
 /// server. A move changes the definition even if a later reload puts the server back. Grants
-/// nothing on the write path.
+/// nothing on the write path: a write about what the view read can only be narrowed to it
+/// ([`CoreHandle::review_write_on`]), and is gated as any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPin {
     pub definition: u64,
