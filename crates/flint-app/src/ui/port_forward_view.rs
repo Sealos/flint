@@ -9,7 +9,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use flint_core::handle::AdmittedMember;
+use flint_core::handle::{AdmittedMember, SlotBinding};
 use flint_core::port_forward::{
     DeclaredPort, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     browser_url, is_http_port,
@@ -25,10 +25,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::confirm::DialogText;
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::registry::{
-    self, OpenForwardedPort, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
-    StartPortForward, StopPortForward,
+    self, OpenForwardedPort, RestartPortForward, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    ShowRowMenu, StartPortForward, StopPortForward,
 };
 use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 
@@ -77,6 +78,49 @@ pub fn state_text(snapshot: &ForwardSnapshot) -> String {
     }
 }
 
+/// The running forwards that would end, by cluster, as a sentence part: "on prod: default/web
+/// (127.0.0.1:8080 → 80); on dev: …". Empty without any.
+pub fn describe_forwards(groups: &[(String, Vec<String>)]) -> String {
+    groups
+        .iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(cluster, lines)| format!("on {cluster}: {}", lines.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// How many forwards `groups` hold.
+pub fn count_forwards(groups: &[(String, Vec<String>)]) -> usize {
+    groups.iter().map(|(_, lines)| lines.len()).sum()
+}
+
+/// The question before ending the running forwards in `groups` by `doing` (a clause such as
+/// "Closing this tab"). Enter cancels.
+pub fn ending_dialog(
+    title: &str,
+    doing: &str,
+    ok: &str,
+    id: &'static str,
+    groups: &[(String, Vec<String>)],
+) -> DialogText {
+    let n = count_forwards(groups);
+    let forwards = match n {
+        1 => "1 running port forward".to_owned(),
+        n => format!("{n} running port forwards"),
+    };
+    DialogText {
+        title: title.into(),
+        text: format!(
+            "{doing} stops {forwards}, {}. They do not come back by themselves.",
+            describe_forwards(groups)
+        ),
+        ok: ok.into(),
+        cancel: "Cancel".into(),
+        id,
+        default_cancel: true,
+    }
+}
+
 /// What the form forwards to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormTarget {
@@ -92,6 +136,9 @@ pub struct FormTarget {
 pub struct FormBinding {
     pub core: CoreHandle,
     pub server: Option<String>,
+    /// The context's slot and confirmed definition when the target was selected: a restart
+    /// starts only while the context is still on both. `None` for a context not listed.
+    pub on: Option<SlotBinding>,
     pub member: Option<AdmittedMember>,
 }
 
@@ -116,6 +163,11 @@ struct Row {
     focus: FocusHandle,
     forward: PortForward,
     declared: Option<DeclaredPort>,
+    /// The connection the forward started on, which a restart starts through again.
+    binding: Option<FormBinding>,
+    /// Whether this panel stopped it (Stop All): a forward that ended without that was ended by
+    /// its cluster no longer being selected or watched.
+    stopped_here: bool,
     shown: ForwardSnapshot,
     _updates: Task<()>,
     _focused: Subscription,
@@ -146,6 +198,22 @@ impl Row {
         is_http_port(declared.name.as_deref(), declared.app_protocol.as_deref())
     }
 
+    /// The state in words, saying why a stopped forward stopped.
+    fn state_text(&self) -> String {
+        match self.shown.state {
+            ForwardState::Stopped if !self.stopped_here => {
+                "Stopped: its cluster was switched away from, disconnected or no longer kept watching"
+                    .to_owned()
+            }
+            _ => state_text(&self.shown),
+        }
+    }
+
+    /// Whether Restart can start it again: it ended, and its connection is known.
+    fn can_restart(&self) -> bool {
+        self.shown.state.is_finished() && self.binding.is_some()
+    }
+
     /// Target, ports and state, as one line for the row's accessible name.
     fn label(&self) -> String {
         let request = self.forward.request();
@@ -158,7 +226,7 @@ impl Row {
             request.namespace,
             request.target,
             request.remote_port,
-            state_text(&self.shown)
+            self.state_text()
         )
     }
 
@@ -304,10 +372,11 @@ impl PortForwardsView {
             target: form.target,
             remote_port,
             local_port,
-            server: Some(binding.server),
+            server: Some(binding.server.clone()),
             uid: form.uid,
+            on: binding.on,
         });
-        self.add_row(forward, declared, window, cx);
+        self.add_row(forward, declared, Some(binding), window, cx);
     }
 
     /// Forgets the oldest ended row if the panel is full; `false` if all are running.
@@ -333,6 +402,7 @@ impl PortForwardsView {
         &mut self,
         forward: PortForward,
         declared: Option<DeclaredPort>,
+        binding: Option<FormBinding>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -377,6 +447,8 @@ impl PortForwardsView {
             focus,
             forward,
             declared,
+            binding,
+            stopped_here: false,
             shown,
             _updates: task,
             _focused: focused,
@@ -498,6 +570,7 @@ impl PortForwardsView {
         let id = row.id;
         let can_open = row.url().is_some();
         let stop_label = row.stop_label();
+        let can_restart = row.can_restart();
         let focus = self.focus.clone();
         let build: RowMenu =
             Rc::new(move |menu, _, _| {
@@ -505,6 +578,14 @@ impl PortForwardsView {
                     menu.item(PopupMenuItem::new("Open in Browser").on_click(
                         registry::on_click_in(focus.clone(), OpenForwardedPort { id }),
                     ))
+                })
+                .when(can_restart, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Restart").on_click(registry::on_click_in(
+                            focus.clone(),
+                            RestartPortForward { id },
+                        )),
+                    )
                 })
                 .item(
                     PopupMenuItem::new(stop_label)
@@ -522,7 +603,7 @@ impl PortForwardsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, None, window, cx);
+        self.add_row(forward, None, None, window, cx);
         self.rows.last().expect("just added").id
     }
 
@@ -562,10 +643,84 @@ impl PortForwardsView {
 
     /// Stops every forward. The rows stay and say so.
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
-        for row in &self.rows {
+        for row in &mut self.rows {
+            if !row.shown.state.is_finished() {
+                row.stopped_here = true;
+            }
             row.forward.stop();
         }
         cx.notify();
+    }
+
+    /// One line per running forward, for the question that precedes ending them: target, local
+    /// address and remote port.
+    pub fn running_lines(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|r| !r.shown.state.is_finished())
+            .map(|r| {
+                let request = r.forward.request();
+                let local = r
+                    .shown
+                    .local_port
+                    .or(request.local_port)
+                    .map_or("a free port".to_owned(), |p| format!("127.0.0.1:{p}"));
+                format!(
+                    "{}/{} ({local} → {})",
+                    request.namespace, request.target, request.remote_port
+                )
+            })
+            .collect()
+    }
+
+    /// The connection forward `id` started on, if known.
+    pub fn row_binding(&self, id: u64) -> Option<&FormBinding> {
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.binding.as_ref())
+    }
+
+    /// Whether forward `id` has ended and can start again.
+    pub fn can_restart_row(&self, id: u64) -> bool {
+        self.rows.iter().any(|r| r.id == id && r.can_restart())
+    }
+
+    /// Starts the ended forward `id` again, on the local port it had if that is known, in place
+    /// of its row. `member` is the set member the cluster is now admitted as: the forward must
+    /// have started on the same connection. Why not, if so.
+    pub fn restart(
+        &mut self,
+        id: u64,
+        member: Option<&AdmittedMember>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ix = self
+            .rows
+            .iter()
+            .position(|r| r.id == id && r.can_restart())
+            .ok_or("it is still running")?;
+        let row = &self.rows[ix];
+        let binding = row.binding.clone().ok_or("its connection is unknown")?;
+        if binding.member.as_ref() != member {
+            return Err("its cluster's connection changed; forward the port again".to_owned());
+        }
+        let mut request = row.forward.request().clone();
+        request.local_port = row.shown.local_port.or(request.local_port);
+        let declared = row.declared.clone();
+        let forward = binding.core.port_forward(request);
+        let was_selected = self.selected == Some(self.rows[ix].id);
+        self.remove_row(ix, window, cx);
+        self.add_row(forward, declared, Some(binding), window, cx);
+        // In the old row's place, selected if it was.
+        if let Some(row) = self.rows.pop() {
+            if was_selected {
+                self.selected = Some(row.id);
+            }
+            self.rows.insert(ix, row);
+        }
+        Ok(())
     }
 
     pub fn has_running(&self) -> bool {
@@ -594,6 +749,19 @@ impl PortForwardsView {
             .is_some_and(|r| r.url().is_some() && r.is_http())
     }
 
+    /// Takes `forward` as a row started on `binding`, as Start would; its id.
+    #[cfg(test)]
+    pub fn adopt_bound_for_tests(
+        &mut self,
+        forward: PortForward,
+        binding: FormBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.add_row(forward, None, Some(binding), window, cx);
+        self.rows.last().expect("just added").id
+    }
+
     /// Takes `forward` as a row for `declared`, as Start would; its id.
     #[cfg(test)]
     pub fn adopt_declared_for_tests(
@@ -603,7 +771,7 @@ impl PortForwardsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, Some(declared), window, cx);
+        self.add_row(forward, Some(declared), None, window, cx);
         self.rows.last().expect("just added").id
     }
 
@@ -735,7 +903,7 @@ impl PortForwardsView {
                     .when(finished && !failed, |el| {
                         el.text_color(theme.muted_foreground)
                     })
-                    .child(state_text(&row.shown)),
+                    .child(row.state_text()),
             )
             .when(row.url().is_some() && row.is_http(), |el| {
                 el.child(
@@ -746,6 +914,18 @@ impl PortForwardsView {
                         .on_click(registry::on_click_in(
                             self.focus.clone(),
                             OpenForwardedPort { id },
+                        )),
+                )
+            })
+            .when(row.can_restart(), |el| {
+                el.child(
+                    Button::new(("forward-restart", id))
+                        .ghost()
+                        .xsmall()
+                        .label("Restart")
+                        .on_click(registry::on_click_in(
+                            self.focus.clone(),
+                            RestartPortForward { id },
                         )),
                 )
             })
@@ -903,7 +1083,7 @@ impl Render for PortForwardsView {
 mod tests {
     use flint_core::port_forward::{DeclaredPort, ForwardSnapshot, ForwardState};
 
-    use super::{parse_port, ports_hint, refused, state_text};
+    use super::{count_forwards, ending_dialog, parse_port, ports_hint, refused, state_text};
 
     fn snapshot(state: ForwardState) -> ForwardSnapshot {
         ForwardSnapshot {
@@ -957,6 +1137,31 @@ mod tests {
         ];
         assert_eq!(ports_hint(&ports), "Declared: 80 (http), 9000");
         assert!(ports_hint(&[]).contains("no ports"));
+    }
+
+    #[test]
+    fn the_question_names_cluster_and_ports_and_cancels_on_enter() {
+        let groups = vec![
+            (
+                "prod".to_owned(),
+                vec!["web/svc (127.0.0.1:8080 → 80)".to_owned()],
+            ),
+            (
+                "dev".to_owned(),
+                vec![
+                    "a/b (127.0.0.1:9 → 1)".to_owned(),
+                    "c/d (127.0.0.1:8 → 2)".to_owned(),
+                ],
+            ),
+        ];
+        let dialog = ending_dialog("Stop?", "Closing this tab", "Stop", "id", &groups);
+        assert_eq!(
+            dialog.text,
+            "Closing this tab stops 3 running port forwards, on prod: web/svc (127.0.0.1:8080 → 80); \
+             on dev: a/b (127.0.0.1:9 → 1), c/d (127.0.0.1:8 → 2). They do not come back by themselves."
+        );
+        assert!(dialog.default_cancel);
+        assert_eq!(count_forwards(&groups), 3);
     }
 
     #[test]

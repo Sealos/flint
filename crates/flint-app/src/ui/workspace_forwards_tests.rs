@@ -1,10 +1,13 @@
 //! The port-forward actions in the workspace: Forward Port opens the panel on the selected pod,
 //! is refused as a shell is, and a change of cluster stops what runs.
 
+use std::collections::BTreeMap;
+
 use flint_core::ObjectDetail;
 use flint_core::access::Access;
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::port_forward::{
-    DeclaredPort, FakeForward, ForwardRequest, ForwardTarget, PortForward,
+    DeclaredPort, FakeForward, ForwardRequest, ForwardState, ForwardTarget, PortForward,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -53,6 +56,28 @@ async fn show_web(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
 }
 
+/// Saves Keep Watching on for kind-alpha, so leaving it ends no forward and asks nothing.
+fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let view = KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
+        cx.notify();
+    });
+}
+
 fn panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<Entity<PortForwardsView>> {
     t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).forward_views().next().cloned()
@@ -68,6 +93,7 @@ fn request() -> ForwardRequest {
         local_port: None,
         server: None,
         uid: None,
+        on: None,
     }
 }
 
@@ -267,6 +293,7 @@ async fn forward_port_is_refused_when_rbac_forbids_it(cx: &mut TestAppContext) {
 async fn changing_cluster_leaves_the_decision_to_the_core(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
+    keep_alpha_watched(cx, &t);
     show_web(cx, &t).await;
     t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
     let view = panel(cx, &t).unwrap();
@@ -604,4 +631,355 @@ async fn hiding_the_dock_closes_a_forward_row_menu(cx: &mut TestAppContext) {
     t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
     t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
     assert!(t.find(cx, "popup-menu").is_none(), "no menu comes back");
+}
+
+fn tab_of_panel(cx: &mut TestAppContext, t: &TestWorkspace) -> u64 {
+    t.workspace.read_with(cx, |ws, cx| {
+        ws.dock.read(cx).active_id().expect("the forwards tab")
+    })
+}
+
+fn open_tabs(cx: &mut TestAppContext, t: &TestWorkspace) -> usize {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids().len())
+}
+
+// Closing the forwards tab with a forward running asks first, naming cluster and ports; Cancel
+// keeps the tab and the forward, and the question's own OK stops it.
+#[gpui_kit::test]
+async fn closing_the_forwards_tab_asks_while_forwards_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 1);
+    let tab = tab_of_panel(cx, &t);
+
+    t.dispatch(cx, "dock::CloseTab", json!({ "tab": tab }))
+        .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Stop port forwards?");
+    assert!(
+        asked
+            .text
+            .contains("on kind-alpha: demo/pod/web (127.0.0.1:18090 → 8080)"),
+        "{}",
+        asked.text
+    );
+    assert_eq!(asked.buttons, ["Stop Forwards", "Cancel"]);
+
+    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert_eq!(open_tabs(cx, &t), 1, "the tab stays");
+    assert!(!fakes[0].is_stopped());
+
+    t.dispatch(cx, "dock::CloseTab", json!({ "tab": tab }))
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert_eq!(open_tabs(cx, &t), 0);
+}
+
+// An ended forward leaves nothing to ask about: the tab closes at once.
+#[gpui_kit::test]
+async fn closing_a_forwards_tab_with_nothing_running_asks_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    adopt_forward(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let tab = tab_of_panel(cx, &t);
+    t.dispatch(cx, "dock::CloseTab", json!({ "tab": tab }))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!t.has_dialog(cx));
+    assert_eq!(open_tabs(cx, &t), 0);
+}
+
+// Stop All asks first, naming the forwards; Cancel stops none, confirming stops all.
+#[gpui_kit::test]
+async fn stop_all_asks_first_and_cancel_keeps_the_forwards(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 2);
+
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Stop all port forwards?");
+    assert!(
+        asked.text.contains("stops 2 running port forwards"),
+        "{}",
+        asked.text
+    );
+    assert!(
+        asked.text.contains("127.0.0.1:18090 → 8080"),
+        "{}",
+        asked.text
+    );
+    assert!(
+        asked.text.contains("127.0.0.1:18091 → 8080"),
+        "{}",
+        asked.text
+    );
+
+    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(fakes.iter().all(|f| !f.is_stopped()));
+
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(fakes.iter().all(|f| f.is_stopped()));
+}
+
+// Switching away from a cluster not kept watching asks first, naming its forwards; Cancel stays
+// on the cluster, confirming switches.
+#[gpui_kit::test]
+async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    adopt(cx, &t, &view, 1);
+
+    t.dispatch(
+        cx,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-beta"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Switch cluster?");
+    assert!(
+        asked.text.contains("on kind-alpha: demo/pod/web"),
+        "{}",
+        asked.text
+    );
+    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+    cx.run_until_parked();
+    let active = t.model.read_with(cx, |m, _| m.active.clone());
+    assert_eq!(active.as_deref(), Some("kind-alpha"), "Cancel stays");
+
+    t.dispatch(
+        cx,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-beta"}),
+    )
+    .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active.as_deref() == Some("kind-beta")
+    })
+    .await;
+}
+
+// Disconnect asks while a forward would end, with no shell open, and names it.
+#[gpui_kit::test]
+async fn disconnect_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    adopt(cx, &t, &view, 1);
+
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Disconnect kind-alpha?");
+    assert!(
+        asked
+            .text
+            .contains("These port forwards stop now, on kind-alpha: demo/pod/web"),
+        "{}",
+        asked.text
+    );
+    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+    cx.run_until_parked();
+}
+
+// A forward the core ended says why and offers Restart, which starts it again in place of the
+// row while its context still has the server and definition it started on.
+#[gpui_kit::test]
+async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18099);
+    let id = adopt_bound(cx, &t, &view, forward);
+    assert!(
+        t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+            .is_err(),
+        "a running forward does not restart"
+    );
+
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(rows[0].contains("no longer kept watching"), "{rows:?}");
+    assert!(view.read_with(cx, |v, _| v.can_restart_row(id)));
+
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.has_row(id)), "replaced");
+    assert_eq!(view.read_with(cx, |v, _| v.row_labels().len()), 1);
+}
+
+/// Takes `forward` as a row started now on kind-alpha, through the connection Start binds.
+fn adopt_bound(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    forward: PortForward,
+) -> u64 {
+    let binding = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.forward_binding("kind-alpha", None, cx));
+    cx.update_window(t.window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.adopt_bound_for_tests(forward, binding, window, cx)
+        })
+    })
+    .unwrap()
+}
+
+fn change_alpha(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    change: impl FnOnce(&mut flint_core::ClusterSummary),
+) {
+    t.model.update(cx, |model, cx| {
+        let alpha = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap();
+        change(alpha);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The ended forward's row stays as it was and nothing new started: what the panel shows after
+/// a refused Restart, and the error it left.
+fn refused_restart(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    id: u64,
+) -> String {
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.has_row(id)), "the row stays");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.row_labels().len()),
+        1,
+        "no forward started"
+    );
+    t.workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+        .expect("Restart says why it refused")
+}
+
+// A forward starts again only on the cluster it started on: once its context points at another
+// server, Restart is refused, naming both, and nothing reaches either server.
+#[gpui_kit::test]
+async fn restart_refuses_a_re_pointed_context(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18098);
+    let id = adopt_bound(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+
+    // The new server listens, so a connection to it would show.
+    let new_server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    new_server.set_nonblocking(true).unwrap();
+    let new_url = format!("https://{}", new_server.local_addr().unwrap());
+    let moved = new_url.clone();
+    change_alpha(cx, &t, move |c| {
+        c.info.server = Some(moved);
+        c.definition += 1;
+    });
+    let error = refused_restart(cx, &t, &view, id);
+    assert_eq!(
+        error,
+        format!(
+            "Can't forward a port: the context kind-alpha now points at {new_url}, not {}, where \
+             this forward was started. Forward the port again from the pod or service to reach \
+             the new server.",
+            t.server.trim_end_matches('/')
+        )
+    );
+    assert!(
+        matches!(new_server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "nothing reached the new server"
+    );
+
+    // Moved back to the old server is still another definition than the forward started on.
+    let back = t.server.clone();
+    change_alpha(cx, &t, move |c| c.info.server = Some(back));
+    let error = refused_restart(cx, &t, &view, id);
+    assert!(
+        error.starts_with(
+            "Can't forward a port: the context kind-alpha changed since this forward was started"
+        ),
+        "{error}"
+    );
+}
+
+// Another user or credentials at the same server is another slot: Restart is refused too.
+#[gpui_kit::test]
+async fn restart_refuses_a_context_with_another_user(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18097);
+    let id = adopt_bound(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+
+    // Same server and definition, new slot: the context was replaced under its name.
+    change_alpha(cx, &t, |c| c.generation += 1);
+    let error = refused_restart(cx, &t, &view, id);
+    assert_eq!(
+        error,
+        format!(
+            "Can't forward a port: the context kind-alpha changed since this forward was started \
+             (it was re-pointed, or its user or credentials changed), even if it still shows {}. \
+             Forward the port again from the pod or service to reach the new server.",
+            t.server.trim_end_matches('/')
+        )
+    );
 }

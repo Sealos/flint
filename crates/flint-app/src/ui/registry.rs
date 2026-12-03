@@ -302,6 +302,14 @@ pub struct StopPortForward {
     pub id: u64,
 }
 
+/// Start an ended port-forward again, on the same target and local port.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RestartPortForward {
+    pub id: u64,
+}
+
 /// Open a running port-forward's local address in the browser.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = port_forward, no_json)]
@@ -3910,6 +3918,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<StopPortForward>(
             "Stop Port Forward…",
             "Stop one port forward, or dismiss its row once it has ended.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RestartPortForward>(
+            "Restart Port Forward…",
+            "Start an ended port forward again, on the same target and local port.",
             FORWARD_ID,
         )
         .of(C::View, S::Workspace)

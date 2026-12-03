@@ -103,6 +103,12 @@ pub struct ForwardRequest {
     pub server: Option<Option<String>>,
     /// For a pod, the uid selected. `None` pins the uid its first connection finds.
     pub uid: Option<String>,
+    /// The context's slot and definition the forward is for ([`crate::handle::SlotBinding`]):
+    /// the core refuses it, before any client is built, unless the context is still on both. A
+    /// context moved and back has the same server under another definition, and another user at
+    /// the same server is another slot. `None` for whatever the context has when the core takes
+    /// the request.
+    pub on: Option<crate::handle::SlotBinding>,
 }
 
 impl std::fmt::Debug for ForwardRequest {
@@ -1287,6 +1293,11 @@ impl FakeForward {
         });
     }
 
+    /// Says it ended in `state`, as the core does when a switch or a failure ends it.
+    pub fn end(&self, state: ForwardState) {
+        self.0.out.send_modify(|s| s.state = state);
+    }
+
     /// Whether it was told to stop, or its handle is gone.
     pub fn is_stopped(&self) -> bool {
         *self.0.stop.borrow() || self.0.stop.has_changed().is_err()
@@ -1428,6 +1439,7 @@ mod tests {
             local_port,
             server: None,
             uid: None,
+            on: None,
         }
     }
 

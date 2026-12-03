@@ -557,6 +557,10 @@ pub(crate) enum Request {
     AdmitForward {
         cluster: ClusterId,
         server: Option<Option<String>>,
+        /// The slot it was asked for on ([`ForwardRequest::on`]).
+        ///
+        /// [`ForwardRequest::on`]: crate::port_forward::ForwardRequest::on
+        on: Option<SlotBinding>,
         /// What it forwards, as a proxy change's report names it.
         target: String,
         admitted: Option<Arc<AdmittedMember>>,
@@ -1858,6 +1862,7 @@ impl CoreHandle {
             let asked = requests.send(Request::AdmitForward {
                 cluster: request.cluster.clone(),
                 server: request.server.clone(),
+                on: request.on,
                 target: format!(
                     "{} port {} in {}",
                     request.target, request.remote_port, request.namespace

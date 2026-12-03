@@ -3,13 +3,16 @@
 //! shell; the core's gate decides again ([`flint_core::port_forward`]).
 
 use flint_core::ClusterId;
+use flint_core::handle::{AdmittedMember, SlotBinding};
 use gpui_kit::*;
 
+use super::super::confirm;
 use super::super::dock::{DockTab, TabKey};
+use super::super::dock_model;
 use super::super::port_forward_view::{self, FormBinding, FormTarget, PortForwardsView};
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
-    StopPortForward,
+    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
+    StopAllPortForwards, StopPortForward,
 };
 use super::Workspace;
 
@@ -78,6 +81,61 @@ impl Workspace {
         self.writes_paused_why(cluster, cx)
     }
 
+    /// The connection a forward on `cluster`, admitted as `member` if in a set, starts through
+    /// now: what its row keeps, and what Restart compares with.
+    pub(in crate::ui) fn forward_binding(
+        &self,
+        cluster: &str,
+        member: Option<AdmittedMember>,
+        cx: &App,
+    ) -> FormBinding {
+        FormBinding {
+            core: self.session_core(member.as_ref(), cx),
+            server: match &member {
+                Some(member) => Some(member.server().to_owned()),
+                None => self.shown_server(cluster, cx),
+            },
+            on: self.slot_on(cluster, cx),
+            member,
+        }
+    }
+
+    /// Why a forward started on `binding` does not start again on `cluster`: the context was
+    /// re-pointed or otherwise changed since (another user, say), so the same name may reach
+    /// another cluster or identity. `None` while it is still on the server, slot and definition
+    /// the forward started on.
+    fn forward_restart_moved(
+        &self,
+        cluster: &str,
+        binding: &FormBinding,
+        member: Option<&AdmittedMember>,
+        cx: &App,
+    ) -> Option<String> {
+        let now = match member {
+            Some(member) => Some(member.server().to_owned()),
+            None => self.shown_server(cluster, cx),
+        };
+        let normal = |s: &Option<String>| s.as_deref().map(dock_model::normalize_server);
+        if normal(&binding.server) != normal(&now) {
+            return Some(dock_model::forward_restart_server_changed(
+                cluster,
+                binding.server.as_deref(),
+                now.as_deref(),
+            ));
+        }
+        let on = self.slot_on(cluster, cx);
+        (on.is_none() || on != binding.on)
+            .then(|| dock_model::forward_restart_context_changed(cluster, now.as_deref()))
+    }
+
+    /// The slot and definition `cluster` is on now, as the cluster list shows it.
+    fn slot_on(&self, cluster: &str, cx: &App) -> Option<SlotBinding> {
+        self.cluster_summary(cluster, cx).map(|c| SlotBinding {
+            generation: c.generation,
+            definition: c.definition,
+        })
+    }
+
     /// Opens (or shows) `cluster`'s forwards tab.
     fn open_forwards(
         &mut self,
@@ -144,14 +202,7 @@ impl Workspace {
                 return;
             }
         };
-        let binding = FormBinding {
-            core: self.session_core(member.as_ref(), cx),
-            server: match &member {
-                Some(member) => Some(member.server().to_owned()),
-                None => self.shown_server(&cluster, cx),
-            },
-            member,
-        };
+        let binding = self.forward_binding(&cluster, member, cx);
         if let Some(view) = self.open_forwards(cluster, true, window, cx) {
             let form = FormTarget {
                 namespace,
@@ -211,13 +262,71 @@ impl Workspace {
         }
     }
 
+    /// Stop All Port Forwards: names the running forwards by cluster and asks first. Enter
+    /// cancels.
     pub(super) fn stop_all_port_forwards(
         &mut self,
         _: &StopAllPortForwards,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stop_forwards(cx);
+        let groups = self.dock.read(cx).forward_groups(None, cx);
+        if groups.is_empty() {
+            return;
+        }
+        if confirm::any_open(window, cx) {
+            return;
+        }
+        let dialog = port_forward_view::ending_dialog(
+            "Stop all port forwards?",
+            "Stop All Port Forwards",
+            "Stop Forwards",
+            "stop-all-forwards-description",
+            &groups,
+        );
+        let view = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |_, cx| {
+            let _ = view.update(cx, |ws, cx| ws.stop_forwards(cx));
+        });
+    }
+
+    /// Whether forward `id` ended and can start again.
+    pub(super) fn can_restart_forward(&self, id: u64, cx: &App) -> bool {
+        self.forward_view(id, cx)
+            .is_some_and(|view| view.read(cx).can_restart_row(id))
+    }
+
+    /// Restart: starts an ended forward again under the checks a new one takes.
+    pub(super) fn restart_port_forward(
+        &mut self,
+        action: &RestartPortForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.forward_view(action.id, cx) else {
+            return;
+        };
+        let cluster = view.read(cx).tab_cluster().clone();
+        if let Some(why) = self.forward_blocked(&cluster, cx) {
+            self.refuse(port_forward_view::refused(&why), cx);
+            return;
+        }
+        let member = self.session_member(&cluster, cx).ok().flatten();
+        let id = action.id;
+        // A forward starts again only on the cluster it started on: a context re-pointed since
+        // (another server, or moved and back) may reach another cluster under the same name.
+        // Refused here, before anything reaches either server.
+        let Some(binding) = view.read(cx).row_binding(id).cloned() else {
+            return;
+        };
+        if let Some(why) = self.forward_restart_moved(&cluster, &binding, member.as_ref(), cx) {
+            self.refuse(port_forward_view::refused(&why), cx);
+            return;
+        }
+        let restarted = view.update(cx, |view, cx| view.restart(id, member.as_ref(), window, cx));
+        if let Err(why) = restarted {
+            self.refuse(port_forward_view::refused(&why), cx);
+        }
     }
 
     pub(super) fn open_forwarded_port(

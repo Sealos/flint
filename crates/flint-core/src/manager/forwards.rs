@@ -23,7 +23,7 @@ use super::ClusterManager;
 use super::proxy_change::Outcome;
 use crate::ClusterId;
 use crate::credential::CredentialId;
-use crate::handle::{AdmittedMember, ConnectionState, Event, ForwardReconnect};
+use crate::handle::{AdmittedMember, ConnectionState, Event, ForwardReconnect, SlotBinding};
 use crate::keep_watching::KeepWatching;
 use crate::port_forward::{
     DialError, ForwardBinding, ForwardFailure, ForwardFailureKind, ForwardGrant, ForwardState,
@@ -212,10 +212,13 @@ impl ClusterManager {
         &mut self,
         cluster: ClusterId,
         server: Option<Option<String>>,
+        on: Option<SlotBinding>,
         target: String,
         admitted: Option<&Arc<AdmittedMember>>,
     ) -> Result<ForwardGrant, WriteError> {
-        let (_, pin, credential) = self.bound_write_client(&cluster, server, None)?;
+        // Asked for on a slot the context no longer has (a restart after a move, also one put
+        // back, or another user at the same server): refused before any client is built.
+        let (_, pin, credential) = self.bound_write_client(&cluster, server, on)?;
         if admitted.is_some_and(|member| {
             !member.holds(&cluster, &pin) || !self.members.contains_key(&cluster)
         }) {
