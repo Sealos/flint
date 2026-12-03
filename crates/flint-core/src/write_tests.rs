@@ -113,6 +113,7 @@ fn reviewed() -> ReviewedEdit {
         body: json!({"data": {"password": "aHVudGVyMg=="}}),
         secret: true,
         creates: false,
+        stops: WorkloadStop::No,
         reviewed_spec: None,
         reviewed_metadata: None,
         before: String::new(),
@@ -532,4 +533,103 @@ fn an_apply_checks_only_the_metadata_keys_it_sets_or_removes() {
     let created = reviewed_metadata(&body, None, &dry_run);
     assert_eq!(altered_metadata(&created, &stripped), ["annotation note"]);
     assert!(altered_metadata(&created, &json!({})).len() == 2);
+}
+
+// covers UP-53: an apply stops a workload when the object its dry run stored asks for 0
+// replicas and the live one for another count, whatever the YAML typed said: a count the
+// server defaulted or an admission webhook set counts, and a workload already at 0 is not
+// stopped again. A KEDA hold at 0 set by YAML stops it too, also on a new target or when it is
+// created. A count that can't be located leaves a change to `spec` unverified.
+#[test]
+fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
+    use WorkloadStop::{No, Unverified, Yes};
+    let deployments = KindId::new("apps", "deployments");
+    let built_in = crate::action_kinds::ScalePaths::built_in();
+    let at = |replicas: Value| json!({"spec": {"replicas": replicas}});
+    let stops = |live: Value, reviewed: Value| {
+        stops_workload(&deployments, Some(&built_in), Some(&live), &reviewed)
+    };
+    assert_eq!(stops(at(json!(3)), at(json!(0))), Yes);
+    assert_eq!(
+        stops(json!({"spec": {}}), at(json!(0))),
+        Yes,
+        "no count read is not 0"
+    );
+    assert_eq!(stops(at(json!(3)), at(json!(2))), No);
+    assert_eq!(stops(at(json!(0)), at(json!(0))), No, "already stopped");
+    assert_eq!(
+        stops(at(json!(3)), json!({"spec": {}})),
+        No,
+        "no count reviewed"
+    );
+    assert_eq!(
+        stops_workload(&deployments, Some(&built_in), None, &at(json!(0))),
+        No,
+        "a workload created at 0 stops nothing that ran"
+    );
+    // A Job stops at parallelism 0.
+    let jobs = KindId::new("batch", "jobs");
+    let job = |n: u32| json!({"spec": {"parallelism": n}});
+    let job_stops = |live: Value, reviewed: Value| {
+        stops_workload(&jobs, Some(&built_in), Some(&live), &reviewed)
+    };
+    assert_eq!(job_stops(job(3), job(0)), Yes);
+    assert_eq!(job_stops(job(3), job(1)), No);
+    assert_eq!(job_stops(job(0), job(0)), No);
+    // A custom resource is read at the paths its definition names.
+    let widgets = KindId::new("example.dev", "widgets");
+    let size_paths =
+        crate::action_kinds::ScalePaths::from_crd(".spec.size", ".status.size").unwrap();
+    let size = |n: u32| json!({"spec": {"size": n, "replicas": 5}});
+    let widget = |paths, live: Value, reviewed: Value| {
+        stops_workload(&widgets, paths, Some(&live), &reviewed)
+    };
+    assert_eq!(widget(Some(&size_paths), size(2), size(0)), Yes);
+    assert_eq!(widget(Some(&size_paths), size(2), size(1)), No);
+    // Paths not located: a change to its spec is unverified, a metadata-only change is not.
+    assert_eq!(widget(None, size(2), size(1)), Unverified);
+    let mut labelled = size(2);
+    labelled["metadata"] = json!({"labels": {"team": "a"}});
+    assert_eq!(widget(None, size(2), labelled), No);
+    // A ScaledObject held at 0 by its annotation.
+    let keda = KindId::new("keda.sh", "scaledobjects");
+    let paused = |count: Option<&str>, target: &str| {
+        let annotations = match count {
+            Some(n) => json!({"autoscaling.keda.sh/paused-replicas": n}),
+            None => json!({}),
+        };
+        json!({"metadata": {"annotations": annotations},
+               "spec": {"scaleTargetRef": {"name": target}}})
+    };
+    let keda_stops = |live: Option<Value>, reviewed: Value| {
+        stops_workload(&keda, Some(&built_in), live.as_ref(), &reviewed)
+    };
+    assert_eq!(
+        keda_stops(Some(paused(None, "a")), paused(Some("0"), "a")),
+        Yes
+    );
+    assert_eq!(
+        keda_stops(Some(paused(Some("2"), "a")), paused(Some("0"), "a")),
+        Yes
+    );
+    assert_eq!(
+        keda_stops(Some(paused(Some("0"), "a")), paused(Some("0"), "a")),
+        No,
+        "already held at 0"
+    );
+    assert_eq!(
+        keda_stops(Some(paused(Some("0"), "a")), paused(Some("0"), "b")),
+        Yes,
+        "a hold at 0 moved to another target stops it"
+    );
+    assert_eq!(
+        keda_stops(Some(paused(None, "a")), paused(Some("2"), "a")),
+        No
+    );
+    assert_eq!(
+        keda_stops(None, paused(Some("0"), "a")),
+        Yes,
+        "created held at 0"
+    );
+    assert_eq!(keda_stops(None, paused(None, "a")), No);
 }

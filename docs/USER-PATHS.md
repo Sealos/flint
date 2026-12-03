@@ -403,20 +403,23 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ### UP-53 Destructive actions are deliberate
 - **When** I delete, scale, rollout-restart, cordon, uncordon or drain from a row's context menu.
-- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Delete and Drain
-  take the button: Enter cancels them. Scale asks for the count first and shows from and to; it applies to
-  Deployments, StatefulSets, ReplicaSets, ReplicationControllers, and custom resources whose definition declares a
-  `scale` subresource with replica paths Flint can read (the field its definition names at review is patched on the
-  object itself, so the review's field is the one written). A confirmation left open closes, saying why, once the
-  object is replaced, its row leaves the selection or, for Scale, its count changes. Drain first offers two
-  unchecked options (delete emptyDir data, force pods without a controller), each saying what is lost; completed and
-  failed pods are removed whatever they say. Drain's warning also names GitOps-managed pods it would evict. Each
-  action rechecks the live object first. If the object changed, nothing is run again: a new review opens, saying
-  so. A running drain's strip says where it is, pod by pod: the pod being evicted, how many were tried, evicted and
-  blocked, then how many are still terminating. Drain reports what it did, naming the node and its cluster, also when
-  it stopped early: cordoned, evicted, blocked and why (a PodDisruptionBudget is the reason, named when the server
-  names it), skipped, not tried (also the listed pods when the node check after listing stops it), may still be
-  terminating.
+- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Delete, Drain and
+  every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose reviewed object sets a workload's
+  replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind whose replica count can't be
+  located, and the same on a cluster set) take the button: Enter cancels them. Scale asks for
+  the count first and shows from and to; it applies to Deployments, StatefulSets, ReplicaSets, ReplicationControllers,
+  and custom resources whose definition declares a `scale` subresource with replica paths Flint can read (the field
+  its definition names at review is patched on the object itself, so the review's field is the one written). A
+  confirmation left open closes, saying why, once the object is replaced, its row leaves the selection or, for Scale,
+  its count changes. Drain first offers two unchecked options (delete emptyDir data, force pods without a controller),
+  each saying what is lost; completed and failed pods are removed whatever they say. Drain's warning also names
+  GitOps-managed pods it would evict. Each action rechecks the live object first. If the object changed, nothing is
+  run again: a new review opens, saying so. A delete removes only the version reviewed: changed since in any way, a
+  status update too, it deletes nothing and a new review opens. A running drain's strip says where it is, pod by pod:
+  the pod being evicted, how many were tried, evicted and blocked, then how many are still terminating. Drain reports
+  what it did, naming the node and its cluster, also when it stopped early: cordoned, evicted, blocked and why (a
+  PodDisruptionBudget is the reason, named when the server names it), skipped, not tried (also the listed pods when
+  the node check after listing stops it), may still be terminating.
 - Tests: cluster, ui.
 
 ---

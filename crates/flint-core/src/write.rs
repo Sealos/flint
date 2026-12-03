@@ -311,6 +311,9 @@ pub struct ReviewedEdit {
     /// Whether it creates the object, which did not exist when reviewed: run, it is refused if
     /// the object exists by then.
     creates: bool,
+    /// Whether, as the server's dry run stored it, it stops every pod of a workload
+    /// ([`stops_workload`]).
+    stops: WorkloadStop,
     /// The `spec` the server dry run of this edit stored, admission and defaults applied (`Null`
     /// if it showed none), to which the write's must be equal: other than it, the cluster did not
     /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
@@ -327,6 +330,13 @@ impl ReviewedEdit {
     /// Whether it creates the object rather than replacing it.
     pub fn creates(&self) -> bool {
         self.creates
+    }
+
+    /// Whether it stops every pod of a workload: the object the server's dry run stored asks for
+    /// 0 replicas or holds a KEDA target at 0, where the live one reviewed did not. Read from that
+    /// reviewed object, not from the YAML typed, so defaults and admission are counted.
+    pub fn stops_workload(&self) -> WorkloadStop {
+        self.stops
     }
 
     /// The live object as YAML, without `managedFields`, Secret values hidden, and with `status`
@@ -877,6 +887,8 @@ async fn prepare_create(
         body,
         secret: false,
         creates: true,
+        // Created, it stops what runs only as a KEDA hold at 0 over a running target.
+        stops: stops_workload(&kind.id(), None, None, &result),
     }))
 }
 
@@ -1016,7 +1028,9 @@ async fn prepare(
         .map_err(|e| WriteError::Failed(format!("cannot read the dry run: {e}")))?;
     let result = with_type_of(result, &body);
     let status = status_shown(&body, live, &result)?;
+    let paths = write_actions::apply_scale_paths(gate, kind).await?;
     Ok(WriteAction::ApplyYaml(ReviewedEdit {
+        stops: stops_workload(&kind.id(), paths.as_ref(), Some(live), &result),
         bound: target.clone(),
         pin: gate.reviewed_pin()?,
         credential: gate.reviewed_credential()?,
@@ -1032,6 +1046,60 @@ async fn prepare(
         secret,
         creates: false,
     }))
+}
+
+/// Whether an apply stops every pod of a workload, as its review found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadStop {
+    /// It does not: no count goes to 0.
+    No,
+    /// It does: a replica count goes to 0, or a KEDA target is held at 0.
+    Yes,
+    /// It changes the `spec` of a kind whose replica count could not be located: it may.
+    Unverified,
+}
+
+/// Whether `reviewed`, an apply's dry run over `live` (`None`: it creates the object), stops
+/// every pod of a workload. It does when it holds a KEDA ScaledObject's target at 0, unless
+/// `live` already held that same target at 0, or when it asks for 0 replicas at `paths` where
+/// `live` asks for another count or says none. A created object only stops a running workload by
+/// such a hold. Without `paths` (the kind's replica count could not be located) a change to
+/// `spec` is [`WorkloadStop::Unverified`].
+pub(crate) fn stops_workload(
+    kind: &KindId,
+    paths: Option<&crate::action_kinds::ScalePaths>,
+    live: Option<&Value>,
+    reviewed: &Value,
+) -> WorkloadStop {
+    let held_at_zero = |object| {
+        crate::autoscaler_hold::state(kind, object)
+            == Some(crate::autoscaler_hold::HoldState::Held(0))
+    };
+    let target = |object: &Value| object.pointer("/spec/scaleTargetRef").cloned();
+    if held_at_zero(reviewed)
+        && !live.is_some_and(|live| held_at_zero(live) && target(live) == target(reviewed))
+    {
+        return WorkloadStop::Yes;
+    }
+    let Some(live) = live else {
+        return WorkloadStop::No;
+    };
+    // A Job runs as many pods as its parallelism: 0 stops them.
+    let parallelism = |object: &Value| object.pointer("/spec/parallelism").and_then(Value::as_u64);
+    if *kind == KindId::new("batch", "jobs")
+        && parallelism(reviewed) == Some(0)
+        && parallelism(live) != Some(0)
+    {
+        return WorkloadStop::Yes;
+    }
+    match paths {
+        Some(paths) if paths.replicas(reviewed) == Some(0) && paths.replicas(live) != Some(0) => {
+            WorkloadStop::Yes
+        }
+        Some(_) => WorkloadStop::No,
+        None if live.get("spec") == reviewed.get("spec") => WorkloadStop::No,
+        None => WorkloadStop::Unverified,
+    }
 }
 
 /// The `spec` the dry run `result` of `body` stored, for [`ReviewedEdit::reviewed_spec`].
