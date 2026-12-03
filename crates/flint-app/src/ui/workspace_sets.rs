@@ -43,10 +43,11 @@ use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
 use super::super::port_forward_view;
 use super::super::registry::{
-    self, ActionError, Bind, CloseClusterSet, CloseDetail, DeleteClusterSet, FocusFilter, Forward,
-    Guards, OpenClusterSet, OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow,
-    RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
+    self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
+    DeleteClusterSet, FocusFilter, Forward, Guards, OpenClusterSet, OpenClusterSetDashboard,
+    OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast,
+    SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu, ToggleClusterPicking,
+    TogglePickedCluster, ToggleSelectedClusterInChoice,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
@@ -481,6 +482,9 @@ impl Workspace {
                 },
             )
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
+            // The sidebar's keys: Enter connects, Space chooses, and only one of them applies.
+            .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
+            .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
             .when::<OpenPickedClusters>(|ws, _| {
                 (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&ws.sets.picked.len())
             })
@@ -589,9 +593,10 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A refusal reads the same from a click and from Space: a notice, which shows with the
+        // sidebar collapsed too.
         if let Err(e) = self.check_pick(action, cx) {
-            self.sets.error = Some(e.to_string());
-            cx.notify();
+            self.refuse(e.for_person(), cx);
             return;
         }
         self.sets.error = None;

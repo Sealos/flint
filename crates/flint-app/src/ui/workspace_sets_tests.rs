@@ -1748,26 +1748,73 @@ async fn in_the_sidebar_space_chooses_a_cluster_and_enter_does_not_connect(
         .unwrap();
     };
     let picked = |cx: &mut TestAppContext| t.workspace.read_with(cx, |ws, _| ws.sets.picked.len());
-    let active = |cx: &mut TestAppContext| t.model.read_with(cx, |model, _| model.active.clone());
+    // Every pick bumps the navigation epoch before it asks for the cluster, so it is the
+    // synchronous sign of an activation request.
+    let epoch = |cx: &mut TestAppContext| t.model.read_with(cx, |model, _| model.navigation_epoch);
     focus_rows(cx);
-    // Outside choosing, Space does nothing.
+    // Outside choosing, Space does nothing, and the menu and palette do not offer it.
     t.press(cx, "space");
     assert_eq!(picked(cx), 0);
+    assert!(
+        t.dispatch(cx, "sidebar::ToggleSelectedClusterInChoice", Value::Null)
+            .is_err()
+    );
 
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     focus_rows(cx);
-    let before = active(cx);
+    let before = epoch(cx);
     t.press(cx, "space");
     assert_eq!(picked(cx), 1);
     t.press(cx, "down");
     t.press(cx, "space");
     assert_eq!(picked(cx), 2);
-    // Enter while choosing leaves the active cluster alone.
+    // Enter while choosing asks for no cluster and leaves the choice as it was; it is not
+    // offered either.
     t.press(cx, "enter");
-    assert_eq!(active(cx), before);
+    assert_eq!(epoch(cx), before, "Enter requested no activation");
+    assert_eq!(picked(cx), 2);
+    assert!(
+        t.dispatch(cx, "sidebar::ActivateSelectedCluster", Value::Null)
+            .is_err()
+    );
+    assert_eq!(epoch(cx), before);
     t.press(cx, "space");
     assert_eq!(picked(cx), 1);
+}
+
+// A refused Space shows as a notice, as a refused click does, whatever the sidebar's width.
+#[gpui_kit::test]
+async fn in_the_sidebar_a_refused_space_shows_a_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    t.workspace.update(cx, |ws, cx| {
+        ws.sets.picked = (0..5)
+            .map(|n| ClusterPin::new(format!("other-{n}"), format!("https://other-{n}.example")))
+            .collect();
+        cx.notify();
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        let rows = t.workspace.read(cx).sidebar_focus_for_test();
+        window.focus(&rows, cx);
+    })
+    .unwrap();
+    t.press(cx, "space");
+    let (notice, error, picked) = t.workspace.read_with(cx, |ws, _| {
+        (
+            ws.action_error().map(str::to_owned),
+            ws.sets.error.clone(),
+            ws.sets.picked.len(),
+        )
+    });
+    assert!(
+        notice.is_some_and(|n| n.contains("at most 5")),
+        "the refusal is a notice"
+    );
+    assert_eq!(error, None);
+    assert_eq!(picked, 5);
 }
 
 #[gpui_kit::test]

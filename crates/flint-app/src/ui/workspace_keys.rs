@@ -302,6 +302,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A focused button in the sidebar (Open Together) takes Space for itself.
+        if !self.sidebar_focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         if !self.sets.picking() {
             return;
         }
