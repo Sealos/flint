@@ -15,7 +15,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
@@ -2302,6 +2302,14 @@ impl Workspace {
                 bar.child(
                     div()
                         .key_context(registry::CLUSTER_FILTER)
+                        // Esc clears the filter; with nothing in it, Esc leaves it for the rows.
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            if this.cluster_filter.read(cx).value().is_empty() {
+                                window.focus(&this.sidebar_focus, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                         .px_1p5()
                         .pb_1()
                         .child(
