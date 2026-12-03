@@ -4,7 +4,8 @@
 //!
 //! - [`setup`]: the checks before the app starts (a private scratch `FLINT_CONFIG_DIR` that is
 //!   not the real one, an explicit `KUBECONFIG`, a socket path the platform can bind).
-//! - [`socket`]: the socket at `FLINT_CONFIG_DIR/automation.sock` (mode 0600).
+//! - [`socket`] ([`super::local_socket`]): the socket at `FLINT_CONFIG_DIR/automation.sock`
+//!   (mode 0600).
 //! - [`protocol`]: newline-delimited JSON requests and responses.
 //! - [`commands`]: runs each command through registered actions and keystrokes, never the core.
 //! - [`predicate`] and [`keys`]: `wait_for` tests and `type_text` keystrokes.
@@ -23,7 +24,6 @@ mod keys;
 mod predicate;
 mod protocol;
 mod setup;
-mod socket;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +31,7 @@ use std::sync::mpsc;
 
 use gpui_kit::*;
 
+use super::local_socket as socket;
 use super::workspace::Workspace;
 use commands::Target;
 pub use setup::Places;
@@ -51,6 +52,23 @@ const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The most requests in flight at once; more get a `failed` response at once.
 const MAX_IN_FLIGHT: usize = 16;
+
+/// The newest main window, which commands act on once the one the channel started with has
+/// closed: Flint can run with no window and open one again ([`super::background`]).
+pub struct MainWindow {
+    pub window: AnyWindowHandle,
+    pub workspace: WeakEntity<Workspace>,
+}
+
+impl Global for MainWindow {}
+
+/// Records `window` as the newest main window.
+pub fn track(window: AnyWindowHandle, workspace: &Entity<Workspace>, cx: &mut App) {
+    cx.set_global(MainWindow {
+        window,
+        workspace: workspace.downgrade(),
+    });
+}
 
 /// Checks the environment before anything starts; exits the app with a reason if the channel
 /// could not run safely.
@@ -77,7 +95,7 @@ pub fn start(places: Places, window: AnyWindowHandle, workspace: Entity<Workspac
     // Socket threads hand each line to the UI thread and wait for its answer.
     let (requests, incoming) = async_channel::unbounded::<(String, mpsc::SyncSender<String>)>();
     let in_flight = Arc::new(AtomicUsize::new(0));
-    socket::serve(listener, move |line| {
+    socket::serve(listener, "automation", move |line| {
         let failed = |message: &str| {
             protocol::response(
                 protocol::request_id(line),

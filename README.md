@@ -14,7 +14,9 @@ fast, stays light on memory, and keeps up with large clusters. It runs on macOS 
   counts and usage, the unhealthiest first. A member whose context now points at another server is left out.
 - **Keep clusters watching.** **Keep Watching Cluster…** in a cluster's row menu gathers overview data and alerts
   while you work in another cluster. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), Flint asks
-  for consent to sign in in the background first.
+  for consent to sign in in the background first. Closing the last window then leaves Flint running with no
+  window, still watching and alerting; launch Flint again, or click its Dock icon or a notification, to bring the
+  window back, and Quit to stop.
 - **Get alerts.** A new problem on a watched cluster can post a desktop notification that names the cluster, and
   clicking it opens that cluster. Notifications are off by default and need `Flint.app`.
 

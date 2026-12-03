@@ -14,6 +14,9 @@ mod app_menus_tests;
 mod appearance_tests;
 #[cfg(feature = "automation")]
 mod automation;
+mod background;
+#[cfg(test)]
+mod background_tests;
 mod closing;
 #[cfg(test)]
 mod closing_tests;
@@ -52,6 +55,7 @@ mod list_usage_bar;
 mod list_usage_workloads;
 #[cfg(test)]
 mod list_widths_tests;
+mod local_socket;
 mod log_model;
 mod log_view;
 mod menu_fit;
@@ -88,6 +92,7 @@ mod settings_thresholds_tests;
 mod settings_view;
 #[cfg(test)]
 mod settings_view_tests;
+mod single_instance;
 mod startup;
 #[cfg(test)]
 mod support_tests;
@@ -133,6 +138,19 @@ pub fn run(boot: Bootstrap) {
     // Before the core starts: a test build refuses unsafe places, and exits instead.
     #[cfg(feature = "automation")]
     let automation = automation::prepare();
+    // A Flint already running on this config directory shows a window instead (it may run with
+    // none while clusters are kept watching), and this launch ends.
+    let instance = match single_instance::claim(&boot.config_dir) {
+        single_instance::Claim::First(instance) => Some(instance),
+        single_instance::Claim::Handed => {
+            tracing::info!("Flint is already running: asked it to show a window");
+            return;
+        }
+        single_instance::Claim::Unavailable(e) => {
+            tracing::warn!("could not check for a running Flint: {e}");
+            None
+        }
+    };
     let core = match CoreHandle::start(boot.core_config()) {
         Ok(core) => core,
         Err(e) => {
@@ -173,7 +191,6 @@ pub fn run(boot: Bootstrap) {
         },
         _ => None,
     };
-    let ui_state = UiState::load(boot.config_dir.clone());
     let settings_dir = boot.config_dir.clone();
     // A development and testing aid, for screenshots of both themes: `light` or `dark`, over the
     // `appearance` setting and macOS.
@@ -184,64 +201,107 @@ pub fn run(boot: Bootstrap) {
     };
 
     let settings = boot.settings.clone();
-    gpui_kit::application()
-        .with_assets(icons::FlintAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.set_global(workspace::SettingsDir(settings_dir.clone()));
-            // The window is not open yet: start from the app's appearance; the workspace
-            // follows the window's from then on.
-            theme::init(
-                theme::resolve(
-                    settings.appearance,
-                    forced_appearance,
-                    cx.window_appearance(),
-                ),
-                cx,
-            );
-            registry::init(cx);
-            install_menus(settings.appearance, cx);
-            // On macOS a quit ends the process without returning from `run`.
-            let quitting = core.clone();
-            cx.on_app_quit(move |cx| {
-                let flush = quit_flush::QuitFlush::join(cx);
-                // Background sign-ins end first: nothing else would stop them on the way out.
-                let plugins = quitting.stop_keep_watching();
-                async move {
-                    plugins.await;
-                    flush.finish().await;
-                }
-            })
-            .detach();
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            let model = cx.new(|cx| ClustersModel::new(core, settings, startup_cluster, cx));
-            handle_appearance_menu(&model, cx);
-            alert_center::install(&model, cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-            match gpui_kit::open_window(window_options(bounds), cx, |window, cx| {
-                cx.new(|cx| {
-                    Workspace::new(model, ui_state, startup_view, forced_appearance, window, cx)
-                })
-            }) {
-                #[cfg(feature = "automation")]
-                Ok((window, workspace)) => {
-                    automation::start(automation.clone(), window, workspace, cx)
-                }
-                #[cfg(not(feature = "automation"))]
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::error!("could not open the window: {e:#}");
-                    cx.quit();
-                }
+    let app = gpui_kit::application().with_assets(icons::FlintAssets);
+    // macOS: a click on the Dock icon, or opening the app again, with no window open.
+    app.on_reopen(background::show_window);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_global(workspace::SettingsDir(settings_dir.clone()));
+        // The window is not open yet: start from the app's appearance; the workspace
+        // follows the window's from then on.
+        theme::init(
+            theme::resolve(
+                settings.appearance,
+                forced_appearance,
+                cx.window_appearance(),
+            ),
+            cx,
+        );
+        registry::init(cx);
+        install_menus(settings.appearance, cx);
+        // On macOS a quit ends the process without returning from `run`.
+        let quitting = core.clone();
+        let instance_file = instance.map(|instance| serve_reopen(instance, cx));
+        cx.on_app_quit(move |cx| {
+            let flush = quit_flush::QuitFlush::join(cx);
+            // Background sign-ins end first: nothing else would stop them on the way out.
+            let plugins = quitting.stop_keep_watching();
+            if let Some(file) = &instance_file {
+                file.remove();
             }
-            cx.activate(true);
-        });
+            async move {
+                plugins.await;
+                flush.finish().await;
+            }
+        })
+        .detach();
+
+        let model = cx.new(|cx| ClustersModel::new(core, settings, startup_cluster, cx));
+        handle_appearance_menu(&model, cx);
+        alert_center::install(&model, cx);
+        // A window opened later (after the last one closed while clusters are kept watching)
+        // starts from the saved layout, with no startup view.
+        let reopen_model = model.clone();
+        let reopen_dir = settings_dir.clone();
+        background::install(
+            model.clone(),
+            crate::notifications::platform_sender(),
+            move |cx| {
+                let ui_state = UiState::load(reopen_dir.clone());
+                let opened =
+                    open_main_window(reopen_model.clone(), ui_state, None, forced_appearance, cx);
+                if let Err(e) = opened {
+                    tracing::error!("could not open a window: {e:#}");
+                }
+            },
+            cx,
+        );
+        let ui_state = UiState::load(settings_dir.clone());
+        match open_main_window(model, ui_state, startup_view, forced_appearance, cx) {
+            #[cfg(feature = "automation")]
+            Ok((window, workspace)) => automation::start(automation.clone(), window, workspace, cx),
+            #[cfg(not(feature = "automation"))]
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("could not open the window: {e:#}");
+                cx.quit();
+            }
+        }
+        cx.activate(true);
+    });
+}
+
+/// Opens a main window on `model`.
+fn open_main_window(
+    model: Entity<ClustersModel>,
+    ui_state: UiState,
+    startup_view: Option<startup::StartupView>,
+    forced_appearance: Option<ThemeMode>,
+    cx: &mut App,
+) -> Result<(AnyWindowHandle, Entity<Workspace>)> {
+    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    let (window, workspace) = gpui_kit::open_window(window_options(bounds), cx, |window, cx| {
+        cx.new(|cx| Workspace::new(model, ui_state, startup_view, forced_appearance, window, cx))
+    })?;
+    #[cfg(feature = "automation")]
+    automation::track(window, &workspace, cx);
+    Ok((window, workspace))
+}
+
+/// Serves the running app's socket: launching Flint again shows a window here
+/// ([`single_instance`]). Returns the socket file, removed on quit.
+fn serve_reopen(instance: single_instance::Instance, cx: &mut App) -> local_socket::SocketFile {
+    let (reopens, reopened) = async_channel::unbounded::<()>();
+    let file = instance.serve(move || {
+        let _ = reopens.send_blocking(());
+    });
+    cx.spawn(async move |cx| {
+        while reopened.recv().await.is_ok() {
+            cx.update(background::show_window);
+        }
+    })
+    .detach();
+    file
 }
 
 /// The main window's options, opening at `bounds`. It cannot be made smaller than

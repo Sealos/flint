@@ -278,7 +278,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
   needs the Quit or Close Window button (a click, or Space when it has focus). With none running, nothing is asked.
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
-  and loses any unapplied YAML edit. Cmd-J shows and hides the
+  and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
+  closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
   same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
   Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
@@ -772,6 +773,20 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`).
+
+### UP-159 Keep watching with no window open
+- **Given** at least one cluster kept watching (UP-123), background sign-in included.
+- **When** I close the last window.
+- **Then** Flint keeps running with no window: the kept watches and the alerts go on, and notifications keep coming.
+  The first time in a run, one notification says "Flint is still watching N clusters in the background. Quit from
+  the menu to stop." A window comes back when I click the Dock icon or open Flint again (macOS), click a Flint
+  notification, or launch Flint again: a second launch on the same config directory shows a window in the running
+  app and ends, so only one Flint watches. Quit (Cmd-Q, or the menu) still quits. While a window is open it asks
+  first, and the question names how many clusters stop being watched; with no window open it quits at once. With
+  nothing kept watching, closing the last window quits, as before.
+- Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,
+  `ui/closing_tests.rs::the_quit_dialog_says_watching_stops`), app e2e
+  (`flint-e2e/tests/app/background.rs::up_159_watching_goes_on_with_no_window`).
 
 ### UP-125 Connect through an HTTPS or SOCKS5 proxy
 - **Given** a kubeconfig cluster with a `proxy-url`, or a `[proxy]` in `settings.toml` (for Flint started from Finder

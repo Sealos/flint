@@ -13,6 +13,7 @@
 
 mod access;
 mod ai_tools;
+mod background;
 mod cluster_sets;
 mod compare;
 mod exec_plugins;

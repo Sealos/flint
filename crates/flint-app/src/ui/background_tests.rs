@@ -1,0 +1,238 @@
+//! Tests for running with no window while clusters are kept watching: the decision, the notice,
+//! and a window coming back.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use flint_core::ClusterId;
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+use gpui_kit::{AppContext as _, Empty, IntoElement, Render, TestAppContext, WindowOptions};
+
+use super::background::{self, LastWindow, NOTICE_TAG, after_last_window, kept_watching, notice};
+use super::closing::Quits;
+use super::support_tests::{TestWorkspace, open_workspace};
+use crate::notifications::{DeliveryError, Notification, NotificationSender};
+
+fn view(status: KeepWatching) -> KeepWatchView {
+    KeepWatchView {
+        status,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    }
+}
+
+fn views(statuses: &[(&str, KeepWatching)]) -> BTreeMap<ClusterId, KeepWatchView> {
+    statuses
+        .iter()
+        .map(|(name, status)| (ClusterId::from(*name), view(*status)))
+        .collect()
+}
+
+// Watching, or paused until a kubeconfig file reads again, keeps Flint running; a cluster that
+// waits for a sign-in, or is off, does not.
+#[test]
+fn only_clusters_still_kept_watching_count() {
+    use KeepWatching::*;
+    assert_eq!(kept_watching(&views(&[])), 0);
+    assert_eq!(
+        kept_watching(&views(&[
+            ("a", Watching),
+            ("b", Paused),
+            ("c", SignInNeeded),
+            ("d", NeedsConfirming),
+            ("e", Off),
+        ])),
+        2
+    );
+}
+
+// With watches, closing the last window keeps Flint running; with none, it quits.
+#[test]
+fn watches_keep_flint_running_and_none_quits() {
+    assert_eq!(after_last_window(0), LastWindow::Quit);
+    assert_eq!(
+        after_last_window(1),
+        LastWindow::KeepRunning { watching: 1 }
+    );
+    assert_eq!(
+        after_last_window(3),
+        LastWindow::KeepRunning { watching: 3 }
+    );
+}
+
+#[test]
+fn the_notice_says_how_many_and_how_to_stop() {
+    let one = notice(1);
+    assert_eq!(
+        one.body,
+        "Flint is still watching 1 cluster in the background. Quit from the menu to stop."
+    );
+    assert_eq!(one.tag, NOTICE_TAG);
+    assert!(notice(2).body.contains("watching 2 clusters"));
+}
+
+/// Records what it is asked to send.
+#[derive(Default)]
+struct Recording(Mutex<Vec<Notification>>);
+
+impl NotificationSender for Recording {
+    fn prepare(&self) -> Result<(), DeliveryError> {
+        Ok(())
+    }
+
+    fn send(&self, notification: &Notification) -> Result<(), DeliveryError> {
+        self.0.lock().unwrap().push(notification.clone());
+        Ok(())
+    }
+}
+
+struct Blank;
+
+impl Render for Blank {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// The workspace, with [`background::install`] as the app runs it; a reopen opens a blank
+/// window.
+async fn installed(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    statuses: &[(&str, KeepWatching)],
+) -> (TestWorkspace, Arc<Recording>) {
+    let t = open_workspace(cx, dir).await;
+    let watched = views(statuses);
+    t.model
+        .update(cx, |model, _| model.set_keep_watching_for_test(watched));
+    let sender = Arc::new(Recording::default());
+    let model = t.model.clone();
+    let sending = sender.clone();
+    cx.update(|cx| {
+        background::install(
+            model,
+            sending,
+            |cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Blank))
+                    .unwrap();
+            },
+            cx,
+        )
+    });
+    (t, sender)
+}
+
+fn close_all(cx: &mut TestAppContext) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.run_until_parked();
+}
+
+fn quits(cx: &mut TestAppContext) -> usize {
+    cx.update(|cx| cx.try_global::<Quits>().map_or(0, |q| q.0))
+}
+
+// A cluster kept watching keeps Flint running with no window, the notice is posted once per run,
+// and showing a window opens one again.
+#[gpui_kit::test]
+async fn closing_the_last_window_while_watching_runs_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_t, sender) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+
+    close_all(cx);
+    assert!(cx.windows().is_empty());
+    assert_eq!(quits(cx), 0, "Flint runs on");
+    let sent = sender.0.lock().unwrap().clone();
+    assert_eq!(sent, [notice(1)], "the notice is posted");
+    let state = cx.update(|cx| background::view_state(cx));
+    assert_eq!(state.windows, 0);
+    assert_eq!(state.watching, 1);
+    assert_eq!(state.notice.as_deref(), Some(notice(1).body.as_str()));
+    assert_eq!(state.delivery, "accepted");
+
+    cx.update(background::show_window);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "a window comes back");
+    // Showing again brings that window forward: no second one.
+    cx.update(background::show_window);
+    assert_eq!(cx.windows().len(), 1);
+
+    close_all(cx);
+    assert_eq!(quits(cx), 0);
+    assert_eq!(sender.0.lock().unwrap().len(), 1, "once per run");
+}
+
+// With nothing kept watching, closing the last window quits, as before, and posts nothing.
+#[gpui_kit::test]
+async fn closing_the_last_window_with_nothing_watched_quits(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_t, sender) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Off)]).await;
+
+    close_all(cx);
+    assert_eq!(quits(cx), 1);
+    assert!(sender.0.lock().unwrap().is_empty());
+}
+
+// Cmd-Q with a window open and a cluster kept watching asks first, saying watching stops;
+// confirming quits.
+#[gpui_kit::test]
+async fn quitting_while_watching_asks_first(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+    t.press_key_of(cx, "flint::Quit");
+    cx.wait_for(t.window, super::support_tests::WAIT, |window, cx| {
+        super::confirm::any_open(window, cx)
+    })
+    .await;
+    let workspace = t.workspace.clone();
+    let dialog = cx
+        .update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.view_state(window, cx).dialog)
+        })
+        .unwrap()
+        .expect("a dialog is open");
+    assert_eq!(dialog.title, "Quit Flint?");
+    assert!(
+        dialog
+            .text
+            .contains("stops watching 1 cluster in the background"),
+        "{}",
+        dialog.text
+    );
+    assert_eq!(quits(cx), 0, "nothing quits before the answer");
+    t.dispatch(cx, "ui::Confirm", serde_json::Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(quits(cx), 1);
+}
+
+// Closing one of two windows is not closing the last.
+#[gpui_kit::test]
+async fn closing_another_window_neither_quits_nor_notices(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, sender) = installed(cx, dir.path(), &[]).await;
+    let other = cx
+        .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Blank)))
+        .unwrap();
+    other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(quits(cx), 0);
+    assert!(sender.0.lock().unwrap().is_empty());
+    drop(t);
+}

@@ -1,7 +1,7 @@
-//! The automation socket: a Unix socket at `FLINT_CONFIG_DIR/automation.sock` (see
-//! [`super::setup`]), mode 0600, that accepts only the user running Flint. Each connection is
-//! served on its own thread, one request line at a time; the line goes to `handle`, which answers
-//! with one response line.
+//! A local Unix socket in the config directory, mode 0600, that accepts only the user running
+//! Flint: the automation channel's (`automation.sock`) and the running app's
+//! ([`super::single_instance`], `instance.sock`). Each connection is served on its own thread,
+//! one request line at a time; the line goes to `handle`, which answers with one response line.
 
 use std::ffi::CString;
 use std::fs;
@@ -105,36 +105,41 @@ fn make_temp_dir(dir: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
-/// Accepts connections on a background thread, each served on its own thread.
-pub fn serve(listener: UnixListener, handle: impl Fn(&str) -> String + Send + Sync + 'static) {
+/// Accepts connections on a background thread, each served on its own thread. `name` names the
+/// threads and the log lines.
+pub fn serve(
+    listener: UnixListener,
+    name: &'static str,
+    handle: impl Fn(&str) -> String + Send + Sync + 'static,
+) {
     let handle = Arc::new(handle);
     let spawned = std::thread::Builder::new()
-        .name("automation-accept".into())
+        .name(format!("{name}-accept"))
         .spawn(move || {
             for stream in listener.incoming() {
                 let stream = match stream {
                     Ok(stream) => stream,
                     Err(e) => {
-                        tracing::warn!("automation: accept failed: {e}");
+                        tracing::warn!("{name}: accept failed: {e}");
                         continue;
                     }
                 };
                 if !same_user(&stream) {
-                    tracing::warn!("automation: refused a connection from another user");
+                    tracing::warn!("{name}: refused a connection from another user");
                     continue;
                 }
                 let handle = handle.clone();
                 let _ = std::thread::Builder::new()
-                    .name("automation-conn".into())
+                    .name(format!("{name}-conn"))
                     .spawn(move || {
                         if let Err(e) = serve_connection(stream, &*handle) {
-                            tracing::debug!("automation: connection ended: {e}");
+                            tracing::debug!("{name}: connection ended: {e}");
                         }
                     });
             }
         });
     if let Err(e) = spawned {
-        tracing::error!("automation: could not start the accept thread: {e}");
+        tracing::error!("{name}: could not start the accept thread: {e}");
     }
 }
 
@@ -224,7 +229,7 @@ mod tests {
             "staging dir left behind"
         );
 
-        serve(listener, |line| format!("echo {line}"));
+        serve(listener, "test", |line| format!("echo {line}"));
         let mut stream = UnixStream::connect(&path).unwrap();
         stream.write_all(b"one\n\ntwo\n").unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());

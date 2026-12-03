@@ -1279,8 +1279,11 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
         });
     });
     cx.on_system_notification_response(move |response, cx| {
-        cx.activate(true);
-        center.update(cx, |center, cx| center.open(&response.tag, cx));
+        // Flint may be running with no window while clusters are kept watching.
+        super::background::show_window(cx);
+        if response.tag != super::background::NOTICE_TAG {
+            center.update(cx, |center, cx| center.open(&response.tag, cx));
+        }
     });
 }
 

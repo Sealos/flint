@@ -17,6 +17,11 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 - **Warm resource lists add up to 1.35 million cached objects.** At most 3 watched clusters keep their resource
   lists in the background, each with at most 8 kinds plus its CustomResourceDefinition list, at 50,000 objects
   per kind: 3 clusters by 9 kinds by 50,000 objects, on top of the keep-watching figure above.
+- **With no window open, Flint has no menu bar icon or tray.** While clusters are kept watching, closing the last
+  window leaves Flint running (UP-159). On macOS it stays in the Dock and its menu bar has Quit. On Linux nothing
+  shows that it runs: launch Flint again to show its window (the second launch hands over to the running app and
+  ends), and quit from that window. A launch that cannot reach the running app's socket (`instance.sock` in the config
+  directory) starts a second app.
 - **Background sign-in consent resets on restart.** A cluster whose watching depends on a sign-in plugin asks again
   after Flint restarts.
 - **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
