@@ -9,6 +9,7 @@
 //!   request within its own deadline.
 //! - [`Inventory::assess`] judges them against a caller-supplied clock: pure and synchronous, like
 //!   [`problems`](crate::problems).
+//! - [`refresh`] has the operator sync an `ExternalSecret` now, through the write gate.
 //!
 //! # No Secret values
 //!
@@ -23,6 +24,7 @@ mod duration;
 pub mod health;
 pub mod model;
 mod read;
+pub mod refresh;
 
 pub(crate) use read::target_presence;
 
