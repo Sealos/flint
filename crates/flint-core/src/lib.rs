@@ -104,7 +104,7 @@ pub use protection::{Protection, SessionUnlocks, WriteRefusal};
 pub use read::{KindId, KindInfo, ObjectDetail};
 pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
-pub use settings::{Appearance, Keymap, Settings, WatchMode};
+pub use settings::{Appearance, GlobalAlerts, Keymap, Settings, WatchMode};
 pub use store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, SyncState};
 pub use table::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row, namespace_columns};
 pub use terminal::{TerminalSize, TerminalSnapshot};

@@ -334,6 +334,22 @@ async fn save_writes_only_the_edited_fields(cx: &mut TestAppContext) {
     assert!(!written.contains("desktop_notifications"), "{written}");
 }
 
+// Alerts never chosen read Off with nothing watched, and an explicit choice reads On or Off.
+#[gpui_kit::test]
+async fn the_alerts_state_names_what_it_follows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_settings(cx, dir.path()).await;
+    assert_eq!(state(cx, &t).settings.alerts, "Off");
+    t.dispatch(
+        cx,
+        "settings::EditDesktopNotifications",
+        json!({ "enabled": true }),
+    )
+    .unwrap();
+    assert_eq!(state(cx, &t).settings.alerts, "On");
+    assert!(state(cx, &t).settings.alerts_refusal.is_none());
+}
+
 // covers UP-126: Revert drops the draft and keeps Settings open; with nothing left to lose,
 // closing asks nothing.
 #[gpui_kit::test]
@@ -373,7 +389,7 @@ async fn a_change_under_the_draft_shows_the_banner_and_save_anyway_keeps_it(
     // What the Alerts menu's toggle does (installed app-wide in the app, not in these tests).
     t.model
         .update(cx, |model, _| model.set_desktop_notifications(true));
-    wait_for_file(cx, &t, |s| s.desktop_notifications).await;
+    wait_for_file(cx, &t, |s| s.desktop_notifications == Some(true)).await;
     let s = state(cx, &t);
     assert!(s.settings.changed_on_disk, "{s:?}");
     assert!(

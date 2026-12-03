@@ -165,6 +165,43 @@ pub struct TaggedCluster {
     pub tag: ClusterTag,
 }
 
+/// The global desktop alerts state, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalAlerts {
+    /// Chosen on.
+    On,
+    /// Never chosen, on because a cluster is kept watching.
+    OnBecauseWatched,
+    /// Chosen off, or never chosen with no cluster kept watching.
+    Off,
+}
+
+impl GlobalAlerts {
+    /// The state for an explicit `choice` (`None` when never chosen) and whether any cluster is
+    /// kept watching. An explicit choice always wins.
+    pub fn of(choice: Option<bool>, watching: bool) -> Self {
+        match choice {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None if watching => Self::OnBecauseWatched,
+            None => Self::Off,
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+
+    /// What Settings > Alerts says.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "On",
+            Self::OnBecauseWatched => "On (because clusters are watched)",
+            Self::Off => "Off",
+        }
+    }
+}
+
 /// Whether a context at one API server posts desktop alerts, whatever the global setting. A
 /// context re-pointed elsewhere follows the global setting, and this applies again back here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -463,9 +500,12 @@ pub struct Settings {
     /// their oldest lines first (never the tab shown, beyond its own `log_buffer_mib`), and say
     /// so. Applies at once. Read it through [`Settings::log_total_bytes`].
     pub log_total_mib: u32,
-    /// Post a desktop notification when a watched cluster has a new problem (#210). Off by
-    /// default. Covers only clusters with a telemetry feed, which watch mode On view never has.
-    pub desktop_notifications: bool,
+    /// Post a desktop notification when a watched cluster has a new problem (#210). Never
+    /// chosen (the key is missing) follows whether a cluster is kept watching; an explicit
+    /// `true` or `false` is always respected. Read it through [`Settings::global_alerts`].
+    /// Covers only clusters with a telemetry feed, which watch mode On view never has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_notifications: Option<bool>,
     /// Clusters kept watched in the background (ADR-0012), each bound to its server, with the
     /// background sign-in consent given for it, if any ([`crate::keep_watching::SavedSignIn`]).
     /// Change them through [`set_watched_cluster`] and [`set_watched_sign_in`].
@@ -573,7 +613,7 @@ impl Default for Settings {
             log_buffer_lines: DEFAULT_LOG_BUFFER_LINES,
             log_buffer_mib: DEFAULT_LOG_BUFFER_MIB,
             log_total_mib: DEFAULT_LOG_TOTAL_MIB,
-            desktop_notifications: false,
+            desktop_notifications: None,
             watched_clusters: Vec::new(),
             cluster_alerts: Vec::new(),
             proxy: ProxySetting::default(),
@@ -654,10 +694,29 @@ impl Settings {
             .map(|e| e.enabled)
     }
 
-    /// Whether `context` at `server` posts desktop alerts: its own choice, else the global one.
+    /// The global desktop alerts state by the saved watch entries alone. The running app uses
+    /// [`Settings::global_alerts_while`] with the watches actually in effect, session-only ones
+    /// included.
+    pub fn global_alerts(&self) -> GlobalAlerts {
+        self.global_alerts_while(!self.watched_clusters.is_empty())
+    }
+
+    /// The global desktop alerts state: the explicit choice, else on while a cluster is kept
+    /// watching (`watching`).
+    pub fn global_alerts_while(&self, watching: bool) -> GlobalAlerts {
+        GlobalAlerts::of(self.desktop_notifications, watching)
+    }
+
+    /// Whether `context` at `server` posts desktop alerts by the saved watch entries alone.
     pub fn alerts_on(&self, context: &str, server: Option<&str>) -> bool {
+        self.alerts_on_while(context, server, !self.watched_clusters.is_empty())
+    }
+
+    /// Whether `context` at `server` posts desktop alerts: its own choice, else the global one
+    /// while a cluster is kept watching (`watching`).
+    pub fn alerts_on_while(&self, context: &str, server: Option<&str>, watching: bool) -> bool {
         self.cluster_alerts_choice(context, server)
-            .unwrap_or(self.desktop_notifications)
+            .unwrap_or(self.global_alerts_while(watching).is_on())
     }
 
     /// The dashboard thresholds in force for `context` at `server`. A context with no server gets
@@ -1585,7 +1644,7 @@ impl SettingsWrite {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance == *a,
             SettingsWrite::Keymap(k) => settings.keymap == *k,
-            SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications == *on,
+            SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications == Some(*on),
             SettingsWrite::WatchMode(m) => settings.watch_mode == *m,
             SettingsWrite::Threshold {
                 cluster,
@@ -1625,7 +1684,7 @@ impl SettingsWrite {
         match self {
             SettingsWrite::Appearance(a) => settings.appearance = *a,
             SettingsWrite::Keymap(k) => settings.keymap = *k,
-            SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications = *on,
+            SettingsWrite::DesktopNotifications(on) => settings.desktop_notifications = Some(*on),
             SettingsWrite::WatchMode(m) => settings.watch_mode = *m,
             SettingsWrite::Threshold {
                 cluster,
@@ -3876,7 +3935,7 @@ mod tests {
         let s = SettingsWrite::DesktopNotifications(true)
             .write(dir.path())
             .unwrap();
-        assert!(s.desktop_notifications);
+        assert_eq!(s.desktop_notifications, Some(true));
         assert_eq!(s.watch_mode, WatchMode::OnView);
         let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
         assert!(!text.contains("appearance"), "{text}");
@@ -4616,20 +4675,76 @@ mod tests {
     }
 
     #[test]
-    fn desktop_notifications_are_off_until_turned_on() {
+    fn desktop_notifications_round_trip_the_three_states() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!Settings::default().desktop_notifications);
-        assert!(
+        assert_eq!(Settings::default().desktop_notifications, None);
+        assert_eq!(
+            load_settings(dir.path()).unwrap().desktop_notifications,
+            None
+        );
+        std::fs::write(dir.path().join(SETTINGS_FILE), "appearance = \"dark\"\n").unwrap();
+        assert_eq!(
+            load_settings(dir.path()).unwrap().desktop_notifications,
+            None
+        );
+        assert_eq!(
             set_desktop_notifications(dir.path(), true)
                 .unwrap()
-                .desktop_notifications
+                .desktop_notifications,
+            Some(true)
         );
-        assert!(load_settings(dir.path()).unwrap().desktop_notifications);
-        assert!(
-            !set_desktop_notifications(dir.path(), false)
+        assert_eq!(
+            load_settings(dir.path()).unwrap().desktop_notifications,
+            Some(true)
+        );
+        assert_eq!(
+            set_desktop_notifications(dir.path(), false)
                 .unwrap()
-                .desktop_notifications
+                .desktop_notifications,
+            Some(false)
         );
+        assert_eq!(
+            load_settings(dir.path()).unwrap().desktop_notifications,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn global_alerts_follow_the_choice_then_the_watched_clusters() {
+        use GlobalAlerts::{Off, On, OnBecauseWatched};
+        assert_eq!(GlobalAlerts::of(None, false), Off);
+        assert_eq!(GlobalAlerts::of(None, true), OnBecauseWatched);
+        assert_eq!(GlobalAlerts::of(Some(true), false), On);
+        assert_eq!(GlobalAlerts::of(Some(true), true), On);
+        assert_eq!(GlobalAlerts::of(Some(false), true), Off);
+        assert_eq!(GlobalAlerts::of(Some(false), false), Off);
+        assert!(OnBecauseWatched.is_on() && On.is_on() && !Off.is_on());
+        assert_eq!(
+            OnBecauseWatched.label(),
+            "On (because clusters are watched)"
+        );
+    }
+
+    #[test]
+    fn a_kept_watching_cluster_turns_unchosen_alerts_on() {
+        let mut settings: Settings = toml::from_str(
+            "[[watched_clusters]]\ncontext = \"prod\"\nserver = \"https://prod.example:6443\"\n",
+        )
+        .unwrap();
+        assert_eq!(settings.global_alerts(), GlobalAlerts::OnBecauseWatched);
+        assert!(settings.alerts_on("other", Some("https://o.example")));
+        // The watches in effect decide, so a session-only watch counts and a saved one switched
+        // off for the session does not.
+        assert!(!settings.alerts_on_while("other", Some("https://o.example"), false));
+        assert!(Settings::default().alerts_on_while("other", Some("https://o.example"), true));
+        settings.desktop_notifications = Some(false);
+        assert!(!settings.alerts_on("prod", Some("https://prod.example:6443")));
+        settings.cluster_alerts.push(ClusterAlerts {
+            context: "prod".into(),
+            server: "https://prod.example:6443".into(),
+            enabled: true,
+        });
+        assert!(settings.alerts_on("prod", Some("https://prod.example:6443")));
     }
 
     #[test]
