@@ -35,7 +35,7 @@ aho-corasick = "1.1.5"
 unicode-normalization = "0.1.26"
 notify = "8.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.1"
+toml = "1.2.3"
 thiserror = "2.0.21"
 anyhow = "1.0.104"
 tracing = "0.1.44"
