@@ -205,6 +205,8 @@ pub struct SettingsState {
     pub alerts: &'static str,
     /// Why the OS refused the alerts, shown beside the state.
     pub alerts_refusal: Option<String>,
+    pub alerts_delivery: Option<String>,
+    pub alerts_test: Option<String>,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
     pub log_buffer_mib: u32,

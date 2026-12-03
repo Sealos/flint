@@ -334,6 +334,22 @@ async fn save_writes_only_the_edited_fields(cx: &mut TestAppContext) {
     assert!(!written.contains("desktop_notifications"), "{written}");
 }
 
+#[test]
+fn the_alerts_section_has_a_keyboard_stop_for_sending_a_test() {
+    use super::settings_view::{Section, Stop, stops};
+
+    let controls = stops(Section::Alerts, false, Default::default(), 0);
+    assert!(
+        controls
+            .windows(2)
+            .any(|pair| pair == [Stop::DesktopNotifications, Stop::SendTestNotification])
+    );
+    assert_eq!(
+        Stop::SendTestNotification.id().as_ref(),
+        "settings-alerts-test"
+    );
+}
+
 // Alerts never chosen read Off with nothing watched, and an explicit choice reads On or Off.
 #[gpui_kit::test]
 async fn the_alerts_state_names_what_it_follows(cx: &mut TestAppContext) {
@@ -887,4 +903,21 @@ async fn focus_taken_behind_the_modal_comes_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(state(cx, &t).focus, Focus::Settings);
     assert!(modal_open(cx, &t));
+}
+
+#[test]
+fn the_delivery_line_does_not_repeat_the_refusal() {
+    let refusal = "Notifications are not permitted.".to_owned();
+    assert_eq!(
+        super::settings_view::delivery_note(Some(&refusal), Some(refusal.clone())),
+        None
+    );
+    assert_eq!(
+        super::settings_view::delivery_note(Some(&refusal), Some("Accepted.".to_owned())),
+        Some("Accepted.".to_owned())
+    );
+    assert_eq!(
+        super::settings_view::delivery_note(None, Some(refusal.clone())),
+        Some(refusal)
+    );
 }
