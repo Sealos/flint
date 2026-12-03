@@ -275,6 +275,30 @@ pub(crate) async fn current_scale_paths(
     }
 }
 
+/// Where an apply's review reads the replica count of `kind`, to tell whether it stops the
+/// workload: a built-in kind's paths; for a custom resource whose discovery lists a `scale`
+/// subresource, the paths its definition names now (as Scale reads them), or `spec.replicas`
+/// when it names none Flint can read. `None` when that definition could not be read: the count
+/// is not known.
+pub(crate) async fn apply_scale_paths(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+) -> Result<Option<ScalePaths>, WriteError> {
+    if action_kinds::scales_built_in(&kind.id())
+        || kind.scale == action_kinds::ScaleSubresource::Absent
+    {
+        return Ok(Some(ScalePaths::built_in()));
+    }
+    let client = gate.client().await?;
+    Ok(
+        match action_kinds::definition_scale_paths(&client, &kind.resource, REQUEST_TIMEOUT).await {
+            Ok(Some(read)) => Some(read),
+            Ok(None) => Some(ScalePaths::built_in()),
+            Err(_) => None,
+        },
+    )
+}
+
 /// A live object's `spec`. Never printed: it can hold environment values.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct ReviewedSpec(Option<Value>);

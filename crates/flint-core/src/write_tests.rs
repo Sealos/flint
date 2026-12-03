@@ -538,11 +538,16 @@ fn an_apply_checks_only_the_metadata_keys_it_sets_or_removes() {
 // covers UP-53: an apply stops a workload when the object its dry run stored asks for 0
 // replicas and the live one for another count, whatever the YAML typed said: a count the
 // server defaulted or an admission webhook set counts, and a workload already at 0 is not
-// stopped again.
+// stopped again. A KEDA hold at 0 set by YAML stops it too, and a count that can't be located
+// is taken as stopping it.
 #[test]
 fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
+    let deployments = KindId::new("apps", "deployments");
+    let built_in = crate::action_kinds::ScalePaths::built_in();
     let at = |replicas: Value| json!({"spec": {"replicas": replicas}});
-    let stops = |live: Value, reviewed: Value| stops_workload(&kind(), &live, &reviewed);
+    let stops = |live: Value, reviewed: Value| {
+        stops_workload(&deployments, Some(&built_in), &live, &reviewed)
+    };
     assert!(stops(at(json!(3)), at(json!(0))));
     assert!(
         stops(json!({"spec": {}}), at(json!(0))),
@@ -554,21 +559,39 @@ fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
         !stops(at(json!(3)), json!({"spec": {}})),
         "no count reviewed"
     );
-    // A kind whose Scale paths are known is read there.
-    let widgets = KindInfo {
-        scale: crate::action_kinds::ScaleSubresource::Paths(
-            crate::action_kinds::ScalePaths::from_crd(".spec.size", ".status.size").unwrap(),
-        ),
-        resource: ApiResource {
-            group: "example.dev".into(),
-            version: "v1".into(),
-            api_version: "example.dev/v1".into(),
-            kind: "Widget".into(),
-            plural: "widgets".into(),
-        },
-        ..kind()
-    };
+    // A custom resource is read at the paths its definition names.
+    let widgets = KindId::new("example.dev", "widgets");
+    let size_paths =
+        crate::action_kinds::ScalePaths::from_crd(".spec.size", ".status.size").unwrap();
     let size = |n: u32| json!({"spec": {"size": n, "replicas": 5}});
-    assert!(stops_workload(&widgets, &size(2), &size(0)));
-    assert!(!stops_workload(&widgets, &size(2), &size(1)));
+    assert!(stops_workload(
+        &widgets,
+        Some(&size_paths),
+        &size(2),
+        &size(0)
+    ));
+    assert!(!stops_workload(
+        &widgets,
+        Some(&size_paths),
+        &size(2),
+        &size(1)
+    ));
+    // Paths not located: the stricter confirmation.
+    assert!(stops_workload(&widgets, None, &size(2), &size(2)));
+    // A ScaledObject held at 0 by its annotation.
+    let keda = KindId::new("keda.sh", "scaledobjects");
+    let paused = |count: Option<&str>| match count {
+        Some(n) => json!({"metadata": {"annotations": {"autoscaling.keda.sh/paused-replicas": n}},
+                          "spec": {"scaleTargetRef": {"name": "web"}}}),
+        None => json!({"metadata": {}, "spec": {"scaleTargetRef": {"name": "web"}}}),
+    };
+    let keda_stops =
+        |live: Value, reviewed: Value| stops_workload(&keda, Some(&built_in), &live, &reviewed);
+    assert!(keda_stops(paused(None), paused(Some("0"))));
+    assert!(keda_stops(paused(Some("2")), paused(Some("0"))));
+    assert!(
+        !keda_stops(paused(Some("0")), paused(Some("0"))),
+        "already held at 0"
+    );
+    assert!(!keda_stops(paused(None), paused(Some("2"))));
 }

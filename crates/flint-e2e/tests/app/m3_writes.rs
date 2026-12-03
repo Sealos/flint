@@ -145,11 +145,9 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         assert!(fake.writes().is_empty(), "{key}: {:?}", fake.writes());
     }
     let deployments = fake.gvr("deployments");
-    let version = |name: &str| {
-        fake.object(&deployments, Some("demo"), name)
-            .and_then(|o| o.pointer("/metadata/resourceVersion").cloned())
-    };
-    let reviewed = version("web").context("no web")?;
+    let web = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("no web")?;
     confirmation(&app, "web", "workspace::DeleteObject")?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
@@ -159,8 +157,14 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     assert_eq!(delete.path, "/apis/apps/v1/namespaces/demo/deployments/web");
     // Only the version reviewed is deleted.
     let sent: Value = serde_json::from_slice(&delete.body)?;
-    assert_eq!(sent["preconditions"]["uid"], "uid-web", "{sent}");
-    assert_eq!(sent["preconditions"]["resourceVersion"], reviewed, "{sent}");
+    assert_eq!(
+        sent["preconditions"]["uid"], web["metadata"]["uid"],
+        "{sent}"
+    );
+    assert_eq!(
+        sent["preconditions"]["resourceVersion"], web["metadata"]["resourceVersion"],
+        "{sent}"
+    );
     app.wait_for("/list/rows", Test::at_most(4))?;
 
     // Delete after a change: podinfo changes (a status update) while its confirmation is open.

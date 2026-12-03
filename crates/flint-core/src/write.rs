@@ -1028,8 +1028,9 @@ async fn prepare(
         .map_err(|e| WriteError::Failed(format!("cannot read the dry run: {e}")))?;
     let result = with_type_of(result, &body);
     let status = status_shown(&body, live, &result)?;
+    let paths = write_actions::apply_scale_paths(gate, kind).await?;
     Ok(WriteAction::ApplyYaml(ReviewedEdit {
-        stops_workload: stops_workload(kind, live, &result),
+        stops_workload: stops_workload(&kind.id(), paths.as_ref(), live, &result),
         bound: target.clone(),
         pin: gate.reviewed_pin()?,
         credential: gate.reviewed_credential()?,
@@ -1047,14 +1048,27 @@ async fn prepare(
     }))
 }
 
-/// Whether `reviewed`, an apply's dry run of `live`, asks for 0 replicas where `live` asks for
-/// another count, or says none. Read where Scale reads the kind's count, or at `spec.replicas`
-/// for a kind whose Scale paths are not known: a stricter confirmation costs nothing there.
-pub(crate) fn stops_workload(kind: &KindInfo, live: &Value, reviewed: &Value) -> bool {
-    let paths = kind
-        .scale_paths()
-        .unwrap_or_else(crate::action_kinds::ScalePaths::built_in);
-    paths.replicas(reviewed) == Some(0) && paths.replicas(live) != Some(0)
+/// Whether `reviewed`, an apply's dry run of `live`, stops every pod of a workload: it asks for
+/// 0 replicas at `paths` where `live` asks for another count or says none, or it holds a KEDA
+/// ScaledObject's target at 0 where `live` did not. Without `paths` (the kind's replica count
+/// could not be located) it counts as stopping one: a stricter confirmation costs nothing there.
+pub(crate) fn stops_workload(
+    kind: &KindId,
+    paths: Option<&crate::action_kinds::ScalePaths>,
+    live: &Value,
+    reviewed: &Value,
+) -> bool {
+    let held_at_zero = |object| {
+        crate::autoscaler_hold::state(kind, object)
+            == Some(crate::autoscaler_hold::HoldState::Held(0))
+    };
+    if held_at_zero(reviewed) && !held_at_zero(live) {
+        return true;
+    }
+    match paths {
+        Some(paths) => paths.replicas(reviewed) == Some(0) && paths.replicas(live) != Some(0),
+        None => true,
+    }
 }
 
 /// The `spec` the dry run `result` of `body` stored, for [`ReviewedEdit::reviewed_spec`].

@@ -406,6 +406,7 @@ async fn enter_on_delete_sends_no_mutating_request(cx: &mut TestAppContext) {
         t.press(cx, "escape");
         draw(cx, &t);
     }
+    let reviewed = act(&server).resource_version;
     let flow = open_on(cx, &t, act(&server), WriteProposal::Delete, true).await;
     t.click(cx, "ok");
     wait_done(cx, &flow);
@@ -415,7 +416,6 @@ async fn enter_on_delete_sends_no_mutating_request(cx: &mut TestAppContext) {
     assert_eq!(write.method.as_str(), "DELETE");
     assert_eq!(write.path, ACT_PATH);
     assert!(!write.is_dry_run());
-    let reviewed = act(&server).resource_version;
     assert_eq!(write.json().unwrap()["preconditions"]["uid"], "uid-act");
     assert_eq!(
         write.json().unwrap()["preconditions"]["resourceVersion"].as_str(),
