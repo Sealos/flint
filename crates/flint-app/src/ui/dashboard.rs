@@ -83,10 +83,50 @@ const CURRENT_VALUE_STEPS: usize = 2;
 pub const NO_VALUE: &str = "—";
 /// What a tile says when its count could not be read.
 pub const CANNOT_BE_CHECKED: &str = "Cannot be checked";
-/// How to install metrics-server, shown when the cluster does not serve the metrics API.
-pub const INSTALL_COMMAND: &str = "kubectl apply -f https://github.com/kubernetes-sigs/\
-                                   metrics-server/releases/latest/download/components.yaml";
-/// What the hint says above [`INSTALL_COMMAND`].
+/// The metrics-server release the install command applies. Pinned, so the command a user copies
+/// installs the same manifest later as it does now. Matches `scripts/cluster-fixtures.sh`, the
+/// release the cluster tests run against.
+const METRICS_SERVER_VERSION: &str = "v0.9.1";
+
+/// How to install metrics-server on the cluster `context` names, shown when the cluster does not
+/// serve the metrics API. The context is passed explicitly, so the command acts on the cluster on
+/// screen and not on whatever the shell's current context is. `None` for a name that cannot be
+/// shown unambiguously: empty (kubectl reads `--context ''` as no override), or holding a control
+/// or invisible character.
+pub fn install_command(context: &str) -> Option<String> {
+    let showable = !context.is_empty()
+        && !context
+            .chars()
+            .any(|c| c.is_control() || flint_core::display::is_invisible(c));
+    showable.then(|| {
+        format!(
+            "kubectl --context {} apply -f https://github.com/kubernetes-sigs/metrics-server/\
+         releases/download/{METRICS_SERVER_VERSION}/components.yaml",
+            shell_word(context)
+        )
+    })
+}
+
+/// `value` as one POSIX shell word: left bare when it holds only characters the shell never
+/// treats specially, otherwise in single quotes with each embedded quote closed and escaped.
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '/' | '@'));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// What the hint says in place of the install command when the context's name cannot be shown
+/// safely.
+pub const INSTALL_NEEDS_RENAME: &str = "Rename this cluster's context in your kubeconfig, then install \
+metrics-server with kubectl.";
+/// What the hint says above the install command.
 pub const INSTALL_HINT: &str = "CPU and memory need metrics-server, which this cluster does not \
                                 have. To install it:";
 /// What the Warning events list says when there are none.
@@ -294,8 +334,8 @@ impl ProblemTile {
 pub enum MetricsPanel {
     /// No poll has finished.
     Waiting,
-    /// The cluster does not serve the metrics API.
-    NotInstalled,
+    /// The cluster does not serve the metrics API; holds the command that installs it there.
+    NotInstalled { install_command: Option<String> },
     /// The two tiles, with why they are out of date when the last poll failed.
     Tiles {
         cpu: MetricTile,
@@ -564,7 +604,9 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
     let notice = match &input.snapshot.metrics {
         MetricsCheck::Waiting => return MetricsPanel::Waiting,
         MetricsCheck::Unavailable(MetricsError::NotInstalled) => {
-            return MetricsPanel::NotInstalled;
+            return MetricsPanel::NotInstalled {
+                install_command: install_command(&input.snapshot.cluster),
+            };
         }
         MetricsCheck::Current { .. } => None,
         MetricsCheck::Unavailable(MetricsError::Forbidden(_)) => {
