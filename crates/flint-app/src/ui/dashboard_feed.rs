@@ -587,6 +587,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         problems: Arc::from([]),
         unchecked: Vec::new(),
         unverified: Vec::new(),
+        partial: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),

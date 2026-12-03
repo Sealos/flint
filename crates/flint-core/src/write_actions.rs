@@ -333,9 +333,7 @@ pub(crate) async fn reviewed(
         scale,
         restarted_at: (*change == ResourceChange::RolloutRestart).then(|| restarted_at(live)),
         bound: match change {
-            ResourceChange::Autoscaler { change, .. } => {
-                autoscaler_hold::binding(&kind.id(), *change, live)
-            }
+            ResourceChange::Autoscaler { .. } => autoscaler_hold::binding(&kind.id(), live),
             ResourceChange::Disruption { .. } => Some(karpenter_protect::binding(live)),
             ResourceChange::RefreshExternalSecret { .. } => Some(refresh::binding(live)),
             _ => None,
@@ -425,7 +423,7 @@ async fn recheck(
             .as_ref()
             .is_some_and(|at| *at != restarted_at(&live))
         || changed_before_delete
-        || binding_moved(kind, change, reviewed, &live)
+        || (binding_moved(kind, change, reviewed, &live) && !resumed_since(kind, change, &live))
     {
         return Err(WriteError::Conflict);
     }
@@ -449,9 +447,8 @@ async fn recheck(
 }
 
 /// Whether `live` no longer has what an autoscaler's change or a node's protection was reviewed
-/// from ([`Reviewed::bound`]). For an autoscaler: its scale target, and for a change that binds to
-/// its state ([`autoscaler_hold::binds_to_state`]) the exact pause annotations, saved hold and
-/// range read, or the state they read as. For a node: the exact `do-not-disrupt` annotation read
+/// from ([`Reviewed::bound`]). For an autoscaler: its scale target, and the exact pause
+/// annotations, saved hold and range read, or the state they read as. For a node: the exact `do-not-disrupt` annotation read
 /// and Karpenter managing it. A review without that binding fails closed.
 fn binding_moved(
     kind: &KindInfo,
@@ -460,12 +457,11 @@ fn binding_moved(
     live: &Value,
 ) -> bool {
     match change {
-        ResourceChange::Autoscaler { change: hold, from } => {
-            let bound = autoscaler_hold::binding(&kind.id(), *hold, live);
+        ResourceChange::Autoscaler { from, .. } => {
+            let bound = autoscaler_hold::binding(&kind.id(), live);
             bound.is_none()
                 || bound != reviewed.bound
-                || (autoscaler_hold::binds_to_state(&kind.id(), *hold)
-                    && autoscaler_hold::state(&kind.id(), live) != Some(*from))
+                || autoscaler_hold::state(&kind.id(), live) != Some(*from)
         }
         ResourceChange::Disruption { from, .. } => {
             reviewed.bound.as_ref() != Some(&karpenter_protect::binding(live))
@@ -483,8 +479,9 @@ fn binding_moved(
 }
 
 /// Whether a KEDA resume finds `live` scaling already: resumed another way since its review, so it
-/// has nothing to write. An HPA's resume is bound to the saved hold it read, so a resume elsewhere
-/// is a conflict there ([`binding_moved`]).
+/// has nothing to write, which says more than the conflict its moved binding is. An HPA's resume
+/// is bound to the saved hold it read, and its range may have changed too, so a resume elsewhere is
+/// a conflict there ([`binding_moved`]).
 fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
     matches!(
         change,

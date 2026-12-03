@@ -55,6 +55,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         problems: Arc::from([]),
         unchecked: Vec::new(),
         unverified: Vec::new(),
+        partial: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),

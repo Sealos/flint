@@ -573,12 +573,14 @@ impl AlertTracker {
                         ClusterSnapshot::Available {
                             problems,
                             unverified,
+                            partial,
                             ..
                         } => {
                             let pass = ClusterSnapshot::Available {
                                 problems,
                                 unchecked: &unchecked,
                                 unverified,
+                                partial,
                             };
                             self.engine.observe(&input.cluster, now, pass)
                         }

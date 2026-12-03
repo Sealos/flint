@@ -19,7 +19,7 @@ use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::external_secrets::{EsKind, health::needs_target_check};
 use crate::problems::{
     Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
-    ScalerHistory,
+    ScalerHistory, ScalingIssue,
 };
 use crate::rollout::rollouts_of;
 
@@ -154,6 +154,7 @@ fn evaluate(
     if !all_eso_known || targets_unchecked {
         unchecked_categories.push(ProblemCategory::ExternalSecrets);
     }
+    let partial = partial_kinds(&kinds);
     let unchecked: Vec<ProblemKind> = ALL_PROBLEM_KINDS
         .into_iter()
         .filter(|kind| match *kind {
@@ -227,6 +228,10 @@ fn evaluate(
         availability: availability(&kinds),
         kinds,
         problems: problems.into(),
+        partial: partial
+            .into_iter()
+            .filter(|kind| unchecked.contains(kind))
+            .collect(),
         unchecked,
         unverified: unverified_targets
             .iter()
@@ -308,6 +313,26 @@ fn scaler_known(
     }
 }
 
+/// The kinds whose problems found are certain though others may be missing. A ScaledObject's
+/// own conditions say whether it fails even when the HPAs, which add its limits, cannot be read.
+/// Not while HPAs are still starting: a first check without them would take as new every HPA
+/// problem they show a moment later.
+fn partial_kinds(kinds: &[(WatchedKind, KindCheck)]) -> Vec<ProblemKind> {
+    let check = |kind: WatchedKind| &kinds[kind as usize].1;
+    let hpas_unreadable = matches!(
+        check(WatchedKind::HorizontalPodAutoscalers),
+        KindCheck::Failed(_) | KindCheck::TooLarge
+    );
+    if hpas_unreadable && *check(WatchedKind::ScaledObjects) == KindCheck::Current {
+        vec![
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
     // An optional kind the cluster does not serve has nothing to check.
     let kinds: Vec<_> = kinds
@@ -342,8 +367,8 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     use super::*;
+    use crate::alerts::ClusterSnapshot;
     use crate::cluster::SafeErrorText;
-    use crate::problems::ScalingIssue;
     use crate::telemetry::FailureCause;
     use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 
@@ -622,6 +647,62 @@ mod tests {
         );
     }
 
+    // A ScaledObject's own failure is judged from its own conditions: HPAs that cannot be read
+    // leave the KEDA kinds unchecked for counts, but partial for alerts, with the failure listed.
+    #[test]
+    fn a_scaled_object_failure_is_found_while_hpas_cannot_be_read() {
+        let condition = serde_json::json!({"type": "Ready", "status": "False",
+                                           "reason": "ScaledObjectCheckFailed",
+                                           "lastTransitionTime": now().to_string()});
+        let scaled: crate::problems::ScaledObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "orders", "namespace": "ns", "uid": "so-orders"},
+            "status": {"conditions": [condition]},
+        }))
+        .unwrap();
+        let keda = [
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+            ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
+        ];
+        let mut stores = all_current();
+        stores.scaled_objects.replace(vec![(scaled, ())]);
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let mut memory = PassMemory::default();
+        let mut pass_at = |stores: &Stores, minutes: i64| {
+            evaluate(
+                &Arc::from("one"),
+                stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_secs(minutes * 60),
+                ProblemWaits::default(),
+            )
+        };
+        assert!(pass_at(&stores, 0).problems.is_empty(), "within its grace");
+        let snapshot = pass_at(&stores, 3);
+        assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
+        assert!(keda.iter().all(|kind| snapshot.unchecked.contains(kind)));
+        assert_eq!(snapshot.partial, keda);
+        let found: Vec<ProblemKind> = snapshot.problems.iter().map(Problem::kind).collect();
+        assert_eq!(found, [keda[0]]);
+        let ClusterSnapshot::Available { partial, .. } = snapshot.alert_snapshot() else {
+            panic!("the cluster was read");
+        };
+        assert_eq!(partial, keda);
+
+        // While HPAs are only starting, the kinds wait for them as before.
+        stores.hpas.check = KindCheck::Starting;
+        let snapshot = pass_at(&stores, 4);
+        assert!(snapshot.partial.is_empty());
+        assert!(keda.iter().all(|kind| snapshot.unchecked.contains(kind)));
+
+        // Once HPAs are read, nothing is partial.
+        stores.hpas.check = KindCheck::Current;
+        let snapshot = pass_at(&stores, 5);
+        assert!(snapshot.partial.is_empty());
+        assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    }
+
     #[test]
     fn a_forbidden_scaled_object_read_is_not_checked_and_never_healthy() {
         let mut stores = all_current();
@@ -630,6 +711,7 @@ mod tests {
             .invalidate(failure(FailureCause::Forbidden));
         let snapshot = pass(&stores);
         assert_eq!(snapshot.availability, Availability::Partial);
+        assert!(snapshot.partial.is_empty());
         assert_eq!(snapshot.counts.get(ProblemCategory::Keda), None);
         assert_eq!(snapshot.counts.get(ProblemCategory::Hpas), Some(0));
         assert_eq!(

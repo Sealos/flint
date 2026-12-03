@@ -276,6 +276,9 @@ pub struct TelemetrySnapshot {
     pub problems: Arc<[Problem]>,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
+    /// Of [`Self::unchecked`], the kinds whose problems found are certain though others may be
+    /// missing: a ScaledObject's own failure while HPAs cannot be read.
+    pub partial: Vec<ProblemKind>,
     /// Alerts this pass could not judge although their kind was checked: an ExternalSecret whose
     /// target Secret could not be verified. The kind's other objects are judged as usual.
     pub unverified: Vec<AlertKey>,
@@ -309,6 +312,7 @@ impl TelemetrySnapshot {
             problems: Arc::from([]),
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             unverified: Vec::new(),
+            partial: Vec::new(),
             settling: Vec::new(),
             checked: Arc::default(),
             grouped_external_secrets: Arc::default(),
@@ -334,6 +338,7 @@ impl TelemetrySnapshot {
                 problems: &self.problems,
                 unchecked: &self.unchecked,
                 unverified: &self.unverified,
+                partial: &self.partial,
             },
             Availability::Starting | Availability::CannotBeChecked(_) => {
                 ClusterSnapshot::Unavailable
@@ -348,6 +353,7 @@ impl TelemetrySnapshot {
             && self.problems == other.problems
             && self.unchecked == other.unchecked
             && self.unverified == other.unverified
+            && self.partial == other.partial
             && self.settling == other.settling
             && self.checked == other.checked
             && self.grouped_external_secrets == other.grouped_external_secrets

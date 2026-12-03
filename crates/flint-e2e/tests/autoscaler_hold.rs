@@ -237,8 +237,8 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
     }
 }
 
-// covers UP-134: Resume removes the pause and nothing else: a change made during the hold, to the
-// held count, another annotation or the spec, is kept.
+// covers UP-134: Resume removes the pause and nothing else: a change made during the hold, to
+// another annotation or the spec, is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_keeps_a_change_made_during_the_hold() {
     let (server, _fixtures) = server_with(json!({KEDA_PAUSED_REPLICAS: "3"})).await;
@@ -249,12 +249,51 @@ async fn resume_keeps_a_change_made_during_the_hold() {
         .await
         .unwrap();
     let mut changed = live(&server);
-    changed["metadata"]["annotations"] = json!({KEDA_PAUSED_REPLICAS: "5", "owner": "ops"});
+    changed["metadata"]["annotations"] = json!({KEDA_PAUSED_REPLICAS: "3", "owner": "ops"});
     changed["spec"]["maxReplicaCount"] = json!(20);
     server.set_object(&scaled_objects(), changed);
     core.handle.run_write(review.into_intent()).await.unwrap();
     assert_eq!(annotations(&server), json!({"owner": "ops"}));
     assert_eq!(live(&server)["spec"]["maxReplicaCount"], 20);
+}
+
+// covers UP-134: a resume is bound to the pause its review read: a pause or hold set since, or a
+// held count changed since, is a conflict. Nothing is written, and the newer one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_never_removes_a_pause_set_since_its_review() {
+    for (from, since) in [
+        (
+            json!({KEDA_PAUSED: "true"}),
+            json!({KEDA_PAUSED_REPLICAS: "0"}),
+        ),
+        (
+            json!({KEDA_PAUSED_REPLICAS: "3"}),
+            json!({KEDA_PAUSED_REPLICAS: "5"}),
+        ),
+        (
+            json!({KEDA_PAUSED_REPLICAS: "3"}),
+            json!({KEDA_PAUSED: "true"}),
+        ),
+        (json!({KEDA_PAUSED: "false"}), json!({KEDA_PAUSED: "true"})),
+    ] {
+        let (server, _fixtures) = server_with(from.clone()).await;
+        let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+        let review = core
+            .handle
+            .review_write(target(&server), pause(HoldChange::Resume))
+            .await
+            .unwrap();
+        changed_to(&server, since.clone());
+        let before = server.writes().len();
+        let result = core.handle.run_write(review.into_intent()).await;
+        assert_eq!(
+            result.unwrap_err(),
+            WriteError::Conflict,
+            "{from} then {since}"
+        );
+        assert!(patches(&server, before).is_empty(), "{from} then {since}");
+        assert_eq!(annotations(&server), since, "{from} then {since}");
+    }
 }
 
 // covers UP-134: a pause or a hold is bound to the state it was reviewed from: another pause by
