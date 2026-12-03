@@ -17,7 +17,8 @@ switch. With an empty search, recent picks come first, followed by the remaining
 
 Cmd-P (Ctrl-P on Linux) and the command palette's Open Kind… action accept Kubernetes plural, singular and short
 names, including short names from CRD discovery. For example, `deploy`, `svc`, `po` and `cm` select Deployments,
-Services, Pods and Config Maps. Both pickers work with the default keymap.
+Services, Pods and Config Maps. Both pickers work with the default keymap. Inside a shell tab on Linux, Ctrl-K and Ctrl-P go to the shell, not to
+the pickers.
 
 ## Where the keys work
 
