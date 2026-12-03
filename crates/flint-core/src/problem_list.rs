@@ -81,6 +81,16 @@ pub fn build<'a>(
     inputs: impl IntoIterator<Item = ClusterInput<'a>>,
     now: Timestamp,
 ) -> ProblemList {
+    build_capped(inputs, now, MAX_PROBLEM_ROWS)
+}
+
+/// [`build`], with at most `cap` rows instead of [`MAX_PROBLEM_ROWS`]: for a caller that offers
+/// to show every row. `total` counts them all either way.
+pub fn build_capped<'a>(
+    inputs: impl IntoIterator<Item = ClusterInput<'a>>,
+    now: Timestamp,
+    cap: usize,
+) -> ProblemList {
     let inputs: Vec<_> = inputs.into_iter().collect();
     debug_assert!(
         {
@@ -137,7 +147,7 @@ pub fn build<'a>(
     ProblemList {
         rows: groups
             .into_iter()
-            .take(MAX_PROBLEM_ROWS)
+            .take(cap)
             .map(|((cluster, kind, _), (problem, count))| ProblemRow {
                 cluster: cluster.to_owned(),
                 kind,
@@ -314,6 +324,20 @@ mod tests {
 
     fn covered<'a>(cluster: &'a str, problems: &'a [Problem]) -> ClusterInput<'a> {
         ClusterInput::Covered { cluster, problems }
+    }
+
+    // A caller that offers every row asks for a larger cap: the order and the total are the same.
+    #[test]
+    fn a_larger_cap_keeps_every_row_in_the_same_order() {
+        let nodes: Vec<_> = (0..MAX_PROBLEM_ROWS as i64 + 4)
+            .map(|n| unready_node(&format!("node-{n:02}"), Some(n)))
+            .collect();
+        let capped = build([covered("dev", &nodes)], at(1000));
+        let all = build_capped([covered("dev", &nodes)], at(1000), usize::MAX);
+        assert_eq!(capped.rows.len(), MAX_PROBLEM_ROWS);
+        assert_eq!(all.rows.len(), MAX_PROBLEM_ROWS + 4);
+        assert_eq!(capped.total, all.total);
+        assert_eq!(capped.rows[..], all.rows[..MAX_PROBLEM_ROWS]);
     }
 
     // Home and set dashboard: three crashing pods of one Deployment read as one row with a count.

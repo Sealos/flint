@@ -60,6 +60,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),
         problems: counting.then(|| Arc::from([])),
+        complete: counting,
         server: format!("https://{cluster}"),
         state,
     }

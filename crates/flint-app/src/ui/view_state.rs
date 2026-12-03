@@ -395,6 +395,10 @@ pub struct CrossClusterProblemsState {
     pub rows: Vec<CrossClusterProblemState>,
     pub total: usize,
     pub not_covered: Vec<String>,
+    /// Clusters read in part only.
+    pub partial: Vec<String>,
+    /// Every row is shown, past the top ones.
+    pub expanded: bool,
     pub status: String,
 }
 
@@ -647,6 +651,11 @@ pub struct ClusterState {
 pub enum Main {
     /// The fleet home screen: on launch, and from the sidebar's Home entry.
     Home {
+        /// The line on top: how many watched clusters were fully checked, need sign-in or are
+        /// unavailable.
+        coverage: String,
+        /// The cards are ordered worst first, and not in the sidebar's order.
+        worst_first: bool,
         /// The clusters kept watching, in sidebar order, each with its card.
         watched: Vec<HomeCardState>,
         /// The other clusters, in sidebar order.
@@ -678,6 +687,10 @@ pub struct HomeCardState {
     pub status: &'static str,
     /// The card in one line, once it has been read from the cluster's feed.
     pub card: Option<String>,
+    /// How old its data is ("updated 12 s ago"), once its feed has read the cluster.
+    pub updated: Option<String>,
+    /// Its data is older than the card tolerates.
+    pub stale: bool,
     /// The Kubernetes version its feed reported.
     pub version: Option<String>,
     /// Whether it offers a Sign in that runs its sign-in command once.
