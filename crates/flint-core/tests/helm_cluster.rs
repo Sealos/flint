@@ -1,6 +1,7 @@
-//! Read-only Helm paths against the dev cluster, through the public `CoreHandle` API and the
-//! real `helm`. Ignored by default; run with `--include-ignored` and `FLINT_TEST_KUBECONFIG`
-//! pointing at the throwaway kind cluster (`scripts/dev-cluster.sh`). The releases are made by
+//! Read-only Helm paths against the dev cluster, through the public `CoreHandle` API, on releases
+//! made by the real `helm`. Ignored by default; run with `--include-ignored` and
+//! `FLINT_TEST_KUBECONFIG` pointing at the throwaway kind cluster (`scripts/dev-cluster.sh`).
+//! The releases are made by
 //! the test with `helm` itself (Flint never writes), from small charts of ConfigMaps that need
 //! no image, in namespaces prefixed `helm-test-` that are deleted again (also when a check
 //! fails). Without `helm` on `PATH` the tests skip with a message, unless `CI` is set.
@@ -337,14 +338,18 @@ async fn up_71_72_helm_reads() {
     }
 }
 
-// covers UP-72: no `helm` on `PATH` says how to install it. Every run reads the process's
-// `PATH`, so the check runs in a child of this test binary that has none.
+// covers UP-72: releases are read without `helm` on `PATH`: Flint reads Helm's records itself.
+// The check runs in a child of this test binary with no `PATH`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
-async fn up_72_no_helm_installed() {
+async fn up_72_releases_read_without_helm() {
     if std::env::var_os(NO_HELM_CHILD).is_none() {
         let output = Process::new(std::env::current_exe().unwrap())
-            .args(["--exact", "up_72_no_helm_installed", "--include-ignored"])
+            .args([
+                "--exact",
+                "up_72_releases_read_without_helm",
+                "--include-ignored",
+            ])
             .env(NO_HELM_CHILD, "1")
             .env("PATH", "/nonexistent")
             .output()
@@ -365,13 +370,9 @@ async fn up_72_no_helm_installed() {
     let context = context_of(&path);
     let core = Core::start(path, dir.path().join("config"), Default::default());
     core.activate(&context).await;
-    assert_eq!(
-        read(&core, &context, HelmQuery::List).await,
-        Err(HelmError::NotInstalled)
-    );
-    let message = HelmError::NotInstalled.to_string();
+    let listed = read(&core, &context, HelmQuery::List).await;
     assert!(
-        message.contains("https://helm.sh/docs/intro/install/"),
-        "{message}"
+        matches!(listed, Ok(HelmOutput::Releases { .. })),
+        "{listed:?}"
     );
 }

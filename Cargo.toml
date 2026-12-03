@@ -69,6 +69,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 # Already in the tree through rustls; HMAC-SHA256 under keys in key files (`flint_core::keyfile`).
 ring = "0.17.14"
 base64 = "0.23.1"
+# Helm release records are gzipped JSON (`flint_core::helm`); already in the tree.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 # The recordings store (ADR-0018), with SQLite compiled in (github.com/rusqlite/rusqlite).
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The server side of the fake exec WebSocket: the same tokio-tungstenite kube's client uses.

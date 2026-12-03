@@ -86,14 +86,13 @@ Flint is in early development.
 - **Disconnect Cluster…** stops a cluster's watches, log streams and background watching until you select it again.
 - **Forward Port** on a pod or service, and **Show Port Forwards** for the panel that lists, opens and stops them.
   Forwards listen on `127.0.0.1` only.
-- **Show Helm Releases…**: read-only Helm releases with details, history, masked values and manifest. On a
-  cluster that signs in through an exec plugin (EKS, GKE, Azure with kubelogin), turn on **Keep Watching** and its
-  background sign-in first: Flint then runs the plugin itself, with no prompt, and hands `helm` only the token.
-  Clusters that sign in through an auth provider are not supported. A failed release shows Helm's stored failure
-  reason, with credential-like values masked.
+- **Show Helm Releases…**: read-only Helm releases with details, history, masked values and manifest, read from
+  the records Helm keeps in the cluster (Secrets, or ConfigMaps with Helm's ConfigMap driver) over the cluster's own
+  connection. No `helm` is needed. Reading them needs `list` and `get` on Secrets; where Secrets can be read only in
+  some namespaces, the list says it is a limited view. A failed release shows Helm's stored failure reason, with
+  credential-like values masked.
 - Connections through an HTTP CONNECT or SOCKS5 proxy: a kubeconfig cluster's `proxy-url`, the `[proxy]` setting or
-  `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Helm cannot use a
-  SOCKS proxy yet. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
+  `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
   through it, and running port forwards reconnect on the same local ports (one that can't ends and says why).
 - Regex search in logs: **Toggle Regex Search** (⌥⌘R) reads the search and the Matching Lines Only filter as a regular
   expression, and says why when it is invalid.
@@ -154,7 +153,7 @@ quarantined and opens directly.
 
 **Environment.** Opened from Finder, the Dock or Spotlight, Flint gets no terminal environment. It runs your login
 shell once at startup to read its `PATH`, so exec credential plugins (`aws`, `gke-gcloud-auth-plugin`, `kubelogin`)
-and `helm` are found as in a terminal. If the shell takes longer than 3 seconds or fails, Flint uses the `PATH` it was
+are found as in a terminal. If the shell takes longer than 3 seconds or fails, Flint uses the `PATH` it was
 started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml` (below) to skip the shell
 and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so Flint reads `~/.kube/config`
 unless you add files with `kubeconfig_paths`.

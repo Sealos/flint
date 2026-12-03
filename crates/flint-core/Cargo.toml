@@ -28,6 +28,8 @@ aho-corasick.workspace = true
 unicode-normalization.workspace = true
 # `redact::text`: docker config `auth` values; already in the tree through kube.
 base64.workspace = true
+# Helm's release records are gzipped JSON (`helm::storage`); already in the tree through other crates.
+flate2.workspace = true
 http.workspace = true
 # The client stack with TCP keepalive (`cluster::build_client`); all already in the tree through kube.
 hyper = { version = "1.12.0", default-features = false, features = ["client"] }

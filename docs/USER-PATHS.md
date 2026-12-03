@@ -644,8 +644,8 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 ### UP-72 Change a Helm release
 - **When** I open Helm releases.
 - **Then** the list is read-only: releases with details, history, masked values and manifest. Flint has no roll back,
-  upgrade or uninstall. If `helm` is not installed, I see an install hint instead of a failure. Works with Helm v3
-  and v4.
+  upgrade or uninstall. No `helm` needs to be installed: Flint reads Helm's own records. Works with releases
+  made by Helm v3 and v4.
 - Tests: cluster.
 
 ### UP-73 Choose the local port

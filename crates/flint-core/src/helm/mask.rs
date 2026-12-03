@@ -118,7 +118,7 @@ fn env_style_is_sensitive(map: &serde_json::Map<String, Value>) -> bool {
             .is_some_and(is_sensitive)
 }
 
-/// `helm get values` output as masked YAML.
+/// A release's user-supplied values as masked YAML.
 pub fn mask_values(mut values: Value) -> Result<String, HelmError> {
     if values.is_null() {
         return Ok(String::new());
@@ -127,7 +127,7 @@ pub fn mask_values(mut values: Value) -> Result<String, HelmError> {
     serde_saphyr::to_string(&values).map_err(|_| HelmError::BadOutput)
 }
 
-/// The values `helm get values` hides, to hide again where a manifest repeats them.
+/// What masking a release's values hides, to hide again where its manifest repeats them.
 #[derive(Debug, Default)]
 pub(super) struct HiddenValues {
     whole: HashSet<String>,
@@ -136,14 +136,14 @@ pub(super) struct HiddenValues {
 }
 
 impl HiddenValues {
-    /// From `helm get values --output=json`.
-    pub(super) fn from_output(out: &[u8]) -> Result<Self, HelmError> {
-        let mut values: Value = serde_json::from_slice(out).map_err(|_| HelmError::BadOutput)?;
+    /// What masking `values`, a release's user-supplied values, hides.
+    pub(super) fn from_values(values: &Value) -> Self {
+        let mut values = values.clone();
         let mut hidden = Self::default();
         mask_tree(&mut values, &mut hidden);
         hidden.needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
         hidden.needles.dedup();
-        Ok(hidden)
+        hidden
     }
 
     fn add(&mut self, text: String) {
@@ -204,7 +204,7 @@ impl HiddenValues {
         self.needles.iter().any(|n| text.contains(n.as_str()))
     }
 
-    /// `helm get manifest` output with its secrets and these values masked, document by document.
+    /// A release manifest with its secrets and these values masked, document by document.
     pub(super) fn mask_manifest(&self, manifest: &str) -> String {
         split_documents(manifest)
             .iter()
@@ -339,7 +339,7 @@ fn hide_subtree(value: &mut Value, names_secrets: bool) {
     }
 }
 
-/// `helm get manifest` output with its secrets masked, document by document.
+/// A release manifest with its secrets masked, document by document.
 pub fn mask_manifest(manifest: &str) -> String {
     HiddenValues::default().mask_manifest(manifest)
 }

@@ -1146,13 +1146,13 @@ impl ClusterManager {
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));
             }
-            Request::HelmTarget {
+            Request::HelmClient {
                 cluster,
                 pin,
                 member,
                 reply,
             } => {
-                let _ = reply.send(self.helm_target(&cluster, pin, member.as_ref()));
+                let _ = reply.send(self.helm_client(&cluster, pin, member.as_ref()));
             }
             Request::MemberClient { member, reply } => {
                 let _ = reply.send(self.member_client(&member));
