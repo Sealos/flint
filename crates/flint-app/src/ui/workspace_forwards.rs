@@ -7,6 +7,7 @@
 //! goes through the move's whole path again, its checks included: it goes ahead without asking
 //! only while it ends no forward the question did not name.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -15,6 +16,7 @@ use flint_core::handle::{AdmittedMember, SlotBinding};
 use flint_core::keep_watching::KeepWatching;
 use gpui_kit::*;
 
+use super::super::clusters::ClustersModel;
 use super::super::confirm;
 use super::super::dock::{DockTab, TabKey};
 use super::super::dock_model;
@@ -89,6 +91,110 @@ const WINDOW_UNREACHABLE: &str =
 /// first, as when a notification is clicked while Flint runs with no window and none opened.
 pub(in crate::ui) const NO_WINDOW: &str = "The alert was not opened: no Flint window was open to \
      show it and ask first about the port forwards it would end.";
+
+/// Why background sign-in was turned off without asking: another question was open, which
+/// this one does not wait behind, and turning it off is the safe direction.
+pub(in crate::ui) const SIGN_IN_OFF_BEHIND_QUESTION: &str =
+    "another question was open, so Flint could not ask first";
+
+/// Why background sign-in was turned off without an answer: its question closed some other way
+/// than Cancel or Turn Off.
+pub(in crate::ui) const SIGN_IN_OFF_UNANSWERED: &str = "its question closed without an answer";
+
+/// What a background sign-in turned off with no answer to its question says, naming the
+/// forwards in `groups` it ended.
+pub(in crate::ui) fn sign_in_off_notice(cluster: &str, why: &str, groups: &Groups) -> String {
+    let off = format!("Background sign-in for {cluster:?} was turned off: {why}.");
+    let described = port_forward_view::describe_forwards(groups);
+    match port_forward_view::count_forwards(groups) {
+        0 => off,
+        1 => format!("{off} It stopped 1 running port forward, {described}."),
+        n => format!("{off} It stopped {n} running port forwards, {described}."),
+    }
+}
+
+/// A background sign-in turned off while its forwards question is open (#1099): turned off
+/// anyway unless that question is cancelled or confirmed. Dropped unsettled (the dialog closed
+/// some other way, as with its window), or still unsettled at quit, it turns the sign-in off.
+struct PendingSignInOff {
+    state: Rc<OffState>,
+    workspace: WeakEntity<Workspace>,
+    app: AsyncApp,
+    _on_quit: Subscription,
+}
+
+/// What a [`PendingSignInOff`] and its quit hook share.
+struct OffState {
+    cluster: String,
+    settled: Cell<bool>,
+    model: WeakEntity<ClustersModel>,
+}
+
+impl OffState {
+    /// Settles it: whether it was not settled yet.
+    fn take(&self) -> bool {
+        !self.settled.replace(true)
+    }
+
+    /// Turns the sign-in off through the model, with no workspace to say so in.
+    fn revoke(&self, cx: &mut App) {
+        if let Some(model) = self.model.upgrade() {
+            let cluster = ClusterId::from(self.cluster.as_str());
+            model.update(cx, |m, _| m.revoke_background_sign_in(cluster));
+        }
+    }
+}
+
+impl PendingSignInOff {
+    fn new(cluster: &str, model: WeakEntity<ClustersModel>, cx: &mut Context<Workspace>) -> Self {
+        let state = Rc::new(OffState {
+            cluster: cluster.to_owned(),
+            settled: Cell::new(false),
+            model,
+        });
+        let at_quit = state.clone();
+        // No task runs after a quit: the sign-in is turned off on the way out.
+        let on_quit = App::on_app_quit(cx, move |cx| {
+            if at_quit.take() {
+                at_quit.revoke(cx);
+            }
+            async {}
+        });
+        Self {
+            state,
+            workspace: cx.weak_entity(),
+            app: cx.to_async(),
+            _on_quit: on_quit,
+        }
+    }
+
+    /// Answered: Cancel keeps the sign-in on, and Turn Off goes through the toggle again.
+    fn settle(&self) {
+        self.state.settled.set(true);
+    }
+}
+
+impl Drop for PendingSignInOff {
+    fn drop(&mut self) {
+        if !self.state.take() {
+            return;
+        }
+        let (state, workspace) = (self.state.clone(), self.workspace.clone());
+        let app = self.app.clone();
+        // Dropped inside an update (the dialog's or its window's): turned off right after it.
+        self.app
+            .foreground_executor()
+            .spawn(async move {
+                app.update(|cx| match workspace.upgrade() {
+                    Some(ws) => ws.update(cx, |ws, cx| {
+                        ws.sign_in_off_unasked(&state.cluster, SIGN_IN_OFF_UNANSWERED, cx);
+                    }),
+                    None => state.revoke(cx),
+                });
+            })
+            .detach();
+    }
+}
 
 /// What the person confirmed on the way to a move: the forwards a question named, and whether
 /// an unsaved set's Discard was answered before it. Going through the move again with it asks
@@ -293,11 +399,14 @@ impl Workspace {
         }
     }
 
-    /// The background sign-in toggle turned off for `cluster` (#1099): asks first when that
-    /// ends port forwards, naming them, and Enter cancels with the sign-in still on. The core
-    /// ends them unless a choice for the session keeps the cluster watched (`sync_forwards` in
-    /// flint-core), as Stop Watching decides. Confirming goes through here again. Turning it
-    /// off never lets a sign-in command run.
+    /// The background sign-in toggle turned off for `cluster` (#1099). The core ends every
+    /// forward on it at once, a choice for the session keeping it watched or not (`end_kept_grant`
+    /// in flint-core's `CoreHandle::send`), so this asks first, naming them. Only Cancel (or
+    /// Enter, which cancels) keeps the sign-in on. When it cannot ask (another question is open),
+    /// or the question ends any other way (its window closes, it is closed from code, Flint
+    /// quits), the sign-in is turned off anyway and a notice names the forwards that ended:
+    /// turning it off is the safe direction. Confirming goes through here again. Turning it off
+    /// never lets a sign-in command run.
     pub(in crate::ui) fn turn_off_background_sign_in(
         &mut self,
         cluster: &str,
@@ -305,31 +414,61 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let session_keeps = self
-            .model
-            .read(cx)
-            .keep_watching(cluster)
-            .is_some_and(|view| view.session == Some(true));
-        if !session_keeps {
-            let mv = self.sign_in_off_move(cluster);
-            let again = cluster.to_owned();
-            if self.asks_before_ending_forwards(
-                &mv,
-                &SIGN_IN_OFF_QUESTION,
-                confirmed,
-                window,
-                cx,
-                move |ws, confirmed, window, cx| {
-                    ws.turn_off_background_sign_in(&again, confirmed, window, cx);
-                },
-            ) {
-                return;
-            }
-            self.expect_forward_ends(&mv, cx);
+        let mv = self.sign_in_off_move(cluster);
+        let Some((groups, named)) = self.unconfirmed_ends(&mv, confirmed, cx) else {
+            self.sign_in_off_now(cluster, cx);
+            return;
+        };
+        if confirm::any_open(window, cx) {
+            self.sign_in_off_unasked(cluster, SIGN_IN_OFF_BEHIND_QUESTION, cx);
+            return;
         }
+        let dialog = port_forward_view::ending_dialog(
+            SIGN_IN_OFF_QUESTION.title,
+            &capitalized(&mv.doing),
+            SIGN_IN_OFF_QUESTION.ok,
+            SIGN_IN_OFF_QUESTION.id,
+            &groups,
+        );
+        let model = self.model.downgrade();
+        let pending = Rc::new(PendingSignInOff::new(cluster, model, cx));
+        let kept = pending.clone();
+        let view = cx.weak_entity();
+        let cluster = cluster.to_owned();
+        confirm::open_cancellable(
+            window,
+            cx,
+            dialog,
+            move |window, cx| {
+                let (pending, named, cluster) = (pending.clone(), named.clone(), cluster.clone());
+                // Dropped unrun (its window gone), `pending` turns the sign-in off.
+                let _ = view.update(cx, |_, cx| {
+                    cx.defer_in(window, move |ws, window, cx| {
+                        pending.settle();
+                        ws.turn_off_background_sign_in(&cluster, &named, window, cx);
+                    });
+                });
+            },
+            move || kept.settle(),
+        );
+    }
+
+    /// Turns `cluster`'s background sign-in off now: the rows of the forwards it ends say so.
+    fn sign_in_off_now(&mut self, cluster: &str, cx: &mut Context<Self>) {
+        let mv = self.sign_in_off_move(cluster);
+        self.expect_forward_ends(&mv, cx);
         let cluster = ClusterId::from(cluster);
         self.model
             .update(cx, |m, _| m.revoke_background_sign_in(cluster));
+    }
+
+    /// Turns `cluster`'s background sign-in off with no answer to its question, for `why`, and
+    /// says so, naming the forwards that ended.
+    fn sign_in_off_unasked(&mut self, cluster: &str, why: &str, cx: &mut Context<Self>) {
+        let mv = self.sign_in_off_move(cluster);
+        let groups = lines(&self.forward_ends(&mv, cx));
+        self.sign_in_off_now(cluster, cx);
+        self.refuse(sign_in_off_notice(cluster, why, &groups), cx);
     }
 
     /// Whether `mv` ends the forwards on `cluster`.

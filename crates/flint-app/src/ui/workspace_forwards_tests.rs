@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use flint_core::ObjectDetail;
 use flint_core::access::Access;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::port_forward::{
     DeclaredPort, FakeForward, ForwardRequest, ForwardState, ForwardTarget, PortForward,
 };
+use flint_core::{Command, ObjectDetail};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, Entity, SharedString, TestAppContext};
@@ -23,6 +23,7 @@ use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
 };
 use crate::ui::view_state::DialogState;
+use crate::ui::workspace::forwards::Confirmed;
 
 async fn show_web(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.open_pods(cx, &[("demo", "web", 0)]).await;
@@ -1601,12 +1602,127 @@ async fn turning_off_background_sign_in_asks_when_it_would_end_a_forward(cx: &mu
     assert!(!fake.is_stopped());
     let rows = view.read_with(cx, |v, _| v.row_labels());
     assert!(!rows[0].contains("Stopped by"), "{rows:?}");
+    assert_eq!(
+        alpha_revokes(cx, &t),
+        0,
+        "Enter cancels: the sign-in stays on"
+    );
+
+    t.click(cx, "background-sign-in");
+    shown_dialog(cx, &t).await;
+    t.click(cx, "cancel");
+    closed(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 0, "Cancel keeps the sign-in on");
 
     t.click(cx, "background-sign-in");
     shown_dialog(cx, &t).await;
     t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
     cx.run_until_parked();
     closed(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 1, "Turn Off turns it off, once");
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows[0].ends_with("Stopped by turning off background sign-in for \"kind-alpha\""),
+        "{rows:?}"
+    );
+    assert_eq!(alpha_revokes(cx, &t), 1);
+}
+
+/// How many times the model asked the core to turn kind-alpha's background sign-in off.
+fn alpha_revokes(cx: &mut TestAppContext, t: &TestWorkspace) -> usize {
+    t.model.read_with(cx, |m, _| {
+        m.sent
+            .iter()
+            .filter(|c| matches!(c, Command::RevokeBackgroundSignIn(c) if c == "kind-alpha"))
+            .count()
+    })
+}
+
+fn action_error(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+}
+
+// covers #1099: the core ends a cluster's forwards when its background sign-in is turned off,
+// even while a choice for the session keeps it watched (`end_kept_grant`; flint-e2e
+// `revoking_consent_ends_a_session_kept_forward`), so the toggle asks then too.
+#[gpui_kit::test]
+async fn turning_off_background_sign_in_kept_for_the_session_still_asks(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, Some(true));
+    let (_view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+    t.click(cx, "background-sign-in");
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Turn off background sign-in?");
+    t.press(cx, "enter");
+    closed(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 0);
+    assert!(!fake.is_stopped());
+
+    t.click(cx, "background-sign-in");
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    closed(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 1);
+}
+
+// covers #1099: with no forward to end, the toggle turns the sign-in off at once.
+#[gpui_kit::test]
+async fn turning_off_background_sign_in_with_no_forward_asks_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, None);
+    show_web(cx, &t).await;
+    t.dispatch(cx, "workspace::OpenClusterOverview", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    t.click(cx, "background-sign-in");
+    assert!(!dialog_open(cx, &t), "nothing to ask about");
+    assert_eq!(alpha_revokes(cx, &t), 1);
+    assert_eq!(action_error(cx, &t), None);
+}
+
+// covers #1099: another question open does not keep the sign-in on. It is turned off anyway,
+// the first question stays, and a notice names the forward that ended.
+#[gpui_kit::test]
+async fn turning_off_background_sign_in_behind_another_question_turns_it_off(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, None);
+    let (view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let none = Confirmed::none();
+            ws.turn_off_background_sign_in("kind-alpha", &none, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(alpha_revokes(cx, &t), 1);
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(
+        asked.title, "Stop all port forwards?",
+        "the first question stays"
+    );
+    let notice = action_error(cx, &t).unwrap();
+    assert!(
+        notice.starts_with(
+            "Background sign-in for \"kind-alpha\" was turned off: another question was open, \
+             so Flint could not ask first. It stopped 1 running port forward, on \
+             \"kind-alpha\": demo/pod/web"
+        ),
+        "{notice}"
+    );
     fake.end(ForwardState::Stopped);
     cx.run_until_parked();
     let rows = view.read_with(cx, |v, _| v.row_labels());
@@ -1616,17 +1732,51 @@ async fn turning_off_background_sign_in_asks_when_it_would_end_a_forward(cx: &mu
     );
 }
 
-// A choice for the session keeps the cluster watched after its sign-in is turned off, so its
-// forwards go on (`sync_forwards` in flint-core): nothing asks.
+// covers #1099: a question closed some other way than Cancel or Turn Off, here from code, turns
+// the sign-in off anyway and says which forward that ended.
 #[gpui_kit::test]
-async fn turning_off_background_sign_in_kept_for_the_session_asks_nothing(cx: &mut TestAppContext) {
+async fn background_sign_in_question_closed_unanswered_turns_it_off(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    alpha_signed_in(cx, &t, Some(true));
-    let (_view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+    alpha_signed_in(cx, &t, None);
+    let (_view, _fake) = forward_and_sign_in_toggle(cx, &t).await;
     t.click(cx, "background-sign-in");
-    assert!(!dialog_open(cx, &t), "the session's choice keeps it");
-    assert!(!fake.is_stopped());
+    shown_dialog(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 0, "not while it asks");
+
+    cx.update_window(t.window, |_, window, cx| {
+        crate::ui::confirm::close_newest(window, cx);
+    })
+    .unwrap();
+    closed(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 1);
+    let notice = action_error(cx, &t).unwrap();
+    assert!(
+        notice.starts_with(
+            "Background sign-in for \"kind-alpha\" was turned off: its question closed without \
+             an answer. It stopped 1 running port forward, on \"kind-alpha\": demo/pod/web"
+        ),
+        "{notice}"
+    );
+}
+
+// covers #1099: the window closing while the question is open turns the sign-in off anyway.
+#[gpui_kit::test]
+async fn background_sign_in_question_open_as_its_window_closes_turns_it_off(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, None);
+    let (_view, _fake) = forward_and_sign_in_toggle(cx, &t).await;
+    t.click(cx, "background-sign-in");
+    shown_dialog(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 0, "not while it asks");
+
+    cx.update_window(t.window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(alpha_revokes(cx, &t), 1);
 }
 
 /// Sends nothing.

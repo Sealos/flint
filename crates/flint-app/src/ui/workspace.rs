@@ -2996,11 +2996,14 @@ impl Workspace {
             // from the command palette, a key binding or automation.
             .on_change(move |wanted, window, cx| {
                 if !*wanted {
-                    // Off asks first when it ends port forwards (#1099).
-                    let _ = workspace.update(cx, |ws, cx| {
+                    // Off asks first when it ends port forwards (#1099); only Cancel keeps it on.
+                    let asked = workspace.update(cx, |ws, cx| {
                         let none = forwards::Confirmed::none();
                         ws.turn_off_background_sign_in(&name, &none, window, cx);
                     });
+                    if asked.is_err() {
+                        model.update(cx, |m, _| m.revoke_background_sign_in(name.clone()));
+                    }
                     return;
                 }
                 if shown.is_none() {

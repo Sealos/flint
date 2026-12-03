@@ -147,17 +147,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
   cluster not kept watching, an open set's members too), Stop Watching (the session menu, the saved toggle, and Use
-  Saved when that turns watching off), turning a cluster's background sign-in off (unless a choice for the session
-  keeps it watched), closing, replacing or deleting a cluster set (deleting asks before anything is deleted), and
+  Saved when that turns watching off), turning a cluster's background sign-in off (which ends that cluster's forwards
+  even while a choice for the session keeps it watched), closing, replacing or deleting a cluster set (deleting asks
+  before anything is deleted), and
   opening an alert or a Home problem on another cluster. An alert opened from its OS notification asks in the window
   too: with no window open, Flint opens one first and asks there (forwards end with the window that ran them, so a
   new one has none). Confirming checks the move again: a forward started while the question was open asks again,
   naming it. With another question open the move does nothing and says so; an alert that cannot ask first, or that
-  has no window to ask in, is not opened. Once confirmed, a row the move ends says what stopped it,
+  has no window to ask in, is not opened. Turning background sign-in off is the exception, as turning a consent off
+  is the safe direction: only Cancel (or Enter, which cancels) keeps it on. With another question open, or when its
+  question closes any other way (its window closes, Flint quits), it is turned off anyway and a notice names the
+  forwards that ended. Once confirmed, a row the move ends says what stopped it,
   such as `Stopped by switching to "prod"`. One the core stopped with no such move says `Stopped by Flint` and the rule it follows; a forward its
   gate refuses, as for a context re-pointed in kubeconfig, which must end at once without a question, says
   `Failed` and why.
-- Tests: cluster, ui (`workspace_forwards_tests.rs`).
+- Tests: cluster, ui (`workspace_forwards_tests.rs`), e2e (`flint-e2e/tests/port_forward_keep.rs`).
 
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
@@ -1163,7 +1167,9 @@ Deferred until cluster sets are scheduled (#199).
   the cluster's sign-in at once, before anything queued: Stop Watching Just This Session, Use Saved Setting when the
   saved choice is off, turning the saved choice off from the button or Settings (the session's choice still decides
   whether it is watched, but its sign-in has to be turned on again, and its port-forwards go on), and the background
-  sign-in switch. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
+  sign-in switch. Turning the switch off ends the cluster's port-forwards too, a session's choice or not, so it asks
+  first when any run (UP-24); only Cancel keeps the sign-in on, and a question that cannot be shown or closes
+  unanswered turns it off anyway. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
   click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
   written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
   which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of

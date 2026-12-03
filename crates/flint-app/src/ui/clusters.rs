@@ -71,6 +71,9 @@ pub struct ClustersModel {
     /// Each cluster's problem counts, kept with the snapshot they were counted from: the feed
     /// publishes a new snapshot when it changes, so a redraw of the same one reads these.
     problem_counts: std::cell::RefCell<HashMap<ClusterId, CountedProblems>>,
+    /// Every command sent to the core, in order, for tests to check what a click asked for.
+    #[cfg(test)]
+    pub(in crate::ui) sent: Vec<Command>,
     _events: Task<()>,
 }
 
@@ -129,6 +132,8 @@ impl ClustersModel {
             navigation_epoch: 0,
             picked: None,
             problem_counts: Default::default(),
+            #[cfg(test)]
+            sent: Vec::new(),
             _events: task,
         }
     }
@@ -289,6 +294,8 @@ impl ClustersModel {
         {
             self.sign_in_asks.off(cluster);
         }
+        #[cfg(test)]
+        self.sent.push(command.clone());
         self.core.send(command);
     }
 
