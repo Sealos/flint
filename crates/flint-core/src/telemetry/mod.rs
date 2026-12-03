@@ -72,6 +72,7 @@ pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
 pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};
 use feed::KindFeed;
+pub(crate) use feed::NamespaceProblemLane;
 pub use kept_discovery::KeptCoverage;
 pub(crate) use kept_discovery::{DiscoveryPace, KeptDiscovery};
 pub use objects::MAX_OBJECTS_PER_KIND;

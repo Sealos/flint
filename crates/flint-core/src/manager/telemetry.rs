@@ -145,6 +145,38 @@ impl ClusterManager {
         }
     }
 
+    pub(super) fn sync_namespace_problems(&mut self) {
+        for index in 0..self.clusters.len() {
+            let id = self.clusters[index].info.name.clone();
+            if !self.can_read_slot(&id) {
+                self.clusters[index].namespace_problems.stop();
+                continue;
+            }
+            if !self.wants_watches(&id) {
+                self.clusters[index].namespace_problems.stop();
+                continue;
+            }
+            if !self.clusters[index].namespace_problems.needs_task() {
+                continue;
+            }
+            let target = cluster::Target::of(&self.kubeconfig.merged, &id);
+            let requests = self
+                .telemetry
+                .request_gate(reads_token_file(&self.kubeconfig.merged, &id));
+            let waits = self.problem_waits(&id);
+            let slot = &mut self.clusters[index];
+            if let Some(client) = slot.client.as_ref() {
+                slot.namespace_problems.start(
+                    client.read.clone(),
+                    target,
+                    requests,
+                    slot.watches.scope_updates(),
+                    waits,
+                );
+            }
+        }
+    }
+
     /// Stops every feed no longer wanted or on an older connection, and starts those missing.
     pub(super) fn sync_telemetry(&mut self) {
         self.stop_unwanted_telemetry();
@@ -196,9 +228,11 @@ impl ClusterManager {
     /// Gives every running feed its problem waits, so a change applies without a restart.
     pub(super) fn apply_problem_waits(&self) {
         for slot in &self.clusters {
+            let waits = self.problem_waits(&slot.info.name);
             if let Some(running) = &slot.telemetry {
-                running.feed.set_waits(self.problem_waits(&slot.info.name));
+                running.feed.set_waits(waits);
             }
+            slot.namespace_problems.set_waits(waits);
         }
         self.apply_kept_problem_waits();
     }

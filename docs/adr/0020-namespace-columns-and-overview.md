@@ -17,8 +17,9 @@ itself, and a row opens a dashboard scoped to that namespace.
 - **Empty cells say why:** with nothing requested the cell shows the usage alone, with "no requests" on hover. Without
   metrics-server the used part is blank, with "metrics-server is not installed" on hover; when RBAC forbids reading
   metrics, it is blank with "metrics not allowed" instead.
-- **Unavailable, not zero:** a namespace whose pods or workloads Flint does not watch (namespace-limited access) shows
-  "unavailable" in these columns, not 0.
+- **Unavailable, not zero:** with namespace-limited access, the Problems column uses the shared classifier on
+  namespace-limited reads of the pods and workloads the user can watch. Namespaces outside the watch show
+  "unavailable" in these columns.
 - **Sort:** the default stays by name. A column click changes it, and the choice is remembered per cluster.
 - **Namespace overview:** a row click opens the cluster dashboard scoped to the namespace, in the main view in place
   of the list, as the cluster dashboard opens; Back returns to the list. It shows problem counts, recent Warning
@@ -80,6 +81,9 @@ itself, and a row opens a dashboard scoped to that namespace.
 - Workload problems use the typed replica status of [ADR-0021](./0021-replica-ready-column.md), so a healthy rollout
   is never a problem here. Proposed, pending the owner's decision: the dashboard's "short of replicas" count would
   leave out rolling-out workloads too (see #101).
+- The Problems column uses cluster telemetry when its counts are available. When cluster-wide Pods access is
+  denied, the list can count problems for readable namespaces using the same classifier and hold-downs on
+  namespaced pod and workload watches. Namespaces outside those watches stay unavailable.
 - The effective request follows Kubernetes: pod-level requests when the pod sets them; otherwise the app containers
   plus the restartable init (sidecar) containers, or the largest init container plus the sidecars started before it
   when that is larger; plus pod overhead.

@@ -10,6 +10,8 @@ use crate::telemetry::{PodKey, TelemetryUpdates, UsageRead};
 use crate::{ClusterId, CoreHandle, KindId, KindSnapshot, NamespaceLimit, Subscription};
 use tokio::sync::watch;
 
+pub use crate::namespace_problem_watch::NamespaceProblemCounts;
+
 /// Published requests. Each lane publishes only its total, and the presence of a namespace
 /// certifies it was listed (including empty namespaces in a limited watch).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,6 +96,7 @@ pub struct NamespaceSummary {
     pod_coverage: Coverage,
     /// `None` while the telemetry pass could not check pods or workloads.
     problems: Option<HashMap<String, u32>>,
+    limited_problems: Arc<NamespaceProblemCounts>,
     requests: Arc<NamespaceRequests>,
     usage: HashMap<Arc<str>, Usage>,
     metrics: NamespaceUsage,
@@ -158,13 +161,10 @@ impl NamespaceSummary {
             .pod_coverage
             .includes(namespace)
             .then(|| self.pods.get(namespace).copied().unwrap_or_default());
-        // The pass sees the whole cluster, but a namespace this list does not cover (limited
-        // access, a lane between watches) stays unavailable like its pod count.
-        let problems = self
-            .problems
-            .as_ref()
-            .filter(|_| pods.is_some())
-            .map(|problems| problems.get(namespace).copied().map_or(0, u64::from));
+        let problems = pods.and_then(|_| match &self.problems {
+            Some(problems) => Some(problems.get(namespace).copied().map_or(0, u64::from)),
+            None => self.limited_problems.get(namespace).map(u64::from),
+        });
         NamespaceRow {
             pods,
             problems,
@@ -188,6 +188,7 @@ pub struct NamespaceWatch {
     cluster: ClusterId,
     pods: Subscription,
     requests: Option<watch::Receiver<Arc<NamespaceRequests>>>,
+    limited_problems: Option<watch::Receiver<Arc<NamespaceProblemCounts>>>,
     metrics: TelemetryUpdates,
 }
 
@@ -195,12 +196,16 @@ impl NamespaceWatch {
     pub async fn open(core: CoreHandle, cluster: ClusterId) -> Self {
         let pods = core.subscribe(&cluster, &KindId::pods());
         let metrics = core.telemetry_updates();
-        let requests = core.open_namespace_requests(&cluster).await;
+        let (requests, limited_problems) = tokio::join!(
+            core.open_namespace_requests(&cluster),
+            core.open_namespace_problems(&cluster),
+        );
         Self {
             core,
             cluster,
             pods,
             requests,
+            limited_problems,
             metrics,
         }
     }
@@ -209,9 +214,15 @@ impl NamespaceWatch {
         tokio::select! {
             changed = self.pods.changed() => changed,
             changed = self.metrics.changed() => changed,
-            changed = request_changed(&mut self.requests) => {
+            changed = receiver_changed(&mut self.requests) => {
                 if !changed {
                     self.requests = None;
+                }
+                true
+            }
+            changed = receiver_changed(&mut self.limited_problems) => {
+                if !changed {
+                    self.limited_problems = None;
                 }
                 true
             }
@@ -236,13 +247,17 @@ impl NamespaceWatch {
                 .requests
                 .as_ref()
                 .map_or_else(Arc::default, |rx| rx.borrow().clone()),
+            limited_problems: self
+                .limited_problems
+                .as_ref()
+                .map_or_else(Arc::default, |rx| rx.borrow().clone()),
             metrics: telemetry.map_or_else(UsageRead::default, |feed| feed.reads.pod_usage),
         }
     }
 }
 
-async fn request_changed(requests: &mut Option<watch::Receiver<Arc<NamespaceRequests>>>) -> bool {
-    match requests {
+async fn receiver_changed<T>(receiver: &mut Option<watch::Receiver<T>>) -> bool {
+    match receiver {
         Some(rx) => rx.changed().await.is_ok(),
         None => std::future::pending().await,
     }
@@ -291,6 +306,7 @@ impl ProblemRead {
 pub struct NamespaceInputs {
     pods: Arc<KindSnapshot>,
     problems: ProblemRead,
+    limited_problems: Arc<NamespaceProblemCounts>,
     requests: Arc<NamespaceRequests>,
     metrics: UsageRead<PodKey, PodSample>,
 }
@@ -299,8 +315,14 @@ impl NamespaceInputs {
     pub fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pods, &other.pods)
             && self.problems.same_as(&other.problems)
+            && self.same_limited_problems(other)
             && (Arc::ptr_eq(&self.requests, &other.requests) || self.requests == other.requests)
             && self.same_metrics(other)
+    }
+
+    fn same_limited_problems(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.limited_problems, &other.limited_problems)
+            || self.limited_problems == other.limited_problems
     }
 
     fn same_metrics(&self, other: &Self) -> bool {
@@ -315,18 +337,22 @@ impl NamespaceInputs {
         let Some((inputs, mut summary)) =
             previous.map(|(inputs, summary)| (inputs, summary.clone()))
         else {
-            return NamespaceSummary::of(
-                &self.pods,
-                &self.problems,
-                self.requests.clone(),
-                &self.metrics,
-            );
+            return NamespaceSummary {
+                limited_problems: self.limited_problems.clone(),
+                ..NamespaceSummary::of(
+                    &self.pods,
+                    &self.problems,
+                    self.requests.clone(),
+                    &self.metrics,
+                )
+            };
         };
         if !Arc::ptr_eq(&self.pods, &inputs.pods) {
             summary.read_pods(&self.pods);
         }
-        if !self.problems.same_as(&inputs.problems) {
+        if !self.problems.same_as(&inputs.problems) || !self.same_limited_problems(inputs) {
             summary.read_problems(&self.problems);
+            summary.limited_problems = self.limited_problems.clone();
         }
         if !self.same_metrics(inputs) {
             summary.read_metrics(&self.metrics);

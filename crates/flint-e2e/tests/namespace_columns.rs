@@ -5,7 +5,6 @@ use flint_core::dashboard::ProblemCategory;
 use flint_core::metrics::Usage;
 use flint_core::namespace_summary::{NamespaceRow, NamespaceUsage, NamespaceWatch};
 use flint_core::problems::WorkloadKind;
-use flint_core::telemetry::{FailureCause, KindCheck, WatchedKind};
 use flint_core::{ProblemKind, ProblemSubject, Settings};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb};
 
@@ -145,41 +144,47 @@ async fn up_69_without_metrics_server_counts_and_requests_still_show() {
     );
 }
 
-// covers UP-69: pods and requests fall back to the context namespace when cluster-wide reads fail.
+// covers UP-69: pods, requests and problems are available in the readable namespace.
 #[tokio::test]
-async fn up_69_limited_pod_access_leaves_other_namespaces_unavailable() {
+async fn up_69_limited_access_counts_problems_for_the_readable_namespace_only() {
     let server = FakeApiServer::start().await.unwrap();
     populate(&server);
-    let pods = Gvr::core("pods");
-    let deny_pods = Fault::forbidden()
-        .on(&pods)
-        .verb(Verb::List)
-        .verb(Verb::Watch);
-    server.inject(deny_pods.clone().cluster_wide());
-    for row in server.rows(&Gvr::core("namespaces")) {
-        if row.name() != DEMO {
-            server.inject(deny_pods.clone().in_namespace(row.name()));
+    let namespaces = server.rows(&Gvr::core("namespaces"));
+    for kind in [
+        Gvr::core("pods"),
+        Gvr::new("apps", "v1", "replicasets"),
+        Gvr::new("apps", "v1", "deployments"),
+        Gvr::new("apps", "v1", "statefulsets"),
+        Gvr::new("apps", "v1", "daemonsets"),
+    ] {
+        let deny = Fault::forbidden()
+            .on(&kind)
+            .verb(Verb::List)
+            .verb(Verb::Watch);
+        server.inject(deny.clone().cluster_wide());
+        for row in &namespaces {
+            if row.name() != DEMO {
+                server.inject(deny.clone().in_namespace(row.name()));
+            }
         }
     }
     let core = Core::start_with(&server, Some(DEMO), Settings::default()).await;
     let mut watch = open_watch(&core).await;
     let demo = until_row(&mut watch, DEMO, |row| {
-        row.requests.is_some()
-            && core.handle.telemetry(CONTEXT).is_some_and(|feed| {
-                feed.snapshot.kinds.iter().any(|(kind, check)| {
-                    *kind == WatchedKind::Pods
-                        && matches!(check, KindCheck::Failed(failure) if failure.cause == FailureCause::Forbidden)
-                })
-            })
+        row.problems.is_some() && row.requests.is_some()
     })
     .await;
     assert_eq!(demo.pods, Some(2));
     assert_eq!(demo.requests, Some(usage("500m", "184Mi")));
-    // Problems use the cluster-wide telemetry feed, whose pods read was refused.
-    assert_eq!(demo.problems, None);
+    assert_eq!(demo.problems, Some(2));
 
-    let other = watch.inputs().summarise(None).row(OTHER);
-    assert_eq!(other.pods, None);
-    assert_eq!(other.problems, None);
-    assert_eq!(other.requests, None);
+    let summary = watch.inputs().summarise(None);
+    for row in &namespaces {
+        if row.name() != DEMO {
+            let other = summary.row(row.name());
+            assert_eq!(other.pods, None, "{}", row.name());
+            assert_eq!(other.problems, None, "{}", row.name());
+            assert_eq!(other.requests, None, "{}", row.name());
+        }
+    }
 }
