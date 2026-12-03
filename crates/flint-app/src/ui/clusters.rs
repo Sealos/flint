@@ -439,7 +439,7 @@ impl ClustersModel {
             .any(|name| name == cluster)
     }
 
-    /// The sidebar order is local to this view. The palette and cluster pickers use kubeconfig order.
+    /// The sidebar and Select Cluster share this order. An empty query includes all clusters.
     pub fn sidebar_rows(
         &self,
         query: &str,

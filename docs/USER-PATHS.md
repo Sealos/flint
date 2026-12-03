@@ -185,11 +185,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Esc closes the palette and puts focus back. An action that needs something asks for it next: a cluster, a namespace
   (one I type is fine, and it comes after the listed matches), a kind, a column or a container from a list, or typed text such
   as a label selector; the heading shows what I picked so far, and Esc or Backspace in the empty field goes back a
-  step. If it cannot run, the palette says why and stays open. Switching to another app and back keeps it open. Every menu item is in the palette, so on Linux, where there is no menu bar, it reaches them all.
+  step. Open Kind… accepts singulars, plurals and short names from discovery. Cmd-K (Ctrl-K on Linux) opens
+  Select Cluster… directly. I can search the displayed name or full context, with recent picks first when the query
+  is empty. Esc or Backspace in the empty field closes this direct picker. If an action cannot run, the palette says why and stays open. Switching to another app and back keeps it open. Every menu item is in the palette, so on Linux, where there is no menu bar, it reaches them all.
 - Tests: unit (matching and ranking), ui.
 
 ### UP-31 Jump to a resource
 - **When** I press Cmd-P (Ctrl-P on Linux) and type part of a kind or object name, or a kind and a name ("pods web").
+  A discovered short name, singular or plural brings its kind to the top ("svc" for Services).
 - **Then** the kinds the active cluster serves and the objects Flint already holds in memory are listed, each row with
   its kind, its namespace/name and its cluster; results come from memory instantly, even with tens of thousands of
   objects, and searching never makes a request to the cluster. The arrows move the selection; Enter on a kind opens its

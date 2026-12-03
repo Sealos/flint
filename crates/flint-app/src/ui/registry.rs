@@ -127,6 +127,8 @@ actions!(
         /// Open the resource switcher (the palette over the active cluster's kinds and the
         /// objects in memory), or close it when it is open.
         ToggleResourceSwitcher,
+        /// Open the cluster picker, or close it when it is open.
+        ToggleClusterSwitcher,
         /// Move the palette's selection up.
         PaletteUp,
         /// Move the palette's selection down.
@@ -3109,6 +3111,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .keys(&["secondary-p"], Some(WORKSPACE)),
+        Spec::unit::<ToggleClusterSwitcher>(
+            "Go to Cluster",
+            "Search the clusters and switch to one.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["secondary-k"], Some(WORKSPACE)),
         Spec::unit::<Hide>("Hide Flint", "Hide Flint's windows.")
             .of(C::Flint, S::App)
             .keys(HIDE, None),

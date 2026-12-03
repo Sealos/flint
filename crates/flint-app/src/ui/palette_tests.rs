@@ -248,6 +248,110 @@ async fn lists_available_actions_with_categories_and_shortcuts(cx: &mut TestAppC
     );
 }
 
+// covers #1069: the direct picker runs Select Cluster, and every accepted pick counts.
+#[gpui_kit::test]
+async fn cluster_picker_selects_and_remembers_clusters(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        "pinned_clusters = ['kind-beta']\n[cluster_names]\nkind-beta = 'Production'\n",
+    )
+    .unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    assert_eq!(labels(&shown(cx, &t)), ["Production", "kind-alpha"]);
+    t.type_text(cx, "pdt");
+    assert_eq!(labels(&shown(cx, &t)), ["Production"]);
+    t.press(cx, "escape");
+
+    t.activate(cx, "kind-alpha").await;
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    let picker = shown(cx, &t);
+    assert_eq!(picker.mode, "clusters");
+    assert_eq!(picker.action.as_deref(), Some("workspace::SelectCluster"));
+    assert_eq!(labels(&picker), ["kind-alpha", "Production"]);
+
+    t.type_text(cx, "bta");
+    assert_eq!(selected(&shown(cx, &t)), "Production");
+    assert_eq!(shown(cx, &t).rows[0].detail.as_deref(), Some("kind-beta"));
+    t.press(cx, "enter");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).shown_cluster() == Some("kind-beta")
+    })
+    .await;
+    assert!(palette_closed(cx, &t));
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    assert_eq!(labels(&shown(cx, &t)), ["Production", "kind-alpha"]);
+    t.press(cx, "backspace");
+    assert!(palette_closed(cx, &t));
+
+    t.activate(cx, "kind-alpha").await;
+    let picker = ask(cx, &t, "select cluster").await;
+    assert_eq!(labels(&picker), ["kind-alpha", "Production"]);
+}
+
+#[gpui_kit::test]
+async fn swapping_cluster_picker_modes_keeps_focus_origin(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0)]).await;
+    t.press_key_of(cx, "resource_list::FocusFilter");
+    open_palette(cx, &t).await;
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    assert_eq!(shown(cx, &t).mode, "clusters");
+    if cfg!(target_os = "macos") {
+        t.press_key_of(cx, "palette::ToggleResourceSwitcher");
+    } else {
+        // Ctrl-P in the palette moves up. Use the same action as the menu.
+        t.dispatch(cx, "palette::ToggleResourceSwitcher", Value::Null)
+            .unwrap();
+    }
+    assert_eq!(shown(cx, &t).mode, "resources");
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    assert_eq!(shown(cx, &t).mode, "clusters");
+    t.press_key_of(cx, "palette::ToggleCommandPalette");
+    assert_eq!(shown(cx, &t).mode, "actions");
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    assert!(palette_closed(cx, &t));
+    assert_eq!(state(cx, &t).1, Focus::ListFilter);
+
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    t.type_text(cx, "alp");
+    t.press(cx, "escape");
+    assert!(palette_closed(cx, &t));
+    assert_eq!(state(cx, &t).1, Focus::ListFilter);
+}
+
+#[gpui_kit::test]
+async fn open_kind_selects_an_exact_alias_before_a_label_prefix(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let mut sections = crate::ui::support_tests::standard_sections();
+    let widget = sections
+        .iter_mut()
+        .flat_map(|s| &mut s.entries)
+        .find(|e| e.kind == "Widget")
+        .unwrap();
+    widget.short_names.push("sec".into());
+    widget.label = "Custom resources".into();
+    t.connect_alpha(cx, sections).await;
+    for query in ["SEC", "widgets"] {
+        ask(cx, &t, "open kind").await;
+        t.type_text(cx, query);
+        assert_eq!(selected(&shown(cx, &t)), "Custom resources");
+        t.press(cx, "enter");
+        assert!(palette_closed(cx, &t));
+        assert_eq!(
+            t.list(cx)
+                .unwrap()
+                .read_with(cx, |l, _| l.kind().to_string()),
+            "widgets.example.com"
+        );
+    }
+}
+
 // covers UP-30: an action that takes an argument asks for it in a second step, from a list:
 // Select Cluster…, Open Kind… and Sort by Column… (reachable only from the palette, #29).
 #[gpui_kit::test]
@@ -664,6 +768,7 @@ async fn the_menus_hold_the_standard_items(cx: &mut TestAppContext) {
         [
             "Show Command Palette",
             "Go to Resource",
+            "Go to Cluster",
             "Go Back",
             "Go Forward",
             "Appearance",
@@ -1447,6 +1552,7 @@ fn exactness_ranks_stored_values_then_labels_case_first() {
         value: "arn:aws:eks:eu-west-1:1:cluster/prod".into(),
         label: "cluster/prod".into(),
         detail: None,
+        aliases: Vec::new(),
     };
     let plain = Choice::plain("cluster/prod");
     let rank = |typed: &str, choice: &Choice| exactness(typed, &typed.to_lowercase(), choice);

@@ -41,7 +41,7 @@ fn press(app: &App, key: &str, pointer: &str, wanted: impl Into<Value>) -> Resul
     Ok(())
 }
 
-/// Opens the palette (`secondary-shift-p`) or the switcher (`secondary-p`) with focus in it.
+/// Opens a palette mode with its shortcut and waits for its field to take focus.
 fn open_palette(app: &App, key: &str, mode: &str) -> Result<()> {
     press(app, key, "/palette/mode", mode)?;
     app.wait_for("/focus", Equals("palette".into()))?;
@@ -325,5 +325,31 @@ fn up_31_switcher_keys_and_a_filtered_object() -> Result<()> {
 
     app.quit()?;
     assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    Ok(())
+}
+
+// covers UP-30, UP-31, #1069
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn cluster_picker_and_resource_short_names_by_key() -> Result<()> {
+    let clusters = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(clusters.kubeconfig()))?;
+    connect(&app, TwoClusters::A)?;
+
+    open_palette(&app, "secondary-k", "clusters")?;
+    app.type_text("fake-b")?;
+    app.wait_for("/palette/rows/0/label", Equals(TwoClusters::B.into()))?;
+    press(&app, "enter", "/active_cluster", TwoClusters::B)?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+    app.wait_for("/nav/status", Equals("ready".into()))?;
+
+    open_palette(&app, "secondary-p", "resources")?;
+    app.type_text("svc")?;
+    let state = app.wait_for("/palette/rows/0/label", Equals("Services".into()))?;
+    assert_eq!(state["palette"]["rows"][0]["kind"], "services");
+    press(&app, "enter", "/list/kind", "services")?;
+    app.quit()?;
+    assert!(clusters.a.writes().is_empty());
+    assert!(clusters.b.writes().is_empty());
     Ok(())
 }

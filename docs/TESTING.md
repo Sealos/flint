@@ -202,7 +202,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
       from an entry, and `enabled` is false only where the drawing says the entry is disabled.
     - Focus is `menu` while one is open, also when it is drawn inside a dock tab.
   - `state.palette`: the open command palette, or null: `{mode, query, action, step, argument, rows: [{label,
-    action, detail, shortcut, kind, cluster}], total, selected, footer, error}`. `mode` is `actions` (Cmd-Shift-P) or
+    action, detail, shortcut, kind, cluster}], total, selected, footer, error}`. `mode` is `actions` (Cmd-Shift-P),
+    `clusters` (Cmd-K, `palette::ToggleClusterSwitcher`, the `cluster` argument of `workspace::SelectCluster`), or
     `resources` (the resource switcher, Cmd-P, `palette::ToggleResourceSwitcher`), whose rows have `label` the
     namespace/name or the kind's label, `detail` the object's kind or `Kind`, `kind` the kind's id and `cluster`;
     its footer says what it searches, and `note` (null otherwise) says, in On view mode, that only watched kinds

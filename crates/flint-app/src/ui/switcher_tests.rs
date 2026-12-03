@@ -147,6 +147,36 @@ async fn lists_kinds_and_objects_and_filters_them(cx: &mut TestAppContext) {
     assert_eq!(state(cx, &t).1, Focus::Workspace);
 }
 
+// covers #1069: the switcher opens the kind advertised under a CRD short name.
+#[gpui_kit::test]
+async fn switcher_opens_a_kind_by_its_discovered_short_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let mut sections = standard_sections();
+    let widget = sections
+        .iter_mut()
+        .flat_map(|s| &mut s.entries)
+        .find(|e| e.kind == "Widget")
+        .unwrap();
+    widget.short_names.push("wd".into());
+    t.connect_alpha(cx, sections).await;
+
+    open_switcher(cx, &t).await;
+    t.type_text(cx, "WD");
+    assert_eq!(
+        shown(cx, &t).rows[0].kind.as_deref(),
+        Some("widgets.example.com")
+    );
+    t.press(cx, "enter");
+    assert!(palette(cx, &t).is_none());
+    assert_eq!(
+        t.list(cx)
+            .unwrap()
+            .read_with(cx, |l, _| l.kind().to_string()),
+        "widgets.example.com"
+    );
+}
+
 // covers UP-31: "pods web" finds the pod by its kind and name, and the arrows move the
 // selection as in the palette.
 #[gpui_kit::test]

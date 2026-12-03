@@ -755,12 +755,9 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
     let view = panel(cx, &t).unwrap();
     adopt(cx, &t, &view, 1);
 
-    t.dispatch(
-        cx,
-        "workspace::SelectCluster",
-        json!({"cluster": "kind-beta"}),
-    )
-    .unwrap();
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
     let asked = shown_dialog(cx, &t).await;
     assert_eq!(asked.title, "Switch cluster?");
     assert!(

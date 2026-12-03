@@ -10,6 +10,15 @@ The keys are layered over the registered actions: each one runs an action the co
 handler and the same checks as the menu or a click. With the keymap on, the command palette shows the extra key beside
 the action's own shortcut.
 
+## Cluster and resource pickers
+
+Cmd-K (Ctrl-K on Linux) opens Go to Cluster. Type part of a display name or full context name and press Enter to
+switch. With an empty search, recent picks come first, followed by the remaining clusters in sidebar order.
+
+Cmd-P (Ctrl-P on Linux) and the command palette's Open Kind… action accept Kubernetes plural, singular and short
+names, including short names from CRD discovery. For example, `deploy`, `svc`, `po` and `cm` select Deployments,
+Services, Pods and Config Maps. Both pickers work with the default keymap.
+
 ## Where the keys work
 
 The letters work in the window, but never in a text field (the list's filter, the log search, a settings field, the

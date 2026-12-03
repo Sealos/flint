@@ -294,7 +294,12 @@ impl Index {
                 kind,
                 object: None,
                 text: entry.label.as_str().into(),
-                alt: format!("{} {}", entry.id, entry.kind).into(),
+                alt: format!(
+                    "{} {}",
+                    entry.id,
+                    entry.aliases().collect::<Vec<_>>().join(" ")
+                )
+                .into(),
                 ascii: entry.label.is_ascii(),
                 event: false,
                 name_at: 0,
@@ -517,10 +522,22 @@ impl Search {
             });
         }
         let total = scored.len();
-        let length = |ix: u32| index.items[ix as usize].text.len();
+        let query = query.trim();
         let rank = |points: i32, ix: u32| {
-            let event = index.items[ix as usize].event;
-            (event, std::cmp::Reverse(points), length(ix), ix)
+            let item = &index.items[ix as usize];
+            // Use this priority both at the result limit and when ordering the final hits.
+            let exact_kind = item.object.is_none()
+                && item
+                    .alt
+                    .split_ascii_whitespace()
+                    .any(|name| name.eq_ignore_ascii_case(query));
+            (
+                !exact_kind,
+                item.event,
+                std::cmp::Reverse(points),
+                item.text.len(),
+                ix,
+            )
         };
         let order = |a: &(i32, u32, bool)| rank(a.0, a.1);
         if scored.len() > RESULTS {
@@ -568,6 +585,8 @@ mod tests {
             id: KindId::new(group, plural),
             label: label.into(),
             kind: kind.into(),
+            singular: String::new(),
+            short_names: Vec::new(),
             api_version: "v1".into(),
             namespaced: true,
             listable: true,
@@ -694,6 +713,60 @@ mod tests {
         // The matched bytes of the text, for highlighting.
         let found = search.run(&index, "coredns");
         assert_eq!(found.hits[0].ranges, vec![12..19_usize]);
+    }
+
+    #[test]
+    fn exact_discovery_aliases_rank_kinds_first() {
+        let mut entries = vec![entry("", "podtemplates", "PodTemplate", "Pod Templates")];
+        for (group, plural, kind, label, singular, short) in [
+            ("", "pods", "Pod", "Pods", "pod", "po"),
+            ("", "services", "Service", "Services", "service", "svc"),
+            (
+                "",
+                "configmaps",
+                "ConfigMap",
+                "Config Maps",
+                "configmap",
+                "cm",
+            ),
+            (
+                "apps",
+                "deployments",
+                "Deployment",
+                "Deployments",
+                "deployment",
+                "deploy",
+            ),
+            (
+                "example.com",
+                "widgets",
+                "CustomWidget",
+                "Custom Widgets",
+                "gizmo",
+                "wgt",
+            ),
+        ] {
+            let mut resource = entry(group, plural, kind, label);
+            resource.singular = singular.into();
+            resource.short_names.push(short.into());
+            entries.push(resource);
+        }
+        let index = Index::new(
+            &entries,
+            &[snapshot(KindId::pods(), &[(Some("demo"), "svc")])],
+        );
+        let mut search = Search::default();
+        for (query, expected) in [
+            ("po", "Pods"),
+            ("SvC", "Services"),
+            ("cm", "Config Maps"),
+            ("deploy", "Deployments"),
+            ("WGT", "Custom Widgets"),
+            ("gizmo", "Custom Widgets"),
+            ("widgets", "Custom Widgets"),
+        ] {
+            assert_eq!(texts(&index, &mut search, query)[0], expected, "{query}");
+        }
     }
 
     // covers UP-31: the name decides before the namespace and the kind: the Deployment named
