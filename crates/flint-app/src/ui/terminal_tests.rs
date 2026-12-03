@@ -914,6 +914,21 @@ async fn a_late_paste_question_is_dropped_once_focus_left(cx: &mut TestAppContex
     assert_eq!(shell.sent(cx), b"");
 }
 
+/// Commits `text` through the platform text input, as an input method or dictation does (the
+/// test window's `input` turns line breaks into Return key presses instead).
+fn commit(cx: &mut TestAppContext, shell: &Shell, text: &str) {
+    let weak = shell.view.downgrade();
+    cx.update_window(shell.window, |_, window, cx| {
+        let mut input = TerminalInput {
+            view: weak,
+            bounds: Bounds::default(),
+        };
+        input.replace_text_in_range(None, text, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
 // covers UP-41: text the input method commits with a line break in it (dictation, a text
 // replacement) would run like a pasted line, so it asks first the same way: the same preview,
 // Enter cancels, and only Paste sends it. Text without one is typed at once.
@@ -923,7 +938,7 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
     shell.input(cx, "ls");
     assert_eq!(shell.sent(cx), b"ls");
 
-    shell.input(cx, "rm -rf /data\n");
+    commit(cx, &shell, "rm -rf /data\n");
     assert_eq!(shell.sent(cx), b"", "nothing before the answer");
     cx.wait_for(shell.window, WAIT, |window, cx| {
         window.has_active_dialog(cx)
@@ -955,7 +970,7 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
         view.read(cx).focus.is_focused(window)
     })
     .await;
-    shell.input(cx, "rm -rf /data\n");
+    commit(cx, &shell, "rm -rf /data\n");
     cx.wait_for(shell.window, WAIT, |window, cx| {
         window.has_active_dialog(cx)
     })
