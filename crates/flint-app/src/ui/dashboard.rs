@@ -174,6 +174,7 @@ pub const CATEGORY_NAMES: [&str; ProblemCategory::ALL.len()] = [
     category_name(ProblemCategory::ALL[6]),
     category_name(ProblemCategory::ALL[7]),
     category_name(ProblemCategory::ALL[8]),
+    category_name(ProblemCategory::ALL[9]),
 ];
 
 const fn category_name(category: ProblemCategory) -> &'static str {
@@ -187,6 +188,7 @@ const fn category_name(category: ProblemCategory) -> &'static str {
         ProblemCategory::Hpas => "hpas",
         ProblemCategory::Keda => "keda",
         ProblemCategory::Karpenter => "karpenter",
+        ProblemCategory::ExternalSecrets => "external-secrets",
     }
 }
 
@@ -393,7 +395,7 @@ impl DashboardModel {
                 &snapshot.problems,
                 &snapshot.settling,
                 readable,
-                !snapshot.unchecked.is_empty(),
+                !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,
             ),
             warnings: warnings(input, &scope),
@@ -468,6 +470,10 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
         WatchedKind::ScaledObjects => "ScaledObjects",
         WatchedKind::NodePools => "NodePools",
         WatchedKind::NodeClaims => "NodeClaims",
+        WatchedKind::ExternalSecrets => "ExternalSecrets",
+        WatchedKind::ClusterExternalSecrets => "ClusterExternalSecrets",
+        WatchedKind::SecretStores => "SecretStores",
+        WatchedKind::ClusterSecretStores => "ClusterSecretStores",
     }
 }
 
@@ -501,6 +507,7 @@ const fn category_label(category: ProblemCategory) -> &'static str {
         ProblemCategory::Hpas => "HPA problems",
         ProblemCategory::Keda => "KEDA problems",
         ProblemCategory::Karpenter => "Karpenter problems",
+        ProblemCategory::ExternalSecrets => "External Secrets problems",
     }
 }
 
@@ -934,9 +941,13 @@ impl DashboardView {
             })
     }
 
-    /// The objects behind `category`'s tile, as last read, when one list shows them all.
+    /// The objects behind `category`'s tile, as last read.
     pub fn problem_list(&self, category: ProblemCategory) -> Option<&ProblemList> {
-        match self.lists.get(&category)?.as_slice() {
+        let lists = self.lists.get(&category)?;
+        if category == ProblemCategory::ExternalSecrets {
+            return feed::preferred_external_secrets_list(lists);
+        }
+        match lists.as_slice() {
             [list] => Some(list),
             _ => None,
         }

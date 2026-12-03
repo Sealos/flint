@@ -695,9 +695,9 @@ async fn a_kept_connection_discovers_on_the_token_it_holds() {
     assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
 }
 
-// covers #210
+// covers UP-141
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_that_is_due_is_not_refreshed_for_discovery() {
+async fn up_141_a_due_token_is_not_refreshed_for_kept_discovery() {
     let f = fixture(EXPIRED, Settings::default()).await;
     f.turn_on().await;
     f.until_feed().await;
