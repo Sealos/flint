@@ -1,7 +1,9 @@
 # Each cluster opens on a dashboard, with hours of in-memory trends
 
 **Amended by [ADR-0023](./0023-external-secrets-view.md).** The problem list adds failing External Secrets resources,
-grouped by broken store.
+grouped by broken store or failing ClusterExternalSecret. External Secrets has one count across all four kinds.
+It is hidden at zero and shows 'cannot be checked' when coverage is incomplete. The count opens affected stores
+first, then failing ClusterExternalSecrets, then ExternalSecrets.
 
 After connecting, Flint used to show "Pick a kind". Users want to know straight away whether anything is wrong and
 how full the cluster is. Each cluster therefore opens on a **dashboard**, also reachable from an **Overview** entry at

@@ -144,7 +144,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's fifteen kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -546,9 +546,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
-  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
-  list filtered to exactly those objects. Counts update live.
+  and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
+  present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -744,8 +743,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
-  NodePools or NodeClaims (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
+  NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -754,8 +753,9 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I choose Keep Watching Cluster… in a cluster's row menu and switch to another cluster.
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
-  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits. One sign-in that may open a browser runs at a time, ahead of background sign-ins
+  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent given for the saved
+  choice is saved with it: after a restart the sign-in runs with no click while the definition, the program's path
+  and its SHA-256 are unchanged, and any change asks again (#1016). One sign-in that may open a browser runs at a time, ahead of background sign-ins
   still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
   cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
@@ -878,6 +878,13 @@ Deferred until cluster sets are scheduled (#199).
   one cluster.
 - **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
   cluster set.
+- A refresh sets the operator's `force-sync` annotation to the current Unix time, as its documentation does, and
+  nothing else. Each is dry-run by the server at review and bound to the connection the screen read the rows on: a
+  context that changed since refuses it before any request.
+- A store's refresh lists every target in one confirmation, with why any will not be refreshed, and names the
+  context, server and store. It runs one target at a time and says what became of each. A target that fails does not
+  stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
+  retried.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret
@@ -1039,6 +1046,27 @@ Deferred until cluster sets are scheduled (#199).
   `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
+### UP-141 See broken External Secrets stores and failing secrets
+
+- **When** a watched cluster has an External Secrets sync failure, a store that is not ready, a ClusterExternalSecret
+  with failed namespaces, a missing target Secret, or a stale periodic sync.
+- **Then** the cluster and set dashboards show one **External Secrets problems** count, hidden at zero. Clicking it
+  opens the relevant problem rows in a group-qualified list, prioritizing stores, then ClusterExternalSecrets, then
+  ExternalSecrets. Each of the four resource lists has its own badge and supports the Problems toggle.
+- Each broken store and failing ClusterExternalSecret has one problem and one alert with the number of failing
+  ExternalSecrets grouped under it. Those ExternalSecrets still appear in their own list. Namespaced and cluster
+  stores stay distinct. Changes to the affected count update the open alert silently. Recovery clears the alert
+  according to the usual cooldown.
+- Flint checks discovery before watching any kind and checks again after ten minutes if it is absent. A kind the
+  cluster serves but Flint cannot read leaves the count unknown. An unreadable target is unchecked. Target checks
+  request only the metadata of the named Secret.
+- Left out on purpose: a target the operator deleted on purpose or which has not passed the one-minute grace after
+  sync. Created-once, on-change and windowed resources do not count as stale. Alerts omit condition messages and
+  Secret values.
+- Tests: unit (health and grouping, alert lifecycle, target-check budget and discovery), UI
+  (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`, `alert_center_tests.rs`), and
+  fake API (`dashboard_counts.rs`, `telemetry.rs`).
+
 ### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.
 - **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
@@ -1052,7 +1080,7 @@ Deferred until cluster sets are scheduled (#199).
   cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
   the kubeconfig files at once.
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
-  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  naming the command. Only a click on it gives consent, saved with the entry once given: it is bound, like the toggle's, to the
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
   entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
   (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without

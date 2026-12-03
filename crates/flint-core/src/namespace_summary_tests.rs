@@ -78,6 +78,7 @@ fn problem(kind: ProblemKind, namespace: &str, name: &str) -> Problem {
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     }

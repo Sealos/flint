@@ -96,8 +96,10 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Current)),
         problems: problems.into(),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
+        grouped_external_secrets: Arc::default(),
         counts,
         metrics: MetricsCheck::Waiting,
         capacity: None,
@@ -1226,4 +1228,77 @@ async fn a_node_pool_that_cannot_launch_nodes_raises_an_alert(cx: &mut TestAppCo
             .any(|r| &*r.notification.cluster == "b" && r.notification.body.contains("gpu-pool"))
     });
     assert!(server.writes().is_empty(), "{:?}", server.writes());
+}
+
+// covers UP-141
+#[gpui_kit::test]
+async fn up_141_a_kept_external_secrets_store_raises_one_alert_with_its_affected_count(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::external_secrets::EsKind;
+    use flint_e2e::fake_api::fixtures::{
+        FIXTURES_DIR, copy_with_external_secrets, external_secrets_gvr, external_secrets_object,
+    };
+    use serde_json::json;
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_external_secrets(std::path::Path::new(FIXTURES_DIR), fixtures.path(), "v1").unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    let external = external_secrets_gvr("v1", EsKind::ExternalSecret);
+    let stores = external_secrets_gvr("v1", EsKind::SecretStore);
+    let failure = json!({"conditions": [{
+        "type": "Ready", "status": "False", "reason": "InvalidProviderConfig",
+        "message": "sensitive provider detail",
+    }]});
+    for name in ["backend", "frontend"] {
+        let mut object =
+            external_secrets_object("v1", EsKind::ExternalSecret, name, failure.clone());
+        object["spec"]["secretStoreRef"]["name"] = json!("vault");
+        server.set_object(&external, object);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&server, "b", Some("demo"))]).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\nserver = \"{}\"\n",
+            server.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    }).await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, sender, cx)));
+    pass_until(cx, &center, "b is checked", |center| {
+        center.tracker.checked.contains("b")
+    });
+
+    server.set_object(
+        &stores,
+        external_secrets_object("v1", EsKind::SecretStore, "vault", failure),
+    );
+    server.send_watch(&stores, WatchStep::Expired);
+    pass_until(cx, &center, "a grouped alert", |center| {
+        center
+            .tracker
+            .recent()
+            .any(|r| r.notification.body.contains("demo/vault"))
+    });
+    let alerts = center.read_with(cx, |center, _| {
+        center
+            .tracker
+            .recent()
+            .filter(|r| &*r.notification.cluster == "b")
+            .map(|r| r.notification.body.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("2 affected"), "{alerts:?}");
+    assert!(!alerts[0].contains("sensitive provider detail"));
+    assert!(server.writes().is_empty());
 }
