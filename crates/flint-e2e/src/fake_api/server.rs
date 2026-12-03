@@ -983,7 +983,7 @@ async fn handle(
             lock(&inner.requests).push(record);
             return Err(io::Error::other("fault: connection dropped"));
         }
-        Some(Effect::EndlessError) => forwards::endless_error(),
+        Some(Effect::EndlessError(status)) => forwards::endless_error(status),
         Some(Effect::Body(text)) => full(200, "application/json", text),
         Some(Effect::RefuseUpgrade) => execs::refused_upgrade(),
         Some(Effect::Forbidden) => error(&ApiError::new(

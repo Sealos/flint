@@ -719,7 +719,7 @@ fn each_control_has_a_row_to_scroll_to() {
             .map(|stop| content_row(stop, kubeconfigs).expect("in the content"))
             .collect();
         assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
-        assert_eq!(rows.last(), Some(&(kubeconfigs.max(1) + 3)));
+        assert_eq!(rows.last(), Some(&(kubeconfigs.max(1) + 2)));
     }
     assert_eq!(content_row(Stop::Text(TextField::LogTotalMib), 0), Some(2));
     assert_eq!(content_row(Stop::Save, 0), None);

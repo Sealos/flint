@@ -483,12 +483,16 @@ async fn a_release_in_both_drivers_is_read_from_its_secrets() {
 }
 
 // An error answer is said by its status alone and never read: one whose body never ends does
-// not hold the read.
+// not hold the read. A 500, which the read client does not retry, so the one answer is seen.
 #[tokio::test]
 async fn an_endless_error_answer_is_not_read() {
     let server = FakeApiServer::start().await.unwrap();
     seed(&server);
-    server.inject(Fault::endless_error().on(&secrets()).verb(Verb::Get));
+    server.inject(
+        Fault::endless_error_status(500)
+            .on(&secrets())
+            .verb(Verb::Get),
+    );
     let core = started(&server).await;
     let refused = tokio::time::timeout(
         Duration::from_secs(10),
@@ -496,7 +500,7 @@ async fn an_endless_error_answer_is_not_read() {
     )
     .await
     .expect("the error ends the read");
-    assert_eq!(refused, Err(HelmError::Failed(503)));
+    assert_eq!(refused, Err(HelmError::Failed(500)));
 }
 
 // A server that answers a metadata-only list with whole objects, Secrets' data included, is
