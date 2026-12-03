@@ -583,7 +583,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full
-- **Status:** planned (#195, After 1.0), not built yet.
+- **Status:** built (#195).
 - **When** I open Namespaces.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
@@ -592,7 +592,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
   remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
-  metrics, #129).
+  metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 
 M4 used every number in the 6x block, so its later paths continue at UP-120.
 
