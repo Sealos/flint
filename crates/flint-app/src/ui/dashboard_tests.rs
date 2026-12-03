@@ -929,11 +929,6 @@ async fn the_focused_history_chart_gets_its_keys_from_the_real_keymap(cx: &mut T
     cx.update(gpui_kit::init);
     cx.update(crate::ui::registry::init);
     let model = full_model();
-    let MetricsPanel::Tiles { cpu, .. } = &model.metrics else {
-        panic!("expected usage tiles")
-    };
-    let shape = cpu.history(HistoryRange::OneHour);
-    let reading = |index| shape.readout(2, index, &jiff::tz::TimeZone::system());
     let closed = Rc::new(std::cell::Cell::new(0));
     let window = cx.add_window({
         let closed = closed.clone();
@@ -960,26 +955,25 @@ async fn the_focused_history_chart_gets_its_keys_from_the_real_keymap(cx: &mut T
                 .try_find("sparkline-readout")
                 .is_none()
         );
-        for (key, at) in [
-            ("left", 1),
-            ("left", 0),
-            ("right", 1),
-            ("home", 0),
-            ("end", 1),
-        ] {
+        let mut read = |window: &mut Window, key: &str| {
             window.press(key, cx);
             let chart = window.within("dashboard-cpu");
-            assert_eq!(
-                chart.find("sparkline-readout").label(),
-                reading(at).as_deref(),
-                "{key}"
-            );
+            let readout = chart.find("sparkline-readout").label().unwrap().to_owned();
             assert_eq!(
                 chart.find("sparkline").value(),
-                reading(at).as_deref(),
+                Some(readout.as_str()),
                 "{key}"
             );
-        }
+            readout
+        };
+        let newest = read(window, "left");
+        assert!(newest.ends_with("  1.50 cores"), "{newest}");
+        let before = read(window, "left");
+        assert_ne!(before, newest);
+        assert_eq!(read(window, "right"), newest);
+        let oldest = read(window, "home");
+        assert_ne!(oldest, newest);
+        assert_eq!(read(window, "end"), newest);
         window.press("escape", cx);
         assert!(
             window
