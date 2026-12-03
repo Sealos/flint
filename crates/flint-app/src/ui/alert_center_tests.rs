@@ -250,6 +250,48 @@ fn acknowledging_one_problem_still_notifies_for_another_object() {
 }
 
 #[test]
+fn a_snoozed_alert_returns_to_the_count_after_one_hour() {
+    let mut tracker = tracker();
+    let tag = raised(&mut tracker, &connected(PROD), "n1").tag;
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    assert!(!tracker.snooze("unknown", at(600)));
+    assert!(tracker.snooze(&tag, at(600)));
+    assert!(!tracker.snooze(&tag, at(601)));
+    assert!(!tracker.find(&tag).unwrap().acknowledged);
+    assert!(!tracker.expire_snoozes(at(4199)));
+    assert_eq!(tracker.unacknowledged_count(), 0);
+    assert!(tracker.expire_snoozes(at(4200)));
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    assert!(!tracker.expire_snoozes(at(4201)));
+}
+
+#[test]
+fn snoozing_one_incident_still_notifies_for_another() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    assert!(tracker.snooze(&first.tag, at(600)));
+    let sent = feed(
+        &mut tracker,
+        &prod,
+        vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")],
+        at(615),
+    );
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("n2"));
+    let new = tracker.find(&sent[0].tag).unwrap();
+    assert!(new.snoozed_until.is_none());
+    assert!(!new.acknowledged);
+    assert_eq!(tracker.unacknowledged_count(), 1);
+
+    assert!(tracker.acknowledge(&first.tag));
+    assert!(!tracker.snooze(&first.tag, at(616)));
+    assert!(!tracker.expire_snoozes(at(4200)));
+    assert!(tracker.find(&first.tag).unwrap().acknowledged);
+    assert_eq!(tracker.unacknowledged_count(), 1);
+}
+
+#[test]
 fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     let prod = connected(PROD);
     let mut tracker = tracker();
@@ -630,6 +672,159 @@ impl NotificationSender for CountingSender {
         self.sent.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct RecordingSender(std::sync::Mutex<Vec<Notification>>);
+
+impl NotificationSender for RecordingSender {
+    fn prepare(&self) -> Result<(), DeliveryError> {
+        Ok(())
+    }
+
+    fn send(&self, notification: &Notification) -> Result<(), DeliveryError> {
+        self.0.lock().unwrap().push(notification.clone());
+        Ok(())
+    }
+}
+
+#[gpui_kit::test]
+async fn sending_a_test_while_alerts_are_off_only_updates_the_test_status(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let sender = Arc::new(RecordingSender::default());
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, sender.clone(), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    let before = center.read_with(cx, |center, _| center.view_state());
+    assert!(!before.enabled);
+    center.update(cx, |center, cx| {
+        center.send_test_notification(cx);
+        center.send_test_notification(cx);
+    });
+    cx.run_until_parked();
+    center.read_with(cx, |center, cx| {
+        assert_eq!(
+            super::test_status(cx),
+            Some(format!("Test notification: {}", super::ACCEPTED_TEXT))
+        );
+        assert!(center.tracker.recent.is_empty());
+        assert_eq!(center.view_state().delivery, before.delivery);
+    });
+    let sent = sender.0.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].title, "Flint test notification");
+    assert_eq!(sent[0].tag, super::TEST_TAG);
+}
+
+/// Refuses every send and counts the permission requests it is asked for.
+#[derive(Default)]
+struct RefusingSender {
+    prepared: AtomicUsize,
+}
+
+impl NotificationSender for RefusingSender {
+    fn prepare(&self) -> Result<(), DeliveryError> {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn send(&self, _: &Notification) -> Result<(), DeliveryError> {
+        Err(DeliveryError::NotPermitted)
+    }
+}
+
+#[gpui_kit::test]
+async fn a_test_notification_never_asks_the_os_for_permission(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let sender = Arc::new(RefusingSender::default());
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, sender.clone(), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| center.send_test_notification(cx));
+    cx.run_until_parked();
+    center.read_with(cx, |_, cx| {
+        assert_eq!(
+            super::test_status(cx),
+            Some(format!(
+                "Test notification: {}",
+                DeliveryError::NotPermitted.message()
+            ))
+        );
+    });
+    assert_eq!(sender.prepared.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+async fn settings_shows_a_granted_permission_before_the_first_alert(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| {
+        center.permission_answered(Ok(()), cx);
+    });
+    center.read_with(cx, |_, cx| {
+        let status = super::delivery_status(cx).unwrap();
+        assert!(status.starts_with("Notifications are allowed"), "{status}");
+    });
+}
+
+#[gpui_kit::test]
+async fn turning_alerts_off_keeps_the_last_delivery_and_permission(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    // Alerts were on and delivered one; the setting now reads off.
+    center.update(cx, |center, cx| {
+        center.enabled = true;
+        center.permission = Some(Ok(()));
+        center.delivery = Some(Delivery::Accepted);
+        center.sync_enabled(cx);
+        assert!(!center.enabled);
+    });
+    center.read_with(cx, |center, cx| {
+        assert_eq!(center.delivery, Some(Delivery::Accepted));
+        assert_eq!(center.permission, Some(Ok(())));
+        assert_eq!(
+            super::delivery_status(cx),
+            Some(super::ACCEPTED_TEXT.to_owned())
+        );
+    });
+    // Work that never got an answer is dropped.
+    center.update(cx, |center, cx| {
+        center.enabled = true;
+        center.delivery = Some(Delivery::Sending);
+        center.sync_enabled(cx);
+        assert_eq!(center.delivery, None);
+    });
+}
+
+#[gpui_kit::test]
+async fn a_permission_refusal_goes_once_the_permission_is_granted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| {
+        center.permission_answered(Err(DeliveryError::NotPermitted), cx);
+        assert_eq!(
+            center.delivery,
+            Some(Delivery::Refused(DeliveryError::NotPermitted))
+        );
+        center.permission_answered(Ok(()), cx);
+        assert_eq!(center.delivery, None);
+    });
 }
 
 #[test]
@@ -1319,28 +1514,17 @@ fn turning_alerts_on_again_notifies_new_incidents_from_a_new_baseline() {
 
 #[test]
 fn a_batch_skips_a_cluster_muted_while_it_is_sent() {
-    #[derive(Default)]
-    struct Recording(std::sync::Mutex<Vec<String>>);
-    impl NotificationSender for Recording {
-        fn prepare(&self) -> Result<(), DeliveryError> {
-            Ok(())
-        }
-        fn send(&self, notification: &Notification) -> Result<(), DeliveryError> {
-            self.0.lock().unwrap().push(notification.tag.clone());
-            Ok(())
-        }
-    }
     let note = |cluster: &str, tag: &str| Notification {
         title: "t".into(),
         body: "b".into(),
         cluster: Arc::from(cluster),
         tag: tag.into(),
     };
-    let sender = Recording::default();
+    let sender = RecordingSender::default();
     let batch = [note("off", "1"), note(PROD, "2")];
     let answers = send_batch(&sender, &batch, || true, |cluster| cluster == "off");
     assert_eq!(answers.len(), 1);
-    assert_eq!(*sender.0.lock().unwrap(), ["2"]);
+    assert_eq!(*sender.0.lock().unwrap(), [batch[1].clone()]);
 }
 
 #[test]
