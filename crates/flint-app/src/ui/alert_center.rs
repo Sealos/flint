@@ -1483,7 +1483,7 @@ impl AlertCenter {
             label: context.to_owned(),
             reading: Reading::NotWatched,
             watching: false,
-            deliver: true,
+            deliver: false,
         };
         self.tracker.record(event, &input).tag
     }
