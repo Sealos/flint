@@ -4,7 +4,7 @@
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -14,11 +14,12 @@ use super::overview::{
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
     ProblemsPanel,
 };
-use super::sparkline::sparkline;
+use super::sparkline::sparkline_keyboard;
 use super::{
-    DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT, INSTALL_NEEDS_RENAME,
+    DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
     MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
-    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, WarningRow, WarningsPanel,
+    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange, WarningRow,
+    WarningsPanel, history_note, history_span,
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -215,7 +216,12 @@ fn problem_tile(
     }
 }
 
-pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement {
+pub fn metrics_section(
+    panel: &MetricsPanel,
+    range: HistoryRange,
+    focus: FocusHandle,
+    theme: &Theme,
+) -> impl IntoElement {
     let body = match panel {
         MetricsPanel::Waiting => note(
             "dashboard-metrics-waiting",
@@ -256,6 +262,26 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
             notice,
         } => v_flex()
             .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(HistoryRange::ALL.into_iter().map(|choice| {
+                        Button::new(choice.name())
+                            .accessibility_label(format!(
+                                "Show the last {} of CPU and memory history",
+                                choice.label()
+                            ))
+                            .outline()
+                            .small()
+                            .selected(range == choice)
+                            .label(choice.label())
+                            .on_click(registry::on_click_in(
+                                focus.clone(),
+                                SetHistoryRange { range: choice },
+                            ))
+                    })),
+            )
             .when_some(notice.clone(), |el, text| {
                 el.child(note("dashboard-metrics-notice", text, theme.warning))
             })
@@ -264,21 +290,34 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
                     .flex_wrap()
                     .gap_2()
                     .w_full()
-                    .child(metric_tile("dashboard-cpu", cpu, theme))
-                    .child(metric_tile("dashboard-memory", memory, theme)),
+                    .child(metric_tile("dashboard-cpu", cpu, range, theme))
+                    .child(metric_tile("dashboard-memory", memory, range, theme)),
             )
             .into_any_element(),
     };
     section("CPU and memory history", theme).child(body)
 }
 
-fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoElement {
+fn metric_tile(
+    id: &'static str,
+    tile: &MetricTile,
+    range: HistoryRange,
+    theme: &Theme,
+) -> impl IntoElement {
     let color = level_color(tile.level, theme);
     let line = if tile.level == ThresholdLevel::Healthy {
         theme.primary
     } else {
         color
     };
+    let shape = tile.history(range);
+    let span = format!("last {}", history_span(range.steps().min(tile.kept_steps)));
+    let chart_label = format!(
+        "{} history, {span}. Left and Right read each sample.",
+        tile.label
+    );
+    let collection = history_note(range.steps(), tile.kept_steps, shape.values());
+    let threshold = format!("threshold {}%", tile.threshold_percent);
     v_flex()
         .id(id)
         .aria_label(tile.description())
@@ -307,11 +346,35 @@ fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoE
                 ),
         )
         .child(
+            h_flex()
+                .justify_between()
+                .gap_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .id("history-window")
+                        .aria_label(span.clone())
+                        .child(span)
+                        .test_support(),
+                )
+                .child(
+                    div()
+                        .id("history-threshold")
+                        .aria_label(threshold.clone())
+                        .child(threshold)
+                        .test_support(),
+                ),
+        )
+        .child(
             div()
                 .h(px(SPARKLINE_HEIGHT))
                 .w_full()
-                .child(sparkline(tile.shape.clone(), line)),
+                .child(sparkline_keyboard(shape, line, chart_label)),
         )
+        .when_some(collection, |el, text| {
+            el.child(note("history-note", text, theme.muted_foreground))
+        })
         .test_support()
 }
 

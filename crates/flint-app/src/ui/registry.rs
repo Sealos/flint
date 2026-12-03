@@ -2587,6 +2587,11 @@ const PROBLEM_CATEGORY: &[Arg] = &[arg(
     "which problem tile",
     ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
 )];
+const HISTORY_RANGE: &[Arg] = &[arg(
+    "range",
+    "the time window for CPU and memory history",
+    ArgKind::Choice(&super::dashboard::HISTORY_RANGES),
+)];
 const SHORT_WORKLOAD_KIND: &[Arg] = &[arg(
     "kind",
     "which kind of short workload",
@@ -3465,6 +3470,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Short Workloads…",
             "Open one kind of the workloads the cluster overview counts as short.",
             SHORT_WORKLOAD_KIND,
+        )
+        .of(C::View, S::Dashboard)
+        .hidden(),
+        Spec::with_args::<super::dashboard::SetHistoryRange>(
+            "Set History Range…",
+            "Choose the time window for CPU and memory on the cluster overview.",
+            HISTORY_RANGE,
         )
         .of(C::View, S::Dashboard)
         .hidden(),

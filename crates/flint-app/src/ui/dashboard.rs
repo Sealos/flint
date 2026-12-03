@@ -17,7 +17,7 @@ use flint_core::dashboard::{
 };
 use flint_core::display::is_invisible;
 use flint_core::metrics::{MetricsError, POLL_INTERVAL};
-use flint_core::metrics_trend::{TrendResource, TrendScope, TrendStore};
+use flint_core::metrics_trend::{STEPS_PER_HOUR, TrendResource, TrendScope, TrendStore};
 use flint_core::rollout::{COMPLETE_WINDOW, Rollout, RolloutState};
 use flint_core::telemetry::{
     Availability, CheckFailure, FailureCause, KindCheck, MetricsCheck, TelemetrySnapshot,
@@ -196,6 +196,81 @@ impl<'de> Deserialize<'de> for OpenShortWorkloads {
             .find(|kind| *kind == args.kind)
             .map(|kind| Self { kind })
             .ok_or_else(|| de::Error::custom(format!("unknown kind {:?}", args.kind)))
+    }
+}
+
+/// The window the dashboard draws from the cluster's retained samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryRange {
+    FifteenMinutes,
+    #[default]
+    OneHour,
+    SixHours,
+    OneDay,
+}
+
+impl HistoryRange {
+    const ALL: [Self; 4] = [
+        Self::FifteenMinutes,
+        Self::OneHour,
+        Self::SixHours,
+        Self::OneDay,
+    ];
+
+    fn steps(self) -> usize {
+        match self {
+            Self::FifteenMinutes => STEPS_PER_HOUR / 4,
+            Self::OneHour => STEPS_PER_HOUR,
+            Self::SixHours => 6 * STEPS_PER_HOUR,
+            Self::OneDay => 24 * STEPS_PER_HOUR,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FifteenMinutes => "15 min",
+            Self::OneHour => "1 h",
+            Self::SixHours => "6 h",
+            Self::OneDay => "24 h",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::FifteenMinutes => "15m",
+            Self::OneHour => "1h",
+            Self::SixHours => "6h",
+            Self::OneDay => "24h",
+        }
+    }
+}
+
+pub const HISTORY_RANGES: [&str; 4] = [
+    HistoryRange::FifteenMinutes.name(),
+    HistoryRange::OneHour.name(),
+    HistoryRange::SixHours.name(),
+    HistoryRange::OneDay.name(),
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Action)]
+#[action(namespace = dashboard, no_json)]
+pub struct SetHistoryRange {
+    pub range: HistoryRange,
+}
+
+impl<'de> Deserialize<'de> for SetHistoryRange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            range: String,
+        }
+        let args = Args::deserialize(deserializer)?;
+        HistoryRange::ALL
+            .into_iter()
+            .find(|range| range.name() == args.range)
+            .map(|range| Self { range })
+            .ok_or_else(|| de::Error::custom(format!("unknown history range {:?}", args.range)))
     }
 }
 
@@ -384,6 +459,10 @@ pub struct MetricTile {
     pub value: Option<String>,
     /// The current sample against this cluster's allocatable and threshold.
     pub level: ThresholdLevel,
+    pub kept_steps: usize,
+    /// The configured percentage and its value in the units of the series, when known.
+    pub threshold_percent: u32,
+    pub threshold: Option<u64>,
     pub shape: Arc<SparklineShape>,
 }
 
@@ -393,8 +472,8 @@ impl MetricTile {
         self.value.as_deref().unwrap_or(NO_VALUE)
     }
 
-    /// The tile in one line, for accessibility and tests.
-    pub fn description(&self) -> String {
+    /// The current reading, also used on compact cluster cards.
+    fn current_description(&self) -> String {
         let warning = if self.level == ThresholdLevel::Warning {
             " (over its threshold)"
         } else {
@@ -402,6 +481,64 @@ impl MetricTile {
         };
         format!("{}: {}{warning}", self.label, self.shown_value())
     }
+
+    pub fn description(&self) -> String {
+        format!(
+            "{}, threshold {}%",
+            self.current_description(),
+            self.threshold_percent
+        )
+    }
+
+    fn history(&self, range: HistoryRange) -> SparklineShape {
+        self.shape
+            .tail(range.steps().min(self.kept_steps))
+            .with_threshold(self.threshold)
+    }
+}
+
+/// Duration covered by a number of poll slots. Keep sub-minute collections readable.
+fn history_span(steps: usize) -> String {
+    if steps == 0 {
+        return "0 min".into();
+    }
+    if steps.is_multiple_of(STEPS_PER_HOUR) {
+        return format!("{} h", steps / STEPS_PER_HOUR);
+    }
+    let seconds = steps as u64 * POLL_INTERVAL.as_secs();
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else {
+        format!("{} min", seconds / 60)
+    }
+}
+
+/// Explain a retention cap first, otherwise report the span since the first collected sample.
+/// Missed polls inside that span remain visible as gaps.
+fn history_note(range_steps: usize, kept_steps: usize, values: &[Option<u64>]) -> Option<String> {
+    if range_steps > kept_steps {
+        let verb = if kept_steps == STEPS_PER_HOUR {
+            "is"
+        } else {
+            "are"
+        };
+        return Some(format!(
+            "Only the last {} {verb} kept for this cluster.",
+            history_span(kept_steps)
+        ));
+    }
+    let values = &values[values.len().saturating_sub(range_steps)..];
+    let collected = values
+        .iter()
+        .position(Option::is_some)
+        .map_or(0, |first| values.len() - first);
+    (collected < range_steps).then(|| {
+        format!(
+            "{} of {} collected so far",
+            history_span(collected),
+            history_span(range_steps)
+        )
+    })
 }
 
 /// The recent activity section: Warning events and Deployment rollouts.
@@ -910,8 +1047,15 @@ fn metric_tile(
     let value = (current && recent)
         .then(|| latest_poll_total(input, resource))
         .flatten();
+    let threshold_percent = input.thresholds.get(metric);
+    let threshold = whole
+        .filter(|&whole| whole > 0)
+        .map(|whole| (u128::from(whole) * u128::from(threshold_percent) / 100) as u64);
     MetricTile {
         label,
+        kept_steps: input.trends.window(),
+        threshold_percent,
+        threshold,
         value: value.map(format),
         level: input
             .thresholds
@@ -1244,6 +1388,7 @@ fn cleaned(text: &str) -> String {
 
 /// Draws a [`DashboardModel`].
 pub struct DashboardView {
+    range: HistoryRange,
     model: DashboardModel,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
@@ -1259,6 +1404,7 @@ impl DashboardView {
     pub fn new(model: DashboardModel, cx: &mut Context<Self>) -> Self {
         Self {
             model,
+            range: HistoryRange::default(),
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -1270,6 +1416,10 @@ impl DashboardView {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<OpenProblemList>(Self::open_list)
             .bind::<OpenShortWorkloads>(Self::open_short_workloads)
+            .bind::<SetHistoryRange>(|this, action, _, cx| {
+                this.range = action.range;
+                cx.notify();
+            })
             .bind::<FocusNextLink>(|this, _, window, cx| {
                 cycle_focus_within(&this.focus, true, window, cx);
             })
@@ -1413,7 +1563,12 @@ impl Render for DashboardView {
                 starting,
                 theme,
             ))
-            .child(tiles::metrics_section(&self.model.metrics, theme))
+            .child(tiles::metrics_section(
+                &self.model.metrics,
+                self.range,
+                self.focus.clone(),
+                theme,
+            ))
             .child(tiles::inventory_section(
                 &self.model.inventory,
                 &links,

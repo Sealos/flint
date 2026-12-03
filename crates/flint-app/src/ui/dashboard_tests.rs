@@ -498,6 +498,54 @@ fn metrics_show_the_newest_sample_and_the_hour() {
     assert!(!cpu.shape.is_empty());
 }
 
+#[test]
+fn the_selected_range_draws_only_the_newest_kept_slots() {
+    let count = STEPS_PER_HOUR;
+    let samples: Vec<_> = (0..count as u64).map(|cpu| (cpu, 100)).collect();
+    let mut store = trends(&samples);
+    store.set_window_hours(1);
+    let model = build(&checked(), &store, None, None);
+    let MetricsPanel::Tiles { cpu, .. } = model.metrics else {
+        panic!("expected usage tiles")
+    };
+    assert_eq!(cpu.kept_steps, count);
+    assert_eq!(HistoryRange::default(), HistoryRange::OneHour);
+    for range in HistoryRange::ALL {
+        let shape = cpu.history(range);
+        let drawn = range.steps().min(count);
+        assert_eq!(shape.values().len(), drawn);
+        assert_eq!(shape.values()[0], Some((count - drawn) as u64));
+        assert_eq!(shape.values()[drawn - 1], Some((count - 1) as u64));
+        let action: SetHistoryRange =
+            serde_json::from_value(serde_json::json!({"range": range.name()})).unwrap();
+        assert_eq!(action.range, range);
+    }
+    assert_eq!(cpu.shape.values().len(), count);
+}
+
+#[test]
+fn history_notes_explain_retention_or_partial_collection() {
+    let hour = STEPS_PER_HOUR;
+    assert_eq!(
+        history_note(24 * hour, 6 * hour, &[]).as_deref(),
+        Some("Only the last 6 h are kept for this cluster.")
+    );
+    let mut values = vec![None; 2 * hour];
+    assert_eq!(
+        history_note(hour, 2 * hour, &values).as_deref(),
+        Some("0 min of 1 h collected so far")
+    );
+    // An older sample outside the selected window and missed polls inside it.
+    values[0] = Some(0);
+    values[2 * hour - hour / 4] = Some(1);
+    values[2 * hour - 1] = Some(2);
+    assert_eq!(
+        history_note(hour, 2 * hour, &values).as_deref(),
+        Some("15 min of 1 h collected so far")
+    );
+    assert_eq!(history_note(hour / 4, 2 * hour, &values), None);
+}
+
 fn one_node_capacity(cpu: u64, memory: u64) -> ClusterCapacity {
     ClusterCapacity {
         nodes: Arc::from([NodeCapacity {
@@ -548,6 +596,9 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
         let mut telemetry =
             ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false)
                 .with_trends_for_tests(trends(sample.as_slice()));
+        let known_capacity = capacity
+            .as_ref()
+            .is_some_and(|c| c.allocatable().cpu.is_some_and(|v| v.nanos() > 0));
         telemetry.snapshot = Arc::new(TelemetrySnapshot {
             capacity,
             ..checked()
@@ -568,13 +619,25 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
             },
             now(),
         );
+        assert_eq!(cpu.threshold, known_capacity.then_some(1_200_000_000));
+        assert_eq!(memory.threshold, known_capacity.then_some(400));
+        assert!(cpu.description().ends_with(", threshold 60%"));
+        assert!(memory.description().ends_with(", threshold 40%"));
+        assert_eq!(
+            cpu.history(HistoryRange::OneHour)
+                .plot(1)
+                .threshold
+                .is_some(),
+            known_capacity
+        );
+        assert_eq!(cpu.shape.plot(1).threshold, None, "card sparkline");
         assert_eq!((cpu.level, memory.level), expected);
         assert_eq!(card.cpu.unwrap().level, cpu.level);
         assert_eq!(card.memory.unwrap().level, memory.level);
         for tile in [cpu, memory] {
             assert_eq!(tile.value.is_some(), sample.is_some());
             assert_eq!(
-                tile.description().ends_with(" (over its threshold)"),
+                tile.description().contains(" (over its threshold)"),
                 tile.level == Warning
             );
         }
@@ -861,12 +924,26 @@ async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, "dashboard-cpu").as_deref(),
-        Some("CPU: 1.50 cores")
+        Some("CPU: 1.50 cores, threshold 90%")
     );
     assert_eq!(
         label(cx, window, "dashboard-memory").as_deref(),
-        Some("Memory: 2.0 GiB")
+        Some("Memory: 2.0 GiB, threshold 90%")
     );
+    cx.update_window(window, |_, window, _| {
+        let cpu = window.within("dashboard-cpu");
+        assert_eq!(cpu.find("history-window").label(), Some("last 1 h"));
+        assert_eq!(cpu.find("history-threshold").label(), Some("threshold 90%"));
+        assert_eq!(
+            cpu.find("history-note").label(),
+            Some("30 s of 1 h collected so far")
+        );
+        assert_eq!(
+            cpu.find("sparkline").label(),
+            Some("CPU history, last 1 h. Left and Right read each sample.")
+        );
+    })
+    .unwrap();
     let row = label(cx, window, warning_id).unwrap();
     assert!(row.contains("Pod shop/web-0"), "{row}");
     assert_eq!(label(cx, window, "dashboard-status"), None);
@@ -932,7 +1009,7 @@ async fn draws_the_unavailable_state(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, "dashboard-cpu").as_deref(),
-        Some("CPU: —")
+        Some("CPU: —, threshold 90%")
     );
 }
 

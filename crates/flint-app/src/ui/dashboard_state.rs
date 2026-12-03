@@ -3,12 +3,21 @@
 
 // module-tests: dashboard_tests.rs
 
+use gpui_kit::Window;
+use gpui_kit::test::TestWindowExt as _;
+
 use super::super::view_state::{DashboardState, WarningRowState, level_name};
 use super::{DashboardModel, DashboardView, MetricsPanel, WarningsPanel};
 
 impl DashboardView {
-    pub(in crate::ui) fn view_state(&self) -> DashboardState {
-        self.model.view_state()
+    pub(in crate::ui) fn view_state(&self, window: &Window) -> DashboardState {
+        let mut state = self.model.view_state();
+        state.history_notes = window
+            .find_all("history-note")
+            .iter()
+            .filter_map(|note| note.label().map(str::to_owned))
+            .collect();
+        state
     }
 }
 
@@ -35,6 +44,7 @@ impl DashboardModel {
             MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None),
         };
         DashboardState {
+            history_notes: Vec::new(),
             cpu_level,
             memory_level,
             warnings_notice: notice,

@@ -148,6 +148,8 @@ pub(super) fn level_name(level: ThresholdLevel) -> &'static str {
 /// The open dashboard of one cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DashboardState {
+    /// Retention or collection notes read from the drawn CPU and memory tiles.
+    pub history_notes: Vec<String>,
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
