@@ -15,9 +15,10 @@ use super::overview::{
 };
 use super::sparkline::sparkline;
 use super::{
-    CANNOT_BE_CHECKED, DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT, MAX_WARNING_ROWS,
-    METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList, OpenShortWorkloads,
-    ProblemList, ProblemLists, ProblemTile, WARNINGS_UNAVAILABLE, WarningRow, WarningsPanel,
+    CANNOT_BE_CHECKED, DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT,
+    INSTALL_NEEDS_RENAME, MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS,
+    OpenProblemList, OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile,
+    WARNINGS_UNAVAILABLE, WarningRow, WarningsPanel,
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -235,18 +236,25 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
             .gap_1()
             .text_sm()
             .child(div().text_color(theme.muted_foreground).child(INSTALL_HINT))
-            .child(
-                div()
+            .child(match install_command {
+                Some(command) => div()
                     .id("dashboard-install-command")
-                    .aria_label(install_command.clone())
+                    .aria_label(command.clone())
                     .p_2()
                     .rounded(theme.radius)
                     .bg(theme.muted)
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
-                    .child(install_command.clone())
-                    .test_support(),
-            )
+                    .child(command.clone())
+                    .test_support()
+                    .into_any_element(),
+                None => div()
+                    .id("dashboard-install-rename")
+                    .aria_label(INSTALL_NEEDS_RENAME)
+                    .child(INSTALL_NEEDS_RENAME)
+                    .test_support()
+                    .into_any_element(),
+            })
             .test_support()
             .into_any_element(),
         MetricsPanel::Tiles {
