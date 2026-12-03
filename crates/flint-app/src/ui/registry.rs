@@ -188,6 +188,8 @@ actions!(
         SelectNextCluster,
         /// Make the cluster selected in the sidebar the active one, and connect to it.
         ActivateSelectedCluster,
+        /// While choosing several clusters, add the selected one to the choice or take it out.
+        ToggleSelectedClusterInChoice,
         /// Move focus to the sidebar's cluster filter.
         FocusClusterFilter
     ]
@@ -2255,6 +2257,8 @@ pub const SIDEBAR: &str = "ClusterSidebar";
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
+/// The sidebar's rows without its filter, where Space types a space.
+const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input";
 const SIDEBAR_KEYS: &str = "(ClusterSidebar && !Input) || (ClusterFilter > Input)";
 /// The navigation's key context, while it has focus.
 pub const NAVIGATION: &str = "Navigation";
@@ -3276,10 +3280,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["secondary-shift-f"], Some(WORKSPACE)),
         Spec::unit::<ActivateSelectedCluster>(
             "Connect to Selected Cluster",
-            "Make the cluster selected in the sidebar the active one, and connect to it.",
+            "Make the cluster selected in the sidebar the active one, and connect to it. While choosing several clusters, it does nothing.",
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["enter"], Some(SIDEBAR_KEYS)),
+        Spec::unit::<ToggleSelectedClusterInChoice>(
+            "Toggle Selected Cluster in Choice",
+            "While choosing several clusters, add the cluster selected in the sidebar to the choice or take it out.",
+        )
+        .of(C::Cluster, S::Sidebar)
+        .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
