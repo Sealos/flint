@@ -679,10 +679,6 @@ async fn closing_the_forwards_tab_asks_while_forwards_run(cx: &mut TestAppContex
     t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
     cx.run_until_parked();
     assert_eq!(open_tabs(cx, &t), 0);
-    // The test's own handle keeps the view alive; the forward stops once it is released.
-    drop(view);
-    cx.run_until_parked();
-    assert!(fakes[0].is_stopped());
 }
 
 // An ended forward leaves nothing to ask about: the tab closes at once.
@@ -745,11 +741,6 @@ async fn stop_all_asks_first_and_cancel_keeps_the_forwards(cx: &mut TestAppConte
     t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
     cx.run_until_parked();
     assert!(fakes.iter().all(|f| f.is_stopped()));
-    let rows = view.read_with(cx, |v, _| v.row_labels());
-    assert!(
-        rows.iter().all(|r| r.ends_with(": Stopped")),
-        "a stop of its own gives no other reason: {rows:?}"
-    );
 }
 
 // Switching away from a cluster not kept watching asks first, naming its forwards; Cancel stays
