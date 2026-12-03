@@ -108,6 +108,15 @@ fn path(name: &str) -> String {
     format!("/apis/external-secrets.io/v1/namespaces/shop/externalsecrets/{name}")
 }
 
+/// Whether any request since `from` was about the `ExternalSecret` `name` itself: what a review
+/// reads and dry-runs. The core's own list and watch of every `ExternalSecret` (its problems)
+/// are not, and run whenever the context is connected.
+fn asked_about(server: &FakeApiServer, from: usize, name: &str) -> bool {
+    server.requests()[from..]
+        .iter()
+        .any(|r| r.path == path(name))
+}
+
 impl Core {
     /// The core's read binding for `CONTEXT`, as the screen takes it when it opens.
     async fn read_pin(&self) -> ReadBinding {
@@ -191,6 +200,7 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
             store: None
         }
     );
+    assert!(asked_about(&server, 0, "api"), "the review read the object");
     let reviewed = patches(&server, 0);
     assert_eq!(reviewed.len(), 1, "the review sends only its dry run");
     assert!(reviewed[0].1, "a dry run");
@@ -219,13 +229,15 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
         json!({"team": "payments", FORCE_SYNC: stamp})
     );
     assert_eq!(live(&server, "api")["spec"]["refreshInterval"], "1h");
-    assert!(
-        !server
-            .requests()
-            .iter()
-            .any(|r| r.path.contains("/secrets")),
-        "no Secret was asked for"
-    );
+    // Secrets only: the core's own watches of the operator's kinds (`secretstores` among them)
+    // run beside the refresh.
+    let secrets = Gvr::core("secrets");
+    let asked: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.is_about(&secrets))
+        .collect();
+    assert!(asked.is_empty(), "no Secret was asked for: {asked:?}");
 }
 
 // covers UP-131: a store's refresh reviews every target and lists each, one gone since the
@@ -408,9 +420,7 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
         .await;
     assert_eq!(store.unwrap_err(), WriteError::ConnectionChanged);
     assert!(
-        !a.requests()[asked..]
-            .iter()
-            .any(|r| r.path.contains("externalsecrets")),
+        !asked_about(&a, asked, "api"),
         "refused before the object was read"
     );
 
@@ -481,9 +491,7 @@ async fn up_131_a_same_server_edit_refuses_the_refresh() {
         .await;
     assert_eq!(result.unwrap_err(), WriteError::ConnectionChanged);
     assert!(
-        !server.requests()[asked..]
-            .iter()
-            .any(|r| r.path.contains("externalsecrets")),
+        !asked_about(&server, asked, "api"),
         "refused before the object was read"
     );
     assert!(server.writes().is_empty());
