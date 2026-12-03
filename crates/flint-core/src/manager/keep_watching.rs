@@ -139,6 +139,9 @@ struct LiveGrants {
     session_on: HashSet<ClusterId>,
     /// Of those, the ones without a saved entry: using the saved choice again turns them off.
     session_only: HashSet<ClusterId>,
+    /// The clusters kept watching by their saved choice alone, with no choice for the session,
+    /// as the manager last handled: a disconnect leaves their watch and sign-in running.
+    saved_only: HashSet<ClusterId>,
     /// The number given to the last choice for the session sent.
     last_session_sent: u64,
     /// The choices for the session of each cluster sent and not yet handled, by number, in the
@@ -236,20 +239,50 @@ impl KeptGrants {
     }
 
     /// Sets the clusters kept watching by a choice for the session (`on`), and of those, the
-    /// ones without a saved entry (`only`).
-    pub(crate) fn set_session_choices(&self, on: HashSet<ClusterId>, only: HashSet<ClusterId>) {
+    /// ones without a saved entry (`only`), and those kept by their saved choice alone (`saved`).
+    pub(crate) fn set_session_choices(
+        &self,
+        on: HashSet<ClusterId>,
+        only: HashSet<ClusterId>,
+        saved: HashSet<ClusterId>,
+    ) {
         let mut live = self.live();
         live.session_on = on;
         live.session_only = only;
+        live.saved_only = saved;
     }
 
-    /// The saved choice of `id` turned off, before it is queued: its sign-in ends now. Its
+    /// Whether a disconnect of `id` leaves its watch running: it is kept watching by its saved
+    /// choice alone, as the manager last handled, and no choice for the session of it is still
+    /// queued. Anything else ends its grant at once, as before.
+    pub(crate) fn kept_by_saved_choice(&self, id: &str) -> bool {
+        let live = self.live();
+        live.saved_only.contains(id) && !live.session_queued.contains_key(id)
+    }
+
+    /// Ends the accesses `id`'s consent lent outside its watch, a set member's connection and
+    /// runs such as a Helm sign-in, now: what a disconnect ends of a cluster that stays watched.
+    /// Its consent and its kept feed's access stay.
+    pub(crate) fn end_foreground(&self, id: &str) {
+        let live = self.live();
+        if let Some(access) = live.members.get(id) {
+            access.revoke();
+        }
+        live.held
+            .values()
+            .filter(|(held, _)| held == id)
+            .for_each(|(_, access)| access.revoke());
+    }
+
+    /// The saved choice of `id` turned off, before it is queued: its sign-in ends now, and a
+    /// disconnect sent after it ends its grant too. Its
     /// port-forwards end too, unless a choice for the session keeps it watching (#962): they
     /// survive as for a cluster kept watching. While a choice for the session sent before is
     /// still queued, that is decided once it is handled
     /// ([`ClusterManager::set_session_keep_watching`]), so one that turns it on keeps them.
     pub(crate) fn saved_off(&self, forwards: &super::ForwardSignals, id: &str) {
         self.revoke(id);
+        self.live().saved_only.remove(id);
         let ends = {
             let mut live = self.live();
             match live.session_queued.get(id).and_then(|queued| queued.back()) {
@@ -645,6 +678,13 @@ impl KeepWatch {
         self.grants.revoke(id);
     }
 
+    /// Whether `id` holds a consent that was ended: no plugin runs under it again.
+    pub(super) fn consent_ended(&self, id: &str) -> bool {
+        self.consents
+            .get(id)
+            .is_some_and(|consent| consent.is_void())
+    }
+
     /// Whether `id`'s board entry belongs to a feed here, or to its last values.
     pub(super) fn holds_board_entry(&self, id: &str) -> bool {
         self.stopped.contains_key(id) || self.feeds.get(id).is_some_and(|kept| kept.feed.is_some())
@@ -776,10 +816,10 @@ impl ClusterManager {
     }
 
     /// Whether `id`'s kept feed may run now and its slot needs none of its own: what starting
-    /// one from a click asks before anything starts.
+    /// one from a click asks before anything starts. A disconnect holds the slot alone: a
+    /// cluster still kept watching after it is watched in the background.
     pub(super) fn kept_feed_room(&self, id: &str) -> bool {
         !self.keep.grants.quitting()
-            && !self.disconnects.holds(id)
             && !self.member_serves_keep(id)
             && self.active.as_deref() != Some(id)
             && !self.wants_telemetry(id)
@@ -798,12 +838,9 @@ impl ClusterManager {
                 || (self.active.as_deref() != Some(id) && !self.wants_telemetry(id)))
     }
 
-    /// Whether a kept feed may run for `id` at all.
+    /// Whether a kept feed may run for `id` at all, disconnected or not.
     fn kept_feed_allowed(&self, id: &str) -> bool {
-        !self.keep.grants.quitting()
-            && !self.disconnects.holds(id)
-            && self.keep_watching(id)
-            && !self.member_serves_keep(id)
+        !self.keep.grants.quitting() && self.keep_watching(id) && !self.member_serves_keep(id)
     }
 
     /// Whether `id` is selected and its kept feed, live on the slot and definition it was started
@@ -1472,11 +1509,6 @@ impl ClusterManager {
         self.drop_stale_warm_lists(id);
     }
 
-    /// Keeps `id` off while unreadable settings hide its entry, as if the entry were removed.
-    pub(super) fn hold_keep_watching_off(&mut self, id: &str) {
-        self.keep.turned_off.insert(id.to_owned());
-    }
-
     /// The person selected `id`, which is acting on a stopped watch.
     pub(super) fn keep_watching_acted_on(&mut self, id: &str) {
         self.keep.stopped.remove(id);
@@ -1988,7 +2020,8 @@ impl ClusterManager {
     }
 
     /// Tells the grants which clusters a choice for the session keeps watching with a slot under
-    /// the cap, so their port-forwards survive a saved Off, and which are on for the session alone.
+    /// the cap, so their port-forwards survive a saved Off, which are on for the session alone,
+    /// and which their saved choice alone keeps watching, so a disconnect leaves those running.
     fn share_session_choices(&self) {
         let on: HashSet<ClusterId> = self
             .keep
@@ -2008,12 +2041,28 @@ impl ClusterManager {
             })
             .cloned()
             .collect();
-        self.keep.grants.set_session_choices(on, only);
+        let saved = self
+            .settings
+            .watched_clusters
+            .iter()
+            .map(|entry| &entry.context)
+            .filter(|id| self.kept_by_saved_choice(id))
+            .cloned()
+            .collect();
+        self.keep.grants.set_session_choices(on, only, saved);
     }
 
-    /// Forgets `id`'s choice for the session, as a disconnect does.
+    /// Whether `id` is kept watching by its saved choice, with no choice for the session over
+    /// it: a disconnect leaves its watch running.
+    pub(super) fn kept_by_saved_choice(&self, id: &str) -> bool {
+        !self.keep.session.contains_key(id) && self.kept_route(id).is_some()
+    }
+
+    /// Forgets `id`'s choice for the session to keep it watching, as a disconnect does. A choice
+    /// to stop watching it for the session stays: a disconnect does not start a watch.
     pub(super) fn forget_session_keep_watching(&mut self, id: &str) {
-        if self.keep.session.remove(id).is_some() {
+        if matches!(self.keep.session.get(id), Some(SessionChoice::On(_))) {
+            self.keep.session.remove(id);
             self.share_session_choices();
         }
     }
@@ -2314,7 +2363,9 @@ impl ClusterManager {
         if slot.info.server.is_none() {
             return Some(format!("\"{id}\" names no server."));
         }
-        if self.disconnects.holds(id) {
+        // One its saved choice keeps watching stays watched after a disconnect: it is turned on,
+        // and its background sign-in agreed to, as for a cluster never selected.
+        if self.disconnects.holds(id) && !self.kept_by_saved_choice(id) {
             return Some(format!(
                 "\"{id}\" is disconnected. Select it to connect first."
             ));

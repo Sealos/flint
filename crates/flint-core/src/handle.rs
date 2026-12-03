@@ -92,9 +92,12 @@ pub enum Command {
     /// the sign-in slot: nothing starts, and the cluster asks for a sign-in again. Ignored once
     /// its program has started.
     CancelSignIn(ClusterId),
-    /// Stops everything Flint runs for a cluster (watches, feeds, retries, log streams, clients)
-    /// and ends its keep-watching consent. Nothing connects it again until it is selected or a
-    /// set with it is opened. Shells are the front end's to end.
+    /// Stops everything Flint runs for a cluster in the foreground (watches, retries, log
+    /// streams, port-forwards, clients). Nothing connects its slot again until it is selected or
+    /// a set with it is opened. A cluster its saved choice alone keeps watching goes on being
+    /// watched in the background, with its saved choice and background sign-in; any other loses
+    /// its keep-watching consent and its choice for the session to keep it watching. Shells are
+    /// the front end's to end.
     DisconnectCluster(ClusterId),
     /// Trust a cluster at `server` (`Some`), or stop trusting it (`None`), in `settings.toml`
     /// (ADR-0015). `server` is the URL the user confirmed; if the context no longer points there,
@@ -2325,6 +2328,13 @@ impl CoreHandle {
     pub fn send(&self, command: Command) {
         // Ending a grant does not wait its turn behind a save the queue may be stuck on.
         let ends = match &command {
+            // A cluster that stays watched keeps its watch's grant; what else ran under its
+            // consent, and its port-forwards, end now.
+            Command::DisconnectCluster(cluster) if self.kept.kept_by_saved_choice(cluster) => {
+                self.kept.end_foreground(cluster);
+                self.forwards.end_cluster(cluster);
+                None
+            }
             Command::RevokeBackgroundSignIn(cluster)
             | Command::DisconnectCluster(cluster)
             | Command::SetSessionKeepWatching {
@@ -2862,6 +2872,53 @@ mod tests {
         let _ = save.await;
     }
 
+    // A disconnect of a cluster its saved choice alone keeps watching leaves its grant: a Helm
+    // run's sign-in held under it ends, its consent does not. Any other cluster's ends at once,
+    // and so does one with a choice for the session still queued.
+    #[tokio::test]
+    async fn a_disconnect_ends_the_grant_unless_the_saved_choice_keeps_it_watched() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        use crate::keep_watching::SessionKeepWatching;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path());
+        // The manager idle, so it can't share its own choices meanwhile.
+        let _ = core.keep_watching().await;
+        let disconnect = |saved: bool| {
+            let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+            let held = core.kept.hold_access("dev", &helm);
+            let grant = helm.grant(CredentialSource::Plugin);
+            let saved: std::collections::HashSet<_> =
+                saved.then(|| "dev".to_owned()).into_iter().collect();
+            core.kept
+                .set_session_choices(Default::default(), Default::default(), saved);
+            let revocations = core.kept.revocations("dev");
+            core.send(Command::DisconnectCluster("dev".into()));
+            drop(held);
+            assert!(!grant.allowed(), "the Helm run's sign-in ends");
+            core.kept.revocations("dev") != revocations
+        };
+        assert!(!disconnect(true), "kept by its saved choice");
+        assert!(disconnect(false), "not kept");
+
+        core.send(Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::Off { route: None },
+        });
+        let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _held = core.kept.hold_access("dev", &helm);
+        let saved = std::iter::once("dev".to_owned()).collect();
+        core.kept
+            .set_session_choices(Default::default(), Default::default(), saved);
+        let revocations = core.kept.revocations("dev");
+        core.send(Command::DisconnectCluster("dev".into()));
+        assert_eq!(
+            core.kept.revocations("dev"),
+            revocations + 1,
+            "a choice for the session still queued"
+        );
+    }
+
     // covers UP-139: every Off for keep watching for the session ends the cluster's grant before
     // the command is queued: off for the session, the saved choice off while the session keeps
     // it on, and Use saved setting while it is on for the session alone. Use saved setting over
@@ -2880,7 +2937,8 @@ mod tests {
             assert!(grant.allowed());
             let ids: std::collections::HashSet<_> =
                 session_only.then(|| "dev".to_owned()).into_iter().collect();
-            core.kept.set_session_choices(ids.clone(), ids);
+            core.kept
+                .set_session_choices(ids.clone(), ids, Default::default());
             core.send(command);
             drop(held);
             !grant.allowed()

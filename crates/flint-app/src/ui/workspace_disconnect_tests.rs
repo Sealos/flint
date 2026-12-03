@@ -1,6 +1,9 @@
-//! View tests for Disconnect: it asks only while a live shell would end, says what ends, and
-//! keeps an open set when its selected member leaves.
+//! View tests for Disconnect: it asks only while a live shell would end, says what ends and
+//! whether the cluster stays watched, and keeps an open set when its selected member leaves.
 
+use std::collections::BTreeMap;
+
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::{ConnectionState, Event};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
@@ -8,30 +11,140 @@ use gpui_kit::test::TestAppContextExt as _;
 use serde_json::json;
 
 use super::super::super::dock_model::LiveSessions;
-use super::super::super::support_tests::{WAIT, open_fake_shell_in, open_workspace};
-use super::{confirm_dialog, done_note};
+use super::super::super::support_tests::{TestWorkspace, WAIT, open_fake_shell_in, open_workspace};
+use super::{confirm_dialog, done_note, stays_watched};
 
 const DISCONNECT: &str = "workspace::DisconnectCluster";
 
 #[test]
 fn the_confirmation_says_what_ends_and_that_it_stays_disconnected() {
     let live = LiveSessions { shells: 1, logs: 2 };
-    let dialog = confirm_dialog("prod", live);
+    let dialog = confirm_dialog("prod", live, false);
     assert_eq!(dialog.title, "Disconnect prod?");
     assert!(dialog.text.contains("1 shell and 2 log streams"));
     assert!(dialog.text.contains("output stays in the dock"));
     assert!(dialog.text.contains("until you select it again"));
+    assert!(!dialog.text.contains("watched"));
     assert!(dialog.default_cancel, "Enter must not end a shell");
 }
 
 #[test]
 fn the_note_names_what_ended() {
     assert_eq!(
-        done_note("dev", LiveSessions::default()),
+        done_note("dev", LiveSessions::default(), false),
         "Disconnected dev. Select it to connect again."
     );
-    let note = done_note("dev", LiveSessions { shells: 0, logs: 1 });
+    let note = done_note("dev", LiveSessions { shells: 0, logs: 1 }, false);
     assert!(note.contains("ended 1 log stream"), "{note}");
+}
+
+// A cluster whose saved Keep Watching is on: the confirmation and the note say it stays watched
+// in the background, and how to stop that.
+#[test]
+fn a_watched_cluster_is_said_to_stay_watched() {
+    let live = LiveSessions { shells: 1, logs: 0 };
+    let dialog = confirm_dialog("prod", live, true);
+    assert!(
+        dialog.text.contains("still watched in the background"),
+        "{}",
+        dialog.text
+    );
+    assert!(dialog.text.contains("Stop Watching"), "{}", dialog.text);
+    assert!(
+        !dialog.text.contains("stays disconnected"),
+        "{}",
+        dialog.text
+    );
+    assert_eq!(
+        done_note("dev", LiveSessions::default(), true),
+        "Disconnected dev. Keep Watching stays on, so dev is still watched in the background. \
+         Choose Stop Watching to stop that. Select it to connect again."
+    );
+}
+
+fn view(saved: bool, session: Option<bool>) -> KeepWatchView {
+    KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        session,
+        saved,
+        route: None,
+        grant_route: None,
+    }
+}
+
+// Only the saved choice, with no choice for the session over it, outlasts a disconnect.
+#[test]
+fn only_the_saved_choice_stays_watched() {
+    assert!(stays_watched(Some(&view(true, None))));
+    assert!(
+        !stays_watched(Some(&view(false, Some(true)))),
+        "for the session alone"
+    );
+    assert!(
+        !stays_watched(Some(&view(true, Some(true)))),
+        "the session's choice ends"
+    );
+    assert!(!stays_watched(Some(&view(true, Some(false)))));
+    assert!(!stays_watched(Some(&view(false, None))));
+    assert!(!stays_watched(None));
+}
+
+fn watched(cx: &mut TestAppContext, t: &TestWorkspace, saved: bool, session: Option<bool>) {
+    let views: BTreeMap<String, KeepWatchView> =
+        BTreeMap::from([("kind-alpha".to_owned(), view(saved, session))]);
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(views);
+        cx.notify();
+    });
+}
+
+// Disconnecting the selected cluster whose saved Keep Watching is on says it stays watched. Once
+// it is in the background, there is nothing to disconnect; one kept for the session alone still
+// can be.
+#[gpui_kit::test]
+async fn a_watched_cluster_says_it_stays_watched(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    watched(cx, &t, true, None);
+
+    t.dispatch(cx, DISCONNECT, json!({ "cluster": "kind-alpha" }))
+        .unwrap();
+    cx.run_until_parked();
+    let note = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error.clone())
+        .expect("a note");
+    assert!(note.contains("still watched in the background"), "{note}");
+
+    t.feed(cx, Event::ActiveChanged(None));
+    t.feed(
+        cx,
+        Event::ConnectionChanged {
+            cluster: "kind-alpha".into(),
+            state: ConnectionState::Disconnected,
+        },
+    );
+    let error = t
+        .dispatch(cx, DISCONNECT, json!({ "cluster": "kind-alpha" }))
+        .unwrap_err();
+    assert!(error.to_string().contains("not connected"), "{error}");
+
+    watched(cx, &t, false, Some(true));
+    t.dispatch(cx, DISCONNECT, json!({ "cluster": "kind-alpha" }))
+        .unwrap();
+    cx.run_until_parked();
+    let note = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error.clone())
+        .expect("a note");
+    assert!(!note.contains("watched"), "{note}");
 }
 
 #[gpui_kit::test]

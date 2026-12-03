@@ -1,8 +1,10 @@
 //! Disconnect: the row menu's and the palette's way to leave a cluster. The core stops what it
-//! runs for the cluster and ends its log streams; the shells are ended here, after asking.
+//! runs for the cluster and ends its log streams; the shells are ended here, after asking. A
+//! cluster whose saved Keep Watching is on stays watched in the background, and both the
+//! confirmation and the note say so.
 
 use flint_core::ConnectionState;
-use flint_core::keep_watching::KeepWatching;
+use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
@@ -13,8 +15,28 @@ use super::Workspace;
 /// What a shell's tab says once its cluster was disconnected.
 const SHELL_ENDED: &str = "Disconnected from this cluster. Select it to connect again.";
 
-/// The confirmation for ending `live` sessions, at least one a shell, by disconnecting `name`.
-fn confirm_dialog(name: &str, live: LiveSessions) -> DialogText {
+/// Whether a disconnect leaves the cluster `view` describes watched in the background: its saved
+/// Keep Watching is on and no choice for the session is over it. A choice for the session ends
+/// with the disconnect.
+pub(super) fn stays_watched(view: Option<&KeepWatchView>) -> bool {
+    view.is_some_and(|view| view.saved && view.session.is_none())
+}
+
+/// What a disconnect leaves of `name`: watched in the background (`watched`), or nothing.
+fn what_stays(name: &str, watched: bool) -> String {
+    if watched {
+        format!(
+            "Keep Watching stays on, so {name} is still watched in the background. \
+             Choose Stop Watching to stop that."
+        )
+    } else {
+        format!("{name} stays disconnected until you select it again.")
+    }
+}
+
+/// The confirmation for ending `live` sessions, at least one a shell, by disconnecting `name`,
+/// which stays watched in the background if `watched`.
+fn confirm_dialog(name: &str, live: LiveSessions, watched: bool) -> DialogText {
     let (verb, output) = match live.total() {
         1 => ("ends", "Its"),
         _ => ("end", "Their"),
@@ -23,8 +45,9 @@ fn confirm_dialog(name: &str, live: LiveSessions) -> DialogText {
         title: format!("Disconnect {name}?"),
         text: format!(
             "{} on this cluster {verb} now. {output} output stays in the dock, and the commands \
-             do not come back. {name} stays disconnected until you select it again.",
+             do not come back. {}",
             live.described(),
+            what_stays(name, watched),
         ),
         ok: "Disconnect".into(),
         cancel: "Cancel".into(),
@@ -34,16 +57,24 @@ fn confirm_dialog(name: &str, live: LiveSessions) -> DialogText {
     }
 }
 
-/// What the workspace says once `name` is disconnected.
-fn done_note(name: &str, live: LiveSessions) -> String {
-    if live.is_empty() {
-        format!("Disconnected {name}. Select it to connect again.")
+/// What the workspace says once `name` is disconnected, which stays watched in the background if
+/// `watched`.
+fn done_note(name: &str, live: LiveSessions, watched: bool) -> String {
+    let done = if live.is_empty() {
+        format!("Disconnected {name}.")
     } else {
         format!(
-            "Disconnected {name} and ended {}. The output stays in the dock. Select it to \
-             connect again.",
+            "Disconnected {name} and ended {}. The output stays in the dock.",
             live.described()
         )
+    };
+    if watched {
+        format!(
+            "{done} {} Select it to connect again.",
+            what_stays(name, true)
+        )
+    } else {
+        format!("{done} Select it to connect again.")
     }
 }
 
@@ -57,9 +88,10 @@ impl Workspace {
         !matches!(summary.state, ConnectionState::Disconnected)
             || model.active.as_deref() == Some(cluster)
             || (self.sets.has_member(Some(cluster)) && !self.sets.member_disconnected(cluster))
-            || model
-                .keep_watching(cluster)
-                .is_some_and(|view| view.status != KeepWatching::Off)
+            // A cluster watched by its saved choice alone stays watched: nothing of it to stop.
+            || model.keep_watching(cluster).is_some_and(|view| {
+                view.status != KeepWatching::Off && !stays_watched(Some(view))
+            })
             || !self.dock.read(cx).live_sessions_on(cluster, cx).is_empty()
     }
 
@@ -96,14 +128,18 @@ impl Workspace {
             return;
         }
         let name = self.cluster_names(cx).exact(&cluster);
+        let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
         let view = cx.weak_entity();
-        confirm::open(window, cx, confirm_dialog(&name, live), move |_, cx| {
+        let dialog = confirm_dialog(&name, live, watched);
+        confirm::open(window, cx, dialog, move |_, cx| {
             let _ = view.update(cx, |ws, cx| ws.disconnect(&cluster, cx));
         });
     }
 
     fn disconnect(&mut self, cluster: &str, cx: &mut Context<Self>) {
         let name = self.cluster_names(cx).exact(cluster);
+        // Read before the core answers: what the disconnect leaves watched.
+        let watched = stays_watched(self.model.read(cx).keep_watching(cluster));
         // Counted before the shells end. Log tabs are ended by the core.
         let live = self.dock.read(cx).live_sessions_on(cluster, cx);
         self.dock
@@ -112,7 +148,7 @@ impl Workspace {
         self.sets.mark_disconnected(cluster);
         self.model
             .update(cx, |model, _| model.disconnect(cluster.to_owned()));
-        let note = done_note(&name, live);
+        let note = done_note(&name, live, watched);
         if self.sets.member_disconnected(cluster) {
             self.discard_member(cluster, note, cx);
         } else {

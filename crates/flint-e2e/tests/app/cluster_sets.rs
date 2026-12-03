@@ -996,3 +996,78 @@ fn up_128_problems_on_home_and_the_set_dashboard() -> Result<()> {
     assert_no_writes(&[&two.a, &two.b])?;
     Ok(())
 }
+
+// covers UP-123: Disconnect keeps a cluster saved as kept watching watched in the background: its
+// home card stays, and a new problem on it still shows. A cluster not kept watching is fully
+// disconnected: nothing reaches its server.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn disconnect_keeps_a_watched_cluster_watching() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_workloads(&two.a, &[], &["web"]);
+    seed_workloads(&two.b, &[], &["api"]);
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{}\"\n",
+        two.a.url()
+    );
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&settings)
+            .kept_watching(A),
+    )?;
+    app.wait_for(
+        "/main/watched",
+        Any(json!({"cluster": A, "status": "watching"})),
+    )?;
+
+    connect(&app, A)?;
+    app.dispatch("workspace::DisconnectCluster", json!({"cluster": A}))?;
+    app.wait_for("/active_cluster", Equals(Value::Null))?;
+    app.wait_for(
+        "/clusters",
+        Any(json!({"name": A, "connection": "disconnected"})),
+    )?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for(
+        "/main/watched",
+        Any(json!({"cluster": A, "status": "watching"})),
+    )?;
+    two.a.add_pod(
+        FakePod::new("demo", "late-crash", &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff"),
+    );
+    app.wait_for(
+        "/main/problems/rows",
+        Any(json!({
+            "cluster": A, "object": "Pod demo/late-crash (app)", "reason": "CrashLoopBackOff"
+        })),
+    )?;
+    let saved = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    ensure!(saved.contains(A), "the saved choice stays: {saved}");
+
+    connect(&app, B)?;
+    app.dispatch("workspace::DisconnectCluster", json!({"cluster": B}))?;
+    app.wait_for(
+        "/clusters",
+        Any(json!({"name": B, "connection": "disconnected"})),
+    )?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    let state = app.wait_for("/main/unwatched", Any(json!({"cluster": B})))?;
+    let watched = state["main"]["watched"].to_string();
+    ensure!(!watched.contains(B), "{watched}");
+    let before = two.b.requests().len();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    ensure!(
+        two.b.requests().len() == before,
+        "the disconnected cluster was reached"
+    );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
