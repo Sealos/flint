@@ -27,6 +27,7 @@ use std::time::Duration;
 use flint_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ClusterSnapshot};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
+use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
 use gpui_kit::component::Sizable as _;
@@ -257,6 +258,10 @@ pub enum Reading<'a> {
     },
     /// It should be readable and is not: its connection failed or it is paused.
     Lost,
+    /// It is kept watching and no feed of it can be read: it has been unreachable since the
+    /// launch or since it dropped. Unlike [`Reading::Lost`], its outage runs even if it was never
+    /// read.
+    KeptLost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
     /// sign-in may not run in the background.
     NotWatched,
@@ -309,6 +314,17 @@ fn feed_reading<'a>(
             coverage: *coverage,
         },
         (reading, _) => reading,
+    }
+}
+
+/// `reading`, for a cluster whose keep-watching toggle is `kept`. One watching with no feed is
+/// [`Reading::KeptLost`]. One that needs a sign-in or a confirmation is not watching, says so
+/// itself, and runs nothing until the person acts, so it is not counted as an outage.
+pub fn kept_reading<'a>(reading: Reading<'a>, kept: Option<&KeepWatchView>) -> Reading<'a> {
+    let watching = kept.is_some_and(|view| view.status == KeepWatching::Watching);
+    match reading {
+        Reading::Lost | Reading::NotWatched if watching => Reading::KeptLost,
+        reading => reading,
     }
 }
 
@@ -442,6 +458,15 @@ impl AlertTracker {
         }
     }
 
+    /// A tracker whose engine runs on `config`, so a test need not wait the default outage.
+    #[cfg(test)]
+    pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
+        Self {
+            engine: AlertEngine::new(config),
+            ..Self::new(run)
+        }
+    }
+
     /// Forgets every cluster, so turning notifications on again starts from a new baseline
     /// rather than a backlog. What was still on its way is cancelled.
     pub fn reset(&mut self) {
@@ -527,6 +552,12 @@ impl AlertTracker {
                     self.engine
                         .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
                 }
+                Reading::KeptLost => {
+                    self.unwatched_since.remove(&input.cluster);
+                    self.checked.remove(&input.cluster);
+                    self.engine
+                        .observe_expected_unavailable(&input.cluster, now)
+                }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     self.unwatched_since.remove(&input.cluster);
                     let out_of_scope = match input.reading {
@@ -547,19 +578,31 @@ impl AlertTracker {
                     } else {
                         self.checked.remove(&input.cluster);
                     }
-                    let pass = match snapshot.alert_snapshot() {
+                    match snapshot.alert_snapshot() {
                         ClusterSnapshot::Available {
                             problems,
                             unverified,
                             ..
-                        } => ClusterSnapshot::Available {
-                            problems,
-                            unchecked: &unchecked,
-                            unverified,
-                        },
-                        ClusterSnapshot::Unavailable => ClusterSnapshot::Unavailable,
-                    };
-                    self.engine.observe(&input.cluster, now, pass)
+                        } => {
+                            let pass = ClusterSnapshot::Available {
+                                problems,
+                                unchecked: &unchecked,
+                                unverified,
+                            };
+                            self.engine.observe(&input.cluster, now, pass)
+                        }
+                        // A kept-watching cluster should be readable, even before its first read.
+                        ClusterSnapshot::Unavailable
+                            if matches!(input.reading, Reading::Kept { .. }) =>
+                        {
+                            self.engine
+                                .observe_expected_unavailable(&input.cluster, now)
+                        }
+                        ClusterSnapshot::Unavailable => {
+                            self.engine
+                                .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
+                        }
+                    }
                 }
             };
             let events = match events {
@@ -909,7 +952,10 @@ impl AlertCenter {
                     origin: AlertOrigin::of(summary),
                     label,
                     reading: if on {
-                        feed_reading(summary, feed.as_ref(), slot)
+                        kept_reading(
+                            feed_reading(summary, feed.as_ref(), slot),
+                            model.keep_watching(id),
+                        )
                     } else {
                         Reading::Muted
                     },
