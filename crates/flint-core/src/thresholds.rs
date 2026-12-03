@@ -59,8 +59,6 @@ pub enum ThresholdMetric {
     CpuPercent,
     /// Memory used, as a percentage of allocatable.
     MemoryPercent,
-    /// Container restarts in the last hour.
-    RestartsLastHour,
     /// Warning events in the last hour.
     WarningEventsLastHour,
     /// Seconds a pod may stay Pending before it counts as a problem.
@@ -87,10 +85,9 @@ struct MetricSpec {
 
 impl ThresholdMetric {
     /// Every metric, in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::CpuPercent,
         Self::MemoryPercent,
-        Self::RestartsLastHour,
         Self::WarningEventsLastHour,
         Self::PendingPodSeconds,
         Self::AtLimitSeconds,
@@ -108,11 +105,6 @@ impl ThresholdMetric {
                 key: "memory_percent",
                 default: 90,
                 range: PERCENT_RANGE,
-            },
-            Self::RestartsLastHour => MetricSpec {
-                key: "restarts_last_hour",
-                default: 5,
-                range: COUNT_RANGE,
             },
             Self::WarningEventsLastHour => MetricSpec {
                 key: "warning_events_last_hour",
@@ -784,6 +776,7 @@ pub(crate) fn write_value(
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
         .ok_or(ThresholdWriteError::SectionNotATable)?;
+    drop_retired_keys(section);
     let changed = match cluster {
         None => put(section, metric.key(), value),
         Some(cluster) => write_cluster_value(section, cluster, metric.key(), value)?,
@@ -792,6 +785,26 @@ pub(crate) fn write_value(
         root.remove(SECTION_KEY);
     }
     Ok(changed)
+}
+
+/// Threshold keys no version reads any more. Loading ignores them like any unknown key; a write
+/// removes them from the section instead of carrying them along.
+const RETIRED_KEYS: [&str; 1] = ["restarts_last_hour"];
+
+fn drop_retired_keys(section: &mut toml::Table) {
+    for key in RETIRED_KEYS {
+        section.remove(key);
+    }
+    let entries = section
+        .get_mut(CLUSTERS_KEY)
+        .and_then(toml::Value::as_array_mut);
+    for entry in entries.into_iter().flatten() {
+        if let Some(entry) = entry.as_table_mut() {
+            for key in RETIRED_KEYS {
+                entry.remove(key);
+            }
+        }
+    }
 }
 
 /// Writes `key` in every entry for `cluster`, so that a repeated entry cannot bring a cleared

@@ -226,7 +226,6 @@ pub fn metric_label(metric: ThresholdMetric) -> &'static str {
     match metric {
         ThresholdMetric::CpuPercent => "CPU",
         ThresholdMetric::MemoryPercent => "Memory",
-        ThresholdMetric::RestartsLastHour => "Restarts",
         ThresholdMetric::WarningEventsLastHour => "Warning events",
         ThresholdMetric::PendingPodSeconds => "Pending pods",
         ThresholdMetric::AtLimitSeconds => "Autoscalers at limit",
@@ -240,7 +239,6 @@ fn metric_unit(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::CpuPercent | ThresholdMetric::MemoryPercent => {
             "% of limit, else request (nodes: allocatable)"
         }
-        ThresholdMetric::RestartsLastHour => "restarts in the last hour",
         ThresholdMetric::WarningEventsLastHour => "Warning events in the last hour",
         ThresholdMetric::PendingPodSeconds => "seconds Pending",
         ThresholdMetric::AtLimitSeconds => "seconds an HPA stays at its maximum",
@@ -253,7 +251,6 @@ fn metric_heading(metric: ThresholdMetric) -> &'static str {
     match metric {
         ThresholdMetric::CpuPercent => "CPU %",
         ThresholdMetric::MemoryPercent => "Memory %",
-        ThresholdMetric::RestartsLastHour => "Restarts/h",
         ThresholdMetric::WarningEventsLastHour => "Warnings/h",
         ThresholdMetric::PendingPodSeconds => "Pending s",
         ThresholdMetric::AtLimitSeconds => "At limit s",
@@ -591,8 +588,10 @@ pub fn render_global(page: &SettingsPage, shown: &Settings, theme: &Theme) -> Ve
         .any(|metric| page.draft.is_edited(&Field::threshold(None, metric)));
     let heading = group(
         "Warning thresholds",
-        "The cluster overview warns from these values, on every cluster without its own \
-         (Cluster overrides). Leave a field empty for the built-in default.",
+        "CPU, memory and Warning events colour the cluster overview; Pending pods and \
+         Autoscalers at limit decide what counts as a problem; History sets how much trend \
+         is kept. They apply to every cluster without its own (Cluster overrides). Leave a \
+         field empty for the built-in default.",
         edited,
         theme,
     )
@@ -1164,9 +1163,9 @@ mod unit_tests {
             parse_threshold(pending, "86401"),
             Err("Pending pods must be a whole number from 1 to 86400.".to_owned())
         );
-        let restarts = ThresholdMetric::RestartsLastHour;
-        assert_eq!(parse_threshold(restarts, "10000"), Ok(Some(10_000)));
-        assert!(parse_threshold(restarts, "10001").is_err());
+        let events = ThresholdMetric::WarningEventsLastHour;
+        assert_eq!(parse_threshold(events, "10000"), Ok(Some(10_000)));
+        assert!(parse_threshold(events, "10001").is_err());
     }
 
     #[test]
