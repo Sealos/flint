@@ -2088,6 +2088,20 @@ async fn close_fleet_results(cx: &mut TestAppContext, t: &TestWorkspace) {
     .await;
 }
 
+/// Waits until the fleet run's strip says something starting with `prefix`, and returns it all.
+async fn wait_for_strip(cx: &mut TestAppContext, t: &TestWorkspace, prefix: &str) -> String {
+    let prefix = prefix.to_owned();
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find("fleet-run-status")
+            .and_then(|e| e.label().map(str::to_owned))
+            .is_some_and(|said| said.starts_with(&prefix))
+    })
+    .await;
+    t.label(cx, "fleet-run-status").unwrap()
+}
+
 // covers UP-102: closing the results only hides them: the run goes on to the next member, the
 // window's strip says how it ended, and Show Fleet Run Report opens the results again.
 #[gpui_kit::test]
@@ -2118,8 +2132,16 @@ async fn closing_the_fleet_results_keeps_the_run_going(cx: &mut TestAppContext) 
     );
     t.dispatch(cx, "cluster_sets::ShowFleetRun", Value::Null)
         .unwrap();
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
-        .await;
+    // Once the hidden results' exit has ended: only the reopened ones are drawn.
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("fleet-summary").len() == 1
+    })
+    .await;
+    assert_eq!(
+        t.label(cx, "fleet-summary").as_deref(),
+        Some("Finished: 2 done.")
+    );
     close_fleet_results(cx, t).await;
     t.dispatch(cx, "cluster_sets::DismissFleetRun", Value::Null)
         .unwrap();
@@ -2154,13 +2176,13 @@ async fn a_changed_connection_stops_a_hidden_fleet_run(cx: &mut TestAppContext) 
         cx.notify();
     });
     row.hold_alpha.store(false, Ordering::SeqCst);
-    t.wait_for_label(
-        cx,
-        "fleet-run-status",
-        "Restarting web on 2 clusters: Stopped: the connection of kind-beta changed. 1 done, 1 \
-         not tried.",
-    )
-    .await;
+    // Alpha was written; its rollout was not awaited once the run stopped.
+    let said = wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    assert_eq!(
+        said,
+        "Restarting web on 2 clusters: Stopped: the connection of kind-beta changed. 1 not \
+         awaited, 1 not tried."
+    );
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
         1,
@@ -2187,12 +2209,11 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     row.hold_alpha.store(false, Ordering::SeqCst);
-    t.wait_for_label(
-        cx,
-        "fleet-run-status",
-        "Restarting web on 2 clusters: Stopped: you stopped it. 1 done, 1 not tried.",
-    )
-    .await;
+    let said = wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    assert_eq!(
+        said,
+        "Restarting web on 2 clusters: Stopped: you stopped it. 1 not awaited, 1 not tried."
+    );
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
         1,
