@@ -3769,7 +3769,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<ContinueFleetRun>(
-            "Continue Fleet Run with the Remaining Clusters",
+            "Continue Fleet Run on the Remaining Clusters",
             "Review, dry-run and confirm again the clusters an ended fleet run did not try, then \
              run on them.",
         )
