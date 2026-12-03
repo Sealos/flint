@@ -53,7 +53,7 @@ use super::super::registry::{
     ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext,
     SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText, SetDockHeight,
     SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
+    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleCommandPalette,
     ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
     ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
@@ -448,11 +448,6 @@ impl Workspace {
             .when::<SelectLast>(view_open!(list_wide))
             .when::<CloseDetail>(view_open!(list_wide))
             .when::<OpenSelectedRow>(view_open!(list_wide))
-            .when::<ShowRowMenu>(|ws, cx| {
-                ws.list
-                    .as_ref()
-                    .is_some_and(|list| list.read(cx).can_show_row_menu())
-            })
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
             .when::<ToggleOldRevisions>(|ws, cx| {

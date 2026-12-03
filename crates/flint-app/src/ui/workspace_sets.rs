@@ -370,6 +370,36 @@ impl Workspace {
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
             ws.set_dashboard().is_some()
         }
+        fn rows_open(ws: &Workspace, cx: &App) -> bool {
+            list_open(ws, cx)
+                || ws
+                    .dock
+                    .read(cx)
+                    .active_forwards()
+                    .is_some_and(|view| view.read(cx).has_rows())
+        }
+        // From inside the forwards panel its rows answer; elsewhere, the list.
+        fn rows_open_in(ws: &Workspace, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+            ws.dock
+                .read(cx)
+                .active_forwards()
+                .and_then(|view| view.read(cx).row_navigation_available_in(focus, window, cx))
+                .unwrap_or_else(|| list_open(ws, cx))
+        }
+        // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
+        // nor behind a row's detail in a narrow window, where its menu would not show.
+        fn list_row_menu(ws: &Workspace, cx: &App) -> bool {
+            ws.list
+                .as_ref()
+                .is_some_and(|list| list.read(cx).can_show_row_menu())
+                || ws
+                    .sets
+                    .running
+                    .as_ref()
+                    .filter(|run| run.dashboard.is_none())
+                    .filter(|_| !ws.set_detail_alone())
+                    .is_some_and(|run| run.list.read(cx).can_show_row_menu())
+        }
         fn list_covered(ws: &Workspace, _: &App) -> bool {
             ws.sets
                 .running
@@ -382,26 +412,31 @@ impl Workspace {
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
             .when::<FocusFilter>(list_open)
-            .when::<SelectPrev>(list_open)
-            .when::<SelectNext>(list_open)
-            .when::<SelectFirst>(list_open)
-            .when::<SelectLast>(list_open)
+            .when_in::<SelectPrev>(rows_open, rows_open_in)
+            .when_in::<SelectNext>(rows_open, rows_open_in)
+            .when_in::<SelectFirst>(rows_open, rows_open_in)
+            .when_in::<SelectLast>(rows_open, rows_open_in)
             .when::<CloseDetail>(list_open)
             .when::<OpenSelectedRow>(list_open)
-            // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
-            // nor behind a row's detail in a narrow window, where its menu would not show.
-            .when::<ShowRowMenu>(|ws, cx| {
-                ws.list
-                    .as_ref()
-                    .is_some_and(|list| list.read(cx).can_show_row_menu())
-                    || ws
-                        .sets
-                        .running
-                        .as_ref()
-                        .filter(|run| run.dashboard.is_none())
-                        .filter(|_| !ws.set_detail_alone())
-                        .is_some_and(|run| run.list.read(cx).can_show_row_menu())
-            })
+            // Inside the forwards panel its own selection and form determine availability.
+            // The palette checks from its previous focus, so the list's fallback stays intact.
+            .when_in::<ShowRowMenu>(
+                |ws, cx| {
+                    list_row_menu(ws, cx)
+                        || ws
+                            .dock
+                            .read(cx)
+                            .active_forwards()
+                            .is_some_and(|view| view.read(cx).can_show_row_menu())
+                },
+                |ws, focus, window, cx| {
+                    ws.dock
+                        .read(cx)
+                        .active_forwards()
+                        .and_then(|view| view.read(cx).row_menu_available_in(focus, window, cx))
+                        .unwrap_or_else(|| list_row_menu(ws, cx))
+                },
+            )
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
             .when::<OpenPickedClusters>(|ws, _| {
                 (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&ws.sets.picked.len())

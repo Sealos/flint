@@ -1362,6 +1362,13 @@ impl ActionSpec {
         guard(self.type_id, cx).is_none_or(|g| (g.enabled)(cx))
     }
 
+    fn is_enabled_in(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        guard(self.type_id, cx).is_none_or(|g| match &g.enabled_in {
+            Some(enabled) => enabled(focus, window, cx),
+            None => (g.enabled)(cx),
+        })
+    }
+
     /// Whether these arguments would do something now; `Rejected` says why not.
     pub fn validate(&self, action: &dyn Action, cx: &App) -> Result<(), ActionError> {
         match guard(self.type_id, cx) {
@@ -1381,7 +1388,11 @@ impl ActionSpec {
             Scope::App => true,
             _ => window.is_action_available(&*(self.probe)(), cx),
         };
-        handled && self.is_enabled(cx)
+        handled
+            && match window.focused(cx) {
+                Some(focus) => self.is_enabled_in(&focus, window, cx),
+                None => self.is_enabled(cx),
+            }
     }
 
     /// Like [`ActionSpec::is_available`], from `focus` instead of the focused element. A
@@ -1391,7 +1402,7 @@ impl ActionSpec {
             Scope::App => true,
             _ => window.is_action_available_in(&*(self.probe)(), focus),
         };
-        handled && self.is_enabled(cx)
+        handled && self.is_enabled_in(focus, window, cx)
     }
 
     /// The live key binding to show next to the action ("⌘F", [`keystroke_hint`]), if any: of
@@ -1722,7 +1733,10 @@ pub fn check_in(
         return Err(ActionError::NotAvailable(action.name().to_owned()));
     }
     match spec {
-        Some(spec) => spec.validate(action, cx),
+        Some(spec) if !spec.is_enabled_in(focus, window, cx) => {
+            Err(ActionError::NotAvailable(spec.name.to_owned()))
+        }
+        Some(spec) => guard(spec.type_id, cx).map_or(Ok(()), |g| (g.validate)(action, cx)),
         None => Ok(()),
     }
 }
@@ -1918,12 +1932,15 @@ fn push(
 
 /// A type-erased `enabled` check.
 type Enabled = Rc<dyn Fn(&App) -> bool>;
+/// An enabled check at a particular dispatch origin, including a palette's previous focus.
+type EnabledIn = Rc<dyn Fn(&FocusHandle, &Window, &App) -> bool>;
 /// A type-erased `validate` check.
 type Validate = Rc<dyn Fn(&dyn Action, &App) -> Result<(), ActionError>>;
 
-/// A guard's two checks.
+/// A guard's availability and argument checks.
 struct Guard {
     enabled: Enabled,
+    enabled_in: Option<EnabledIn>,
     validate: Validate,
 }
 
@@ -1976,6 +1993,7 @@ impl<V: 'static> Guards<V> {
                         .upgrade()
                         .is_some_and(|v| enabled(v.read(cx), cx))
                 }),
+                enabled_in: None,
                 validate: Rc::new(move |action, cx| {
                     let Some(action) = action.as_any().downcast_ref::<A>() else {
                         return Ok(());
@@ -1993,6 +2011,25 @@ impl<V: 'static> Guards<V> {
     /// Guards action `A` with an `enabled` check only.
     pub fn when<A: Action>(self, enabled: fn(&V, &App) -> bool) -> Self {
         self.add::<A>(enabled, |_, _, _| Ok(()))
+    }
+
+    /// Like [`Self::when`], with an enabled check for dispatch from a specific focus handle.
+    pub fn when_in<A: Action>(
+        self,
+        enabled: fn(&V, &App) -> bool,
+        enabled_in: fn(&V, &FocusHandle, &Window, &App) -> bool,
+    ) -> Self {
+        let view = self.view.clone();
+        let mut guards = self.when::<A>(enabled);
+        guards
+            .guards
+            .get_mut(&TypeId::of::<A>())
+            .unwrap()
+            .enabled_in = Some(Rc::new(move |focus, window, cx| {
+            view.upgrade()
+                .is_some_and(|v| enabled_in(v.read(cx), focus, window, cx))
+        }));
+        guards
     }
 }
 
@@ -2146,6 +2183,10 @@ const PLAIN: &str = "Workspace && !Input";
 const DASHBOARD_PLAIN: &str = "Dashboard && !Input";
 /// The same, for the list: deeper than the workspace, so it wins there.
 const LIST_ALONE: &str = "ResourceList && !Input";
+/// The port-forward panel's key context.
+pub const PORT_FORWARDS: &str = "PortForwards";
+/// Show Row Menu applies to both the resource list and the forwards panel.
+const ROW_MENU: &str = "(ResourceList || PortForwards) && !Input";
 /// The list's text filter.
 const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
@@ -3549,10 +3590,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::unit::<ShowRowMenu>(
             "Show Row Menu",
-            "Open the selected row's menu (Logs, Shell and the row's other actions), as a right-click does.",
+            "Open the menu for the selected resource or port forward, as a right-click does.",
         )
         .of(C::List, S::List)
-        .keys(&["shift-f10", "menu"], Some(LIST_ALONE)),
+        .keys(&["shift-f10", "menu"], Some(ROW_MENU)),
         Spec::with_args::<SelectRow>(
             "Select Object…",
             "Select an object in the open list and show its details.",

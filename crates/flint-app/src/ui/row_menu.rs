@@ -68,12 +68,8 @@ const SELECT_UP: &str = "ui::SelectUp";
 /// Builds a row's context menu (gpui-component's `context_menu` builder).
 pub type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
-/// A list whose rows have the menu: a single cluster's ([`ResourceList`]) or a cluster set's
-/// ([`CombinedResourceList`]). Each names its rows its own way (a uid, or a cluster and a uid);
-/// opening, drawing and dismissing the menu are the same for both ([`RowMenus`]).
-///
-/// [`ResourceList`]: super::list::ResourceList
-/// [`CombinedResourceList`]: super::list::combined::CombinedResourceList
+/// A view whose rows have menus. Each names its rows its own way, and shares how menus open,
+/// draw and dismiss ([`RowMenus`]).
 pub(in crate::ui) trait RowMenuHost: Sized + 'static {
     /// How the list names a row.
     type Row: Clone + 'static;
@@ -125,7 +121,6 @@ impl<R: Clone + 'static> RowMenus<R> {
     }
 
     /// The open menu's row.
-    #[cfg(test)]
     pub(in crate::ui) fn open_row(&self) -> Option<&R> {
         self.open.as_ref().map(|open| &open.row)
     }
@@ -145,6 +140,18 @@ pub(in crate::ui) fn show_row_menu<V: RowMenuHost>(
     let Some(build) = list.row_menus().build.clone() else {
         return;
     };
+    show_row_menu_with(list, row, position, build, window, cx);
+}
+
+/// Opens a row menu whose builder was chosen for this row.
+pub(in crate::ui) fn show_row_menu_with<V: RowMenuHost>(
+    list: &mut V,
+    row: V::Row,
+    position: Point<Pixels>,
+    build: RowMenu,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
     let replaced = list.row_menus_mut().open.take();
     let back_to = OpenRowMenu::focus_before(replaced, window, cx)
         .unwrap_or_else(|| list.rows_focus().clone());
@@ -156,6 +163,13 @@ pub(in crate::ui) fn show_row_menu<V: RowMenuHost>(
         list.row_menus_mut().open = Some(open);
         cx.notify();
     });
+}
+
+/// Dismisses the open menu, if any, as Escape does; focus goes back unless it moved elsewhere.
+pub(in crate::ui) fn dismiss_open_menu<V: RowMenuHost>(list: &V, cx: &mut App) {
+    if let Some(open) = &list.row_menus().open {
+        open.menu.update(cx, |_, cx| cx.emit(DismissEvent));
+    }
 }
 
 /// What pressing a row for its menu does: selects the row, then opens the menu on it.

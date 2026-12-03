@@ -833,6 +833,7 @@ impl Dock {
         if self.tab(id).is_none() {
             return;
         }
+        self.dismiss_forward_menus(cx);
         self.active = Some(id);
         self.set_visible(true, false, cx);
         self.reveal_active();
@@ -845,6 +846,15 @@ impl Dock {
         if let Some(tab) = self.active_tab() {
             let focus = tab.item(cx).tab_focus();
             window.focus(&focus, cx);
+        }
+    }
+
+    /// Closes every open forward row menu: a tab that is hidden or left is not drawn, so it
+    /// cannot notice that its menu lost focus.
+    fn dismiss_forward_menus(&self, cx: &mut App) {
+        let views: Vec<_> = self.forward_views().cloned().collect();
+        for view in views {
+            view.update(cx, |view, cx| view.dismiss_menu(cx));
         }
     }
 
@@ -901,6 +911,7 @@ impl Dock {
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lost_focus = self.visible && self.has_focus(window, cx);
+        self.dismiss_forward_menus(cx);
         self.set_visible(!self.visible, lost_focus, cx);
         if self.visible {
             self.focus_active(window, cx);
