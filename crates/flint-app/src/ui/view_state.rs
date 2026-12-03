@@ -492,6 +492,8 @@ pub enum Focus {
     List,
     /// The list's text filter.
     ListFilter,
+    /// The sidebar's cluster filter.
+    ClusterFilter,
     /// The namespace filter's "add a namespace" field.
     NamespaceInput,
     /// The detail pane's YAML editor.

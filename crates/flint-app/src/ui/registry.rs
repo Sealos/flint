@@ -2228,6 +2228,8 @@ const TEXT_FIELD: &str = "Input";
 pub const SIDEBAR: &str = "ClusterSidebar";
 /// The search field hands its arrows and Enter to the visible cluster rows.
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
+/// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
+const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 const SIDEBAR_KEYS: &str = "(ClusterSidebar && !Input) || (ClusterFilter > Input)";
 /// The navigation's key context, while it has focus.
 pub const NAVIGATION: &str = "Navigation";
@@ -3512,13 +3514,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Move focus to the next pane: clusters, navigation, list, detail, dock.",
         )
         .of(C::View, S::Workspace)
-        .keys(&["tab"], Some(PLAIN)),
+        .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
             "Move focus to the previous pane: dock, detail, list, navigation, clusters.",
         )
         .of(C::View, S::Workspace)
-        .keys(&["shift-tab"], Some(PLAIN)),
+        .keys(&["shift-tab"], Some(PANE_KEYS)),
         Spec::with_args::<SetPaneWidth>(
             "Set Pane Width…",
             "Resize the clusters, navigation or detail pane.",

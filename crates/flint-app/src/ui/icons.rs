@@ -91,6 +91,6 @@ mod tests {
         }
         assert!(FlintAssets.load("icons/bot.svg").unwrap().is_some());
         let listed = FlintAssets.list("icons/flint/").unwrap();
-        assert_eq!(listed.len(), 3, "{listed:?}");
+        assert_eq!(listed.len(), 4, "{listed:?}");
     }
 }

@@ -240,6 +240,14 @@ impl Workspace {
         if self.sidebar_focus.is_focused(window) {
             return Focus::Sidebar;
         }
+        if self
+            .cluster_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Focus::ClusterFilter;
+        }
         if self.nav.read(cx).focus_handle().is_focused(window) {
             return Focus::Navigation;
         }
