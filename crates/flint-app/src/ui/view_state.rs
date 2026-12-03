@@ -183,7 +183,12 @@ pub struct SettingsState {
     pub appearance: &'static str,
     /// The `keymap` setting: `default` or `terminal`.
     pub keymap: &'static str,
+    /// Whether the global desktop alerts are effectively on.
     pub desktop_notifications: bool,
+    /// What Settings > Alerts says: `On`, `On (because clusters are watched)` or `Off`.
+    pub alerts: &'static str,
+    /// Why the OS refused the alerts, shown beside the state.
+    pub alerts_refusal: Option<String>,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
     pub log_buffer_mib: u32,

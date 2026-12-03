@@ -278,6 +278,36 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     Ok(())
 }
 
+// covers UP-53
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_53_enter_confirms_a_reversible_action() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = launch_protected(&cluster)?;
+    lift_protection(&app, &cluster.context, "UnlockCluster", "unlocked")?;
+    open_live(&app, "deployments", 5)?;
+
+    // A restart and a scale to a non-zero count can be undone, so Enter confirms them: the
+    // dialog's opening focus must not put it on Cancel.
+    let before = fake.writes().len();
+    confirmation(&app, "podinfo", "workspace::RestartObject")?;
+    assert_eq!(fake.writes().len(), before, "nothing before Enter");
+    app.press_key("enter")?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    let writes = answered(fake, before + 1)?;
+    assert_eq!(one_write(&writes, before).path, PODINFO);
+
+    let before = writes.len();
+    scale_review(&app, "podinfo", 5)?;
+    app.press_key("enter")?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    let writes = answered(fake, before + 1)?;
+    assert_eq!(one_write(&writes, before).path, format!("{PODINFO}/scale"));
+    app.quit()?;
+    Ok(())
+}
+
 // covers UP-54
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]

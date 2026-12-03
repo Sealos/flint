@@ -592,7 +592,7 @@ async fn a_changed_definition_refuses_the_whole_save_beside_a_session_choice() {
     let why = save_settings(&mut manager, writes).await.unwrap_err();
     assert!(why.contains("changed"), "{why}");
     assert!(
-        !manager.settings.desktop_notifications,
+        manager.settings.desktop_notifications.is_none(),
         "nothing is written"
     );
     assert!(on_disk(config.path()).watched_clusters.is_empty());

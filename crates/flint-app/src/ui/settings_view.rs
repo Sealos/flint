@@ -366,7 +366,9 @@ impl SettingsPage {
             edited: self.draft.edited().map(Field::key).collect(),
             appearance: appearance_name(shown.appearance),
             keymap: keymap_name(shown.keymap),
-            desktop_notifications: shown.desktop_notifications,
+            desktop_notifications: shown.global_alerts().is_on(),
+            alerts: shown.global_alerts().label(),
+            alerts_refusal: None,
             watch_mode: watch_mode_name(shown.watch_mode),
             log_buffer_lines: shown.log_buffer_lines,
             log_buffer_mib: shown.log_buffer_mib,
@@ -501,6 +503,7 @@ pub fn render(
     invalid: bool,
     clusters: &[KnownCluster],
     keep: &KeepWatchingColumn,
+    alerts_refusal: Option<String>,
     theme: &Theme,
 ) -> AnyElement {
     let draft = &page.draft;
@@ -567,7 +570,15 @@ pub fn render(
                         .track_scroll(&page.scroll)
                         .p_4()
                         .gap_3()
-                        .children(section_body(page, &shown, invalid, clusters, keep, theme)),
+                        .children(section_body(
+                            page,
+                            &shown,
+                            invalid,
+                            clusters,
+                            keep,
+                            alerts_refusal.as_deref(),
+                            theme,
+                        )),
                 ),
         )
         .child(footer(page, invalid, theme))
@@ -670,6 +681,7 @@ fn section_body(
     invalid: bool,
     clusters: &[KnownCluster],
     keep: &KeepWatchingColumn,
+    alerts_refusal: Option<&str>,
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let draft = &page.draft;
@@ -735,11 +747,14 @@ fn section_body(
             ),
         )
         .into_any_element()),
-        Section::Alerts => one(group(
+        Section::Alerts => {
+            let alerts = shown.global_alerts_while(super::clusters::any_watching(&keep.views));
+            one(group(
             "Desktop notifications",
-            "Post a notification when a watched cluster has a new problem. Only clusters that \
-             watch all kinds are covered. A cluster's own choice (Cluster overrides, or the \
-             Alerts menu) overrides this.",
+            "Post a notification when a watched cluster has a new problem. On by default once a \
+             cluster is kept watching, until you choose. Only clusters that watch all kinds are \
+             covered. A cluster's own choice (Cluster overrides, or the Alerts menu) overrides \
+             this.",
             draft.is_edited(&Field::DesktopNotifications),
             theme,
         )
@@ -750,13 +765,31 @@ fn section_body(
                 theme,
                 Checkbox::new(Stop::DesktopNotifications.id())
                     .label("Desktop notifications")
-                    .checked(shown.desktop_notifications)
+                    .checked(alerts.is_on())
                     .on_click(registry::on_click(EditDesktopNotifications {
-                        enabled: !shown.desktop_notifications,
+                        enabled: !alerts.is_on(),
                     })),
             )),
         )
-        .into_any_element()),
+        .child(
+            div()
+                .id("settings-alerts-state")
+                .text_xs()
+                .child(if invalid {
+                    "Alerts: paused until settings.toml is readable".to_owned()
+                } else {
+                    format!("Alerts: {}", alerts.label())
+                }),
+        )
+        .children(alerts_refusal.filter(|_| alerts.is_on() && !invalid).map(|why| {
+            div()
+                .id("settings-alerts-refusal")
+                .text_xs()
+                .text_color(theme.danger)
+                .child(why.to_owned())
+        }))
+        .into_any_element())
+        }
         Section::Watching => one(group(
             "Default watch mode",
             "All kinds keeps the overview, problems and alerts live, and folds unused kinds in \

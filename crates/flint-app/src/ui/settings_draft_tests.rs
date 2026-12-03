@@ -87,12 +87,12 @@ fn a_change_on_disk_under_a_draft_raises_the_banner() {
 
     // The Alerts menu (or an editor) turns notifications on meanwhile.
     let mut outside = (*file).clone();
-    outside.desktop_notifications = true;
+    outside.desktop_notifications = Some(true);
     let outside = Arc::new(outside);
     assert!(draft.changed_on_disk(&outside));
     // The draft shows the outside change for the fields it did not edit.
     let shown = draft.shown(&outside);
-    assert!(shown.desktop_notifications);
+    assert_eq!(shown.desktop_notifications, Some(true));
     assert_eq!(shown.appearance, Appearance::Dark);
 
     // Save anyway writes the edited field alone, so the outside change survives.

@@ -780,7 +780,7 @@ Deferred until cluster sets are scheduled (#199).
   `ui/workspace_disconnect_tests.rs`, `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
-- **Given** desktop notifications turned on (they are off by default and need `Flint.app`), for all clusters or one.
+- **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`).

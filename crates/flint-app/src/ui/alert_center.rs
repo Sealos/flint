@@ -837,15 +837,18 @@ impl AlertCenter {
     fn sync_enabled(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let readable = model.settings_error.is_none();
-        let global = model.settings.desktop_notifications && readable;
+        let watching = model.any_kept_watching();
+        let global = model.settings.global_alerts_while(watching).is_on() && readable;
         let muted: HashSet<String> = model
             .clusters
             .iter()
             .filter(|c| {
                 !readable
-                    || !model
-                        .settings
-                        .alerts_on(&c.info.name, c.info.server.as_deref())
+                    || !model.settings.alerts_on_while(
+                        &c.info.name,
+                        c.info.server.as_deref(),
+                        watching,
+                    )
             })
             .map(|c| c.info.name.clone())
             .collect();
@@ -951,7 +954,11 @@ impl AlertCenter {
             .map(|((summary, feed), label)| {
                 let id = summary.info.name.as_str();
                 let slot = verified_discovery(model.discovery.get(id), summary.generation);
-                let on = model.settings.alerts_on(id, summary.info.server.as_deref());
+                let on = model.settings.alerts_on_while(
+                    id,
+                    summary.info.server.as_deref(),
+                    model.any_kept_watching(),
+                );
                 TrackerInput {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
@@ -1301,6 +1308,17 @@ impl AlertCenter {
     }
 }
 
+/// Why the OS refused to deliver alerts, while they are on: what Settings > Alerts shows beside
+/// the state, so it never claims alerts work when the OS said no. `None` in a window without a
+/// running center, or when the OS has not refused.
+pub fn refusal(cx: &App) -> Option<String> {
+    let center = cx.try_global::<Alerts>()?.0.read(cx);
+    match &center.delivery {
+        Some(Delivery::Refused(error)) if center.global => Some(error.message()),
+        _ => None,
+    }
+}
+
 /// Starts notifications for the app and routes a click on one back to its alert.
 pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let center = cx.new(|cx| AlertCenter::new(model.clone(), platform_sender(), cx));
@@ -1309,7 +1327,10 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let toggle_model = model.clone();
     cx.on_action(move |_: &ToggleDesktopNotifications, cx| {
         toggle_model.update(cx, |model, _| {
-            let enabled = model.settings.desktop_notifications;
+            let enabled = model
+                .settings
+                .global_alerts_while(model.any_kept_watching())
+                .is_on();
             model.set_desktop_notifications(!enabled);
         });
     });

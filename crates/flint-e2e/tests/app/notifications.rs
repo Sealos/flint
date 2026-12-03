@@ -76,3 +76,44 @@ fn an_alert_reports_delivery_and_opens_only_its_own_cluster() -> Result<()> {
     anyhow::ensure!(state["active_cluster"] == TwoClusters::B, "{state}");
     Ok(())
 }
+
+fn watching_settings(two: &TwoClusters, choice: &str) -> String {
+    format!(
+        "{choice}[[watched_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
+        TwoClusters::A,
+        two.a.url()
+    )
+}
+
+// covers #210
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn alerts_are_on_once_a_cluster_is_kept_watching_and_never_chosen() -> Result<()> {
+    let two = TwoClusters::start()?;
+    // A fresh settings file: no `desktop_notifications` key, so alerts were never chosen.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&watching_settings(&two, ""))
+            .kept_watching(TwoClusters::A),
+    )?;
+    app.wait_for("/alerts/enabled", Equals(true.into()))?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+    Ok(())
+}
+
+// covers #210
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn an_explicit_off_stays_off_while_a_cluster_is_kept_watching() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&watching_settings(&two, "desktop_notifications = false\n"))
+            .kept_watching(TwoClusters::A),
+    )?;
+    app.wait_for("/background/watching", Equals(1.into()))?;
+    app.wait_for("/alerts/muted", Contains(TwoClusters::A.into()))?;
+    let state = app.state()?;
+    anyhow::ensure!(state["alerts"]["enabled"] == false, "{state}");
+    Ok(())
+}

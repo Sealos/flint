@@ -320,6 +320,11 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
+    /// Whether any cluster is kept watching now, a session-only watch included.
+    pub fn any_kept_watching(&self) -> bool {
+        any_watching(&self.keep_watching)
+    }
+
     /// Sets the keep-watching toggles as the core would report them.
     #[cfg(test)]
     pub fn set_keep_watching_for_test(
@@ -1224,3 +1229,12 @@ mod tests {
 #[cfg(test)]
 #[path = "clusters_tests.rs"]
 mod view_tests;
+
+/// Whether any of `views` is a cluster kept watching now.
+pub fn any_watching(
+    views: &std::collections::BTreeMap<ClusterId, flint_core::keep_watching::KeepWatchView>,
+) -> bool {
+    views
+        .values()
+        .any(|v| v.status == flint_core::keep_watching::KeepWatching::Watching)
+}
