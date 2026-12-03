@@ -857,10 +857,7 @@ async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
     fake.end(ForwardState::Stopped);
     cx.run_until_parked();
     let rows = view.read_with(cx, |v, _| v.row_labels());
-    assert!(
-        rows[0].contains("no longer selected or kept watching"),
-        "{rows:?}"
-    );
+    assert!(rows[0].contains("no longer kept watching"), "{rows:?}");
     assert!(view.read_with(cx, |v, _| v.can_restart_row(id)));
 
     t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))

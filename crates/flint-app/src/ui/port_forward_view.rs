@@ -199,7 +199,8 @@ impl Row {
     fn state_text(&self) -> String {
         match self.shown.state {
             ForwardState::Stopped if !self.stopped_here => {
-                "Stopped: its cluster is no longer selected or kept watching".to_owned()
+                "Stopped: its cluster was switched away from, disconnected or no longer kept watching"
+                    .to_owned()
             }
             _ => state_text(&self.shown),
         }
@@ -697,8 +698,16 @@ impl PortForwardsView {
         request.local_port = row.shown.local_port.or(request.local_port);
         let declared = row.declared.clone();
         let forward = binding.core.port_forward(request);
+        let was_selected = self.selected == Some(self.rows[ix].id);
         self.remove_row(ix, window, cx);
         self.add_row(forward, declared, Some(binding), window, cx);
+        // In the old row's place, selected if it was.
+        if let Some(row) = self.rows.pop() {
+            if was_selected {
+                self.selected = Some(row.id);
+            }
+            self.rows.insert(ix, row);
+        }
         Ok(())
     }
 

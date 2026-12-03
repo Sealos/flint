@@ -23,7 +23,7 @@ use super::super::registry::{
     ShowHelmValues,
 };
 use flint_core::compare::CompareTarget;
-use flint_core::keep_watching::SessionKeepWatching;
+use flint_core::keep_watching::{KeepWatching, SessionKeepWatching};
 
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
@@ -1499,18 +1499,28 @@ impl Workspace {
         }
     }
 
-    /// The running forwards on the active cluster that switching to `target` would stop: those
-    /// of a cluster not kept watching, unless `target` is in the same open set. `None` if none.
+    /// The running forwards that switching to `target` would stop: those of clusters not kept
+    /// watching. `None` if none.
     fn forwards_ended_by_switch(
         &self,
         target: &str,
         cx: &App,
     ) -> Option<Vec<(String, Vec<String>)>> {
-        let active = self.cluster.as_deref().filter(|active| *active != target)?;
-        if super::disconnect::stays_watched(self.model.read(cx).keep_watching(active)) {
-            return None;
-        }
-        let groups = self.dock.read(cx).forward_groups(Some(active), cx);
+        self.cluster.as_deref().filter(|active| *active != target)?;
+        // The core ends every forward whose cluster is not being watched when the active cluster
+        // changes, also those on other members of an open set.
+        let model = self.model.read(cx);
+        let groups: Vec<_> = self
+            .dock
+            .read(cx)
+            .forward_groups(None, cx)
+            .into_iter()
+            .filter(|(cluster, _)| {
+                model
+                    .keep_watching(cluster)
+                    .is_none_or(|view| view.status != KeepWatching::Watching)
+            })
+            .collect();
         (!groups.is_empty()).then_some(groups)
     }
 

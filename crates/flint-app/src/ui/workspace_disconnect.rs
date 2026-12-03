@@ -134,11 +134,8 @@ impl Workspace {
         let cluster = action.cluster.clone();
         let live = self.dock.read(cx).live_sessions_on(&cluster, cx);
         let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
-        let groups = if watched {
-            Vec::new()
-        } else {
-            self.dock.read(cx).forward_groups(Some(&cluster), cx)
-        };
+        // A watched cluster's forwards end too: only its background watch stays.
+        let groups = self.dock.read(cx).forward_groups(Some(&cluster), cx);
         if live.shells == 0 && groups.is_empty() {
             self.disconnect(&cluster, cx);
             return;
