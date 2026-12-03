@@ -567,6 +567,15 @@ fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
         No,
         "a workload created at 0 stops nothing that ran"
     );
+    // A Job stops at parallelism 0.
+    let jobs = KindId::new("batch", "jobs");
+    let job = |n: u32| json!({"spec": {"parallelism": n}});
+    let job_stops = |live: Value, reviewed: Value| {
+        stops_workload(&jobs, Some(&built_in), Some(&live), &reviewed)
+    };
+    assert_eq!(job_stops(job(3), job(0)), Yes);
+    assert_eq!(job_stops(job(3), job(1)), No);
+    assert_eq!(job_stops(job(0), job(0)), No);
     // A custom resource is read at the paths its definition names.
     let widgets = KindId::new("example.dev", "widgets");
     let size_paths =

@@ -1084,6 +1084,14 @@ pub(crate) fn stops_workload(
     let Some(live) = live else {
         return WorkloadStop::No;
     };
+    // A Job runs as many pods as its parallelism: 0 stops them.
+    let parallelism = |object: &Value| object.pointer("/spec/parallelism").and_then(Value::as_u64);
+    if *kind == KindId::new("batch", "jobs")
+        && parallelism(reviewed) == Some(0)
+        && parallelism(live) != Some(0)
+    {
+        return WorkloadStop::Yes;
+    }
     match paths {
         Some(paths) if paths.replicas(reviewed) == Some(0) && paths.replicas(live) != Some(0) => {
             WorkloadStop::Yes
