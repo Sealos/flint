@@ -16,8 +16,8 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::dashboard::{
-    DashboardModel, DashboardView, FeedId, ProblemList, ProblemLists, ProblemRow, ProblemTile,
-    ProblemsPanel, WarningRow, WarningsPanel, lists_of, slot_to_read,
+    DashboardModel, DashboardView, FeedId, Missing, ProblemList, ProblemLists, ProblemRow,
+    ProblemTile, ProblemsPanel, WarningRow, WarningsPanel, lists_of, slot_to_read,
 };
 use super::list::{CountedObjects, ObjectFilter};
 use super::registry::{OpenObject, Scope, tests::assert_binds_scope};
@@ -74,6 +74,7 @@ fn model_counting(view: &DashboardView, category: ProblemCategory, count: u32) -
         category,
         label: "Problems",
         count: Some(count),
+        missing: Missing::Loading,
         level: ThresholdLevel::Warning,
     };
     model
@@ -625,8 +626,10 @@ fn show_warning_row(
         view.set_object_read_for_test(object_with_uid("web-0", "uid-web-0"));
         let mut model = view.model().clone();
         model.warnings = WarningsPanel::Rows {
+            notice: None,
             rows: vec![row],
             total: 1,
+            loading: false,
         };
         view.set_model(model, cx);
     });
@@ -670,7 +673,12 @@ fn show_warnings(cx: &mut TestAppContext, view: &Entity<DashboardView>, rows: Ve
     view.update(cx, |view, cx| {
         let mut model = view.model().clone();
         let total = rows.len();
-        model.warnings = WarningsPanel::Rows { rows, total };
+        model.warnings = WarningsPanel::Rows {
+            rows,
+            total,
+            notice: None,
+            loading: false,
+        };
         view.set_model(model, cx);
     });
     cx.run_until_parked();
@@ -917,8 +925,10 @@ async fn a_warning_gone_from_the_model_opens_nothing_from_the_last_frame(cx: &mu
         held.update(cx, |view, cx| {
             let mut model = view.model().clone();
             model.warnings = WarningsPanel::Rows {
+                notice: None,
                 rows: Vec::new(),
                 total: 0,
+                loading: false,
             };
             view.set_model(model, cx);
         });

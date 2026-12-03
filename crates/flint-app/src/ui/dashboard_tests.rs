@@ -7,6 +7,10 @@ use std::sync::Arc;
 use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::metrics::{Cpu, Memory, MetricsList, NodeMetrics, POLL_INTERVAL, Usage};
+use flint_core::telemetry::{
+    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead,
+};
+use flint_core::thresholds::ThresholdOverrides;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions, px, size,
@@ -146,6 +150,8 @@ fn build(
         snapshot,
         trends,
         thresholds: &Thresholds::default(),
+        events_missing: Missing::Because("no permission".into()),
+        claims_missing: Missing::Because("no permission".into()),
         warning_events: events,
         pending_claims: claims,
         node_usage: &UsageRead::Waiting,
@@ -186,7 +192,10 @@ fn full_model() -> DashboardModel {
     let events = [warning("web-0", ago(30)), warning("web-1", ago(300))];
     let claims = [pending_claim()];
     build(
-        &checked(),
+        &TelemetrySnapshot {
+            capacity: Some(one_node_capacity(2_000_000_000, 4 << 30)),
+            ..checked()
+        },
         &trends(&[(500_000_000, 1 << 30), (1_500_000_000, 2 << 30)]),
         Some(&events),
         Some(&claims),
@@ -227,7 +236,9 @@ fn a_healthy_cluster_counts_zero_everywhere() {
         model.warnings,
         WarningsPanel::Rows {
             rows: Vec::new(),
-            total: 0
+            total: 0,
+            notice: None,
+            loading: false,
         }
     );
 }
@@ -245,7 +256,10 @@ fn a_cluster_that_cannot_be_read_is_unknown_never_zero() {
         assert_eq!(tile.value(), NO_VALUE);
         assert!(!tile.opens_list());
     }
-    assert_eq!(model.warnings, WarningsPanel::Unavailable);
+    assert_eq!(
+        model.warnings,
+        WarningsPanel::Unavailable(Missing::Because("no permission".into()))
+    );
 }
 
 #[test]
@@ -257,7 +271,7 @@ fn events_and_claims_do_not_depend_on_the_watched_kinds() {
     assert_eq!(tile(&model, ProblemCategory::WarningEvents).count, Some(1));
     assert_eq!(tile(&model, ProblemCategory::PendingClaims).count, Some(1));
     assert_eq!(tile(&model, ProblemCategory::FailingPods).count, None);
-    let WarningsPanel::Rows { rows, total } = &model.warnings else {
+    let WarningsPanel::Rows { rows, total, .. } = &model.warnings else {
         panic!("{:?}", model.warnings);
     };
     assert_eq!((rows.len(), *total), (1, 1));
@@ -265,7 +279,14 @@ fn events_and_claims_do_not_depend_on_the_watched_kinds() {
     let model = build(&snapshot, &TrendStore::new(), None, Some(&claims));
     assert_eq!(tile(&model, ProblemCategory::WarningEvents).count, None);
     assert_eq!(tile(&model, ProblemCategory::PendingClaims).count, Some(1));
-    assert_eq!(model.warnings, WarningsPanel::Unavailable);
+    // The events read failed on its own ("no permission") and the rollouts cannot be read because
+    // the feed is unavailable, so the panel gives both reasons.
+    assert_eq!(
+        model.warnings,
+        WarningsPanel::Unavailable(Missing::Because(
+            "no permission. Deployment rollouts cannot be checked: cluster unavailable".into()
+        ))
+    );
 }
 
 #[test]
@@ -274,7 +295,69 @@ fn events_and_claims_that_were_not_read_stay_unknown() {
     assert_eq!(tile(&model, ProblemCategory::WarningEvents).count, None);
     assert_eq!(tile(&model, ProblemCategory::PendingClaims).count, None);
     assert_eq!(tile(&model, ProblemCategory::FailingPods).count, Some(0));
-    assert_eq!(model.warnings, WarningsPanel::Unavailable);
+    assert_eq!(
+        model.warnings,
+        WarningsPanel::Rows {
+            rows: vec![],
+            total: 0,
+            notice: Some("Warning events cannot be checked: no permission".into()),
+            loading: false,
+        }
+    );
+}
+
+#[test]
+fn a_new_connection_shows_checking_until_the_reads_finish() {
+    let thresholds = Thresholds::default();
+    let starting = ClusterTelemetry::for_tests(Availability::Starting, Default::default(), false);
+    for telemetry in [None, Some(&starting)] {
+        let (model, _) = feed::read(telemetry, CLUSTER, None, &thresholds, now());
+        for tile in model.tiles {
+            assert_eq!(tile.count, None);
+            assert_eq!(tile.level, ThresholdLevel::Unknown);
+            assert_eq!(tile.missing.tile_note(), "Checking…");
+            assert_eq!(tile.description(), format!("{}: checking…", tile.label));
+        }
+        assert_eq!(model.warnings, WarningsPanel::Unavailable(Missing::Loading));
+    }
+}
+
+#[test]
+fn missing_events_and_claims_explain_their_own_reads() {
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    telemetry.snapshot = Arc::new(checked());
+    telemetry.reads.pending_claims = SideRead::TooLarge;
+    for (cause, reason) in [
+        (FailureCause::Forbidden, "no permission"),
+        (FailureCause::NotServed, "not served by this cluster"),
+        (FailureCause::LoginFailed, "login failed"),
+        (FailureCause::Failed, "API timed out"),
+    ] {
+        telemetry.reads.warning_events = SideRead::Failed(failure(cause, "API timed out"));
+        let (model, _) = feed::read(
+            Some(&telemetry),
+            CLUSTER,
+            None,
+            &Thresholds::default(),
+            now(),
+        );
+        let events = tile(&model, ProblemCategory::WarningEvents);
+        assert_eq!(
+            events.description(),
+            format!("Warning events: cannot be checked: {reason}")
+        );
+        assert_eq!(
+            events.missing.tile_note(),
+            format!("Cannot be checked: {reason}")
+        );
+        assert_eq!(
+            tile(&model, ProblemCategory::PendingClaims).description(),
+            "Pending claims: cannot be checked: too many objects"
+        );
+        assert_eq!(events.level, ThresholdLevel::Unknown);
+        assert_eq!(events.count, None);
+    }
 }
 
 #[test]
@@ -284,7 +367,28 @@ fn a_partial_check_names_what_is_missing() {
         KindCheck::Failed(failure(FailureCause::Forbidden, "denied"));
     snapshot.kinds[WatchedKind::Nodes as usize].1 = KindCheck::TooLarge;
     snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Starting;
+    snapshot.counts = flint_core::dashboard::ProblemCounts::from_fn(|category| match category {
+        ProblemCategory::FailingPods
+        | ProblemCategory::NotReadyNodes
+        | ProblemCategory::FailedJobs => None,
+        _ => Some(0),
+    });
     let model = build(&snapshot, &TrendStore::new(), None, None);
+    for (category, text) in [
+        (ProblemCategory::FailingPods, "Checking…"),
+        (
+            ProblemCategory::NotReadyNodes,
+            "Cannot be checked: too many objects",
+        ),
+        (
+            ProblemCategory::FailedJobs,
+            "Cannot be checked: no permission",
+        ),
+    ] {
+        let tile = tile(&model, category);
+        assert_eq!(tile.level, ThresholdLevel::Unknown);
+        assert_eq!(tile.missing.tile_note(), text);
+    }
     assert_eq!(
         model.status,
         DashboardStatus::Partial(
@@ -318,7 +422,7 @@ fn the_warning_list_agrees_with_its_count() {
         timeless,
     ];
     let model = build(&checked(), &TrendStore::new(), Some(&events), Some(&[]));
-    let WarningsPanel::Rows { rows, total } = &model.warnings else {
+    let WarningsPanel::Rows { rows, total, .. } = &model.warnings else {
         panic!("{:?}", model.warnings);
     };
     assert_eq!(*total, 2);
@@ -355,7 +459,7 @@ fn the_warning_list_is_bounded_but_reports_the_total() {
         .map(|index| warning(&format!("pod-{index}"), ago(index)))
         .collect();
     let model = build(&checked(), &TrendStore::new(), Some(&events), Some(&[]));
-    let WarningsPanel::Rows { rows, total } = &model.warnings else {
+    let WarningsPanel::Rows { rows, total, .. } = &model.warnings else {
         panic!("{:?}", model.warnings);
     };
     assert_eq!(rows.len(), MAX_WARNING_ROWS);
@@ -394,6 +498,89 @@ fn metrics_show_the_newest_sample_and_the_hour() {
     assert!(!cpu.shape.is_empty());
 }
 
+fn one_node_capacity(cpu: u64, memory: u64) -> ClusterCapacity {
+    ClusterCapacity {
+        nodes: Arc::from([NodeCapacity {
+            name: "node-1".into(),
+            allocatable: Allocatable {
+                cpu: Some(Cpu::from_nanos(cpu)),
+                memory: Some(Memory::from_bytes(memory)),
+                pods: Some(110),
+            },
+            requests: Default::default(),
+            limits: Default::default(),
+            pods: Some(0),
+        }]),
+    }
+}
+
+#[test]
+fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_thresholds() {
+    use ThresholdLevel::{Healthy, Unknown, Warning};
+    let mut overrides = ThresholdOverrides::default();
+    overrides
+        .set(ThresholdMetric::CpuPercent, Some(60))
+        .unwrap();
+    overrides
+        .set(ThresholdMetric::MemoryPercent, Some(40))
+        .unwrap();
+    let thresholds = Thresholds::default().merged(&overrides);
+    let capacity = one_node_capacity(2_000_000_000, 1000);
+    for (sample, capacity, expected) in [
+        (
+            Some((1_200_000_000, 399)),
+            Some(capacity.clone()),
+            (Warning, Healthy),
+        ),
+        (
+            Some((1_199_999_999, 400)),
+            Some(capacity.clone()),
+            (Healthy, Warning),
+        ),
+        (None, Some(capacity), (Unknown, Unknown)),
+        (Some((1, 1)), None, (Unknown, Unknown)),
+        (
+            Some((1, 1)),
+            Some(one_node_capacity(0, 0)),
+            (Unknown, Unknown),
+        ),
+    ] {
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false)
+                .with_trends_for_tests(trends(sample.as_slice()));
+        telemetry.snapshot = Arc::new(TelemetrySnapshot {
+            capacity,
+            ..checked()
+        });
+        let (overview, _) = feed::read(Some(&telemetry), CLUSTER, None, &thresholds, now());
+        let MetricsPanel::Tiles { cpu, memory, .. } = overview.metrics else {
+            panic!("expected usage tiles");
+        };
+        let card = cluster_card::card(
+            cluster_card::ClusterRead {
+                cluster: CLUSTER.into(),
+                shown: CLUSTER.into(),
+                tag: None,
+                blocked: None,
+                telemetry: Some(telemetry),
+                server: String::new(),
+                thresholds,
+            },
+            now(),
+        );
+        assert_eq!((cpu.level, memory.level), expected);
+        assert_eq!(card.cpu.unwrap().level, cpu.level);
+        assert_eq!(card.memory.unwrap().level, memory.level);
+        for tile in [cpu, memory] {
+            assert_eq!(tile.value.is_some(), sample.is_some());
+            assert_eq!(
+                tile.description().ends_with(" (over its threshold)"),
+                tile.level == Warning
+            );
+        }
+    }
+}
+
 #[test]
 fn an_old_sample_is_not_passed_off_as_current() {
     let store = trends(&[(500_000_000, 1 << 30)]);
@@ -403,9 +590,14 @@ fn an_old_sample_is_not_passed_off_as_current() {
         ))
         .unwrap();
     let model = DashboardModel::build(&DashboardInput {
-        snapshot: &checked(),
+        snapshot: &TelemetrySnapshot {
+            capacity: Some(one_node_capacity(500_000_000, 1 << 30)),
+            ..checked()
+        },
         trends: &store,
         thresholds: &Thresholds::default(),
+        events_missing: Missing::Loading,
+        claims_missing: Missing::Loading,
         warning_events: Some(&[]),
         pending_claims: Some(&[]),
         node_usage: &UsageRead::Waiting,
@@ -416,6 +608,7 @@ fn an_old_sample_is_not_passed_off_as_current() {
         panic!("{:?}", model.metrics);
     };
     assert_eq!(cpu.value, None);
+    assert_eq!(cpu.level, ThresholdLevel::Unknown);
     assert!(!cpu.shape.is_empty(), "the history stays");
 }
 
@@ -496,6 +689,8 @@ fn a_complete_poll_stays_current_while_the_next_is_slow() {
             snapshot: &checked(),
             trends: &store,
             thresholds: &Thresholds::default(),
+            events_missing: Missing::Loading,
+            claims_missing: Missing::Loading,
             warning_events: Some(&[]),
             pending_claims: Some(&[]),
             node_usage: &UsageRead::Waiting,
@@ -687,6 +882,38 @@ async fn draws_the_empty_state(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_first_frame_says_which_checks_are_running(cx: &mut TestAppContext) {
+    let (model, _) = feed::read(None, CLUSTER, None, &Thresholds::default(), now());
+    let first = tile_content_id(&model.tiles[0]);
+    let (window, _) = open(cx, model);
+    assert_eq!(
+        label(cx, window, first).as_deref(),
+        Some("Failing pods: checking…")
+    );
+    for (id, text) in [
+        ("dashboard-warnings-unavailable", "Checking Warning events…"),
+        (
+            "dashboard-problems-unknown",
+            "Checking individual problems…",
+        ),
+        ("dashboard-capacity-unknown", "Checking capacity…"),
+    ] {
+        assert_eq!(label(cx, window, id).as_deref(), Some(text));
+    }
+}
+
+#[gpui_kit::test]
+async fn missing_events_have_a_notice_even_without_any_rollouts(cx: &mut TestAppContext) {
+    let model = build(&checked(), &TrendStore::new(), None, None);
+    let (window, _) = open(cx, model);
+    assert_eq!(label(cx, window, "dashboard-warnings-empty"), None);
+    assert_eq!(
+        label(cx, window, "dashboard-warnings-notice").as_deref(),
+        Some("Warning events cannot be checked: no permission")
+    );
+}
+
+#[gpui_kit::test]
 async fn draws_the_unavailable_state(cx: &mut TestAppContext) {
     let model = unavailable_model();
     let first = model.tiles[0].clone();
@@ -697,11 +924,11 @@ async fn draws_the_unavailable_state(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, tile_content_id(&first)).as_deref(),
-        Some("Failing pods: cannot be checked")
+        Some("Failing pods: cannot be checked: no permission")
     );
     assert_eq!(
         label(cx, window, "dashboard-warnings-unavailable").as_deref(),
-        Some(WARNINGS_UNAVAILABLE)
+        Some("Warning events cannot be checked: no permission")
     );
     assert_eq!(
         label(cx, window, "dashboard-cpu").as_deref(),
@@ -901,10 +1128,56 @@ fn with_rollouts(rollouts: Vec<Rollout>) -> TelemetrySnapshot {
 }
 
 fn rows_of(model: &DashboardModel) -> (&[WarningRow], usize) {
-    let WarningsPanel::Rows { rows, total } = &model.warnings else {
+    let WarningsPanel::Rows { rows, total, .. } = &model.warnings else {
         panic!("{:?}", model.warnings);
     };
     (rows, *total)
+}
+
+#[test]
+fn a_readable_activity_source_keeps_its_rows_and_explains_the_other_source() {
+    let mut snapshot = with_rollouts(vec![rollout(
+        "web",
+        RolloutState::Progressing,
+        Some(ago(60)),
+    )]);
+    let store = TrendStore::new();
+    let model = build(&snapshot, &store, None, None);
+    let state = model.view_state();
+    assert!(state.warnings_available);
+    assert_eq!(state.warnings_total, 1);
+    assert_eq!(state.warnings[0].object, "Deployment shop/web");
+    assert_eq!(
+        state.warnings_notice.as_deref(),
+        Some("Warning events cannot be checked: no permission")
+    );
+
+    let events = [warning("web-0", now())];
+    for (availability, deployments, notice) in [
+        (
+            Availability::Partial,
+            KindCheck::TooLarge,
+            "Deployment rollouts cannot be checked: too many objects",
+        ),
+        (
+            Availability::Starting,
+            KindCheck::Current,
+            "Checking Deployment rollouts…",
+        ),
+        (
+            Availability::CannotBeChecked(Some(failure(FailureCause::LoginFailed, "expired"))),
+            KindCheck::Current,
+            "Deployment rollouts cannot be checked: login failed",
+        ),
+    ] {
+        snapshot.availability = availability;
+        snapshot.kinds[WatchedKind::Deployments as usize].1 = deployments;
+        let model = build(&snapshot, &store, Some(&events), None);
+        let state = model.view_state();
+        assert_eq!(state.warnings_total, 1);
+        assert_eq!(state.warnings[0].object, "Pod shop/web-0");
+        assert_eq!(state.warnings_notice.as_deref(), Some(notice));
+    }
 }
 
 #[test]
@@ -1012,7 +1285,7 @@ async fn the_hpa_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.set_model(unknown, cx));
     assert_eq!(
         label(cx, window, tile_content_id(&hpas)).as_deref(),
-        Some("HPA problems: cannot be checked")
+        Some("HPA problems: cannot be checked: no permission")
     );
 }
 
@@ -1048,7 +1321,7 @@ async fn the_keda_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.set_model(unknown, cx));
     assert_eq!(
         label(cx, window, tile_content_id(&keda)).as_deref(),
-        Some("KEDA problems: cannot be checked")
+        Some("KEDA problems: cannot be checked: no permission")
     );
 }
 
@@ -1083,7 +1356,7 @@ async fn the_karpenter_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.set_model(unknown, cx));
     assert_eq!(
         label(cx, window, tile_content_id(&unchecked)).as_deref(),
-        Some(format!("{text}: cannot be checked").as_str())
+        Some(format!("{text}: cannot be checked: no permission").as_str())
     );
 }
 
@@ -1162,6 +1435,182 @@ async fn up_141_the_external_secrets_tile_is_hidden_at_zero_and_shown_when_unkno
     view.update(cx, |view, cx| view.set_model(unknown, cx));
     assert_eq!(
         label(cx, window, tile_content_id(&shown)).as_deref(),
-        Some("External Secrets problems: cannot be checked")
+        Some("External Secrets problems: cannot be checked: no permission")
     );
+}
+
+fn node_metrics_of(names: &[&str], cpu: u64) -> MetricsList<NodeMetrics> {
+    MetricsList {
+        items: names.iter().map(|name| node_metrics(name, cpu)).collect(),
+        skipped: 0,
+    }
+}
+
+fn node_capacity(name: &str, cpu: u64) -> NodeCapacity {
+    NodeCapacity {
+        name: name.into(),
+        allocatable: Allocatable {
+            cpu: Some(Cpu::from_nanos(cpu)),
+            memory: Some(Memory::from_bytes(4 << 30)),
+            pods: Some(110),
+        },
+        requests: Default::default(),
+        limits: Default::default(),
+        pods: Some(0),
+    }
+}
+
+// A node added or removed since the poll must not give a percentage of two different clusters.
+#[test]
+fn a_poll_and_a_node_list_of_different_nodes_give_no_threshold_level() {
+    let mut store = TrendStore::new();
+    store.record(
+        CLUSTER,
+        now(),
+        &Ok(node_metrics_of(&["a", "b"], 1_000_000_000)),
+    );
+    for (capacity_nodes, level) in [
+        (&["a", "b"][..], ThresholdLevel::Healthy),
+        // "b" was removed from the list, and the usage still includes it: 200%.
+        (&["a"][..], ThresholdLevel::Unknown),
+        // "c" was added to the list and has no usage in this poll.
+        (&["a", "b", "c"][..], ThresholdLevel::Unknown),
+    ] {
+        let snapshot = TelemetrySnapshot {
+            capacity: Some(ClusterCapacity {
+                nodes: capacity_nodes
+                    .iter()
+                    .map(|name| node_capacity(name, 2_000_000_000))
+                    .collect(),
+            }),
+            ..checked()
+        };
+        let model = build(&snapshot, &store, Some(&[]), Some(&[]));
+        let MetricsPanel::Tiles { cpu, notice, .. } = &model.metrics else {
+            panic!("{:?}", model.metrics);
+        };
+        assert_eq!(cpu.level, level, "{capacity_nodes:?}");
+        assert!(cpu.value.is_some(), "the sample itself is still shown");
+        if level == ThresholdLevel::Unknown {
+            assert!(
+                notice.as_deref().unwrap().contains("nodes changed"),
+                "{notice:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_count_names_its_own_kinds_failure() {
+    let mut snapshot = snapshot(
+        Availability::CannotBeChecked(Some(failure(FailureCause::Forbidden, "denied"))),
+        MetricsCheck::Waiting,
+    );
+    snapshot.kinds[WatchedKind::Pods as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Forbidden, "denied"));
+    snapshot.kinds[WatchedKind::Nodes as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Failed, "timed out"));
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    assert_eq!(
+        tile(&model, ProblemCategory::FailingPods).missing,
+        Missing::Because("no permission".into())
+    );
+    assert_eq!(
+        tile(&model, ProblemCategory::NotReadyNodes).missing,
+        Missing::Because("timed out".into())
+    );
+    // No kind of its own failed: the cluster-wide reason.
+    assert_eq!(
+        tile(&model, ProblemCategory::FailedJobs).missing,
+        Missing::Because("no permission".into())
+    );
+}
+
+#[test]
+fn a_forbidden_node_list_explains_the_missing_usage_comparison() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Nodes as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Forbidden, "denied"));
+    let model = build(&snapshot, &TrendStore::new(), Some(&[]), Some(&[]));
+    let MetricsPanel::Tiles { notice, .. } = &model.metrics else {
+        panic!("{:?}", model.metrics);
+    };
+    assert_eq!(notice.as_deref(), Some("Cannot list nodes: no permission."));
+}
+
+#[test]
+fn both_missing_activity_sources_are_named() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Deployments as usize].1 = KindCheck::TooLarge;
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let WarningsPanel::Unavailable(Missing::Because(why)) = &model.warnings else {
+        panic!("{:?}", model.warnings);
+    };
+    assert!(why.contains("no permission"), "{why}");
+    assert!(
+        why.contains("Deployment rollouts cannot be checked: too many objects"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_loading_activity_source_is_marked_loading_not_failed() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Deployments as usize].1 = KindCheck::Starting;
+    let model = build(&snapshot, &TrendStore::new(), Some(&[]), Some(&[]));
+    let WarningsPanel::Rows {
+        notice, loading, ..
+    } = &model.warnings
+    else {
+        panic!("{:?}", model.warnings);
+    };
+    assert_eq!(notice.as_deref(), Some("Checking Deployment rollouts…"));
+    assert!(loading);
+}
+
+#[test]
+fn a_feed_that_never_began_says_it_could_not_start() {
+    let (mut model, _) = feed::read(None, CLUSTER, None, &Thresholds::default(), now());
+    assert_eq!(model.status, DashboardStatus::Starting);
+    model.could_not_start_reading();
+    assert!(matches!(model.status, DashboardStatus::CannotBeChecked(_)));
+    for tile in &model.tiles {
+        assert_eq!(tile.count, None);
+        assert!(!tile.missing.is_loading(), "{}", tile.label);
+    }
+}
+
+#[test]
+fn a_card_tile_names_only_the_reason() {
+    use cluster_card::CardState;
+    for (state, expected) in [
+        (
+            CardState::Unavailable("This cluster cannot be checked: no permission.".into()),
+            "Failing pods: cannot be checked: no permission",
+        ),
+        (
+            CardState::Unavailable("This cluster cannot be checked.".into()),
+            "Failing pods: cannot be checked: unavailable",
+        ),
+    ] {
+        let mut card = cluster_card::card(
+            cluster_card::ClusterRead {
+                cluster: CLUSTER.into(),
+                shown: CLUSTER.into(),
+                tag: None,
+                blocked: None,
+                telemetry: None,
+                server: String::new(),
+                thresholds: Thresholds::default(),
+            },
+            now(),
+        );
+        card.take_down(state);
+        let tile = card
+            .tiles
+            .iter()
+            .find(|tile| tile.category == ProblemCategory::FailingPods)
+            .unwrap();
+        assert_eq!(tile.description(), expected);
+    }
 }

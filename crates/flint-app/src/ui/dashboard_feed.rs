@@ -31,10 +31,18 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::clusters::ClustersModel;
 use super::super::list::{CountedObjects, ObjectFilter};
 use super::super::registry::{self, OpenObject};
-use super::{DashboardEvent, DashboardInput, DashboardModel, DashboardView, WarningRow, metrics};
+use super::{
+    DashboardEvent, DashboardInput, DashboardModel, DashboardView, Missing, WarningRow,
+    failure_label, metrics,
+};
 
 /// How often an open dashboard reads again with no change from the feed.
 const AGE_OUT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long an open dashboard waits for its cluster's feed to appear before it says it could not
+/// start reading the cluster. A running feed shows "Checking…" itself, so this only covers a feed
+/// that never began, such as a registration the core did not take.
+const FEED_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The list behind one problem tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +88,8 @@ pub(super) struct Feed {
     source: Option<(WeakEntity<ClustersModel>, ClusterId)>,
     /// The slot this view follows: its server is the one that labels the feed's values.
     generation: u64,
+    /// When this view began waiting for its feed.
+    waiting_since: Option<std::time::Instant>,
     /// Binds this view to its slot's feed, and is the only way this view reads it, so it never
     /// shows a later slot of the same context.
     interest: Option<OverviewInterest>,
@@ -127,6 +137,7 @@ impl DashboardView {
         view.feed.interest = Some(interest);
         view.feed.source = Some((model.downgrade(), cluster));
         view.feed.generation = generation;
+        view.feed.waiting_since = Some(std::time::Instant::now());
         // A feed already running changes nothing on the board when this view registers.
         view.feed._registered = Some(cx.spawn(async move |this, cx| {
             registered.await;
@@ -247,16 +258,25 @@ impl DashboardView {
         let server = active.info.server.clone();
         let telemetry = self.feed.interest.as_ref().and_then(|i| i.telemetry());
         let feed = telemetry.as_ref().map(FeedId::of);
+        let stalled = telemetry.is_none()
+            && self
+                .feed
+                .waiting_since
+                .is_some_and(|since| since.elapsed() >= FEED_START_TIMEOUT);
         self.feed.reading = true;
         self.feed.dirty = false;
         let job = cx.background_spawn(async move {
-            read(
+            let (mut model, lists) = read(
                 telemetry.as_ref(),
                 &cluster,
                 server.as_deref(),
                 &thresholds,
                 Timestamp::now(),
-            )
+            );
+            if stalled {
+                model.could_not_start_reading();
+            }
+            (model, lists)
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {
             let (model, lists) = job.await;
@@ -552,6 +572,8 @@ pub(super) fn read(
             snapshot: &snapshot,
             trends: &trends,
             thresholds,
+            events_missing: Missing::Loading,
+            claims_missing: Missing::Loading,
             warning_events: None,
             pending_claims: None,
             node_usage: &UsageRead::Waiting,
@@ -567,6 +589,8 @@ pub(super) fn read(
         snapshot: &telemetry.snapshot,
         trends: &no_trends,
         thresholds,
+        events_missing: side_missing(&reads.warning_events),
+        claims_missing: side_missing(&reads.pending_claims),
         warning_events: reads.warning_events.current(),
         pending_claims: reads.pending_claims.current(),
         node_usage: &reads.node_usage,
@@ -576,6 +600,15 @@ pub(super) fn read(
     let mut model = DashboardModel::build(&input);
     model.metrics = telemetry.with_trends(|trends| metrics(&DashboardInput { trends, ..input }));
     (model, problem_lists(telemetry, now))
+}
+
+/// Only consulted when the side read has no current list.
+fn side_missing<T>(read: &SideRead<T>) -> Missing {
+    match read {
+        SideRead::Waiting | SideRead::Current(_) => Missing::Loading,
+        SideRead::TooLarge => Missing::Because("too many objects".to_owned()),
+        SideRead::Failed(failure) => Missing::Because(failure_label(failure)),
+    }
 }
 
 fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {

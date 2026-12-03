@@ -1,19 +1,11 @@
 //! The set dashboard's part of the visible view tree ([`crate::ui::view_state`]): its cards, worst
 //! first, and the totals under them.
 
-use flint_core::thresholds::ThresholdLevel;
-
-use super::super::view_state::{SetCardState, SetCountState, SetDashboardState, SetTotalState};
+use super::super::view_state::{
+    SetCardState, SetCountState, SetDashboardState, SetTotalState, level_name,
+};
 use super::set::{CardState, SetCard, SetDashboardModel};
 use super::{category_label, category_name};
-
-fn level_name(level: ThresholdLevel) -> &'static str {
-    match level {
-        ThresholdLevel::Healthy => "healthy",
-        ThresholdLevel::Unknown => "unknown",
-        ThresholdLevel::Warning => "warning",
-    }
-}
 
 fn state_name(card: &SetCard) -> &'static str {
     match card.state {

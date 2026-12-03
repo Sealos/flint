@@ -988,7 +988,7 @@ impl Workspace {
 
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn home_state(&self, cx: &App) -> super::super::view_state::Main {
-        use super::super::view_state::{HomeCardState, HomeRowState, Main};
+        use super::super::view_state::{HomeCardState, HomeRowState, Main, level_name};
         let view = self.home_view(cx);
         Main::Home {
             coverage: home::Coverage::of(&view.watched).line(),
@@ -1001,6 +1001,14 @@ impl Workspace {
                     cluster: watched.cluster.clone(),
                     status: home::status_word(watched.status),
                     sign_in_wait: watched.waiting_for.clone(),
+                    cpu_level: watched
+                        .card
+                        .and_then(|c| c.card.cpu.as_ref())
+                        .map(|tile| level_name(tile.level)),
+                    memory_level: watched
+                        .card
+                        .and_then(|c| c.card.memory.as_ref())
+                        .map(|tile| level_name(tile.level)),
                     card: watched.card.map(|card| card.card.description()),
                     updated: watched.card.and_then(HomeCard::updated),
                     stale: watched.card.is_some_and(HomeCard::stale),
