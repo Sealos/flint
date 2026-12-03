@@ -48,7 +48,7 @@ sorted by most problems first, under a totals strip. A count opens the combined 
 - **Data:** the dashboard counts as an open view of the kinds it needs, so it watches them while it is showing, in
   either watch mode ([ADR-0008](./0008-watch-everything-on-active-cluster.md)), and stops when the user leaves.
 - **Thresholds are configurable:** typed defaults in `settings.toml` (for example CPU and memory warnings at 90% of
-  allocatable, restarts in the last hour, Warning events in the last hour) with optional per-cluster overrides,
+  allocatable, Warning events in the last hour) with optional per-cluster overrides,
   edited from Settings.
 
 ## Considered Options
