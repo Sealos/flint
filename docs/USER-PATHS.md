@@ -263,16 +263,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
   in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
   hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
-  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
-  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
-  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
-  API server, the shell ends and says why.
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
+  opened on: if the context points at another server since, Restart shell is refused, naming both. The tab, the tab
+  list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
+  Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
+  asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
+  refused. If the context is re-pointed at another API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
-  and Shift-Cmd-W always does). A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
+  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -281,8 +284,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
-  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
+  shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
