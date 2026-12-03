@@ -311,6 +311,7 @@ impl Workspace {
     fn alert_object_seen(&self, following: &Following, cx: &App) -> Followed {
         let model = self.model.read(cx);
         if self.cluster.as_deref() != Some(following.context.as_str())
+            || self.home_shown(cx)
             || self.generation != Some(following.generation)
             || following
                 .opened_at
@@ -335,7 +336,10 @@ impl Workspace {
         let name = &following.object.name;
         let shown = self.detail.as_ref().is_some_and(|detail| {
             let object = detail.read(cx).object();
-            object.kind == entry.id && object.namespace == namespace && &object.name == name
+            object.kind == entry.id
+                && object.namespace == namespace
+                && &object.name == name
+                && !detail.read(cx).is_gone()
         });
         if shown {
             return Followed::Over;
