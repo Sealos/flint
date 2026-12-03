@@ -597,6 +597,9 @@ impl AlertTracker {
             if self.engine.tracks(&input.cluster) {
                 self.origins
                     .insert(Arc::clone(&input.cluster), input.origin.clone());
+            } else {
+                // Its expected outage ended unreported, or it was never admitted.
+                self.origins.remove(&input.cluster);
             }
             for event in events {
                 sent.push(self.record(event, input));
@@ -637,6 +640,11 @@ impl AlertTracker {
     fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
         self.checked.remove(cluster);
         if !self.origins.contains_key(cluster) {
+            return;
+        }
+        // An outage only expected has no history to keep: a later one starts its own timer.
+        if self.engine.expected_only(cluster) {
+            self.forget(cluster);
             return;
         }
         self.engine.mark_unknown(cluster);

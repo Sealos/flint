@@ -842,7 +842,7 @@ impl AlertEngine {
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         match snapshot {
             ClusterSnapshot::Unavailable => {
-                if self.clusters.get(cluster).is_some_and(|state| !state.read) {
+                if self.expected_only(cluster) {
                     self.forget(cluster);
                 }
                 Ok(self.observe_unavailable(cluster, now))
@@ -872,6 +872,15 @@ impl AlertEngine {
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         self.admit(cluster, now)?;
         Ok(self.observe_unavailable(cluster, now))
+    }
+
+    /// Whether `cluster` is tracked only for an outage expected by
+    /// [`Self::observe_expected_unavailable`]: never read, and not reported. Once reported, it is
+    /// kept, so its recovery is reported too.
+    pub fn expected_only(&self, cluster: &str) -> bool {
+        self.clusters
+            .get(cluster)
+            .is_some_and(|state| !state.read && !state.unavailable_reported)
     }
 
     /// Starts tracking `cluster` with no history, unless it already is.

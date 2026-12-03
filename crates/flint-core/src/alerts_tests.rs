@@ -880,6 +880,23 @@ fn an_expected_outage_ends_unreported_once_it_is_no_longer_expected() {
 }
 
 #[test]
+fn a_reported_expected_outage_stays_until_its_recovery() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    let down = engine.observe_expected_unavailable(&name, at(2)).unwrap();
+    assert_eq!(down.len(), 1, "{down:?}");
+    // No longer expected, as when keep watching is turned off on a selected cluster.
+    let events = engine.observe(&name, at(3), ClusterSnapshot::Unavailable);
+    assert_eq!(events, Ok(vec![]));
+    assert!(engine.tracks(CLUSTER));
+    let back = engine
+        .observe(&name, at(4), ClusterSnapshot::complete(&[]))
+        .unwrap();
+    assert_eq!(back.iter().map(render).collect::<Vec<_>>(), ["available"]);
+}
+
+#[test]
 fn expected_clusters_respect_the_cluster_limit() {
     let mut engine = AlertEngine::new(config());
     for n in 0..MAX_CLUSTERS {

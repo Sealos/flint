@@ -830,6 +830,35 @@ fn a_pending_outage_ends_when_keep_watching_is_turned_off() {
 }
 
 #[test]
+fn an_expected_outage_restarts_after_a_pause_in_watching() {
+    let prod = summary(PROD, ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    assert!(
+        tracker
+            .observe(&[kept(&prod, Reading::NotWatched)], at(0))
+            .is_empty()
+    );
+    assert!(
+        tracker
+            .observe(&[kept(&prod, Reading::NotWatched)], at(110))
+            .is_empty()
+    );
+    // Watching off for a moment, then on again: the outage starts over.
+    assert!(
+        tracker
+            .observe(&[input(&prod, Reading::NotWatched)], at(115))
+            .is_empty()
+    );
+    assert!(!tracker.origins.contains_key(PROD));
+    for second in [125, 200] {
+        let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(245));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[test]
 fn a_cluster_not_kept_watching_that_never_connects_reports_nothing() {
     let lost = summary(
         PROD,
