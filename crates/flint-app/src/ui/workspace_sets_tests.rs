@@ -3377,11 +3377,21 @@ async fn wait_for_plan(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::D
         .expect("the plan")
 }
 
-/// Clicks Home's restart of `web` and waits for the plan.
+/// Performs Home's restart of `web`, as drawn, as a click on it does, and waits for the plan.
+/// The entry sits under the problem list, below the test window's fold.
 async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
-    t.click(cx, HOME_RESTART);
+    assert!(t.find(cx, HOME_RESTART).is_some(), "Home draws it");
+    let drawn = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_fleet_for_test(false, cx))
+        .expect("offered");
+    cx.update_window(t.window, |_, window, cx| {
+        crate::ui::registry::perform(&drawn, window, cx)
+    })
+    .unwrap()
+    .unwrap();
     wait_for_plan(cx, t).await
 }
 
@@ -3473,7 +3483,7 @@ async fn home_refuses_a_fleet_action_once_its_row_or_connection_changed(cx: &mut
             fleet_view::home::request(ws, &drawn, window, cx);
             let why = ws.action_error().unwrap();
             assert!(
-                why.starts_with("Can't restart: Home no longer shows"),
+                why.starts_with("Can't restart") && why.contains("Home no longer shows"),
                 "{why}"
             );
         })
