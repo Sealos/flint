@@ -677,10 +677,10 @@ mod tests {
             [
                 "OOMKilled",
                 "StartError",
+                "Init:Error",
                 "Evicted",
                 "Pending",
                 "Init:0/2",
-                "Init:Error",
                 "Unknown",
                 "Running",
                 "Completed",
@@ -699,10 +699,10 @@ mod tests {
                 "Succeeded",
                 "Pending",
                 "Init:0/2",
-                "Init:Error",
                 "Unknown",
                 "OOMKilled",
                 "StartError",
+                "Init:Error",
                 "Evicted"
             ]
         );

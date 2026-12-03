@@ -1,11 +1,9 @@
-//! The geometry, colour level, sort order and hover text of a usage bar, as pure functions of a
+//! The geometry, colour level and hover text of a usage bar, as pure functions of a
 //! row's raw amounts (CPU in nanocores, memory in bytes). The list draws what they say.
 //!
 //! A bar's fill is the usage, its end the limit, and a tick marks the request. Without a limit the
 //! bar ends at the request, and use past it is overflow. Without either there is no bar. A node's
 //! bar ends at its allocatable amount and its tick is what its pods request.
-
-use std::cmp::Ordering;
 
 use flint_core::metrics::{Share, share};
 
@@ -116,19 +114,6 @@ pub(in crate::ui) fn bar(used: u64, scale: Scale, threshold: u32) -> Option<Bar>
         tick,
         level,
     })
-}
-
-/// Compare two readings as exact fractions, using the common raw-usage scale for unbudgeted rows.
-pub(in crate::ui) fn compare(
-    a: (u64, Scale),
-    b: (u64, Scale),
-    raw_scale: u64,
-    descending: bool,
-) -> Ordering {
-    let a_end = a.1.end().unwrap_or(raw_scale);
-    let b_end = b.1.end().unwrap_or(raw_scale);
-    let order = (u128::from(a.0) * u128::from(b_end)).cmp(&(u128::from(b.0) * u128::from(a_end)));
-    if descending { order.reverse() } else { order }
 }
 
 /// The wording of the amounts a bar compares with.
@@ -249,34 +234,6 @@ mod tests {
     fn huge_amounts_do_not_overflow() {
         let bar = bar(u64::MAX, scale(None, Some(u64::MAX)), 100).unwrap();
         assert_eq!((bar.fill, bar.level), (1., BarLevel::Warning));
-    }
-
-    fn order(a: (u64, Scale), b: (u64, Scale), descending: bool) -> Ordering {
-        compare(a, b, 100, descending)
-    }
-
-    #[test]
-    fn rows_sort_by_their_share_of_the_limit_else_the_request() {
-        let half_of_limit = (50, scale(None, Some(100)));
-        let third_of_request = (10, scale(Some(30), None));
-        assert_eq!(
-            order(third_of_request, half_of_limit, false),
-            Ordering::Less
-        );
-        assert_eq!(
-            order(third_of_request, half_of_limit, true),
-            Ordering::Greater
-        );
-        // The limit wins over the request.
-        let by_limit = (50, scale(Some(10), Some(100)));
-        assert_eq!(order(by_limit, half_of_limit, false), Ordering::Equal);
-    }
-
-    #[test]
-    fn a_share_beats_a_larger_raw_amount() {
-        let busy_small = (90, scale(None, Some(100)));
-        let idle_large = (900, scale(None, Some(10_000)));
-        assert_eq!(order(idle_large, busy_small, false), Ordering::Less);
     }
 
     fn mi(amount: u64) -> String {

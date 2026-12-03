@@ -794,7 +794,7 @@ impl CombinedResourceList {
     ) -> Option<AnyWindowHandle> {
         self.reconcile_problem_selection(cx);
         self.computing = false;
-        self.view_ready = true;
+        let first_install = !std::mem::replace(&mut self.view_ready, true);
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
         self.remember_widths(&source, &computed.measured, cx);
@@ -828,7 +828,10 @@ impl CombinedResourceList {
                 .and_then(|id| model::line_of(&self.shown.list, &self.view, id));
             self.dirty = true;
         }
-        if sort_changed && let Some(line) = self.selected_line {
+        if sort_changed
+            && !first_install
+            && let Some(line) = self.selected_line
+        {
             self.scroll.scroll_to_item(line, ScrollStrategy::Center);
         }
         cx.notify();

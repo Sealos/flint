@@ -1738,7 +1738,7 @@ async fn new_columns_are_reported_before_the_next_frame(cx: &mut TestAppContext)
         ..(*fewer.rows[0]).clone()
     })];
     let state = list.update(cx, |list, cx| {
-        list.apply(Arc::new(fewer), vec![0].into(), None, None, cx);
+        list.apply(Arc::new(fewer), vec![0].into(), None, None, false, cx);
         list.view_state()
     });
     assert_eq!(state.columns, ["Name", "Age"]);
@@ -1746,7 +1746,7 @@ async fn new_columns_are_reported_before_the_next_frame(cx: &mut TestAppContext)
     // And back to more columns, which the stale indexes reported only in part.
     let state = list.update(cx, |list, cx| {
         let more = pods(&[("demo", "api", 3)], SyncState::Synced, 3);
-        list.apply(more, vec![0].into(), None, None, cx);
+        list.apply(more, vec![0].into(), None, None, false, cx);
         list.view_state()
     });
     assert_eq!(state.columns, ["Name", "Namespace", "Restarts"]);

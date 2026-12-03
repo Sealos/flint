@@ -313,6 +313,8 @@ pub struct ResourceList {
     /// Whether the last recompute applied the sort: its column was drawn then. When that
     /// changes with the layout (Wide toggled, the pane resized), the rows are sorted again.
     sort_drawn: bool,
+    /// Whether the rows on screen were installed sorted, to reveal the selection when that flips.
+    installed_sorted: bool,
     /// Tests: each filter-and-sort job waits for a permit from here before it finishes
     /// ([`ResourceList::hold_computes`]).
     #[cfg(test)]
@@ -490,6 +492,7 @@ impl ResourceList {
             laid_out_width: None,
             rows_in_one_namespace: false,
             sort_drawn: false,
+            installed_sorted: false,
             #[cfg(test)]
             compute_gate: None,
             #[cfg(test)]
@@ -929,9 +932,6 @@ impl ResourceList {
                     && !columns[sort.column].role.is_namespace_aggregate()
             }),
         };
-        if self.sort_drawn != job_sort.is_some() && self.selected.is_some() {
-            self.reveal_selected = true;
-        }
         self.sort_drawn = job_sort.is_some();
         let job_columns = columns.clone();
         let view = self.core.compute_view(snapshot.clone(), query);
@@ -1113,7 +1113,7 @@ impl ResourceList {
                 list.usage.set_values(usage);
                 list.shown_namespace_summary = namespace_summary;
                 list.problems.set_awaiting(awaiting);
-                list.apply(snapshot, rows, uid, position, cx);
+                list.apply(snapshot, rows, uid, position, job_sort.is_some(), cx);
                 if list.dirty {
                     list.recompute(cx);
                 }
@@ -1169,8 +1169,14 @@ impl ResourceList {
         rows: Arc<[u32]>,
         uid: Option<Box<str>>,
         position: Option<usize>,
+        sorted: bool,
         cx: &mut Context<Self>,
     ) {
+        // The sort turning on or off moves the selected row: show it where this result put it.
+        if self.installed_sorted != sorted {
+            self.installed_sorted = sorted;
+            self.reveal_selected |= self.selected.is_some();
+        }
         self.shown_columns = self.usage.columns_for(&snapshot.columns);
         self.reconcile_problem_selection(cx);
         self.shown = snapshot;
@@ -1183,8 +1189,11 @@ impl ResourceList {
             None => self.selected_ix = None,
             Some(selected) if Some(&selected.uid) == uid.as_ref() => {
                 self.selected_ix = position;
-                if let Some(ix) = position.filter(|_| self.reveal_selected) {
-                    self.reveal_selected = false;
+                // A row without a position here is filtered out: a later live update must not
+                // scroll to it when it comes back.
+                if std::mem::take(&mut self.reveal_selected)
+                    && let Some(ix) = position
+                {
                     self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
                 }
                 let found = find_row(&self.shown, selected.namespace.as_deref(), &selected.name)
@@ -2678,6 +2687,39 @@ impl RowMenuHost for ResourceList {
     }
 }
 
+/// The thickness of a scrollbar track. The rows keep this much free on their right, so the bar
+/// never covers a right-aligned value, and the vertical bar stops this far above the bottom.
+const SCROLLBAR_TRACK: f32 = 12.;
+
+/// How far Left and Right scroll a list sideways, in points.
+const KEY_SCROLL_STEP: f32 = 120.;
+
+impl ResourceList {
+    /// Left and Right scroll the table sideways while the rows (not the filter) have focus.
+    fn scroll_sideways(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if !self.focus.is_focused(window) || keystroke.modifiers.modified() {
+            return;
+        }
+        let step = match keystroke.key.as_str() {
+            "left" => KEY_SCROLL_STEP,
+            "right" => -KEY_SCROLL_STEP,
+            _ => return,
+        };
+        let mut offset = self.hscroll.offset();
+        let least = -self.hscroll.max_offset().x;
+        offset.x = (offset.x + px(step)).clamp(least, px(0.));
+        self.hscroll.set_offset(offset);
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
 /// Keep both tracks on the pane edge even when the row canvas extends past it.
 fn list_scrollbars(
     horizontal: &ScrollHandle,
@@ -2691,6 +2733,8 @@ fn list_scrollbars(
                 .absolute()
                 .inset_0()
                 .top(px(COLUMN_HEADER_HEIGHT))
+                // Leave the corner to the horizontal bar.
+                .bottom(px(SCROLLBAR_TRACK))
                 .child(
                     Scrollbar::vertical(vertical)
                         .id("list-vscrollbar")
@@ -2745,7 +2789,7 @@ impl Render for ResourceList {
                             v_flex()
                                 .h_full()
                                 .w_full()
-                                .min_w(px(total_width))
+                                .min_w(px(total_width + SCROLLBAR_TRACK))
                                 .child(self.render_header(theme, cx))
                                 .child(
                                     uniform_list(
@@ -2769,6 +2813,7 @@ impl Render for ResourceList {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .map(|el| Self::register_actions(el, cx))
+            .on_key_down(cx.listener(Self::scroll_sideways))
             .size_full()
             .min_w_0()
             .relative()

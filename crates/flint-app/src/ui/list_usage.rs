@@ -536,30 +536,20 @@ impl UsageValues {
         widest.max(USAGE_CHARS)
     }
 
-    /// Sort by share of the limit, or of the request when there is no limit. With neither,
-    /// compare raw usage against the largest reading in the displayed rows for this metric.
-    /// This gives every row a comparable fraction and keeps unbudgeted rows in raw quantity
-    /// order. Ties are stable and missing readings stay last in both directions.
+    /// Sort by the displayed raw quantity. Ties are stable and missing readings stay last in
+    /// both directions. The share of the limit only draws the bars and their colour.
     pub(in crate::ui) fn sorted(
         &self,
         rows: &[u32],
         role: ColumnRole,
         descending: bool,
     ) -> Option<Arc<[u32]>> {
-        let (values, scales) = self.of_role(role)?;
-        let value = |row: u32| {
-            let row = row as usize;
-            Some((self.known_value(values, row)?, *scales.get(row)?))
-        };
-        let raw_scale = rows
-            .iter()
-            .filter_map(|&i| self.known_value(values, i as usize))
-            .max()
-            .unwrap_or(0)
-            .max(1);
+        let (values, _) = self.of_role(role)?;
+        let value = |row: u32| self.known_value(values, row as usize);
         let mut sorted = rows.to_vec();
         sorted.sort_by(|&a, &b| match (value(a), value(b)) {
-            (Some(a), Some(b)) => list_usage_bar::compare(a, b, raw_scale, descending),
+            (Some(a), Some(b)) if descending => b.cmp(&a),
+            (Some(a), Some(b)) => a.cmp(&b),
             (a, b) => a.is_none().cmp(&b.is_none()),
         });
         Some(sorted.into())
@@ -1004,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_columns_sort_by_share_of_the_limit_then_request_then_raw_value() {
+    fn usage_columns_sort_by_the_displayed_quantity_whatever_the_limits() {
         let mk =
             |cpu: u64, scale: Scale| RowUsage::measured(usage(cpu, 1), scale, Scale::default());
         let values = UsageValues::collect(
@@ -1019,13 +1009,13 @@ mod tests {
         );
         let order = [0, 1, 2, 3];
         let up = values.sorted(&order, ColumnRole::CpuUsage, false).unwrap();
-        assert_eq!(&*up, &[1, 3, 2, 0]);
+        assert_eq!(&*up, &[1, 2, 3, 0]);
         let down = values.sorted(&order, ColumnRole::CpuUsage, true).unwrap();
-        assert_eq!(&*down, &[0, 2, 1, 3]);
+        assert_eq!(&*down, &[0, 3, 2, 1]);
     }
 
     #[test]
-    fn busy_best_effort_pods_sort_above_idle_limited_pods() {
+    fn raw_usage_orders_pods_whatever_their_limits() {
         let no_budget = Scale::default();
         let limit = Scale::new(None, Some(100));
         let values = UsageValues::collect(
@@ -1046,6 +1036,10 @@ mod tests {
         assert_eq!(
             &*values.sorted(&rows, ColumnRole::MemoryUsage, true).unwrap(),
             &[2, 1, 0, 3]
+        );
+        assert_eq!(
+            &*values.sorted(&rows, ColumnRole::CpuUsage, false).unwrap(),
+            &[0, 2, 1, 3]
         );
     }
 

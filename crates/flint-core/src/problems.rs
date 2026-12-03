@@ -57,32 +57,62 @@ pub enum StatusHealth {
 /// A compound status such as `Ready,SchedulingDisabled` takes its worst component.
 pub fn status_health(text: &str) -> StatusHealth {
     text.split(',')
-        .map(|part| match part.trim() {
-            w if w.starts_with("Init:") => StatusHealth::Waiting,
-            "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Waiting"
-            | "Released" | "SchedulingDisabled" | "Unknown" => StatusHealth::Waiting,
-            "Completed" | "Succeeded" => StatusHealth::Finished,
-            "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => {
-                StatusHealth::Healthy
-            }
-            "Failed"
-            | OOM_KILLED
-            | "Evicted"
-            | "NotReady"
-            | "Lost"
-            | "False"
-            | "ContainerStatusUnknown" => StatusHealth::Problem,
-            w if w.ends_with("Error")
-                || w.ends_with("BackOff")
-                || ProblemReason::of_image_pull(Some(w)).is_some()
-                || ProblemReason::of_job(Some(w)).is_some() =>
-            {
-                StatusHealth::Problem
-            }
-            _ => StatusHealth::Unrecognized,
-        })
+        .map(|part| single_status_health(part.trim()))
         .min()
         .unwrap_or(StatusHealth::Unrecognized)
+}
+
+/// One status word. An `Init:` prefix names the init container phase: `Init:2/3` is progress,
+/// anything else (`Init:CrashLoopBackOff`) is classified like the bare reason.
+fn single_status_health(part: &str) -> StatusHealth {
+    if let Some(rest) = part.strip_prefix("Init:") {
+        let progress = rest.split_once('/').is_some_and(|(n, m)| {
+            n.chars().all(|c| c.is_ascii_digit()) && m.chars().all(|c| c.is_ascii_digit())
+        });
+        return if progress {
+            StatusHealth::Waiting
+        } else {
+            match single_status_health(rest) {
+                StatusHealth::Unrecognized => StatusHealth::Waiting,
+                other => other,
+            }
+        };
+    }
+    match part {
+        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Waiting"
+        | "Released" | "SchedulingDisabled" | "SchedulingGated" | "Unknown" => {
+            StatusHealth::Waiting
+        }
+        "Completed" | "Succeeded" => StatusHealth::Finished,
+        "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => {
+            StatusHealth::Healthy
+        }
+        "Failed"
+        | OOM_KILLED
+        | "Evicted"
+        | "NotReady"
+        | "Lost"
+        | "False"
+        | "ContainerStatusUnknown"
+        | "NodeAffinity"
+        | "Shutdown"
+        | "Terminated" => StatusHealth::Problem,
+        w if w.starts_with("Signal:") => StatusHealth::Problem,
+        w if w
+            .strip_prefix("ExitCode:")
+            .is_some_and(|code| code.trim() != "0") =>
+        {
+            StatusHealth::Problem
+        }
+        w if w.ends_with("Error")
+            || w.ends_with("BackOff")
+            || ProblemReason::of_image_pull(Some(w)).is_some()
+            || ProblemReason::of_job(Some(w)).is_some() =>
+        {
+            StatusHealth::Problem
+        }
+        _ => StatusHealth::Unrecognized,
+    }
 }
 
 /// Restarts a container needs before a back-off counts as a crash loop.

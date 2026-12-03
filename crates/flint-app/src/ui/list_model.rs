@@ -638,9 +638,11 @@ pub fn shed_columns(
     }
 }
 
-/// Narrows the Namespace column, then the Name column, down to their minimums when the drawn
-/// columns are wider than `room`, so the status columns to their right stay in view instead of
-/// scrolling off. Namespaces go first: they repeat down the list and the namespace filter names
+/// Narrows the Namespace column, then the Name column, down to their minimums when the columns
+/// that must fit at first (up to and including Status, or up to the last identity column when
+/// there is no Status) are wider than `room`, so the status columns to their right stay in view
+/// instead of scrolling off. Columns after those scroll sideways and never cost a name its
+/// width. Namespaces go first: they repeat down the list and the namespace filter names
 /// them, while the name is what tells rows apart. Long names truncate in the middle and show in
 /// full in a tooltip.
 pub fn squeeze_identity(
@@ -650,11 +652,22 @@ pub fn squeeze_identity(
     name_min: f32,
     namespace_min: f32,
 ) {
+    let fixed = drawn
+        .iter()
+        .position(|&(i, _)| {
+            columns[i].role == ColumnRole::Value && columns[i].name.eq_ignore_ascii_case("Status")
+        })
+        .or_else(|| {
+            drawn.iter().rposition(|&(i, _)| {
+                matches!(columns[i].role, ColumnRole::Name | ColumnRole::Namespace)
+            })
+        })
+        .map_or(0, |last| last + 1);
     for (role, min) in [
         (ColumnRole::Namespace, namespace_min),
         (ColumnRole::Name, name_min),
     ] {
-        let total: f32 = drawn.iter().map(|(_, w)| w).sum();
+        let total: f32 = drawn[..fixed].iter().map(|(_, w)| w).sum();
         if total <= room {
             return;
         }
@@ -1886,6 +1899,14 @@ mod tests {
         let mut mid = drawn();
         squeeze_identity(&mut mid, &columns, 800., name_min, namespace_min);
         assert_eq!((mid[0].1, mid[1].1), (348., 84.));
+
+        // Columns after Status overflow into the scroll instead of shrinking the names.
+        let mut tail = drawn();
+        tail.push((6, 300.));
+        let mut columns_tail = columns.clone();
+        columns_tail.push(col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number));
+        squeeze_identity(&mut tail, &columns_tail, 1000., name_min, namespace_min);
+        assert_eq!(tail[0].1, 400., "a trailing column does not truncate names");
 
         // The list's 360 px minimum beside a detail pane: Status starts well inside the list.
         let mut tight = drawn();
