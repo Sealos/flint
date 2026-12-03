@@ -39,15 +39,12 @@ fn has_usage_columns(state: &Value) -> bool {
     columns.contains(&json!("CPU")) || columns.contains(&json!("Memory"))
 }
 
-// covers UP-61: with metrics-server the pod and workload lists show the CPU and Memory columns,
-// wide enough that none is shed.
+// covers UP-61: with metrics-server the pod and workload lists show the CPU and Memory columns.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_61_with_metrics_server_the_pod_and_workload_lists_show_cpu_and_memory() -> Result<()> {
     let (cluster, app) = fake_app(Options::default())?;
-    // At the default width a fixture pod's long name keeps its comfort width, and the usage
-    // columns, rightmost, are the first to go (the list_usage.rs unit tests, such as
-    // `a_narrow_list_drops_memory_then_cpu_but_keeps_the_sorted_one`, cover that).
+    // Include both usage bars in the screenshot without scrolling.
     let applied = app.request(
         "resize_window",
         json!({"width": USAGE_WIDTH, "height": 800}),

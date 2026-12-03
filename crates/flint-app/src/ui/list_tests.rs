@@ -424,11 +424,13 @@ async fn a_text_filter_keeps_the_column_widths(cx: &mut TestAppContext) {
 }
 
 // covers UP-23: beside an open detail pane the list is narrow; the names of one workload must
-// stay distinguishable (cut in the middle), and NAMESPACE keeps room for its header.
+// stay distinguishable (cut in the middle), and NAMESPACE keeps room for its header. Only the
+// columns through Namespace (no Status here) count against the width, so the pane is narrower
+// than Name plus Namespace need (about 380 px) for the names to give way.
 #[gpui_kit::test]
 async fn a_narrow_list_cuts_names_in_the_middle(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_sized(cx, core, "Pods", 400.);
+    let (window, list) = open_sized(cx, core, "Pods", 300.);
     list.update(cx, |list, cx| {
         list.set_snapshot(
             pods(
@@ -470,7 +472,8 @@ async fn a_narrow_list_cuts_names_in_the_middle(cx: &mut TestAppContext) {
     );
     assert!(
         names.iter().all(|n| n.contains('…')),
-        "names are not cut: {names:?}"
+        "names are not cut in a 300 px pane (Name {} wide, Namespace {namespace} wide): {names:?}",
+        header_width(cx, window, "Name"),
     );
 }
 
@@ -570,8 +573,7 @@ async fn a_narrow_list_keeps_name_and_status_readable(cx: &mut TestAppContext) {
     assert!(status_end <= 400., "Status ends at {status_end}");
 }
 
-// covers UP-20, UP-23, #779: when the columns through Status fit, they all show; Restarts and
-// Age may give way to the name.
+// covers UP-20, UP-23: when the columns through Status fit, they all show.
 #[gpui_kit::test]
 async fn a_narrow_list_hides_nothing_when_status_fits(cx: &mut TestAppContext) {
     let (core, _dir) = core();
@@ -628,46 +630,31 @@ async fn namespace_stays_until_the_scoped_rows_arrive(cx: &mut TestAppContext) {
     .await;
 }
 
-// covers UP-20, UP-61, #779: a narrow pod list with usage drops its trailing columns rightmost
-// first (Memory, CPU, Age, Restarts) before a long name narrows below its comfort width, and never
-// Name, Namespace or Status. As wide as the default window's list, Restarts and Age stay; a wider
-// list shows CPU and Memory too.
 #[gpui_kit::test]
-async fn a_narrow_list_drops_usage_before_age_and_restarts(cx: &mut TestAppContext) {
-    const TRAILING: [&str; 4] = ["Memory", "CPU", "Age", "Restarts"];
-    let long = "podinfo-frontend-canary-7b9c8d5f4-abcde-with-xy";
-    assert_eq!(long.chars().count(), 47);
-    let mut all_shown = false;
-    for width in (600..=1300).step_by(20) {
-        let width = width as f32;
-        let (core, _dir) = core();
-        let (window, list) = open_sized(cx, core, "Pods", width);
-        list.update(cx, |list, cx| {
-            list.pin_usage_source(super::list_usage::UsageSource::Unknown, cx);
-        });
-        let pod = pod_like("pods", long, "CrashLoopBackOff");
-        show_narrow(cx, window, &list, pod, &[NARROW_NAMESPACE, "demo"]).await;
-        for column in ["Name", "Namespace", "Status"] {
-            assert!(
-                has_header(cx, window, column),
-                "{width}: {column} is hidden"
-            );
-        }
-        let hidden: Vec<bool> = TRAILING
-            .iter()
-            .map(|column| !has_header(cx, window, column))
-            .collect();
-        // The hidden columns lead the order: none goes while one before it stays.
+async fn trailing_columns_remain_reachable_by_horizontal_scroll(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 400.);
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(super::list_usage::UsageSource::Unknown, cx);
+    });
+    let pod = pod_like("pods", LONG_POD, "CrashLoopBackOff");
+    show_narrow(cx, window, &list, pod, &[NARROW_NAMESPACE]).await;
+    let columns = list.read_with(cx, |list, _| list.view_state().columns);
+    for column in ["Name", "Status", "Age", "Restarts", "CPU", "Memory"] {
         assert!(
-            hidden.windows(2).all(|pair| pair[0] || !pair[1]),
-            "{width}: hidden {hidden:?} of {TRAILING:?}"
+            columns.iter().any(|name| name == column),
+            "{column} is hidden"
         );
-        if width == 860. {
-            assert_eq!(hidden, [true, true, false, false], "{width}");
-        }
-        all_shown |= hidden.iter().all(|h| !h);
     }
-    assert!(all_shown, "no width shows every column");
+    list.update(cx, |list, cx| {
+        let right = list.hscroll.max_offset().x;
+        assert!(right > px(0.));
+        list.hscroll.set_offset(Point::new(-right, px(0.)));
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(header_end(cx, window, "Memory") <= 400.5);
 }
 
 // covers UP-22: a CRD's own Ready printer column is never left out.
@@ -1754,7 +1741,7 @@ async fn new_columns_are_reported_before_the_next_frame(cx: &mut TestAppContext)
         ..(*fewer.rows[0]).clone()
     })];
     let state = list.update(cx, |list, cx| {
-        list.apply(Arc::new(fewer), vec![0].into(), None, None, cx);
+        list.apply(Arc::new(fewer), vec![0].into(), None, None, false, cx);
         list.view_state()
     });
     assert_eq!(state.columns, ["Name", "Age"]);
@@ -1762,7 +1749,7 @@ async fn new_columns_are_reported_before_the_next_frame(cx: &mut TestAppContext)
     // And back to more columns, which the stale indexes reported only in part.
     let state = list.update(cx, |list, cx| {
         let more = pods(&[("demo", "api", 3)], SyncState::Synced, 3);
-        list.apply(more, vec![0].into(), None, None, cx);
+        list.apply(more, vec![0].into(), None, None, false, cx);
         list.view_state()
     });
     assert_eq!(state.columns, ["Name", "Namespace", "Restarts"]);

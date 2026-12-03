@@ -584,41 +584,6 @@ fn ranked_keys(columns: &[Column]) -> Vec<String> {
         .collect()
 }
 
-/// The columns to draw when `available` points are free: every default column, plus the
-/// `-o wide` ones when `show_wide` is set and they fit. When even the default columns do not fit,
-/// the table scrolls sideways. Returns the columns with their widths, and how many wide columns
-/// were left out for lack of room.
-pub fn fit_columns(
-    columns: &[Column],
-    width_of: impl Fn(usize) -> f32,
-    show_wide: bool,
-    available: Option<f32>,
-) -> (Vec<(usize, f32)>, usize) {
-    let all: Vec<(usize, f32)> = visible_columns(columns, show_wide)
-        .into_iter()
-        .map(|i| (i, width_of(i)))
-        .collect();
-    let total: f32 = all.iter().map(|(_, w)| w).sum();
-    match available {
-        Some(room) if show_wide && total > room => {
-            // Drop wide columns from the right until the rest fits (or none is left).
-            let mut kept = all;
-            let mut dropped = 0;
-            let mut total = total;
-            while total > room {
-                let Some(pos) = kept.iter().rposition(|(i, _)| columns[*i].priority > 0) else {
-                    break;
-                };
-                total -= kept[pos].1;
-                kept.remove(pos);
-                dropped += 1;
-            }
-            (kept, dropped)
-        }
-        _ => (all, 0),
-    }
-}
-
 /// Which columns a narrow list may leave out.
 #[derive(Debug, Clone, Copy)]
 pub struct ShedRules {
@@ -673,57 +638,11 @@ pub fn shed_columns(
     }
 }
 
-/// The width in characters a name is given before the columns after Status start to go: enough
-/// for a pod's generated name (`podinfo-5d9c7b8d6d-b8chj`) in full.
-pub const NAME_COMFORT_CHARS: usize = 30;
-
-/// Leaves out the columns after Status, the rightmost first, while the drawn columns would leave
-/// the Name column less than `name_target` of `room`, so a name is not cut while a trailing
-/// Restarts or Age could go instead. Only those two can go (a custom printer column stays,
-/// reachable by scrolling), never one for which `keep` holds (the one the list is sorted by).
-/// Namespace counts at `namespace_min`, as it narrows before Name does. A list without Status
-/// sheds nothing, as in [`shed_columns`]: the table scrolls sideways there.
-pub fn shed_trailing(
-    drawn: &mut Vec<(usize, f32)>,
-    columns: &[Column],
-    room: f32,
-    (name_target, namespace_min): (f32, f32),
-    keep: impl Fn(usize) -> bool,
-) {
-    let Some(status) = drawn.iter().position(|&(i, _)| {
-        columns[i].role == ColumnRole::Value && columns[i].name.eq_ignore_ascii_case("Status")
-    }) else {
-        return;
-    };
-    let others = |drawn: &[(usize, f32)]| -> f32 {
-        drawn
-            .iter()
-            .filter(|&&(i, _)| columns[i].role != ColumnRole::Name)
-            .map(|&(i, width)| match columns[i].role {
-                ColumnRole::Namespace => width.min(namespace_min),
-                _ => width,
-            })
-            .sum()
-    };
-    while others(drawn) + name_target > room {
-        let Some(pos) = drawn
-            .iter()
-            .rposition(|&(i, _)| {
-                let optional = columns[i].role == ColumnRole::Age
-                    || columns[i].name.eq_ignore_ascii_case("Restarts");
-                optional && !keep(i)
-            })
-            .filter(|&pos| pos > status)
-        else {
-            return;
-        };
-        drawn.remove(pos);
-    }
-}
-
-/// Narrows the Namespace column, then the Name column, down to their minimums when the drawn
-/// columns are wider than `room`, so the status columns to their right stay in view instead of
-/// scrolling off. Namespaces go first: they repeat down the list and the namespace filter names
+/// Narrows the Namespace column, then the Name column, down to their minimums when the columns
+/// that must fit at first (up to and including Status, or up to the last identity column when
+/// there is no Status) are wider than `room`, so the status columns to their right stay in view
+/// instead of scrolling off. Columns after those scroll sideways and never cost a name its
+/// width. Namespaces go first: they repeat down the list and the namespace filter names
 /// them, while the name is what tells rows apart. Long names truncate in the middle and show in
 /// full in a tooltip.
 pub fn squeeze_identity(
@@ -733,11 +652,22 @@ pub fn squeeze_identity(
     name_min: f32,
     namespace_min: f32,
 ) {
+    let fixed = drawn
+        .iter()
+        .position(|&(i, _)| {
+            columns[i].role == ColumnRole::Value && columns[i].name.eq_ignore_ascii_case("Status")
+        })
+        .or_else(|| {
+            drawn.iter().rposition(|&(i, _)| {
+                matches!(columns[i].role, ColumnRole::Name | ColumnRole::Namespace)
+            })
+        })
+        .map_or(0, |last| last + 1);
     for (role, min) in [
         (ColumnRole::Namespace, namespace_min),
         (ColumnRole::Name, name_min),
     ] {
-        let total: f32 = drawn.iter().map(|(_, w)| w).sum();
+        let total: f32 = drawn[..fixed].iter().map(|(_, w)| w).sum();
         if total <= room {
             return;
         }
@@ -937,47 +867,19 @@ pub fn cell_tone(column: &str, text: &str, finished: bool) -> Tone {
 /// The tone of a status word, as kubectl prints it. A node's `Ready,SchedulingDisabled` is
 /// judged by its worst part.
 fn status_tone(text: &str) -> Tone {
-    text.split(',')
-        .map(|part| word_tone(part.trim()))
-        .max_by_key(|tone| match tone {
-            Tone::Danger => 3,
-            Tone::Warning => 2,
-            Tone::Muted => 1,
-            Tone::Normal => 0,
-        })
-        .unwrap_or(Tone::Normal)
-}
-
-fn word_tone(word: &str) -> Tone {
-    // Init containers: `Init:0/2` is waiting, `Init:Error` and `Init:CrashLoopBackOff` failed.
-    let word = word.strip_prefix("Init:").unwrap_or(word);
-    match word {
-        "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => Tone::Normal,
-        "Completed" | "Succeeded" => Tone::Muted,
-        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Waiting"
-        | "Released" | "SchedulingDisabled" | "Unknown" => Tone::Warning,
-        "Failed"
-        | "Error"
-        | "CrashLoopBackOff"
-        | "ImagePullBackOff"
-        | "ErrImagePull"
-        | "ErrImageNeverPull"
-        | "InvalidImageName"
-        | "OOMKilled"
-        | "Evicted"
-        | "NotReady"
-        | "Lost"
-        | "False"
-        | "ContainerStatusUnknown"
-        | "DeadlineExceeded"
-        | "BackoffLimitExceeded"
-        | "RunContainerError"
-        | "StartError" => Tone::Danger,
-        // `CreateContainerConfigError`, `CreateContainerError`, `PreStopHookError`, ...
-        w if w.ends_with("Error") || w.ends_with("BackOff") => Tone::Danger,
-        // `Init:0/2`: init containers still running.
-        w if w.contains('/') => Tone::Warning,
-        _ => Tone::Normal,
+    use flint_core::problems::{StatusHealth, status_health};
+    // Keep an init container's failure visible while the pod is in the initializing group.
+    if text
+        .strip_prefix("Init:")
+        .is_some_and(|reason| status_health(reason) == StatusHealth::Problem)
+    {
+        return Tone::Danger;
+    }
+    match status_health(text) {
+        StatusHealth::Problem => Tone::Danger,
+        StatusHealth::Waiting => Tone::Warning,
+        StatusHealth::Finished => Tone::Muted,
+        StatusHealth::Healthy | StatusHealth::Unrecognized => Tone::Normal,
     }
 }
 
@@ -1567,11 +1469,6 @@ mod tests {
         assert_eq!(sort_column(&columns, Some(&node), &narrow), None);
         let wide = visible_columns(&columns, true);
         assert_eq!(sort_column(&columns, Some(&node), &wide), Some(6));
-        // Wide is on, but a narrow pane leaves Node out: suspended too.
-        let (fitted, dropped) = fit_columns(&columns, |_| 100., true, Some(650.));
-        assert_eq!(dropped, 1);
-        let fitted: Vec<usize> = fitted.into_iter().map(|(i, _)| i).collect();
-        assert_eq!(sort_column(&columns, Some(&node), &fitted), None);
     }
 
     // covers UP-21
@@ -1900,32 +1797,6 @@ mod tests {
         assert_eq!(widths.chars(0, &other[0]), NAME_MIN_CHARS);
     }
 
-    // covers UP-20
-    #[test]
-    fn a_narrow_list_drops_wide_columns_first_then_scrolls() {
-        let columns = pod_columns();
-        let width = |_: usize| 100.0;
-        // Room for everything.
-        let (all, dropped) = fit_columns(&columns, width, true, Some(700.0));
-        assert_eq!(all.len(), 7);
-        assert_eq!(dropped, 0);
-        // Narrow: the wide columns go, right to left, until the rest fits.
-        let (some, dropped) = fit_columns(&columns, width, true, Some(600.0));
-        assert_eq!(
-            some.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            [0, 1, 2, 3, 4, 5]
-        );
-        assert_eq!(dropped, 1);
-        // Narrower than the default columns: those stay, and the table scrolls.
-        let (default, dropped) = fit_columns(&columns, width, true, Some(300.0));
-        assert_eq!(default.len(), 5);
-        assert_eq!(dropped, 2);
-        let (default, dropped) = fit_columns(&columns, width, false, Some(300.0));
-        assert_eq!((default.len(), dropped), (5, 0));
-        // Before the first layout the room is unknown: show what was asked for.
-        assert_eq!(fit_columns(&columns, width, true, None).0.len(), 7);
-    }
-
     #[test]
     fn only_lists_with_ages_or_times_tick() {
         let columns = pod_columns();
@@ -2019,15 +1890,37 @@ mod tests {
         squeeze_identity(&mut roomy, &columns, 1000., name_min, namespace_min);
         assert_eq!(roomy, drawn(), "nothing changes when everything fits");
 
-        // A little short: only Namespace gives way, and the names stay whole.
+        // The columns through Status need 782 px (400 + 170 + 60 + 152). A little short: only
+        // Namespace gives way, and the names stay whole.
         let mut close = drawn();
-        squeeze_identity(&mut close, &columns, 900., name_min, namespace_min);
-        assert_eq!((close[0].1, close[1].1), (400., 132.));
+        squeeze_identity(&mut close, &columns, 700., name_min, namespace_min);
+        assert_eq!(
+            (close[0].1, close[1].1),
+            (400., 88.),
+            "Name and Namespace widths at 700 px"
+        );
 
         // Mid-size: Namespace is at its minimum, then Name gives way.
         let mut mid = drawn();
-        squeeze_identity(&mut mid, &columns, 800., name_min, namespace_min);
-        assert_eq!((mid[0].1, mid[1].1), (348., 84.));
+        squeeze_identity(&mut mid, &columns, 650., name_min, namespace_min);
+        assert_eq!(
+            (mid[0].1, mid[1].1),
+            (354., 84.),
+            "Name and Namespace widths at 650 px"
+        );
+
+        // Columns after Status overflow into the scroll instead of shrinking the names: the
+        // columns through Status fit in 800 px, the whole row does not.
+        let mut tail = drawn();
+        tail.push((6, 300.));
+        let mut columns_tail = columns.clone();
+        columns_tail.push(col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number));
+        squeeze_identity(&mut tail, &columns_tail, 800., name_min, namespace_min);
+        assert_eq!(
+            (tail[0].1, tail[1].1),
+            (400., 170.),
+            "a trailing column does not truncate names"
+        );
 
         // The list's 360 px minimum beside a detail pane: Status starts well inside the list.
         let mut tight = drawn();
@@ -2108,52 +2001,41 @@ mod tests {
         assert_eq!(drawn.len(), 2);
     }
 
-    // covers #779: a name is not cut while a trailing column could go instead.
     #[test]
-    fn trailing_columns_go_before_a_name_is_cut() {
-        let columns = vec![
-            col("Name", 0, ColumnRole::Name, ColumnType::String),
-            col("Status", 0, ColumnRole::Value, ColumnType::String),
-            col("Restarts", 0, ColumnRole::Value, ColumnType::Integer),
-            col("Age", 0, ColumnRole::Age, ColumnType::String),
-        ];
-        let shed = |room: f32, keep: Option<usize>| {
-            let mut drawn = vec![(0, 300.), (1, 152.), (2, 80.), (3, 76.)];
-            shed_trailing(&mut drawn, &columns, room, (270., 110.), |i| {
-                Some(i) == keep
-            });
-            drawn.into_iter().map(|(i, _)| i).collect::<Vec<_>>()
+    fn narrow_layout_keeps_wide_and_usage_columns_at_their_measured_widths() {
+        let mut columns = pod_columns();
+        columns.insert(3, col("Status", 0, ColumnRole::Value, ColumnType::String));
+        columns.extend([
+            col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number),
+            col("Memory", 0, ColumnRole::MemoryUsage, ColumnType::Number),
+        ]);
+        let mut drawn: Vec<_> = visible_columns(&columns, true)
+            .into_iter()
+            .map(|i| (i, 200.))
+            .collect();
+        let rules = ShedRules {
+            ready_repeats_status: true,
+            one_namespace: true,
         };
-        // 152 + 80 + 76 + 270 = 578.
-        assert_eq!(shed(578., None), [0, 1, 2, 3], "everything fits");
-        assert_eq!(shed(577., None), [0, 1, 2], "Age first");
-        assert_eq!(shed(497., None), [0, 1], "then Restarts");
-        assert_eq!(shed(300., None), [0, 1], "Status and Name stay");
-        assert_eq!(shed(300., Some(2)), [0, 1, 2], "the sorted column stays");
-        // A list without Status scrolls instead.
-        let plain = [columns[0].clone(), columns[2].clone(), columns[3].clone()];
-        let mut drawn = vec![(0, 300.), (1, 80.), (2, 76.)];
-        shed_trailing(&mut drawn, &plain, 100., (270., 110.), |_| false);
-        assert_eq!(drawn.len(), 3);
-        // A custom column after Status scrolls instead of going.
-        let custom = [
-            columns[0].clone(),
-            columns[1].clone(),
-            col("Version", 0, ColumnRole::Value, ColumnType::String),
-        ];
-        let mut drawn = vec![(0, 300.), (1, 152.), (2, 80.)];
-        shed_trailing(&mut drawn, &custom, 100., (270., 110.), |_| false);
-        assert_eq!(drawn.len(), 3);
-        // Namespace counts at its minimum: 110 + 152 + 76 + 270 fits 608.
-        let spaced = [
-            columns[0].clone(),
-            col("Namespace", 0, ColumnRole::Namespace, ColumnType::String),
-            columns[1].clone(),
-            columns[3].clone(),
-        ];
-        let mut drawn = vec![(0, 300.), (1, 170.), (2, 152.), (3, 76.)];
-        shed_trailing(&mut drawn, &spaced, 608., (270., 110.), |_| false);
-        assert_eq!(drawn.len(), 4);
+        shed_columns(&mut drawn, &columns, 100., 152., 110., rules, |_| false);
+        squeeze_identity(&mut drawn, &columns, 100., 152., 110.);
+        let kept: Vec<_> = drawn
+            .iter()
+            .map(|&(i, w)| (columns[i].name.as_ref(), w))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("Name", 152.),
+                ("Status", 200.),
+                ("Restarts", 200.),
+                ("Age", 200.),
+                ("IP", 200.),
+                ("Node", 200.),
+                ("CPU", 200.),
+                ("Memory", 200.)
+            ]
+        );
     }
 
     // covers UP-20, UP-25, UP-27: a long name must not be cut while the list has room.
