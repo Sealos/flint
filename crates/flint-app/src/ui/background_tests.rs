@@ -54,18 +54,44 @@ fn only_clusters_still_kept_watching_count() {
     );
 }
 
-// With watches, closing the last window keeps Flint running; with none, it quits.
+// With watches, closing the last window keeps Flint running; with none, it quits. With no way to
+// bring a window back, it quits too.
 #[test]
 fn watches_keep_flint_running_and_none_quits() {
-    assert_eq!(after_last_window(0), LastWindow::Quit);
+    assert_eq!(after_last_window(0, true), LastWindow::Quit);
     assert_eq!(
-        after_last_window(1),
+        after_last_window(1, true),
         LastWindow::KeepRunning { watching: 1 }
     );
     assert_eq!(
-        after_last_window(3),
+        after_last_window(3, true),
         LastWindow::KeepRunning { watching: 3 }
     );
+    assert_eq!(after_last_window(3, false), LastWindow::Quit);
+}
+
+// The selected cluster is let go on close only with no keep-watching choice: disconnecting would
+// also drop a saved or session choice.
+#[test]
+fn only_a_selection_with_no_watch_choice_is_let_go() {
+    use super::background::released_on_close;
+    let off = view(KeepWatching::Off);
+    let unsaved = KeepWatchView {
+        saved: false,
+        ..off.clone()
+    };
+    assert!(released_on_close(None));
+    assert!(released_on_close(Some(&unsaved)));
+    assert!(
+        !released_on_close(Some(&off)),
+        "saved on, off for the session"
+    );
+    let session = KeepWatchView {
+        session: Some(false),
+        ..unsaved.clone()
+    };
+    assert!(!released_on_close(Some(&session)));
+    assert!(!released_on_close(Some(&view(KeepWatching::Watching))));
 }
 
 #[test]
@@ -128,6 +154,7 @@ async fn installed(
                 cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Blank))
                     .unwrap();
             },
+            true,
             cx,
         )
     });

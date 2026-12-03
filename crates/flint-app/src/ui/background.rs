@@ -41,9 +41,11 @@ pub enum LastWindow {
     KeepRunning { watching: usize },
 }
 
-/// What closing the last window does while `watching` clusters are kept watching.
-pub fn after_last_window(watching: usize) -> LastWindow {
-    if watching == 0 {
+/// What closing the last window does while `watching` clusters are kept watching. `reachable`
+/// says whether a window can be brought back: with no way back (no Dock, and no socket for a
+/// second launch to reach), Flint quits rather than run on where nobody can stop it.
+pub fn after_last_window(watching: usize, reachable: bool) -> LastWindow {
+    if watching == 0 || !reachable {
         LastWindow::Quit
     } else {
         LastWindow::KeepRunning { watching }
@@ -78,6 +80,8 @@ pub struct Background {
     posted: Option<String>,
     /// The app is quitting: windows closing on the way out post nothing.
     quitting: bool,
+    /// A window can be brought back with none open ([`after_last_window`]).
+    reachable: bool,
     /// What the OS answered for the notice, once it did.
     #[cfg_attr(not(any(test, feature = "automation")), allow(dead_code))]
     delivery: Option<Result<(), DeliveryError>>,
@@ -86,11 +90,13 @@ pub struct Background {
 impl Global for Background {}
 
 /// Makes closing the last window quit only while nothing is kept watching. `open` opens a main
-/// window, for [`show_window`].
+/// window, for [`show_window`]. `relaunch_reaches` says whether launching Flint again reaches
+/// this app ([`super::single_instance`]); on macOS the Dock icon always does.
 pub fn install(
     model: Entity<ClustersModel>,
     sender: Arc<dyn NotificationSender>,
     open: impl Fn(&mut App) + 'static,
+    relaunch_reaches: bool,
     cx: &mut App,
 ) {
     cx.set_global(Background {
@@ -99,6 +105,7 @@ pub fn install(
         open: Rc::new(open),
         posted: None,
         quitting: false,
+        reachable: relaunch_reaches || cfg!(target_os = "macos"),
         delivery: None,
     });
     cx.on_window_closed(|cx, _| {
@@ -125,7 +132,8 @@ pub fn watching(cx: &App) -> usize {
 }
 
 fn last_window_closed(cx: &mut App) {
-    match after_last_window(watching(cx)) {
+    let reachable = cx.try_global::<Background>().is_some_and(|bg| bg.reachable);
+    match after_last_window(watching(cx), reachable) {
         LastWindow::Quit => super::closing::quit_now(cx),
         LastWindow::KeepRunning { watching } => {
             tracing::info!(
@@ -143,9 +151,9 @@ fn keeps(view: Option<&KeepWatchView>) -> bool {
     view.is_some_and(|view| matches!(view.status, KeepWatching::Watching | KeepWatching::Paused))
 }
 
-/// Ends what only the window was holding: the running set, and the selected cluster unless it is
-/// kept watching. With no window nobody is looking at them, and only the clusters chosen to be
-/// kept watching may still be read (UP-91).
+/// Ends what only the window was holding: the running set, and the selected cluster when it has
+/// no keep-watching choice at all. With no window nobody is looking at them, and only the
+/// clusters chosen to be kept watching should still be read (UP-91).
 fn release_foreground(cx: &mut App) {
     let Some(model) = cx.try_global::<Background>().map(|bg| bg.model.clone()) else {
         return;
@@ -155,11 +163,18 @@ fn release_foreground(cx: &mut App) {
         drop(model.core().admit_running_set(Vec::new()));
         let active = model.active_cluster().map(|c| c.info.name.clone());
         if let Some(active) = active
-            && !keeps(model.keep_watching(&active))
+            && released_on_close(model.keep_watching(&active))
         {
             model.disconnect(active);
         }
     });
+}
+
+/// Whether closing the last window disconnects the selected cluster with keep-watching `view`.
+/// Disconnecting also ends a cluster's keep-watching choices, saved and for the session, so a
+/// cluster with any choice stays selected instead: watching, saved on, or set for this session.
+pub fn released_on_close(view: Option<&KeepWatchView>) -> bool {
+    !keeps(view) && view.is_none_or(|view| !view.saved && view.session.is_none())
 }
 
 /// Posts the notice, once per run.

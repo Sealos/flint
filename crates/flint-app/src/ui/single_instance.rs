@@ -22,6 +22,7 @@ const LOCK_NAME: &str = "instance.lock";
 const REOPEN: &str = "reopen";
 const DONE: &str = "ok";
 const NOT_SHOWN: &str = "failed";
+const OTHER_KUBECONFIG: &str = "other-kubeconfig";
 const UNKNOWN: &str = "unknown";
 
 /// How long the running app waits for its window to show before it answers.
@@ -44,10 +45,15 @@ pub enum Claim {
 pub struct Instance {
     listener: UnixListener,
     file: SocketFile,
+    /// The kubeconfig files this app reads, as `KUBECONFIG` names them.
+    kubeconfig: String,
 }
 
-/// Claims the config directory `dir`, or hands this launch to the Flint already running there.
-pub fn claim(dir: &Path) -> Claim {
+/// Claims the config directory `dir`, or hands this launch to the Flint already running there
+/// when it reads the same `kubeconfig` (the `KUBECONFIG` value, empty when unset). One reading
+/// other files is not handed the launch: it would show other clusters than asked for.
+pub fn claim(dir: &Path, kubeconfig: &str) -> Claim {
+    let kubeconfig = one_line(kubeconfig);
     let path = socket_path(dir);
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Claim::Unavailable(e);
@@ -59,7 +65,11 @@ pub fn claim(dir: &Path) -> Claim {
         Err(e) => return Claim::Unavailable(e),
     };
     match local_socket::bind(&path) {
-        Ok((listener, file)) => Claim::First(Instance { listener, file }),
+        Ok((listener, file)) => Claim::First(Instance {
+            listener,
+            file,
+            kubeconfig,
+        }),
         // A live socket, or one another launch put in place a moment ago.
         Err(e)
             if matches!(
@@ -67,7 +77,7 @@ pub fn claim(dir: &Path) -> Claim {
                 io::ErrorKind::AddrInUse | io::ErrorKind::AlreadyExists
             ) =>
         {
-            match ask_to_reopen(&path) {
+            match ask_to_reopen(&path, &kubeconfig) {
                 Ok(()) => Claim::Handed,
                 Err(asked) => Claim::Unavailable(io::Error::new(
                     asked.kind(),
@@ -107,11 +117,11 @@ fn lock(dir: &Path) -> io::Result<std::fs::File> {
 }
 
 /// Asks the Flint listening at `path` to show a window, and waits for its answer.
-fn ask_to_reopen(path: &Path) -> io::Result<()> {
+fn ask_to_reopen(path: &Path, kubeconfig: &str) -> io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(ANSWER_WAIT))?;
     stream.set_write_timeout(Some(ANSWER_WAIT))?;
-    stream.write_all(format!("{REOPEN}\n").as_bytes())?;
+    stream.write_all(format!("{REOPEN} {kubeconfig}\n").as_bytes())?;
     let mut answer = String::new();
     BufReader::new(stream).read_line(&mut answer)?;
     if answer.trim() == DONE {
@@ -126,16 +136,24 @@ impl Instance {
     /// whether a window is open now; the launch that asked is told so. Returns the file to remove
     /// when the app quits.
     pub fn serve(self, reopen: impl Fn() -> bool + Send + Sync + 'static) -> SocketFile {
+        let ours = self.kubeconfig;
         local_socket::serve(self.listener, "instance", move |line| {
-            let answer = match line {
-                REOPEN if reopen() => DONE,
-                REOPEN => NOT_SHOWN,
+            // The line comes trimmed: compare ours the same way.
+            let answer = match line.split_once(' ').unwrap_or((line, "")) {
+                (REOPEN, theirs) if theirs != ours.trim() => OTHER_KUBECONFIG,
+                (REOPEN, _) if reopen() => DONE,
+                (REOPEN, _) => NOT_SHOWN,
                 _ => UNKNOWN,
             };
             answer.to_owned()
         });
         self.file
     }
+}
+
+/// `text` on one line, for the request.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
@@ -150,7 +168,7 @@ mod tests {
     #[test]
     fn a_second_launch_asks_the_first_to_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let Claim::First(first) = claim(dir.path()) else {
+        let Claim::First(first) = claim(dir.path(), "k") else {
             panic!("the first launch serves the socket");
         };
         let reopened = Arc::new(AtomicUsize::new(0));
@@ -159,8 +177,8 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             true
         });
-        assert!(matches!(claim(dir.path()), Claim::Handed));
-        assert!(matches!(claim(dir.path()), Claim::Handed));
+        assert!(matches!(claim(dir.path(), "k"), Claim::Handed));
+        assert!(matches!(claim(dir.path(), "k"), Claim::Handed));
         assert_eq!(reopened.load(Ordering::SeqCst), 2);
 
         let mut stream = UnixStream::connect(socket_path(dir.path())).unwrap();
@@ -174,15 +192,31 @@ mod tests {
         assert!(!socket_path(dir.path()).exists());
     }
 
+    // A running app that reads other kubeconfig files does not take the launch.
+    #[test]
+    fn a_launch_with_other_kubeconfig_files_is_not_handed() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::First(first) = claim(dir.path(), "/a/config") else {
+            panic!("the first launch serves the socket");
+        };
+        let _file = first.serve(|| true);
+        assert!(matches!(
+            claim(dir.path(), "/b/config"),
+            Claim::Unavailable(_)
+        ));
+        assert!(matches!(claim(dir.path(), ""), Claim::Unavailable(_)));
+        assert!(matches!(claim(dir.path(), "/a/config"), Claim::Handed));
+    }
+
     // A running app that could not show a window does not take the launch: it runs on its own.
     #[test]
     fn a_launch_is_not_handed_to_an_app_that_shows_no_window() {
         let dir = tempfile::tempdir().unwrap();
-        let Claim::First(first) = claim(dir.path()) else {
+        let Claim::First(first) = claim(dir.path(), "k") else {
             panic!("the first launch serves the socket");
         };
         let _file = first.serve(|| false);
-        assert!(matches!(claim(dir.path()), Claim::Unavailable(_)));
+        assert!(matches!(claim(dir.path(), "k"), Claim::Unavailable(_)));
     }
 
     // A socket left by a run that ended without removing it is taken over.
@@ -190,7 +224,7 @@ mod tests {
     fn a_stale_socket_is_taken_over() {
         let dir = tempfile::tempdir().unwrap();
         drop(UnixListener::bind(socket_path(dir.path())).unwrap());
-        assert!(matches!(claim(dir.path()), Claim::First(_)));
+        assert!(matches!(claim(dir.path(), "k"), Claim::First(_)));
     }
 
     // Launches at once over a stale socket: exactly one serves it, and every other one is
@@ -203,7 +237,7 @@ mod tests {
         let launches: Vec<_> = (0..8)
             .map(|_| {
                 let path = path.clone();
-                std::thread::spawn(move || match claim(&path) {
+                std::thread::spawn(move || match claim(&path, "k") {
                     Claim::First(first) => {
                         // Served at once, as the app does, and kept for the others.
                         std::mem::forget(first.serve(|| true));
@@ -229,7 +263,7 @@ mod tests {
     fn a_missing_config_directory_is_made() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("flint");
-        assert!(matches!(claim(&nested), Claim::First(_)));
+        assert!(matches!(claim(&nested, "k"), Claim::First(_)));
         assert!(socket_path(&nested).exists());
     }
 }

@@ -140,7 +140,8 @@ pub fn run(boot: Bootstrap) {
     let automation = automation::prepare();
     // A Flint already running on this config directory shows a window instead (it may run with
     // none while clusters are kept watching), and this launch ends.
-    let instance = match single_instance::claim(&boot.config_dir) {
+    let kubeconfig = std::env::var_os("KUBECONFIG").unwrap_or_default();
+    let instance = match single_instance::claim(&boot.config_dir, &kubeconfig.to_string_lossy()) {
         single_instance::Claim::First(instance) => Some(instance),
         single_instance::Claim::Handed => {
             tracing::info!("Flint is already running: asked it to show a window");
@@ -226,6 +227,7 @@ pub fn run(boot: Bootstrap) {
         // On macOS a quit ends the process without returning from `run`.
         let quitting = core.clone();
         let instance_file = instance.map(|instance| serve_reopen(instance, cx));
+        let relaunch_reaches = instance_file.is_some();
         cx.on_app_quit(move |cx| {
             let flush = quit_flush::QuitFlush::join(cx);
             // Background sign-ins end first: nothing else would stop them on the way out.
@@ -258,6 +260,7 @@ pub fn run(boot: Bootstrap) {
                     tracing::error!("could not open a window: {e:#}");
                 }
             },
+            relaunch_reaches,
             cx,
         );
         let ui_state = UiState::load(settings_dir.clone());

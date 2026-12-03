@@ -778,11 +778,12 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** at least one cluster kept watching (UP-123), background sign-in included.
 - **When** I close the last window.
 - **Then** Flint keeps running with no window: the kept watches and the alerts go on, and notifications keep coming.
-  What only the window held stops: an open cluster set, and the selected cluster unless it is kept watching (it is
-  disconnected, as Disconnect does). The first time in a run, one notification says "Flint is still watching N clusters in the background. Quit from
-  the menu to stop." A window comes back when I click the Dock icon or open Flint again (macOS), click a Flint
-  notification (macOS), or launch Flint again: a second launch on the same config directory shows a window in the running
-  app and ends, so only one Flint watches. Quit (Cmd-Q, or the menu) still quits. While a window is open it asks
+  What only the window held stops: an open cluster set, and the selected cluster when it has no keep-watching
+  choice (it is disconnected, as Disconnect does). The first time in a run, one notification says "Flint is still
+  watching N clusters in the background. Quit from the menu to stop." A window comes back when I click the Dock
+  icon or open Flint again (macOS), click a Flint notification (macOS), or launch Flint again: a second launch on
+  the same config directory and kubeconfig files shows a window in the running app and ends, so only one Flint
+  watches. Quit (Cmd-Q, or the menu) still quits. While a window is open it asks
   first, and the question names how many clusters stop being watched; with no window open it quits at once. With
   nothing kept watching, closing the last window quits, as before.
 - Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,

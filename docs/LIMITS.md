@@ -22,7 +22,12 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   shows that it runs: launch Flint again to show its window (the second launch hands over to the running app and
   ends), and quit from that window. Clicking a notification on Linux does not bring the window back: `notify-send`
   reports no click to Flint. A launch that cannot reach the running app's socket (`instance.sock` in the config
-  directory), or whose running app does not show a window within a few seconds, starts a second app.
+  directory), whose running app reads other kubeconfig files (`KUBECONFIG`), or whose running app does not show a
+  window within a few seconds, starts a second app. On Linux such a second app, having no socket of its own, quits
+  when its last window closes, watches or not.
+- **Closing the last window keeps a selected cluster selected when it has a keep-watching choice.** A selected
+  cluster with no choice is disconnected, but one set for the session or saved (even when off) stays selected and
+  connected until Quit, because disconnecting would drop that choice.
 - **Background sign-in consent resets on restart.** A cluster whose watching depends on a sign-in plugin asks again
   after Flint restarts.
 - **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
