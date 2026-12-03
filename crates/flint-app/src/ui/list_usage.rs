@@ -536,9 +536,10 @@ impl UsageValues {
         widest.max(USAGE_CHARS)
     }
 
-    /// Orders `rows` by the usage column `role`: by share of the limit, else of the request, then
-    /// the rows with neither by raw value. Ties keep their order, and unknown values stay last
-    /// whichever way the column sorts. `None` if `role` is not a usage column.
+    /// Sort by share of the limit, or of the request when there is no limit. With neither,
+    /// compare raw usage against the largest reading in the displayed rows for this metric.
+    /// This gives every row a comparable fraction and keeps unbudgeted rows in raw quantity
+    /// order. Ties are stable and missing readings stay last in both directions.
     pub(in crate::ui) fn sorted(
         &self,
         rows: &[u32],
@@ -550,9 +551,15 @@ impl UsageValues {
             let row = row as usize;
             Some((self.known_value(values, row)?, *scales.get(row)?))
         };
+        let raw_scale = rows
+            .iter()
+            .filter_map(|&i| self.known_value(values, i as usize))
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let mut sorted = rows.to_vec();
         sorted.sort_by(|&a, &b| match (value(a), value(b)) {
-            (Some(a), Some(b)) => list_usage_bar::compare(a, b, descending),
+            (Some(a), Some(b)) => list_usage_bar::compare(a, b, raw_scale, descending),
             (a, b) => a.is_none().cmp(&b.is_none()),
         });
         Some(sorted.into())
@@ -579,64 +586,6 @@ pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usa
         if is_usage(column.role) {
             *width = usage.chars(column.role) + BAR_ROOM_CHARS;
         }
-    }
-}
-
-/// The width `drawn` needs once Name and Namespace have narrowed as far as they do before any
-/// column goes: Name to `name_target`, Namespace to `namespace_min` (see
-/// [`list_model::shed_trailing`](super::list_model::shed_trailing)).
-fn needed(
-    drawn: &[(usize, f32)],
-    columns: &[Column],
-    (name_target, namespace_min): (f32, f32),
-) -> f32 {
-    drawn
-        .iter()
-        .map(|&(i, width)| match columns[i].role {
-            ColumnRole::Name => width.min(name_target),
-            ColumnRole::Namespace => width.min(namespace_min),
-            _ => width,
-        })
-        .sum()
-}
-
-/// Takes the bars off the usage columns (`bar` wide each) while the drawn columns need more than
-/// `room` with Name and Namespace narrowed (`identity`, as in [`needed`]). A column drawn that much
-/// narrower than it asks for draws no bar. The first thing to go in a narrow list.
-pub(in crate::ui) fn shed_usage_bars(
-    drawn: &mut [(usize, f32)],
-    columns: &[Column],
-    room: f32,
-    bar: f32,
-    identity: (f32, f32),
-) {
-    if needed(drawn, columns, identity) > room {
-        for (i, width) in drawn.iter_mut() {
-            if is_usage(columns[*i].role) {
-                *width -= bar;
-            }
-        }
-    }
-}
-
-/// Leaves out Memory, then CPU, while the drawn columns need more than `room` with Name and
-/// Namespace narrowed (`identity`, as in [`needed`]), so usage never narrows a name below its
-/// target or pushes Status off. They are the rightmost columns, so in a list with Status they go
-/// before Age and Restarts ([`list_model::shed_trailing`](super::list_model::shed_trailing)), as
-/// any trailing column goes rightmost first. A column for which `keep` holds stays: the list is
-/// sorted by it.
-pub(in crate::ui) fn shed_usage(
-    drawn: &mut Vec<(usize, f32)>,
-    columns: &[Column],
-    room: f32,
-    identity: (f32, f32),
-    keep: impl Fn(usize) -> bool,
-) {
-    for role in [ColumnRole::MemoryUsage, ColumnRole::CpuUsage] {
-        if needed(drawn, columns, identity) <= room {
-            return;
-        }
-        drawn.retain(|&(i, _)| columns[i].role != role || keep(i));
     }
 }
 
@@ -705,18 +654,6 @@ impl ListUsage {
     /// The bar of a usage column's cell for the row at `row` of the snapshot drawn.
     pub(in crate::ui) fn bar(&self, role: ColumnRole, row: usize) -> Option<Bar> {
         self.values.bar(role, row, &self.thresholds)
-    }
-
-    /// Whether a usage column drawn `width` wide has room for its bar as well as its values.
-    pub(in crate::ui) fn bar_fits(
-        &self,
-        role: ColumnRole,
-        width: f32,
-        char_width: f32,
-        padding: f32,
-    ) -> bool {
-        let full = (self.values.chars(role) + BAR_ROOM_CHARS) as f32 * char_width + padding;
-        width + 0.5 >= full
     }
 
     /// The width, in characters, of the slot a usage column's values are right-aligned in: its
@@ -1082,9 +1019,34 @@ mod tests {
         );
         let order = [0, 1, 2, 3];
         let up = values.sorted(&order, ColumnRole::CpuUsage, false).unwrap();
-        assert_eq!(&*up, &[1, 2, 3, 0]);
+        assert_eq!(&*up, &[1, 3, 2, 0]);
         let down = values.sorted(&order, ColumnRole::CpuUsage, true).unwrap();
-        assert_eq!(&*down, &[2, 1, 0, 3]);
+        assert_eq!(&*down, &[0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn busy_best_effort_pods_sort_above_idle_limited_pods() {
+        let no_budget = Scale::default();
+        let limit = Scale::new(None, Some(100));
+        let values = UsageValues::collect(
+            [
+                RowUsage::measured(usage(0, 0), limit, limit),
+                RowUsage::measured(usage(500, 300), no_budget, no_budget),
+                RowUsage::measured(usage(10, 400), no_budget, no_budget),
+                RowUsage::unknown(),
+            ]
+            .into_iter(),
+            false,
+        );
+        let rows = [0, 1, 2, 3];
+        assert_eq!(
+            &*values.sorted(&rows, ColumnRole::CpuUsage, true).unwrap(),
+            &[1, 2, 0, 3]
+        );
+        assert_eq!(
+            &*values.sorted(&rows, ColumnRole::MemoryUsage, true).unwrap(),
+            &[2, 1, 0, 3]
+        );
     }
 
     #[test]
@@ -1433,67 +1395,6 @@ mod tests {
         assert_eq!(usage.generation(), before);
         usage.set_source(UsageSource::NotInstalled);
         assert_ne!(usage.generation(), before);
-    }
-
-    /// Name, Namespace, CPU and Memory.
-    fn usage_columns() -> [Column; 4] {
-        [
-            Column::synthetic("Name", ColumnType::String, ColumnRole::Name),
-            Column::synthetic("Namespace", ColumnType::String, ColumnRole::Namespace),
-            Column::synthetic("CPU", ColumnType::Number, ColumnRole::CpuUsage),
-            Column::synthetic("Memory", ColumnType::Number, ColumnRole::MemoryUsage),
-        ]
-    }
-
-    /// Name and Namespace never narrower than drawn.
-    const AS_DRAWN: (f32, f32) = (f32::MAX, f32::MAX);
-
-    #[test]
-    fn a_narrow_list_drops_memory_then_cpu_but_keeps_the_sorted_one() {
-        let columns = usage_columns();
-        let all = vec![(0, 100.), (2, 50.), (3, 50.)];
-        let kept = |room: f32, sorted: Option<usize>| {
-            let mut drawn = all.clone();
-            shed_usage(&mut drawn, &columns, room, AS_DRAWN, |i| Some(i) == sorted);
-            drawn.iter().map(|&(i, _)| i).collect::<Vec<_>>()
-        };
-        assert_eq!(kept(200., None), [0, 2, 3]);
-        assert_eq!(kept(150., None), [0, 2]);
-        assert_eq!(kept(100., None), [0]);
-        assert_eq!(kept(100., Some(3)), [0, 3]);
-    }
-
-    #[test]
-    fn a_narrow_list_drops_the_bars_before_a_usage_column() {
-        let columns = usage_columns();
-        let all = vec![(0, 100.), (2, 70.), (3, 70.)];
-        let shed = |room: f32| {
-            let mut drawn = all.clone();
-            shed_usage_bars(&mut drawn, &columns, room, 20., AS_DRAWN);
-            shed_usage(&mut drawn, &columns, room, AS_DRAWN, |_| false);
-            drawn
-        };
-        assert_eq!(shed(240.), all);
-        // Without bars the columns are 50 wide each and still fit.
-        assert_eq!(shed(200.), [(0, 100.), (2, 50.), (3, 50.)]);
-        assert_eq!(shed(150.), [(0, 100.), (2, 50.)]);
-    }
-
-    // A long name or namespace does not push the usage out: they narrow first, down to their
-    // targets, as they do before Restarts or Age goes.
-    #[test]
-    fn usage_stays_while_name_and_namespace_can_narrow() {
-        let columns = usage_columns();
-        let all = vec![(0, 400.), (1, 150.), (2, 50.), (3, 50.)];
-        let kept = |room: f32| {
-            let mut drawn = all.clone();
-            shed_usage_bars(&mut drawn, &columns, room, 0., (200., 100.));
-            shed_usage(&mut drawn, &columns, room, (200., 100.), |_| false);
-            drawn.iter().map(|&(i, _)| i).collect::<Vec<_>>()
-        };
-        assert_eq!(kept(400.), [0, 1, 2, 3]);
-        assert_eq!(kept(350.), [0, 1, 2]);
-        assert_eq!(kept(300.), [0, 1]);
     }
 
     #[test]

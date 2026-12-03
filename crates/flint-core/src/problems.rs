@@ -44,6 +44,47 @@ use crate::discovery::api_group;
 use crate::external_secrets::EsKind;
 use crate::thresholds::ThresholdMetric;
 
+/// Health reported by a Kubernetes printer's Status cell, worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatusHealth {
+    Problem,
+    Waiting,
+    Finished,
+    Healthy,
+    Unrecognized,
+}
+
+/// A compound status such as `Ready,SchedulingDisabled` takes its worst component.
+pub fn status_health(text: &str) -> StatusHealth {
+    text.split(',')
+        .map(|part| match part.trim() {
+            w if w.starts_with("Init:") => StatusHealth::Waiting,
+            "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Waiting"
+            | "Released" | "SchedulingDisabled" | "Unknown" => StatusHealth::Waiting,
+            "Completed" | "Succeeded" => StatusHealth::Finished,
+            "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => {
+                StatusHealth::Healthy
+            }
+            "Failed"
+            | OOM_KILLED
+            | "Evicted"
+            | "NotReady"
+            | "Lost"
+            | "False"
+            | "ContainerStatusUnknown" => StatusHealth::Problem,
+            w if w.ends_with("Error")
+                || w.ends_with("BackOff")
+                || ProblemReason::of_image_pull(Some(w)).is_some()
+                || ProblemReason::of_job(Some(w)).is_some() =>
+            {
+                StatusHealth::Problem
+            }
+            _ => StatusHealth::Unrecognized,
+        })
+        .min()
+        .unwrap_or(StatusHealth::Unrecognized)
+}
+
 /// Restarts a container needs before a back-off counts as a crash loop.
 ///
 /// The kubelet reports `CrashLoopBackOff` from the first failed restart, which also happens to

@@ -49,6 +49,7 @@ use super::registry::{
 /// The list's key context; the registry binds the list's keys in it.
 pub const CONTEXT: &str = "ResourceList";
 pub const ROW_HEIGHT: f32 = 24.;
+const COLUMN_HEADER_HEIGHT: f32 = ROW_HEIGHT + 2.;
 
 // the kit's tooltips paint plain text that view tests cannot observe.
 #[cfg(test)]
@@ -249,7 +250,7 @@ pub struct ResourceList {
     selected_ix: Option<usize>,
     /// The selected object disappeared from a synced list; reported once.
     selected_gone: bool,
-    /// Scroll the selection into view once its position is known (`FLINT_VIEW`).
+    /// Scroll the selection into view once its position in the requested order is known.
     reveal_selected: bool,
     /// An object to select as soon as it is listed (`FLINT_VIEW`): namespace and name.
     pending_select: Option<(Option<String>, String)>,
@@ -303,8 +304,6 @@ pub struct ResourceList {
     /// The columns drawn this frame and their widths, computed once in `render` for the header
     /// and every row.
     drawn: Vec<(usize, f32)>,
-    /// Wide columns left out this frame because the pane is too narrow.
-    dropped_wide: usize,
     /// The pane width this frame was laid out for. The width is known only after layout, so
     /// when it changed, the next frame draws again with the new one.
     laid_out_width: Option<f32>,
@@ -488,7 +487,6 @@ impl ResourceList {
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             drawn: Vec::new(),
-            dropped_wide: 0,
             laid_out_width: None,
             rows_in_one_namespace: false,
             sort_drawn: false,
@@ -736,9 +734,7 @@ impl ResourceList {
         // The readings are no longer valid: they go now, not when the next compute lands.
         if self.usage.generation() != generation {
             self.shown_columns = self.usage.columns_for(&self.shown.columns);
-            let (drawn, dropped) = self.layout(self.laid_out_width);
-            self.drawn = drawn;
-            self.dropped_wide = dropped;
+            self.drawn = self.layout(self.laid_out_width);
         }
         self.recompute(cx);
         cx.notify();
@@ -933,6 +929,9 @@ impl ResourceList {
                     && !columns[sort.column].role.is_namespace_aggregate()
             }),
         };
+        if self.sort_drawn != job_sort.is_some() && self.selected.is_some() {
+            self.reveal_selected = true;
+        }
         self.sort_drawn = job_sort.is_some();
         let job_columns = columns.clone();
         let view = self.core.compute_view(snapshot.clone(), query);
@@ -1178,9 +1177,7 @@ impl ResourceList {
         self.rows = rows;
         // `drawn` indexes into the snapshot's columns, and the automation state and `SortBy` read
         // it before the next frame lays it out, so lay it out again for these columns now.
-        let (drawn, dropped) = self.layout(self.laid_out_width);
-        self.drawn = drawn;
-        self.dropped_wide = dropped;
+        self.drawn = self.layout(self.laid_out_width);
         self.resort_if_drawn_changed(cx);
         match &mut self.selected {
             None => self.selected_ix = None,
@@ -1380,6 +1377,7 @@ impl ResourceList {
             self.selection_before = Some(self.selection_now());
             self.selected = None;
             self.selected_ix = None;
+            self.reveal_selected = false;
             cx.emit(event);
             if self.revealed_revision.take().is_some() {
                 self.recompute(cx);
@@ -1489,6 +1487,7 @@ impl ResourceList {
                 list_model::is_numeric(column),
             ),
         };
+        self.reveal_selected = self.selected.is_some();
         cx.emit(ListEvent::SortChanged(self.query.sort.clone()));
         self.recompute(cx);
         cx.notify();
@@ -1540,35 +1539,18 @@ impl ResourceList {
         }
     }
 
-    /// The columns to draw and their widths, for a pane `available` points wide (unknown
-    /// before the first layout). Wide columns that do not fit are left out, then the usage bars,
-    /// Ready and Namespace as [`list_model::shed_columns`] allows, then Memory and CPU
-    /// ([`list_usage::shed_usage`]), then Age and Restarts; spare width goes to the Name column.
-    fn layout(&self, available: Option<f32>) -> (Vec<(usize, f32)>, usize) {
+    /// Keep the requested columns reachable by horizontal scrolling, with room for usage bars.
+    fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let bar_width = list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH;
-        let (mut drawn, dropped) = list_model::fit_columns(
-            columns,
-            |i| width(self.widths.chars(i, &columns[i])),
-            self.show_wide,
-            available,
-        );
+        let mut drawn: Vec<_> = list_model::visible_columns(columns, self.show_wide)
+            .into_iter()
+            .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
+            .collect();
         if let Some(room) = available {
             let name_min = width(list_model::NAME_MIN_CHARS);
             let namespace_min = width(SQUEEZED_NAMESPACE_CHARS);
             let sort = self.query.sort.as_ref();
-            let name_target = columns
-                .iter()
-                .position(|c| c.role == ColumnRole::Name)
-                .map_or(name_min, |name| {
-                    let wanted = self.widths.wanted(name, &columns[name]);
-                    width(wanted.min(list_model::NAME_COMFORT_CHARS))
-                });
-            // In a narrow list the usage bars go first, then Ready and Namespace where they repeat
-            // something, then the trailing columns rightmost first: Memory, CPU, Age, Restarts.
-            let identity = (name_target, namespace_min);
-            list_usage::shed_usage_bars(&mut drawn, columns, room, bar_width, identity);
             let rules = list_model::ShedRules {
                 ready_repeats_status: list_model::ready_repeats_status(self.kind.as_str()),
                 one_namespace: self.rows_in_one_namespace,
@@ -1582,19 +1564,13 @@ impl ResourceList {
                 rules,
                 |i| sort.is_some_and(|s| columns[i].key() == s.column),
             );
-            list_usage::shed_usage(&mut drawn, columns, room, identity, |i| {
-                sort.is_some_and(|s| columns[i].key() == s.column)
-            });
-            list_model::shed_trailing(&mut drawn, columns, room, identity, |i| {
-                sort.is_some_and(|s| columns[i].key() == s.column)
-            });
             list_model::squeeze_identity(&mut drawn, columns, room, name_min, namespace_min);
             if let Some(name) = columns.iter().position(|c| c.role == ColumnRole::Name) {
                 let wanted = width(self.widths.wanted(name, &columns[name]));
                 list_model::widen_name(&mut drawn, columns, room, wanted);
             }
         }
-        (drawn, dropped)
+        drawn
     }
 
     fn render_rows(
@@ -1668,20 +1644,13 @@ impl ResourceList {
                 let column = &self.shown_columns[col];
                 let ready = ready.filter(|_| ready_col == Some(col));
                 let dot = ready.and(ready_health);
-                let usage_column =
-                    matches!(column.role, ColumnRole::CpuUsage | ColumnRole::MemoryUsage);
-                // A column too narrow for its bar (see `shed_usage`) shows the value alone, and a
-                // usage cell with a bar keeps the bar's room out of its text's.
-                let with_bar = usage_column
-                    && self
-                        .usage
-                        .bar_fits(column.role, width, CHAR_WIDTH, CELL_PADDING);
-                let bar_room = if with_bar {
+                let usage_column = list_usage::is_usage(column.role);
+                let bar_room = if usage_column {
                     list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
                 } else {
                     0.
                 };
-                let bar = with_bar
+                let bar = usage_column
                     .then(|| self.usage.bar(column.role, row_ix as usize))
                     .flatten();
                 let namespace = self.namespace_cell(column.role, row);
@@ -1767,7 +1736,7 @@ impl ResourceList {
                             .truncate()
                             .child(shown.clone())
                             .test_text(shown);
-                        if !with_bar {
+                        if !usage_column {
                             return el.child(text);
                         }
                         // The values sit right-aligned in a slot as wide as the column's widest,
@@ -1828,7 +1797,7 @@ impl ResourceList {
 
     fn render_header(&self, theme: &Theme, _cx: &Context<Self>) -> impl IntoElement {
         let mut header = h_flex()
-            .h(px(ROW_HEIGHT + 2.))
+            .h(px(COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
             .bg(theme.table_head)
@@ -1895,7 +1864,6 @@ impl ResourceList {
         let snapshot = &self.shown;
         let count = self.row_count();
         let wide = list_model::has_wide_columns(&snapshot.columns);
-        let dropped = self.dropped_wide;
         h_flex()
             .h(px(super::workspace::HEADER_HEIGHT))
             .px_3()
@@ -1993,17 +1961,9 @@ impl ResourceList {
                     Button::new("toggle-wide")
                         .xsmall()
                         .ghost()
-                        .label(if dropped > 0 {
-                            format!("Wide ({dropped} hidden)")
-                        } else {
-                            "Wide".to_owned()
-                        })
+                        .label("Wide")
                         .selected(self.show_wide)
-                        .tooltip(if dropped > 0 {
-                            "Some -o wide columns do not fit; widen the list to see them"
-                        } else {
-                            "Show the extra columns of kubectl get -o wide"
-                        })
+                        .tooltip("Show the extra columns of kubectl get -o wide")
                         .on_click(registry::on_click(ToggleWide)),
                 )
             })
@@ -2718,9 +2678,37 @@ impl RowMenuHost for ResourceList {
     }
 }
 
+/// Keep both tracks on the pane edge even when the row canvas extends past it.
+fn list_scrollbars(
+    horizontal: &ScrollHandle,
+    vertical: &UniformListScrollHandle,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .top(px(COLUMN_HEADER_HEIGHT))
+                .child(
+                    Scrollbar::vertical(vertical)
+                        .id("list-vscrollbar")
+                        .mode(ScrollbarMode::Hover)
+                        .viewport_from_layout(),
+                ),
+        )
+        .child(
+            Scrollbar::horizontal(horizontal)
+                .id("list-hscrollbar")
+                .mode(ScrollbarMode::Always)
+                .viewport_from_layout(),
+        )
+}
+
 impl Render for ResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The pane width from the last layout decides which wide columns fit. While it keeps
+        // The pane width from the last layout sets the widths of Name and Namespace. While it keeps
         // changing (a pane drag, a window resize), draw again next frame with the new width,
         // until it settles.
         let width = self.hscroll.bounds().size.width;
@@ -2733,9 +2721,7 @@ impl Render for ResourceList {
                 let _ = this.update(cx, |_, cx| cx.notify());
             });
         }
-        let (drawn, dropped) = self.layout(available);
-        self.drawn = drawn;
-        self.dropped_wide = dropped;
+        self.drawn = self.layout(available);
         self.resort_if_drawn_changed(cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
@@ -2773,18 +2759,7 @@ impl Render for ResourceList {
                                 ),
                         ),
                 )
-                // Visible whenever the columns are wider than the pane, so it is clear that
-                // more columns are to the right. Always mounted: it hides itself using this
-                // frame's layout, while `available` is a frame old, and its state then lives
-                // and dies with the list instead of following pane resizes.
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::horizontal(&self.hscroll)
-                            .id("list-hscrollbar")
-                            .mode(ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                )
+                .child(list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),
         };
         // The rows have focus (not the filter): ringed, as Tab between panes shows (UP-33).

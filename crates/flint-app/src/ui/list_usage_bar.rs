@@ -118,33 +118,16 @@ pub(in crate::ui) fn bar(used: u64, scale: Scale, threshold: u32) -> Option<Bar>
     })
 }
 
-/// Where a row sorts: by its share of the limit, else of the request. Rows with neither come
-/// after, by raw value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rank {
-    Share { used: u64, end: u64 },
-    Raw(u64),
-}
-
-fn rank(used: u64, scale: Scale) -> Rank {
-    match scale.end() {
-        Some(end) => Rank::Share { used, end },
-        None => Rank::Raw(used),
-    }
-}
-
-/// Orders two known readings, each `(used, scale)`, for a usage column. Rows with a share sort
-/// before rows without whichever way the column sorts, and `descending` turns each group over.
-pub(in crate::ui) fn compare(a: (u64, Scale), b: (u64, Scale), descending: bool) -> Ordering {
-    let order = match (rank(a.0, a.1), rank(b.0, b.1)) {
-        (Rank::Share { .. }, Rank::Raw(_)) => return Ordering::Less,
-        (Rank::Raw(_), Rank::Share { .. }) => return Ordering::Greater,
-        (Rank::Raw(a), Rank::Raw(b)) => a.cmp(&b),
-        (Rank::Share { used: ua, end: ea }, Rank::Share { used: ub, end: eb }) => {
-            // ua / ea against ub / eb, without division.
-            (u128::from(ua) * u128::from(eb)).cmp(&(u128::from(ub) * u128::from(ea)))
-        }
-    };
+/// Compare two readings as exact fractions, using the common raw-usage scale for unbudgeted rows.
+pub(in crate::ui) fn compare(
+    a: (u64, Scale),
+    b: (u64, Scale),
+    raw_scale: u64,
+    descending: bool,
+) -> Ordering {
+    let a_end = a.1.end().unwrap_or(raw_scale);
+    let b_end = b.1.end().unwrap_or(raw_scale);
+    let order = (u128::from(a.0) * u128::from(b_end)).cmp(&(u128::from(b.0) * u128::from(a_end)));
     if descending { order.reverse() } else { order }
 }
 
@@ -269,7 +252,7 @@ mod tests {
     }
 
     fn order(a: (u64, Scale), b: (u64, Scale), descending: bool) -> Ordering {
-        compare(a, b, descending)
+        compare(a, b, 100, descending)
     }
 
     #[test]
@@ -287,19 +270,6 @@ mod tests {
         // The limit wins over the request.
         let by_limit = (50, scale(Some(10), Some(100)));
         assert_eq!(order(by_limit, half_of_limit, false), Ordering::Equal);
-    }
-
-    #[test]
-    fn rows_with_neither_come_after_by_raw_value_in_both_directions() {
-        let ranked = (1, scale(Some(1000), None));
-        let small = (5, Scale::default());
-        let large = (9, Scale::default());
-        for descending in [false, true] {
-            assert_eq!(order(ranked, large, descending), Ordering::Less);
-            assert_eq!(order(large, ranked, descending), Ordering::Greater);
-        }
-        assert_eq!(order(small, large, false), Ordering::Less);
-        assert_eq!(order(small, large, true), Ordering::Greater);
     }
 
     #[test]

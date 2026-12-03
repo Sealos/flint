@@ -44,8 +44,7 @@ fn up_20_browse_pods_with_live_updates() -> Result<()> {
     let (cluster, app) = fake_app(Options::default())?;
     let fake = cluster.fake_server().expect("a fake server");
     let pods = fake.gvr("pods");
-    // At the default width a narrow list drops Restarts and Age (rightmost first) to keep the
-    // fixture's long pod name readable, so give the window room for every fixed column.
+    // Give the screenshot room for every fixed column and the long fixture pod name.
     let applied = app.request("resize_window", json!({"width": 1500.0, "height": 800}))?;
     anyhow::ensure!(
         applied["width"].as_f64() == Some(1500.0),

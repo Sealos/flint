@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::gitops::ROW_MANAGER_KEY;
+use crate::problems::{StatusHealth, status_health};
 use crate::redact::{is_masked_column, is_secret_list};
 use crate::replicas::ReplicaFacts;
 use crate::store::KindSnapshot;
@@ -57,13 +58,11 @@ pub fn compute(snapshot: &KindSnapshot, query: &ViewQuery, now: i64) -> Vec<u32>
         .sort
         .filter(|s| s.column < snapshot.columns.len() && !masked(s.column))
     {
+        let is_status = snapshot.columns[sort.column].is_status();
+        let key =
+            |i: u32| SortKey::of_cell(&snapshot.rows[i as usize], sort.column, now, is_status);
         picked.sort_by(|&a, &b| {
-            let ord = compare_cells(
-                &snapshot.rows[a as usize],
-                &snapshot.rows[b as usize],
-                sort.column,
-                now,
-            );
+            let ord = key(a).compare(&key(b), false);
             if sort.descending { ord.reverse() } else { ord }
         });
     }
@@ -136,7 +135,7 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 /// Orders two rows by one column: numbers numerically, ages and times by age (youngest first),
 /// text with embedded numbers compared as numbers ("pod-9" before "pod-10"). Empty cells last.
 pub fn compare_cells<'r>(a: &'r Row, b: &'r Row, column: usize, now: i64) -> Ordering {
-    SortKey::of_cell(a, column, now).compare(&SortKey::of_cell(b, column, now), false)
+    SortKey::of_cell(a, column, now, false).compare(&SortKey::of_cell(b, column, now, false), false)
 }
 
 /// One cell reduced to what sorting compares. Integers stay exact, so values above 2^53 keep
@@ -146,12 +145,13 @@ pub(crate) enum SortKey<'a> {
     Int(i64),
     Float(f64),
     Replicas(&'a ReplicaFacts),
+    Health(StatusHealth),
     Text(&'a str),
 }
 
 impl<'a> SortKey<'a> {
     /// The key of `row`'s cell at `column`; a missing column sorts as empty.
-    pub(crate) fn of_cell(row: &'a Row, column: usize, now: i64) -> Self {
+    pub(crate) fn of_cell(row: &'a Row, column: usize, now: i64, is_status: bool) -> Self {
         match row.cells.get(column) {
             None | Some(Cell::Null) => SortKey::Empty,
             Some(Cell::Name) => SortKey::Text(&row.name),
@@ -168,6 +168,11 @@ impl<'a> SortKey<'a> {
             Some(Cell::Float(f)) => SortKey::Float(*f),
             Some(Cell::Bool(b)) => SortKey::Int(i64::from(*b)),
             Some(Cell::Text(s)) if s.is_empty() || &**s == "<none>" => SortKey::Empty,
+            Some(Cell::Text(s)) if is_status => match status_health(s) {
+                StatusHealth::Unrecognized => SortKey::Text(s),
+                StatusHealth::Finished => SortKey::Health(StatusHealth::Healthy),
+                health => SortKey::Health(health),
+            },
             Some(Cell::Text(s)) => SortKey::Text(s),
         }
     }
@@ -187,6 +192,9 @@ impl<'a> SortKey<'a> {
             (SortKey::Text(x), SortKey::Text(y)) => natural_cmp(x, y),
             (SortKey::Text(_), _) => Ordering::Greater,
             (_, SortKey::Text(_)) => Ordering::Less,
+            (SortKey::Health(x), SortKey::Health(y)) => x.cmp(y),
+            (SortKey::Health(_), _) => Ordering::Greater,
+            (_, SortKey::Health(_)) => Ordering::Less,
         };
         if descending { ord.reverse() } else { ord }
     }
@@ -641,6 +649,77 @@ mod tests {
         );
         // Ties keep namespace/name order.
         assert_eq!(sorted(2, false), ["x", "pod-9", "pod-10", "db-0"]);
+    }
+
+    #[test]
+    fn status_sorts_by_health_with_stable_tiers_and_natural_custom_statuses() {
+        let mut s = snapshot();
+        Arc::make_mut(&mut s.columns)[2].name = "sTaTuS".into();
+        s.rows = [
+            "Running",
+            "Pending",
+            "OOMKilled",
+            "Completed",
+            "Custom10",
+            "StartError",
+            "Init:0/2",
+            "Init:Error",
+            "Succeeded",
+            "Unknown",
+            "Custom2",
+            "Evicted",
+        ]
+        .into_iter()
+        .map(|status| row("ns", status, status, 0, 0))
+        .collect();
+        assert_eq!(
+            sorted(&s, 2, false),
+            [
+                "OOMKilled",
+                "StartError",
+                "Evicted",
+                "Pending",
+                "Init:0/2",
+                "Init:Error",
+                "Unknown",
+                "Running",
+                "Completed",
+                "Succeeded",
+                "Custom2",
+                "Custom10"
+            ]
+        );
+        assert_eq!(
+            sorted(&s, 2, true),
+            [
+                "Custom10",
+                "Custom2",
+                "Running",
+                "Completed",
+                "Succeeded",
+                "Pending",
+                "Init:0/2",
+                "Init:Error",
+                "Unknown",
+                "OOMKilled",
+                "StartError",
+                "Evicted"
+            ]
+        );
+    }
+
+    #[test]
+    fn restarts_with_elapsed_time_sort_by_the_leading_count() {
+        let mut s = snapshot();
+        for (row, value) in
+            s.rows
+                .iter_mut()
+                .zip(["12 (2m ago)", "3 (5m ago)", "0", "100 (1s ago)"])
+        {
+            Arc::make_mut(row).cells[3] = Cell::Text(value.into());
+        }
+        assert_eq!(sorted(&s, 3, false), ["db-0", "pod-9", "pod-10", "x"]);
+        assert_eq!(sorted(&s, 3, true), ["x", "pod-10", "pod-9", "db-0"]);
     }
 
     #[test]
