@@ -15,7 +15,8 @@
 //!   alert kept, because a banner has no action button without a signed app, and is disabled
 //!   there with its reason when no prompt can be made.
 //! - **Per cluster.** A cluster's own choice overrides the global setting. A cluster with alerts
-//!   off is not fed to the engine, and what it had on the way is not sent.
+//!   off is followed all the same, by a separate engine, so its incidents are recorded and listed
+//!   in the inbox. Only the OS notification is left out, and what it had on the way is not sent.
 
 // module-tests: alert_center_tests.rs
 
@@ -80,6 +81,26 @@ const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleDesktopNotifications;
+
+/// Focus the alerts button. Press Enter to open the inbox.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowAlerts;
+
+/// Acknowledge one alert in the inbox.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAlert {
+    pub tag: String,
+}
+
+/// Acknowledge every alert currently in the inbox.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAllAlerts;
 
 /// Open the exact cluster that raised an alert.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -263,8 +284,6 @@ pub enum Reading<'a> {
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
     /// sign-in may not run in the background.
     NotWatched,
-    /// Its alerts are turned off.
-    Muted,
 }
 
 /// What `summary`'s state and feed say about it.
@@ -378,6 +397,9 @@ pub struct TrackerInput<'a> {
     /// It is kept watching ([`kept_watching`]), so it should be readable whether or not it has
     /// been read yet: while no feed of it can read it, its outage runs, from the launch on.
     pub watching: bool,
+    /// Notifications are on for it. Off, its incidents are still followed and listed, and only
+    /// the OS notification is left out.
+    pub deliver: bool,
 }
 
 /// What the OS last said about a notification.
@@ -392,6 +414,8 @@ pub enum Delivery {
     /// Alerts were turned off before an answer arrived.
     Cancelled,
     Refused(DeliveryError),
+    /// Recorded only: notifications are off for its cluster.
+    Off,
 }
 
 impl Delivery {
@@ -402,6 +426,7 @@ impl Delivery {
             Self::Accepted => ACCEPTED_TEXT.to_owned(),
             Self::Cancelled => "Not sent: alerts were turned off.".to_owned(),
             Self::Refused(error) => error.message(),
+            Self::Off => "Not sent: alerts are off for this cluster.".to_owned(),
         }
     }
 
@@ -412,6 +437,7 @@ impl Delivery {
             Self::AwaitingPermission => "awaiting_permission",
             Self::Accepted => "accepted",
             Self::Cancelled => "cancelled",
+            Self::Off => "off",
             Self::Refused(DeliveryError::NotPermitted) => "not_permitted",
             Self::Refused(DeliveryError::NeedsAppBundle) => "needs_app_bundle",
             Self::Refused(DeliveryError::Unanswered) => "unknown",
@@ -427,12 +453,21 @@ pub struct RecentAlert {
     pub event: AlertEvent,
     pub origin: AlertOrigin,
     pub delivery: Delivery,
+    /// Acknowledgement only flags this stored entry. Engine keys and cooldowns, cluster muting
+    /// and notification delivery are independent, so each new event notifies with a fresh,
+    /// unacknowledged tag.
+    pub acknowledged: bool,
 }
 
 /// Decides what to notify about from each pass; see the [module docs](self).
 #[derive(Debug)]
 pub struct AlertTracker {
     engine: AlertEngine,
+    /// Follows the clusters whose notifications are off, so their incidents are recorded and
+    /// never summarised into, or sent with, those of clusters that notify.
+    quiet_engine: AlertEngine,
+    /// The clusters [`Self::quiet_engine`] follows.
+    quiet: HashSet<Arc<str>>,
     origins: HashMap<Arc<str>, AlertOrigin>,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// Clusters whose last pass could check every kind of problem.
@@ -447,6 +482,8 @@ impl AlertTracker {
     pub fn new(run: String) -> Self {
         Self {
             engine: AlertEngine::new(AlertConfig::default()),
+            quiet_engine: AlertEngine::new(AlertConfig::default()),
+            quiet: HashSet::new(),
             origins: HashMap::new(),
             unwatched_since: HashMap::new(),
             checked: BTreeSet::new(),
@@ -461,29 +498,14 @@ impl AlertTracker {
     pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
         Self {
             engine: AlertEngine::new(config),
+            quiet_engine: AlertEngine::new(config),
             ..Self::new(run)
-        }
-    }
-
-    /// Forgets every cluster, so turning notifications on again starts from a new baseline
-    /// rather than a backlog. What was still on its way is cancelled.
-    pub fn reset(&mut self) {
-        self.engine = AlertEngine::new(AlertConfig::default());
-        self.origins.clear();
-        self.unwatched_since.clear();
-        self.checked.clear();
-        for recent in &mut self.recent {
-            if matches!(
-                recent.delivery,
-                Delivery::Sending | Delivery::AwaitingPermission
-            ) {
-                recent.delivery = Delivery::Cancelled;
-            }
         }
     }
 
     fn forget(&mut self, cluster: &str) {
         self.engine.forget(cluster);
+        self.quiet_engine.forget(cluster);
         self.origins.remove(cluster);
         self.unwatched_since.remove(cluster);
         self.checked.remove(cluster);
@@ -535,11 +557,17 @@ impl AlertTracker {
             {
                 self.forget(&input.cluster);
             }
-            let events = match input.reading {
-                Reading::Muted => {
-                    self.mute(&input.cluster);
-                    continue;
+            // Turning notifications on or off for a cluster starts a new baseline, in the engine
+            // of its new kind, and cancels what was on its way. Its alerts stay listed.
+            if self.quiet.contains(&input.cluster) == input.deliver {
+                self.mute(&input.cluster);
+                if input.deliver {
+                    self.quiet.remove(&input.cluster);
+                } else {
+                    self.quiet.insert(Arc::clone(&input.cluster));
                 }
+            }
+            let events = match input.reading {
                 Reading::NotWatched if !input.watching => {
                     self.note_unwatched(&input.cluster, now);
                     continue;
@@ -588,7 +616,8 @@ impl AlertTracker {
                                 unverified,
                                 partial: &partial,
                             };
-                            self.engine.observe(&input.cluster, now, pass)
+                            self.engine_of(&input.cluster)
+                                .observe(&input.cluster, now, pass)
                         }
                         ClusterSnapshot::Unavailable => self.unavailable(input, now),
                     }
@@ -603,7 +632,7 @@ impl AlertTracker {
                 }
             };
             // A cluster the engine did not admit holds no entry here either.
-            if self.engine.tracks(&input.cluster) {
+            if self.engine_of(&input.cluster).tracks(&input.cluster) {
                 self.origins
                     .insert(Arc::clone(&input.cluster), input.origin.clone());
             } else {
@@ -611,10 +640,21 @@ impl AlertTracker {
                 self.origins.remove(&input.cluster);
             }
             for event in events {
-                sent.push(self.record(event, input));
+                let notification = self.record(event, input);
+                if input.deliver {
+                    sent.push(notification);
+                }
             }
         }
-        if let Some(event) = self.engine.take_fleet_summary(now) {
+        for quiet in [false, true] {
+            let engine = if quiet {
+                &mut self.quiet_engine
+            } else {
+                &mut self.engine
+            };
+            let Some(event) = engine.take_fleet_summary(now) else {
+                continue;
+            };
             let first = match &event {
                 AlertEvent::FleetSummary(summary) => Some(&summary.first),
                 AlertEvent::Summary(summary) => Some(&summary.cluster),
@@ -622,10 +662,22 @@ impl AlertTracker {
             };
             let input = first.and_then(|first| inputs.iter().find(|i| i.cluster == *first));
             if let Some(input) = input {
-                sent.push(self.record(event, input));
+                let notification = self.record(event, input);
+                if input.deliver {
+                    sent.push(notification);
+                }
             }
         }
         sent
+    }
+
+    /// The engine that follows `cluster`: the quiet one while its notifications are off.
+    fn engine_of(&mut self, cluster: &str) -> &mut AlertEngine {
+        if self.quiet.contains(cluster) {
+            &mut self.quiet_engine
+        } else {
+            &mut self.engine
+        }
     }
 
     /// A pass that could not read `input`'s cluster. One kept watching starts its outage even if
@@ -636,11 +688,14 @@ impl AlertTracker {
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         if input.watching {
-            self.engine
+            self.engine_of(&input.cluster)
                 .observe_expected_unavailable(&input.cluster, now)
         } else {
-            self.engine
-                .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
+            self.engine_of(&input.cluster).observe(
+                &input.cluster,
+                now,
+                ClusterSnapshot::Unavailable,
+            )
         }
     }
 
@@ -652,11 +707,11 @@ impl AlertTracker {
             return;
         }
         // An outage only expected has no history to keep: a later one starts its own timer.
-        if self.engine.expected_only(cluster) {
+        if self.engine_of(cluster).expected_only(cluster) {
             self.forget(cluster);
             return;
         }
-        self.engine.mark_unknown(cluster);
+        self.engine_of(cluster).mark_unknown(cluster);
         let since = *self
             .unwatched_since
             .entry(Arc::clone(cluster))
@@ -671,11 +726,16 @@ impl AlertTracker {
         let tag = format!("flint-alert-{}-{}", self.run, self.next);
         let notification = Notification::from_event(&event, &input.label).tagged(tag);
         if self.recent.len() == MAX_RECENT {
-            // A raised alert is the one that can be investigated, so it is kept the longest.
+            // Keep unacknowledged raised alerts, which can be investigated, the longest.
             let oldest = self
                 .recent
                 .iter()
-                .position(|r| !matches!(r.event, AlertEvent::Raised(_)))
+                .position(|r| r.acknowledged)
+                .or_else(|| {
+                    self.recent
+                        .iter()
+                        .position(|r| !matches!(r.event, AlertEvent::Raised(_)))
+                })
                 .unwrap_or(0);
             self.recent.remove(oldest);
         }
@@ -683,13 +743,51 @@ impl AlertTracker {
             notification: notification.clone(),
             event,
             origin: input.origin.clone(),
-            delivery: Delivery::Sending,
+            delivery: if input.deliver {
+                Delivery::Sending
+            } else {
+                Delivery::Off
+            },
+            acknowledged: false,
         });
         notification
     }
 
     pub fn find(&self, tag: &str) -> Option<&RecentAlert> {
         self.recent.iter().find(|r| r.notification.tag == tag)
+    }
+
+    /// Returns whether the entry became acknowledged.
+    pub fn acknowledge(&mut self, tag: &str) -> bool {
+        let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag) else {
+            return false;
+        };
+        let changed = !alert.acknowledged;
+        alert.acknowledged = true;
+        changed
+    }
+
+    pub fn acknowledge_all(&mut self) {
+        for alert in &mut self.recent {
+            alert.acknowledged = true;
+        }
+    }
+
+    /// Unacknowledged problem alerts in the inbox. Recovery events do not need attention.
+    pub fn unacknowledged_count(&self) -> usize {
+        self.recent
+            .iter()
+            .filter(|r| {
+                !r.acknowledged
+                    && matches!(
+                        r.event,
+                        AlertEvent::Raised(_)
+                            | AlertEvent::Summary(_)
+                            | AlertEvent::FleetSummary(_)
+                            | AlertEvent::ClusterUnavailable { .. }
+                    )
+            })
+            .count()
     }
 
     /// Records what the OS answered.
@@ -718,6 +816,7 @@ pub struct AlertsState {
     /// Clusters whose last pass could check every kind of problem.
     pub checked: Vec<String>,
     pub recent: Vec<AlertRowState>,
+    pub unacknowledged: usize,
 }
 
 /// One alert in [`AlertsState`].
@@ -729,11 +828,13 @@ pub struct AlertRowState {
     pub title: String,
     pub body: String,
     pub delivery: &'static str,
+    pub acknowledged: bool,
 }
 
 /// The running notifications of the app.
 pub struct AlertCenter {
     model: Entity<ClustersModel>,
+    button_focus: FocusHandle,
     sender: Arc<dyn NotificationSender>,
     tracker: AlertTracker,
     /// Whether any cluster may alert.
@@ -942,6 +1043,7 @@ impl AlertCenter {
         });
         let mut this = Self {
             model,
+            button_focus: cx.focus_handle(),
             sender,
             tracker: AlertTracker::new(run),
             enabled: false,
@@ -1004,7 +1106,6 @@ impl AlertCenter {
         }
         self.enabled = enabled;
         let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
-        self.tracker.reset();
         self.held.clear();
         self.awaiting_permission = enabled;
         self.delivery = None;
@@ -1056,9 +1157,6 @@ impl AlertCenter {
 
     /// One pass over every cluster. Reads only what the feeds and the model already hold.
     pub fn pass(&mut self, cx: &mut Context<Self>) {
-        if !self.enabled {
-            return;
-        }
         let model = self.model.read(cx);
         let names = model.names();
         let core = model.core();
@@ -1093,12 +1191,9 @@ impl AlertCenter {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
-                    reading: if on {
-                        feed_reading(summary, feed.as_ref(), slot)
-                    } else {
-                        Reading::Muted
-                    },
+                    reading: feed_reading(summary, feed.as_ref(), slot),
                     watching: kept_watching(model.keep_watching(id)),
+                    deliver: on && self.enabled,
                 }
             })
             .collect();
@@ -1495,6 +1590,7 @@ impl AlertCenter {
     pub fn view_state(&self) -> AlertsState {
         AlertsState {
             enabled: self.enabled,
+            unacknowledged: self.tracker.unacknowledged_count(),
             muted: {
                 let shared = self.muted.lock().expect("the muted set");
                 let mut muted: Vec<String> = shared.now.iter().cloned().collect();
@@ -1512,6 +1608,7 @@ impl AlertCenter {
                     title: r.notification.title.clone(),
                     body: r.notification.body.clone(),
                     delivery: r.delivery.state(),
+                    acknowledged: r.acknowledged,
                 })
                 .collect(),
         }
@@ -1542,6 +1639,36 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
                 .global_alerts_while(model.any_kept_watching())
                 .is_on();
             model.set_desktop_notifications(!enabled);
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |_: &ShowAlerts, cx| {
+        let focus = c.read(cx).button_focus.clone();
+        // The palette dispatches through the window. Focus it once dispatch finishes.
+        cx.defer(move |cx| {
+            super::background::show_window(cx);
+            if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                let _ = window.update(cx, |_, window, cx| {
+                    if focus.is_rendered(window) {
+                        focus.focus(window, cx);
+                    }
+                });
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |action: &AcknowledgeAlert, cx| {
+        c.update(cx, |center, cx| {
+            if center.tracker.acknowledge(&action.tag) {
+                cx.notify();
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |_: &AcknowledgeAllAlerts, cx| {
+        c.update(cx, |center, cx| {
+            center.tracker.acknowledge_all();
+            cx.notify();
         });
     });
     let c = center.clone();
@@ -1577,17 +1704,23 @@ fn menu_row(notification: &Notification) -> String {
 pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
-    let label = state.note.unwrap_or(if state.enabled {
+    let setting = if state.enabled {
         "Alerts: on"
     } else {
         "Alerts: off"
-    });
+    };
+    let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
+        (Some(note), _) => note.into(),
+        (None, 0) => setting.into(),
+        (None, count) => format!("{setting} ({count})").into(),
+    };
     Some(
         Button::new("alerts-menu")
             .xsmall()
             .ghost()
             .label(label)
-            .tab_stop(false)
+            .track_focus(&state.button_focus)
+            .tab_stop(true)
             .tooltip("Desktop notifications for problems on watched clusters")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 menu_fit::dismiss_when_shrunk(window, cx);
@@ -1633,17 +1766,34 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                 if let Some(delivery) = &state.delivery {
                     menu = menu.separator().label(delivery.text());
                 }
-                let recent: Vec<&RecentAlert> = state.tracker.recent().collect();
-                if !recent.is_empty() {
-                    menu = menu.separator().label("Recent alerts");
+                let count = state.tracker.unacknowledged_count();
+                if !state.tracker.recent.is_empty() {
+                    menu = menu.separator().label(format!("Alerts ({count})"));
                 }
-                for alert in recent {
+                if count > 0 {
+                    menu = menu.item(
+                        PopupMenuItem::new("Acknowledge all")
+                            .on_click(registry::on_click(AcknowledgeAllAlerts)),
+                    );
+                }
+                for alert in state.tracker.recent() {
                     let tag = alert.notification.tag.clone();
                     let text = menu_row(&alert.notification);
+                    let text = if alert.acknowledged {
+                        format!("Acknowledged: {text}")
+                    } else {
+                        text
+                    };
                     menu = menu.item(
                         PopupMenuItem::new(text)
                             .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
                     );
+                    if !alert.acknowledged {
+                        menu =
+                            menu.item(PopupMenuItem::new("Acknowledge").on_click(
+                                registry::on_click(AcknowledgeAlert { tag: tag.clone() }),
+                            ));
+                    }
                     menu = menu.item(match state.investigation(alert, cx) {
                         Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
                             .on_click(registry::on_click(InvestigateAlert { tag })),
