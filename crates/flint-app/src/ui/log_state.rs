@@ -44,7 +44,7 @@ impl LogView {
                 context: self.context,
                 rows: self.is_filtered().then(|| self.row_count()),
                 // A catch-up on the core's threads too: the rows shown are not up to date.
-                filtering: self.filtering || self.catching_up,
+                filtering: self.filter_pending(),
             },
             selection: self.selection.map(|s| {
                 let (first, last) = s
@@ -140,6 +140,10 @@ pub fn status(state: &LogState, pod: bool) -> TabStatusState {
         } => TabStatusState::Failed {
             reason: log_model::explain(e, *hop, pod).headline,
         },
+        LogState::PodReplaced { pod } => TabStatusState::Ended {
+            reason: Some(log_model::replaced_text(pod)),
+            pod_deleted: false,
+        },
         LogState::Ended { pod_deleted, .. } => TabStatusState::Ended {
             reason: pod_deleted.then(|| "pod deleted".to_owned()),
             pod_deleted: *pod_deleted,
@@ -184,7 +188,7 @@ pub fn stream_counts(status: &PodSetStatus) -> StreamCounts {
                     LogState::Reconnecting { .. } => "reconnecting",
                     LogState::Waiting { .. } => "waiting",
                     LogState::Ended { error: Some(_), .. } => "failed",
-                    LogState::Ended { .. } => "ended",
+                    LogState::Ended { .. } | LogState::PodReplaced { .. } => "ended",
                 },
             })
             .collect(),

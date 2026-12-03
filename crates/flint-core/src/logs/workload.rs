@@ -827,6 +827,10 @@ mod tests {
     }
 
     impl LogSource for FakeLogs {
+        fn pod_uid(&self, _: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+            async { Ok(Some("u1".to_owned())) }.boxed()
+        }
+
         fn open(&self, request: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
             self.requests.lock().unwrap().push(request.clone());
             let label = format!(

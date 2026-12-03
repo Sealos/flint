@@ -131,6 +131,8 @@ pub struct LogView {
     /// How far back the session reads. Part of the tab, not of its request: changing it reopens
     /// the stream in place ([`LogView::set_range`]).
     range: LogRange,
+    /// The displayed lines still belong to the preceding session.
+    retaining_range: bool,
     /// The server the session is pinned to, kept to open it again.
     server: Option<Option<String>>,
     core: CoreHandle,
@@ -354,6 +356,7 @@ impl LogView {
             reconnect_blocked: None,
             request,
             range: LogRange::default(),
+            retaining_range: false,
             server,
             core,
             session,
@@ -449,8 +452,7 @@ impl LogView {
         (session, pump)
     }
 
-    #[cfg(test)]
-    pub fn request(&self) -> &LogRequest {
+    pub(super) fn request(&self) -> &LogRequest {
         &self.request
     }
 
@@ -465,29 +467,34 @@ impl LogView {
         self._pump = Task::ready(());
     }
 
-    /// Reads `range` instead: the stream is opened again, so the lines shown (which are not the
-    /// range's) go, with their selection and matches, and the new ones come in their place. The
-    /// search, the filters and Pause stay: a paused tab's new stream starts paused, and a filtered
-    /// tab shows only the new lines its filter passes, from the first one.
+    /// Reads the new range alongside the earlier snapshot until replacement lines arrive.
     pub(super) fn set_range(&mut self, range: LogRange, cx: &mut Context<Self>) {
-        if range == self.range {
+        if range == self.range && !(self.retaining_range && self.has_ended()) {
             return;
         }
         self.range = range;
         let shown = self.session.is_shown();
         let (session, pump) =
             Self::open_session(&self.core, &self.request, range, self.server.clone(), cx);
-        // The old session stops with the drop. The dock tells only a change of the tab shown,
-        // so the new session is told here whether its tab is the one shown.
         self.session = session;
         self.session.set_shown(shown);
         self._pump = pump;
-        let first = self.session.peek();
+        self.retaining_range = true;
+        self.sync_pause();
+        self.clear_note();
+        self.show_error_details = false;
+        self.set_snapshot(self.session.peek(), cx);
+    }
+
+    /// The new session starts numbering lines from zero. Discard everything keyed by old ids
+    /// together, before installing its first lines.
+    fn swap_range(&mut self, first: &LogSnapshot, cx: &mut Context<Self>) {
+        self.retaining_range = false;
         let old = std::mem::replace(
             &mut self.snapshot,
             Arc::new(LogSnapshot {
                 lines: Default::default(),
-                ..(*first).clone()
+                ..first.clone()
             }),
         );
         cx.background_spawn(async move { drop(old) }).detach();
@@ -500,15 +507,6 @@ impl LogView {
         // before the new session's first lines come, so none it hides is ever shown.
         self.restart_filter_empty();
         self.requery(cx);
-        self.set_note(
-            Tone::Muted,
-            format!(
-                "{}: the lines shown before are replaced.",
-                self.range_text()
-            ),
-            cx,
-        );
-        cx.notify();
     }
 
     /// Takes in a newer snapshot of the session: splices the list and keeps the selection on the
@@ -516,6 +514,12 @@ impl LogView {
     /// ([`LogView::catch_up_search`]).
     pub fn set_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
         self.take_snapshot(snapshot, cx);
+        // An ended session has nothing to hold back: show every line, and drop the pause.
+        if self.snapshot.state.has_ended() && self.is_paused() {
+            self.user_paused = false;
+            self.selection_paused = false;
+            self.sync_pause();
+        }
         cx.notify();
     }
 
@@ -535,7 +539,7 @@ impl LogView {
 
     /// Before a frame: removes rows a trim dropped whose snapshot has not arrived yet.
     fn drop_trimmed_rows(&mut self, cx: &mut Context<Self>) {
-        if starts_before(&self.snapshot.lines, self.trim_cutoff()) {
+        if !self.retaining_range && starts_before(&self.snapshot.lines, self.trim_cutoff()) {
             self.take_snapshot(self.snapshot.clone(), cx);
         }
     }
@@ -555,6 +559,19 @@ impl LogView {
         } else {
             snapshot
         };
+        if self.retaining_range {
+            if snapshot.lines.is_empty() && !self.snapshot.lines.is_empty() {
+                // Both sessions start at id zero. Only the new stream's status applies to the
+                // old rows. In particular its trim cutoff and search results do not.
+                self.snapshot = Arc::new(LogSnapshot {
+                    lines: self.snapshot.lines.clone(),
+                    trimmed: self.snapshot.trimmed,
+                    ..(*snapshot).clone()
+                });
+                return;
+            }
+            self.swap_range(&snapshot, cx);
+        }
         // Lines are shown in the order the tab is set to: ordering them is a flag, not a copy.
         // With a filter's rows still in the old order, in that one until the new rows land.
         let order = if self.order_pending {
@@ -654,12 +671,6 @@ impl LogView {
             && self.wrap
         {
             self.list.remeasure();
-        }
-        // An ended session has nothing to hold back: show every line, and drop the pause.
-        if log_model::has_ended(&self.snapshot.state) && self.is_paused() {
-            self.user_paused = false;
-            self.selection_paused = false;
-            self.sync_pause();
         }
         let lines = self.snapshot.lines.clone();
         if let Some(selection) = self.selection {
@@ -874,7 +885,8 @@ impl LogView {
 
     /// Pauses delivery while the user paused or is selecting.
     fn sync_pause(&self) {
-        self.session.set_paused(self.is_paused());
+        self.session
+            .set_paused(self.user_paused || (self.selection_paused && !self.retaining_range));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -893,7 +905,7 @@ impl LogView {
 
     /// Nothing more will come.
     pub fn has_ended(&self) -> bool {
-        log_model::has_ended(&self.snapshot.state)
+        self.snapshot.state.has_ended()
     }
 
     /// What the toolbar's menus offer now.
@@ -904,7 +916,7 @@ impl LogView {
             sources: self.sources,
             grouped: self.grouped,
             wrap: self.wrap,
-            has_lines: self.has_lines(),
+            can_save: self.has_lines() && !self.filter_pending(),
             has_matches: self.has_matches(),
             has_selection: self.has_selection(),
             errors_only: self.errors_only,
@@ -1097,7 +1109,7 @@ impl LogView {
             &save.held.matches,
             save.selection,
         ) as u64;
-        let description = format!(
+        let mut description = format!(
             "{} will be written as shown{}. The file is not redacted: it holds whatever the \
              pod logged, secrets included.",
             log_model::line_count(count),
@@ -1107,6 +1119,9 @@ impl LogView {
                 ", without timestamps"
             },
         );
+        if let Some(retention) = log_model::retention_text(&save.held.lines, &self.tz) {
+            description.push_str(&format!("\n{retention}."));
+        }
         let view = cx.weak_entity();
         let dialog = DialogText {
             title: "Save logs to a file?".into(),
@@ -1131,7 +1146,11 @@ impl LogView {
             selection,
             window,
         } = save;
-        let name = log_model::suggested_file_name(&self.request.subject, self.request.previous);
+        let name = log_model::suggested_file_name(
+            &self.request.cluster,
+            &self.request.subject,
+            self.request.previous,
+        );
         let path = cx.prompt_for_new_path(&Self::save_dir(), Some(&name));
         cx.spawn(async move |this, cx| {
             let path = match path.await {
@@ -1550,7 +1569,7 @@ impl LogView {
         let sources = self.sources;
         let grouped = self.grouped;
         let wrap = self.wrap;
-        let filtering = self.filtering || self.catching_up;
+        let filtering = self.filter_pending();
         let count = if filtering {
             "Filtering…".to_owned()
         } else {
@@ -1562,11 +1581,12 @@ impl LogView {
             .as_ref()
             .map(|p| log_model::streams_text(p));
         // The status's tooltip says everything the slot may cut, and what the toolbar left out.
-        let trimmed = self.snapshot.trimmed;
+        let retention = log_model::retention_text(lines, &self.tz);
         let tooltip = {
             let mut parts = vec![status.tooltip.clone().unwrap_or(status.text.clone())];
             parts.extend(pause_text.clone());
-            if trimmed {
+            parts.extend(retention.clone());
+            if self.snapshot.trimmed {
                 parts.push(log_model::TRIMMED_TOOLTIP.to_owned());
             }
             parts.push(count.clone());
@@ -1579,7 +1599,7 @@ impl LogView {
         let facts = self.menu_facts();
         let has_lines = !lines.is_empty();
         // Save writes the rows shown: none when a filter hides every line.
-        let can_save = facts.has_lines;
+        let can_save = facts.can_save;
         h_flex()
             .id("log-toolbar")
             .h(px(super::workspace::HEADER_HEIGHT))
@@ -1608,7 +1628,7 @@ impl LogView {
                             .gap_1()
                             .flex_shrink(1.)
                             .min_w(px(56.))
-                            .max_w(px(300.))
+                            .max_w(px(if retention.is_some() { 480. } else { 300. }))
                             .overflow_hidden()
                             .text_color(state_color)
                             .child(super::theme::status_dot(state_color, true).flex_none())
@@ -1633,15 +1653,16 @@ impl LogView {
                                         .test_support(),
                                 )
                             })
-                            .when(trimmed, |el| {
+                            .when_some(retention, |el, text| {
                                 el.child(
                                     div()
                                         .id("log-trimmed")
+                                        .aria_label(text.clone())
                                         .flex_shrink(0.5)
                                         .min_w_0()
                                         .truncate()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("· {}", log_model::TRIMMED_TEXT))
+                                        .child(format!("· {text}"))
                                         .test_support(),
                                 )
                             })
@@ -2042,8 +2063,7 @@ impl LogView {
             })
     }
 
-    /// How far back the tab reads, opening the menu to choose it. Choosing one opens the stream
-    /// again: the lines shown are replaced by the range's.
+    /// How far back the tab reads, opening the menu to choose it.
     fn range_button(&self) -> impl IntoElement {
         let current = self.range;
         let workload = self.is_workload();
@@ -2052,10 +2072,7 @@ impl LogView {
             .ghost()
             .label(self.range_text())
             .selected(current != LogRange::default())
-            .tooltip(
-                "How far back to read. Choosing a range opens the stream again and replaces the \
-                 lines shown.",
-            )
+            .tooltip("How far back to read. Earlier lines stay until the new range delivers lines.")
             .dropdown_menu(move |menu, _, cx| {
                 fill_menu(
                     menu,
@@ -2106,6 +2123,22 @@ impl LogView {
         )
     }
 
+    fn range_notice(&self) -> Option<String> {
+        self.retaining_range.then(|| {
+            let result = match &self.snapshot.state {
+                LogState::PodReplaced { .. }
+                | LogState::Ended { error: Some(_), .. }
+                | LogState::Reconnecting { error: Some(_), .. } => "Range change failed",
+                LogState::Ended { .. } if self.snapshot.held_back == 0 => {
+                    "No lines found in this range"
+                }
+                LogState::Streaming if self.snapshot.held_back == 0 => "No lines in this range yet",
+                _ => "Waiting for lines in this range",
+            };
+            format!("{result}. Earlier lines are kept.")
+        })
+    }
+
     /// The strip under the toolbar: the last transient thing said (a copy or save note, else
     /// the selection), one at a time.
     fn render_notice(&self, theme: &Theme) -> Option<AnyElement> {
@@ -2118,6 +2151,13 @@ impl LogView {
                 )
                 .test_support()
                 .into_any_element(),
+            );
+        }
+        if let Some(text) = self.range_notice() {
+            return Some(
+                notice("log-note", text, theme.warning)
+                    .test_support()
+                    .into_any_element(),
             );
         }
         let selection = self.selection?;
@@ -2141,31 +2181,30 @@ impl LogView {
     /// An ended session's headline over the lines it read, with its error in a disclosure.
     /// The empty state uses the same controls when there are no lines.
     fn render_banner(&self, theme: &Theme) -> Option<AnyElement> {
-        let LogState::Ended {
-            error,
-            hop,
-            pod_deleted,
-        } = &self.snapshot.state
-        else {
-            return None;
-        };
-        // A failure, or a followed stream that stopped on its own; a deleted pod's end shows in
-        // the status ("Ended · pod deleted"), and an empty tab says it in its body.
-        if self.snapshot.lines.is_empty()
-            || (error.is_none() && (self.request.previous || *pod_deleted))
-        {
+        if self.snapshot.lines.is_empty() {
             return None;
         }
-        let (color, headline) = match (error, self.snapshot.state.previous_not_available()) {
-            (_, Some(_)) => (theme.warning, log_model::PREVIOUS_NOT_AVAILABLE.to_owned()),
-            (Some(error), None) => {
+        let state = &self.snapshot.state;
+        let (color, headline) = match state {
+            LogState::PodReplaced { pod } => (theme.warning, log_model::replaced_text(pod)),
+            LogState::Ended { .. } if state.previous_not_available().is_some() => {
+                (theme.warning, log_model::PREVIOUS_NOT_AVAILABLE.to_owned())
+            }
+            LogState::Ended {
+                error: Some(error),
+                hop,
+                ..
+            } => {
                 let explained = log_model::explain(error, *hop, !self.is_workload());
                 (
                     theme.danger,
                     format!("The stream ended. {}", explained.headline),
                 )
             }
-            (None, None) => (theme.muted_foreground, "The stream ended.".to_owned()),
+            LogState::Ended {
+                pod_deleted: false, ..
+            } if !self.request.previous => (theme.muted_foreground, "The stream ended.".to_owned()),
+            _ => return None,
         };
         Some(
             notice_with_disclosure(
@@ -2248,6 +2287,9 @@ impl LogView {
                     (false, theme.danger, explained.headline, None)
                 }
             },
+            LogState::PodReplaced { pod } => {
+                (false, theme.warning, log_model::replaced_text(pod), None)
+            }
             // The log was read; the pod just logged nothing before it was deleted.
             LogState::Ended {
                 pod_deleted: true, ..
@@ -2442,7 +2484,7 @@ impl DockItem for LogView {
             LogState::Streaming => TabStatus::Live,
             LogState::Reconnecting { .. } | LogState::Waiting { .. } => TabStatus::Retrying,
             LogState::Ended { error: Some(_), .. } => TabStatus::Failed,
-            LogState::Ended { .. } => TabStatus::Ended,
+            LogState::Ended { .. } | LogState::PodReplaced { .. } => TabStatus::Ended,
         }
     }
 

@@ -205,7 +205,7 @@ fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
 async fn a_trimmed_tab_says_older_lines_were_dropped(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, view) = open(cx, core);
-    let mut lines = Feed::new(50);
+    let mut lines = Feed::new(3);
     feed(cx, &view, lines.push(0, 3).streaming());
     cx.wait_for(window, WAIT, |window, _| {
         window.try_find(line_id(2)).is_some()
@@ -219,16 +219,21 @@ async fn a_trimmed_tab_says_older_lines_were_dropped(cx: &mut TestAppContext) {
     );
     assert!(!view.read_with(cx, |v, _| v.view_state().trimmed));
 
-    let trimmed = Arc::new(LogSnapshot {
-        trimmed: true,
-        ..(*lines.push(3, 6).streaming()).clone()
-    });
-    feed(cx, &view, trimmed);
+    feed(cx, &view, lines.push(3, 1237).streaming());
+    let expected = "1,234 older lines dropped; oldest kept: 12:00:00";
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("log-trimmed").is_some() && window.try_find(line_id(5)).is_some()
+        window
+            .try_find("log-trimmed")
+            .is_some_and(|notice| notice.label() == Some(expected))
     })
     .await;
-    assert!(view.read_with(cx, |v, _| v.view_state().trimmed));
+    run(cx, window, "logs::SaveLogs", serde_json::Value::Null);
+    cx.wait_for(window, WAIT, |window, _| {
+        window
+            .try_find("save-logs-description")
+            .is_some_and(|dialog| dialog.label().is_some_and(|text| text.contains(expected)))
+    })
+    .await;
 }
 
 // A tab shown during a trim never draws a line below the cutoff, and a snapshot queued before the
@@ -2814,10 +2819,18 @@ async fn a_full_buffer_filters_off_the_ui_thread(cx: &mut TestAppContext) {
     // Nothing scanned on the UI thread yet: every line stays shown while it filters.
     view.read_with(cx, |v, _| {
         assert!(v.filtering);
+        assert_saves_wait_for_filter(v);
         assert!(!v.is_filtered());
         assert_eq!(v.row_count(), 100_000);
     });
     until_rows(cx, window, &view, 20_000).await;
+}
+
+fn assert_saves_wait_for_filter(view: &LogView) {
+    for scope in [SaveScope::All, SaveScope::Matches, SaveScope::Selection] {
+        let reason = view.check_save(scope).unwrap_err();
+        assert!(reason.to_string().contains("still filtering"), "{reason}");
+    }
 }
 
 // covers UP-48: a filtered tab far behind (resumed after a long pause) catches up on the core's
@@ -2838,13 +2851,18 @@ async fn a_filter_far_behind_catches_up_off_the_ui_thread(cx: &mut TestAppContex
     until_rows(cx, window, &view, 20).await;
     // Thirty thousand lines in one snapshot, as after a resume.
     feed(cx, &view, lines.push(100, 30_100).streaming());
+    view.read_with(cx, |v, _| assert_saves_wait_for_filter(v));
     draw(cx, window);
     view.read_with(cx, |v, _| {
         assert!(v.catching_up, "far behind: caught up off the UI thread");
+        assert_saves_wait_for_filter(v);
         assert_eq!(v.row_count(), 20, "the rows shown stay meanwhile");
     });
     until_rows(cx, window, &view, 6_020).await;
-    assert!(!view.read_with(cx, |v, _| v.catching_up));
+    view.read_with(cx, |v, _| {
+        assert!(!v.catching_up);
+        assert!(v.check_save(SaveScope::All).is_ok());
+    });
 }
 
 // covers UP-46, UP-48: a filtered tab saves and copies the rows it shows, not the lines it hides.
@@ -3284,9 +3302,11 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
 }
 
 // covers #265: a range is a choice of the tab: the range menu offers the presets with the current
-// one checked, choosing one replaces the lines shown, and the tab says so.
+// one checked, and choosing one keeps the earlier lines until the first new lines arrive.
 #[gpui_kit::test]
-async fn choosing_a_range_replaces_the_lines_and_says_so(cx: &mut TestAppContext) {
+async fn choosing_a_range_keeps_the_rows_and_matches_until_new_lines_arrive(
+    cx: &mut TestAppContext,
+) {
     let (core, _dir) = core();
     let (window, view) = open(cx, core);
     let mut lines = Feed::new(100);
@@ -3317,6 +3337,12 @@ async fn choosing_a_range_replaces_the_lines_and_says_so(cx: &mut TestAppContext
     );
     press(cx, window, "escape");
 
+    cx.wait_for(window, WAIT, |_, cx| !view.read(cx).searching)
+        .await;
+    run(cx, window, "logs::NextMatch", serde_json::Value::Null);
+    run(cx, window, "logs::SelectAllLines", serde_json::Value::Null);
+    let earlier = view.read_with(cx, |v, _| (v.selection, v.current_match, v.search.count()));
+    assert!(earlier.0.is_some() && earlier.1.is_some() && earlier.2 > 0);
     run(
         cx,
         window,
@@ -3324,18 +3350,30 @@ async fn choosing_a_range_replaces_the_lines_and_says_so(cx: &mut TestAppContext
         serde_json::json!({"last_seconds": 3600}),
     );
     view.update(cx, |v, _| v.stop_streaming());
+    let mut fresh = Feed::new(100);
+    for state in [LogState::Connecting, LogState::Streaming] {
+        feed(cx, &view, fresh.snapshot(state, false, 0));
+        draw(cx, window);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.snapshot.lines.len(), 30);
+            assert_eq!(v.list.item_count(), 6);
+            assert_eq!((v.selection, v.current_match, v.search.count()), earlier);
+            let note = v.range_notice().unwrap();
+            assert!(note.contains("Earlier lines are kept"), "{note}");
+        });
+    }
+    feed(cx, &view, fresh.push(100, 105).streaming());
     draw(cx, window);
     let tab = state(cx, &view)["tab"].clone();
     assert_eq!(tab["range"], "Last 1 h");
-    assert_eq!(tab["lines"], 0, "the lines shown before are replaced");
-    assert_eq!(tab["search"]["query"], "line 1", "the search stays");
-    assert_eq!(tab["filter"]["errors_only"], true, "so do the filters");
+    assert_eq!(tab["lines"], 5);
+    assert_eq!(tab["search"]["query"], "line 1");
+    assert_eq!(tab["filter"]["errors_only"], true);
     view.read_with(cx, |v, _| {
         assert!(v.selection.is_none() && v.current_match.is_none());
-        assert_eq!(v.list.item_count(), 0);
-        let note = v.note.as_ref().unwrap();
-        assert!(note.text.starts_with("Last 1 h:"), "{note:?}");
-        assert!(note.text.contains("replaced"), "{note:?}");
+        assert_eq!(v.list.item_count(), 1);
+        assert!(v.range_notice().is_none());
+        assert_eq!(v.snapshot.lines.get(0).unwrap().text.as_ref(), "line 100");
     });
     // The same range again changes nothing; the buffer's returns to the default.
     run(
@@ -3346,6 +3384,40 @@ async fn choosing_a_range_replaces_the_lines_and_says_so(cx: &mut TestAppContext
     );
     run(cx, window, "logs::SetLogRange", serde_json::json!({}));
     assert_eq!(state(cx, &view)["tab"]["range"], "All lines");
+}
+
+#[gpui_kit::test]
+async fn failed_and_empty_ranges_keep_the_earlier_lines(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut earlier = Feed::new(10);
+    feed(cx, &view, earlier.push(0, 5).streaming());
+    for (error, message) in [
+        (Some("Forbidden".to_owned()), "Range change failed"),
+        (None, "No lines found in this range"),
+    ] {
+        view.update(cx, |v, cx| {
+            v.set_range(flint_core::LogRange::Tail(100), cx);
+            v.stop_streaming();
+            // The new session's cutoff cannot evict rows from the preceding session.
+            v.set_trim_cutoff(10);
+        });
+        let ended = LogState::Ended {
+            error,
+            hop: Default::default(),
+            pod_deleted: false,
+        };
+        feed(cx, &view, Feed::new(10).snapshot(ended, false, 0));
+        draw(cx, window);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.snapshot.lines.len(), 5);
+            assert_eq!(v.list.item_count(), 5);
+            assert_eq!(
+                v.range_notice(),
+                Some(format!("{message}. Earlier lines are kept."))
+            );
+        });
+    }
 }
 
 // covers #265: a range takes one of a line count, seconds and a time, each above zero.
@@ -3393,8 +3465,14 @@ fn a_range_action_is_checked() {
 // paused).
 #[gpui_kit::test]
 async fn a_new_range_keeps_the_shown_tab_and_the_pause(cx: &mut TestAppContext) {
-    let (core, _dir) = core();
-    let (window, view) = open(cx, core);
+    let (_server, _dir, window, view) = on_fake_api(
+        cx,
+        LogSubject::Pod(LogTarget {
+            namespace: "demo".into(),
+            pod: "talker".into(),
+            container: Some("app".into()),
+        }),
+    );
     let mut lines = Feed::new(100);
     feed(cx, &view, lines.push(0, 3).streaming());
     view.read_with(cx, |v, _| v.set_shown(true));

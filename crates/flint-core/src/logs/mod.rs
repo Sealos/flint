@@ -24,7 +24,7 @@ mod stream;
 mod workload;
 
 pub use budget::LogBudget;
-pub use buffer::{BLOCKS_PER_BUDGET, CHUNK_LINES, LogBuffer, LogLines};
+pub use buffer::{BLOCKS_PER_BUDGET, CHUNK_LINES, LogBuffer, LogLines, LogRetention};
 pub use filter::{FilterSpec, LogFilter, MAX_CONTEXT};
 pub use line::{
     LineFormat, LineId, LineSource, LogLine, MAX_LINE_BYTES, Severity, classify, strip_controls,

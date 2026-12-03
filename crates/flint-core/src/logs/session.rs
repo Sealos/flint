@@ -44,6 +44,15 @@ pub enum LogSubject {
     Workload(WorkloadTarget),
 }
 
+impl LogSubject {
+    pub fn namespace(&self) -> &str {
+        match self {
+            Self::Pod(target) => &target.namespace,
+            Self::Workload(target) => &target.namespace,
+        }
+    }
+}
+
 impl From<LogTarget> for LogSubject {
     fn from(target: LogTarget) -> Self {
         LogSubject::Pod(target)
@@ -168,6 +177,8 @@ pub enum LogState {
     /// The container has not started, so there is no log yet and nothing is wrong with the
     /// connection. Polled quietly until it starts.
     Waiting { wait: ContainerWait },
+    /// A different pod now has the name used to open this single-pod stream.
+    PodReplaced { pod: String },
     /// Nothing more will come: all lines were read (not following, or the previous instance),
     /// the container finished, its pod was deleted, or an error retrying cannot fix. `error`
     /// is safe to show. `pod_deleted`: a single-pod session ended because its pod was deleted
@@ -189,6 +200,10 @@ pub enum LogState {
 pub const PREVIOUS_NOT_AVAILABLE: &str = "the previous instance's logs are not available";
 
 impl LogState {
+    pub fn has_ended(&self) -> bool {
+        matches!(self, Self::Ended { .. } | Self::PodReplaced { .. })
+    }
+
     /// The server's words, when the session ended because the previous instance's log is not
     /// available: see [`PREVIOUS_NOT_AVAILABLE`].
     pub fn previous_not_available(&self) -> Option<&str> {
@@ -441,7 +456,7 @@ impl Output {
 
     /// Whether the session already ended.
     pub(super) fn has_ended(&self) -> bool {
-        matches!(self.state, LogState::Ended { .. })
+        self.state.has_ended()
     }
 
     pub fn set_state(&mut self, state: &LogState) {
@@ -449,7 +464,7 @@ impl Output {
             self.state = state.clone();
             self.dirty = true;
             // Nothing more will be appended: the open block can go back to the budget too.
-            if matches!(state, LogState::Ended { .. }) {
+            if state.has_ended() {
                 self.buffer.seal_tail();
             }
         }
@@ -473,7 +488,14 @@ impl Output {
 
     fn publish(&mut self, tx: &watch::Sender<Arc<LogSnapshot>>) {
         self.version += 1;
-        let lines = self.frozen.clone().unwrap_or_else(|| self.buffer.view());
+        let lines = match &self.frozen {
+            Some(frozen) => {
+                let mut lines = frozen.clone();
+                lines.retention = self.buffer.retention();
+                lines
+            }
+            None => self.buffer.view(),
+        };
         self.published = lines.clone();
         let end = self.buffer.last_id().map_or(0, |id| id + 1);
         tx.send_replace(Arc::new(LogSnapshot {
@@ -596,10 +618,12 @@ mod tests {
     use futures::{FutureExt as _, StreamExt as _};
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// One scripted outcome of `open`: an error, or lines then an end (EOF or an error).
     enum Script {
         Fail(LogError),
+        ReplaceOnOpen,
         Lines(Vec<String>, Option<LogError>),
         /// Lines, then the stream stays open.
         Hold(Vec<String>),
@@ -609,13 +633,28 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        pod_generation: AtomicU32,
         scripts: Mutex<VecDeque<Script>>,
         requests: Mutex<Vec<LogRequest>>,
         after_end: Mutex<VecDeque<AfterEnd>>,
     }
 
+    impl Fake {
+        fn uid(&self) -> String {
+            self.pod_generation.load(Ordering::SeqCst).to_string()
+        }
+    }
+
     impl LogSource for Fake {
+        fn pod_uid(&self, _: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+            let uid = self.uid();
+            async move { Ok(Some(uid)) }.boxed()
+        }
+
         fn open(&self, request: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
+            if request.uid.as_ref().is_some_and(|uid| uid != &self.uid()) {
+                return async { Err(LogError::pod_replaced()) }.boxed();
+            }
             self.requests.lock().unwrap().push(request.clone());
             let script = self.scripts.lock().unwrap().pop_front();
             let raw = |text: String| {
@@ -627,6 +666,10 @@ mod tests {
             let result = match script {
                 None => Err(LogError::fatal("no more scripts")),
                 Some(Script::Fail(e)) => Err(e),
+                Some(Script::ReplaceOnOpen) => {
+                    self.pod_generation.fetch_add(1, Ordering::SeqCst);
+                    Ok(futures::stream::iter([raw("replacement".into())]).boxed())
+                }
                 Some(Script::Lines(lines, end)) => {
                     let mut items: Vec<_> = lines.into_iter().map(raw).collect();
                     items.extend(end.map(Err));
@@ -646,8 +689,11 @@ mod tests {
         fn after_end(
             &self,
             _: &LogTarget,
-            _: Option<&str>,
+            uid: Option<&str>,
         ) -> BoxFuture<'static, Result<AfterEnd, LogError>> {
+            if uid.is_some_and(|uid| uid != self.uid()) {
+                return async { Ok(AfterEnd::Replaced) }.boxed();
+            }
             let fate = self
                 .after_end
                 .lock()
@@ -1129,6 +1175,54 @@ mod tests {
         );
         let snapshot = run.until(|s| s.lines.len() == 3).await;
         assert_eq!(texts(&snapshot), ["C", "D", "E"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_pod_replaced_after_eof_keeps_its_lines() {
+        let (send, receive) = futures::channel::mpsc::unbounded();
+        let mut run = start(vec![Script::Feed(receive)], LogOptions::default(), 10);
+        send.unbounded_send("original".into()).unwrap();
+        run.until(|s| !s.lines.is_empty()).await;
+        run.fake.pod_generation.store(1, Ordering::SeqCst);
+        drop(send);
+        let last = run.until(|s| s.state.has_ended()).await;
+        assert_eq!(last.state, LogState::PodReplaced { pod: "p".into() });
+        assert_eq!(texts(&last), owned(["original"]));
+        assert_eq!(run.requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacement_between_the_uid_check_and_log_open_never_delivers_a_line() {
+        let mut run = start(
+            vec![
+                Script::Lines(owned(["original"]), Some(LogError::retry("reset"))),
+                Script::ReplaceOnOpen,
+            ],
+            LogOptions::default(),
+            10,
+        );
+        let last = run.until(|s| s.state.has_ended()).await;
+        assert_eq!(last.state, LogState::PodReplaced { pod: "p".into() });
+        assert_eq!(texts(&last), owned(["original"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_pod_is_checked_again_after_a_broken_read() {
+        let mut run = start(
+            vec![
+                Script::Lines(owned(["original"]), Some(LogError::retry("reset"))),
+                Script::Hold(owned(["replacement"])),
+            ],
+            LogOptions::default(),
+            10,
+        );
+        run.until(|s| matches!(s.state, LogState::Reconnecting { .. }))
+            .await;
+        run.fake.pod_generation.store(1, Ordering::SeqCst);
+        let last = run.until(|s| s.state.has_ended()).await;
+        assert_eq!(last.state, LogState::PodReplaced { pod: "p".into() });
+        assert_eq!(texts(&last), owned(["original"]));
+        assert_eq!(run.requests().len(), 1);
     }
 
     // covers UP-40

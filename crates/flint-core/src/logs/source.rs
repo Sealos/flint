@@ -20,12 +20,12 @@ use crate::cluster::{ClusterError, Target};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogRequest {
     pub target: LogTarget,
-    /// The pod's uid, when the stream belongs to a pod set: opening checks the pod by that name
+    /// The pinned pod uid: opening checks the pod by that name
     /// is still the same pod, so a stream never reads a pod recreated under its name.
     pub uid: Option<String>,
     /// The `uid` check must succeed: a pod lookup that is not allowed (403) refuses the open
-    /// instead of skipping the check. Set for a retry asked for from a list that may be behind,
-    /// where reading by name could read a pod recreated under it.
+    /// instead of skipping the check. Required for a single-pod reconnect and a workload
+    /// retry requested from a potentially stale list.
     pub confirm_uid: bool,
     pub follow: bool,
     pub tail_lines: Option<i64>,
@@ -88,8 +88,10 @@ pub(crate) enum ErrorKind {
     /// About the cluster, not one stream (it left the kubeconfig files, or the context now
     /// points at another API server): the whole session ends, a workload's included.
     Cluster,
-    /// The pod is gone: deleted, or replaced by another pod of the same name.
+    /// The pod was deleted.
     PodGone,
+    /// A pod with a different uid now has this name.
+    PodReplaced,
     /// A 404: the pod (or its log) does not exist. Retrying cannot help, as for
     /// [`ErrorKind::Fatal`]; a stream that already read the pod, or saw it being deleted, takes
     /// it as the pod's deletion.
@@ -121,6 +123,14 @@ impl LogError {
         LogError {
             message: message.into(),
             kind: ErrorKind::PodGone,
+            hop: FailedHop::Unknown,
+        }
+    }
+
+    pub fn pod_replaced() -> Self {
+        LogError {
+            kind: ErrorKind::PodReplaced,
+            message: "the pod was replaced by one of the same name".into(),
             hop: FailedHop::Unknown,
         }
     }
@@ -233,14 +243,18 @@ pub(crate) enum AfterEnd {
     Deleting,
     /// The pod was deleted.
     Gone,
+    Replaced,
 }
 
 pub(crate) trait LogSource: Send + Sync + 'static {
+    /// Identifies a single followed pod before reading. A logs-only role can read once.
+    fn pod_uid(&self, target: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>>;
+
     /// Opens a log stream.
     fn open(&self, request: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>>;
 
     /// Decides whether a followed stream that ended should be reopened. With `uid`, a pod of
-    /// that name but another uid (recreated under the same name) counts as gone.
+    /// that name but another uid reports [`AfterEnd::Replaced`].
     fn after_end(
         &self,
         target: &LogTarget,
@@ -265,6 +279,21 @@ impl KubeLogSource {
 }
 
 impl LogSource for KubeLogSource {
+    fn pod_uid(&self, target: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+        let client = self.client.clone();
+        let target = target.clone();
+        async move {
+            api_path::validate_names(Some(&target.namespace), Some(&target.pod))?;
+            let api: Api<Pod> = Api::namespaced(client().await?, &target.namespace);
+            match api.get(&target.pod).await {
+                Ok(pod) => Ok(pod.metadata.uid),
+                Err(kube::Error::Api(status)) if status.code == 403 => Ok(None),
+                Err(error) => Err(LogError::from_kube(error)),
+            }
+        }
+        .boxed()
+    }
+
     fn open(&self, request: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
         let client = self.client.clone();
         let request = request.clone();
@@ -320,9 +349,7 @@ pub(crate) fn same_pod(
 ) -> Result<(), LogError> {
     match lookup {
         Ok(Some(pod)) if pod.metadata.uid.as_deref() == Some(uid) => Ok(()),
-        Ok(Some(_)) => Err(LogError::pod_gone(
-            "the pod was replaced by one of the same name",
-        )),
+        Ok(Some(_)) => Err(LogError::pod_replaced()),
         Ok(None) => Err(LogError::pod_gone("the pod was deleted")),
         Err(kube::Error::Api(status))
             if ApiErrorKind::from_code(status.code) == ApiErrorKind::Forbidden =>
@@ -351,10 +378,10 @@ pub(crate) fn fate_of(
     uid: Option<&str>,
 ) -> Result<AfterEnd, LogError> {
     match lookup {
-        Ok(pod) => {
-            let pod = pod.filter(|p| uid.is_none_or(|uid| p.metadata.uid.as_deref() == Some(uid)));
-            Ok(fate(pod.as_ref(), container))
+        Ok(Some(pod)) if uid.is_some() && pod.metadata.uid.as_deref() != uid => {
+            Ok(AfterEnd::Replaced)
         }
+        Ok(pod) => Ok(fate(pod.as_ref(), container)),
         Err(kube::Error::Api(status))
             if ApiErrorKind::from_code(status.code) == ApiErrorKind::Forbidden =>
         {
@@ -962,7 +989,7 @@ mod tests {
         let named = |uid: &str| Ok(Some(pod(json!({"metadata": {"uid": uid}}))));
         assert_eq!(same_pod(named("u1"), "u1", false), Ok(()));
         let replaced = same_pod(named("u2"), "u1", false).unwrap_err();
-        assert_eq!(replaced.kind, ErrorKind::PodGone);
+        assert_eq!(replaced.kind, ErrorKind::PodReplaced);
         assert!(replaced.is_fatal());
         assert_eq!(
             same_pod(Ok(None), "u1", false).unwrap_err().kind,
@@ -986,7 +1013,10 @@ mod tests {
         assert!(same_pod(Err(api_error(500, "boom")), "u1", true).is_err());
         // A pod recreated under the same name is another pod.
         let running = || Ok(Some(pod(json!({"metadata": {"uid": "new"}}))));
-        assert_eq!(fate_of(running(), None, Some("old")), Ok(AfterEnd::Gone));
+        assert_eq!(
+            fate_of(running(), None, Some("old")),
+            Ok(AfterEnd::Replaced)
+        );
         assert_eq!(
             fate_of(running(), None, Some("new")),
             Ok(AfterEnd::Restarts)
