@@ -563,7 +563,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   clock control), ui.
 
 ### UP-67 Set warning thresholds
-- **When** I open Settings > Thresholds and type a global value (CPU %, memory %, restarts or Warning events in the
+- **When** I open Settings > Thresholds and type a global value (CPU %, memory %, Warning events in the
   last hour, seconds a pod may stay Pending, seconds an autoscaler may stay at its limit), or open Settings > Cluster
   overrides, add an override for this cluster
   and set CPU warnings at 80% for it alone, then press Save.
