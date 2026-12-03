@@ -281,6 +281,28 @@ fn pinned_lines(object: &FleetObject, acting: &[&PlanLine]) -> Vec<String> {
     lines
 }
 
+/// How many lines of each member's dry-run diff the plan lays out. The rest stays reachable:
+/// the plan offers each cut member's whole diff on its own.
+pub(in crate::ui) const DIFF_SHOWN: usize = 40;
+
+/// How many lines of `diff` the plan leaves out, if it cuts it.
+pub(in crate::ui) fn diff_cut(diff: &[String]) -> Option<usize> {
+    diff.len().checked_sub(DIFF_SHOWN).filter(|more| *more > 0)
+}
+
+/// The members whose diff the plan cuts, each with its whole diff, in run order.
+pub(in crate::ui) fn cut_diffs(lines: &[PlanLine]) -> Vec<(String, String, Vec<String>)> {
+    lines
+        .iter()
+        .filter_map(|line| match &line.verdict {
+            Verdict::Acts { diff, .. } if diff_cut(diff).is_some() => {
+                Some((line.cluster.clone(), line.shown.clone(), diff.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The one confirmation of a fleet action: a line per member, acting or refused and why, then
 /// the members it runs on and the object, pinned. With no member to act on it only says why,
 /// and has nothing to confirm. Returns the text and how many of its last lines are pinned.
@@ -309,7 +331,13 @@ pub(in crate::ui) fn plan_dialog(
                         .to_owned(),
                 );
                 text.extend(warnings.iter().map(|w| format!("  {w}")));
-                text.extend(diff.iter().map(|d| format!("    {d}")));
+                text.extend(diff.iter().take(DIFF_SHOWN).map(|d| format!("    {d}")));
+                if let Some(more) = diff_cut(diff) {
+                    text.push(format!(
+                        "    … {} not shown here. View Full Diff below shows them all.",
+                        line_count(more)
+                    ));
+                }
             }
             Verdict::Refused(why) => text.push(format!("{}: left out: {why}", line.shown)),
         }
@@ -530,8 +558,8 @@ pub(in crate::ui) fn record(lines: &mut [ResultLine], result: &FleetResult) {
         FleetStatus::Skipped(FleetSkip::AfterFailure) => {
             Outcome::NotTried("not tried: an earlier cluster failed")
         }
-        FleetStatus::Skipped(FleetSkip::Cancelled) => {
-            Outcome::NotTried("not tried: the run was stopped")
+        FleetStatus::Skipped(FleetSkip::Cancelled | FleetSkip::ConnectionChanged(_)) => {
+            Outcome::NotTried(STOPPED)
         }
         FleetStatus::Skipped(FleetSkip::NotStarted) => {
             Outcome::NotTried("not tried: a failed cluster was not left out")
@@ -589,6 +617,17 @@ pub(in crate::ui) fn ended(lines: &mut [ResultLine]) {
             _ => continue,
         };
     }
+}
+
+/// What a member the run was stopped before says.
+const STOPPED: &str = "not tried: the run was stopped";
+
+/// Whether a stop changed how the run ended: it kept a member from its turn, or ended a rollout
+/// wait. A stop asked for while the last member ran, and that ended anyway, did neither.
+pub(in crate::ui) fn stop_took_effect(lines: &[ResultLine]) -> bool {
+    lines
+        .iter()
+        .any(|l| matches!(l.outcome, Outcome::NotAwaited | Outcome::NotTried(STOPPED)))
 }
 
 /// The members a run never tried, in run order: what Continue reviews again.

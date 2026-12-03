@@ -4946,6 +4946,7 @@ mod row_actions;
 
 #[path = "workspace_sets.rs"]
 mod sets;
+pub(in crate::ui) use sets::OpenSet;
 
 #[path = "workspace_thresholds.rs"]
 mod thresholds_entry;

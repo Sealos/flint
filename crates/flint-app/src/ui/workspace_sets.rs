@@ -104,6 +104,29 @@ impl Gone {
     }
 }
 
+/// A cluster set as it was open: its saved id, if it has one, and its members. Two are the same
+/// set when both are; the label is only what it was called then.
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct OpenSet {
+    set_id: Option<String>,
+    /// Sorted.
+    members: Vec<ClusterId>,
+    label: String,
+}
+
+impl OpenSet {
+    /// What it is called, if it is a saved set.
+    pub(in crate::ui) fn saved_name(&self) -> Option<&str> {
+        self.set_id.as_ref().map(|_| self.label.as_str())
+    }
+}
+
+impl PartialEq for OpenSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.set_id == other.set_id && self.members == other.members
+    }
+}
+
 /// The running set and its open combined list.
 pub(super) struct RunningSet {
     label: String,
@@ -1436,6 +1459,20 @@ impl Workspace {
 
     /// Every member of the open set, as admitted, with why a row of it cannot be acted on now, if
     /// so; `None` when no set is open. What a fleet action plans from.
+    /// Which cluster set is open: what a fleet run started from it holds, to tell later whether
+    /// the same set is still the open one.
+    pub(in crate::ui) fn open_set_identity(&self) -> Option<OpenSet> {
+        let run = self.sets.running.as_ref()?;
+        let mut members: Vec<ClusterId> =
+            run.members.iter().map(|m| m.context().to_owned()).collect();
+        members.sort_unstable();
+        Some(OpenSet {
+            set_id: run.set_id.clone(),
+            members,
+            label: run.label.clone(),
+        })
+    }
+
     pub(in crate::ui) fn set_members_to_act_on(
         &self,
         cx: &App,

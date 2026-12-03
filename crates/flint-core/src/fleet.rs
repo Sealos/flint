@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::ClusterId;
 use crate::api_path::validate_names;
-use crate::handle::{AdmittedMember, CoreHandle};
+use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
 use crate::read::KindId;
 use crate::rollout::{RolloutWait, Written, rollout_wait_after};
 use crate::write::{
@@ -205,6 +205,9 @@ pub struct FleetPreviewEntry {
     member: AdmittedMember,
     review: Result<ReviewedMember, WriteError>,
     dropped: bool,
+    /// The member's connection as the core held it when the preview started, before its review:
+    /// the run goes on only while every acting member still has it.
+    connection: Option<ConnectionIdentity>,
 }
 
 impl FleetPreviewEntry {
@@ -339,7 +342,7 @@ impl FleetCancel {
 }
 
 /// Why a cluster was not tried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FleetSkip {
     /// The caller dropped it from the preview.
@@ -350,6 +353,9 @@ pub enum FleetSkip {
     Cancelled,
     /// The run did not start: a cluster refused in the preview was not dropped.
     NotStarted,
+    /// This acting member's connection is no longer the one the preview reviewed on, so the
+    /// run stopped before this cluster's turn. Checked against the core before every turn.
+    ConnectionChanged(ClusterId),
 }
 
 /// Why a member whose write was accepted failed while its rollout was awaited.
@@ -445,7 +451,11 @@ impl CoreHandle {
                 shown,
                 rollout_timeout,
             } = plan;
+            // Taken before any review: a connection that changes during one is not the one
+            // reviewed.
+            let connections = core.connection_identities().await;
             let (core, action_ref, object_ref, shown_ref) = (&core, &action, &object, &shown);
+            let connections = &connections;
             // Each member's review asks its own gate on a handle bound to it: none shares a
             // client or a check with another.
             let entries = in_order(members, PREVIEW_CONCURRENCY, |member| async move {
@@ -453,11 +463,13 @@ impl CoreHandle {
                     .as_ref()
                     .filter(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
+                let connection = connections.get(member.context()).cloned();
                 let review = review_member(core, &member, action_ref, object_ref, uid).await;
                 FleetPreviewEntry {
                     member,
                     review,
                     dropped: false,
+                    connection,
                 }
             })
             .await;
@@ -490,6 +502,13 @@ impl CoreHandle {
         let restart = preview.action == FleetAction::RolloutRestart;
         let kind = preview.object.kind.clone();
         let timeout = preview.rollout_timeout;
+        // Every member the run acts on, with the connection it was reviewed on.
+        let held: Vec<(ClusterId, Option<ConnectionIdentity>)> = preview
+            .entries
+            .iter()
+            .filter(|entry| entry.will_run())
+            .map(|entry| (entry.cluster().to_owned(), entry.connection.clone()))
+            .collect();
         let steps = preview
             .entries
             .into_iter()
@@ -501,7 +520,8 @@ impl CoreHandle {
             })
             .collect();
         let waiting = cancel.clone();
-        drive(steps, cancel, on_result, move |(member, review)| {
+        let check = connections_check(self.clone(), held);
+        drive(steps, cancel, check, on_result, move |(member, review)| {
             let core = core.clone();
             let cancel = waiting.clone();
             let kind = kind.clone();
@@ -744,28 +764,58 @@ enum Turn<A> {
     Waits(A),
 }
 
+/// Before each turn: the first acting member whose connection is no longer the one it was
+/// reviewed on, read from the core then, not from what a front end has heard so far.
+fn connections_check(
+    core: CoreHandle,
+    held: Vec<(ClusterId, Option<ConnectionIdentity>)>,
+) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Option<ClusterId>> + Send>> {
+    let held = Arc::new(held);
+    move || {
+        let (now, held) = (core.connection_identities(), held.clone());
+        Box::pin(async move {
+            let now = now.await;
+            held.iter()
+                .find(|(cluster, reviewed)| {
+                    reviewed.is_none() || now.get(cluster) != reviewed.as_ref()
+                })
+                .map(|(cluster, _)| cluster.clone())
+        })
+    }
+}
+
 /// The run loop: knows nothing about what a step does. A step's work that leaves a wait
 /// (its rollout) is heard as waiting, then ends when the wait does. After a failure or a cancel,
-/// no later step's work starts.
-async fn drive<W, F, A>(
+/// no later step's work starts. Right before each step's work, `changed` names an acting
+/// member whose connection changed, if one did: that step and every later one are not tried.
+async fn drive<W, F, A, C>(
     steps: Vec<Step<W>>,
     cancel: FleetCancel,
+    mut changed: impl FnMut() -> C,
     mut on_result: impl FnMut(&FleetResult),
     mut run: impl FnMut(W) -> F,
 ) -> FleetReport
 where
     F: Future<Output = Result<Turn<A>, WriteError>>,
     A: Future<Output = FleetStatus>,
+    C: Future<Output = Option<ClusterId>>,
 {
     let mut results = Vec::with_capacity(steps.len());
     let mut failed = false;
+    // Once a connection has changed it stays changed: its counters never go back.
+    let mut moved: Option<ClusterId> = None;
     for step in steps {
+        if !step.dropped && !step.blocked && !failed && !cancel.is_cancelled() && moved.is_none() {
+            moved = changed().await;
+        }
         let status = if step.dropped {
             FleetStatus::Skipped(FleetSkip::Dropped)
         } else if step.blocked {
             FleetStatus::Skipped(FleetSkip::NotStarted)
         } else if failed {
             FleetStatus::Skipped(FleetSkip::AfterFailure)
+        } else if let Some(cluster) = &moved {
+            FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster.clone()))
         } else if cancel.is_cancelled() {
             FleetStatus::Skipped(FleetSkip::Cancelled)
         } else {

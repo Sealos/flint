@@ -868,6 +868,14 @@ impl ClusterManager {
             Request::KeepWatching { reply } => {
                 let _ = reply.send(self.keep_watching_views());
             }
+            Request::ConnectionIdentities { reply } => {
+                let identities = self
+                    .summaries()
+                    .into_iter()
+                    .filter_map(|c| Some((c.info.name.clone(), c.connection_identity()?)))
+                    .collect();
+                let _ = reply.send(identities);
+            }
             Request::OfferKeepWatching {
                 cluster,
                 shown,

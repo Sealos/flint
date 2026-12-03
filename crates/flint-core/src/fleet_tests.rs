@@ -44,6 +44,7 @@ async fn driven_hearing(
     let report = drive(
         steps,
         cancel.clone(),
+        || std::future::ready(None),
         |result| heard.borrow_mut().push(result.clone()),
         |(cluster, outcome)| {
             started.borrow_mut().push(cluster.clone());
@@ -113,6 +114,45 @@ async fn a_failed_rollout_stops_the_run() {
             FleetStatus::Skipped(FleetSkip::AfterFailure),
         ]
     );
+}
+
+// covers UP-102: the check before each turn is the run's own: a connection that changed while
+// an earlier member ran stops the run before the next member's work, whoever else heard of it.
+#[tokio::test]
+async fn a_changed_connection_stops_the_run_before_the_next_turn() {
+    let started = RefCell::new(Vec::new());
+    let checks = RefCell::new(0);
+    let heard = RefCell::new(Vec::new());
+    let report = drive(
+        vec![
+            step("a", false, Ok(())),
+            step("b", false, Ok(())),
+            step("c", false, Ok(())),
+        ],
+        FleetCancel::new(),
+        || {
+            *checks.borrow_mut() += 1;
+            // Once a's work has started, c's connection is another one.
+            let moved = started.borrow().contains(&"a".to_owned());
+            std::future::ready(moved.then(|| "c".to_owned()))
+        },
+        |result| heard.borrow_mut().push(result.clone()),
+        |(cluster, outcome): Work| {
+            started.borrow_mut().push(cluster);
+            async move {
+                outcome.map(|_| Turn::<std::future::Ready<FleetStatus>>::Ended(FleetStatus::Done))
+            }
+        },
+    )
+    .await;
+    assert_eq!(started.into_inner(), ["a"]);
+    let changed = FleetStatus::Skipped(FleetSkip::ConnectionChanged("c".to_owned()));
+    assert_eq!(
+        statuses(&report),
+        [FleetStatus::Done, changed.clone(), changed]
+    );
+    // Asked before a and before b; once changed, it stays changed.
+    assert_eq!(checks.into_inner(), 2);
 }
 
 #[test]
@@ -303,6 +343,7 @@ fn refused_entry(cluster: &str, error: WriteError) -> FleetPreviewEntry {
         },
         review: Err(error),
         dropped: false,
+        connection: None,
     }
 }
 

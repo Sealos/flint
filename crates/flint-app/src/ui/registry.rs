@@ -573,6 +573,14 @@ pub struct ToggleFleetTarget {
     pub cluster: String,
 }
 
+/// Under a fleet plan that cuts a cluster's dry-run diff: open that cluster's whole diff.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFleetDiff {
+    pub cluster: String,
+}
+
 actions!(
     cluster_sets,
     [
@@ -4056,6 +4064,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleFleetTarget>(
             "Toggle Fleet Target…",
             "In a fleet action's target list, take a cluster out of the run or put it back.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Dialog)
+        .hidden(),
+        Spec::with_args::<ViewFleetDiff>(
+            "View Fleet Diff…",
+            "Under a fleet plan, open one cluster's whole dry-run diff.",
             CLUSTER,
         )
         .of(C::Cluster, S::Dialog)

@@ -595,3 +595,101 @@ fn a_changed_connection_stops_the_run(cx: &mut TestAppContext) {
         );
     });
 }
+
+// covers UP-102: the core's own check before a member's turn stops the run and says which
+// member's connection changed, though this window's guards still hold.
+#[gpui_kit::test]
+fn the_cores_connection_check_says_why_the_run_stopped(cx: &mut TestAppContext) {
+    let cancel = FleetCancel::new();
+    let lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
+    let view = cx.new(|_| FleetRunView::new(lines, cancel.clone()));
+    let changed = FleetStatus::Skipped(FleetSkip::ConnectionChanged("b".to_owned()));
+    view.update(cx, |view, cx| {
+        view.heard(&result("a", FleetStatus::Done), cx);
+        view.heard(&result("b", changed), cx);
+        view.finish(cx);
+    });
+    assert!(cancel.is_cancelled());
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.texts(),
+            ["a: done", "b: not tried: the run was stopped"]
+        );
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: the connection of b changed. 1 done, 1 not tried."
+        );
+    });
+}
+
+// covers UP-102: a stop asked for while the last member ran, which then ended with nothing
+// skipped and no rollout cut, is reported as finished; one that cut a rollout wait is a stop.
+#[gpui_kit::test]
+fn a_stop_that_changed_nothing_reads_as_finished(cx: &mut TestAppContext) {
+    let view = cx.new(|_| {
+        FleetRunView::new(
+            result_lines(&[acts("a", "x"), acts("b", "x")]),
+            FleetCancel::new(),
+        )
+    });
+    view.update(cx, |view, cx| {
+        view.heard(&result("a", FleetStatus::Done), cx);
+        view.stop("you stopped it".to_owned(), cx);
+        view.heard(&result("b", FleetStatus::Done), cx);
+        view.finish(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.summary_text(), "Finished: 2 done.");
+    });
+
+    let view = cx.new(|_| FleetRunView::new(result_lines(&[acts("a", "x")]), FleetCancel::new()));
+    view.update(cx, |view, cx| {
+        view.stop("you stopped it".to_owned(), cx);
+        view.heard(&result("a", FleetStatus::RolloutNotAwaited), cx);
+        view.finish(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: you stopped it. 1 not awaited."
+        );
+    });
+}
+
+// covers UP-101: a member's large dry-run diff is cut in the plan, which says how much is left
+// out, and the whole diff stays reachable for that member.
+#[test]
+fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
+    let diff: Vec<String> = (0..5_000).map(|i| format!("+line {i}")).collect();
+    let big = PlanLine {
+        cluster: "a".to_owned(),
+        shown: "a".to_owned(),
+        verdict: Verdict::Acts {
+            change: vec!["Changes it: 5000 lines added, 0 lines removed.".to_owned()],
+            warnings: Vec::new(),
+            diff: diff.clone(),
+            stops_workload: false,
+        },
+    };
+    let lines = [big, acts("b", "Restarts it.")];
+    let manifest = flint_core::fleet::FleetManifest::new("kind: Deployment\n");
+    let (text, _) = plan_dialog(&FleetAction::ApplyYaml { manifest }, &object(), &lines);
+    let laid_out = text.text.lines().count();
+    assert!(
+        laid_out < DIFF_SHOWN + 20,
+        "{laid_out} lines laid out for a 5000-line diff"
+    );
+    assert!(text.text.contains("    +line 39\n"), "{}", text.text);
+    assert!(!text.text.contains("+line 40\n"), "{}", text.text);
+    assert!(
+        text.text
+            .contains("    … 4960 lines not shown here. View Full Diff below shows them all."),
+        "{}",
+        text.text
+    );
+    assert_eq!(
+        cut_diffs(&lines),
+        [("a".to_owned(), "a".to_owned(), diff)],
+        "only the cut member, with its whole diff"
+    );
+}
