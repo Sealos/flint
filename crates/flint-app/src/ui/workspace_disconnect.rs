@@ -26,7 +26,7 @@ pub(super) fn stays_watched(view: Option<&KeepWatchView>) -> bool {
 fn what_stays(name: &str, watched: bool) -> String {
     if watched {
         format!(
-            "Keep Watching stays on, so {name} is still watched in the background. \
+            "Keep Watching stays on for {name} in the background. \
              Choose Stop Watching to stop that."
         )
     } else {

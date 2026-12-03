@@ -45,7 +45,7 @@ fn a_watched_cluster_is_said_to_stay_watched() {
     let live = LiveSessions { shells: 1, logs: 0 };
     let dialog = confirm_dialog("prod", live, true);
     assert!(
-        dialog.text.contains("still watched in the background"),
+        dialog.text.contains("Keep Watching stays on for"),
         "{}",
         dialog.text
     );
@@ -57,7 +57,7 @@ fn a_watched_cluster_is_said_to_stay_watched() {
     );
     assert_eq!(
         done_note("dev", LiveSessions::default(), true),
-        "Disconnected dev. Keep Watching stays on, so dev is still watched in the background. \
+        "Disconnected dev. Keep Watching stays on for dev in the background. \
          Choose Stop Watching to stop that. Select it to connect again."
     );
 }
@@ -122,7 +122,7 @@ async fn a_watched_cluster_says_it_stays_watched(cx: &mut TestAppContext) {
         .workspace
         .read_with(cx, |ws, _| ws.action_error.clone())
         .expect("a note");
-    assert!(note.contains("still watched in the background"), "{note}");
+    assert!(note.contains("Keep Watching stays on for"), "{note}");
 
     t.feed(cx, Event::ActiveChanged(None));
     t.feed(

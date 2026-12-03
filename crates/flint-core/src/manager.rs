@@ -906,9 +906,10 @@ impl ClusterManager {
                 cluster,
                 pin,
                 generation,
+                asked,
                 reply,
             } => {
-                let _ = reply.send(self.activate_pinned(cluster, &pin, generation));
+                let _ = reply.send(self.activate_pinned(cluster, &pin, generation, asked));
             }
             Request::Subscribe { id, cluster, kind } => {
                 self.subscriptions.insert(id, (cluster.clone(), kind, None));
@@ -2857,6 +2858,7 @@ impl ClusterManager {
         id: ClusterId,
         pin: &ReadPin,
         generation: u64,
+        asked: u64,
     ) -> Result<(), ActivationRefused> {
         let Some(slot) = self.clusters.iter().find(|c| c.info.name == id) else {
             return Err(ActivationRefused::Removed);
@@ -2868,9 +2870,10 @@ impl ClusterManager {
         if now.paused {
             return Err(ActivationRefused::Paused);
         }
-        // A request made before a disconnect must not undo it: only choosing the cluster again
-        // lifts a disconnect, and this is not that.
-        if self.disconnects.holds(&id) {
+        // A request made before a disconnect must not undo it. One made after it, such as a click
+        // on a problem or alert of a cluster still watched in the background, chooses the
+        // cluster again, as selecting it does.
+        if self.disconnects.holds(&id) && self.disconnects.count.ends_write(&id, asked) {
             return Err(ActivationRefused::Disconnected);
         }
         self.activate(id);
@@ -7864,32 +7867,33 @@ users:
 
         let mut moved = pin.clone();
         moved.server = Some("https://other.example:6443".to_owned());
-        let refused = manager.activate_pinned("dev".into(), &moved, generation);
+        let refused = manager.activate_pinned("dev".into(), &moved, generation, 0);
         assert_eq!(refused, Err(ActivationRefused::Changed));
-        let refused = manager.activate_pinned("dev".into(), &pin, generation + 1);
+        let refused = manager.activate_pinned("dev".into(), &pin, generation + 1, 0);
         assert_eq!(refused, Err(ActivationRefused::Changed));
-        let refused = manager.activate_pinned("gone".into(), &pin, generation);
+        let refused = manager.activate_pinned("gone".into(), &pin, generation, 0);
         assert_eq!(refused, Err(ActivationRefused::Removed));
         assert_eq!(manager.active, None, "nothing was activated");
 
         assert_eq!(
-            manager.activate_pinned("dev".into(), &pin, generation),
+            manager.activate_pinned("dev".into(), &pin, generation, 0),
             Ok(())
         );
         assert_eq!(manager.active.as_deref(), Some("dev"));
     }
 
     #[tokio::test]
-    async fn a_pinned_activation_after_a_disconnect_does_not_lift_it() {
+    async fn a_pinned_activation_asked_before_a_disconnect_does_not_lift_it() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _, _) = pausable(dir.path(), NO_CONTEXTS).await;
         manager.active = None;
         let now = manager.summaries().remove(0);
         let (pin, generation) = (now.read_pin(), now.generation);
+        let asked = manager.disconnects.count.of("dev");
         manager.disconnect_cluster("dev".into()).await;
 
         assert_eq!(
-            manager.activate_pinned("dev".into(), &pin, generation),
+            manager.activate_pinned("dev".into(), &pin, generation, asked),
             Err(ActivationRefused::Disconnected)
         );
         assert_eq!(manager.active, None, "nothing was activated");
@@ -7899,6 +7903,35 @@ users:
 
         // Choosing it again does lift it.
         manager.activate("dev".into());
+        assert!(!manager.disconnects.holds("dev"));
+    }
+
+    // A pinned activation asked for after the disconnect ran, such as a click on a problem of a
+    // cluster still watched in the background, chooses it again. One asked while a disconnect is
+    // still queued is refused.
+    #[tokio::test]
+    async fn a_pinned_activation_asked_after_a_disconnect_chooses_the_cluster_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _, _) = pausable(dir.path(), NO_CONTEXTS).await;
+        manager.active = None;
+        let now = manager.summaries().remove(0);
+        let (pin, generation) = (now.read_pin(), now.generation);
+        manager.disconnect_cluster("dev".into()).await;
+
+        manager.disconnects.count.bump("dev");
+        let queued = manager.disconnects.count.of("dev");
+        assert_eq!(
+            manager.activate_pinned("dev".into(), &pin, generation, queued),
+            Err(ActivationRefused::Disconnected),
+            "a disconnect still queued"
+        );
+        manager.disconnect_cluster("dev".into()).await;
+        let asked = manager.disconnects.count.of("dev");
+        assert_eq!(
+            manager.activate_pinned("dev".into(), &pin, generation, asked),
+            Ok(())
+        );
+        assert_eq!(manager.active.as_deref(), Some("dev"));
         assert!(!manager.disconnects.holds("dev"));
     }
 

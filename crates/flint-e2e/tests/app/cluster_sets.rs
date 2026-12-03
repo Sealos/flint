@@ -1040,7 +1040,7 @@ fn disconnect_keeps_a_watched_cluster_watching() -> Result<()> {
             .restarted("app")
             .waiting("app", "CrashLoopBackOff"),
     );
-    app.wait_for(
+    let state = app.wait_for(
         "/main/problems/rows",
         Any(json!({
             "cluster": A, "object": "Pod demo/late-crash (app)", "reason": "CrashLoopBackOff"
@@ -1048,6 +1048,19 @@ fn disconnect_keeps_a_watched_cluster_watching() -> Result<()> {
     )?;
     let saved = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
     ensure!(saved.contains(A), "the saved choice stays: {saved}");
+    // The new problem opens its cluster, connecting it again.
+    let link = state["main"]["problems"]["rows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["object"] == "Pod demo/late-crash (app)")
+        })
+        .and_then(|row| row["id"].as_str())
+        .context("the new problem's link")?
+        .to_owned();
+    app.click(&link)?;
+    app.wait_for("/active_cluster", Equals(A.into()))?;
+    app.wait_for("/detail/name", Equals("late-crash".into()))?;
 
     connect(&app, B)?;
     app.dispatch("workspace::DisconnectCluster", json!({"cluster": B}))?;

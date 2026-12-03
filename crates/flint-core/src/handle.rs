@@ -406,6 +406,8 @@ pub(crate) enum Request {
         cluster: ClusterId,
         pin: ReadPin,
         generation: u64,
+        /// How many times `cluster` was disconnected when this was asked for.
+        asked: u64,
         reply: oneshot::Sender<Result<(), ActivationRefused>>,
     },
     Subscribe {
@@ -1496,7 +1498,9 @@ impl CoreHandle {
 
     /// Activates `cluster` if it is still the slot `generation` with identity `pin`. The core
     /// compares them in the step that activates, so a reload cannot repoint the context between
-    /// the check and the switch. Works on any executor.
+    /// the check and the switch. Asked for after a disconnect the core has run, it connects the
+    /// cluster again, as selecting it does; asked for before one, it is refused. Works on any
+    /// executor.
     pub fn activate_pinned(
         &self,
         cluster: &str,
@@ -1508,6 +1512,7 @@ impl CoreHandle {
             cluster: cluster.to_owned(),
             pin,
             generation,
+            asked: self.disconnects.of(cluster),
             reply,
         });
         async move { rx.await.unwrap_or(Err(ActivationRefused::Stopped)) }
