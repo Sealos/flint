@@ -1749,6 +1749,10 @@ async fn background_sign_in_question_closed_unanswered_turns_it_off(cx: &mut Tes
     })
     .unwrap();
     closed(cx, &t).await;
+    // Past the dialog's exit animation, which keeps it alive until it ends.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(alpha_revokes(cx, &t), 1);
     let notice = action_error(cx, &t).unwrap();
     assert!(
