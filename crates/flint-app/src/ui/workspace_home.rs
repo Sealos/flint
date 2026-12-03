@@ -175,7 +175,14 @@ impl Workspace {
         let mut updates = self.model.read(cx).core().telemetry_updates();
         let on_update = cx.spawn(async move |this, cx| {
             while updates.changed().await {
-                if this.update(cx, |ws, cx| ws.refresh_home(cx)).is_err() {
+                if this
+                    .update(cx, |ws, cx| {
+                        ws.refresh_home(cx);
+                        // Sidebar problem counts follow this feed on every screen.
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }

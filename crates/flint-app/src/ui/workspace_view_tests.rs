@@ -42,10 +42,11 @@ fn presence(state: &AppState, name: &str) -> &'static str {
         .presence
 }
 
-// covers UP-24: a cluster switched away from keeps its connection but not its watches, so its
-// dot says idle, not live.
+// covers UP-24: switching away stops watching a cluster whose background choice is off.
 #[gpui_kit::test]
-async fn an_inactive_connected_cluster_is_idle_not_live(cx: &mut TestAppContext) {
+async fn an_inactive_connected_cluster_with_background_watching_off_is_idle(
+    cx: &mut TestAppContext,
+) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let connect = |cx: &mut TestAppContext, active: Option<&str>| {
@@ -75,6 +76,11 @@ async fn an_inactive_connected_cluster_is_idle_not_live(cx: &mut TestAppContext)
     assert_eq!(
         (presence(&s, "kind-alpha"), presence(&s, "kind-beta")),
         ("idle", "live")
+    );
+    assert!(
+        t.description(cx, "cluster-kind-alpha")
+            .unwrap()
+            .contains("\nNot watched\n")
     );
     assert!(shown(cx, &t, "cluster-dot-kind-alpha"));
 }

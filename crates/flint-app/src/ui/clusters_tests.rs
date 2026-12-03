@@ -500,3 +500,365 @@ async fn a_dismissed_tooltip_stops_observing_the_cluster(cx: &mut TestAppContext
         "dismissal unregisters the observers before the next notification"
     );
 }
+
+fn keep_view(
+    status: flint_core::keep_watching::KeepWatching,
+    session: Option<bool>,
+) -> flint_core::keep_watching::KeepWatchView {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView};
+    KeepWatchView {
+        status,
+        session,
+        saved: true,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: None,
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        route: None,
+        grant_route: None,
+    }
+}
+
+fn connected() -> ConnectionState {
+    ConnectionState::Connected(ServerVersion {
+        git_version: "v1.33.1".into(),
+        platform: "linux/arm64".into(),
+    })
+}
+
+#[test]
+fn coverage_follows_the_running_watch_and_any_sign_in_wait() {
+    use super::Coverage;
+    use flint_core::keep_watching::KeepWatching;
+    let states = [(
+        KindId::pods(),
+        SyncState::Reconnecting {
+            error: Some("retrying".into()),
+        },
+    )]
+    .into();
+    let background = |state: &ConnectionState, status, session, waiting| {
+        Coverage::of(
+            state,
+            false,
+            &states,
+            Some(&keep_view(status, session)),
+            waiting,
+        )
+    };
+    let up = connected();
+    let down = ConnectionState::Disconnected;
+    for (status, expected) in [
+        (KeepWatching::Watching, Coverage::Watching),
+        (KeepWatching::Off, Coverage::NotWatched),
+        (KeepWatching::NeedsConfirming, Coverage::NeedsSignIn),
+        (KeepWatching::SignInNeeded, Coverage::NeedsSignIn),
+        (KeepWatching::Paused, Coverage::Paused),
+    ] {
+        assert_eq!(background(&up, status, None, false), expected);
+    }
+    assert_eq!(
+        background(&down, KeepWatching::Watching, None, false),
+        Coverage::Watching
+    );
+    assert_eq!(
+        background(&down, KeepWatching::Off, None, true),
+        Coverage::NeedsSignIn
+    );
+    assert_eq!(
+        background(&up, KeepWatching::Off, Some(false), false),
+        Coverage::Paused
+    );
+    let failed = ConnectionState::Failed(flint_core::SafeErrorText::reduced("failed"));
+    assert_eq!(
+        background(&failed, KeepWatching::Watching, None, false),
+        Coverage::Unavailable
+    );
+    let paused = keep_view(KeepWatching::Off, Some(false));
+    let active = Coverage::of(&up, true, &states, Some(&paused), false);
+    assert_eq!(active, Coverage::Reconnecting { error: "retrying" });
+    for coverage in [active, Coverage::Watching] {
+        assert_eq!(coverage.label(), "Watching");
+        assert!(coverage.keep_badge(&paused).is_none());
+        let background = keep_view(KeepWatching::Watching, Some(true));
+        let text = format!(
+            "{} {}",
+            coverage.label(),
+            coverage.keep_badge(&background).unwrap()
+        );
+        assert!(!text.to_lowercase().contains("not watched"), "{text}");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |m, cx| {
+        m.active = Some("kind-alpha".into());
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.state = connected();
+        m.set_keep_watching_for_test(
+            [(
+                "kind-beta".into(),
+                keep_view(flint_core::keep_watching::KeepWatching::Watching, None),
+            )]
+            .into(),
+        );
+        cx.notify();
+    });
+    let row = t.description(cx, "cluster-kind-beta").unwrap();
+    assert!(
+        row.contains("\nWatching\n") && !row.to_lowercase().contains("not watched"),
+        "{row}"
+    );
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("watching")
+    );
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", json!(null))
+        .unwrap();
+    assert_eq!(
+        t.description(cx, "collapsed-cluster-dot-kind-beta"),
+        Some(row)
+    );
+    assert!(t.find(cx, "cluster-filter").is_none());
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_ranks_both_names_and_moves_over_visible_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        "pinned_clusters = ['removed', 'p-r-o-d']\n[cluster_names]\nprod = 'Payments'\n",
+    )
+    .unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("config");
+        std::fs::write(
+            &path,
+            kubeconfig_yaml(
+                &["xprod", "staging", "prod", "p-r-o-d"]
+                    .map(|name| (name, servers.silent.as_str())),
+            ),
+        )
+        .unwrap();
+        vec![path]
+    })
+    .await;
+    let rows = |cx: &mut TestAppContext| t.ids_with_prefix(cx, "cluster-dot-");
+    let all = [
+        "cluster-dot-p-r-o-d",
+        "cluster-dot-xprod",
+        "cluster-dot-staging",
+        "cluster-dot-prod",
+    ];
+    assert_eq!(rows(cx), all);
+    assert_eq!(
+        t.label(cx, "cluster-pin-p-r-o-d").as_deref(),
+        Some("Pinned")
+    );
+    t.click(cx, "cluster-filter");
+    t.type_text(cx, "PAY");
+    assert_eq!(rows(cx), ["cluster-dot-prod"]);
+    t.type_text(cx, "zzz");
+    assert!(rows(cx).is_empty());
+    assert_eq!(
+        t.label(cx, "cluster-filter-empty").as_deref(),
+        Some("No clusters match")
+    );
+    assert_eq!(
+        t.workspace.read_with(cx, |ws, cx| ws.sidebar_cursor(cx)),
+        None
+    );
+    t.press(cx, "escape");
+    assert_eq!(rows(cx), all);
+    t.type_text(cx, "prod");
+    assert_eq!(
+        rows(cx),
+        [
+            "cluster-dot-p-r-o-d",
+            "cluster-dot-prod",
+            "cluster-dot-xprod"
+        ]
+    );
+    t.press(cx, "down");
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.sidebar_cursor(cx))
+            .as_deref(),
+        Some("prod")
+    );
+    t.press(cx, "down");
+    t.press(cx, "enter");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).shown_cluster() == Some("xprod")
+    })
+    .await;
+}
+
+#[test]
+fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
+    use super::{ProblemBadge, sidebar_problem_counts};
+    use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+    use flint_core::telemetry::{Availability, KindCheck, TelemetrySnapshot, WatchedKind};
+    let problem = |kind, name: &str| Problem {
+        id: ProblemId {
+            cluster: "demo".into(),
+            kind,
+            subject: ProblemSubject::Pod {
+                namespace: "demo".into(),
+                name: name.into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 1,
+        reason: None,
+        since: None,
+    };
+    let crit = problem(ProblemKind::CrashLoop, "api");
+    let warn = problem(ProblemKind::PodPending, "worker");
+    let at = jiff::Timestamp::UNIX_EPOCH;
+    let mut snapshot = TelemetrySnapshot {
+        cluster: "demo".into(),
+        at,
+        availability: Availability::Partial,
+        kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
+        problems: [crit.clone(), warn.clone()].into(),
+        unchecked: Vec::new(),
+        unverified: Vec::new(),
+        partial: Vec::new(),
+        settling: Vec::new(),
+        checked: Arc::default(),
+        grouped_external_secrets: Arc::default(),
+        counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
+        metrics: Default::default(),
+        capacity: None,
+        pods: None,
+        inventory: Default::default(),
+        rollouts: Arc::default(),
+        version: Default::default(),
+    };
+    snapshot.kinds[WatchedKind::ReplicaSets as usize].1 = KindCheck::Current;
+    assert_eq!(sidebar_problem_counts(&snapshot), None);
+    snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
+    let theme = crate::ui::theme::tests::resolved(
+        crate::ui::theme::themes(&crate::ui::accent::CANDIDATES[0]).0,
+    );
+    let both = sidebar_problem_counts(&snapshot).unwrap();
+    assert_eq!(
+        both,
+        ProblemBadge {
+            critical: 1,
+            warning: 1
+        }
+    );
+    assert_eq!(both.label(), "2 problems, 1 critical");
+    use gpui_kit::Styled as _;
+    assert_eq!(
+        both.element("demo", &theme).text_style().color,
+        Some(theme.danger)
+    );
+    snapshot.settling.push(crit.id);
+    let remaining = sidebar_problem_counts(&snapshot).unwrap();
+    assert_eq!(remaining.label(), "1 problem, 0 critical");
+    assert_eq!(
+        remaining.element("demo", &theme).text_style().color,
+        Some(theme.warning)
+    );
+    snapshot.settling.push(warn.id);
+    assert_eq!(sidebar_problem_counts(&snapshot), None);
+    snapshot.settling.clear();
+    snapshot.availability = Availability::CannotBeChecked(None);
+    assert_eq!(sidebar_problem_counts(&snapshot), None);
+}
+
+#[gpui_kit::test]
+async fn sidebar_badge_follows_the_feed_while_a_cluster_is_open(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Options, WatchStep};
+    cx.executor().allow_parking();
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let jobs = Gvr::new("batch", "v1", "jobs");
+    server.set_object(&jobs, json!({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": "nightly", "namespace": "demo", "uid": "job-1", "resourceVersion": "1"},
+        "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]},
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let config = dir.join("kubeconfig");
+        server.write_kubeconfig(&config, Some("demo")).unwrap();
+        vec![config]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    let id = format!("cluster-problems-{CONTEXT}");
+    let model = t.model.clone();
+    t.wait_for_label(cx, id.clone(), "3 problems, 2 critical")
+        .await;
+    server.force_delete_pod("demo", "crash-loop");
+    server.force_delete_pod("demo", "broken-image");
+    t.wait_for_label(cx, id.clone(), "1 problem, 0 critical")
+        .await;
+    assert!(
+        t.description(cx, format!("cluster-{CONTEXT}"))
+            .unwrap()
+            .contains("1 problem, 0 critical")
+    );
+    server.remove_object(&jobs, Some("demo"), "nightly");
+    server.send_watch(&jobs, WatchStep::Expired);
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        model
+            .read(cx)
+            .core()
+            .telemetry(CONTEXT)
+            .is_some_and(|feed| {
+                feed.snapshot.kind(flint_core::telemetry::WatchedKind::Jobs)
+                    == &flint_core::telemetry::KindCheck::Current
+                    && feed.snapshot.problems.is_empty()
+            })
+            && window.try_find(id.clone()).is_none()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn the_cluster_filter_has_a_shortcut_and_a_tab_stop(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let in_filter = |cx: &mut TestAppContext| {
+        let ws = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            let filter = ws.read(cx).cluster_filter_focus_for_test(cx);
+            let sidebar = ws.read(cx).sidebar_focus_for_test();
+            (filter.is_focused(window), sidebar.is_focused(window))
+        })
+        .unwrap()
+    };
+    t.dispatch(cx, "sidebar::FocusClusterFilter", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (true, false));
+    // Back to the rows, then Tab: the filter is the next stop after them.
+    cx.update_window(t.window, |_, window, cx| {
+        let rows = t.workspace.read(cx).sidebar_focus_for_test();
+        window.focus(&rows, cx);
+    })
+    .unwrap();
+    t.dispatch(cx, "workspace::FocusNextPane", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (true, false));
+    t.dispatch(cx, "workspace::FocusPreviousPane", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (false, true));
+}

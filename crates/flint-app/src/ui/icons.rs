@@ -16,16 +16,24 @@ pub enum FlintIcon {
     LockOpen,
     /// A trusted cluster.
     ShieldCheck,
+    /// A cluster pinned to the top of the sidebar.
+    Pin,
 }
 
 impl FlintIcon {
-    const ALL: [FlintIcon; 3] = [FlintIcon::Lock, FlintIcon::LockOpen, FlintIcon::ShieldCheck];
+    const ALL: [FlintIcon; 4] = [
+        FlintIcon::Lock,
+        FlintIcon::LockOpen,
+        FlintIcon::ShieldCheck,
+        FlintIcon::Pin,
+    ];
 
     fn asset_path(self) -> &'static str {
         match self {
             FlintIcon::Lock => "icons/flint/lock.svg",
             FlintIcon::LockOpen => "icons/flint/lock-open.svg",
             FlintIcon::ShieldCheck => "icons/flint/shield-check.svg",
+            FlintIcon::Pin => "icons/flint/pin.svg",
         }
     }
 
@@ -34,6 +42,7 @@ impl FlintIcon {
             FlintIcon::Lock => include_bytes!("../../assets/icons/lock.svg"),
             FlintIcon::LockOpen => include_bytes!("../../assets/icons/lock-open.svg"),
             FlintIcon::ShieldCheck => include_bytes!("../../assets/icons/shield-check.svg"),
+            FlintIcon::Pin => include_bytes!("../../assets/icons/pin.svg"),
         }
     }
 }
@@ -82,6 +91,6 @@ mod tests {
         }
         assert!(FlintAssets.load("icons/bot.svg").unwrap().is_some());
         let listed = FlintAssets.list("icons/flint/").unwrap();
-        assert_eq!(listed.len(), 3, "{listed:?}");
+        assert_eq!(listed.len(), 4, "{listed:?}");
     }
 }

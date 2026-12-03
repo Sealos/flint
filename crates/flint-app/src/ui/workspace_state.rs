@@ -7,7 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::*;
 
-use super::super::clusters::{Presence, state_name};
+use super::super::clusters::state_name;
 use super::super::confirm;
 use super::super::menu_record;
 use super::super::row_menu;
@@ -43,9 +43,9 @@ impl Workspace {
         let names = model.names();
         let states = self.nav.read(cx).states();
 
-        let clusters = model
-            .clusters
-            .iter()
+        let clusters = self
+            .sidebar_rows(&names, cx)
+            .into_iter()
             .map(|cluster| {
                 let error = match &cluster.state {
                     ConnectionState::Failed(e) => Some(connection_error_text(e)),
@@ -56,8 +56,9 @@ impl Workspace {
                     name: cluster.info.name.clone(),
                     label: names.of(&cluster.info.name),
                     active: is_active,
+                    pinned: model.is_pinned(&cluster.info.name),
                     connection: state_name(&cluster.state),
-                    presence: Presence::of(&cluster.state, is_active, states).name(),
+                    presence: model.coverage(cluster, states).name(&cluster.state),
                     error,
                     protection: model.protection(cluster).name(),
                     kubeconfig_unreadable: model.writes_paused(cluster),
@@ -238,6 +239,14 @@ impl Workspace {
         }
         if self.sidebar_focus.is_focused(window) {
             return Focus::Sidebar;
+        }
+        if self
+            .cluster_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Focus::ClusterFilter;
         }
         if self.nav.read(cx).focus_handle().is_focused(window) {
             return Focus::Navigation;

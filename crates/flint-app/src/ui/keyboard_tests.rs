@@ -81,6 +81,7 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
     assert_eq!(focus(cx, &t), Focus::Workspace);
     let order = [
         Focus::Sidebar,
+        Focus::ClusterFilter,
         Focus::Navigation,
         Focus::List,
         Focus::Detail,
@@ -94,6 +95,7 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
         Focus::Detail,
         Focus::List,
         Focus::Navigation,
+        Focus::ClusterFilter,
         Focus::Sidebar,
     ] {
         t.press(cx, "shift-tab");
@@ -204,7 +206,7 @@ async fn tab_reaches_the_dock(cx: &mut TestAppContext) {
     t.press(cx, "shift-tab");
     assert_eq!(focus(cx, &t), Focus::Shell);
     t.focus_workspace(cx);
-    for _ in 0..4 {
+    for _ in 0..5 {
         t.press(cx, "tab");
     }
     assert_eq!(focus(cx, &t), Focus::Detail);
@@ -257,6 +259,7 @@ async fn the_navigation_moves_opens_expands_and_collapses(cx: &mut TestAppContex
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
     t.focus_workspace(cx);
+    t.press(cx, "tab");
     t.press(cx, "tab");
     t.press(cx, "tab");
     assert_eq!(focus(cx, &t), Focus::Navigation);
@@ -553,6 +556,7 @@ async fn the_cursor_ring_shifts_nothing(cx: &mut TestAppContext) {
     t.press(cx, "tab");
     assert_eq!(sidebar_cursor(cx, &t).as_deref(), Some("kind-alpha"));
     assert_eq!(origin(cx, "cluster-dot-kind-alpha"), dot);
+    t.press(cx, "tab");
     t.press(cx, "tab");
     assert_eq!(
         nav_cursor(&nav(cx, &t)).as_deref(),
@@ -1050,6 +1054,7 @@ async fn enter_on_the_open_kind_focuses_its_list(cx: &mut TestAppContext) {
     t.focus_workspace(cx);
     t.press(cx, "tab");
     t.press(cx, "tab");
+    t.press(cx, "tab");
     assert_eq!(focus(cx, &t), Focus::Navigation);
     assert_eq!(nav_cursor(&nav(cx, &t)).as_deref(), Some("kind:pods"));
     t.press(cx, "enter");
@@ -1109,6 +1114,7 @@ async fn the_list_and_the_detail_pane_show_focus(cx: &mut TestAppContext) {
     };
     t.focus_workspace(cx);
     assert_eq!(rings(cx), (false, false));
+    t.press(cx, "tab");
     t.press(cx, "tab");
     t.press(cx, "tab");
     t.press(cx, "tab");

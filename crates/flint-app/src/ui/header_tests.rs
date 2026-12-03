@@ -830,8 +830,13 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
     session("workspace::StopWatchingForSession", &t, cx);
     t.wait_for_label(cx, "keep-watching-session-state", "paused · this session")
         .await;
-    let badge = t.find(cx, "cluster-watching-kind-alpha").expect("a badge");
-    assert_eq!(badge.label(), Some("paused · this session"));
+    // The active watch still runs while its background choice is paused.
+    assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
+    assert!(
+        t.description(cx, "cluster-kind-alpha")
+            .unwrap()
+            .contains("\nWatching\n")
+    );
 
     session("workspace::UseSavedKeepWatching", &t, cx);
     gpui_kit::test::TestAppContextExt::wait_for(cx, t.window, WAIT, |window, _| {

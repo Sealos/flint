@@ -126,6 +126,8 @@ pub enum Command {
         cluster: ClusterId,
         name: Option<String>,
     },
+    /// Pin or unpin a context in the cluster sidebar.
+    SetClusterPinned { cluster: ClusterId, pinned: bool },
     /// Set the colour tag of `cluster` at `server` (`None` removes it) and write it to
     /// `settings.toml`. Cosmetic. The change arrives back as `Event::SettingsChanged`.
     SetClusterTag {

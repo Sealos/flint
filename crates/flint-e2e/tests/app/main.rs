@@ -38,6 +38,7 @@ mod notifications;
 mod pointer;
 mod quit;
 mod settings;
+mod sidebar;
 mod soak;
 mod support;
 mod window_close;

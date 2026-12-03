@@ -42,17 +42,17 @@ use super::super::registry::{
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
     CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
-    FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack,
-    GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
-    NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem,
-    OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
-    OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs,
-    Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit,
-    RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs,
-    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom,
-    ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext,
-    SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText, SetDockHeight,
-    SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
+    FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
+    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
+    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
+    OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
+    OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
+    PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, SaveLines,
+    SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp,
+    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
+    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
+    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
     ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleCommandPalette,
     ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
@@ -67,8 +67,8 @@ use super::super::registry::{
     StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
-    ClearClusterTag, LockCluster, RenameCluster, SetClusterTag, TrustCluster, UnlockCluster,
-    UntrustCluster,
+    ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
+    UnlockCluster, UntrustCluster,
 };
 use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
@@ -130,6 +130,7 @@ impl Workspace {
         .bind::<BackToList>(Self::back_to_list)
         .bind::<FocusNextPane>(|this, _, window, cx| this.focus_pane(1, window, cx))
         .bind::<FocusPreviousPane>(|this, _, window, cx| this.focus_pane(-1, window, cx))
+        .bind::<FocusClusterFilter>(|this, _, window, cx| this.focus_cluster_filter(window, cx))
         .bind::<About>(Self::about)
         .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
         .bind::<ToggleHomeOrder>(|ws, _, _, cx| ws.toggle_home_order(cx))
@@ -179,6 +180,16 @@ impl Workspace {
         .bind::<StopAllPortForwards>(Self::stop_all_port_forwards)
         .bind::<OpenForwardedPort>(Self::open_forwarded_port)
         .bind::<UnlockCluster>(Self::unlock_cluster)
+        .bind::<SetClusterPinned>(|ws, action, _, cx| {
+            if ws
+                .check_cluster::<SetClusterPinned>(&action.cluster, cx)
+                .is_ok()
+            {
+                ws.model.update(cx, |m, _| {
+                    m.set_cluster_pinned(action.cluster.clone(), action.pinned)
+                });
+            }
+        })
         .bind::<RenameCluster>(Self::rename_cluster)
         .bind::<SetClusterTag>(|this, action, _, cx| {
             this.write_cluster_tag::<SetClusterTag>(
@@ -369,6 +380,9 @@ impl Workspace {
                 |ws, a, cx| ws.check_cluster::<ShowHelmReleases>(&a.cluster, cx),
             )
             .add::<UnlockCluster>(|_, _| true, |ws, a, cx| ws.unlock_target(a, cx).map(drop))
+            .add::<SetClusterPinned>(Self::settings_ok, |ws, a, cx| {
+                ws.check_cluster::<SetClusterPinned>(&a.cluster, cx)
+            })
             .add::<RenameCluster>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<RenameCluster>(&a.cluster, cx)
             })

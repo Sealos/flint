@@ -186,7 +186,9 @@ actions!(
         /// Move the cluster sidebar's selection down.
         SelectNextCluster,
         /// Make the cluster selected in the sidebar the active one, and connect to it.
-        ActivateSelectedCluster
+        ActivateSelectedCluster,
+        /// Move focus to the sidebar's cluster filter.
+        FocusClusterFilter
     ]
 );
 actions!(
@@ -578,6 +580,15 @@ actions!(
 #[serde(deny_unknown_fields)]
 pub struct RenameCluster {
     pub cluster: String,
+}
+
+/// Pin or unpin a kubeconfig context in the cluster sidebar.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetClusterPinned {
+    pub cluster: String,
+    pub pinned: bool,
 }
 
 /// Set a cluster's colour tag, for the server it points at now. `endpoint`, from a menu drawn for
@@ -2215,8 +2226,11 @@ const NAMESPACE_PICKER_KEYS: &str = "NamespacePicker || (NamespacePicker > Input
 const TEXT_FIELD: &str = "Input";
 /// The cluster sidebar's key context, while it has focus.
 pub const SIDEBAR: &str = "ClusterSidebar";
-/// Plain keys in the cluster sidebar: deeper than the workspace's, so they win there.
-const SIDEBAR_PLAIN: &str = "ClusterSidebar && !Input";
+/// The search field hands its arrows and Enter to the visible cluster rows.
+pub const CLUSTER_FILTER: &str = "ClusterFilter";
+/// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
+const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
+const SIDEBAR_KEYS: &str = "(ClusterSidebar && !Input) || (ClusterFilter > Input)";
 /// The navigation's key context, while it has focus.
 pub const NAVIGATION: &str = "Navigation";
 /// Plain keys in the navigation: deeper than the workspace's, so they win there.
@@ -2326,6 +2340,10 @@ const fn arg(name: &'static str, description: &'static str, kind: ArgKind) -> Ar
 }
 
 const CLUSTER: &[Arg] = &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
+const SIDEBAR_PIN: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg("pinned", "true or false", ArgKind::Bool),
+];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
 const CLUSTER_ALERTS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3188,19 +3206,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Move the cluster sidebar's selection up.",
         )
         .of(C::Cluster, S::Sidebar)
-        .keys(&["up"], Some(SIDEBAR_PLAIN)),
+        .keys(&["up"], Some(SIDEBAR_KEYS)),
         Spec::unit::<SelectNextCluster>(
             "Select Next Cluster",
             "Move the cluster sidebar's selection down.",
         )
         .of(C::Cluster, S::Sidebar)
-        .keys(&["down"], Some(SIDEBAR_PLAIN)),
+        .keys(&["down"], Some(SIDEBAR_KEYS)),
+        Spec::unit::<FocusClusterFilter>(
+            "Focus Cluster Filter",
+            "Move focus to the sidebar's cluster filter.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["secondary-shift-f"], Some(WORKSPACE)),
         Spec::unit::<ActivateSelectedCluster>(
             "Connect to Selected Cluster",
             "Make the cluster selected in the sidebar the active one, and connect to it.",
         )
         .of(C::Cluster, S::Sidebar)
-        .keys(&["enter"], Some(SIDEBAR_PLAIN)),
+        .keys(&["enter"], Some(SIDEBAR_KEYS)),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
@@ -3283,6 +3307,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
+        Spec::with_args::<SetClusterPinned>(
+            "Set Sidebar Pin…", "Pin or unpin a cluster at the top of the sidebar.",
+            SIDEBAR_PIN,
+        ).of(C::Cluster, S::Workspace).hidden(),
         Spec::with_args::<SetClusterTag>(
             "Set Cluster Colour Tag…",
             "Mark a cluster with a colour, for the server it points at now. Cosmetic: it changes \
@@ -3486,13 +3514,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Move focus to the next pane: clusters, navigation, list, detail, dock.",
         )
         .of(C::View, S::Workspace)
-        .keys(&["tab"], Some(PLAIN)),
+        .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
             "Move focus to the previous pane: dock, detail, list, navigation, clusters.",
         )
         .of(C::View, S::Workspace)
-        .keys(&["shift-tab"], Some(PLAIN)),
+        .keys(&["shift-tab"], Some(PANE_KEYS)),
         Spec::with_args::<SetPaneWidth>(
             "Set Pane Width…",
             "Resize the clusters, navigation or detail pane.",
@@ -4626,6 +4654,7 @@ pub mod tests {
             .collect();
         for name in [
             "workspace::SetPaneWidth",
+            "workspace::SetClusterPinned",
             "resource_list::SelectRow",
             "workspace::ToggleNavSection",
             "workspace::SetNamespaces",

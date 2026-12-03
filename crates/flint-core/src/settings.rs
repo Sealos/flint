@@ -469,6 +469,12 @@ pub struct Settings {
     /// written, and `FLINT_CLUSTER` and trust keep the context name. Read them
     /// through [`crate::display::ClusterNames`].
     pub cluster_names: BTreeMap<String, String>,
+    /// Kubeconfig contexts pinned to the top of the sidebar.
+    #[serde(
+        deserialize_with = "readable_pins",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pinned_clusters: Vec<String>,
     /// Colour tags, per context and server. Read them through [`Settings::cluster_tag`]. An entry
     /// this version cannot read counts as no tag, and stays in the file.
     #[serde(
@@ -607,6 +613,7 @@ impl Default for Settings {
             watch_mode: WatchMode::default(),
             cluster_watch_mode: BTreeMap::new(),
             cluster_names: BTreeMap::new(),
+            pinned_clusters: Vec::new(),
             cluster_tags: Vec::new(),
             cluster_sets: Vec::new(),
             thresholds: ThresholdSettings::default(),
@@ -747,6 +754,21 @@ impl Settings {
             .map(|p| expand_tilde(p, home))
             .collect()
     }
+}
+
+fn readable_pins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            toml::Value::String(context) => Some(context),
+            _ => None,
+        })
+        .collect())
 }
 
 /// The entries of `cluster_tags` this version can read. A tag is cosmetic, so an unknown colour
@@ -946,6 +968,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "watch_mode",
     "cluster_watch_mode",
     "cluster_names",
+    "pinned_clusters",
     "cluster_tags",
     cluster_sets::SECTION_KEY,
     thresholds::SECTION_KEY,
@@ -1328,6 +1351,33 @@ pub fn set_cluster_name(
             table.remove("cluster_names");
         }
         Ok(())
+    })
+}
+
+/// Pins or unpins `context` in the sidebar and writes `settings.toml`. Pinning an already pinned
+/// context, or unpinning one that is not pinned, writes nothing. Returns the settings as written.
+pub fn set_pinned_cluster(
+    dir: &Path,
+    context: &str,
+    pinned: bool,
+) -> Result<Settings, SettingsError> {
+    edit_settings_if_changed(dir, |table, _| {
+        let mut pins = match table.remove("pinned_clusters") {
+            Some(toml::Value::Array(pins)) => pins,
+            _ => Vec::new(),
+        };
+        let was = pins.iter().any(|entry| entry.as_str() == Some(context));
+        if was != pinned {
+            pins.retain(|entry| entry.as_str() != Some(context));
+            if pinned {
+                pins.push(toml::Value::String(context.to_owned()));
+            }
+        }
+        let changed = was != pinned;
+        if !pins.is_empty() {
+            table.insert("pinned_clusters".into(), toml::Value::Array(pins));
+        }
+        Ok(changed)
     })
 }
 
@@ -2269,6 +2319,15 @@ fn edit_locked_stamped(
         settings.file_stamp = held;
         return Ok(settings);
     }
+    write_locked_settings(path, lock, &text, settings)
+}
+
+fn write_locked_settings(
+    path: &Path,
+    lock: &SaveLock,
+    text: &str,
+    mut settings: Settings,
+) -> Result<Settings, SettingsError> {
     let write_error = |source| SettingsError::Write {
         path: path.to_owned(),
         source,
@@ -2278,8 +2337,8 @@ fn edit_locked_stamped(
             "the settings file was moved during the save; try again",
         )));
     }
-    write_atomic(&lock.target, &text, DanglingLink::Keep)?;
-    settings.file_stamp = FileStamp::of(Some(&text));
+    write_atomic(&lock.target, text, DanglingLink::Keep)?;
+    settings.file_stamp = FileStamp::of(Some(text));
     Ok(settings)
 }
 
@@ -4477,6 +4536,49 @@ mod tests {
         assert_eq!(edit_distance("", "abc"), 3);
     }
 
+    #[test]
+    fn sidebar_pins_round_trip_in_order_and_keep_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let other = "future = 7\n[cluster_names]\nprod = 'Production'\n";
+        std::fs::write(&path, other).unwrap();
+        let pin = |name, on| {
+            set_pinned_cluster(dir.path(), name, on)
+                .unwrap()
+                .pinned_clusters
+        };
+        assert!(pin("absent", false).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        assert_eq!(pin("removed", true), ["removed"]);
+        assert_eq!(pin("prod", true), ["removed", "prod"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(pin("removed", true), ["removed", "prod"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["future"].as_integer(), Some(7));
+        assert_eq!(table["cluster_names"]["prod"].as_str(), Some("Production"));
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["pinned_clusters"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            load_settings(dir.path()).unwrap().pinned_clusters,
+            ["removed", "prod"]
+        );
+        assert_eq!(pin("prod", false), ["removed"]);
+        assert_eq!(pin("prod", false), ["removed"]);
+    }
+
+    #[test]
+    fn malformed_sidebar_pins_leave_other_settings_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        for (value, names) in [("42", vec![]), ("['prod', 42]", vec!["prod"])] {
+            let text = format!("appearance = 'dark'\npinned_clusters = {value}\n");
+            std::fs::write(dir.path().join(SETTINGS_FILE), text).unwrap();
+            let settings = load_settings(dir.path()).unwrap();
+            assert_eq!(settings.appearance, Appearance::Dark);
+            assert_eq!(settings.pinned_clusters, names);
+        }
+    }
+
     // covers UP-55
     // covers UP-01, UP-90: a custom name lives in settings.toml, keyed by context.
     #[test]
@@ -4872,6 +4974,10 @@ server = "https://staging.example:6443"
             (
                 "set_cluster_name",
                 set_cluster_name(dir, "staging", Some("name")).is_err(),
+            ),
+            (
+                "set_pinned_cluster",
+                set_pinned_cluster(dir, "staging", true).is_err(),
             ),
             (
                 "set_cluster_tag",

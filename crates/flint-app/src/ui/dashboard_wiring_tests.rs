@@ -1106,7 +1106,8 @@ async fn tab_reaches_the_overview_and_a_lost_focus_returns_to_it(cx: &mut TestAp
         window.focus(&focus, cx);
     })
     .unwrap();
-    // Sidebar, navigation, then the overview.
+    // Sidebar, its filter, navigation, then the overview.
+    t.press(cx, "tab");
     t.press(cx, "tab");
     t.press(cx, "tab");
     let held = overview.clone();
