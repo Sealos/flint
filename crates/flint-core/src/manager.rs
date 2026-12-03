@@ -1579,7 +1579,12 @@ impl ClusterManager {
     async fn reload_settings(&mut self) {
         let dir = self.config.config_dir.clone();
         match tokio::task::spawn_blocking(move || settings::load_settings(&dir)).await {
-            Ok(result) => self.apply_settings(result.map_err(|e| e.to_string())).await,
+            // The reason first (line and column), as at startup: the full error leads with the
+            // file's path, which a one-line card cuts off before the reason.
+            Ok(result) => {
+                self.apply_settings(result.map_err(|e| e.safe_reason()))
+                    .await
+            }
             Err(e) => self.emit(Event::Error(format!("settings reload failed: {e}"))),
         }
     }
@@ -4007,6 +4012,41 @@ mod tests {
         let now = settings::SettingsRevision::of(&manager.settings);
         let off = settings::set_protect_local_clusters(dir.path(), false, Some(now)).unwrap();
         assert!(!off.protect_local_clusters);
+    }
+
+    // covers UP-12: a settings.toml that stops parsing while Flint runs is reported with its line
+    // and column ahead of the path, as at startup, and quotes nothing from the file.
+    #[tokio::test]
+    async fn a_settings_file_that_stops_parsing_reports_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("d".repeat(120));
+        std::fs::create_dir_all(&long).unwrap();
+        let (events, _rx) = crate::events::channel();
+        let config = CoreConfig {
+            config_dir: long.clone(),
+            settings: Settings::default(),
+            settings_error: None,
+            kubeconfig_base: kubeconfig_file(&long),
+            home: None,
+            watch_files: false,
+            watch_timing: Default::default(),
+        };
+        let mut manager = ClusterManager::new(
+            config,
+            events,
+            HubRegistry::default(),
+            SessionUnlocks::default(),
+        );
+        std::fs::write(
+            long.join(settings::SETTINGS_FILE),
+            "\nappearance = [\nhelm = \"SECRETVALUE\"\n",
+        )
+        .unwrap();
+        manager.reload_settings().await;
+        let error = manager.settings_error.clone().unwrap();
+        assert!(error.starts_with("invalid TOML at line"), "{error}");
+        assert!(!error.contains("SECRETVALUE"), "{error}");
+        assert_eq!(error.lines().count(), 1, "{error}");
     }
 
     // covers UP-54: a running port-forward stops being allowed once its context is held

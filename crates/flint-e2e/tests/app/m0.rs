@@ -348,6 +348,13 @@ fn up_12_settings_change_outside_the_app() -> Result<()> {
         state["banners"].to_string().contains("settings.toml"),
         "{state}"
     );
+    // What is wrong and where leads the text, ahead of the long config path.
+    assert!(
+        state["banners"]
+            .to_string()
+            .contains("invalid TOML at line"),
+        "{state}"
+    );
     // The appearance actions would write settings.toml, which the app won't overwrite while
     // it is malformed: one screenshot, in the current theme.
     app.screenshot("up12-settings-error")?;
