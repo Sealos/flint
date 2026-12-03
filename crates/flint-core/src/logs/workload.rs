@@ -468,7 +468,7 @@ impl WorkloadFeed {
         let stream = Stream::new(
             self.logs.clone(),
             target,
-            self.options.clone(),
+            self.options.clone().into(),
             self.tail,
             self.config.backoff,
             Some(member),
@@ -827,6 +827,10 @@ mod tests {
     }
 
     impl LogSource for FakeLogs {
+        fn pod_uid(&self, _: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>> {
+            async { Ok(Some("u1".to_owned())) }.boxed()
+        }
+
         fn open(&self, request: &LogRequest) -> BoxFuture<'static, Result<RawLines, LogError>> {
             self.requests.lock().unwrap().push(request.clone());
             let label = format!(
@@ -1256,12 +1260,17 @@ mod tests {
         let ended = |s: &LogSnapshot| matches!(s.state, LogState::Ended { error: None, .. });
         let s = run.until(ended).await;
         assert_eq!(pods_of(&s).failed(), 1);
+        assert_eq!(
+            s.workload_stream_error(),
+            Some("Forbidden: web-b/app is forbidden")
+        );
 
         run.logs.fail.lock().unwrap().remove("web-b/app");
         ask(&retry, "web-b", "b");
         run.opened("web-b/app").await;
         let s = run.until(|s| pods_of(s).live() == 1).await;
         assert_eq!(s.state, LogState::Streaming, "reading again");
+        assert!(s.workload_stream_error().is_none());
         run.logs.close("web-b/app");
         let s = run.until(ended).await;
         assert_eq!(pods_of(&s).failed(), 0);
@@ -1570,7 +1579,7 @@ mod tests {
         let config = config(100, 32);
         let feed = crate::logs::session::feed(
             subject,
-            LogOptions::default(),
+            LogOptions::default().into(),
             &config,
             logs,
             pods.clone(),
@@ -1706,7 +1715,7 @@ mod tests {
         });
         let feed = crate::logs::session::feed(
             subject,
-            LogOptions::default(),
+            LogOptions::default().into(),
             &config,
             logs.clone(),
             pods.clone(),

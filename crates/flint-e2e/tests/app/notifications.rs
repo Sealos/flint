@@ -3,7 +3,7 @@
 
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
-use flint_e2e::fake_api::{Gvr, WatchStep, write_kubeconfigs};
+use flint_e2e::fake_api::{FakePod, Gvr, WatchStep, write_kubeconfigs};
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -115,5 +115,40 @@ fn an_explicit_off_stays_off_while_a_cluster_is_kept_watching() -> Result<()> {
     app.wait_for("/alerts/muted", Contains(TwoClusters::A.into()))?;
     let state = app.state()?;
     anyhow::ensure!(state["alerts"]["enabled"] == false, "{state}");
+    Ok(())
+}
+
+// covers #210: opening an alert shows the object it is about, not the cluster's overview.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn an_alert_for_a_crash_looping_pod_opens_that_pod() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = true\n"))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/enabled", Equals(true.into()))?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+
+    two.a.add_pod(
+        FakePod::new("demo", "late-crash", &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff"),
+    );
+    app.wait_for(
+        "/alerts/recent",
+        Any(json!({"cluster": TwoClusters::A, "delivery": "needs_app_bundle"})),
+    )?;
+    let tag = only_alert_tag(&app.state()?)?;
+
+    // From another cluster, the click goes to the pod: its list is open with its detail shown.
+    connect(&app, TwoClusters::B)?;
+    app.dispatch("workspace::OpenAlert", json!({"tag": tag}))?;
+    app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
+    app.wait_for("/detail/name", Equals("late-crash".into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
     Ok(())
 }

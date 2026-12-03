@@ -109,6 +109,11 @@ impl ClusterManager {
         if let Some(why) = self.sign_in_held(id, definition, paused) {
             return Err(why);
         }
+        if self.disconnects.holds(id) {
+            return Err(format!(
+                "\"{id}\" is disconnected. Select it to connect first."
+            ));
+        }
         if !waiting {
             return Err(format!("\"{id}\" is not waiting for a sign-in."));
         }
@@ -206,7 +211,8 @@ impl ClusterManager {
 
     /// Why `id` can't sign in once now, if so: held under an old proxy setting, paused (also
     /// when `paused` says so), not confirmed, on another definition than `definition`,
-    /// disconnected, or selected. Both entry points ask this.
+    /// or selected. Both entry points ask this; a set member's also asks whether it was
+    /// disconnected.
     fn sign_in_held(&self, id: &str, definition: Option<u64>, paused: bool) -> Option<String> {
         let Some(slot) = self.cluster(id) else {
             return Some(format!("cluster \"{id}\" no longer exists"));
@@ -233,11 +239,6 @@ impl ClusterManager {
         if slot.fingerprint.is_none() || slot.fingerprint != definition {
             return Some(format!(
                 "\"{id}\" changed. Check its sign-in and try again."
-            ));
-        }
-        if self.disconnects.holds(id) {
-            return Some(format!(
-                "\"{id}\" is disconnected. Select it to connect first."
             ));
         }
         if self.active.as_deref() == Some(id) {

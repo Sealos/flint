@@ -92,9 +92,12 @@ pub enum Command {
     /// the sign-in slot: nothing starts, and the cluster asks for a sign-in again. Ignored once
     /// its program has started.
     CancelSignIn(ClusterId),
-    /// Stops everything Flint runs for a cluster (watches, feeds, retries, log streams, clients)
-    /// and ends its keep-watching consent. Nothing connects it again until it is selected or a
-    /// set with it is opened. Shells are the front end's to end.
+    /// Stops everything Flint runs for a cluster in the foreground (watches, retries, log
+    /// streams, port-forwards, clients). Nothing connects its slot again until it is selected or
+    /// a set with it is opened. A cluster its saved choice alone keeps watching goes on being
+    /// watched in the background, with its saved choice and background sign-in; any other loses
+    /// its keep-watching consent and its choice for the session to keep it watching. Shells are
+    /// the front end's to end.
     DisconnectCluster(ClusterId),
     /// Trust a cluster at `server` (`Some`), or stop trusting it (`None`), in `settings.toml`
     /// (ADR-0015). `server` is the URL the user confirmed; if the context no longer points there,
@@ -405,6 +408,8 @@ pub(crate) enum Request {
         cluster: ClusterId,
         pin: ReadPin,
         generation: u64,
+        /// How many times `cluster` was disconnected when this was asked for.
+        asked: u64,
         reply: oneshot::Sender<Result<(), ActivationRefused>>,
     },
     Subscribe {
@@ -498,7 +503,7 @@ pub(crate) enum Request {
         /// How many times `cluster` had been disconnected when the tab asked.
         disconnects: u64,
         subject: LogSubject,
-        options: LogOptions,
+        read: crate::logs::SessionRead,
         snapshots: watch::Sender<Arc<LogSnapshot>>,
         paused: watch::Receiver<bool>,
         /// Registered when the session was opened, so whether it is shown counts from the
@@ -1495,7 +1500,9 @@ impl CoreHandle {
 
     /// Activates `cluster` if it is still the slot `generation` with identity `pin`. The core
     /// compares them in the step that activates, so a reload cannot repoint the context between
-    /// the check and the switch. Works on any executor.
+    /// the check and the switch. Asked for after a disconnect the core has run, it connects the
+    /// cluster again, as selecting it does; asked for before one, it is refused. Works on any
+    /// executor.
     pub fn activate_pinned(
         &self,
         cluster: &str,
@@ -1507,6 +1514,7 @@ impl CoreHandle {
             cluster: cluster.to_owned(),
             pin,
             generation,
+            asked: self.disconnects.of(cluster),
             reply,
         });
         async move { rx.await.unwrap_or(Err(ActivationRefused::Stopped)) }
@@ -1695,7 +1703,7 @@ impl CoreHandle {
         subject: impl Into<LogSubject>,
         options: LogOptions,
     ) -> LogSession {
-        self.open_logs_with(cluster, None, subject.into(), options)
+        self.open_logs_with(cluster, None, subject.into(), options.into())
     }
 
     /// As [`CoreHandle::open_logs`], for the context's definition at `server`: the server the
@@ -1713,7 +1721,17 @@ impl CoreHandle {
             cluster,
             Some(server.map(str::to_owned)),
             subject.into(),
-            options,
+            options.into(),
+        )
+    }
+
+    /// Reopens the same log tab at a new range, retaining its server and pod identity.
+    pub fn reopen_log_range(&self, session: &LogSession, range: crate::LogRange) -> LogSession {
+        self.open_logs_with(
+            session.cluster(),
+            session.server.clone(),
+            session.subject.clone(),
+            session.read.with_range(range),
         )
     }
 
@@ -1722,7 +1740,7 @@ impl CoreHandle {
         cluster: &str,
         server: Option<Option<String>>,
         subject: LogSubject,
-        options: LogOptions,
+        read: crate::logs::SessionRead,
     ) -> LogSession {
         let (snapshots, mut rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
         rx.mark_changed();
@@ -1734,11 +1752,11 @@ impl CoreHandle {
         let _ = self.requests.push(Request::OpenLogs {
             id,
             cluster: cluster.to_owned(),
-            server,
+            server: server.clone(),
             member: self.bound.as_deref().cloned(),
             disconnects: self.disconnects.of(cluster),
             subject: subject.clone(),
-            options: options.clone(),
+            read: read.clone(),
             snapshots,
             paused: paused_rx,
             budget,
@@ -1749,7 +1767,8 @@ impl CoreHandle {
             id,
             cluster: cluster.to_owned(),
             subject,
-            options,
+            server,
+            read,
             rx,
             paused,
             requests: self.requests.clone(),
@@ -2327,6 +2346,13 @@ impl CoreHandle {
     pub fn send(&self, command: Command) {
         // Ending a grant does not wait its turn behind a save the queue may be stuck on.
         let ends = match &command {
+            // A cluster that stays watched keeps its watch's grant; what else ran under its
+            // consent, and its port-forwards, end now.
+            Command::DisconnectCluster(cluster) if self.kept.kept_by_saved_choice(cluster) => {
+                self.kept.end_foreground(cluster);
+                self.forwards.end_cluster(cluster);
+                None
+            }
             Command::RevokeBackgroundSignIn(cluster)
             | Command::DisconnectCluster(cluster)
             | Command::SetSessionKeepWatching {
@@ -2499,7 +2525,8 @@ pub struct LogSession {
     id: u64,
     cluster: ClusterId,
     subject: LogSubject,
-    options: LogOptions,
+    server: Option<Option<String>>,
+    read: crate::logs::SessionRead,
     rx: watch::Receiver<Arc<LogSnapshot>>,
     paused: watch::Sender<bool>,
     requests: crate::core_queue::CoreQueue<Request>,
@@ -2526,8 +2553,13 @@ impl LogSession {
         }
     }
 
+    /// The server this tab requested, if it opened with an explicit server selection.
+    pub fn pinned_server(&self) -> Option<Option<&str>> {
+        self.server.as_ref().map(Option::as_deref)
+    }
+
     pub fn options(&self) -> &LogOptions {
-        &self.options
+        &self.read.options
     }
 
     /// Waits until a snapshot newer than the last one read with [`LogSession::latest`] is
@@ -2640,7 +2672,7 @@ impl std::fmt::Debug for LogSession {
         f.debug_struct("LogSession")
             .field("cluster", &self.cluster)
             .field("subject", &self.subject)
-            .field("options", &self.options)
+            .field("options", self.options())
             .finish_non_exhaustive()
     }
 }
@@ -2864,6 +2896,67 @@ mod tests {
         let _ = save.await;
     }
 
+    // A disconnect of a cluster its saved choice alone keeps watching leaves its grant: a Helm
+    // run's sign-in held under it ends, its consent does not. Any other cluster's ends at once,
+    // and so does one with a choice for the session still queued.
+    #[tokio::test]
+    async fn a_disconnect_ends_the_grant_unless_the_saved_choice_keeps_it_watched() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        use crate::keep_watching::SessionKeepWatching;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path());
+        // The manager idle, so it can't share its own choices meanwhile.
+        let _ = core.keep_watching().await;
+        let disconnect = |saved: bool| {
+            let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+            let held = core.kept.hold_access("dev", &helm);
+            let grant = helm.grant(CredentialSource::Plugin);
+            let saved: std::collections::HashSet<_> =
+                saved.then(|| "dev".to_owned()).into_iter().collect();
+            core.kept
+                .set_session_choices(Default::default(), Default::default(), saved);
+            let revocations = core.kept.revocations("dev");
+            core.send(Command::DisconnectCluster("dev".into()));
+            drop(held);
+            assert!(!grant.allowed(), "the Helm run's sign-in ends");
+            core.kept.revocations("dev") != revocations
+        };
+        assert!(!disconnect(true), "kept by its saved choice");
+        assert!(disconnect(false), "not kept");
+
+        // A Helm run counted before a disconnect that leaves the cluster watched holds an access
+        // that is ended at once: its plugin never starts.
+        let saved = std::iter::once("dev".to_owned()).collect();
+        core.kept
+            .set_session_choices(Default::default(), Default::default(), saved);
+        let counted = core.kept.held_ends("dev");
+        core.send(Command::DisconnectCluster("dev".into()));
+        let late = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _late = core.kept.hold_access_from("dev", &late, counted);
+        assert!(!late.grant(CredentialSource::Plugin).allowed());
+        let fresh = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _fresh = core.kept.hold_access("dev", &fresh);
+        assert!(fresh.grant(CredentialSource::Plugin).allowed());
+
+        core.send(Command::SetSessionKeepWatching {
+            cluster: "dev".into(),
+            choice: SessionKeepWatching::Off { route: None },
+        });
+        let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _held = core.kept.hold_access("dev", &helm);
+        let saved = std::iter::once("dev".to_owned()).collect();
+        core.kept
+            .set_session_choices(Default::default(), Default::default(), saved);
+        let revocations = core.kept.revocations("dev");
+        core.send(Command::DisconnectCluster("dev".into()));
+        assert_eq!(
+            core.kept.revocations("dev"),
+            revocations + 1,
+            "a choice for the session still queued"
+        );
+    }
+
     // covers UP-139: every Off for keep watching for the session ends the cluster's grant before
     // the command is queued: off for the session, the saved choice off while the session keeps
     // it on, and Use saved setting while it is on for the session alone. Use saved setting over
@@ -2882,7 +2975,8 @@ mod tests {
             assert!(grant.allowed());
             let ids: std::collections::HashSet<_> =
                 session_only.then(|| "dev".to_owned()).into_iter().collect();
-            core.kept.set_session_choices(ids.clone(), ids);
+            core.kept
+                .set_session_choices(ids.clone(), ids, Default::default());
             core.send(command);
             drop(held);
             !grant.allowed()

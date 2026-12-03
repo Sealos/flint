@@ -44,7 +44,7 @@ impl LogView {
                 context: self.context,
                 rows: self.is_filtered().then(|| self.row_count()),
                 // A catch-up on the core's threads too: the rows shown are not up to date.
-                filtering: self.filtering || self.catching_up,
+                filtering: self.filter_pending(),
             },
             selection: self.selection.map(|s| {
                 let (first, last) = s
@@ -97,6 +97,14 @@ impl LogView {
 
     /// The session's state, and the status line as drawn.
     pub fn status_state(&self) -> (TabStatusState, String) {
+        if let Some(reason) = self.workload_failure() {
+            return (
+                TabStatusState::Failed {
+                    reason: reason.clone(),
+                },
+                reason,
+            );
+        }
         let pod = !self.is_workload();
         (
             status(&self.snapshot.state, pod),
@@ -139,6 +147,10 @@ pub fn status(state: &LogState, pod: bool) -> TabStatusState {
             ..
         } => TabStatusState::Failed {
             reason: log_model::explain(e, *hop, pod).headline,
+        },
+        LogState::PodReplaced { pod } => TabStatusState::Ended {
+            reason: Some(log_model::replaced_text(pod)),
+            pod_deleted: false,
         },
         LogState::Ended { pod_deleted, .. } => TabStatusState::Ended {
             reason: pod_deleted.then(|| "pod deleted".to_owned()),
@@ -184,7 +196,7 @@ pub fn stream_counts(status: &PodSetStatus) -> StreamCounts {
                     LogState::Reconnecting { .. } => "reconnecting",
                     LogState::Waiting { .. } => "waiting",
                     LogState::Ended { error: Some(_), .. } => "failed",
-                    LogState::Ended { .. } => "ended",
+                    LogState::Ended { .. } | LogState::PodReplaced { .. } => "ended",
                 },
             })
             .collect(),

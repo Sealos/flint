@@ -844,8 +844,14 @@ pub fn explain(error: &str, hop: FailedHop, pod: bool) -> Explained {
 
 /// Whether an ended session can be opened again with its pod and permissions as they are.
 pub fn can_reconnect(state: &LogState, pod: bool) -> bool {
-    matches!(state, LogState::Ended { pod_deleted, .. } if !pod_deleted)
-        && !reconnect_is_pointless(state, pod)
+    matches!(
+        state,
+        LogState::PodReplaced { .. }
+            | LogState::Ended {
+                pod_deleted: false,
+                ..
+            }
+    ) && !reconnect_is_pointless(state, pod)
 }
 
 /// Whether opening the session again would fail until the cluster grants permission.
@@ -866,6 +872,10 @@ pub struct StatusText {
     pub tone: Tone,
     pub text: String,
     pub tooltip: Option<String>,
+}
+
+pub fn replaced_text(pod: &str) -> String {
+    format!("pod {pod} was replaced by a new instance")
 }
 
 /// The session's state in a few words, and the tone to draw it in. Errors are said by
@@ -914,6 +924,7 @@ pub fn state_text(state: &LogState, pod: bool) -> StatusText {
             }
             None => status(Tone::Warning, &format!("Reconnecting (attempt {attempt})")),
         },
+        LogState::PodReplaced { pod } => status(Tone::Warning, &replaced_text(pod)),
         LogState::Ended { .. } if state.previous_not_available().is_some() => {
             StatusText {
                 tone: Tone::Warning,
@@ -972,11 +983,6 @@ pub const BACK_OFF: &str = "Waiting for the container to restart (back-off)";
 pub const PREVIOUS_NOT_AVAILABLE: &str =
     "The previous instance's logs aren't available (the container may have been removed).";
 
-/// Whether the session is over: nothing more will come, so pausing means nothing.
-pub fn has_ended(state: &LogState) -> bool {
-    matches!(state, LogState::Ended { .. })
-}
-
 /// How much of the toolbar fits a log tab `width` wide (unknown before the first layout). The
 /// toolbar is one row at any width: controls give way rather than wrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1010,9 +1016,27 @@ pub fn toolbar_fit(width: Option<f32>) -> ToolbarFit {
     }
 }
 
-/// What a tab says once the shared log memory budget made it drop lines: so a short history
-/// is not taken for a quiet pod.
-pub const TRIMMED_TEXT: &str = "Older lines dropped to save memory";
+/// The history that a save or the displayed buffer can still cover.
+pub fn retention_text(lines: &LogLines, tz: &TimeZone) -> Option<String> {
+    let retention = lines.retention;
+    if retention.evicted == 0 {
+        return None;
+    }
+    let noun = if retention.evicted == 1 {
+        "line"
+    } else {
+        "lines"
+    };
+    let mut text = format!("{} older {noun} dropped", thousands(retention.evicted));
+    if let Some(time) = retention.oldest_time {
+        text.push_str(&format!(
+            "; oldest kept: {}",
+            time.to_zoned(tz.clone()).strftime("%H:%M:%S")
+        ));
+    }
+    Some(text)
+}
+
 /// The same, in full, in the status's tooltip.
 pub const TRIMMED_TOOLTIP: &str = "Older lines were dropped to keep all log tabs within \
                                    log_total_mib; the tab shown is trimmed last";
@@ -1023,7 +1047,7 @@ pub const ALL_LINES_DROPPED: &str = "All lines dropped to save memory.";
 /// Whether `snapshot` is an ended tab whose lines the budget dropped, all of them. A paused tab
 /// whose frozen view emptied while newer lines wait is not: they show when it resumes.
 pub fn all_lines_dropped(snapshot: &flint_core::LogSnapshot) -> bool {
-    matches!(snapshot.state, flint_core::LogState::Ended { .. })
+    snapshot.state.has_ended()
         && snapshot.trimmed
         && snapshot.lines.is_empty()
         && snapshot.held_back == 0
@@ -1190,7 +1214,7 @@ pub struct MenuFacts {
     /// A workload's lines are grouped by pod, not merged.
     pub grouped: bool,
     pub wrap: bool,
-    pub has_lines: bool,
+    pub can_save: bool,
     pub has_matches: bool,
     pub has_selection: bool,
     /// Only warnings and errors are shown.
@@ -1274,7 +1298,7 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     rows.push(MenuRow::Label("Read:"));
     rows.extend(range_menu(f.range, f.workload));
     rows.push(MenuRow::Separator);
-    if f.has_lines {
+    if f.can_save {
         rows.extend(save_menu(f));
     }
     rows
@@ -1408,7 +1432,7 @@ pub fn stream_rows(status: &PodSetStatus) -> Vec<StreamRow> {
         LogState::Ended { error: Some(_), .. } => 0,
         LogState::Connecting | LogState::Reconnecting { .. } | LogState::Waiting { .. } => 1,
         LogState::Streaming => 2,
-        LogState::Ended { .. } => 3,
+        LogState::Ended { .. } | LogState::PodReplaced { .. } => 3,
     };
     let mut streams: Vec<_> = status.streams.iter().collect();
     streams.sort_by_key(|s| rank(&s.state));
@@ -1569,29 +1593,43 @@ pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
     title
 }
 
-/// The file name a save dialog suggests: `web-1_app.log`, `deployment_web.log`,
-/// `web-1_app_previous.log`. Only characters safe in a file name are kept.
-pub fn suggested_file_name(subject: &LogSubject, previous: bool) -> String {
+/// The file name suggested for an export, qualified by cluster and namespace.
+pub fn suggested_file_name(cluster: &str, subject: &LogSubject, previous: bool) -> String {
     let (name, container) = subject_name(subject);
-    let mut stem = name.trim_start_matches("-l ").to_owned();
-    if let Some(container) = container {
-        stem.push('_');
-        stem.push_str(container);
+    const MAX_BYTES: usize = 199;
+    let suffix = if previous { "_previous.log" } else { ".log" };
+    let mut parts: Vec<String> = [
+        Some(cluster),
+        Some(subject.namespace()),
+        Some(name.trim_start_matches("-l ")),
+        container,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|part| {
+        part.chars()
+            .take(MAX_BYTES)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    })
+    .collect();
+
+    // Give short parts their full length, then divide the remaining bytes among long parts.
+    let mut remaining = MAX_BYTES - suffix.len() - (parts.len() - 1);
+    let mut by_length: Vec<_> = parts.iter_mut().collect();
+    by_length.sort_by_key(|part| part.len());
+    let count = by_length.len();
+    for (index, part) in by_length.into_iter().enumerate() {
+        part.truncate(remaining / (count - index));
+        remaining -= part.len();
     }
-    if previous {
-        stem.push_str("_previous");
-    }
-    let stem: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{stem}.log")
+    parts.join("_") + suffix
 }
 
 /// How many lines [`save_text`] writes for `scope`, without building the text: cheap enough
@@ -2639,7 +2677,10 @@ mod tests {
             container: None,
         });
         assert_eq!(tab_title(&workload, false), "Deployment/web");
-        assert_eq!(suggested_file_name(&workload, false), "deployment_web.log");
+        assert_eq!(
+            suggested_file_name("dev/us", &workload, false),
+            "dev_us_demo_deployment_web.log"
+        );
         let LogSubject::Workload(workload) = workload else {
             unreachable!();
         };
@@ -2662,18 +2703,61 @@ mod tests {
             ..selector
         });
         assert_eq!(tab_title(&selector, false), "-l app=web · app");
-        assert_eq!(suggested_file_name(&selector, false), "app_web_app.log");
+        assert_eq!(
+            suggested_file_name("dev/us", &selector, false),
+            "dev_us_demo_app_web_app.log"
+        );
         let target = LogSubject::Pod(target);
         assert_eq!(tab_title(&target, false), "web-1 · app");
         assert_eq!(tab_title(&target, true), "web-1 · app (previous)");
-        assert_eq!(suggested_file_name(&target, true), "web-1_app_previous.log");
+        assert_eq!(
+            suggested_file_name("dev/us", &target, true),
+            "dev_us_demo_web-1_app_previous.log"
+        );
         let bare = LogSubject::Pod(LogTarget {
             namespace: "demo".into(),
             container: None,
             pod: "a/b c".into(),
         });
         assert_eq!(tab_title(&bare, false), "a/b c");
-        assert_eq!(suggested_file_name(&bare, false), "a_b_c.log");
+        assert_eq!(
+            suggested_file_name("dev/us", &bare, false),
+            "dev_us_demo_a_b_c.log"
+        );
+    }
+
+    #[test]
+    fn long_export_names_keep_short_parts_and_the_suffix() {
+        let mut target = LogTarget {
+            namespace: "demo".into(),
+            pod: "web".into(),
+            container: Some("app".into()),
+        };
+        let cluster = "ø/".repeat(300);
+        for previous in [false, true] {
+            let name = suggested_file_name(&cluster, &LogSubject::Pod(target.clone()), previous);
+            let suffix = if previous {
+                "_demo_web_app_previous.log"
+            } else {
+                "_demo_web_app.log"
+            };
+            assert_eq!(name.len(), 199);
+            assert!(
+                name.strip_suffix(suffix)
+                    .unwrap()
+                    .bytes()
+                    .all(|b| b == b'_')
+            );
+        }
+        target.pod = "p".repeat(500);
+        let name = suggested_file_name(&"c".repeat(500), &LogSubject::Pod(target), true);
+        let (cluster, pod) = name
+            .strip_suffix("_app_previous.log")
+            .unwrap()
+            .split_once("_demo_")
+            .unwrap();
+        assert_eq!(name.len(), 199);
+        assert!(cluster.len().abs_diff(pod.len()) <= 1);
     }
 
     // covers UP-44 and #75: saved and copied text is exactly what is shown, not redacted.
@@ -2823,6 +2907,7 @@ mod tests {
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: true,
         };
         assert!(all_lines_dropped(&ended));

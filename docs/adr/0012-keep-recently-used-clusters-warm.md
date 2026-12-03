@@ -150,7 +150,9 @@ calibrated against RSS that it needed. It was never built.
 Each cluster is **active**, **warm** or **cold**. A badge adds **reconnecting**, **sign-in needed** or **error**
 when one applies. Colors come from theme tokens. Clicking a row with sign-in needed or an error makes it active and
 retries auth in the foreground. A Disconnect action, in the row's context menu and the command palette, makes a warm
-cluster cold.
+cluster cold, unless its saved Keep Watching is on: then it ends what was opened on the cluster and the cluster goes
+on being watched in the background, its saved choice and background sign-in kept (decided 2026-12-03). Stop
+Watching makes it cold.
 
 ## Memory and CPU
 

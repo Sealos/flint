@@ -1083,7 +1083,7 @@ pub struct SetLogRange {
 }
 
 /// Read the active log tab from a time on (an RFC 3339 time, as `2024-05-01T12:00:00Z`), and
-/// reopen its stream: the lines already shown are replaced.
+/// reopen its stream. Earlier lines stay until the new range delivers lines.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = logs, no_json)]
 #[serde(deny_unknown_fields)]
@@ -4185,20 +4185,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs),
         Spec::with_args::<ChooseLogRange>(
             "Set Log Range…",
-            "How far back the log tab reads: all lines, the newest lines, or the last few minutes or hours. The stream reopens and the lines shown are replaced.",
+            "How far back the log tab reads: all lines, the newest lines, or the last few minutes or hours. Earlier lines stay until the new range delivers lines.",
             LOG_RANGE_CHOICE,
         )
         .of(C::Logs, S::Logs),
         Spec::with_args::<SetLogSince>(
             "Read Logs Since a Time…",
-            "Read the log tab from a time on, as 2024-05-01T12:00:00Z. The stream reopens and the lines shown are replaced.",
+            "Read the log tab from a time on, as 2024-05-01T12:00:00Z. Earlier lines stay until the new range delivers lines.",
             LOG_SINCE,
         )
         .of(C::Logs, S::Logs),
         // The exact form, for automation: any line count, number of seconds or time.
         Spec::with_args::<SetLogRange>(
             "Set Exact Log Range…",
-            "How far back the log tab reads: the newest lines, the last few seconds, or since a time. The stream reopens and the lines shown are replaced.",
+            "How far back the log tab reads: the newest lines, the last few seconds, or since a time. Earlier lines stay until the new range delivers lines.",
             LOG_RANGE,
         )
         .of(C::Logs, S::Logs)

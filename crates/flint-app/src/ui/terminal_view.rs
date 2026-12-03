@@ -232,7 +232,7 @@ impl TerminalView {
         }
     }
 
-    #[cfg(test)]
+    /// What the tab runs: the cluster, namespace, pod and container.
     pub fn request(&self) -> &ShellRequest {
         &self.request
     }
@@ -615,6 +615,20 @@ impl TerminalView {
                 Some(self.chip.1.clone()),
                 theme,
             ))
+            // And where in it: the namespace, pod and container, whatever the program titles
+            // itself.
+            .child({
+                let tooltip = SharedString::from(self.request.tooltip());
+                div()
+                    .id("terminal-target")
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .truncate()
+                    .aria_label(tooltip.clone())
+                    .child(self.request.title())
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .test_support()
+            })
             .when_some(title, |el, title| {
                 el.child(
                     div()
@@ -1310,7 +1324,16 @@ impl InputHandler for TerminalInput {
         self.with(cx, |view, cx| {
             view.marked = None;
             if view.holds_focus(window, cx) {
-                view.send(text.as_bytes().to_vec(), cx);
+                // Return is a key (`terminal_keys`), never committed text: committed text with a
+                // line break (dictation, text services, a text replacement) would run what comes
+                // before it, so it takes the paste's path and asks first.
+                if text.contains(['\r', '\n']) {
+                    if view.is_live() {
+                        view.paste(text.to_owned(), window, cx);
+                    }
+                } else {
+                    view.send(text.as_bytes().to_vec(), cx);
+                }
             }
             cx.notify();
         });

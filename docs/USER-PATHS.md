@@ -268,16 +268,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
   in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
   hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
-  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it. The tab and its toolbar name the
-  cluster the shell runs on, and two clusters never read the same. Pasting several lines into a shell that would
-  run each one as it arrives asks first, and a huge clipboard is refused. If the context is re-pointed at another
-  API server, the shell ends and says why.
+  (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
+  opened on: if the context points at another server since, Restart shell is refused, naming both. The tab, the tab
+  list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
+  Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
+  asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
+  refused. If the context is re-pointed at another API server, the shell ends and says why.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
-  and Shift-Cmd-W always does). A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
+  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -286,8 +289,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`.
-  Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
+  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
+  shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
@@ -770,11 +773,19 @@ Deferred until cluster sets are scheduled (#199).
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
   that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
   the wait runs nothing.
-- Tests: e2e (`flint-e2e/tests/keep_watching.rs`), core (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`,
-  `manager/keep_watching_tests.rs`, `manager/watched_sign_in_tests.rs`), ui
+- Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
+  its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
+  its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
+  Watching as the way to stop. A cluster kept watching for this session alone (UP-139) is no longer watched after a
+  disconnect and its sign-in ends; one off for this session stays off. A cluster watched in the background with
+  nothing open offers no Disconnect.
+- Tests: e2e (`flint-e2e/tests/keep_watching.rs`, `flint-e2e/tests/disconnect.rs`,
+  `flint-e2e/tests/app/cluster_sets.rs::disconnect_keeps_a_watched_cluster_watching`), core
+  (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`, `manager/keep_watching_tests.rs`,
+  `manager/watched_sign_in_tests.rs`, `manager/keep_watching_session_tests.rs`), ui
   (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`,
   `ui/workspace_sets_tests.rs::a_waiting_members_chip_names_the_sign_in_and_offers_cancel`,
-  `ui/connection_progress.rs`).
+  `ui/workspace_disconnect_tests.rs`, `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
@@ -947,9 +958,10 @@ Deferred until cluster sets are scheduled (#199).
   any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
   stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
-  changed during the hold, a new held count included. The server dry-runs the change at review, so RBAC or a webhook
+  changed during the hold. The server dry-runs the change at review, so RBAC or a webhook
   refusing it shows before the confirmation. Each write is bound to the version of the object read just before it: a
-  pause or a hold whose scaler's pause annotations differ from the ones reviewed (even two that read alike), a scaler
+  pause, hold or resume whose scaler's pause annotations differ from the ones reviewed (even two that read alike, or a
+  pause or held count set since a resume's review), a scaler
   pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
   conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
   and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting

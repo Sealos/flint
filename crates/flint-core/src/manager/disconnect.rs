@@ -123,8 +123,11 @@ impl ClusterManager {
             .then(|| LogError::cluster(LOGS_ENDED))
     }
 
-    /// Stops `id`'s watches, feeds, retries, log streams and clients, and ends its keep-watching
-    /// consent. The settings are written last, so a slow or failed save holds up none of this.
+    /// Stops `id`'s watches, retries, log streams and clients: everything of its session in the
+    /// foreground. A cluster its saved choice alone keeps watching goes back to watching in the
+    /// background, its saved choice and its background sign-in as they were. Any other ends its
+    /// keep-watching consent and its choice for the session to keep it watching, and is no longer
+    /// watched; a saved choice under a choice for the session stays saved. Nothing is written.
     pub(super) async fn disconnect_cluster(&mut self, id: ClusterId) {
         self.disconnects.count.ran(&id);
         if self.cluster(&id).is_none() {
@@ -144,7 +147,12 @@ impl ClusterManager {
             cluster: id.clone(),
             write_epoch,
         });
-        self.keep.grants_revoke(&id);
+        let stays_watched = self.kept_by_saved_choice(&id);
+        if stays_watched {
+            self.kept_grants().end_foreground(&id);
+        } else {
+            self.keep.grants_revoke(&id);
+        }
         self.disconnects.end_logs(&id);
         if self.active.as_deref() == Some(id.as_str()) {
             self.active = None;
@@ -157,13 +165,17 @@ impl ClusterManager {
         }
         self.stop_slot(&id);
         self.cut_off_member_views(&id);
-        self.forget_session_keep_watching(&id);
-        if self.settings.watched_cluster(&id).is_some() {
-            self.set_keep_watching(id, None).await;
-        } else {
-            if self.settings_error.is_some() {
-                self.hold_keep_watching_off(&id);
+        if stays_watched {
+            // A choice for the session on over the saved one ends; the saved one, on the same
+            // route, goes on.
+            self.forget_session_keep_watching(&id);
+            // The front end judged otherwise when it sent this and ended the grant already: the
+            // consent is dropped as a toggled-off one is, and the cluster asks for it again.
+            if self.keep.consent_ended(&id) {
+                self.revoke_background_sign_in(&id);
             }
+        } else {
+            self.forget_session_keep_watching(&id);
             self.revoke_background_sign_in(&id);
         }
     }

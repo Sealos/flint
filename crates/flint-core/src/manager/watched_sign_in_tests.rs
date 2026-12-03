@@ -273,8 +273,8 @@ async fn a_click_too_old_at_the_start_runs_nothing() {
     nothing_starts(&plugin).await;
 }
 
-// A cluster held for a proxy change, paused behind an unreadable file, disconnected, selected or
-// in the open set refuses the click, and nothing runs.
+// A cluster held for a proxy change, paused behind an unreadable file, selected or in the open
+// set refuses the click, and nothing runs.
 #[tokio::test]
 async fn a_held_cluster_refuses_the_click() {
     let plugin = token_plugin();
@@ -298,16 +298,30 @@ async fn a_held_cluster_refuses_the_click() {
     assert!(click(&mut manager).unwrap_err().contains("open set"));
     manager.set_running_set(Vec::new());
 
-    manager.disconnect_cluster("dev".to_owned()).await;
-    assert!(click(&mut manager).unwrap_err().contains("disconnected"));
-
     assert!(!manager.keep.has_feed("dev"));
     nothing_starts(&plugin).await;
 }
 
-// Disconnecting a cluster signed in once ends its connection and its plugin's access.
+// A cluster its saved choice keeps watching still waits for a sign-in after a disconnect, as one
+// never selected does: its card signs it in.
 #[tokio::test]
-async fn disconnecting_ends_a_sign_in_once() {
+async fn a_disconnected_watched_cluster_still_signs_in_from_its_card() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+
+    manager.disconnect_cluster("dev".to_owned()).await;
+    sync(&mut manager);
+
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    click(&mut manager).expect("dev can sign in");
+    wait_for_a_start(&plugin).await;
+}
+
+// Disconnecting a cluster signed in once from its card leaves that background connection running
+// while its saved choice keeps it watching. Turning keep watching off ends it.
+#[tokio::test]
+async fn disconnecting_keeps_a_watched_sign_in_once() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
@@ -317,9 +331,13 @@ async fn disconnecting_ends_a_sign_in_once() {
     manager.disconnect_cluster("dev".to_owned()).await;
     sync(&mut manager);
 
+    assert!(manager.keep.has_feed("dev"));
+    assert!(access.grant(CredentialSource::Plugin).allowed());
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+
+    manager.set_keep_watching("dev".to_owned(), None).await;
+    sync(&mut manager);
     assert!(!manager.keep.has_feed("dev"));
-    assert!(!access.grant(CredentialSource::Plugin).allowed());
-    nothing_starts(&plugin).await;
 }
 
 // A stop or disconnect sent after the click, which ends grants at once outside the queues,

@@ -171,7 +171,7 @@ fn release_foreground(cx: &mut App) {
 }
 
 /// Whether closing the last window disconnects the selected cluster with keep-watching `view`.
-/// Disconnecting also ends a cluster's keep-watching choices, saved and for the session, so a
+/// Disconnecting ends a choice for the session to keep it watching (a saved one stays), so a
 /// cluster with any choice stays selected instead: watching, saved on, or set for this session.
 pub fn released_on_close(view: Option<&KeepWatchView>) -> bool {
     !keeps(view) && view.is_none_or(|view| !view.saved && view.session.is_none())

@@ -38,6 +38,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::compare::CompareView;
+use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
 use super::dock_model::{self, LiveSessions, StripFit, TabCluster, chip_labels, chip_tooltip};
 use super::focus::release_unfocused_input;
@@ -50,7 +51,7 @@ use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
     PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
-use super::terminal_model::ShellRequest;
+use super::terminal_model::{self, ShellRequest};
 use super::terminal_view::TerminalView;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
@@ -577,12 +578,28 @@ impl Dock {
         Some(new)
     }
 
+    fn title(&self, tab: &Tab, cx: &App) -> SharedString {
+        let title = &tab.shown.0;
+        if let DockTab::Logs(view) = &tab.tab {
+            let namespace = view.read(cx).request().subject.namespace();
+            if self.tabs.iter().any(|other| {
+                other.id != tab.id
+                    && other.copy == tab.copy
+                    && other.shown.0 == *title
+                    && matches!(other.tab, DockTab::Logs(_))
+            }) {
+                return format!("{title} ({namespace})").into();
+            }
+        }
+        title.clone()
+    }
+
     /// Tab `id`'s title and cluster, as its accessible label names them.
     #[cfg(test)]
     pub fn full_title(&self, id: u64, cx: &App) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let item = tab.tab.item(cx);
-        let title = dock_model::copy_title(&item.tab_title(), tab.copy);
+        let title = dock_model::copy_title(&self.title(tab, cx), tab.copy);
         Some(dock_model::full_title(
             item.tab_kind().map(|(_, kind)| kind),
             &title,
@@ -596,7 +613,7 @@ impl Dock {
         let item = tab.tab.item(cx);
         Some(dock_model::list_label(
             item.tab_kind().map(|(_, kind)| kind),
-            &item.tab_title(),
+            &self.title(tab, cx),
             tab.copy,
             &self.label(&tab.cluster.context),
             &item.tab_status_text(),
@@ -875,13 +892,50 @@ impl Dock {
         }
     }
 
-    /// Closes tab `id`, ending its session. The tab next to it is shown; closing the last one
-    /// hides the dock.
+    /// Closes tab `id` (its close button, Close Tab, Cmd-W and the File menu's Close Dock Tab
+    /// all come here), asking first if it holds a shell still running: closing ends it, and
+    /// whatever runs in it, in the pod. Enter cancels that question; only its OK closes the tab.
     fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // Read before the question takes focus: confirming hands it on as closing at once does.
+        let had_focus = self.focus.contains_focused(window, cx);
+        let Some(dialog) = self.close_question(id, cx) else {
+            self.close_now(id, had_focus, window, cx);
+            return;
+        };
+        let dock = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |window, cx| {
+            let _ = dock.update(cx, |dock, cx| dock.close_now(id, had_focus, window, cx));
+        });
+    }
+
+    /// What closing tab `id` asks first, if anything: whether to end its shell, while that shell
+    /// runs (or is still connecting). Other tabs, and a shell that ended, close at once.
+    pub(in crate::ui) fn close_question(&self, id: u64, cx: &App) -> Option<DialogText> {
+        let DockTab::Shell(view) = self.tab(id)? else {
+            return None;
+        };
+        let view = view.read(cx);
+        if !view.is_live() {
+            return None;
+        }
+        let (title, text) = terminal_model::close_question(view.request());
+        Some(DialogText {
+            title,
+            text,
+            ok: "End Shell".into(),
+            cancel: "Cancel".into(),
+            id: "close-shell-description",
+            default_cancel: true,
+        })
+    }
+
+    /// Closes tab `id`, ending its session. The tab next to it is shown; closing the last one
+    /// hides the dock. If the dock `had_focus` when the close was asked for, focus moves to the
+    /// tab shown next, or back to the workspace.
+    fn close_now(&mut self, id: u64, had_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        let had_focus = self.focus.contains_focused(window, cx);
         self.tabs.remove(ix);
         if self.active == Some(id) {
             self.active = self
@@ -1068,7 +1122,7 @@ impl Dock {
     fn render_tab(&self, tab: &Tab, theme: &Theme, cx: &App) -> AnyElement {
         let item = tab.tab.item(cx);
         let active = self.active == Some(tab.id);
-        let title = item.tab_title();
+        let title = self.title(tab, cx);
         let kind = item.tab_kind();
         let label = dock_model::full_title(
             kind.as_ref().map(|(_, word)| *word),

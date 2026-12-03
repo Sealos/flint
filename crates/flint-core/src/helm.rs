@@ -311,6 +311,9 @@ pub(crate) struct PluginLaunch {
     /// The keep-watching grants: turning the sign-in off or quitting kills the plugin, and a quit
     /// waits for it.
     pub(crate) grants: KeptGrants,
+    /// [`KeptGrants::held_ends`] when the target was made: a disconnect since, which leaves a
+    /// watched cluster's consent in force, refuses the run.
+    pub(crate) held_ends: u64,
 }
 
 /// Everything one `helm` run needs, taken in one step with checking the connection.
@@ -487,6 +490,7 @@ impl HelmTarget {
             consent,
             check,
             grants,
+            held_ends,
         }) = self.plugin.clone()
         else {
             return Ok(self.clone());
@@ -501,7 +505,7 @@ impl HelmTarget {
                 .map_err(|_| HelmError::NotStarted)??
         };
         let access = CredentialAccess::consented(Arc::new(|| {}), Some(check), grants.runs());
-        let _held = grants.hold_access(&self.context, &access);
+        let _held = grants.hold_access_from(&self.context, &access, held_ends);
         // Why it failed: the consent ended, or the plugin did.
         let failed = || {
             if consent.holds(&definition) {

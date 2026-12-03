@@ -504,6 +504,31 @@ pub fn repointed_note(context: &str) -> String {
     )
 }
 
+/// Why Restart Shell refuses a tab opened on server `was` of `context`, which points at `now`
+/// instead (`None`: no server). Servers show only their origin (scheme, host and port), and
+/// every name is kept on one line, so neither a credential nor a proxy path shows, and a
+/// kubeconfig value cannot pass for other text.
+pub fn restart_server_changed(context: &str, was: Option<&str>, now: Option<&str>) -> String {
+    let server = |s: Option<&str>| {
+        s.map_or("no API server".to_owned(), |s| {
+            display::single_line(&flint_core::redact::server_origin(s))
+        })
+    };
+    let context = display::single_line(context);
+    let (was, now) = (server(was), server(now));
+    let open_new = "Open a new shell from the pod to reach the new server.";
+    if was == now {
+        return format!(
+            "the context {context} now points at another API server than this shell was opened \
+             on. Both show as {now}: what changed is in a part of the URL Flint hides. {open_new}"
+        );
+    }
+    format!(
+        "the context {context} now points at {now}, not {was}, where this shell was opened. \
+         {open_new}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +855,38 @@ mod tests {
         assert!(!tip.contains("Disconnecting ends"), "{tip}");
         let LiveBadge { tip, .. } = live_badge(LiveSessions { shells: 1, logs: 0 }, 0).unwrap();
         assert!(tip.ends_with("Disconnecting ends them."), "{tip}");
+    }
+
+    // covers UP-41: Restart Shell names both servers when the context moved, credentials left
+    // out.
+    #[test]
+    fn a_moved_context_refusal_names_both_servers() {
+        assert_eq!(
+            restart_server_changed(
+                "prod",
+                Some("https://10.0.0.1:6443/"),
+                Some("https://admin:pw@10.0.0.9:6443")
+            ),
+            "the context prod now points at https://10.0.0.9:6443, not https://10.0.0.1:6443, \
+             where this shell was opened. Open a new shell from the pod to reach the new server."
+        );
+        assert!(
+            restart_server_changed("prod", Some("https://a"), None)
+                .starts_with("the context prod now points at no API server, not https://a,")
+        );
+        // Proxy paths stay hidden; servers that differ only there say so.
+        let same = restart_server_changed(
+            "prod\u{202e}x",
+            Some("https://proxy:443/k8s/clusters/a"),
+            Some("https://proxy:443/k8s/clusters/b"),
+        );
+        assert!(!same.contains("clusters/"), "{same}");
+        assert!(
+            same.starts_with(
+                "the context prod\\u{202e}x now points at another API server than this shell was \
+                 opened on. Both show as https://proxy"
+            ),
+            "{same}"
+        );
     }
 }

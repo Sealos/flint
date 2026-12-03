@@ -36,12 +36,28 @@ impl ShellRequest {
         request
     }
 
-    /// The tab's title, such as `web-1 · app`, names the pod and container.
+    /// The tab's title, such as `demo/web-1 · app`, names the namespace, pod and container:
+    /// two pods of the same name in different namespaces never read alike.
     pub fn title(&self) -> String {
         match &self.container {
-            Some(container) => format!("{} · {container}", self.pod),
-            None => self.pod.clone(),
+            Some(container) => format!("{}/{} · {container}", self.namespace, self.pod),
+            None => format!("{}/{}", self.namespace, self.pod),
         }
+    }
+
+    /// Where the shell runs, in words, for a question about what reaches it: `pod web-1,
+    /// container app, in namespace demo on kind-dev`.
+    pub fn target(&self) -> String {
+        let container = match &self.container {
+            Some(container) => format!(", container {container},"),
+            None => String::new(),
+        };
+        format!(
+            "pod {}{container} in namespace {} on {}",
+            self.pod,
+            self.namespace,
+            flint_core::display::single_line(&self.cluster)
+        )
     }
 
     /// What the tab's tooltip says.
@@ -148,40 +164,120 @@ pub const MAX_PASTE_BYTES: usize = 256 * 1024;
 /// What pasting a text into a shell takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteCheck {
-    /// Send it: one line.
+    /// Send it: no line break, so nothing runs until Return is pressed.
     Paste,
     /// Send it only if the program takes pastes bracketed (the core checks its live mode,
-    /// `ExecSession::paste_if_bracketed`); otherwise ask first, since each of its `lines`
-    /// lines would run as it arrives.
+    /// `ExecSession::paste_if_bracketed`); otherwise ask first, since each line break is a
+    /// Return and runs what came before it as it arrives. `lines` counts its lines, a line
+    /// break at the very end not starting another.
     Lines { lines: usize },
     /// Refuse it: it holds `bytes` bytes, more than [`MAX_PASTE_BYTES`].
     TooLarge { bytes: usize },
 }
 
-/// What pasting `text` takes. A line break at the very end does not count as another line.
+/// What pasting `text` takes. Any line break (`\n`, `\r` or both) is a Return, even a single
+/// one at the end of one line: without bracketed paste it would run that line unasked.
 pub fn paste_check(text: &str) -> PasteCheck {
     if text.len() > MAX_PASTE_BYTES {
         return PasteCheck::TooLarge { bytes: text.len() };
     }
-    let lines = text
-        .trim_end_matches(['\r', '\n'])
-        .split("\r\n")
-        .flat_map(|line| line.split(['\r', '\n']))
-        .count();
-    if lines > 1 {
-        PasteCheck::Lines { lines }
-    } else {
-        PasteCheck::Paste
+    if !text.contains(['\r', '\n']) {
+        return PasteCheck::Paste;
+    }
+    PasteCheck::Lines {
+        lines: paste_lines(text).len().max(1),
     }
 }
 
-/// What the paste confirmation says.
-pub fn paste_question(lines: usize) -> (String, String) {
+/// `text`'s lines, split at `\r\n`, `\r` or `\n`. Only the one line break at the very end
+/// starts no line; blank lines before it count, since each is a Return of its own.
+fn paste_lines(text: &str) -> Vec<&str> {
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    body.split("\r\n")
+        .flat_map(|line| line.split(['\r', '\n']))
+        .collect()
+}
+
+/// The most lines a paste question shows.
+const PREVIEW_LINES: usize = 6;
+/// The most characters of one line a paste question shows.
+const PREVIEW_CHARS: usize = 100;
+
+/// What a paste question shows of `text`: its first [`PREVIEW_LINES`] lines, each cut at
+/// [`PREVIEW_CHARS`], with control characters drawn as their symbols (an escape as `␛`) and
+/// invisible or reordering ones as `\u{...}` escapes, so what would run reads as it is, then how
+/// many lines are left out. Only the preview changes: the paste is sent as it is.
+pub fn paste_preview(text: &str) -> String {
+    let lines = paste_lines(text);
+    let mut shown: Vec<String> = lines
+        .iter()
+        .take(PREVIEW_LINES)
+        .map(|line| {
+            if line.is_empty() {
+                return "│ (empty line)".to_owned();
+            }
+            let mut out = String::new();
+            for c in line.chars().take(PREVIEW_CHARS) {
+                push_visible(&mut out, c);
+            }
+            if line.chars().count() > PREVIEW_CHARS {
+                out.push('…');
+            }
+            format!("│ {out}")
+        })
+        .collect();
+    match lines.len().saturating_sub(PREVIEW_LINES) {
+        0 => {}
+        1 => shown.push("… and 1 more line".to_owned()),
+        n => shown.push(format!("… and {n} more lines")),
+    }
+    shown.join("\n")
+}
+
+/// Pushes `c` as it reads: a C0 control or DEL as its symbol (Unicode's Control Pictures), any
+/// other control, invisible, reordering or line-breaking character as a `\u{...}` escape.
+fn push_visible(out: &mut String, c: char) {
+    match u32::from(c) {
+        code @ 0..=0x1f => out.push(char::from_u32(0x2400 + code).unwrap_or('?')),
+        0x7f => out.push('\u{2421}'),
+        _ if c.is_control()
+            || flint_core::display::is_invisible(c)
+            || (c.is_whitespace() && c != ' ') =>
+        {
+            out.extend(c.escape_unicode())
+        }
+        _ => out.push(c),
+    }
+}
+
+/// What the paste confirmation says: a title, then where the paste goes, what it holds and why
+/// it is asked about.
+pub fn paste_question(text: &str, lines: usize, request: &ShellRequest) -> (String, String) {
+    let title = match lines {
+        1 => "Paste and run 1 line?".to_owned(),
+        n => format!("Paste {n} lines?"),
+    };
+    let question = format!(
+        "Into {}:\n\n{}\n\nEach line runs as it is pasted, at its line break: this shell did \
+         not ask for bracketed paste, so it cannot tell a paste from typing.",
+        request.target(),
+        paste_preview(text)
+    );
+    (title, question)
+}
+
+/// What closing a running shell's tab asks: a title and a sentence naming the shell it ends.
+pub fn close_question(request: &ShellRequest) -> (String, String) {
     (
-        format!("Paste {lines} lines?"),
-        "Each line runs as it is pasted: this shell did not ask for bracketed paste, so it \
-         cannot tell a paste from typing."
-            .to_owned(),
+        "End the shell?".to_owned(),
+        format!(
+            "Closing this tab ends the shell in {}, and anything still running in it. Its \
+             output is not kept.",
+            request.target()
+        ),
     )
 }
 
@@ -515,7 +611,12 @@ mod tests {
             pod: "web-1".into(),
             container: Some("app".into()),
         };
-        assert_eq!(request.title(), "web-1 · app");
+        // The namespace is in the title: two `web-1` pods never read alike.
+        assert_eq!(request.title(), "demo/web-1 · app");
+        assert_eq!(
+            request.target(),
+            "pod web-1, container app, in namespace demo on kind"
+        );
         assert_eq!(
             request.tooltip(),
             "Shell in demo/web-1, container app\non kind"
@@ -528,7 +629,8 @@ mod tests {
             container: None,
             ..request
         };
-        assert_eq!(any.title(), "web-1");
+        assert_eq!(any.title(), "demo/web-1");
+        assert_eq!(any.target(), "pod web-1 in namespace demo on kind");
         assert_eq!(any.exec_request(TerminalSize::default()).container, None);
     }
 
@@ -577,12 +679,19 @@ mod tests {
         }
     }
 
-    // covers UP-41: several lines pasted into a shell without bracketed paste would each run,
-    // so they are confirmed first; a huge clipboard is refused.
+    // covers UP-41: a paste holding a line break (even one line ending in one) would run in a
+    // shell without bracketed paste, so it is confirmed first, naming where it goes; a huge
+    // clipboard is refused.
     #[test]
     fn pastes_are_checked_before_they_run() {
         assert_eq!(paste_check("ls -la"), PasteCheck::Paste);
-        assert_eq!(paste_check("ls -la\n"), PasteCheck::Paste);
+        assert_eq!(paste_check("ls -la\tx"), PasteCheck::Paste);
+        // One line ending in a line break runs at once: it is asked about like several.
+        for one in ["rm -rf /tmp/x\n", "rm -rf /tmp/x\r", "rm -rf /tmp/x\r\n"] {
+            assert_eq!(paste_check(one), PasteCheck::Lines { lines: 1 }, "{one:?}");
+        }
+        assert_eq!(paste_check("\n"), PasteCheck::Lines { lines: 1 });
+        assert_eq!(paste_check("\nls"), PasteCheck::Lines { lines: 2 });
         assert_eq!(
             paste_check("echo a\necho b\r\necho c\n"),
             PasteCheck::Lines { lines: 3 }
@@ -595,7 +704,55 @@ mod tests {
                 bytes: MAX_PASTE_BYTES + 1
             }
         );
-        assert_eq!(paste_question(3).0, "Paste 3 lines?");
+        let request = ShellRequest {
+            cluster: "prod-eu".into(),
+            namespace: "payments".into(),
+            pod: "api-1".into(),
+            container: Some("app".into()),
+        };
+        let (title, text) = paste_question("rm -rf /data\n", 1, &request);
+        assert_eq!(title, "Paste and run 1 line?");
+        assert_eq!(
+            text,
+            "Into pod api-1, container app, in namespace payments on prod-eu:\n\n│ rm -rf \
+             /data\n\nEach line runs as it is pasted, at its line break: this shell did not \
+             ask for bracketed paste, so it cannot tell a paste from typing."
+        );
+        assert_eq!(paste_question("a\nb\n", 2, &request).0, "Paste 2 lines?");
+        // The preview: control characters as symbols, long lines cut, the rest counted.
+        assert_eq!(paste_preview("a\x1b[2Jb\n"), "│ a␛[2Jb");
+        assert_eq!(paste_preview("\r\n"), "│ (empty line)");
+        // Blank lines before the last line break are Returns too.
+        assert_eq!(paste_check("echo ok\n\n"), PasteCheck::Lines { lines: 2 });
+        assert_eq!(
+            paste_preview("echo ok\r\n\r\n"),
+            "│ echo ok\n│ (empty line)"
+        );
+        // Invisible and reordering characters show as escapes.
+        assert_eq!(
+            paste_preview("rm\u{202e}x\u{200b}\n"),
+            "│ rm\\u{202e}x\\u{200b}"
+        );
+        let long = format!("{}\n", "x".repeat(PREVIEW_CHARS + 5));
+        assert_eq!(
+            paste_preview(&long),
+            format!("│ {}…", "x".repeat(PREVIEW_CHARS))
+        );
+        let many: String = (1..=9).map(|n| format!("echo {n}\n")).collect();
+        assert_eq!(
+            paste_preview(&many),
+            "│ echo 1\n│ echo 2\n│ echo 3\n│ echo 4\n│ echo 5\n│ echo 6\n… and 3 more lines"
+        );
+        assert!(paste_preview("1\n2\n3\n4\n5\n6\n7").ends_with("… and 1 more line"));
+        assert_eq!(
+            close_question(&request),
+            (
+                "End the shell?".to_owned(),
+                "Closing this tab ends the shell in pod api-1, container app, in namespace \
+                 payments on prod-eu, and anything still running in it. Its output is not kept."
+                    .to_owned()
+            )
+        );
         let refused = InputRefused {
             bytes: 300 * 1024,
             queued: 1024 * 1024,

@@ -1142,3 +1142,159 @@ async fn a_cluster_switch_closes_the_overview_and_its_values(cx: &mut TestAppCon
     let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
     assert!(!nav.read_with(cx, |nav, _| nav.overview_open()));
 }
+
+/// An alert center the workspace listens to, with its click answered by hand.
+fn alert_center(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> Entity<super::alert_center::AlertCenter> {
+    use super::alert_center::{AlertCenter, Alerts};
+    use crate::notifications::FreedesktopSender;
+
+    let model = t.model.clone();
+    cx.update(|cx| {
+        let center = cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx));
+        cx.set_global(Alerts(center.clone()));
+        center
+    })
+}
+
+/// Asks the workspace to open `goal` for `kind-alpha`, as an answered alert click does.
+fn want_goal(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    center: &Entity<super::alert_center::AlertCenter>,
+    goal: super::alert_center::AlertGoal,
+) {
+    let generation = t.model.read_with(cx, |model, _| {
+        model.active_cluster().expect("alpha is active").generation
+    });
+    center.update(cx, |center, _| center.want("kind-alpha", generation, goal));
+    t.model.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+fn pod_goal(name: &str) -> super::alert_center::AlertGoal {
+    use super::alert_center::{AlertGoal, AlertObject};
+    AlertGoal::Object(AlertObject {
+        kind: "pods".into(),
+        namespace: Some("demo".into()),
+        name: name.into(),
+    })
+}
+
+// An alert about a pod opens the pod's list with the pod selected and its detail shown, where
+// Logs and Shell are one click away.
+#[gpui_kit::test]
+async fn an_alert_for_a_pod_opens_its_detail(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    want_goal(cx, &t, &center, pod_goal("web"));
+    assert!(
+        dashboard(cx, &t).is_none(),
+        "the object replaced the overview"
+    );
+    t.feed_list(cx, pods(&[("demo", "api", 0), ("demo", "web", 7)]))
+        .await;
+    assert_eq!(t.selected(cx).as_deref(), Some("web"));
+    assert!(t.detail(cx).is_some());
+    assert!(center.read_with(cx, |center, _| center.wanted_overview().is_none()));
+    // Once its detail shows, nothing follows the alert any more.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(center.read_with(cx, |center, _| center.following().is_none()));
+}
+
+// An alert for an object that is gone says so and shows the cluster's overview.
+#[gpui_kit::test]
+async fn an_alert_for_a_gone_object_says_so_and_shows_the_overview(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    want_goal(cx, &t, &center, pod_goal("web"));
+    t.feed_list(cx, pods(&[("demo", "api", 0)])).await;
+    assert_eq!(t.selected(cx), None);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let said = t
+        .model
+        .read_with(cx, |model, _| model.last_error.clone())
+        .expect("the alert says what happened");
+    assert!(said.contains("web no longer exists in demo."), "{said}");
+    assert!(dashboard(cx, &t).is_some(), "it falls back to the overview");
+    assert!(center.read_with(cx, |center, _| center.following().is_none()));
+}
+
+// A person who moved on while the object was awaited is not taken back.
+#[gpui_kit::test]
+async fn an_alert_does_not_pull_back_a_person_who_moved_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    want_goal(cx, &t, &center, pod_goal("web"));
+    t.feed_list(cx, pods(&[("demo", "api", 0)])).await;
+    // Before the next check, the person opens the overview themselves.
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(center.read_with(cx, |center, _| center.following().is_none()));
+    assert!(
+        t.model
+            .read_with(cx, |model, _| model.last_error.clone())
+            .is_none_or(|said| !said.contains("no longer exists"))
+    );
+}
+
+// An alert about many clusters opens Home and selects none of them.
+#[gpui_kit::test]
+async fn a_fleet_alert_opens_home_without_selecting_a_cluster(cx: &mut TestAppContext) {
+    use super::alert_center::AlertGoal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    want_goal(cx, &t, &center, AlertGoal::Fleet);
+    assert!(t.workspace.read_with(cx, |ws, cx| ws.home_shown(cx)));
+    assert!(center.read_with(cx, |center, _| center.wanted_overview().is_none()));
+}
+
+// An alert whose object never opens is given up after a while: the open it held is dropped, so
+// nothing opens later on its own, and the person is told.
+#[gpui_kit::test]
+async fn an_alert_whose_object_never_opens_is_given_up(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open(cx, &t).await;
+    let center = alert_center(cx, &t);
+    // The kind is served but its list is never fed: the object cannot be proven either way.
+    want_goal(
+        cx,
+        &t,
+        &center,
+        super::alert_center::AlertGoal::Object(super::alert_center::AlertObject {
+            kind: "widgets.example.com".into(),
+            namespace: Some("demo".into()),
+            name: "w".into(),
+        }),
+    );
+    for _ in 0..50 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    assert!(center.read_with(cx, |center, _| center.following().is_none()));
+    assert!(
+        !t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+    );
+    let said = t.model.read_with(cx, |model, _| model.last_error.clone());
+    assert!(said.is_some_and(|said| said.contains("did not open in time")));
+}

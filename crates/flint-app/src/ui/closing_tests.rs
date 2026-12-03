@@ -67,7 +67,8 @@ async fn cancel(cx: &mut TestAppContext, t: &TestWorkspace) {
 }
 
 // covers UP-42 (#177): Cmd-W with focus in the list closes the dock's active tab, ending its
-// session, and keeps the window and the other tab; nothing is asked.
+// session, and keeps the window and the other tab. Only the shell's own question is asked, never
+// the window's.
 #[gpui_kit::test]
 async fn cmd_w_in_the_list_closes_a_dock_tab_not_the_window(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -79,7 +80,15 @@ async fn cmd_w_in_the_list_closes_a_dock_tab_not_the_window(cx: &mut TestAppCont
 
     t.press(cx, "secondary-w");
     assert!(window_is_open(cx, &t), "the window stays");
-    assert!(!t.has_dialog(cx), "closing a tab asks nothing");
+    assert_eq!(
+        shown_dialog(cx, &t).await.title,
+        "End the shell?",
+        "the shell's question"
+    );
+    assert_eq!(tab_count(cx, &t), 2, "nothing closed before the answer");
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(!t.has_dialog(cx));
     assert_eq!(tab_count(cx, &t), 1);
     assert!(api.is_closed(), "the active tab's shell ends");
     assert!(!web.is_closed(), "the other tab's shell runs on");
@@ -370,6 +379,10 @@ async fn the_close_dock_tab_menu_item_never_closes_the_window(cx: &mut TestAppCo
     focus_list(cx, &t);
     assert!(available(cx), "enabled while a tab is shown");
     from_menu(cx);
+    // The running shell asks first.
+    assert_eq!(shown_dialog(cx, &t).await.title, "End the shell?");
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
     assert_eq!(tab_count(cx, &t), 1);
     assert!(api.is_closed());
 
