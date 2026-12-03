@@ -20,6 +20,9 @@ use jiff::{SignedDuration, Timestamp};
 const LINE_WIDTH: f32 = 1.5;
 /// The side of the mark for a sample with no neighbour, which a line could not show.
 const DOT_SIZE: f32 = 2.;
+/// The dashes of the threshold guide, and the gaps between them.
+const GUIDE_DASH: f32 = 4.;
+const GUIDE_GAP: f32 = 3.;
 /// How opaque the band behind the line is.
 const BAND_OPACITY: f32 = 0.3;
 
@@ -244,20 +247,18 @@ impl SparklineShape {
             return None;
         }
         let (first, end) = bucket_range(self.values().len(), buckets, index);
-        let at = |sample: usize, pattern: &str| {
-            self.time_of(sample)
-                .to_zoned(zone.clone())
-                .strftime(pattern)
-                .to_string()
-        };
-        let when = if end - first == 1 {
-            at(first, "%H:%M:%S")
+        let local = |sample: usize| self.time_of(sample).to_zoned(zone.clone());
+        // A window that crosses midnight repeats its clock times: name the weekday too.
+        let pattern = if local(0).date() == local(self.values().len() - 1).date() {
+            "%H:%M:%S"
         } else {
-            format!(
-                "{}\u{2013}{}",
-                at(first, "%H:%M:%S"),
-                at(end - 1, "%H:%M:%S")
-            )
+            "%a %H:%M:%S"
+        };
+        let at = |sample: usize| local(sample).strftime(pattern).to_string();
+        let when = if end - first == 1 {
+            at(first)
+        } else {
+            format!("{}\u{2013}{}", at(first), at(end - 1))
         };
         let present = || self.values()[first..end].iter().flatten().copied();
         Some(match (present().min(), present().max()) {
@@ -381,10 +382,11 @@ impl RenderOnce for Sparkline {
                     .readout(buckets, index, &TimeZone::system())
                     .map(|text| (text, right))
             });
+        let readout_text = readout.as_ref().map(|(text, _)| text.clone());
         let theme = cx.theme().clone();
         let shape = self.shape;
         let color = self.color;
-        let warning = theme.warning;
+        let guide = theme.muted_foreground;
         let on_move = hover.clone();
         let on_key = hover.clone();
         let chart = div()
@@ -396,6 +398,8 @@ impl RenderOnce for Sparkline {
                     let at = f32::from(event.position.x - hover.bounds.get().origin.x);
                     if hover.at != Some(at) {
                         hover.at = Some(at);
+                        // Moving the pointer hands the readout back to it.
+                        hover.cursor = None;
                         cx.notify();
                     }
                 });
@@ -411,7 +415,7 @@ impl RenderOnce for Sparkline {
             .child(
                 canvas(
                     move |bounds, _, _| painted.set(bounds),
-                    move |bounds, _, window, _| paint(&shape, color, warning, bounds, window),
+                    move |bounds, _, window, _| paint(&shape, color, guide, bounds, window),
                 )
                 .size_full(),
             )
@@ -437,9 +441,14 @@ impl RenderOnce for Sparkline {
                 )
             });
         if let Some((label, focus)) = self.keyboard_label.zip(focus) {
+            // The border is always there, clear until focused, so that the plot does not shift.
             chart
+                .border_1()
+                .border_color(theme.transparent)
+                .role(Role::Slider)
                 .aria_label(label)
-                .focus(|style| style.border_1().border_color(theme.ring))
+                .when_some(readout_text, |el, text| el.aria_value(text))
+                .focus(|style| style.border_color(theme.ring))
                 .on_key_down(move |event, _, cx| {
                     if event.keystroke.modifiers.modified() {
                         return;
@@ -452,12 +461,18 @@ impl RenderOnce for Sparkline {
                         "escape" => CursorKey::Escape,
                         _ => return,
                     };
-                    on_key.update(cx, |hover, cx| {
+                    let handled = on_key.update(cx, |hover, cx| {
+                        // Esc with no readout open is not the chart's: it goes on to close the
+                        // detail pane, as it does anywhere else.
+                        let handled = !matches!(key, CursorKey::Escape) || hover.cursor.is_some();
                         let buckets = bucket_count(samples, plot_width(hover.bounds.get()));
                         hover.cursor = step_cursor(hover.cursor, key, buckets);
                         cx.notify();
+                        handled
                     });
-                    cx.stop_propagation();
+                    if handled {
+                        cx.stop_propagation();
+                    }
                 })
                 .test_support()
                 .track_focus(&focus)
@@ -471,7 +486,7 @@ impl RenderOnce for Sparkline {
 fn paint(
     shape: &SparklineShape,
     color: Hsla,
-    warning: Hsla,
+    guide: Hsla,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
@@ -499,11 +514,18 @@ fn paint(
             color.opacity(BAND_OPACITY),
         ));
     }
+    // The threshold is a dashed guide in a neutral colour, so that it is not mistaken for the
+    // usage line (which turns to the warning colour over it) and a gap in that line stays visible.
     if let Some(y) = plot.threshold {
-        window.paint_quad(fill(
-            Bounds::new(point(x_of(0.), y_of(y)), size(px(width), px(1.))),
-            warning,
-        ));
+        let mut at = 0.;
+        while at < width {
+            let dash = GUIDE_DASH.min(width - at);
+            window.paint_quad(fill(
+                Bounds::new(point(x_of(0.) + px(at), y_of(y)), size(px(dash), px(1.))),
+                guide,
+            ));
+            at += GUIDE_DASH + GUIDE_GAP;
+        }
     }
     for run in &plot.runs {
         if let [(x, y)] = run.as_slice() {
@@ -842,6 +864,21 @@ mod tests {
             s.readout(2, 0, &TimeZone::UTC).as_deref(),
             Some("11:59:45  7")
         );
+    }
+
+    #[test]
+    fn a_window_across_midnight_names_the_weekday() {
+        let end: jiff::Timestamp = "2026-01-01T00:00:15Z".parse().unwrap();
+        let s = SparklineShape::new(
+            series(&[5, 6, 7]),
+            Vec::new(),
+            end,
+            Duration::from_secs(15),
+            plain,
+        );
+        let utc = TimeZone::UTC;
+        assert_eq!(s.readout(3, 0, &utc).as_deref(), Some("Wed 23:59:45  5"));
+        assert_eq!(s.readout(3, 2, &utc).as_deref(), Some("Thu 00:00:15  7"));
     }
 
     #[test]

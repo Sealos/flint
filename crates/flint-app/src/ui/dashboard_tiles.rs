@@ -220,6 +220,7 @@ pub fn metrics_section(
     panel: &MetricsPanel,
     range: HistoryRange,
     focus: FocusHandle,
+    (section_focus, anchor): (&FocusHandle, ScrollAnchor),
     theme: &Theme,
 ) -> impl IntoElement {
     let body = match panel {
@@ -275,6 +276,7 @@ pub fn metrics_section(
                             .outline()
                             .small()
                             .selected(range == choice)
+                            .toggled(range == choice)
                             .label(choice.label())
                             .on_click(registry::on_click_in(
                                 focus.clone(),
@@ -295,7 +297,11 @@ pub fn metrics_section(
             )
             .into_any_element(),
     };
-    section("CPU and memory history", theme).child(body)
+    section("CPU and memory history", theme)
+        .id("dashboard-history")
+        .track_focus(section_focus)
+        .anchor_scroll(Some(anchor))
+        .child(body)
 }
 
 fn metric_tile(
@@ -317,7 +323,10 @@ fn metric_tile(
         tile.label
     );
     let collection = history_note(range.steps(), tile.kept_steps, shape.values());
-    let threshold = format!("threshold {}%", tile.threshold_percent);
+    // The line is drawn only where the cluster's capacity gives it a place on the scale.
+    let threshold = tile
+        .threshold
+        .map(|_| format!("threshold {}%", tile.threshold_percent));
     v_flex()
         .id(id)
         .aria_label(tile.description())
@@ -358,13 +367,15 @@ fn metric_tile(
                         .child(span)
                         .test_support(),
                 )
-                .child(
-                    div()
-                        .id("history-threshold")
-                        .aria_label(threshold.clone())
-                        .child(threshold)
-                        .test_support(),
-                ),
+                .when_some(threshold, |el, threshold| {
+                    el.child(
+                        div()
+                            .id("history-threshold")
+                            .aria_label(threshold.clone())
+                            .child(threshold)
+                            .test_support(),
+                    )
+                }),
         )
         .child(
             div()

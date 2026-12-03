@@ -1394,6 +1394,9 @@ pub struct DashboardView {
     lists: ProblemLists,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// The history section, so that moving focus into it with the arrows brings it into view.
+    metrics_focus: FocusHandle,
+    metrics_anchor: ScrollAnchor,
     /// Keeps the model current while the view is open.
     feed: feed::Feed,
 }
@@ -1402,12 +1405,15 @@ impl EventEmitter<DashboardEvent> for DashboardView {}
 
 impl DashboardView {
     pub fn new(model: DashboardModel, cx: &mut Context<Self>) -> Self {
+        let scroll = ScrollHandle::new();
         Self {
             model,
             range: HistoryRange::default(),
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            metrics_focus: cx.focus_handle(),
+            metrics_anchor: ScrollAnchor::for_handle(scroll.clone()),
+            scroll,
             feed: feed::Feed::default(),
         }
     }
@@ -1420,12 +1426,17 @@ impl DashboardView {
                 this.range = action.range;
                 cx.notify();
             })
-            .bind::<FocusNextLink>(|this, _, window, cx| {
-                cycle_focus_within(&this.focus, true, window, cx);
-            })
-            .bind::<FocusPreviousLink>(|this, _, window, cx| {
-                cycle_focus_within(&this.focus, false, window, cx);
-            })
+            .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
+            .bind::<FocusPreviousLink>(|this, _, window, cx| this.move_focus(false, window, cx))
+    }
+
+    /// Moves focus to the next or previous control, scrolling to the history section when that is
+    /// where it lands, as its controls may lie below the fold.
+    fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cycle_focus_within(&self.focus, forward, window, cx);
+        if self.metrics_focus.contains_focused(window, cx) {
+            self.metrics_anchor.scroll_to(window, cx);
+        }
     }
 
     /// The objects behind `category`'s tile, as last read.
@@ -1567,6 +1578,7 @@ impl Render for DashboardView {
                 &self.model.metrics,
                 self.range,
                 self.focus.clone(),
+                (&self.metrics_focus, self.metrics_anchor.clone()),
                 theme,
             ))
             .child(tiles::inventory_section(

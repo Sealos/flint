@@ -904,6 +904,96 @@ fn label(
     .unwrap()
 }
 
+/// A window with the workspace's key context around the dashboard, counting Close Detail.
+struct KeyHost {
+    dashboard: Entity<DashboardView>,
+    closed: Rc<std::cell::Cell<usize>>,
+}
+
+impl Render for KeyHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let closed = self.closed.clone();
+        div()
+            .size_full()
+            .key_context("Workspace")
+            .on_action(move |_: &crate::ui::registry::Close, _, _| closed.set(closed.get() + 1))
+            .child(self.dashboard.clone())
+    }
+}
+
+// covers UP-66: through the real keymap, where Home, End and Esc are the workspace's own keys, a
+// focused history chart reads with Left, Right, Home and End and clears with Esc, and Esc with
+// no readout still goes on to Close Detail.
+#[gpui_kit::test]
+async fn the_focused_history_chart_gets_its_keys_from_the_real_keymap(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::ui::registry::init);
+    let model = full_model();
+    let MetricsPanel::Tiles { cpu, .. } = &model.metrics else {
+        panic!("expected usage tiles")
+    };
+    let shape = cpu.history(HistoryRange::OneHour);
+    let reading = |index| shape.readout(2, index, &jiff::tz::TimeZone::system());
+    let closed = Rc::new(std::cell::Cell::new(0));
+    let window = cx.add_window({
+        let closed = closed.clone();
+        move |_, cx| KeyHost {
+            dashboard: cx.new(|cx| DashboardView::new(model, cx)),
+            closed,
+        }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..40 {
+            if window.within("dashboard-cpu").find("sparkline").focused() == Some(true) {
+                break;
+            }
+            window.focus_next(cx);
+            window.render_frame(cx);
+        }
+        let chart = window.within("dashboard-cpu").find("sparkline");
+        assert_eq!(chart.focused(), Some(true));
+        assert_eq!(chart.role(), Some(Role::Slider));
+        assert!(
+            window
+                .within("dashboard-cpu")
+                .try_find("sparkline-readout")
+                .is_none()
+        );
+        for (key, at) in [
+            ("left", 1),
+            ("left", 0),
+            ("right", 1),
+            ("home", 0),
+            ("end", 1),
+        ] {
+            window.press(key, cx);
+            let chart = window.within("dashboard-cpu");
+            assert_eq!(
+                chart.find("sparkline-readout").label(),
+                reading(at).as_deref(),
+                "{key}"
+            );
+            assert_eq!(
+                chart.find("sparkline").value(),
+                reading(at).as_deref(),
+                "{key}"
+            );
+        }
+        window.press("escape", cx);
+        assert!(
+            window
+                .within("dashboard-cpu")
+                .try_find("sparkline-readout")
+                .is_none()
+        );
+        assert_eq!(closed.get(), 0, "Esc cleared the readout and stopped there");
+        window.press("escape", cx);
+        assert_eq!(closed.get(), 1, "with no readout, Esc reaches Close Detail");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
     let model = full_model();
