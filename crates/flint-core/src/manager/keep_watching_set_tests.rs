@@ -173,14 +173,35 @@ async fn the_cap_counts_every_saved_entry_and_refuses_the_whole_set() {
 
     let outcome = watch(&mut manager, &members).await;
 
-    assert_eq!(outcome.not_written, Some(too_many_watched()));
-    assert!(outcome.saved.is_empty());
+    assert_eq!(outcome.not_written, Some(too_many_watched()), "{outcome:?}");
+    assert!(outcome.saved.is_empty(), "{outcome:?}");
     assert!(manager.settings.watched_cluster("dev").is_none());
     assert!(manager.settings.watched_cluster("other").is_none());
 
-    saved_elsewhere(&mut manager, config.path(), MAX_WATCHED_CLUSTERS - 2).await;
+    // Writes edit the saved table, so forget one entry to leave room for exactly two more.
+    let forget = SettingsWrite::KeepWatching {
+        context: format!("gone-{:02}", MAX_WATCHED_CLUSTERS - 2),
+        on: None,
+    };
+    SettingsWrite::write_all(config.path(), &[forget]).unwrap();
+    manager.reload_settings().await;
+    assert_eq!(
+        manager.settings.watched_clusters.len(),
+        MAX_WATCHED_CLUSTERS - 2
+    );
+
     let outcome = watch(&mut manager, &members).await;
-    assert_eq!(outcome.saved.len(), 2, "{outcome:?}");
+    assert_eq!(
+        outcome.saved,
+        vec!["dev".to_owned(), "other".to_owned()],
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.refused.is_empty() && outcome.not_written.is_none(),
+        "{outcome:?}"
+    );
+    assert!(manager.settings.watched_cluster("dev").is_some());
+    assert!(manager.settings.watched_cluster("other").is_some());
 }
 
 // covers UP-85: with settings.toml unwritable nothing is saved, and the outcome says why.
