@@ -8,6 +8,7 @@ use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_card::level_color;
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
@@ -15,10 +16,9 @@ use super::overview::{
 };
 use super::sparkline::sparkline;
 use super::{
-    CANNOT_BE_CHECKED, DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT,
-    INSTALL_NEEDS_RENAME, MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS,
-    OpenProblemList, OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile,
-    WARNINGS_UNAVAILABLE, WarningRow, WarningsPanel,
+    DashboardModel, DashboardStatus, DrawnLinks, INSTALL_HINT, INSTALL_NEEDS_RENAME,
+    MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
+    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, WarningRow, WarningsPanel,
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -89,14 +89,6 @@ pub fn status_banner(status: &DashboardStatus, theme: &Theme) -> impl IntoElemen
 
 /// One `text_sm` line.
 const STATUS_LINE_HEIGHT: Pixels = px(20.);
-
-fn level_color(level: ThresholdLevel, theme: &Theme) -> Hsla {
-    match level {
-        ThresholdLevel::Warning => theme.warning,
-        ThresholdLevel::Unknown => theme.muted_foreground,
-        ThresholdLevel::Healthy => theme.foreground,
-    }
-}
 
 pub fn problem_tiles(
     tiles: &[ProblemTile],
@@ -179,7 +171,7 @@ fn problem_tile(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(CANNOT_BE_CHECKED),
+                    .child(tile.missing.tile_note()),
             )
         })
         .when(settling, |el| {
@@ -210,7 +202,8 @@ fn problem_tile(
         div()
             .flex_1()
             .min_w(px(TILE_MIN_WIDTH))
-            .h(px(TILE_HEIGHT))
+            .min_h(px(TILE_HEIGHT))
+            .py_1()
             .px_3()
             .flex()
             .items_center()
@@ -280,6 +273,12 @@ pub fn metrics_section(panel: &MetricsPanel, theme: &Theme) -> impl IntoElement 
 }
 
 fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoElement {
+    let color = level_color(tile.level, theme);
+    let line = if tile.level == ThresholdLevel::Healthy {
+        theme.primary
+    } else {
+        color
+    };
     v_flex()
         .id(id)
         .aria_label(tile.description())
@@ -303,6 +302,7 @@ fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoE
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color)
                         .child(tile.shown_value().to_owned()),
                 ),
         )
@@ -310,7 +310,7 @@ fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoE
             div()
                 .h(px(SPARKLINE_HEIGHT))
                 .w_full()
-                .child(sparkline(tile.shape.clone(), theme.primary)),
+                .child(sparkline(tile.shape.clone(), line)),
         )
         .test_support()
 }
@@ -319,13 +319,19 @@ fn metric_tile(id: &'static str, tile: &MetricTile, theme: &Theme) -> impl IntoE
 pub fn problems_section(
     panel: &ProblemsPanel,
     links: &DrawnLinks,
+    starting: bool,
     theme: &Theme,
 ) -> impl IntoElement {
     let muted = theme.muted_foreground;
     let body = match panel {
         ProblemsPanel::Unknown => note(
             "dashboard-problems-unknown",
-            PROBLEMS_UNKNOWN.to_owned(),
+            if starting {
+                "Checking individual problems…"
+            } else {
+                PROBLEMS_UNKNOWN
+            }
+            .to_owned(),
             muted,
         )
         .into_any_element(),
@@ -439,11 +445,16 @@ fn problem_row(
 }
 
 /// What is left of each resource, then the nodes, most allocated first.
-pub fn capacity_section(panel: &CapacityPanel, theme: &Theme) -> impl IntoElement {
+pub fn capacity_section(panel: &CapacityPanel, starting: bool, theme: &Theme) -> impl IntoElement {
     let body = match panel {
         CapacityPanel::Unknown => note(
             "dashboard-capacity-unknown",
-            CAPACITY_UNKNOWN.to_owned(),
+            if starting {
+                "Checking capacity…"
+            } else {
+                CAPACITY_UNKNOWN
+            }
+            .to_owned(),
             theme.muted_foreground,
         )
         .into_any_element(),
@@ -658,21 +669,29 @@ pub fn warnings_section(
     theme: &Theme,
 ) -> impl IntoElement {
     let body = match panel {
-        WarningsPanel::Unavailable => note(
+        WarningsPanel::Unavailable(missing) => note(
             "dashboard-warnings-unavailable",
-            WARNINGS_UNAVAILABLE.to_owned(),
+            missing.activity_note("Warning events"),
             theme.muted_foreground,
         )
         .into_any_element(),
-        WarningsPanel::Rows { rows, .. } if rows.is_empty() => note(
-            "dashboard-warnings-empty",
-            NO_WARNINGS.to_owned(),
-            theme.muted_foreground,
-        )
-        .into_any_element(),
-        WarningsPanel::Rows { rows, total } => v_flex()
+        WarningsPanel::Rows {
+            rows,
+            total,
+            notice,
+        } => v_flex()
             .w_full()
             .min_w_0()
+            .when_some(notice.clone(), |el, text| {
+                el.child(note("dashboard-warnings-notice", text, theme.warning))
+            })
+            .when(rows.is_empty() && notice.is_none(), |el| {
+                el.child(note(
+                    "dashboard-warnings-empty",
+                    NO_WARNINGS.to_owned(),
+                    theme.muted_foreground,
+                ))
+            })
             .children(rows.iter().map(|row| warning_row(row, links, theme)))
             .when(*total > MAX_WARNING_ROWS, |el| {
                 el.child(note(

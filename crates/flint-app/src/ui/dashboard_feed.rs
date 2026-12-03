@@ -31,7 +31,10 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::clusters::ClustersModel;
 use super::super::list::{CountedObjects, ObjectFilter};
 use super::super::registry::{self, OpenObject};
-use super::{DashboardEvent, DashboardInput, DashboardModel, DashboardView, WarningRow, metrics};
+use super::{
+    DashboardEvent, DashboardInput, DashboardModel, DashboardView, Missing, WarningRow,
+    failure_label, metrics,
+};
 
 /// How often an open dashboard reads again with no change from the feed.
 const AGE_OUT_INTERVAL: Duration = Duration::from_secs(15);
@@ -552,6 +555,8 @@ pub(super) fn read(
             snapshot: &snapshot,
             trends: &trends,
             thresholds,
+            events_missing: Missing::Loading,
+            claims_missing: Missing::Loading,
             warning_events: None,
             pending_claims: None,
             node_usage: &UsageRead::Waiting,
@@ -567,6 +572,8 @@ pub(super) fn read(
         snapshot: &telemetry.snapshot,
         trends: &no_trends,
         thresholds,
+        events_missing: side_missing(&reads.warning_events),
+        claims_missing: side_missing(&reads.pending_claims),
         warning_events: reads.warning_events.current(),
         pending_claims: reads.pending_claims.current(),
         node_usage: &reads.node_usage,
@@ -576,6 +583,15 @@ pub(super) fn read(
     let mut model = DashboardModel::build(&input);
     model.metrics = telemetry.with_trends(|trends| metrics(&DashboardInput { trends, ..input }));
     (model, problem_lists(telemetry, now))
+}
+
+/// Only consulted when the side read has no current list.
+fn side_missing<T>(read: &SideRead<T>) -> Missing {
+    match read {
+        SideRead::Waiting | SideRead::Current(_) => Missing::Loading,
+        SideRead::TooLarge => Missing::Because("too many objects".to_owned()),
+        SideRead::Failed(failure) => Missing::Because(failure_label(failure)),
+    }
 }
 
 fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {

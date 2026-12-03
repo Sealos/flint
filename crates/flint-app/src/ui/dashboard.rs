@@ -23,7 +23,7 @@ use flint_core::telemetry::{
     Availability, CheckFailure, FailureCause, KindCheck, MetricsCheck, TelemetrySnapshot,
     UsageRead, WatchedKind,
 };
-use flint_core::thresholds::{ThresholdLevel, Thresholds};
+use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -81,8 +81,6 @@ const MAX_MESSAGE_CHARS: usize = 300;
 const CURRENT_VALUE_STEPS: usize = 2;
 /// What a tile shows in place of a number it does not have.
 pub const NO_VALUE: &str = "—";
-/// What a tile says when its count could not be read.
-pub const CANNOT_BE_CHECKED: &str = "Cannot be checked";
 /// The metrics-server release the install command applies. Pinned, so the command a user copies
 /// installs the same manifest later as it does now. Matches `scripts/cluster-fixtures.sh`, the
 /// release the cluster tests run against.
@@ -131,8 +129,6 @@ pub const INSTALL_HINT: &str = "CPU and memory need metrics-server, which this c
                                 have. To install it:";
 /// What the Warning events list says when there are none.
 pub const NO_WARNINGS: &str = "No Warning events or rollouts in the last hour.";
-/// What the Warning events list says when events could not be read.
-pub const WARNINGS_UNAVAILABLE: &str = "Warning events cannot be checked.";
 /// What the metrics section says before the first poll has finished.
 pub const METRICS_WAITING: &str = "Waiting for the first metrics sample.";
 
@@ -253,15 +249,42 @@ pub enum DashboardEvent {
     CannotOpen(String),
 }
 
+/// Why a dashboard read has no current value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Missing {
+    Loading,
+    Because(String),
+}
+
+impl Missing {
+    fn activity_note(&self, subject: &str) -> String {
+        match self {
+            Self::Loading => format!("Checking {subject}…"),
+            Self::Because(why) => format!("{subject} cannot be checked: {why}"),
+        }
+    }
+
+    fn tile_note(&self) -> String {
+        match self {
+            Self::Loading => "Checking…".to_owned(),
+            Self::Because(why) => format!("Cannot be checked: {why}"),
+        }
+    }
+}
+
 /// What the dashboard is built from. Events and claims are read apart from the telemetry feed, so
 /// the caller passes `None` for a list whose own read failed or is stale.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DashboardInput<'a> {
     pub snapshot: &'a TelemetrySnapshot,
     pub trends: &'a TrendStore,
     pub thresholds: &'a Thresholds,
     pub warning_events: Option<&'a [KubeEvent]>,
     pub pending_claims: Option<&'a [PersistentVolumeClaim]>,
+    /// Why there is no Warning events list. Only used when that list is missing.
+    pub events_missing: Missing,
+    /// Why there is no claims list. Only used when that list is missing.
+    pub claims_missing: Missing,
     /// Each node's live usage, as last polled.
     pub node_usage: &'a UsageRead<String>,
     /// The API server of this cluster, which a row's click must still be talking to.
@@ -299,6 +322,8 @@ pub struct ProblemTile {
     pub label: &'static str,
     /// `None` when it could not be read.
     pub count: Option<u32>,
+    /// What to show while the count is missing.
+    pub missing: Missing,
     pub level: ThresholdLevel,
 }
 
@@ -324,7 +349,10 @@ impl ProblemTile {
     pub fn description(&self) -> String {
         match self.count {
             Some(count) => format!("{}: {count}", self.label),
-            None => format!("{}: {}", self.label, CANNOT_BE_CHECKED.to_lowercase()),
+            None => match &self.missing {
+                Missing::Loading => format!("{}: checking…", self.label),
+                Missing::Because(why) => format!("{}: cannot be checked: {why}", self.label),
+            },
         }
     }
 }
@@ -350,6 +378,8 @@ pub struct MetricTile {
     pub label: &'static str,
     /// `None` when there is no current sample.
     pub value: Option<String>,
+    /// The current sample against this cluster's allocatable and threshold.
+    pub level: ThresholdLevel,
     pub shape: Arc<SparklineShape>,
 }
 
@@ -361,18 +391,25 @@ impl MetricTile {
 
     /// The tile in one line, for accessibility and tests.
     pub fn description(&self) -> String {
-        format!("{}: {}", self.label, self.shown_value())
+        let warning = if self.level == ThresholdLevel::Warning {
+            " (over its threshold)"
+        } else {
+            ""
+        };
+        format!("{}: {}{warning}", self.label, self.shown_value())
     }
 }
 
 /// The recent activity section: Warning events and Deployment rollouts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WarningsPanel {
-    Unavailable,
+    Unavailable(Missing),
     /// Newest first, at most [`MAX_WARNING_ROWS`], out of `total`.
     Rows {
         rows: Vec<WarningRow>,
         total: usize,
+        /// Why the other activity source has no rows.
+        notice: Option<String>,
     },
 }
 
@@ -519,11 +556,18 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
 
 /// Why a kind is not current, or `None` if it is.
 fn check_label(check: &KindCheck) -> Option<String> {
+    match kind_missing(check)? {
+        Missing::Loading => Some("still loading".to_owned()),
+        Missing::Because(why) => Some(why),
+    }
+}
+
+fn kind_missing(check: &KindCheck) -> Option<Missing> {
     match check {
         KindCheck::Current => None,
-        KindCheck::Starting => Some("still loading".to_owned()),
-        KindCheck::TooLarge => Some("too many objects".to_owned()),
-        KindCheck::Failed(failure) => Some(failure_label(failure)),
+        KindCheck::Starting => Some(Missing::Loading),
+        KindCheck::TooLarge => Some(Missing::Because("too many objects".to_owned())),
+        KindCheck::Failed(failure) => Some(Missing::Because(failure_label(failure))),
     }
 }
 
@@ -552,7 +596,8 @@ const fn category_label(category: ProblemCategory) -> &'static str {
 }
 
 fn tile(category: ProblemCategory, input: &DashboardInput<'_>) -> ProblemTile {
-    let count = tile_count(category, input);
+    let result = tile_count(category, input);
+    let count = result.as_ref().ok().copied();
     let level = match (category.threshold(), count) {
         (Some(metric), _) => input.thresholds.evaluate(metric, count.map(u64::from)),
         (None, None) => ThresholdLevel::Unknown,
@@ -563,26 +608,74 @@ fn tile(category: ProblemCategory, input: &DashboardInput<'_>) -> ProblemTile {
         category,
         label: category_label(category),
         count,
+        missing: result.err().unwrap_or(Missing::Loading),
         level,
     }
 }
 
 /// The count of `category`. The telemetry feed does not watch events or claims, so those depend
 /// only on the caller's own reads. Every other count needs a readable feed.
-fn tile_count(category: ProblemCategory, input: &DashboardInput<'_>) -> Option<u32> {
+fn tile_count(category: ProblemCategory, input: &DashboardInput<'_>) -> Result<u32, Missing> {
     let snapshot = input.snapshot;
     match category {
         ProblemCategory::WarningEvents => input
             .warning_events
-            .map(|events| count_recent_warnings(events, input.now)),
-        ProblemCategory::PendingClaims => input.pending_claims.map(count_pending_claims),
-        _ => matches!(
-            snapshot.availability,
-            Availability::Checked | Availability::Partial
-        )
-        .then(|| snapshot.counts.get(category))
-        .flatten(),
+            .map(|events| count_recent_warnings(events, input.now))
+            .ok_or_else(|| input.events_missing.clone()),
+        ProblemCategory::PendingClaims => input
+            .pending_claims
+            .map(count_pending_claims)
+            .ok_or_else(|| input.claims_missing.clone()),
+        _ => {
+            readable(&snapshot.availability)?;
+            snapshot
+                .counts
+                .get(category)
+                .ok_or_else(|| missing_count(snapshot, category))
+        }
     }
+}
+
+fn readable(availability: &Availability) -> Result<(), Missing> {
+    match availability {
+        Availability::Checked | Availability::Partial => Ok(()),
+        Availability::Starting => Err(Missing::Loading),
+        Availability::CannotBeChecked(failure) => Err(Missing::Because(
+            failure
+                .as_ref()
+                .map_or_else(|| "cluster unavailable".to_owned(), failure_label),
+        )),
+    }
+}
+
+/// Which input kept this category from being counted on a readable snapshot.
+fn missing_count(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Missing {
+    use WatchedKind::*;
+    let kinds: &[WatchedKind] = match category {
+        ProblemCategory::FailingPods => &[Pods],
+        ProblemCategory::NotReadyNodes => &[Nodes],
+        ProblemCategory::FailedJobs => &[Jobs],
+        ProblemCategory::ShortWorkloads => &[Deployments, StatefulSets, DaemonSets],
+        ProblemCategory::Hpas => &[HorizontalPodAutoscalers],
+        ProblemCategory::Keda => &[ScaledObjects, HorizontalPodAutoscalers],
+        ProblemCategory::Karpenter => &[NodePools, NodeClaims],
+        ProblemCategory::ExternalSecrets => &[
+            ExternalSecrets,
+            ClusterExternalSecrets,
+            SecretStores,
+            ClusterSecretStores,
+        ],
+        ProblemCategory::WarningEvents | ProblemCategory::PendingClaims => &[],
+    };
+    for &kind in kinds {
+        let check = snapshot.kind(kind);
+        if !check.known(kind)
+            && let Some(missing) = kind_missing(check)
+        {
+            return missing;
+        }
+    }
+    Missing::Because("some objects could not be verified".to_owned())
 }
 
 /// The cluster total of the newest poll that produced a sample, or `None` if that poll could not
@@ -598,6 +691,12 @@ fn latest_poll_total(input: &DashboardInput<'_>, resource: TrendResource) -> Opt
         )?
         .last()
         .flatten()
+}
+
+/// The whole percent of allocatable used by the same sample the tile displays.
+fn used_percent(used: u64, whole: Option<u64>) -> Option<u64> {
+    let percent = (u128::from(used) * 100).checked_div(u128::from(whole?))?;
+    Some(u64::try_from(percent).unwrap_or(u64::MAX))
 }
 
 fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
@@ -616,84 +715,142 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
             Some(format!("CPU and memory cannot be checked: {detail}"))
         }
     };
+    let allocatable = input
+        .snapshot
+        .capacity
+        .as_ref()
+        .map(|capacity| capacity.allocatable())
+        .unwrap_or_default();
+    let cpu = metric_tile(
+        input,
+        "CPU",
+        TrendResource::Cpu,
+        ThresholdMetric::CpuPercent,
+        allocatable.cpu.map(|cpu| cpu.nanos()),
+        format_cpu,
+    );
+    let memory = metric_tile(
+        input,
+        "Memory",
+        TrendResource::Memory,
+        ThresholdMetric::MemoryPercent,
+        allocatable.memory.map(|memory| memory.bytes()),
+        format_memory,
+    );
+    let notice = notice.or_else(|| usage_notice(&input.snapshot.metrics, &cpu, &memory));
+    MetricsPanel::Tiles {
+        cpu,
+        memory,
+        notice,
+    }
+}
+
+/// Why a current usage comparison is missing after a successful poll.
+fn usage_notice(check: &MetricsCheck, cpu: &MetricTile, memory: &MetricTile) -> Option<String> {
+    if cpu.value.is_none() || memory.value.is_none() {
+        return Some(
+            match check {
+                MetricsCheck::Current { nodes: 0 } => "No node metrics were returned.",
+                _ => "Waiting for fresh metrics from all nodes.",
+            }
+            .to_owned(),
+        );
+    }
+    let missing = match (cpu.level, memory.level) {
+        (ThresholdLevel::Unknown, ThresholdLevel::Unknown) => "CPU and memory",
+        (ThresholdLevel::Unknown, _) => "CPU",
+        (_, ThresholdLevel::Unknown) => "memory",
+        _ => return None,
+    };
+    Some(format!(
+        "Thresholds need a nonzero allocatable amount for {missing}."
+    ))
+}
+
+fn metric_tile(
+    input: &DashboardInput<'_>,
+    label: &'static str,
+    resource: TrendResource,
+    metric: ThresholdMetric,
+    whole: Option<u64>,
+    format: fn(u64) -> String,
+) -> MetricTile {
     // An empty answer records nothing in the trend, so only the poll's own node count shows it.
     let current = matches!(input.snapshot.metrics, MetricsCheck::Current { nodes } if nodes > 0);
-    let tile = |label, resource, format: fn(u64) -> String| {
-        let samples: Vec<Option<u64>> = input
-            .trends
-            .series(
-                &input.snapshot.cluster,
-                TrendScope::Total,
-                resource,
-                input.now,
-            )
-            .map(Iterator::collect)
-            .unwrap_or_default();
-        let times: Vec<Option<Timestamp>> = input
-            .trends
-            .sample_times(&input.snapshot.cluster, input.now)
-            .map(Iterator::collect)
-            .unwrap_or_default();
-        let recent = samples
-            .iter()
-            .rev()
-            .take(CURRENT_VALUE_STEPS)
-            .any(Option::is_some);
-        let value = (current && recent)
-            .then(|| latest_poll_total(input, resource))
-            .flatten()
-            .map(format);
-        MetricTile {
-            label,
-            value,
-            shape: Arc::new(SparklineShape::new(
-                samples,
-                times,
-                input.now,
-                POLL_INTERVAL,
-                format,
-            )),
-        }
-    };
-    MetricsPanel::Tiles {
-        cpu: tile("CPU", TrendResource::Cpu, format_cpu),
-        memory: tile("Memory", TrendResource::Memory, format_memory),
-        notice,
+    let samples: Vec<Option<u64>> = input
+        .trends
+        .series(
+            &input.snapshot.cluster,
+            TrendScope::Total,
+            resource,
+            input.now,
+        )
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let times: Vec<Option<Timestamp>> = input
+        .trends
+        .sample_times(&input.snapshot.cluster, input.now)
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let recent = samples
+        .iter()
+        .rev()
+        .take(CURRENT_VALUE_STEPS)
+        .any(Option::is_some);
+    let value = (current && recent)
+        .then(|| latest_poll_total(input, resource))
+        .flatten();
+    MetricTile {
+        label,
+        value: value.map(format),
+        level: input
+            .thresholds
+            .evaluate(metric, value.and_then(|used| used_percent(used, whole))),
+        shape: Arc::new(SparklineShape::new(
+            samples,
+            times,
+            input.now,
+            POLL_INTERVAL,
+            format,
+        )),
     }
 }
 
 use super::list_usage::{cpu_amount as format_cpu, memory_amount as format_memory};
 
 fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
-    let Some(events) = input.warning_events else {
-        return WarningsPanel::Unavailable;
+    let snapshot = input.snapshot;
+    let rollouts = readable(&snapshot.availability).and_then(|()| {
+        match kind_missing(snapshot.kind(WatchedKind::Deployments)) {
+            Some(missing) => Err(missing),
+            None => Ok(snapshot.rollouts.as_ref()),
+        }
+    });
+    let notice = match (input.warning_events, &rollouts) {
+        (None, Err(_)) => return WarningsPanel::Unavailable(input.events_missing.clone()),
+        (None, Ok(_)) => Some(input.events_missing.activity_note("Warning events")),
+        (Some(_), Err(missing)) => Some(missing.activity_note("Deployment rollouts")),
+        (Some(_), Ok(_)) => None,
     };
-    let recent: Vec<(Timestamp, &KubeEvent)> = events
+    let recent = input
+        .warning_events
+        .unwrap_or_default()
         .iter()
         .filter(|event| event.type_.as_deref() == Some("Warning"))
         .filter_map(|event| Some((last_seen(event)?, event)))
         .filter(|(seen, _)| input.now.duration_since(*seen) < WARNING_EVENT_WINDOW)
-        .collect();
-    let rollouts: Vec<(Timestamp, &Rollout)> = input
-        .snapshot
-        .rollouts
+        .map(|(seen, event)| Entry::Event(seen, event));
+    let rollouts = rollouts
+        .unwrap_or_default()
         .iter()
         .map(|rollout| (rollout.at.unwrap_or(input.now), rollout))
         .filter(|(at, rollout)| {
             rollout.state != RolloutState::Complete
                 || input.now.duration_since(*at) < COMPLETE_WINDOW
         })
-        .collect();
-    let total = recent.len() + rollouts.len();
-    let mut entries: Vec<Entry<'_>> = recent
-        .into_iter()
-        .map(|(seen, event)| Entry::Event(seen, event))
-        .chain(
-            rollouts
-                .into_iter()
-                .map(|(at, rollout)| Entry::Rollout(at, rollout)),
-        )
-        .collect();
+        .map(|(at, rollout)| Entry::Rollout(at, rollout));
+    let mut entries: Vec<_> = recent.chain(rollouts).collect();
+    let total = entries.len();
     // Newest first; entries at the same time keep a stable order by what they name.
     entries.sort_by_cached_key(Entry::order);
     let mut keys = HashSet::new();
@@ -711,7 +868,11 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
             }
         })
         .collect();
-    WarningsPanel::Rows { rows, total }
+    WarningsPanel::Rows {
+        rows,
+        total,
+        notice,
+    }
 }
 
 /// The sort key of an [`Entry`]: newest first, then by namespace, name and reason or state.
@@ -1083,6 +1244,7 @@ impl Render for DashboardView {
         self.frame_drawn();
         let links = self.drawn_links(cx);
         let theme = cx.theme();
+        let starting = self.model.status == DashboardStatus::Starting;
         v_flex()
             .id("dashboard")
             .key_context("Dashboard")
@@ -1105,9 +1267,18 @@ impl Render for DashboardView {
                 self.focus.clone(),
                 theme,
             ))
-            .child(tiles::problems_section(&self.model.problems, &links, theme))
+            .child(tiles::problems_section(
+                &self.model.problems,
+                &links,
+                starting,
+                theme,
+            ))
             .child(tiles::warnings_section(&self.model.warnings, &links, theme))
-            .child(tiles::capacity_section(&self.model.capacity, theme))
+            .child(tiles::capacity_section(
+                &self.model.capacity,
+                starting,
+                theme,
+            ))
             .child(tiles::metrics_section(&self.model.metrics, theme))
             .child(tiles::inventory_section(
                 &self.model.inventory,

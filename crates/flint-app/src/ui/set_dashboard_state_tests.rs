@@ -6,7 +6,7 @@ use flint_core::thresholds::ThresholdLevel;
 
 use super::super::feed::FeedId;
 use super::super::set::{CardState, SetCard, assemble};
-use super::super::{ProblemTile, category_label};
+use super::super::{Missing, ProblemTile, category_label};
 
 fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
     let counting = state.counts();
@@ -29,6 +29,7 @@ fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
                 category,
                 label: category_label(category),
                 count: count(category),
+                missing: Missing::Loading,
                 level: ThresholdLevel::Healthy,
             })
             .collect(),
