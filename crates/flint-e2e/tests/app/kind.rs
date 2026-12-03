@@ -182,7 +182,10 @@ fn up_70_74_port_forward_panel_on_kind() -> Result<()> {
     drop(taken);
 
     // Stopping releases every forward's port.
+    // Stopping all asks first, naming both forwards.
     app.dispatch("port_forward::StopAllPortForwards", Value::Null)?;
+    app.wait_for("/dialog/title", Exists(true))?;
+    app.dispatch("ui::Confirm", Value::Null)?;
     row_where(&app, 0, |r| r.contains("Stopped"))?;
     row_where(&app, 1, |r| r.contains("Stopped"))?;
     for port in [service_port, chosen] {
