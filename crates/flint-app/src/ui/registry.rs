@@ -2349,7 +2349,6 @@ const SETTINGS_SECTION: &[Arg] = &[arg(
 const THRESHOLD_METRICS: &[&str] = &[
     "cpu_percent",
     "memory_percent",
-    "restarts_last_hour",
     "warning_events_last_hour",
     "pending_pod_seconds",
 ];
@@ -2362,7 +2361,7 @@ const EDIT_THRESHOLD: &[Arg] = &[
     },
     arg(
         "metric",
-        "cpu_percent, memory_percent, restarts_last_hour, warning_events_last_hour or \
+        "cpu_percent, memory_percent, warning_events_last_hour or \
          pending_pod_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
@@ -2382,7 +2381,7 @@ const TYPE_THRESHOLD: &[Arg] = &[
     },
     arg(
         "metric",
-        "cpu_percent, memory_percent, restarts_last_hour, warning_events_last_hour or \
+        "cpu_percent, memory_percent, warning_events_last_hour or \
          pending_pod_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
