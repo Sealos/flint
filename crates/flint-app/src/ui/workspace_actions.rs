@@ -37,7 +37,6 @@ use super::super::list::ResourceList;
 use super::super::log_view::{LogRequest, LogView};
 use super::super::nav::NavPanel;
 use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent};
-use super::super::port_forward_view;
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
@@ -86,6 +85,7 @@ use super::super::registry::{
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
+use super::forwards::{STOP_WATCHING_QUESTION, SWITCH_QUESTION};
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
 /// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
@@ -138,16 +138,27 @@ impl Workspace {
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
-        .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
-            ws.keep_watching_for_session(&a.cluster, true, cx);
+        .bind::<KeepWatchingForSession>(|ws, a, window, cx| {
+            ws.keep_watching_for_session(&a.cluster, true, window, cx);
         })
-        .bind::<StopWatchingForSession>(|ws, a, _, cx| {
-            ws.keep_watching_for_session(&a.cluster, false, cx);
+        .bind::<StopWatchingForSession>(|ws, a, window, cx| {
+            ws.keep_watching_for_session(&a.cluster, false, window, cx);
         })
-        .bind::<UseSavedKeepWatching>(|ws, a, _, cx| {
+        .bind::<UseSavedKeepWatching>(|ws, a, window, cx| {
             let cluster = a.cluster.clone();
-            ws.model.update(cx, |m, _| {
-                m.set_session_keep_watching(cluster, SessionKeepWatching::UseSaved);
+            // Back to a saved choice that is off stops watching it.
+            let ends = ws
+                .model
+                .read(cx)
+                .keep_watching(&cluster)
+                .is_some_and(|view| {
+                    view.status != KeepWatching::Off && view.session == Some(true) && !view.saved
+                });
+            ws.ask_stop_watching(&a.cluster, ends, window, cx, move |ws, _, cx| {
+                let cluster = cluster.clone();
+                ws.model.update(cx, |m, _| {
+                    m.set_session_keep_watching(cluster, SessionKeepWatching::UseSaved);
+                });
             });
         })
         .bind::<DisconnectCluster>(Self::ask_disconnect)
@@ -1489,53 +1500,19 @@ impl Workspace {
                 {
                     return;
                 }
-                if let Some(groups) = self.forwards_ended_by_switch(&action.cluster, cx) {
-                    if confirm::any_open(window, cx) {
-                        return;
-                    }
-                    let dialog = port_forward_view::ending_dialog(
-                        "Switch cluster?",
-                        "Switching",
-                        "Switch",
-                        "switch-cluster-description",
-                        &groups,
-                    );
-                    let view = cx.weak_entity();
-                    confirm::open(window, cx, dialog, move |window, cx| {
-                        let picked = after_questions.clone();
-                        let _ = view.update(cx, |ws, cx| ws.pick_cluster(&picked, window, cx));
-                    });
-                    return;
-                }
-                self.pick_cluster(&after_questions, window, cx);
+                // Last: confirming it goes straight to the pick. A first pick, and a pick of the
+                // selected cluster that leaves the set, end forwards too.
+                let mv = self.switch_move(&action.cluster, leaves_set);
+                self.asks_before_ending_forwards(
+                    mv,
+                    &SWITCH_QUESTION,
+                    window,
+                    cx,
+                    move |ws, window, cx| ws.pick_cluster(&after_questions, window, cx),
+                );
             }
             Err(e) => tracing::warn!("{e}"),
         }
-    }
-
-    /// The running forwards that switching to `target` would stop: those of clusters not kept
-    /// watching. `None` if none.
-    fn forwards_ended_by_switch(
-        &self,
-        target: &str,
-        cx: &App,
-    ) -> Option<Vec<(String, Vec<String>)>> {
-        self.cluster.as_deref().filter(|active| *active != target)?;
-        // The core ends every forward whose cluster is not being watched when the active cluster
-        // changes, also those on other members of an open set.
-        let model = self.model.read(cx);
-        let groups: Vec<_> = self
-            .dock
-            .read(cx)
-            .forward_groups(None, cx)
-            .into_iter()
-            .filter(|(cluster, _)| {
-                model
-                    .keep_watching(cluster)
-                    .is_none_or(|view| view.status != KeepWatching::Watching)
-            })
-            .collect();
-        (!groups.is_empty()).then_some(groups)
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.
@@ -1580,7 +1557,7 @@ impl Workspace {
     fn toggle_keep_watching(
         &mut self,
         action: &ToggleKeepWatching,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let cluster = action.cluster.clone();
@@ -1588,8 +1565,14 @@ impl Workspace {
             return;
         };
         if !keep_watching::saves_on(&view) {
-            self.model
-                .update(cx, |m, _| m.set_keep_watching(cluster, None));
+            // A choice for the session to keep it watched outlives the saved one, and so do its
+            // forwards.
+            let ends = view.status != KeepWatching::Off && view.session != Some(true);
+            self.ask_stop_watching(&action.cluster, ends, window, cx, move |ws, _, cx| {
+                let cluster = cluster.clone();
+                ws.model
+                    .update(cx, |m, _| m.set_keep_watching(cluster, None));
+            });
         } else if let Some(definition) = view.definition {
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
@@ -1599,11 +1582,19 @@ impl Workspace {
     /// Turns keeping `cluster` watched on (`on`) or off for this session only, without saving,
     /// for the definition and route its view shows: the core refuses it if either changed since.
     /// Turning it on lets no sign-in command run: that takes its background sign-in toggle.
-    fn keep_watching_for_session(&mut self, cluster: &str, on: bool, cx: &mut Context<Self>) {
+    /// Turning it off asks first when that ends port forwards.
+    fn keep_watching_for_session(
+        &mut self,
+        cluster: &str,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(view) = self.model.read(cx).keep_watching(cluster) else {
             return;
         };
         let route = view.grant_route.clone();
+        let ends = !on && view.status != KeepWatching::Off;
         let choice = if on {
             let (Some(definition), Some(route)) = (view.definition, route) else {
                 return;
@@ -1613,8 +1604,30 @@ impl Workspace {
             SessionKeepWatching::Off { route }
         };
         let cluster = cluster.to_owned();
-        self.model
-            .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
+        let named = cluster.clone();
+        self.ask_stop_watching(&named, ends, window, cx, move |ws, _, cx| {
+            let (cluster, choice) = (cluster.clone(), choice.clone());
+            ws.model
+                .update(cx, |m, _| m.set_session_keep_watching(cluster, choice));
+        });
+    }
+
+    /// Runs `then`, which stops keeping `cluster` watched, asking first when `ends` and that
+    /// ends its port forwards. Enter cancels.
+    fn ask_stop_watching(
+        &mut self,
+        cluster: &str,
+        ends: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !ends {
+            then(self, window, cx);
+            return;
+        }
+        let mv = self.stop_watching_move(cluster);
+        self.asks_before_ending_forwards(mv, &STOP_WATCHING_QUESTION, window, cx, then);
     }
 
     /// Runs `apply` on the Helm releases tab shown.

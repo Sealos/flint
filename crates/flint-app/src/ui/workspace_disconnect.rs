@@ -134,9 +134,13 @@ impl Workspace {
         let cluster = action.cluster.clone();
         let live = self.dock.read(cx).live_sessions_on(&cluster, cx);
         let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
-        // A watched cluster's forwards end too: only its background watch stays.
-        let groups = self.dock.read(cx).forward_groups(Some(&cluster), cx);
+        // A watched cluster's forwards end too: only its background watch stays. Disconnecting
+        // the selected cluster also ends those of every other cluster not kept watching, an
+        // open set's other members' among them.
+        let mv = self.disconnect_move(&cluster);
+        let groups = self.forwards_ended(&mv, cx);
         if live.shells == 0 && groups.is_empty() {
+            self.expect_forward_ends(&mv, cx);
             self.disconnect(&cluster, cx);
             return;
         }
@@ -149,7 +153,10 @@ impl Workspace {
             watched,
         );
         confirm::open(window, cx, dialog, move |_, cx| {
-            let _ = view.update(cx, |ws, cx| ws.disconnect(&cluster, cx));
+            let _ = view.update(cx, |ws, cx| {
+                ws.expect_forward_ends(&mv, cx);
+                ws.disconnect(&cluster, cx);
+            });
         });
     }
 

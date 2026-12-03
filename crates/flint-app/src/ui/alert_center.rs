@@ -19,7 +19,9 @@
 
 // module-tests: alert_center_tests.rs
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1210,7 +1212,39 @@ impl AlertCenter {
         }
         if let Some((recent, context)) = self.checked_cluster(tag, cx) {
             let goal = AlertGoal::of(&recent.event);
-            self.activate(&recent.origin, context, AfterActivation::Show(goal), cx);
+            self.activate_asking(recent, context, AfterActivation::Show(goal), cx);
+        }
+    }
+
+    /// [`Self::activate`], asking first in the window when that would end port forwards (#1086).
+    /// Cancel leaves everything as it was. Confirming activates then, under the same pinned
+    /// checks as an unasked click.
+    fn activate_asking(
+        &mut self,
+        recent: RecentAlert,
+        context: String,
+        after: AfterActivation,
+        cx: &mut Context<Self>,
+    ) {
+        let center = cx.weak_entity();
+        // Taken once: by the confirmed question, or here when nothing asks.
+        let pending = Rc::new(RefCell::new(Some(after)));
+        let (taken, asked_for, origin) = (pending.clone(), context.clone(), recent.origin.clone());
+        let asked = super::workspace::forwards::asks_before_alert_switch(&context, cx, move |cx| {
+            let Some(after) = taken.borrow_mut().take() else {
+                return;
+            };
+            let context = asked_for.clone();
+            let _ = center.update(cx, |center, cx| {
+                center.activate(&origin, context, after, cx)
+            });
+        });
+        if asked {
+            return;
+        }
+        let after = pending.borrow_mut().take();
+        if let Some(after) = after {
+            self.activate(&recent.origin, context, after, cx);
         }
     }
 
@@ -1282,6 +1316,34 @@ impl AlertCenter {
     /// The workspace showed the overview, or moved to another cluster first.
     pub fn clear_overview(&mut self) {
         self.overview = None;
+    }
+
+    /// Records a summary alert raised by `context` as listed now, and returns its tag.
+    #[cfg(test)]
+    pub(in crate::ui) fn summary_alert_for_test(&mut self, context: &str, cx: &App) -> String {
+        let summary = self
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == context)
+            .expect("the cluster is listed")
+            .clone();
+        let event = AlertEvent::Summary(flint_core::alerts::AlertSummary {
+            cluster: Arc::from(context),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: None,
+        });
+        let input = TrackerInput {
+            cluster: Arc::from(context),
+            origin: AlertOrigin::of(&summary),
+            label: context.to_owned(),
+            reading: Reading::Muted,
+            watching: false,
+        };
+        self.tracker.record(event, &input).tag
     }
 
     #[cfg(test)]
@@ -1435,7 +1497,7 @@ impl AlertCenter {
         match self.investigation(&recent, cx) {
             Ok(_) => {
                 let after = AfterActivation::CopyPrompt(Box::new(recent.clone()));
-                self.activate(&recent.origin, context, after, cx);
+                self.activate_asking(recent, context, after, cx);
             }
             Err(why) => self.refuse(why, cx),
         }

@@ -199,7 +199,7 @@ fn close_window_after(window: &mut Window, cx: &mut App) {
     });
 }
 
-fn workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+pub(in crate::ui) fn workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
     window
         .root::<Root>()
         .flatten()

@@ -78,13 +78,14 @@ pub fn state_text(snapshot: &ForwardSnapshot) -> String {
     }
 }
 
-/// The running forwards that would end, by cluster, as a sentence part: "on prod: default/web
-/// (127.0.0.1:8080 → 80); on dev: …". Empty without any.
+/// The running forwards that would end, by cluster, as a sentence part: `on "prod":
+/// default/web (127.0.0.1:8080 → 80); on "dev": …`. Each context is quoted and escaped, so no
+/// name can be written to read as another cluster or forward. Empty without any.
 pub fn describe_forwards(groups: &[(String, Vec<String>)]) -> String {
     groups
         .iter()
         .filter(|(_, lines)| !lines.is_empty())
-        .map(|(cluster, lines)| format!("on {cluster}: {}", lines.join(", ")))
+        .map(|(cluster, lines)| format!("on {cluster:?}: {}", lines.join(", ")))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -158,6 +159,15 @@ fn ports_hint(ports: &[DeclaredPort]) -> String {
     }
 }
 
+/// What ended a forward, as its row says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndedBy {
+    /// Stop All Port Forwards.
+    Panel,
+    /// A move such as `switching to "prod"`, which ends it in the core.
+    Move(String),
+}
+
 struct Row {
     id: u64,
     focus: FocusHandle,
@@ -165,9 +175,9 @@ struct Row {
     declared: Option<DeclaredPort>,
     /// The connection the forward started on, which a restart starts through again.
     binding: Option<FormBinding>,
-    /// Whether this panel stopped it (Stop All): a forward that ended without that was ended by
-    /// its cluster no longer being selected or watched.
-    stopped_here: bool,
+    /// What ended it, or is about to: this panel (Stop All), or a move the workspace asked
+    /// about. `None` for a forward the core ended on its own account.
+    ended_by: Option<EndedBy>,
     shown: ForwardSnapshot,
     _updates: Task<()>,
     _focused: Subscription,
@@ -198,11 +208,14 @@ impl Row {
         is_http_port(declared.name.as_deref(), declared.app_protocol.as_deref())
     }
 
-    /// The state in words, saying why a stopped forward stopped.
+    /// The state in words, saying what stopped a stopped forward.
     fn state_text(&self) -> String {
-        match self.shown.state {
-            ForwardState::Stopped if !self.stopped_here => {
-                "Stopped: its cluster was switched away from, disconnected or no longer kept watching"
+        match (&self.shown.state, &self.ended_by) {
+            (ForwardState::Stopped, Some(EndedBy::Move(doing))) => format!("Stopped by {doing}"),
+            // No move named it: the core's rule, not a guess at which change it was.
+            (ForwardState::Stopped, None) => {
+                "Stopped by Flint: a forward runs only while its cluster is selected, in the open \
+                 set or kept watching"
                     .to_owned()
             }
             _ => state_text(&self.shown),
@@ -448,7 +461,7 @@ impl PortForwardsView {
             forward,
             declared,
             binding,
-            stopped_here: false,
+            ended_by: None,
             shown,
             _updates: task,
             _focused: focused,
@@ -645,11 +658,24 @@ impl PortForwardsView {
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
         for row in &mut self.rows {
             if !row.shown.state.is_finished() {
-                row.stopped_here = true;
+                row.ended_by = Some(EndedBy::Panel);
             }
             row.forward.stop();
         }
         cx.notify();
+    }
+
+    /// Says on each running row that `doing` (`switching to "prod"`) is about to end it, or with
+    /// `None` that the move under way does not: an earlier move's words do not stay on a row it
+    /// did not end.
+    pub fn expect_end(&mut self, doing: Option<&str>) {
+        for row in self
+            .rows
+            .iter_mut()
+            .filter(|r| !r.shown.state.is_finished())
+        {
+            row.ended_by = doing.map(|d| EndedBy::Move(d.to_owned()));
+        }
     }
 
     /// One line per running forward, for the question that precedes ending them: target, local
@@ -1157,11 +1183,24 @@ mod tests {
         let dialog = ending_dialog("Stop?", "Closing this tab", "Stop", "id", &groups);
         assert_eq!(
             dialog.text,
-            "Closing this tab stops 3 running port forwards, on prod: web/svc (127.0.0.1:8080 → 80); \
-             on dev: a/b (127.0.0.1:9 → 1), c/d (127.0.0.1:8 → 2). They do not come back by themselves."
+            "Closing this tab stops 3 running port forwards, on \"prod\": web/svc (127.0.0.1:8080 → 80); \
+             on \"dev\": a/b (127.0.0.1:9 → 1), c/d (127.0.0.1:8 → 2). They do not come back by themselves."
         );
         assert!(dialog.default_cancel);
         assert_eq!(count_forwards(&groups), 3);
+    }
+
+    // A context is quoted and escaped, so its name cannot read as another cluster's forwards.
+    #[test]
+    fn the_question_escapes_context_names() {
+        let groups = vec![(
+            "a\": x/y; on \"b\nc".to_owned(),
+            vec!["web/svc (127.0.0.1:8080 → 80)".to_owned()],
+        )];
+        assert_eq!(
+            super::describe_forwards(&groups),
+            "on \"a\\\": x/y; on \\\"b\\nc\": web/svc (127.0.0.1:8080 → 80)"
+        );
     }
 
     #[test]

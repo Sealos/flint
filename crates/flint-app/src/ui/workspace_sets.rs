@@ -56,6 +56,7 @@ use super::super::validated_field::ValidatedField;
 use super::super::view_state::{ClusterSetsState, OpenSetState, SetGroupState, SetMemberState};
 #[cfg(any(test, feature = "automation"))]
 use super::WRITES_PAUSED;
+use super::forwards::LEAVE_SET_QUESTION;
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -959,6 +960,25 @@ impl Workspace {
         }) {
             return;
         }
+        // Last: confirming it opens the set without asking the questions above again.
+        let mv = self.open_set_move(pins.iter().map(|p| p.context.clone()).collect());
+        self.asks_before_ending_forwards(
+            mv,
+            &LEAVE_SET_QUESTION,
+            window,
+            cx,
+            move |ws, window, cx| ws.start_open_set(pins.clone(), saved.clone(), window, cx),
+        );
+    }
+
+    /// Opening a set, once its questions are answered.
+    fn start_open_set(
+        &mut self,
+        pins: Vec<ClusterPin>,
+        saved: Option<SavedOpening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigated(cx);
         self.sets.error = None;
         let token = self.sets.next_opening;
@@ -1728,6 +1748,15 @@ impl Workspace {
         }) {
             return;
         }
+        // Last: confirming it closes the set without asking the questions above again.
+        let mv = self.leave_set_move();
+        self.asks_before_ending_forwards(mv, &LEAVE_SET_QUESTION, window, cx, |ws, window, cx| {
+            ws.close_set_now(window, cx)
+        });
+    }
+
+    /// Close Set, once its questions are answered.
+    fn close_set_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigated(cx);
         self.close_list(cx);
         let focus = self.focus.clone();

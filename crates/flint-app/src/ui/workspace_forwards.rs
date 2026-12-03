@@ -4,6 +4,7 @@
 
 use flint_core::ClusterId;
 use flint_core::handle::{AdmittedMember, SlotBinding};
+use flint_core::keep_watching::KeepWatching;
 use gpui_kit::*;
 
 use super::super::confirm;
@@ -16,7 +17,260 @@ use super::super::registry::{
 };
 use super::Workspace;
 
+/// A move that may end running port forwards, described as the core decides it
+/// (`sync_forwards` in flint-core): a forward ends when its cluster is disconnected or stops
+/// being kept watching, and one on a cluster not kept watching ends when the selected cluster
+/// changes or the running set it was in leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct ForwardMove {
+    /// What the question and an ended row call it, lowercase: `switching to "prod"`.
+    pub doing: String,
+    /// The cluster selected after it.
+    pub active: Option<String>,
+    /// The running set's members after it, when it changes them: none when it closes the set.
+    pub members: Option<Vec<String>>,
+    /// A cluster whose forwards all end, kept watching or not.
+    pub ends: Option<String>,
+}
+
+/// The question before a [`ForwardMove`] ends forwards: its title, OK button and description id.
+pub(in crate::ui) struct ForwardQuestion {
+    pub title: &'static str,
+    pub ok: &'static str,
+    pub id: &'static str,
+}
+
+/// The question before a switch of cluster.
+pub(in crate::ui) const SWITCH_QUESTION: ForwardQuestion = ForwardQuestion {
+    title: "Switch cluster?",
+    ok: "Switch",
+    id: "switch-cluster-description",
+};
+
+/// The question before no longer keeping a cluster watched.
+pub(in crate::ui) const STOP_WATCHING_QUESTION: ForwardQuestion = ForwardQuestion {
+    title: "Stop watching?",
+    ok: "Stop Watching",
+    id: "stop-watching-description",
+};
+
+/// The question before leaving a cluster set.
+pub(in crate::ui) const LEAVE_SET_QUESTION: ForwardQuestion = ForwardQuestion {
+    title: "Leave the cluster set?",
+    ok: "Leave Set",
+    id: "leave-set-forwards-description",
+};
+
+/// `doing` with a capital first letter, to start the question's sentence.
+fn capitalized(doing: &str) -> String {
+    let mut chars = doing.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// Before an alert click selects `context` (#1086): asks in the window whose port forwards that
+/// would end, naming them, and runs `then` once confirmed. Enter cancels. Returns whether it
+/// asked; when it did not, nothing ends and the caller goes ahead itself.
+pub(in crate::ui) fn asks_before_alert_switch(
+    context: &str,
+    cx: &mut App,
+    then: impl Fn(&mut App) + 'static,
+) -> bool {
+    // One main window at most ([`super::super::background::show_window`]).
+    let Some(handle) = cx.windows().first().copied() else {
+        return false;
+    };
+    let context = context.to_owned();
+    handle
+        .update(cx, |_, window, cx| {
+            let Some(workspace) = super::super::closing::workspace(window, cx) else {
+                return false;
+            };
+            workspace.update(cx, |ws, cx| {
+                // Opening the alert then leaves an open set, as a problem's click does, so the
+                // question is asked here once ([`Workspace::open_alert_object`] asks no other).
+                let mv = ws.switch_move(&context, ws.sets.is_open());
+                let groups = ws.forwards_ended(&mv, cx);
+                if groups.is_empty() {
+                    ws.expect_forward_ends(&mv, cx);
+                    return false;
+                }
+                let then = std::rc::Rc::new(then);
+                ws.ask_ending_forwards(
+                    mv,
+                    groups,
+                    &SWITCH_QUESTION,
+                    window,
+                    cx,
+                    move |_, _, cx| {
+                        // Outside the workspace's update: the activation reads other entities.
+                        let then = then.clone();
+                        cx.defer(move |cx| then(cx));
+                    },
+                );
+                true
+            })
+        })
+        .unwrap_or(false)
+}
+
 impl Workspace {
+    /// Selecting `target`, leaving the open set too if `leaves_set`.
+    pub(in crate::ui) fn switch_move(&self, target: &str, leaves_set: bool) -> ForwardMove {
+        ForwardMove {
+            doing: format!("switching to {target:?}"),
+            active: Some(target.to_owned()),
+            members: leaves_set.then(Vec::new),
+            ends: None,
+        }
+    }
+
+    /// Leaving the open set for the selected cluster's own view.
+    pub(in crate::ui) fn leave_set_move(&self) -> ForwardMove {
+        ForwardMove {
+            doing: "leaving the cluster set".to_owned(),
+            active: self.cluster.clone(),
+            members: Some(Vec::new()),
+            ends: None,
+        }
+    }
+
+    /// Opening a set of `contexts` in place of the one open, if any.
+    pub(in crate::ui) fn open_set_move(&self, contexts: Vec<String>) -> ForwardMove {
+        ForwardMove {
+            doing: "opening another cluster set".to_owned(),
+            active: self.cluster.clone(),
+            members: Some(contexts),
+            ends: None,
+        }
+    }
+
+    /// Disconnecting `cluster`, which also deselects it when selected.
+    pub(in crate::ui) fn disconnect_move(&self, cluster: &str) -> ForwardMove {
+        ForwardMove {
+            doing: format!("disconnecting {cluster:?}"),
+            active: self.cluster.clone().filter(|active| active != cluster),
+            members: None,
+            ends: Some(cluster.to_owned()),
+        }
+    }
+
+    /// No longer keeping `cluster` watched: a forward that lived while it was kept ends with it,
+    /// selected or not.
+    pub(in crate::ui) fn stop_watching_move(&self, cluster: &str) -> ForwardMove {
+        ForwardMove {
+            doing: format!("no longer keeping {cluster:?} watched"),
+            active: self.cluster.clone(),
+            members: None,
+            ends: Some(cluster.to_owned()),
+        }
+    }
+
+    /// Whether `mv` ends the forwards on `cluster`.
+    fn move_ends(&self, mv: &ForwardMove, cluster: &str, cx: &App) -> bool {
+        if mv.ends.as_deref() == Some(cluster) {
+            return true;
+        }
+        let kept = self
+            .model
+            .read(cx)
+            .keep_watching(cluster)
+            .is_some_and(|view| view.status == KeepWatching::Watching);
+        if kept {
+            return false;
+        }
+        // The core ends every forward of a cluster not kept watching when the selection
+        // changes, a first selection too, also those on other members of an open set.
+        let switched = self.cluster != mv.active;
+        let left_set = mv.members.as_ref().is_some_and(|members| {
+            self.sets.has_member(Some(cluster))
+                && !members.iter().any(|m| m == cluster)
+                && mv.active.as_deref() != Some(cluster)
+        });
+        switched || left_set
+    }
+
+    /// The running forwards `mv` would end, by cluster, as the question names them.
+    pub(in crate::ui) fn forwards_ended(
+        &self,
+        mv: &ForwardMove,
+        cx: &App,
+    ) -> Vec<(String, Vec<String>)> {
+        self.dock
+            .read(cx)
+            .forward_groups(None, cx)
+            .into_iter()
+            .filter(|(cluster, _)| self.move_ends(mv, cluster, cx))
+            .collect()
+    }
+
+    /// Tells each forwards tab whether `mv`, going ahead now, ends its running forwards, so a
+    /// row the core then stops says what stopped it.
+    pub(in crate::ui) fn expect_forward_ends(&self, mv: &ForwardMove, cx: &mut App) {
+        for view in self.forward_views(cx) {
+            let cluster = view.read(cx).tab_cluster().to_string();
+            let doing = self
+                .move_ends(mv, &cluster, cx)
+                .then_some(mv.doing.as_str());
+            view.update(cx, |view, cx| {
+                view.expect_end(doing);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Asks before `mv` ends running port forwards, naming each by cluster; Enter cancels. With
+    /// nothing to end it runs `then` at once, else once confirmed. Returns whether it asked (or
+    /// found another question open, which this one waits behind): the caller then stops.
+    pub(in crate::ui) fn asks_before_ending_forwards(
+        &mut self,
+        mv: ForwardMove,
+        question: &ForwardQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let groups = self.forwards_ended(&mv, cx);
+        if groups.is_empty() {
+            self.expect_forward_ends(&mv, cx);
+            then(self, window, cx);
+            return false;
+        }
+        self.ask_ending_forwards(mv, groups, question, window, cx, then);
+        true
+    }
+
+    /// Opens the question for `mv` ending the forwards `groups` lists, unless another question is
+    /// open. Confirming runs `then`.
+    fn ask_ending_forwards(
+        &mut self,
+        mv: ForwardMove,
+        groups: Vec<(String, Vec<String>)>,
+        question: &ForwardQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if confirm::any_open(window, cx) {
+            return;
+        }
+        let dialog = port_forward_view::ending_dialog(
+            question.title,
+            &capitalized(&mv.doing),
+            question.ok,
+            question.id,
+            &groups,
+        );
+        let view = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |window, cx| {
+            let _ = view.update(cx, |ws, cx| {
+                ws.expect_forward_ends(&mv, cx);
+                then(ws, window, cx);
+            });
+        });
+    }
+
     /// Every forwards tab's view.
     fn forward_views(&self, cx: &App) -> Vec<Entity<PortForwardsView>> {
         self.dock.read(cx).forward_views().cloned().collect()

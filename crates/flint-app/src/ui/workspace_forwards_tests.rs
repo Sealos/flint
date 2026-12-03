@@ -663,7 +663,7 @@ async fn closing_the_forwards_tab_asks_while_forwards_run(cx: &mut TestAppContex
     assert!(
         asked
             .text
-            .contains("on kind-alpha: demo/pod/web (127.0.0.1:18090 → 8080)"),
+            .contains("on \"kind-alpha\": demo/pod/web (127.0.0.1:18090 → 8080)"),
         "{}",
         asked.text
     );
@@ -753,7 +753,7 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
     show_web(cx, &t).await;
     t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
     let view = panel(cx, &t).unwrap();
-    adopt(cx, &t, &view, 1);
+    let fakes = adopt(cx, &t, &view, 1);
 
     t.dispatch(
         cx,
@@ -764,7 +764,12 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
     let asked = shown_dialog(cx, &t).await;
     assert_eq!(asked.title, "Switch cluster?");
     assert!(
-        asked.text.contains("on kind-alpha: demo/pod/web"),
+        asked.text.starts_with("Switching to \"kind-beta\" stops"),
+        "{}",
+        asked.text
+    );
+    assert!(
+        asked.text.contains("on \"kind-alpha\": demo/pod/web"),
         "{}",
         asked.text
     );
@@ -779,6 +784,279 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
         json!({"cluster": "kind-beta"}),
     )
     .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active.as_deref() == Some("kind-beta")
+    })
+    .await;
+
+    // The core ends it: its row says what did.
+    fakes[0].end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows[0].ends_with("Stopped by switching to \"kind-beta\""),
+        "{rows:?}"
+    );
+}
+
+/// Opens (or shows) kind-beta's forwards tab, behind the one shown.
+fn beta_panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<PortForwardsView> {
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_forwards("kind-beta".into(), false, window, cx)
+        })
+    })
+    .unwrap()
+    .expect("kind-beta's forwards tab")
+}
+
+/// Whether a confirmation is open.
+fn dialog_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    cx.update_window(t.window, |_, window, cx| window.has_active_dialog(cx))
+        .unwrap()
+}
+
+/// Waits for the confirmation to close, as after Enter.
+async fn closed(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.wait_for(t.window, WAIT, |window, cx| !window.has_active_dialog(cx))
+        .await;
+    cx.run_until_parked();
+}
+
+// Disconnecting the selected cluster ends every other cluster's forwards not kept watching too:
+// it asks, naming them, though the cluster disconnected has none. Enter cancels. Picking a
+// cluster for the first time after it ends them as well, and asks.
+#[gpui_kit::test]
+async fn disconnect_and_a_first_pick_ask_for_other_clusters_forwards(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let beta = beta_panel(cx, &t);
+    adopt(cx, &t, &beta, 1);
+
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Disconnect kind-alpha?");
+    assert!(
+        asked.text.contains("on \"kind-beta\": demo/pod/web"),
+        "{}",
+        asked.text
+    );
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    let active = t.model.read_with(cx, |m, _| m.active.clone());
+    assert_eq!(active.as_deref(), Some("kind-alpha"), "still connected");
+
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.is_none()
+    })
+    .await;
+
+    // A forward running with no cluster selected (a fresh one, as on a kept cluster): the first
+    // pick ends it.
+    let fresh = adopt(cx, &t, &beta, 1);
+    t.dispatch(
+        cx,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Switch cluster?");
+    assert!(asked.text.contains("on \"kind-beta\""), "{}", asked.text);
+    t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert!(!fresh[0].is_stopped());
+}
+
+// Stop Watching, from the session menu or the saved toggle, ends the forwards kept with the
+// cluster: it asks first, naming them, and Enter cancels. Confirming goes ahead, and a row the
+// core then stops says what stopped it.
+#[gpui_kit::test]
+async fn stop_watching_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_alpha_watched(cx, &t);
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 1);
+
+    for action in [
+        "workspace::StopWatchingForSession",
+        "workspace::ToggleKeepWatching",
+    ] {
+        t.dispatch(cx, action, json!({"cluster": "kind-alpha"}))
+            .unwrap();
+        let asked = shown_dialog(cx, &t).await;
+        assert_eq!(asked.title, "Stop watching?", "{action}");
+        assert!(
+            asked.text.starts_with(
+                "No longer keeping \"kind-alpha\" watched stops 1 running port forward, \
+                 on \"kind-alpha\": demo/pod/web"
+            ),
+            "{action}: {}",
+            asked.text
+        );
+        assert_eq!(asked.buttons, ["Stop Watching", "Cancel"]);
+        t.press(cx, "enter");
+        cx.run_until_parked();
+        closed(cx, &t).await;
+    }
+
+    t.dispatch(
+        cx,
+        "workspace::StopWatchingForSession",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    fakes[0].end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows[0].ends_with("Stopped by no longer keeping \"kind-alpha\" watched"),
+        "{rows:?}"
+    );
+}
+
+// Stop Watching asks nothing while no forward runs on the cluster.
+#[gpui_kit::test]
+async fn stop_watching_without_forwards_asks_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_alpha_watched(cx, &t);
+    show_web(cx, &t).await;
+    t.dispatch(
+        cx,
+        "workspace::StopWatchingForSession",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dialog_open(cx, &t));
+}
+
+/// Opens kind-alpha and kind-beta as an unsaved set.
+async fn open_alpha_beta_set(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+}
+
+fn set_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    t.workspace.read_with(cx, |ws, _| ws.sets.is_open())
+}
+
+// Closing a set ends the forwards of its members not selected nor kept watching: after the
+// unsaved set's own question, it asks, naming them. Enter keeps the set open; confirming
+// closes it.
+#[gpui_kit::test]
+async fn leaving_a_set_asks_when_it_would_end_a_members_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let beta = beta_panel(cx, &t);
+    adopt(cx, &t, &beta, 1);
+    open_alpha_beta_set(cx, &t).await;
+
+    for confirm in [false, true] {
+        t.dispatch(cx, "cluster_sets::CloseClusterSet", Value::Null)
+            .unwrap();
+        let asked = shown_dialog(cx, &t).await;
+        assert_eq!(asked.title, "Leave this unsaved set?");
+        t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+        cx.run_until_parked();
+        let asked = shown_dialog(cx, &t).await;
+        assert_eq!(asked.title, "Leave the cluster set?");
+        assert!(
+            asked.text.starts_with(
+                "Leaving the cluster set stops 1 running port forward, on \"kind-beta\""
+            ),
+            "{}",
+            asked.text
+        );
+        if confirm {
+            t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+            cx.run_until_parked();
+            assert!(!set_open(cx, &t), "confirming closes the set");
+        } else {
+            t.press(cx, "enter");
+            cx.run_until_parked();
+            closed(cx, &t).await;
+            assert!(set_open(cx, &t), "Enter keeps the set open");
+        }
+    }
+}
+
+// Opening an alert raised by another cluster switches to it: with forwards that would end, it
+// asks first in the window. Cancel stays; confirming opens the alert's cluster.
+#[gpui_kit::test]
+async fn an_alert_click_asks_before_ending_forwards(cx: &mut TestAppContext) {
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::AlertCenter;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    adopt(cx, &t, &view, 1);
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    let tag = center.update(cx, |center, cx| {
+        center.summary_alert_for_test("kind-beta", cx)
+    });
+
+    center.update(cx, |center, cx| center.open(&tag, cx));
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Switch cluster?");
+    assert!(
+        asked.text.starts_with(
+            "Switching to \"kind-beta\" stops 1 running port forward, on \"kind-alpha\""
+        ),
+        "{}",
+        asked.text
+    );
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    let active = t.model.read_with(cx, |m, _| m.active.clone());
+    assert_eq!(active.as_deref(), Some("kind-alpha"), "Cancel stays");
+
+    center.update(cx, |center, cx| center.open(&tag, cx));
     shown_dialog(cx, &t).await;
     t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
     let model = t.model.clone();
@@ -809,7 +1087,7 @@ async fn disconnect_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
     assert!(
         asked
             .text
-            .contains("These port forwards stop now, on kind-alpha: demo/pod/web"),
+            .contains("These port forwards stop now, on \"kind-alpha\": demo/pod/web"),
         "{}",
         asked.text
     );
@@ -838,7 +1116,7 @@ async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
     fake.end(ForwardState::Stopped);
     cx.run_until_parked();
     let rows = view.read_with(cx, |v, _| v.row_labels());
-    assert!(rows[0].contains("no longer kept watching"), "{rows:?}");
+    assert!(rows[0].contains("Stopped by Flint"), "{rows:?}");
     assert!(view.read_with(cx, |v, _| v.can_restart_row(id)));
 
     t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))

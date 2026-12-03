@@ -35,6 +35,7 @@ use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
 };
 use super::Workspace;
+use super::forwards::{ForwardMove, SWITCH_QUESTION};
 
 /// How long a click waits for a discovery that vouches for its kind, after one that could not.
 pub(super) const PARTIAL_DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -588,7 +589,23 @@ impl Workspace {
         }) {
             return;
         }
-        self.begin_problem(action.object.clone(), slot, pin, window, cx);
+        // Last: confirming it opens the problem without asking the questions above again.
+        let object = action.object.clone();
+        let mv = self.problem_move(&object);
+        self.asks_before_ending_forwards(
+            mv,
+            &SWITCH_QUESTION,
+            window,
+            cx,
+            move |ws, window, cx| ws.begin_problem(object.clone(), slot, pin.clone(), window, cx),
+        );
+    }
+
+    /// Opening a problem on `object`'s cluster: [`Self::begin_problem`] selects it and leaves an
+    /// open set.
+    pub(super) fn problem_move(&self, object: &OpenObject) -> ForwardMove {
+        let cluster = object.cluster.as_deref().unwrap_or_default();
+        self.switch_move(cluster, self.sets.is_open())
     }
 
     /// The click on a problem, once the dashboard it is on and anything open have agreed.
