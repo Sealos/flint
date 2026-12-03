@@ -334,9 +334,16 @@ impl PortForwardsView {
                 let kept = this.update(cx, |view, cx| {
                     if let Some(row) = view.rows.iter_mut().find(|r| r.id == id) {
                         // What its menu offers: Open in Browser and Stop or Dismiss.
-                        let offers = (row.url().is_some(), row.stop_label());
+                        // Compared between the old and the new snapshot: `url` reads the live
+                        // state, which is the same on both sides here.
+                        let offers = |s: &ForwardSnapshot| {
+                            (
+                                s.state == ForwardState::Listening && s.local_port.is_some(),
+                                s.state.is_finished(),
+                            )
+                        };
+                        let changed = offers(&row.shown) != offers(&snapshot);
                         row.shown = snapshot;
-                        let changed = offers != (row.url().is_some(), row.stop_label());
                         if changed && view.row_menus.open_row() == Some(&id) {
                             row_menu::dismiss_open_menu(view, cx);
                         }
