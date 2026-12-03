@@ -203,8 +203,25 @@ fn total_opens(cards: &[SetCard], category: ProblemCategory) -> bool {
     kinds.len() <= 1
 }
 
-/// The one kind a total of short workloads counted, which its link opens.
-fn total_kind(cards: &[SetCard], category: ProblemCategory) -> Option<&'static str> {
+/// The one kind the total's link opens, for categories that span several kinds.
+pub(in crate::ui) fn total_kind(
+    cards: &[SetCard],
+    category: ProblemCategory,
+) -> Option<&'static str> {
+    if category == ProblemCategory::ExternalSecrets {
+        use flint_core::problems::ProblemSubject;
+        let problems = || {
+            cards
+                .iter()
+                .filter(|card| card.counts.get(category).is_some_and(|count| count > 0))
+                .flat_map(|card| card.problems.as_deref().unwrap_or_default())
+        };
+        return super::feed::EXTERNAL_SECRETS_LIST_ORDER.into_iter()
+            .find(|kind| problems().any(|problem| matches!(
+                &problem.id.subject, ProblemSubject::ExternalSecrets(subject) if subject.kind == *kind
+            )))
+            .map(flint_core::external_secrets::EsKind::qualified_plural);
+    }
     if category != ProblemCategory::ShortWorkloads {
         return None;
     }

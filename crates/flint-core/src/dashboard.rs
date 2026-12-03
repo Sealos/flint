@@ -57,11 +57,13 @@ pub enum ProblemCategory {
     /// Karpenter NodePools that cannot launch nodes or have stayed at a resource limit, and
     /// NodeClaims whose node is stuck on the way into the cluster: one count per autoscaler.
     Karpenter,
+    /// Grouped failures across the four External Secrets kinds.
+    ExternalSecrets,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
@@ -71,6 +73,7 @@ impl ProblemCategory {
         Self::Hpas,
         Self::Keda,
         Self::Karpenter,
+        Self::ExternalSecrets,
     ];
 
     /// The category of an autoscaler's problems. Each autoscaler has its own; Karpenter's
@@ -86,7 +89,10 @@ impl ProblemCategory {
     /// Whether a dashboard shows this count only when it is not zero. An autoscaler's count is
     /// one: most clusters never have a problem with one, and some run none.
     pub const fn hidden_when_zero(self) -> bool {
-        matches!(self, Self::Hpas | Self::Keda | Self::Karpenter)
+        matches!(
+            self,
+            Self::Hpas | Self::Keda | Self::Karpenter | Self::ExternalSecrets
+        )
     }
 
     /// The category a classified problem counts under.
@@ -100,6 +106,7 @@ impl ProblemCategory {
             ProblemKind::JobFailed => Self::FailedJobs,
             ProblemKind::WorkloadShort => Self::ShortWorkloads,
             ProblemKind::Scaling(scaler, _) => Self::of_scaler(scaler),
+            ProblemKind::ExternalSecrets(..) => Self::ExternalSecrets,
         }
     }
 
@@ -114,7 +121,8 @@ impl ProblemCategory {
             | Self::ShortWorkloads
             | Self::Hpas
             | Self::Keda
-            | Self::Karpenter => None,
+            | Self::Karpenter
+            | Self::ExternalSecrets => None,
         }
     }
 
@@ -336,6 +344,7 @@ impl ProblemSummariser {
 struct CountedObject<'a> {
     category: ProblemCategory,
     workload: Option<WorkloadKind>,
+    external_secrets: Option<crate::external_secrets::EsKind>,
     namespace: &'a str,
     name: &'a str,
     uid: Option<&'a str>,
@@ -373,10 +382,20 @@ impl<'a> CountedObject<'a> {
                 uid,
                 ..
             } => (None, namespace.as_str(), name, uid),
+            ProblemSubject::ExternalSecrets(subject) => (
+                None,
+                subject.namespace.as_deref().unwrap_or_default(),
+                &subject.name,
+                &subject.uid,
+            ),
         };
         Self {
             category,
             workload,
+            external_secrets: match subject {
+                ProblemSubject::ExternalSecrets(subject) => Some(subject.kind),
+                _ => None,
+            },
             namespace,
             name,
             uid: uid.as_deref(),

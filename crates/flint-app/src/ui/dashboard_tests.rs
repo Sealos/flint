@@ -54,8 +54,10 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         kinds: WatchedKind::ALL.map(|kind| (kind, check.clone())),
         problems: Arc::from([]),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
+        grouped_external_secrets: Arc::default(),
         counts,
         metrics,
         capacity: None,
@@ -1033,5 +1035,84 @@ async fn the_karpenter_tile_is_hidden_only_at_zero(cx: &mut TestAppContext) {
     assert_eq!(
         label(cx, window, tile_content_id(&unchecked)).as_deref(),
         Some(format!("{text}: cannot be checked").as_str())
+    );
+}
+
+// covers UP-141
+#[gpui_kit::test]
+async fn up_141_the_external_secrets_tile_is_hidden_at_zero_and_shown_when_unknown(
+    cx: &mut TestAppContext,
+) {
+    let category = ProblemCategory::ExternalSecrets;
+    let model = empty_model();
+    let zero = tile(&model, category).clone();
+    assert!(zero.hidden());
+    let (window, view) = open(cx, model);
+    assert_eq!(label(cx, window, tile_id(&zero)), None);
+
+    let mut counted = empty_model();
+    let shown = counted
+        .tiles
+        .iter_mut()
+        .find(|tile| tile.category == category)
+        .unwrap();
+    shown.count = Some(2);
+    shown.level = ThresholdLevel::Warning;
+    let shown = shown.clone();
+    let mut store = crate::ui::list::CountedObjects::default();
+    store.insert(Some("demo"), "vault", None);
+    let lists = ProblemLists::from([(
+        category,
+        vec![
+            ProblemList {
+                kind: "secretstores.external-secrets.io",
+                filter: crate::ui::list::ObjectFilter {
+                    label: "External Secrets problems".into(),
+                    found_by: Default::default(),
+                    objects: Arc::new(store),
+                },
+            },
+            ProblemList {
+                kind: "externalsecrets.external-secrets.io",
+                filter: crate::ui::list::ObjectFilter {
+                    label: "External Secrets problems".into(),
+                    found_by: Default::default(),
+                    objects: Arc::default(),
+                },
+            },
+        ],
+    )]);
+    view.update(cx, |view, cx| view.set_data(counted, lists, cx));
+    assert_eq!(
+        label(cx, window, tile_id(&shown)).as_deref(),
+        Some("External Secrets problems: 2")
+    );
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &DashboardEvent, _| {
+            record.borrow_mut().push(event.clone());
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(tile_id(&shown), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*seen.borrow(), [DashboardEvent::OpenFilteredList(category)]);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.problem_list(category).unwrap().kind),
+        "secretstores.external-secrets.io"
+    );
+
+    let unknown = unavailable_model();
+    let shown = tile(&unknown, category).clone();
+    assert!(!shown.hidden());
+    view.update(cx, |view, cx| view.set_model(unknown, cx));
+    assert_eq!(
+        label(cx, window, tile_content_id(&shown)).as_deref(),
+        Some("External Secrets problems: cannot be checked")
     );
 }
