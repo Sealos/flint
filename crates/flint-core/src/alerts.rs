@@ -67,9 +67,10 @@ use std::sync::Arc;
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::external_secrets::EsKind;
 use crate::problems::{
-    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity, ProblemSubject, Scaler,
-    ScalingIssue,
+    ExternalSecretsIssue, Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity,
+    ProblemSubject, Scaler, ScalingIssue,
 };
 
 /// How long a group must stay absent before it resolves and can raise again.
@@ -150,6 +151,11 @@ pub enum AlertSubject {
         namespace: String,
         name: String,
     },
+    ExternalSecrets {
+        kind: EsKind,
+        namespace: Option<String>,
+        name: String,
+    },
 }
 
 impl AlertSubject {
@@ -167,6 +173,14 @@ impl AlertSubject {
                 namespace, name, ..
             } => namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES,
             Self::Node { name } => name.len() <= MAX_NAME_BYTES,
+            Self::ExternalSecrets {
+                namespace, name, ..
+            } => {
+                name.len() <= MAX_NAME_BYTES
+                    && namespace
+                        .as_ref()
+                        .is_none_or(|ns| ns.len() <= MAX_NAME_BYTES)
+            }
         }
     }
 }
@@ -182,6 +196,11 @@ pub struct AlertKey {
 fn key_of(problem: &Problem) -> AlertKey {
     let subject = match (&problem.id.subject, &problem.owner) {
         (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
+        (ProblemSubject::ExternalSecrets(subject), _) => AlertSubject::ExternalSecrets {
+            kind: subject.kind,
+            namespace: subject.namespace.clone(),
+            name: subject.name.clone(),
+        },
         // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
         (
             ProblemSubject::Scaler {
@@ -265,8 +284,41 @@ fn alert_kind(kind: ProblemKind) -> ProblemKind {
         ProblemKind::Scaling(scaler @ (Scaler::Keda | Scaler::NodePool), _) => {
             ProblemKind::Scaling(scaler, ScalingIssue::CannotScale)
         }
+        ProblemKind::ExternalSecrets(EsKind::ClusterExternalSecret, _) => {
+            ProblemKind::ExternalSecrets(
+                EsKind::ClusterExternalSecret,
+                ExternalSecretsIssue::SyncFailed,
+            )
+        }
         other => other,
     }
+}
+
+impl AlertKey {
+    /// The alert of an ExternalSecret's missing target Secret.
+    pub fn external_secret_target(subject: &crate::external_secrets::Subject) -> Self {
+        Self {
+            kind: ProblemKind::ExternalSecrets(
+                EsKind::ExternalSecret,
+                ExternalSecretsIssue::TargetMissing,
+            ),
+            subject: AlertSubject::ExternalSecrets {
+                kind: subject.kind,
+                namespace: subject.namespace.clone(),
+                name: subject.name.clone(),
+            },
+        }
+    }
+}
+
+fn groups_external_secrets(kind: ProblemKind) -> bool {
+    matches!(
+        kind,
+        ProblemKind::ExternalSecrets(
+            EsKind::SecretStore | EsKind::ClusterSecretStore | EsKind::ClusterExternalSecret,
+            _
+        )
+    )
 }
 
 /// One pass over a cluster.
@@ -277,6 +329,9 @@ pub enum ClusterSnapshot<'a> {
     Available {
         problems: &'a [Problem],
         unchecked: &'a [ProblemKind],
+        /// Alerts of a checked kind that this pass could not judge: any standing for them is
+        /// kept as unknown, and nothing raises for them.
+        unverified: &'a [AlertKey],
     },
     /// The cluster could not be read.
     Unavailable,
@@ -288,6 +343,7 @@ impl<'a> ClusterSnapshot<'a> {
         Self::Available {
             problems,
             unchecked: &[],
+            unverified: &[],
         }
     }
 }
@@ -297,7 +353,7 @@ impl<'a> ClusterSnapshot<'a> {
 pub struct Alert {
     pub cluster: Arc<str>,
     pub key: AlertKey,
-    /// How many problems the group held when last seen.
+    /// How many problems the group held, or how many ExternalSecrets failed behind it.
     pub affected: u32,
     /// Flint's description, from [`Problem::summary`].
     pub summary: &'static str,
@@ -358,7 +414,10 @@ impl AlertEvent {
     /// Flint's wording for this event. Never contains names or server-supplied text.
     pub fn text(&self) -> String {
         match self {
-            Self::Raised(alert) if alert.affected > 1 => {
+            Self::Raised(alert)
+                if alert.affected > 1
+                    || (groups_external_secrets(alert.key.kind) && alert.affected > 0) =>
+            {
                 format!("{} ({} affected)", alert.summary, alert.affected)
             }
             Self::Raised(alert) => alert.summary.to_owned(),
@@ -390,6 +449,7 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::ImagePull => "Image pull failure no longer reported",
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
+        ProblemKind::ExternalSecrets(..) => "External Secrets problem no longer reported",
         // Keyed by one kind for both of its issues: see `alert_kind`.
         ProblemKind::Scaling(Scaler::Keda, _) => {
             "ScaledObject no longer reported as unable to scale or at its maximum"
@@ -538,6 +598,9 @@ struct ClusterState {
     tracked: HashMap<AlertKey, Tracked>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
+    /// Targets that could not be verified when their kind had its first check: a problem found
+    /// there later was already present at that check, so it is baseline too.
+    baseline_pending: HashSet<AlertKey>,
     /// When each present problem with a hold-down was first seen.
     first_seen: HashMap<ProblemId, Timestamp>,
     window: RateWindow,
@@ -692,6 +755,7 @@ impl ClusterState {
         Self {
             tracked: HashMap::new(),
             baselined: HashSet::new(),
+            baseline_pending: HashSet::new(),
             first_seen: HashMap::new(),
             window: RateWindow::new(now),
             unavailable_since: None,
@@ -773,6 +837,7 @@ impl AlertEngine {
             ClusterSnapshot::Available {
                 problems,
                 unchecked,
+                unverified,
             } => {
                 if !self.clusters.contains_key(cluster) {
                     if self.clusters.len() >= MAX_CLUSTERS {
@@ -781,7 +846,7 @@ impl AlertEngine {
                     self.clusters
                         .insert(Arc::clone(cluster), ClusterState::new(now));
                 }
-                Ok(self.observe_available(cluster, now, problems, unchecked))
+                Ok(self.observe_available(cluster, now, problems, unchecked, unverified))
             }
         }
     }
@@ -857,6 +922,7 @@ impl AlertEngine {
         now: Timestamp,
         problems: &[Problem],
         unchecked: &[ProblemKind],
+        unverified: &[AlertKey],
     ) -> Vec<AlertEvent> {
         let config = self.config;
         let Some(state) = self.clusters.get_mut(cluster) else {
@@ -886,7 +952,14 @@ impl AlertEngine {
 
         let waiting = update_hold_downs(state, cluster, problems, unchecked, now, &config);
         let (mut seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
-        let resolved = update_tracked(state, &mut seen, unchecked, now, config.cooldown);
+        let resolved = update_tracked(
+            state,
+            &mut seen,
+            unchecked,
+            unverified,
+            now,
+            config.cooldown,
+        );
         for (key, entry) in resolved {
             if !entry.raised {
                 continue;
@@ -902,13 +975,18 @@ impl AlertEngine {
         let mut new: Vec<(AlertKey, Seen)> = seen.into_iter().collect();
         new.sort_by(|(a, _), (b, _)| alert_order(a).cmp(&alert_order(b)));
         let mut over_capacity = HashSet::new();
+        let first_checked: Vec<ProblemKind> = ALL_KINDS
+            .into_iter()
+            .filter(|kind| !unchecked.contains(kind) && !state.baselined.contains(kind))
+            .collect();
         for (key, group) in new {
             if state.tracked.len() >= tracking_limit(key.kind.severity()) {
                 *untracked.entry(key.kind).or_default() += 1;
                 over_capacity.insert(key.kind);
                 continue;
             }
-            let baseline = !config.alert_on_existing && !state.baselined.contains(&key.kind);
+            let baseline = !config.alert_on_existing
+                && (!state.baselined.contains(&key.kind) || state.baseline_pending.contains(&key));
             let mut raised = false;
             if !baseline {
                 if state.window.raised < config.burst_limit
@@ -934,6 +1012,15 @@ impl AlertEngine {
             state.tracked.insert(key, entry);
         }
 
+        state.baseline_pending.extend(
+            unverified
+                .iter()
+                .filter(|key| first_checked.contains(&key.kind))
+                .cloned(),
+        );
+        state
+            .baseline_pending
+            .retain(|key| unverified.contains(key));
         for kind in ALL_KINDS {
             if !unchecked.contains(&kind) {
                 state.baselined.insert(kind);
@@ -1048,15 +1135,17 @@ fn group(
             continue;
         }
         let summary = problem.summary();
+        let affected = if groups_external_secrets(problem.kind()) {
+            saturating_u32(problem.affected)
+        } else {
+            1
+        };
         seen.entry(key)
             .and_modify(|group| {
-                group.affected = group.affected.saturating_add(1);
+                group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
-            .or_insert(Seen {
-                affected: 1,
-                summary,
-            });
+            .or_insert(Seen { affected, summary });
     }
     (seen, oversized)
 }
@@ -1066,6 +1155,7 @@ fn update_tracked(
     state: &mut ClusterState,
     seen: &mut HashMap<AlertKey, Seen>,
     unchecked: &[ProblemKind],
+    unverified: &[AlertKey],
     now: Timestamp,
     cooldown: SignedDuration,
 ) -> Vec<(AlertKey, Tracked)> {
@@ -1073,6 +1163,19 @@ fn update_tracked(
     state.tracked.retain(|key, entry| {
         if unchecked.contains(&key.kind) {
             entry.status = Status::Unknown;
+            return true;
+        }
+        if unverified.contains(key) {
+            // A problem the operator itself reports is established even if the rest could not
+            // be verified: it updates the alert instead of raising it again.
+            match seen.remove(key) {
+                Some(group) => {
+                    entry.status = Status::Open;
+                    entry.affected = group.affected;
+                    entry.summary = group.summary;
+                }
+                None => entry.status = Status::Unknown,
+            }
             return true;
         }
         let clearing_since = match entry.status {

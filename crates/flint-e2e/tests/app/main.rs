@@ -32,6 +32,7 @@ mod m3_edit_actions;
 mod m3_write_requests;
 mod m3_writes;
 mod m4;
+mod namespaces;
 mod notifications;
 mod pointer;
 mod quit;

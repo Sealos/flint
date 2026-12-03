@@ -70,8 +70,9 @@ Flint is in early development.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.
-- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject and Karpenter NodePool and NodeClaim lists
-  shows only rows with problems, by the same rules as the overview and the alerts.
+- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject, Karpenter NodePool and NodeClaim, and
+  External Secrets lists shows the rows with problems. The **External Secrets problems** count and alerts group
+  failing ExternalSecrets under their broken store or failing ClusterExternalSecret, with an affected count.
 - CPU and memory usage from metrics-server: columns in pod, node and workload lists, drawn as bars against the
   row's request and limit (or the node's allocatable), and rings in the detail pane. A cluster overview and the set
   dashboard show CPU and memory sparklines over the metrics history, 1 to 24 hours (6 by default, a setting with a
@@ -570,6 +571,7 @@ The version lives in the workspace `Cargo.toml` (marked `x-release-please-versio
 - [Architecture](docs/ARCHITECTURE.md)
 - [Terminal-style keymap](docs/KEYMAP.md)
 - [Release checklist](docs/RELEASING.md)
+- [1.0 launch checklist](docs/release/launch-checklist-1.0.md)
 - [Architecture decision records](docs/adr/)
 
 ## License

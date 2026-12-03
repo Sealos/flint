@@ -208,7 +208,8 @@ pub(super) fn toggle_tip(status: KeepWatching, may_need_browser: bool) -> &'stat
             "Its sign-in failed, so nothing runs. Select the cluster to sign in, or click to stop."
         }
         KeepWatching::NeedsConfirming => {
-            "Nothing runs until you allow its sign-in, which a change or a restart turns off."
+            "Nothing runs until you allow its sign-in, which a change to this context or to its \
+             sign-in command turns off."
         }
         KeepWatching::Paused => {
             "Paused: a kubeconfig file defining this cluster can't be read. Click to stop."
@@ -249,9 +250,10 @@ pub(super) fn sign_in_tip(status: KeepWatching, sign_in: BackgroundSignIn) -> &'
         }
         _ if status == KeepWatching::Off => "Turn on Keep Watching first.",
         _ => {
-            "Runs without a terminal or input until you quit Flint. Some sign-in commands open a \
-             browser when their session has ended; Flint stops waiting after 20 seconds and shows \
-             \"sign-in needed\". A change to this context turns it off."
+            "Runs without a terminal or input, and again after a restart while Keep Watching is \
+             saved on. Some sign-in commands open a browser when their session has ended; Flint \
+             stops waiting after 20 seconds and shows \"sign-in needed\". A change to this \
+             context or to its sign-in command turns it off."
         }
     }
 }
@@ -465,6 +467,7 @@ mod tests {
         let consent = sign_in_tip(KeepWatching::Watching, BackgroundSignIn::Off);
         assert!(consent.contains(&named), "{consent}");
         assert!(consent.contains("open a browser"), "{consent}");
+        assert!(consent.contains("after a restart"), "{consent}");
         assert!(OUT_OF_TIME.contains(&named));
         let tip = toggle_tip(KeepWatching::SignInNeeded, true);
         assert!(tip.contains(&named) && tip.contains("browser"), "{tip}");
@@ -662,9 +665,8 @@ mod tests {
                 route(view(KeepWatching::Off, Some(false), true)),
             ),
         ]);
-        let entry = |context: &str, server: &str| flint_core::keep_watching::WatchedCluster {
-            context: context.to_owned(),
-            server: server.to_owned(),
+        let entry = |context: &str, server: &str| {
+            flint_core::keep_watching::WatchedCluster::new(context, server)
         };
         let settings = flint_core::Settings {
             watched_clusters: vec![

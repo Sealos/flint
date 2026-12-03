@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use flint_core::external_secrets::EsKind;
 use flint_core::problems::{ProblemId, ProblemSubject, Scaler, WorkloadKind};
 use flint_core::telemetry::{
     Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
@@ -51,10 +52,14 @@ pub enum ProblemListKind {
     ScaledObjects,
     NodePools,
     NodeClaims,
+    ExternalSecrets,
+    ClusterExternalSecrets,
+    SecretStores,
+    ClusterSecretStores,
 }
 
 impl ProblemListKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 14] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -65,6 +70,10 @@ impl ProblemListKind {
         Self::ScaledObjects,
         Self::NodePools,
         Self::NodeClaims,
+        Self::ExternalSecrets,
+        Self::ClusterExternalSecrets,
+        Self::SecretStores,
+        Self::ClusterSecretStores,
     ];
 
     /// The list of an autoscaler's objects.
@@ -74,6 +83,15 @@ impl ProblemListKind {
             Scaler::Keda => Self::ScaledObjects,
             Scaler::NodePool => Self::NodePools,
             Scaler::NodeClaim => Self::NodeClaims,
+        }
+    }
+
+    const fn of_external_secrets(kind: EsKind) -> Self {
+        match kind {
+            EsKind::ExternalSecret => Self::ExternalSecrets,
+            EsKind::ClusterExternalSecret => Self::ClusterExternalSecrets,
+            EsKind::SecretStore => Self::SecretStores,
+            EsKind::ClusterSecretStore => Self::ClusterSecretStores,
         }
     }
 
@@ -90,7 +108,10 @@ impl ProblemListKind {
             "scaledobjects.keda.sh" => Some(Self::ScaledObjects),
             "nodepools.karpenter.sh" => Some(Self::NodePools),
             "nodeclaims.karpenter.sh" => Some(Self::NodeClaims),
-            _ => None,
+            _ => EsKind::ALL
+                .into_iter()
+                .find(|es| es.qualified_plural() == kind.as_str())
+                .map(Self::of_external_secrets),
         }
     }
 
@@ -108,6 +129,10 @@ impl ProblemListKind {
             Self::NodeClaims => {
                 KindId::new(Scaler::NodeClaim.group(), Scaler::NodeClaim.resource())
             }
+            Self::ExternalSecrets => EsKind::ExternalSecret.id(),
+            Self::ClusterExternalSecrets => EsKind::ClusterExternalSecret.id(),
+            Self::SecretStores => EsKind::SecretStore.id(),
+            Self::ClusterSecretStores => EsKind::ClusterSecretStore.id(),
         }
     }
 
@@ -123,6 +148,10 @@ impl ProblemListKind {
             Self::ScaledObjects => WatchedKind::ScaledObjects,
             Self::NodePools => WatchedKind::NodePools,
             Self::NodeClaims => WatchedKind::NodeClaims,
+            Self::ExternalSecrets => WatchedKind::ExternalSecrets,
+            Self::ClusterExternalSecrets => WatchedKind::ClusterExternalSecrets,
+            Self::SecretStores => WatchedKind::SecretStores,
+            Self::ClusterSecretStores => WatchedKind::ClusterSecretStores,
         }
     }
 
@@ -186,6 +215,12 @@ fn subject(subject: &ProblemSubject) -> (ProblemListKind, Option<&str>, &str, Op
             Some(namespace.as_str()).filter(|namespace| !namespace.is_empty()),
             name,
             uid.as_deref(),
+        ),
+        ProblemSubject::ExternalSecrets(subject) => (
+            ProblemListKind::of_external_secrets(subject.kind),
+            subject.namespace.as_deref(),
+            &subject.name,
+            subject.uid.as_deref(),
         ),
     }
 }
@@ -266,6 +301,14 @@ impl ClusterProblems {
             }
             let (kind, namespace, name, uid) = subject(&problem.id.subject);
             found[kind as usize].insert(namespace, name, uid);
+        }
+        for subject in snapshot.grouped_external_secrets.iter() {
+            let kind = ProblemListKind::of_external_secrets(subject.kind);
+            found[kind as usize].insert(
+                subject.namespace.as_deref(),
+                &subject.name,
+                subject.uid.as_deref(),
+            );
         }
         let by_kind = ProblemListKind::ALL.map(|kind| {
             if kind.read_in(snapshot) {

@@ -78,7 +78,19 @@ pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> 
         "scaledobjects" => ("keda.sh", "scaledobjects", "ScaledObjects"),
         "nodepools.karpenter.sh" => ("karpenter.sh", "nodepools", "NodePools"),
         "nodeclaims.karpenter.sh" => ("karpenter.sh", "nodeclaims", "NodeClaims"),
-        _ => return None,
+        _ => {
+            use flint_core::external_secrets::EsKind;
+            let kind = EsKind::ALL
+                .into_iter()
+                .find(|kind| kind.qualified_plural() == plural)?;
+            let label = match kind {
+                EsKind::ExternalSecret => "ExternalSecrets",
+                EsKind::ClusterExternalSecret => "ClusterExternalSecrets",
+                EsKind::SecretStore => "SecretStores",
+                EsKind::ClusterSecretStore => "ClusterSecretStores",
+            };
+            return Some((kind.id(), label));
+        }
     };
     Some((KindId::new(group, plural), label))
 }

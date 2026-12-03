@@ -9,6 +9,7 @@
 //!   request within its own deadline.
 //! - [`Inventory::assess`] judges them against a caller-supplied clock: pure and synchronous, like
 //!   [`problems`](crate::problems).
+//! - [`refresh`] has the operator sync an `ExternalSecret` now, through the write gate.
 //!
 //! # No Secret values
 //!
@@ -23,6 +24,9 @@ mod duration;
 pub mod health;
 pub mod model;
 mod read;
+pub mod refresh;
+
+pub(crate) use read::target_presence;
 
 use std::collections::BTreeMap;
 
@@ -64,7 +68,7 @@ impl EsKind {
     ];
 
     /// The resource name in URLs (`externalsecrets`).
-    pub fn plural(self) -> &'static str {
+    pub const fn plural(self) -> &'static str {
         match self {
             EsKind::ExternalSecret => "externalsecrets",
             EsKind::ClusterExternalSecret => "clusterexternalsecrets",
@@ -74,12 +78,22 @@ impl EsKind {
     }
 
     /// The `kind` (`ExternalSecret`).
-    pub fn kind(self) -> &'static str {
+    pub const fn kind(self) -> &'static str {
         match self {
             EsKind::ExternalSecret => "ExternalSecret",
             EsKind::ClusterExternalSecret => "ClusterExternalSecret",
             EsKind::SecretStore => "SecretStore",
             EsKind::ClusterSecretStore => "ClusterSecretStore",
+        }
+    }
+
+    /// Its group-qualified resource name for links.
+    pub const fn qualified_plural(self) -> &'static str {
+        match self {
+            Self::ExternalSecret => "externalsecrets.external-secrets.io",
+            Self::ClusterExternalSecret => "clusterexternalsecrets.external-secrets.io",
+            Self::SecretStore => "secretstores.external-secrets.io",
+            Self::ClusterSecretStore => "clustersecretstores.external-secrets.io",
         }
     }
 
