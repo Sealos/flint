@@ -216,7 +216,7 @@ fn close(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) {
     .unwrap()
     .unwrap();
     draw(cx, window);
-    if shown_dialog(cx, window).is_some() {
+    if has_dialog(cx, window) {
         cx.update_window(window, |_, window, cx| {
             registry::dispatch("ui::Confirm", json!(null), window, cx)
         })
@@ -224,6 +224,12 @@ fn close(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) {
         .unwrap();
         draw(cx, window);
     }
+}
+
+/// Whether a dialog is open over the dock.
+fn has_dialog(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, cx| window.has_active_dialog(cx))
+        .unwrap()
 }
 
 /// The question open over the dock, if any.
@@ -269,7 +275,7 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
         cx.update_window(window, |_, window, cx| window.press(key, cx))
             .unwrap();
         draw(cx, window);
-        assert!(shown_dialog(cx, window).is_none(), "{key} answers it");
+        assert!(!has_dialog(cx, window), "{key} answers it");
         assert_eq!(
             dock.read_with(cx, |d, _| d.tab_ids()),
             [id],
@@ -291,9 +297,14 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
     // A shell that ended closes unasked.
     let (ended, mut fake) = open_shell(cx, window, &dock);
     fake.set_state(ExecState::Exited { code: Some(0) });
+    fake.pump();
     draw(cx, window);
+    assert!(dock.read_with(cx, |d, cx| matches!(
+        d.tab(ended),
+        Some(DockTab::Shell(view)) if !view.read(cx).is_live()
+    )));
     ask(cx, "dock::CloseTab");
-    assert!(shown_dialog(cx, window).is_none());
+    assert!(!has_dialog(cx, window));
     assert!(dock.read_with(cx, |d, _| d.tab(ended).is_none()));
 }
 

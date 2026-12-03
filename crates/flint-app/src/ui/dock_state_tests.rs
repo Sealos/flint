@@ -424,10 +424,16 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     dispatch(cx, &t, "dock::ToggleDock", Value::Null).unwrap();
     draw(cx, &t);
 
-    // Closing every tab empties and hides the dock.
+    // Closing every tab empties and hides the dock; the running shell asks first, and the
+    // state lists the question.
     for tab in [shell, id] {
         dispatch(cx, &t, "dock::CloseTab", json!({"tab": tab})).unwrap();
         draw(cx, &t);
+        if tab == shell {
+            assert_eq!(state(cx, &t)["dialog"]["title"], "End the shell?");
+            dispatch(cx, &t, "ui::Confirm", Value::Null).unwrap();
+            draw(cx, &t);
+        }
     }
     let s = state(cx, &t);
     assert_eq!(

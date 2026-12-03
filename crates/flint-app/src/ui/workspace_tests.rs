@@ -905,7 +905,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     ));
     t.dispatch(cx, "detail::OpenShell", Value::Null).unwrap();
     cx.run_until_parked();
-    assert_eq!(dock_tabs(cx, &t), (true, vec!["web · app".to_owned()]));
+    assert_eq!(dock_tabs(cx, &t), (true, vec!["demo/web · app".to_owned()]));
     let first = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
@@ -928,7 +928,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     cx.run_until_parked();
     assert_eq!(
         dock_tabs(cx, &t).1,
-        ["web · app", "web · app", "web · sidecar"]
+        ["demo/web · app", "demo/web · app", "demo/web · sidecar"]
     );
     let shell = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
@@ -969,7 +969,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     t.dispatch(cx, "dock::CloseTab", json!({ "tab": id }))
         .unwrap();
     cx.run_until_parked();
-    assert_eq!(dock_tabs(cx, &t).1, ["web · app", "web · app"]);
+    assert_eq!(dock_tabs(cx, &t).1, ["demo/web · app", "demo/web · app"]);
     assert!(shell.upgrade().is_none(), "closing a tab ends its session");
 }
 
@@ -1123,7 +1123,7 @@ async fn a_re_pointed_context_ends_its_shells(cx: &mut TestAppContext) {
     assert_eq!(tab_status(cx, &t, id), TabStatus::Live);
     assert!(!fake.is_closed());
     change_cluster(cx, &t, "kind-alpha", |c| {
-        c.info.server = Some("https://10.0.0.9:6443".into());
+        c.info.server = Some("https://127.0.0.1:7443".into());
         c.state = connected;
     });
     assert!(fake.is_closed(), "the shell's session ends");
@@ -1145,7 +1145,7 @@ async fn a_re_pointed_context_ends_its_shells(cx: &mut TestAppContext) {
         Some(
             format!(
                 "Can't restart the shell: the context kind-alpha now points at \
-                 https://10.0.0.9:6443, not {}, where this shell was opened. Open a new shell \
+                 https://127.0.0.1:7443, not {}, where this shell was opened. Open a new shell \
                  from the pod to reach the new server.",
                 t.server.trim_end_matches('/')
             )
