@@ -44,12 +44,13 @@ impl TerminalView {
             })
     }
 
-    /// Pastes `text` into the shell: one line at once; several lines at once only if the
-    /// program takes pastes bracketed when they reach it (the core checks its live mode), else
-    /// after asking, since each line would run as it arrives; never when it is larger than
+    /// Pastes `text` into the shell: text with no line break at once; text with any line break
+    /// (one line ending in one too) at once only if the program takes pastes bracketed when they
+    /// reach it (the core checks its live mode), else after asking, naming the pod and showing
+    /// what runs, since each line break is a Return; never when it is larger than
     /// [`terminal_model::MAX_PASTE_BYTES`], nor while the shell is not reading what it was
     /// sent (the tab says so either way).
-    fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         match terminal_model::paste_check(&text) {
             PasteCheck::Paste => {
                 let sent = self.session.paste(text);
@@ -99,7 +100,7 @@ impl TerminalView {
         }
     }
 
-    /// Asks before pasting `lines` lines that would each run as they arrive.
+    /// Asks before pasting `lines` lines that would each run as they arrive. Enter cancels.
     fn ask_to_paste(
         &mut self,
         text: String,
@@ -111,14 +112,15 @@ impl TerminalView {
         if !self.is_live() {
             return;
         }
-        let (title, question) = terminal_model::paste_question(lines);
+        let (title, question) = terminal_model::paste_question(&text, lines, &self.request);
         let dialog = DialogText {
             title,
             text: question,
             ok: "Paste".into(),
             cancel: "Cancel".into(),
             id: "paste-description",
-            default_cancel: false,
+            // What it pastes runs at once in the pod: Enter cancels, only Paste sends it.
+            default_cancel: true,
         };
         let view = cx.weak_entity();
         confirm::open(window, cx, dialog, move |_, cx| {

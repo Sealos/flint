@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
+use super::confirm::{self, DialogText};
 use super::dock::{Dock, DockTab, TabKey};
 use super::dock_model::TabCluster;
 use super::log_view::{LogRequest, LogView};
@@ -205,8 +206,9 @@ fn open_logs_for(
     id
 }
 
-/// Closes tab `id` as its close button does, and draws the dock without it, as the app does
-/// next: what only its frame held (the tab list's menu state, say) is dropped then.
+/// Closes tab `id` as its close button does, confirming the question a running shell asks
+/// first, and draws the dock without it, as the app does next: what only its frame held (the
+/// tab list's menu state, say) is dropped then.
 fn close(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) {
     cx.update_window(window, |_, window, cx| {
         registry::dispatch("dock::CloseTab", json!({ "tab": id }), window, cx)
@@ -214,6 +216,96 @@ fn close(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) {
     .unwrap()
     .unwrap();
     draw(cx, window);
+    if has_dialog(cx, window) {
+        cx.update_window(window, |_, window, cx| {
+            registry::dispatch("ui::Confirm", json!(null), window, cx)
+        })
+        .unwrap()
+        .unwrap();
+        draw(cx, window);
+    }
+}
+
+/// Whether a dialog is open over the dock.
+fn has_dialog(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, cx| window.has_active_dialog(cx))
+        .unwrap()
+}
+
+/// The question open over the dock, if any.
+fn shown_dialog(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<DialogText> {
+    cx.update_window(window, |_, window, cx| confirm::shown(window, cx))
+        .unwrap()
+}
+
+// covers UP-42: closing a running shell's tab (its button, Close Tab, Cmd-W) asks first, naming
+// the pod, namespace and cluster; Enter and Escape keep it. A shell that ended closes at once.
+#[gpui_kit::test]
+async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (id, mut fake) = open_shell(cx, window, &dock);
+    let ask = |cx: &mut TestAppContext, action: &str, tab: u64| {
+        cx.update_window(window, |_, window, cx| {
+            let args = match action {
+                "dock::CloseTab" => json!({ "tab": tab }),
+                _ => json!(null),
+            };
+            registry::dispatch(action, args, window, cx)
+        })
+        .unwrap()
+        .unwrap();
+        draw(cx, window);
+    };
+    for (action, key) in [
+        ("dock::CloseTab", "enter"),
+        ("dock::CloseActiveTab", "escape"),
+    ] {
+        ask(cx, action, id);
+        let dialog = shown_dialog(cx, window).expect("a question");
+        assert_eq!(dialog.title, "End the shell?");
+        assert_eq!(
+            dialog.text,
+            "Closing this tab ends the shell in pod web-1, container app, in namespace demo on \
+             test, and anything still running in it. Its output is not kept."
+        );
+        assert_eq!(
+            (dialog.ok.as_str(), dialog.default_cancel),
+            ("End Shell", true)
+        );
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        draw(cx, window);
+        assert!(!has_dialog(cx, window), "{key} answers it");
+        assert_eq!(
+            dock.read_with(cx, |d, _| d.tab_ids()),
+            [id],
+            "{key} keeps it"
+        );
+        assert!(!fake.is_closed(), "the shell runs on");
+    }
+    // Its OK closes the tab, ending the shell.
+    ask(cx, "dock::CloseTab", id);
+    cx.update_window(window, |_, window, cx| {
+        registry::dispatch("ui::Confirm", json!(null), window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    draw(cx, window);
+    assert_eq!(dock.read_with(cx, |d, _| d.tab_count()), 0);
+    assert!(fake.is_closed(), "closing the tab ends the session");
+
+    // A shell that ended closes unasked.
+    let (ended, mut fake) = open_shell(cx, window, &dock);
+    fake.set_state(ExecState::Exited { code: Some(0) });
+    fake.pump();
+    draw(cx, window);
+    assert!(dock.read_with(cx, |d, cx| matches!(
+        d.tab(ended),
+        Some(DockTab::Shell(view)) if !view.read(cx).is_live()
+    )));
+    ask(cx, "dock::CloseTab", ended);
+    assert!(!has_dialog(cx, window));
+    assert!(dock.read_with(cx, |d, _| d.tab(ended).is_none()));
 }
 
 // covers UP-42: closing a shell tab frees its view and ends its session.
@@ -310,7 +402,7 @@ async fn the_dock_leaks_nothing_once_its_tabs_close(cx: &mut TestAppContext) {
             .map(|id| d.tab(id).unwrap().item(cx).tab_title().to_string())
             .collect::<Vec<_>>()
     });
-    assert_eq!(titles, ["web-1 · app", "web-1 · app"]);
+    assert_eq!(titles, ["web-1 · app", "demo/web-1 · app"]);
     for action in ["dock::PrevTab", "dock::NextTab"] {
         cx.update_window(window, |_, window, cx| {
             registry::dispatch(action, json!(null), window, cx)
@@ -411,7 +503,10 @@ async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
         assert_tab_title(cx, window, &dock, id, "Logs", title);
         close(cx, window, id);
     }
-    for (container, title) in [(Some("app".into()), "web-1 · app"), (None, "web-1")] {
+    for (container, title) in [
+        (Some("app".into()), "demo/web-1 · app"),
+        (None, "demo/web-1"),
+    ] {
         let (id, _fake) = open_shell_for(
             cx,
             window,
@@ -440,7 +535,7 @@ async fn tabs_name_their_cluster(cx: &mut TestAppContext) {
     );
     assert_eq!(
         tab_label(cx, window, shell).as_deref(),
-        Some("Shell: web-1 · app on test")
+        Some("Shell: demo/web-1 · app on test")
     );
     cx.update_window(window, |_, window, _| {
         assert!(
@@ -449,6 +544,11 @@ async fn tabs_name_their_cluster(cx: &mut TestAppContext) {
                 .is_some()
         );
         assert!(window.try_find("terminal-cluster").is_some());
+        // Beside the cluster, the toolbar names the namespace, pod and container.
+        assert_eq!(
+            window.find("terminal-target").label(),
+            Some("Shell in demo/web-1, container app\non test")
+        );
     })
     .unwrap();
 }
@@ -662,7 +762,7 @@ async fn the_active_tab_stays_in_view(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(entries.len(), 8, "{entries:?}");
-    assert_eq!(entries[0], "Shell: web-1 · app — test · live");
+    assert_eq!(entries[0], "Shell: demo/web-1 · app — test · live");
     cx.update_window(window, |_, window, cx| {
         window.within("popup-menu").click(0usize, cx)
     })
@@ -946,7 +1046,14 @@ async fn an_exited_shell_asks_to_restart(cx: &mut TestAppContext) {
         })
         .unwrap();
     draw(cx, window);
-    assert_tab_title(cx, window, &dock, copy.unwrap(), "Shell", "web-1 · app #2");
+    assert_tab_title(
+        cx,
+        window,
+        &dock,
+        copy.unwrap(),
+        "Shell",
+        "demo/web-1 · app #2",
+    );
 }
 
 // covers UP-42: a shell opened again from the pod list while its ended tab stays open is
@@ -975,14 +1082,23 @@ async fn reopened_tabs_are_numbered_and_never_share_a_title(cx: &mut TestAppCont
         })
     };
     let all = titles(cx);
-    assert!(all[0].starts_with("Shell: web-1 · app on"), "{all:?}");
-    assert!(all[1].starts_with("Shell: web-1 · app #2 on"), "{all:?}");
-    assert!(all[2].starts_with("Shell: web-1 · app #3 on"), "{all:?}");
+    assert!(all[0].starts_with("Shell: demo/web-1 · app on"), "{all:?}");
+    assert!(
+        all[1].starts_with("Shell: demo/web-1 · app #2 on"),
+        "{all:?}"
+    );
+    assert!(
+        all[2].starts_with("Shell: demo/web-1 · app #3 on"),
+        "{all:?}"
+    );
     // Closing #3 frees its number: the next copy is #3 again.
     close(cx, window, third);
     let (fourth, _fake4) = open_shell_in(cx, window, &dock, "web-1");
     let title = dock.read_with(cx, |d, cx| d.full_title(fourth, cx).unwrap());
-    assert!(title.starts_with("Shell: web-1 · app #3 on"), "{title}");
+    assert!(
+        title.starts_with("Shell: demo/web-1 · app #3 on"),
+        "{title}"
+    );
 }
 
 const PROD: &str = "arn:aws:eks:eu-west-1:111111111111:cluster/main";
@@ -1023,7 +1139,7 @@ async fn alike_clusters_get_different_chips(cx: &mut TestAppContext) {
     };
     assert_eq!(
         tab_chip(cx, staging),
-        "Shell: web-1 · app — main · 222222222222 · live"
+        "Shell: demo/web-1 · app — main · 222222222222 · live"
     );
 
     // Re-pointing staging marks its tab and its toolbar chip alike; prod's stay as they were.

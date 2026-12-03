@@ -317,10 +317,44 @@ async fn copy_and_paste(cx: &mut TestAppContext) {
     shell.print(cx, b"\x1b[H\x1b[2J");
     assert!(!shell.view.read_with(cx, |v, _| v.has_selection()));
 
-    // One line goes at once.
-    cx.write_to_clipboard(ClipboardItem::new_string("echo one\n".into()));
+    // Text with no line break goes at once: nothing runs until Return.
+    cx.write_to_clipboard(ClipboardItem::new_string("echo one".into()));
     shell.press(cx, TERMINAL_PASTE[0]);
-    assert_eq!(shell.sent(cx), b"echo one\r");
+    assert_eq!(shell.sent(cx), b"echo one");
+    // One line ending in a line break would run at once: it waits for a confirmation that
+    // names the pod and shows the line, and Enter cancels it.
+    cx.write_to_clipboard(ClipboardItem::new_string("rm -rf /data\n".into()));
+    shell.press(cx, TERMINAL_PASTE[0]);
+    assert_eq!(shell.sent(cx), b"", "nothing before the confirmation");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    let dialog = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question");
+    assert_eq!(dialog.title, "Paste and run 1 line?");
+    assert!(dialog.default_cancel, "Enter cancels");
+    assert!(
+        dialog.text.starts_with(
+            "Into pod web-1, container app, in namespace demo on test:\n\n│ rm -rf /data\n"
+        ),
+        "{}",
+        dialog.text
+    );
+    cx.update_window(shell.window, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!shell.has_dialog(cx), "Enter closed the question");
+    assert_eq!(shell.sent(cx), b"", "Enter sent nothing");
+    let view = shell.view.clone();
+    cx.wait_for(shell.window, WAIT, move |window, cx| {
+        !window.has_active_dialog(cx) && view.read(cx).focus.is_focused(window)
+    })
+    .await;
     // Several lines would each run as they arrive: they wait for a confirmation.
     cx.write_to_clipboard(ClipboardItem::new_string("echo a\necho b".into()));
     shell.press(cx, TERMINAL_PASTE[0]);
@@ -878,6 +912,73 @@ async fn a_late_paste_question_is_dropped_once_focus_left(cx: &mut TestAppContex
     .await;
     assert!(!shell.has_dialog(cx));
     assert_eq!(shell.sent(cx), b"");
+}
+
+/// Commits `text` through the platform text input, as an input method or dictation does (the
+/// test window's `input` turns line breaks into Return key presses instead).
+fn commit(cx: &mut TestAppContext, shell: &Shell, text: &str) {
+    let weak = shell.view.downgrade();
+    cx.update_window(shell.window, |_, window, cx| {
+        let mut input = TerminalInput {
+            view: weak,
+            bounds: Bounds::default(),
+        };
+        input.replace_text_in_range(None, text, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+// covers UP-41: text the input method commits with a line break in it (dictation, a text
+// replacement) would run like a pasted line, so it asks first the same way: the same preview,
+// Enter cancels, and only Paste sends it. Text without one is typed at once.
+#[gpui_kit::test]
+async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.input(cx, "ls");
+    assert_eq!(shell.sent(cx), b"ls");
+
+    commit(cx, &shell, "rm -rf /data\n");
+    assert_eq!(shell.sent(cx), b"", "nothing before the answer");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    let dialog = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question");
+    assert_eq!(dialog.title, "Paste and run 1 line?");
+    assert!(dialog.default_cancel, "Enter cancels");
+    assert!(
+        dialog.text.starts_with(
+            "Into pod web-1, container app, in namespace demo on test:\n\n│ rm -rf /data\n"
+        ),
+        "{}",
+        dialog.text
+    );
+    cx.update_window(shell.window, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!shell.has_dialog(cx), "Enter closed the question");
+    assert_eq!(shell.sent(cx), b"", "Enter sent nothing");
+
+    let view = shell.view.clone();
+    cx.wait_for(shell.window, WAIT, move |window, cx| {
+        view.read(cx).focus.is_focused(window)
+    })
+    .await;
+    commit(cx, &shell, "rm -rf /data\n");
+    // The session answers the bracketed-paste check once pumped.
+    assert_eq!(shell.sent(cx), b"");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"rm -rf /data\r");
 }
 
 // Paste goes to the tab only while it has focus; its own button gives it focus first.

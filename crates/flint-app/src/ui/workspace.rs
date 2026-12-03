@@ -42,7 +42,7 @@ use super::detail::{
     DetailEvent, DetailTab, DetailView, ObjectRef, Opening, TakeFocus, protected_reason, refused,
 };
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
-use super::dock_model::{LiveBadge, LiveSessions, TabCluster, confirmed_servers};
+use super::dock_model::{self, LiveBadge, LiveSessions, TabCluster, confirmed_servers};
 use super::external_secrets::ExternalSecretsView;
 use super::focus::{cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
@@ -904,7 +904,8 @@ impl Workspace {
     }
 
     /// [`Self::restart_tab`] once checked: on `member`'s server if it has one, else on the server
-    /// its context points at now. Refused, saying why, while the cluster is not connected.
+    /// its context points at now. Refused, saying why, while the cluster is not connected, and
+    /// for a shell whose context points at another server than the tab was opened on.
     fn restart_tab_on(
         &mut self,
         id: u64,
@@ -936,6 +937,14 @@ impl Workspace {
         if matches!(key, TabKey::Shell(_)) && self.is_protected(key.context(), cx) {
             let shown = self.cluster_names(cx).exact(key.context());
             self.refuse(refused(opening, &protected_reason(&shown)), cx);
+            return;
+        }
+        // A shell starts again only on the server its tab was opened on: a context re-pointed
+        // since would put the new shell, under the same tab and title, on another cluster.
+        if matches!(key, TabKey::Shell(_))
+            && let Some(why) = self.restart_server_changed(id, key.context(), cx)
+        {
+            self.refuse(refused(opening, &why), cx);
             return;
         }
         self.clear_action_error(cx);
@@ -1080,6 +1089,21 @@ impl Workspace {
             TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
         };
         TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
+    }
+
+    /// Why tab `id`'s session cannot start again on `context`: the context points at another
+    /// API server now than the one the tab was opened on. `None` while it points there.
+    fn restart_server_changed(&self, id: u64, context: &str, cx: &App) -> Option<String> {
+        let (cluster, _) = self.dock.read(cx).tab_cluster(id)?;
+        let now = self.shown_server(context, cx);
+        if cluster.is_at(now.as_deref()) {
+            return None;
+        }
+        Some(dock_model::restart_server_changed(
+            context,
+            cluster.server.as_deref(),
+            now.as_deref(),
+        ))
     }
 
     /// The server `context` shows now, as the cluster list has it: what a tab opened on it is

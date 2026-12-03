@@ -90,10 +90,10 @@ fn up_54_55_protected_clusters_are_read_only_until_unlocked_or_trusted() -> Resu
     app.screenshot_themes("up55-unlocked-shell")?;
 
     // Lock Again: Shell is disabled again, and Restart Shell is refused, saying why.
-    app.dispatch(
-        "dock::CloseTab",
-        json!({"tab": app.state()?["dock"]["tabs"][0]["id"]}),
-    )?;
+    let shell = app.state()?["dock"]["tabs"][0]["id"]
+        .as_u64()
+        .context("the shell tab")?;
+    close_tab(&app, shell)?;
     app.wait_for("/dock/tabs", Equals(json!([])))?;
     app.dispatch("workspace::LockCluster", json!({"cluster": context}))?;
     app.wait_for(
