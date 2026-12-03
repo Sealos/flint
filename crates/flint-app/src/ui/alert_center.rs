@@ -24,7 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ClusterSnapshot};
+use flint_core::alerts::{
+    AlertConfig, AlertEngine, AlertEvent, ClusterLimitReached, ClusterSnapshot,
+};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
@@ -258,10 +260,6 @@ pub enum Reading<'a> {
     },
     /// It should be readable and is not: its connection failed or it is paused.
     Lost,
-    /// It is kept watching and no feed of it can be read: it has been unreachable since the
-    /// launch or since it dropped. Unlike [`Reading::Lost`], its outage runs even if it was never
-    /// read.
-    KeptLost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
     /// sign-in may not run in the background.
     NotWatched,
@@ -317,15 +315,11 @@ fn feed_reading<'a>(
     }
 }
 
-/// `reading`, for a cluster whose keep-watching toggle is `kept`. One watching with no feed is
-/// [`Reading::KeptLost`]. One that needs a sign-in or a confirmation is not watching, says so
-/// itself, and runs nothing until the person acts, so it is not counted as an outage.
-pub fn kept_reading<'a>(reading: Reading<'a>, kept: Option<&KeepWatchView>) -> Reading<'a> {
-    let watching = kept.is_some_and(|view| view.status == KeepWatching::Watching);
-    match reading {
-        Reading::Lost | Reading::NotWatched if watching => Reading::KeptLost,
-        reading => reading,
-    }
+/// Whether a cluster with keep-watching toggle `kept` is being watched, so it should be readable
+/// from the launch on ([`TrackerInput::watching`]). One that needs a sign-in or a confirmation is
+/// not: it says so itself, and nothing runs for it until the person acts, so it has no outage.
+pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
+    kept.is_some_and(|view| view.status == KeepWatching::Watching)
 }
 
 /// The kinds of problem discovery cannot vouch for: all of them until it has run.
@@ -380,6 +374,9 @@ pub struct TrackerInput<'a> {
     /// What the notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub label: String,
     pub reading: Reading<'a>,
+    /// It is kept watching ([`kept_watching`]), so it should be readable whether or not it has
+    /// been read yet: while no feed of it can read it, its outage runs, from the launch on.
+    pub watching: bool,
 }
 
 /// What the OS last said about a notification.
@@ -542,21 +539,14 @@ impl AlertTracker {
                     self.mute(&input.cluster);
                     continue;
                 }
-                Reading::NotWatched => {
+                Reading::NotWatched if !input.watching => {
                     self.note_unwatched(&input.cluster, now);
                     continue;
                 }
-                Reading::Lost => {
+                Reading::Lost | Reading::NotWatched => {
                     self.unwatched_since.remove(&input.cluster);
                     self.checked.remove(&input.cluster);
-                    self.engine
-                        .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
-                }
-                Reading::KeptLost => {
-                    self.unwatched_since.remove(&input.cluster);
-                    self.checked.remove(&input.cluster);
-                    self.engine
-                        .observe_expected_unavailable(&input.cluster, now)
+                    self.unavailable(input, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     self.unwatched_since.remove(&input.cluster);
@@ -591,17 +581,7 @@ impl AlertTracker {
                             };
                             self.engine.observe(&input.cluster, now, pass)
                         }
-                        // A kept-watching cluster should be readable, even before its first read.
-                        ClusterSnapshot::Unavailable
-                            if matches!(input.reading, Reading::Kept { .. }) =>
-                        {
-                            self.engine
-                                .observe_expected_unavailable(&input.cluster, now)
-                        }
-                        ClusterSnapshot::Unavailable => {
-                            self.engine
-                                .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
-                        }
+                        ClusterSnapshot::Unavailable => self.unavailable(input, now),
                     }
                 }
             };
@@ -634,6 +614,22 @@ impl AlertTracker {
             }
         }
         sent
+    }
+
+    /// A pass that could not read `input`'s cluster. One kept watching starts its outage even if
+    /// it has never been read.
+    fn unavailable(
+        &mut self,
+        input: &TrackerInput<'_>,
+        now: Timestamp,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        if input.watching {
+            self.engine
+                .observe_expected_unavailable(&input.cluster, now)
+        } else {
+            self.engine
+                .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
+        }
     }
 
     /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
@@ -952,13 +948,11 @@ impl AlertCenter {
                     origin: AlertOrigin::of(summary),
                     label,
                     reading: if on {
-                        kept_reading(
-                            feed_reading(summary, feed.as_ref(), slot),
-                            model.keep_watching(id),
-                        )
+                        feed_reading(summary, feed.as_ref(), slot)
                     } else {
                         Reading::Muted
                     },
+                    watching: kept_watching(model.keep_watching(id)),
                 }
             })
             .collect();

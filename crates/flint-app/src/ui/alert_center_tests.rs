@@ -26,8 +26,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_RECENT,
-    MutedClusters, Reading, TrackerInput, check_origin, kept_reading, menu_row, out_of_scope_kinds,
-    reading, send_batch, verified_discovery,
+    MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
+    out_of_scope_kinds, reading, send_batch, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -125,6 +125,15 @@ fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a>
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        watching: false,
+    }
+}
+
+/// [`input`] of a cluster kept watching.
+fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+    TrackerInput {
+        watching: true,
+        ..input(cluster, reading)
     }
 }
 
@@ -736,12 +745,8 @@ fn short_outage() -> AlertConfig {
 }
 
 #[test]
-fn only_a_cluster_watching_counts_its_missing_feed_as_an_outage() {
-    let watching = keep_view(KeepWatching::Watching);
-    for reading in [Reading::Lost, Reading::NotWatched] {
-        let kept = kept_reading(reading, Some(&watching));
-        assert!(matches!(kept, Reading::KeptLost), "{kept:?}");
-    }
+fn only_a_cluster_watching_expects_to_be_readable() {
+    assert!(kept_watching(Some(&keep_view(KeepWatching::Watching))));
     // Needing a sign-in or a confirmation is shown on its own, not as an outage.
     for status in [
         KeepWatching::Off,
@@ -749,20 +754,9 @@ fn only_a_cluster_watching_counts_its_missing_feed_as_an_outage() {
         KeepWatching::NeedsConfirming,
         KeepWatching::Paused,
     ] {
-        let view = keep_view(status);
-        let kept = kept_reading(Reading::NotWatched, Some(&view));
-        assert!(matches!(kept, Reading::NotWatched), "{status:?}: {kept:?}");
-        let kept = kept_reading(Reading::Lost, Some(&view));
-        assert!(matches!(kept, Reading::Lost), "{status:?}: {kept:?}");
+        assert!(!kept_watching(Some(&keep_view(status))), "{status:?}");
     }
-    assert!(matches!(
-        kept_reading(Reading::NotWatched, None),
-        Reading::NotWatched
-    ));
-    assert!(matches!(
-        kept_reading(Reading::Muted, Some(&watching)),
-        Reading::Muted
-    ));
+    assert!(!kept_watching(None));
 }
 
 #[test]
@@ -770,10 +764,10 @@ fn a_kept_cluster_unreachable_from_launch_reports_unavailable_then_recovery() {
     let prod = summary(PROD, ConnectionState::Disconnected);
     let mut tracker = tracker();
     for second in [0, 60] {
-        let sent = tracker.observe(&[input(&prod, Reading::KeptLost)], at(second));
+        let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
         assert!(sent.is_empty(), "{sent:?}");
     }
-    let sent = tracker.observe(&[input(&prod, Reading::KeptLost)], at(120));
+    let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(120));
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(&*sent[0].cluster, PROD);
     let recent = tracker.find(&sent[0].tag).expect("listed");
@@ -781,7 +775,7 @@ fn a_kept_cluster_unreachable_from_launch_reports_unavailable_then_recovery() {
         recent.event,
         AlertEvent::ClusterUnavailable { open: 0, .. }
     ));
-    let again = tracker.observe(&[input(&prod, Reading::KeptLost)], at(300));
+    let again = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(300));
     assert!(again.is_empty(), "{again:?}");
 
     // Its first read is a baseline: the problem already there raises nothing.
@@ -790,6 +784,49 @@ fn a_kept_cluster_unreachable_from_launch_reports_unavailable_then_recovery() {
     assert_eq!(back.len(), 1, "{back:?}");
     let recent = tracker.find(&back[0].tag).expect("listed");
     assert!(matches!(recent.event, AlertEvent::ClusterAvailable { .. }));
+}
+
+#[test]
+fn a_kept_cluster_whose_feed_never_reads_it_reports_unavailable() {
+    let prod = connected(PROD);
+    let mut starting = snapshot(PROD, Vec::new(), at(0));
+    starting.availability = Availability::Starting;
+    let discovery = complete();
+    let reading = Reading::Feed {
+        snapshot: &starting,
+        discovery: Some(&discovery),
+    };
+    let mut tracker = tracker();
+    assert!(tracker.observe(&[kept(&prod, reading)], at(0)).is_empty());
+    let sent = tracker.observe(&[kept(&prod, reading)], at(120));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    // The same feed of a cluster not kept watching starts nothing.
+    let mut tracker = AlertTracker::new("other".to_owned());
+    for second in [0, 120, 600] {
+        assert!(
+            tracker
+                .observe(&[input(&prod, reading)], at(second))
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_pending_outage_ends_when_keep_watching_is_turned_off() {
+    let lost = summary(
+        PROD,
+        ConnectionState::Failed(flint_core::SafeErrorText::reduced("x")),
+    );
+    let mut tracker = tracker();
+    assert!(
+        tracker
+            .observe(&[kept(&lost, Reading::Lost)], at(0))
+            .is_empty()
+    );
+    for second in [60, 120, 600] {
+        let sent = tracker.observe(&[input(&lost, Reading::Lost)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
 }
 
 #[test]
@@ -892,6 +929,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });
@@ -1058,6 +1096,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });
@@ -1166,6 +1205,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             origin: AlertOrigin::of(&summary),
             label: "kind-gamma".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });

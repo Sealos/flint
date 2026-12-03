@@ -867,6 +867,19 @@ fn an_expected_cluster_that_connects_in_time_reports_nothing() {
 }
 
 #[test]
+fn an_expected_outage_ends_unreported_once_it_is_no_longer_expected() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    engine.observe_expected_unavailable(&name, at(1)).unwrap();
+    for minute in [2, 10] {
+        let events = engine.observe(&name, at(minute), ClusterSnapshot::Unavailable);
+        assert_eq!(events, Ok(vec![]));
+    }
+    assert!(!engine.tracks(CLUSTER));
+}
+
+#[test]
 fn expected_clusters_respect_the_cluster_limit() {
     let mut engine = AlertEngine::new(config());
     for n in 0..MAX_CLUSTERS {

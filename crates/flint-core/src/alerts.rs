@@ -613,6 +613,9 @@ struct ClusterState {
     /// How many groups of each kind did not fit when it was last checked, so only growth is
     /// reported. A kind that cannot be checked keeps its count.
     last_untracked: HashMap<ProblemKind, u32>,
+    /// It has had a pass that could read it. One tracked only because it was expected to be
+    /// readable has not, and is dropped once that expectation ends.
+    read: bool,
 }
 
 /// Availability changes sent across all clusters in the current window. A change held back here
@@ -764,6 +767,7 @@ impl ClusterState {
             unavailable_reported: false,
             unavailable_announced: None,
             last_untracked: HashMap::new(),
+            read: false,
         }
     }
 
@@ -828,7 +832,8 @@ impl AlertEngine {
     ///
     /// Problems naming another cluster are ignored. An unavailable cluster that has never
     /// been read has nothing to keep and is not tracked; see
-    /// [`Self::observe_expected_unavailable`] for one that should be readable.
+    /// [`Self::observe_expected_unavailable`] for one that should be readable. An outage started
+    /// that way, for a cluster still never read, ends here without a report.
     pub fn observe(
         &mut self,
         cluster: &Arc<str>,
@@ -836,13 +841,21 @@ impl AlertEngine {
         snapshot: ClusterSnapshot<'_>,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         match snapshot {
-            ClusterSnapshot::Unavailable => Ok(self.observe_unavailable(cluster, now)),
+            ClusterSnapshot::Unavailable => {
+                if self.clusters.get(cluster).is_some_and(|state| !state.read) {
+                    self.forget(cluster);
+                }
+                Ok(self.observe_unavailable(cluster, now))
+            }
             ClusterSnapshot::Available {
                 problems,
                 unchecked,
                 unverified,
             } => {
                 self.admit(cluster, now)?;
+                if let Some(state) = self.clusters.get_mut(cluster) {
+                    state.read = true;
+                }
                 Ok(self.observe_available(cluster, now, problems, unchecked, unverified))
             }
         }
