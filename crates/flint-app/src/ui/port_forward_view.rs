@@ -185,7 +185,7 @@ pub struct PortForwardsView {
     scroll: ScrollHandle,
     row_menus: RowMenus<u64>,
     menu_unfocused: bool,
-    _inputs: [Subscription; 2],
+    _inputs: [Subscription; 3],
 }
 
 impl PortForwardsView {
@@ -202,13 +202,19 @@ impl PortForwardsView {
                 window.dispatch_action(Box::new(StartPortForward), cx);
             }
         };
+        let focus = cx.focus_handle();
         let inputs = [
             cx.subscribe_in(&remote, window, on_enter),
             cx.subscribe_in(&local, window, on_enter),
+            // Focus arriving in the panel while a row menu is open means it left the menu
+            // (the form or the panel was focused by an action): the menu closes.
+            cx.on_focus_in(&focus, window, |view, _, cx| {
+                row_menu::dismiss_open_menu(view, cx);
+            }),
         ];
         PortForwardsView {
             cluster,
-            focus: cx.focus_handle(),
+            focus,
             form: None,
             binding: None,
             remote,
