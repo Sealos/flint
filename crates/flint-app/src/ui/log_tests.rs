@@ -3743,11 +3743,13 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
     })
     .await;
     draw(cx, window);
-    assert!(
-        drawn_texts(cx, window)
-            .iter()
-            .any(|text| text.contains("replacement pod cannot be detected"))
-    );
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.snapshot
+                .follow_notice
+                .is_some_and(|text| text.contains("replacement pod cannot be detected"))
+        );
+    });
 
     let workload = LogSubject::Workload(WorkloadTarget {
         namespace: "demo".into(),
