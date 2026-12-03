@@ -49,6 +49,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   is listed as not watched, with Open and Keep Watching; Keep Watching asks for background sign-in consent as the row
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
+- A line on top says how the watched clusters stand: "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable"
+  (clusters read in part or still starting get a count of their own). Each card says how old its data is ("updated
+  12 s ago"), in amber once it is two minutes old or more. Cards are ordered worst problem first, then by problem count;
+  the Worst first button on the Watched heading switches to the sidebar's order and back.
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context
   name; kubeconfig is never written (UP-90). The row's second line still starts with the real name, the tooltip has the
   full context and server, and an unlock or trust confirmation names both. A name that reads like another context's name
@@ -861,6 +865,9 @@ Deferred until cluster sets are scheduled (#199).
 - Home uses the existing feeds of kept-watching clusters. The set dashboard uses the data its cards already have.
 - I can see up to 20 rows, most severe then newest, and the total. Each row names the cluster and object, with
   Flint's summary, a known reason when available, age and the count for a group. Clusters without data are named.
+- On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
+  problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
+  that could be checked." and names the clusters without data or read in part.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Tests: ui and e2e (`app/cluster_sets.rs`).

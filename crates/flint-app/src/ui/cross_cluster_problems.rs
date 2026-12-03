@@ -5,20 +5,20 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use flint_core::problem_list::{self, ClusterInput};
+use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
 use flint_core::problems::{ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Theme, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 
 use super::super::focus::AfterMove;
-use super::super::registry::{self, OpenCrossClusterProblem, OpenObject};
+use super::super::registry::{self, OpenCrossClusterProblem, OpenObject, ToggleHomeProblems};
 use super::FeedId;
 use super::cleaned;
-use super::cluster_card::ClusterCard;
+use super::cluster_card::{CardState, ClusterCard};
 use super::overview::{OpenScope, object_label, subject_label, subject_parts};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,6 +27,13 @@ pub(in crate::ui) struct CrossClusterProblems {
     total: usize,
     covered: usize,
     not_covered: Vec<String>,
+    /// Clusters with problem data of which some kinds could not be read, in name order.
+    partial: Vec<String>,
+    /// Whether the list offers to show every row, as Home does, and not only the top
+    /// [`MAX_PROBLEM_ROWS`].
+    expandable: bool,
+    /// Every row is shown, with [`Self::expandable`].
+    expanded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,8 +144,19 @@ impl CrossClusterProblems {
                 None => ClusterInput::NoData { cluster },
             }
         });
-        let list = problem_list::build(inputs, now);
+        let mut partial: Vec<String> = cards
+            .iter()
+            .filter(|(_, card)| {
+                card.is_some_and(|card| card.problems.is_some() && card.state != CardState::Live)
+            })
+            .map(|(&cluster, _)| cluster.to_owned())
+            .collect();
+        partial.sort_unstable();
+        let list = problem_list::build_capped(inputs, now, usize::MAX);
         Self {
+            partial,
+            expandable: false,
+            expanded: false,
             rows: list
                 .rows
                 .into_iter()
@@ -151,6 +169,24 @@ impl CrossClusterProblems {
             covered: list.covered_clusters,
             not_covered: list.not_covered,
         }
+    }
+
+    /// The list offers to show every row past the top [`MAX_PROBLEM_ROWS`], and shows them all
+    /// while `expanded`.
+    pub fn expandable(mut self, expanded: bool) -> Self {
+        self.expandable = true;
+        self.expanded = expanded;
+        self
+    }
+
+    /// The rows drawn: all of them when expanded, else the top [`MAX_PROBLEM_ROWS`].
+    fn shown(&self) -> &[Row] {
+        let shown = if self.expandable && self.expanded {
+            self.rows.len()
+        } else {
+            self.rows.len().min(MAX_PROBLEM_ROWS)
+        };
+        &self.rows[..shown]
     }
 
     /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
@@ -173,7 +209,7 @@ impl CrossClusterProblems {
 
     /// The row focus is in, by its handle, if any.
     pub fn focused_row(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        self.rows
+        self.shown()
             .iter()
             .filter_map(|row| row.handle.clone())
             .find(|handle| handle.contains_focused(window, cx))
@@ -182,9 +218,9 @@ impl CrossClusterProblems {
     /// Whether the row `held` (a handle from [`Self::focused_row`] of `previous`) is gone from
     /// this list.
     pub fn dropped_row_held(&self, previous: &Self, held: &FocusHandle) -> bool {
-        let now: std::collections::HashSet<_> = self.rows.iter().map(Row::id).collect();
+        let now: std::collections::HashSet<_> = self.shown().iter().map(Row::id).collect();
         previous
-            .rows
+            .shown()
             .iter()
             .any(|row| row.handle.as_ref() == Some(held) && !now.contains(&row.id()))
     }
@@ -202,7 +238,7 @@ impl CrossClusterProblems {
     }
 
     pub fn contains(&self, action: &OpenCrossClusterProblem) -> bool {
-        self.rows.iter().any(|row| {
+        self.shown().iter().any(|row| {
             row.open == action.object
                 && action
                     .feed
@@ -211,21 +247,25 @@ impl CrossClusterProblems {
         })
     }
 
+    /// Whether every cluster in scope was read in full, so an empty list means none.
+    fn fully_checked(&self) -> bool {
+        self.covered > 0 && self.not_covered.is_empty() && self.partial.is_empty()
+    }
+
     fn status(&self) -> String {
-        if self.rows.len() < self.total {
-            format!(
-                "Showing {} of {} problem rows.",
-                self.rows.len(),
-                self.total
-            )
+        let shown = self.shown().len();
+        if shown < self.total {
+            format!("Showing {shown} of {} problem rows.", self.total)
         } else if self.total > 0 {
             format!(
                 "{} problem {}.",
                 self.total,
                 if self.total == 1 { "row" } else { "rows" }
             )
+        } else if self.fully_checked() {
+            "No problems found.".to_owned()
         } else if self.covered > 0 {
-            "No problems found in available data.".to_owned()
+            "No problems in the parts that could be checked.".to_owned()
         } else {
             "Problem data is unavailable.".to_owned()
         }
@@ -236,6 +276,35 @@ impl CrossClusterProblems {
             let names: Vec<_> = self.not_covered.iter().map(|name| cleaned(name)).collect();
             format!("Not covered: {}", names.join(", "))
         })
+    }
+
+    /// The clusters read in part only, whose rows may miss problems.
+    fn partly_checked(&self) -> Option<String> {
+        (!self.partial.is_empty()).then(|| {
+            let names: Vec<_> = self.partial.iter().map(|name| cleaned(name)).collect();
+            format!("Partly checked: {}", names.join(", "))
+        })
+    }
+
+    /// The button that shows every row or only the top ones, when there are more than the top.
+    fn view_all(&self, theme: &Theme) -> Option<impl IntoElement> {
+        if !self.expandable || self.rows.len() <= MAX_PROBLEM_ROWS {
+            return None;
+        }
+        let label = if self.expanded {
+            format!("Show only the top {MAX_PROBLEM_ROWS}")
+        } else {
+            format!("View all {} problem rows", self.rows.len())
+        };
+        Some(
+            div().text_xs().text_color(theme.muted_foreground).child(
+                Button::new("cross-cluster-problems-view-all")
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .on_click(registry::on_click(ToggleHomeProblems)),
+            ),
+        )
     }
 
     /// The list, with no scrolling to a row the keyboard reaches.
@@ -254,7 +323,7 @@ impl CrossClusterProblems {
     ) -> (AnyElement, AfterMove) {
         let mut reveal = Vec::new();
         let rows: Vec<_> = self
-            .rows
+            .shown()
             .iter()
             .map(|row| {
                 let anchor = ScrollAnchor::for_handle(scroll.clone());
@@ -293,7 +362,11 @@ impl CrossClusterProblems {
                     theme.warning,
                 ))
             })
+            .when_some(self.partly_checked(), |el, partly| {
+                el.child(note("cross-cluster-problem-partial", partly, theme.warning))
+            })
             .children(rows)
+            .children(self.view_all(theme))
             .test_support()
             .into_any_element();
         (list, reveal)
@@ -392,7 +465,7 @@ impl CrossClusterProblems {
         use super::super::view_state::{CrossClusterProblemState, CrossClusterProblemsState};
         CrossClusterProblemsState {
             rows: self
-                .rows
+                .shown()
                 .iter()
                 .map(|row| CrossClusterProblemState {
                     id: row.id(),
@@ -411,6 +484,8 @@ impl CrossClusterProblems {
                 .collect(),
             total: self.total,
             not_covered: self.not_covered.clone(),
+            partial: self.partial.clone(),
+            expanded: self.expanded,
             status: self.status(),
         }
     }

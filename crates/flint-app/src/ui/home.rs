@@ -9,8 +9,9 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterTag;
-use flint_core::telemetry::VersionCheck;
+use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,12 +22,12 @@ use jiff::Timestamp;
 
 use super::cluster_tag::tag_dot;
 use super::dashboard::cluster_card::{
-    self, CARD_WIDTH, CardActions, ClusterCard, ClusterRead, render_card,
+    self, CARD_WIDTH, CardActions, CardState, ClusterCard, ClusterRead, render_card,
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::focus::link_focus_then;
 use super::keep_watching;
-use super::registry::{self, CancelSignIn, SelectCluster, ToggleKeepWatching};
+use super::registry::{self, CancelSignIn, SelectCluster, ToggleHomeOrder, ToggleKeepWatching};
 
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -216,9 +217,35 @@ pub(super) struct HomeCard {
     /// Nodes and pods its feed counted.
     pub inventory: Option<(usize, usize)>,
     pub latest_alert: Option<String>,
+    /// Seconds since its feed last read the cluster, when it has read it at all.
+    pub age: Option<u64>,
+}
+
+/// A card's values older than this are drawn as stale. A feed that reads its cluster refreshes
+/// them far more often, so one this old has stopped reading it.
+pub(super) const STALE_AFTER_SECS: u64 = 120;
+
+/// How old a card's data is, in a few words: "updated 12 s ago".
+pub(super) fn age_text(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("updated {seconds} s ago"),
+        60..3600 => format!("updated {} min ago", seconds / 60),
+        3600..86400 => format!("updated {} h ago", seconds / 3600),
+        _ => format!("updated {} d ago", seconds / 86400),
+    }
 }
 
 impl HomeCard {
+    /// Its [`age_text`], once its feed has read the cluster.
+    pub fn updated(&self) -> Option<String> {
+        self.age.map(age_text)
+    }
+
+    /// Whether its data is older than [`STALE_AFTER_SECS`].
+    pub fn stale(&self) -> bool {
+        self.age.is_some_and(|age| age >= STALE_AFTER_SECS)
+    }
+
     pub fn cluster(&self) -> &str {
         &self.card.cluster
     }
@@ -258,6 +285,14 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 let inventory = &t.snapshot.inventory;
                 Some((inventory.nodes?, inventory.pods?))
             });
+            let age = telemetry
+                .filter(|t| t.snapshot.availability != Availability::Starting)
+                .map(|t| {
+                    now.duration_since(t.snapshot.at)
+                        .as_secs()
+                        .max(0)
+                        .unsigned_abs()
+                });
             let card = cluster_card::card(home.read, now);
             let live = card.state.counts();
             HomeCard {
@@ -266,9 +301,110 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 version: version.filter(|_| live),
                 inventory: inventory.filter(|_| live),
                 latest_alert: home.latest_alert,
+                age,
             }
         })
         .collect()
+}
+
+/// How bad a card's cluster looks, for ordering worst first: the worst problem's severity (a
+/// critical one, a warning), then clusters whose problems can't be told (not read in full, or
+/// not read at all), then clusters read in full with none.
+fn worry(card: Option<&HomeCard>) -> u8 {
+    let Some(card) = card else { return 1 };
+    let worst = card
+        .card
+        .problems
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .map(|problem| problem.severity())
+        .max();
+    match worst {
+        Some(ProblemSeverity::Critical) => 3,
+        Some(ProblemSeverity::Warning) => 2,
+        None if card.card.state == CardState::Live => 0,
+        None => 1,
+    }
+}
+
+/// Sorts the cards worst first: by their worst problem's severity, then how many problems they
+/// have. Clusters that rank alike keep their order.
+pub(super) fn order_worst_first(watched: &mut [WatchedCard<'_>]) {
+    watched.sort_by_key(|watched| {
+        let count = watched
+            .card
+            .and_then(|card| card.card.problems.as_deref())
+            .map_or(0, <[_]>::len);
+        (
+            std::cmp::Reverse(worry(watched.card)),
+            std::cmp::Reverse(count),
+        )
+    });
+}
+
+/// How the watched clusters stand, for the line on top of Home. Every watched cluster counts in
+/// exactly one of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Coverage {
+    pub watched: usize,
+    /// Every kind could be read.
+    pub checked: usize,
+    /// Some kinds could not be read.
+    pub partial: usize,
+    /// Waiting for a sign-in the cluster can't do by itself.
+    pub sign_in: usize,
+    /// Its feed shows nothing yet.
+    pub starting: usize,
+    /// Paused, or its feed can't read it now.
+    pub unavailable: usize,
+}
+
+impl Coverage {
+    pub fn of(watched: &[WatchedCard<'_>]) -> Self {
+        let mut coverage = Self {
+            watched: watched.len(),
+            ..Self::default()
+        };
+        for watched in watched {
+            let count = match (watched.status, watched.card.map(|card| &card.card.state)) {
+                (KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming, _) => {
+                    &mut coverage.sign_in
+                }
+                (KeepWatching::Paused, _) => &mut coverage.unavailable,
+                (_, Some(CardState::Live)) => &mut coverage.checked,
+                (_, Some(CardState::Partial(_))) => &mut coverage.partial,
+                (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
+                    &mut coverage.unavailable
+                }
+                (_, Some(CardState::Waiting) | None) => &mut coverage.starting,
+            };
+            *count += 1;
+        }
+        coverage
+    }
+
+    /// "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable", with a count of those
+    /// read in part or still starting added when there are any.
+    pub fn line(&self) -> String {
+        let mut line = format!("{} watched · {} fully checked", self.watched, self.checked);
+        if self.partial > 0 {
+            line.push_str(&format!(" · {} partly checked", self.partial));
+        }
+        if self.starting > 0 {
+            line.push_str(&format!(" · {} starting", self.starting));
+        }
+        line.push_str(&format!(
+            " · {} need sign-in · {} unavailable",
+            self.sign_in, self.unavailable
+        ));
+        line
+    }
+
+    /// Whether every watched cluster was read in full.
+    pub fn complete(&self) -> bool {
+        self.watched == self.checked
+    }
 }
 
 /// An unwatched cluster's row, as drawn.
@@ -319,6 +455,8 @@ pub(super) struct HomeView<'a> {
     pub watched: Vec<WatchedCard<'a>>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
+    /// The cards are ordered worst first, and not in the sidebar's order.
+    pub worst_first: bool,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -440,6 +578,7 @@ fn render_watched(
             .into_any_element(),
     };
     let facts = card.and_then(|card| card.facts());
+    let age = card.and_then(|card| Some((card.updated()?, card.stale())));
     let alert = card.and_then(|card| card.latest_alert.clone());
     v_flex()
         .id(SharedString::from(format!("home-card-{cluster}")))
@@ -506,6 +645,28 @@ fn render_watched(
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(facts)
+                    .test_support(),
+            )
+        })
+        .when_some(age, |el, (text, stale)| {
+            let text = if stale {
+                format!("{text} (stale)")
+            } else {
+                text
+            };
+            el.child(
+                div()
+                    .id(SharedString::from(format!("home-age-{cluster}")))
+                    .aria_label(text.clone())
+                    .px_1()
+                    .text_xs()
+                    .text_color(if stale {
+                        theme.warning
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .truncate()
+                    .child(text)
                     .test_support(),
             )
         })
@@ -594,6 +755,23 @@ pub(super) fn render(
                      screen connects nothing.",
             ),
         ))
+        .when(!view.watched.is_empty(), |el| {
+            let coverage = Coverage::of(&view.watched);
+            let line = coverage.line();
+            el.child(
+                div()
+                    .id("home-coverage")
+                    .aria_label(line.clone())
+                    .text_sm()
+                    .text_color(if coverage.complete() {
+                        theme.muted_foreground
+                    } else {
+                        theme.warning
+                    })
+                    .child(line)
+                    .test_support(),
+            )
+        })
         .when_some(view.error.clone(), |el, error| {
             el.child(
                 div()
@@ -621,7 +799,29 @@ pub(super) fn render(
         content = content.child(
             v_flex()
                 .gap_2()
-                .child(section_title("WATCHED", theme))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(section_title("WATCHED", theme))
+                        .child(
+                            Button::new("home-order")
+                                .xsmall()
+                                .ghost()
+                                .label(if view.worst_first {
+                                    "Worst first"
+                                } else {
+                                    "Sidebar order"
+                                })
+                                .tooltip(if view.worst_first {
+                                    "Cards with the worst problems come first. Click for the \
+                                     sidebar's order."
+                                } else {
+                                    "Cards follow the sidebar's order. Click to put the worst \
+                                     problems first."
+                                })
+                                .on_click(registry::on_click(ToggleHomeOrder)),
+                        ),
+                )
                 .child(
                     h_flex()
                         .id("home-cards")
@@ -686,13 +886,16 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemReason, ProblemSubject};
+    use flint_core::telemetry::{Availability, ClusterTelemetry};
     use flint_core::thresholds::Thresholds;
     use jiff::Timestamp;
 
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
-        CardRoute, CardSignIn, HomeCard, HomeRead, ROUTE_CHANGED, blocked_reason, build,
-        card_sign_in, card_status, keep_button, plan, status_word,
+        CardRoute, CardSignIn, Coverage, HomeCard, HomeRead, ROUTE_CHANGED, STALE_AFTER_SECS,
+        WatchedCard, age_text, blocked_reason, build, card_sign_in, card_status, keep_button,
+        order_worst_first, plan, status_word,
     };
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
@@ -951,6 +1154,242 @@ mod tests {
         assert_eq!(
             card.facts().as_deref(),
             Some("1 node, 12 pods · Kubernetes v1.31.0")
+        );
+    }
+
+    fn problem(kind: ProblemKind, pod: &str) -> Problem {
+        Problem {
+            id: ProblemId {
+                cluster: "c".into(),
+                kind,
+                subject: ProblemSubject::Pod {
+                    namespace: "demo".into(),
+                    name: pod.into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: Some(ProblemReason::CrashLoopBackOff),
+            since: None,
+        }
+    }
+
+    type Spec = (String, KeepWatching, CardState, Option<Vec<Problem>>);
+
+    /// A watched cluster in `state`, holding `problems`.
+    fn spec(
+        cluster: &str,
+        status: KeepWatching,
+        state: CardState,
+        problems: Option<Vec<Problem>>,
+    ) -> Spec {
+        (cluster.to_owned(), status, state, problems)
+    }
+
+    /// The cards for `specs`, as the workspace would have read them.
+    fn cards(specs: &[Spec]) -> Vec<HomeCard> {
+        specs
+            .iter()
+            .map(|(cluster, status, state, problems)| {
+                let mut card = build(
+                    vec![HomeRead {
+                        read: read(cluster, None),
+                        status: *status,
+                        latest_alert: None,
+                    }],
+                    Timestamp::now(),
+                )
+                .remove(0);
+                card.card.state = state.clone();
+                card.card.problems = problems.clone().map(Into::into);
+                card
+            })
+            .collect()
+    }
+
+    fn views(cards: &[HomeCard]) -> Vec<WatchedCard<'_>> {
+        cards
+            .iter()
+            .map(|card| WatchedCard {
+                cluster: card.cluster().to_owned(),
+                shown: card.cluster().to_owned(),
+                status: card.status,
+                session: None,
+                session_tip: None,
+                card: Some(card),
+                sign_in: None,
+                waiting_for: None,
+                cancel: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_age_line_counts_in_the_largest_whole_unit() {
+        assert_eq!(age_text(0), "updated 0 s ago");
+        assert_eq!(age_text(12), "updated 12 s ago");
+        assert_eq!(age_text(59), "updated 59 s ago");
+        assert_eq!(age_text(60), "updated 1 min ago");
+        assert_eq!(age_text(3599), "updated 59 min ago");
+        assert_eq!(age_text(7200), "updated 2 h ago");
+        assert_eq!(age_text(3 * 86400), "updated 3 d ago");
+    }
+
+    #[test]
+    fn a_card_is_stale_from_the_threshold_on_and_not_before_a_read() {
+        let mut card = cards(&[spec("a", KeepWatching::Watching, CardState::Live, None)]).remove(0);
+        // No telemetry: nothing read yet, so no age to show or to call stale.
+        assert_eq!(card.age, None);
+        assert_eq!(card.updated(), None);
+        assert!(!card.stale());
+        card.age = Some(STALE_AFTER_SECS - 1);
+        assert!(!card.stale());
+        assert_eq!(card.updated().as_deref(), Some("updated 1 min ago"));
+        card.age = Some(STALE_AFTER_SECS);
+        assert!(card.stale());
+    }
+
+    fn card_with_feed(availability: Availability, age_secs: i64) -> HomeCard {
+        let mut telemetry = ClusterTelemetry::for_tests(availability, Default::default(), false);
+        let now = Timestamp::now();
+        std::sync::Arc::make_mut(&mut telemetry.snapshot).at = now
+            .checked_sub(jiff::SignedDuration::from_secs(age_secs))
+            .unwrap();
+        let mut feed = read("a", None);
+        feed.telemetry = Some(telemetry);
+        build(
+            vec![HomeRead {
+                read: feed,
+                status: KeepWatching::Watching,
+                latest_alert: None,
+            }],
+            now,
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn a_feed_that_read_the_cluster_gives_its_card_an_age() {
+        assert_eq!(card_with_feed(Availability::Checked, 90).age, Some(90));
+        // The age of values kept after the cluster went away keeps growing.
+        assert_eq!(
+            card_with_feed(Availability::CannotBeChecked(None), 400).age,
+            Some(400)
+        );
+        // A feed that has read nothing yet has no age.
+        assert_eq!(card_with_feed(Availability::Starting, 0).age, None);
+    }
+
+    #[test]
+    fn the_coverage_line_counts_each_watched_cluster_once() {
+        let cards = cards(&[
+            spec("ok", KeepWatching::Watching, CardState::Live, None),
+            spec("ok2", KeepWatching::Watching, CardState::Live, None),
+            spec(
+                "part",
+                KeepWatching::Watching,
+                CardState::Partial("pods".into()),
+                None,
+            ),
+            spec(
+                "auth",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("sign in".into()),
+                None,
+            ),
+            spec(
+                "ask",
+                KeepWatching::NeedsConfirming,
+                CardState::Blocked("allow".into()),
+                None,
+            ),
+            spec(
+                "down",
+                KeepWatching::Watching,
+                CardState::Unavailable("down".into()),
+                None,
+            ),
+            spec(
+                "moved",
+                KeepWatching::Paused,
+                CardState::Blocked("paused".into()),
+                None,
+            ),
+            spec("new", KeepWatching::Watching, CardState::Waiting, None),
+        ]);
+        let coverage = Coverage::of(&views(&cards));
+        assert_eq!(
+            coverage,
+            Coverage {
+                watched: 8,
+                checked: 2,
+                partial: 1,
+                sign_in: 2,
+                starting: 1,
+                unavailable: 2,
+            }
+        );
+        assert!(!coverage.complete());
+        assert_eq!(
+            coverage.line(),
+            "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
+        );
+    }
+
+    #[test]
+    fn the_coverage_line_keeps_its_four_counts_when_nothing_is_partial() {
+        let cards = cards(&[
+            spec("a", KeepWatching::Watching, CardState::Live, None),
+            spec(
+                "b",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("sign in".into()),
+                None,
+            ),
+        ]);
+        let coverage = Coverage::of(&views(&cards));
+        assert_eq!(
+            coverage.line(),
+            "2 watched · 1 fully checked · 1 need sign-in · 0 unavailable"
+        );
+        assert!(Coverage::of(&views(&cards[..1])).complete());
+    }
+
+    #[test]
+    fn cards_order_worst_problem_first_then_by_count_and_keep_ties_in_order() {
+        let crash = |pod| problem(ProblemKind::CrashLoop, pod);
+        let warn = |pod| problem(ProblemKind::OomKilled, pod);
+        let live = |name, problems| spec(name, KeepWatching::Watching, CardState::Live, problems);
+        let cards = cards(&[
+            live("clean", Some(vec![])),
+            live("one-warning", Some(vec![warn("a")])),
+            spec(
+                "no-data",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("sign in".into()),
+                None,
+            ),
+            live("one-crash", Some(vec![crash("a")])),
+            live("many-warnings", Some(vec![warn("a"), warn("b"), warn("c")])),
+            live("two-crashes", Some(vec![crash("a"), warn("b"), crash("c")])),
+            live("clean-too", Some(vec![])),
+        ]);
+        let mut watched = views(&cards);
+        order_worst_first(&mut watched);
+        let order: Vec<&str> = watched.iter().map(|w| w.cluster.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "two-crashes",
+                "one-crash",
+                "many-warnings",
+                "one-warning",
+                "no-data",
+                "clean",
+                "clean-too"
+            ]
         );
     }
 }

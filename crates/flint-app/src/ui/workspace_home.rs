@@ -66,6 +66,10 @@ pub(in crate::ui) struct HomePage {
     reading: bool,
     /// A feed changed while the cards were being read.
     dirty: bool,
+    /// The cards follow the sidebar's order, and not worst first.
+    sidebar_order: bool,
+    /// The problem list shows every row, and not only its top ones.
+    problems_expanded: bool,
     /// Why the last card's Sign in was refused, until the next one.
     pub(in crate::ui) sign_in_error: Option<String>,
     _read: Option<Task<()>>,
@@ -211,6 +215,20 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Puts the cards worst first, or back in the sidebar's order.
+    pub(super) fn toggle_home_order(&mut self, cx: &mut Context<Self>) {
+        self.home.sidebar_order = !self.home.sidebar_order;
+        cx.notify();
+    }
+
+    /// Shows every row of the problem list, or only its top ones.
+    pub(super) fn toggle_home_problems(&mut self, cx: &mut Context<Self>) {
+        self.home.problems_expanded = !self.home.problems_expanded;
+        self.home.problems =
+            std::mem::take(&mut self.home.problems).expandable(self.home.problems_expanded);
+        cx.notify();
+    }
+
     /// Leaves the home screen for the view under it.
     pub(super) fn leave_home(&mut self) {
         // Every way to the main area (a kind, an object, an overview) leaves home first, and
@@ -334,13 +352,15 @@ impl Workspace {
         self.home.dirty = false;
         self.home.current = true;
         self.home.built_for = watched;
+        let expanded = self.home.problems_expanded;
         let job = cx.background_spawn(async move {
             let now = Timestamp::now();
             let cards = home::build(reads, now);
             let problems = CrossClusterProblems::build(
                 cards.iter().map(|card| (card.cluster(), Some(&card.card))),
                 now,
-            );
+            )
+            .expandable(expanded);
             (cards, problems)
         });
         self.home._read =
@@ -405,7 +425,7 @@ impl Workspace {
         let settings_ok = model.settings_error.is_none();
         let active = model.active_cluster().map(|c| c.info.name.as_str());
         let in_set = |cluster: &str| self.sets.has_member(Some(cluster));
-        let watched: Vec<_> = plan
+        let mut watched: Vec<_> = plan
             .watched
             .into_iter()
             .map(|(cluster, status)| {
@@ -443,6 +463,9 @@ impl Workspace {
                 }
             })
             .collect();
+        if !self.home.sidebar_order {
+            home::order_worst_first(&mut watched);
+        }
         let problems = if watched.len() == self.home.cards.len()
             && watched.iter().all(|watched| watched.card.is_some())
         {
@@ -458,8 +481,10 @@ impl Workspace {
                 }),
                 Timestamp::now(),
             )
+            .expandable(self.home.problems_expanded)
         };
         HomeView {
+            worst_first: !self.home.sidebar_order,
             watched,
             problems,
             error: self.home.sign_in_error.clone(),
@@ -886,6 +911,8 @@ impl Workspace {
         use super::super::view_state::{HomeCardState, HomeRowState, Main};
         let view = self.home_view(cx);
         Main::Home {
+            coverage: home::Coverage::of(&view.watched).line(),
+            worst_first: view.worst_first,
             problems: view.problems.view_state(),
             watched: view
                 .watched
@@ -895,6 +922,8 @@ impl Workspace {
                     status: home::status_word(watched.status),
                     sign_in_wait: watched.waiting_for.clone(),
                     card: watched.card.map(|card| card.card.description()),
+                    updated: watched.card.and_then(HomeCard::updated),
+                    stale: watched.card.is_some_and(HomeCard::stale),
                     version: watched.card.and_then(|card| card.version.clone()),
                     // A click waiting for the sign-in slot shows its Cancel instead.
                     sign_in: watched.waiting_for.is_none()

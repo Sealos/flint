@@ -138,6 +138,7 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
         watched,
         unwatched,
         problems,
+        ..
     } = state(cx, &t).main
     else {
         panic!("not the home screen");
@@ -957,4 +958,63 @@ async fn a_partial_discovery_with_no_successor_refuses_the_click_in_time(cx: &mu
         error.is_some_and(|e| e.contains("does not serve statefulsets")),
         "a plain refusal is shown"
     );
+}
+
+// covers UP-128: Home says how many watched clusters were fully checked, need sign-in or are
+// unavailable, and its order and problem list toggles flip from the registry.
+#[gpui_kit::test]
+async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(
+        cx,
+        &t,
+        &[
+            ("kind-alpha", KeepWatching::Watching),
+            ("kind-beta", KeepWatching::SignInNeeded),
+        ],
+    );
+    render(cx, &t);
+    let home = |cx: &mut TestAppContext| {
+        let Main::Home {
+            coverage,
+            worst_first,
+            problems,
+            ..
+        } = state(cx, &t).main
+        else {
+            panic!("not the home screen");
+        };
+        (coverage, worst_first, problems)
+    };
+    let (coverage, worst_first, problems) = home(cx);
+    assert_eq!(
+        coverage,
+        "2 watched · 0 fully checked · 1 starting · 1 need sign-in · 0 unavailable"
+    );
+    assert!(worst_first);
+    assert!(!problems.expanded);
+    // Nothing was read in full, so an empty list never says "No problems found."
+    assert_eq!(problems.status, "Problem data is unavailable.");
+    let line = cx
+        .update_window(t.window, |_, window, _| {
+            window
+                .try_find("home-coverage")
+                .and_then(|node| node.label().map(str::to_owned))
+        })
+        .unwrap();
+    assert_eq!(line.as_deref(), Some(coverage.as_str()));
+
+    dispatch(cx, &t, "workspace::ToggleHomeOrder", json!(null));
+    render(cx, &t);
+    assert!(!home(cx).1);
+    dispatch(cx, &t, "workspace::ToggleHomeOrder", json!(null));
+    render(cx, &t);
+    assert!(home(cx).1);
+    dispatch(cx, &t, "workspace::ToggleHomeProblems", json!(null));
+    render(cx, &t);
+    assert!(home(cx).2.expanded);
+    dispatch(cx, &t, "workspace::ToggleHomeProblems", json!(null));
+    render(cx, &t);
+    assert!(!home(cx).2.expanded);
 }

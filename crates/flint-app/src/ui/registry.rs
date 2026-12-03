@@ -107,6 +107,10 @@ actions!(
         OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
         OpenHome,
+        /// Order the home screen's cluster cards worst first, or in the sidebar's order.
+        ToggleHomeOrder,
+        /// Show every row of the home screen's problem list, or only its top rows.
+        ToggleHomeProblems,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
         /// Hide or show the navigation pane.
@@ -3160,6 +3164,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<OpenHome>(
             "Go Home",
             "Show every cluster at a glance: the health of those kept watching, and the rest. The active cluster stays connected.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeOrder>(
+            "Toggle Home Order",
+            "Order the home screen's cluster cards worst problem first, or in the sidebar's order.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeProblems>(
+            "Toggle All Home Problems",
+            "Show every row of the home screen's problem list, or only its top rows.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SelectCluster>(

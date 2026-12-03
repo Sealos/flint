@@ -55,11 +55,11 @@ use super::super::registry::{
     SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
     ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleCommandPalette,
-    ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
+    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
+    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
+    ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
+    ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -132,6 +132,8 @@ impl Workspace {
         .bind::<FocusPreviousPane>(|this, _, window, cx| this.focus_pane(-1, window, cx))
         .bind::<About>(Self::about)
         .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
+        .bind::<ToggleHomeOrder>(|ws, _, _, cx| ws.toggle_home_order(cx))
+        .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
