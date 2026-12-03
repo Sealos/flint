@@ -347,6 +347,47 @@ pub fn copy_with_karpenter(from: &Path, to: &Path) -> Result<()> {
     )
 }
 
+/// A kind from the fixture's External Secrets API group.
+pub fn external_secrets_gvr(version: &str, kind: flint_core::external_secrets::EsKind) -> Gvr {
+    Gvr::new(flint_core::external_secrets::GROUP, version, kind.plural())
+}
+
+/// Copies the fixtures and adds the four External Secrets kinds at the supplied version.
+pub fn copy_with_external_secrets(from: &Path, to: &Path, version: &str) -> Result<()> {
+    use flint_core::external_secrets::EsKind;
+    let resources = EsKind::ALL.map(|kind| AddOnResource {
+        resource: kind.plural(),
+        kind: kind.kind(),
+        singular: kind.plural().strip_suffix('s').expect("plural"),
+        namespaced: kind.namespaced(),
+    });
+    copy_with_add_on(
+        from,
+        to,
+        &external_secrets_gvr(version, EsKind::ExternalSecret),
+        &resources,
+    )
+}
+
+/// An External Secrets resource for the fake API with the given status.
+pub fn external_secrets_object(
+    version: &str,
+    kind: flint_core::external_secrets::EsKind,
+    name: &str,
+    status: Value,
+) -> Value {
+    let mut object = serde_json::json!({
+        "apiVersion": format!("{}/{version}", flint_core::external_secrets::GROUP),
+        "kind": kind.kind(),
+        "metadata": {"name": name, "uid": format!("{}-{name}", kind.plural()), "resourceVersion": "1"},
+        "status": status,
+    });
+    if kind.namespaced() {
+        object["metadata"]["namespace"] = serde_json::json!("demo");
+    }
+    object
+}
+
 /// Copies the fixtures and adds one group, at the group and version of `group`, serving
 /// `resources` with no objects.
 fn copy_with_add_on(

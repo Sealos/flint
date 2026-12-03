@@ -388,10 +388,7 @@ fn keep_watching_beta_on(
     let views = BTreeMap::from([("kind-beta".to_owned(), view)]);
     t.model.update(cx, |model, cx| {
         let mut settings = (*model.settings).clone();
-        settings.watched_clusters = vec![WatchedCluster {
-            context: "kind-beta".to_owned(),
-            server: route.to_owned(),
-        }];
+        settings.watched_clusters = vec![WatchedCluster::new("kind-beta", route)];
         model.settings = Arc::new(settings);
         model.set_keep_watching_for_test(views);
         cx.notify();

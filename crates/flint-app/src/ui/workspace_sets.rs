@@ -1726,8 +1726,9 @@ impl Workspace {
         self.detail.is_some() && self.narrow && !self.list_in_front
     }
 
-    /// The running set's main area: the combined list beside the selected row's detail, or the
-    /// detail alone in a narrow window.
+    /// The running set's main area: the combined list beside the selected row's detail (unless a
+    /// right-click's open menu hides the detail it opened), or the detail alone in a narrow
+    /// window.
     pub(super) fn render_set_view(
         &self,
         window_width: f32,
@@ -1761,19 +1762,22 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .child(div().flex_1().min_w_0().h_full().child(run.list.clone()))
-                .when_some(detail, |el, detail| {
-                    el.child(
-                        div()
-                            .w(px(self.detail_width(window_width, cx)))
-                            .h_full()
-                            .flex_none()
-                            .relative()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .child(detail)
-                            .children(self.detail_tag_strip(theme, cx)),
-                    )
-                })
+                .when_some(
+                    detail.filter(|_| !self.detail_hidden_by_menu(cx)),
+                    |el, detail| {
+                        el.child(
+                            div()
+                                .w(px(self.detail_width(window_width, cx)))
+                                .h_full()
+                                .flex_none()
+                                .relative()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .child(detail)
+                                .children(self.detail_tag_strip(theme, cx)),
+                        )
+                    },
+                )
                 .into_any_element(),
         };
         // No member can show rows: the member block replaces the chips, the empty list and notes.

@@ -190,15 +190,15 @@ async fn a_settings_save_keeps_the_cap() {
     assert_eq!(saved.watched_clusters.len(), MAX_WATCHED_CLUSTERS);
     assert_eq!(
         saved.watched_cluster("other"),
-        Some(&WatchedCluster {
-            context: "other".into(),
-            server: manager
+        Some(&WatchedCluster::new(
+            "other",
+            manager
                 .cluster("other")
                 .unwrap()
                 .info
                 .grant_server()
-                .unwrap(),
-        })
+                .unwrap()
+        ))
     );
 }
 

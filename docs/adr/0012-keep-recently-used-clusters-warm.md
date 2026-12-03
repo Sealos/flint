@@ -65,7 +65,7 @@ launch**.
   leaving the cluster starts a background feed again. A failure in the background still waits for a sign-in.
 - **Members of a cluster set** ([ADR-0014](./0014-cluster-sets-and-combined-views.md)). The consent below also lets a
   set member that is not selected connect its own slot under the same rules: no prompt, a null stdin, bound to the
-  whole definition, never saved, and no auth providers. That connection stays when the member is selected and when
+  whole definition, and no auth providers. That connection stays when the member is selected and when
   it is left, so a switch does not sign it out. Its write client presents the token the plugin got in the
   background, behind the unchanged write gate: the member stays read-only unless it is unlocked for the session or
   trusted ([ADR-0015](./0015-clusters-are-protected-by-default.md)). Ending the consent ends that connection too.
@@ -79,9 +79,10 @@ launch**.
   read again only when the file's size, modification time or inode changes, and never on the app's event loop: the
   toggle looks at the file at most every two seconds and may show a change late, while a start always checks it in
   full. A command searched for in `PATH` is not bound when the plugin's `dropEnv` removes `PATH`. Any confirmed change turns it off, and
-  undoing the change leaves it off. Turning it off stops the cluster's background watch at once. It lasts until the app quits and is never saved,
-  so after a restart it reads off and runs nothing. Auth-provider clusters show it disabled. The keep-watching choice
-  itself is saved.
+  undoing the change leaves it off. Turning it off stops the cluster's background watch at once. Given for the saved
+  choice, it is saved with the cluster's keep-watching entry and holds across restarts (see the amendment below);
+  given for the session's choice, it ends when the app quits. Auth-provider clusters show it disabled. The
+  keep-watching choice itself is saved.
 - **How a plugin runs.** With `interactive: false` and a null stdin, never in a terminal. A provisional or paused
   context runs none, and neither does one whose files changed until they are read again. Turning the toggle off,
   removing the context or quitting the app kills a plugin that is running. Auth providers are not eligible, because
@@ -101,6 +102,35 @@ launch**.
   Off ends that grant at once, a saved Off included, and an approval sent before an Off or a quit is not held. It is
   never written, so the next launch sees only the saved choice. The sidebar badge, home card and
   overview button add "· this session"; a cluster turned off for the session alone reads "paused · this session".
+
+## Amendment: background sign-in consent is saved (2026-12-02, #1016)
+
+This replaces the rule that the consent for exec plugins "lasts until the app quits and is never saved". Every
+launch used to show **sign-in needed** for each kept cluster whose credential is an exec plugin, even when its cloud
+session was still valid.
+
+- **What is saved.** Turning a cluster's background sign-in toggle on for the saved choice writes the consent with its
+  keep-watching entry in `settings.toml`, as typed fields (`sign_in` with `salt`, `seal`, `program`, `sha256`): the
+  same binding the consent in memory has. `seal` is an HMAC-SHA256, under the random `salt`, of the context's whole
+  definition (the context, its user entry and its cluster entry), so the file holds no part of the definition.
+  `program` is the absolute path the command resolved to, and `sha256` the digest of that file. Consent stays per
+  cluster; there is no global setting.
+- **At launch.** Each saved consent is read back once, off the manager's loop, after the kubeconfig files are read.
+  It is held only if its seal matches the definition the files give, the command still resolves to the same path,
+  and that file still has the same SHA-256. Then the cluster's sign-in runs unattended under the rules above (null
+  stdin, `interactive: false`, the background connection limit and the 20-second deadline): if it succeeds, the
+  cluster is watched with no click; a plugin failure, a 401 or the deadline shows **sign-in needed**, as before.
+- **Voided.** Anything that can't be confirmed runs nothing and asks once again: a changed definition, another
+  resolved path, another digest (a CLI upgrade, for example), a missing program, a context that is gone, on another
+  route or paused behind an unreadable kubeconfig, or a definition read again while it was being checked. While `settings.toml` can't be read, nothing is read back and
+  nothing runs. A saved consent that no consent held in
+  memory stands for is removed from the settings, so a change voided while the app runs voids the saved one too,
+  and undoing the change leaves it off. Turning the toggle off, or keep watching off (saved or for the session),
+  removes it at once, even when the app quits right after. Quitting itself removes nothing. A saved consent past the
+  cap of 32 is left alone, and runs nothing, until a slot frees.
+- **Unchanged.** A choice for the session (#962) and the consent given for it are never written. The one-time Sign in
+  of a cluster not kept watching (#826) stays one run per click. Auth-provider clusters stay ineligible. The cap of
+  32 and the rules for set members apply to a consent read back as to one given in the running app.
 
 ## Amendment: no memory budget (2026-11-25)
 

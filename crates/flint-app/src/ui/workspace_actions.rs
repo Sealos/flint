@@ -47,18 +47,19 @@ use super::super::registry::{
     NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem,
     OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
     OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs,
-    Refresh, ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit,
-    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
-    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
-    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
-    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex,
-    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
-    ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit,
+    RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs,
+    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom,
+    ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext,
+    SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText, SetDockHeight,
+    SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
+    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
+    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleCommandPalette,
+    ToggleErrorsOnly, ToggleGrouped, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
+    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
+    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::super::registry::{
@@ -121,6 +122,8 @@ impl Workspace {
         })
         .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
         .bind::<OpenObject>(Self::open_object)
+        .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
+        .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
@@ -394,6 +397,14 @@ impl Workspace {
             .add::<OpenObject>(
                 |ws, _| ws.cluster.is_some() || ws.sets.is_open(),
                 |ws, a, cx| ws.check_open_object(a, cx),
+            )
+            .add::<RefreshExternalSecret>(
+                |ws, _| ws.external_secrets.is_some(),
+                |ws, a, cx| ws.refresh_one_target(a, cx).map(drop),
+            )
+            .add::<RefreshExternalSecretsBehindStore>(
+                |ws, _| ws.external_secrets.is_some(),
+                |ws, a, cx| ws.refresh_store_targets(a, cx).map(drop),
             )
             .add::<OpenCrossClusterProblem>(
                 |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),

@@ -105,7 +105,9 @@ impl Row {
         if let Some(reason) = self.reason {
             text.push_str(&format!(" · {reason}"));
         }
-        if self.count > 1 {
+        if matches!(self.kind, ProblemKind::ExternalSecrets(..)) && self.count > 0 {
+            text.push_str(&format!(" · {} affected", self.count));
+        } else if self.count > 1 {
             text.push_str(&format!(" · {} problems", self.count));
         }
         text
