@@ -557,6 +557,13 @@ impl AlertTracker {
                         _ => ALL_KINDS.to_vec(),
                     };
                     let mut unchecked = snapshot.unchecked.clone();
+                    // A kind out of scope is not vouched for at all, even in part.
+                    let partial: Vec<ProblemKind> = snapshot
+                        .partial
+                        .iter()
+                        .filter(|kind| !out_of_scope.contains(kind))
+                        .copied()
+                        .collect();
                     for kind in out_of_scope {
                         if !unchecked.contains(&kind) {
                             unchecked.push(kind);
@@ -573,14 +580,13 @@ impl AlertTracker {
                         ClusterSnapshot::Available {
                             problems,
                             unverified,
-                            partial,
                             ..
                         } => {
                             let pass = ClusterSnapshot::Available {
                                 problems,
                                 unchecked: &unchecked,
                                 unverified,
-                                partial,
+                                partial: &partial,
                             };
                             self.engine.observe(&input.cluster, now, pass)
                         }

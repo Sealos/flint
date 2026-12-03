@@ -625,6 +625,23 @@ async fn a_retargeted_scaler_is_a_conflict() {
         assert!(patches(&server, before).is_empty(), "{change:?}");
         assert_eq!(annotations(&server), from, "{change:?}");
     }
+
+    // Retargeted and resumed elsewhere: the retarget still asks for a new review.
+    let (server, _fixtures) = server_with(json!({KEDA_PAUSED: "true"})).await;
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let review = core
+        .handle
+        .review_write(target(&server), pause(HoldChange::Resume))
+        .await
+        .unwrap();
+    let mut moved = live(&server);
+    moved["spec"]["scaleTargetRef"] = json!({"name": "payments"});
+    moved["metadata"]["annotations"] = json!({});
+    server.set_object(&scaled_objects(), moved);
+    let before = server.writes().len();
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert!(patches(&server, before).is_empty());
 }
 
 // covers UP-134: a hold is bound to the exact pause annotations reviewed, not only to what they

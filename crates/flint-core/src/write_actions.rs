@@ -423,7 +423,8 @@ async fn recheck(
             .as_ref()
             .is_some_and(|at| *at != restarted_at(&live))
         || changed_before_delete
-        || (binding_moved(kind, change, reviewed, &live) && !resumed_since(kind, change, &live))
+        || (binding_moved(kind, change, reviewed, &live)
+            && !(resumed_since(kind, change, &live) && same_target(reviewed, &live)))
     {
         return Err(WriteError::Conflict);
     }
@@ -479,9 +480,9 @@ fn binding_moved(
 }
 
 /// Whether a KEDA resume finds `live` scaling already: resumed another way since its review, so it
-/// has nothing to write, which says more than the conflict its moved binding is. An HPA's resume
-/// is bound to the saved hold it read, and its range may have changed too, so a resume elsewhere is
-/// a conflict there ([`binding_moved`]).
+/// has nothing to write, which says more than the conflict its moved binding is. An HPA never
+/// reads as scaling: a resume elsewhere moves the saved hold its resume is bound to, a conflict
+/// ([`binding_moved`]).
 fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool {
     matches!(
         change,
@@ -490,6 +491,17 @@ fn resumed_since(kind: &KindInfo, change: &ResourceChange, live: &Value) -> bool
             ..
         }
     ) && autoscaler_hold::state(&kind.id(), live) == Some(HoldState::Scaling)
+}
+
+/// Whether `live` still scales the target its autoscaler review read, so a resume elsewhere is
+/// all that moved there and a retarget is still a conflict.
+fn same_target(reviewed: &Reviewed, live: &Value) -> bool {
+    let target = live.pointer("/spec/scaleTargetRef").unwrap_or(&Value::Null);
+    reviewed
+        .bound
+        .as_ref()
+        .and_then(|bound| bound.get("scaleTargetRef"))
+        == Some(target)
 }
 
 /// The object `target` names, by the uid its review read.

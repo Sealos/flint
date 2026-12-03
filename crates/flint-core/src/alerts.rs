@@ -45,6 +45,10 @@
 //! be read. Its problems raise and update alerts as usual. A group of it not seen is
 //! [`OpenAlertState::Unknown`] instead of clearing, so nothing of it resolves.
 //!
+//! A first check that is partial is a baseline for what it found, and the first full check after
+//! it is a baseline for what only that one could see: a ScaledObject at its maximum all along,
+//! shown once its HPA is read, does not raise as new.
+//!
 //! # Unknown owners
 //!
 //! A pod names only its ReplicaSet, which changes on each rollout, so its alert group is known
@@ -616,6 +620,9 @@ struct ClusterState {
     /// Targets that could not be verified when their kind had its first check: a problem found
     /// there later was already present at that check, so it is baseline too.
     baseline_pending: HashSet<AlertKey>,
+    /// The alert kinds whose first check was partial and that have not been fully checked since:
+    /// a group the first full check finds was hidden at the first, so it is baseline too.
+    baseline_partial: HashSet<ProblemKind>,
     /// When each present problem with a hold-down was first seen.
     first_seen: HashMap<ProblemId, Timestamp>,
     window: RateWindow,
@@ -774,6 +781,7 @@ impl ClusterState {
             tracked: HashMap::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
+            baseline_partial: HashSet::new(),
             first_seen: HashMap::new(),
             window: RateWindow::new(now),
             unavailable_since: None,
@@ -1047,7 +1055,10 @@ impl AlertEngine {
                 continue;
             }
             let baseline = !config.alert_on_existing
-                && (!state.baselined.contains(&key.kind) || state.baseline_pending.contains(&key));
+                && (!state.baselined.contains(&key.kind)
+                    || state.baseline_pending.contains(&key)
+                    || (state.baseline_partial.contains(&key.kind)
+                        && !coverage.partial.contains(&key.kind)));
             let mut raised = false;
             if !baseline {
                 if state.window.raised < config.burst_limit
@@ -1082,18 +1093,27 @@ impl AlertEngine {
         state
             .baseline_pending
             .retain(|key| unverified.contains(key));
+        state.baseline_partial.extend(
+            first_checked
+                .iter()
+                .map(|kind| alert_kind(*kind))
+                .filter(|kind| coverage.partial.contains(kind)),
+        );
+        state.baseline_partial.retain(|kind| {
+            coverage.partial.contains(kind) || unchecked.iter().any(|k| alert_kind(*k) == *kind)
+        });
         for kind in ALL_KINDS {
             if !unchecked.contains(&kind) {
                 state.baselined.insert(kind);
             }
         }
-        // A kind judged only in part keeps its count, as one not checked does.
-        for kind in ALL_KINDS
-            .into_iter()
-            .filter(|k| !unchecked.contains(k) && !coverage.partly(*k))
-        {
+        // A kind judged only in part may hold more than it shows: its count only grows.
+        for kind in ALL_KINDS.into_iter().filter(|k| !unchecked.contains(k)) {
             let count = untracked.get(&kind).copied().unwrap_or(0);
-            let last = state.last_untracked.insert(kind, count).unwrap_or(0);
+            let last = state.last_untracked.get(&kind).copied().unwrap_or(0);
+            if count >= last || !coverage.partly(kind) {
+                state.last_untracked.insert(kind, count);
+            }
             if count > last {
                 state.window.pending_untracked += count - last;
                 if over_capacity.contains(&kind) {

@@ -2034,3 +2034,49 @@ fn up_141_alert_on_existing_raises_a_target_unverified_at_the_first_check() {
     let raised = observe_unverified(&mut engine, 1, &[a], &[]);
     assert!(matches!(raised.as_slice(), [AlertEvent::Raised(_)]));
 }
+
+// A ScaledObject at its maximum all along, hidden while HPAs could not be read at the first
+// check, is baseline when the first full check shows it. One that fails later still raises.
+#[test]
+fn the_first_full_check_after_a_partial_one_is_a_baseline_for_what_it_reveals() {
+    let mut engine = AlertEngine::new(config());
+    assert!(observe_partial(&mut engine, 0, &[], &KEDA).is_empty());
+    let full = [scaled_object("orders", ScalingIssue::AtMaximum)];
+    assert!(rendered(&mut engine, 1, &full).is_empty());
+    assert_eq!(engine.open(CLUSTER).len(), 1);
+    let more = [
+        scaled_object("orders", ScalingIssue::AtMaximum),
+        scaled_object("payments", ScalingIssue::CannotScale),
+    ];
+    assert_eq!(rendered(&mut engine, 2, &more), ["raise payments x1"]);
+}
+
+// Groups that do not fit are reported while a pod of unknown owner defers part of the kind, and
+// a lower count shown meanwhile is not taken for fewer.
+#[test]
+fn overflow_is_reported_while_part_of_a_kind_is_deferred() {
+    let over = MAX_TRACKED_PER_CLUSTER + 2;
+    let crashes = |n: usize| -> Vec<Problem> {
+        (0..n)
+            .map(|i| crash_in("other", &format!("app-{i}"), &format!("app-{i}-1")))
+            .collect()
+    };
+    let mut engine = AlertEngine::new(AlertConfig {
+        burst_limit: 1000,
+        ..config()
+    });
+    assert!(rendered(&mut engine, 0, &[]).is_empty());
+    let mut first = crashes(over);
+    first.push(unknown_owner_crash());
+    let got = rendered(&mut engine, 1, &first);
+    assert!(
+        got.iter().any(|e| e.contains("untracked=2")),
+        "overflow reported with an unknown owner present: {got:?}"
+    );
+    // The same overflow shown again later is nothing new to report.
+    let mut fewer = crashes(over - 1);
+    fewer.push(unknown_owner_crash());
+    let _ = rendered(&mut engine, 7, &fewer);
+    let again = rendered(&mut engine, 13, &first);
+    assert!(!again.iter().any(|e| e.contains("untracked=")), "{again:?}");
+}
