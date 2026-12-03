@@ -152,7 +152,7 @@ impl Workspace {
         if self.sets.member_disconnected(cluster) {
             self.discard_member(cluster, note, cx);
         } else {
-            self.refuse(note, cx);
+            self.refuse_held(note, cx);
         }
     }
 }
