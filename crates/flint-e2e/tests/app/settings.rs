@@ -202,9 +202,8 @@ fn up_67_thresholds_typed_in_settings_toml_are_loaded_and_kept() -> Result<()> {
 }
 
 // covers UP-67: saving an unrelated setting keeps what was typed by hand. The global CPU value
-// and the cluster's override stay in the file as typed. The out-of-range memory value was
-// dropped on load (the field falls back to its default), so a save does not write it back: the
-// documented behaviour is that only valid values survive a save.
+// and the cluster's override stay in the file as typed. The out-of-range memory value is ignored
+// at run time (the field falls back to its default) but a save leaves it in the file untouched.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_67_saving_an_unrelated_setting_keeps_the_typed_thresholds() -> Result<()> {
@@ -239,8 +238,8 @@ fn up_67_saving_an_unrelated_setting_keeps_the_typed_thresholds() -> Result<()> 
         "{stored}"
     );
     assert!(stored.contains("cpu_percent = 80"), "{stored}");
-    // Normalized: the out-of-range value is not written back.
-    assert!(!stored.contains("memory_percent"), "{stored}");
+    // Not normalized: the out-of-range value is ignored at run time but left in the file as typed.
+    assert!(stored.contains("memory_percent = 500"), "{stored}");
     Ok(())
 }
 
