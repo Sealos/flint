@@ -311,6 +311,9 @@ pub struct ReviewedEdit {
     /// Whether it creates the object, which did not exist when reviewed: run, it is refused if
     /// the object exists by then.
     creates: bool,
+    /// Whether, as the server's dry run stored it, it sets a workload's replicas to 0 from
+    /// another count ([`stops_workload`]).
+    stops_workload: bool,
     /// The `spec` the server dry run of this edit stored, admission and defaults applied (`Null`
     /// if it showed none), to which the write's must be equal: other than it, the cluster did not
     /// keep the change as reviewed. None for a kind without a `spec`, and for a Secret.
@@ -327,6 +330,13 @@ impl ReviewedEdit {
     /// Whether it creates the object rather than replacing it.
     pub fn creates(&self) -> bool {
         self.creates
+    }
+
+    /// Whether it stops every pod of a workload: the object the server's dry run stored asks for
+    /// 0 replicas, and the live one reviewed for another count. Read from that reviewed object,
+    /// not from the YAML typed, so defaults and admission are counted.
+    pub fn stops_workload(&self) -> bool {
+        self.stops_workload
     }
 
     /// The live object as YAML, without `managedFields`, Secret values hidden, and with `status`
@@ -877,6 +887,8 @@ async fn prepare_create(
         body,
         secret: false,
         creates: true,
+        // Created, it stops nothing that ran.
+        stops_workload: false,
     }))
 }
 
@@ -1017,6 +1029,7 @@ async fn prepare(
     let result = with_type_of(result, &body);
     let status = status_shown(&body, live, &result)?;
     Ok(WriteAction::ApplyYaml(ReviewedEdit {
+        stops_workload: stops_workload(kind, live, &result),
         bound: target.clone(),
         pin: gate.reviewed_pin()?,
         credential: gate.reviewed_credential()?,
@@ -1032,6 +1045,16 @@ async fn prepare(
         secret,
         creates: false,
     }))
+}
+
+/// Whether `reviewed`, an apply's dry run of `live`, asks for 0 replicas where `live` asks for
+/// another count, or says none. Read where Scale reads the kind's count, or at `spec.replicas`
+/// for a kind whose Scale paths are not known: a stricter confirmation costs nothing there.
+pub(crate) fn stops_workload(kind: &KindInfo, live: &Value, reviewed: &Value) -> bool {
+    let paths = kind
+        .scale_paths()
+        .unwrap_or_else(crate::action_kinds::ScalePaths::built_in);
+    paths.replicas(reviewed) == Some(0) && paths.replicas(live) != Some(0)
 }
 
 /// The `spec` the dry run `result` of `body` stored, for [`ReviewedEdit::reviewed_spec`].

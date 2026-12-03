@@ -16,7 +16,7 @@ use gpui_kit::Action;
 use super::confirm::{self, DialogText};
 use super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::resource_actions::{ResourceAction, RunningWrite, error_text};
-use super::write_confirm::{change_lines, warning_text};
+use super::write_confirm::{STOPS_WORKLOAD, change_lines, warning_text};
 use super::yaml_diff;
 
 /// Which fleet action was asked for, before a replica count or a manifest is known.
@@ -104,7 +104,11 @@ pub(in crate::ui) fn edit_lines(edit: &ReviewedEdit) -> Vec<String> {
     if edit.creates() {
         return vec!["Creates it.".to_owned()];
     }
-    diff_lines(edit.before(), edit.after())
+    let mut lines = diff_lines(edit.before(), edit.after());
+    if edit.stops_workload() {
+        lines.push(STOPS_WORKLOAD.to_owned());
+    }
+    lines
 }
 
 /// The member's dry-run diff, as the review shows it (Secret values hidden).
@@ -151,6 +155,8 @@ pub(in crate::ui) enum Verdict {
         warnings: Vec<String>,
         /// An apply's dry-run diff on this member.
         diff: Vec<String>,
+        /// An apply reviewed to set a workload's replicas to 0 on this member.
+        stops_workload: bool,
     },
     /// It is left out and gets no request, and why.
     Refused(String),
@@ -201,6 +207,7 @@ pub(in crate::ui) fn plan_lines(
                         Verdict::Acts {
                             change,
                             diff: entry.edit().map(edit_diff).unwrap_or_default(),
+                            stops_workload: entry.edit().is_some_and(ReviewedEdit::stops_workload),
                             warnings: entry
                                 .warnings()
                                 .iter()
@@ -295,6 +302,7 @@ pub(in crate::ui) fn plan_dialog(
                 change,
                 warnings,
                 diff,
+                ..
             } => {
                 text.push(
                     format!("{}: {}", line.shown, change.join(" "))
@@ -337,8 +345,18 @@ pub(in crate::ui) fn plan_dialog(
         ok: format!("{verb} on {}", title_clusters(acting.len())),
         cancel: "Cancel".to_owned(),
         id: "fleet-plan-description",
-        // A delete or a scale to 0 cannot be got back: as on one cluster, Enter cancels it.
-        default_cancel: matches!(action, FleetAction::Delete | FleetAction::Scale { to: 0 }),
+        // A delete, a scale to 0 or an apply that sets a workload's replicas to 0 on any member
+        // cannot be got back: as on one cluster, Enter cancels it.
+        default_cancel: matches!(action, FleetAction::Delete | FleetAction::Scale { to: 0 })
+            || acting.iter().any(|line| {
+                matches!(
+                    line.verdict,
+                    Verdict::Acts {
+                        stops_workload: true,
+                        ..
+                    }
+                )
+            }),
     };
     (dialog, count)
 }

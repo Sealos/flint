@@ -38,10 +38,11 @@ struct Wording {
 
 fn wording(action: &WriteAction) -> Wording {
     match action {
-        WriteAction::ApplyYaml(_) => Wording {
+        WriteAction::ApplyYaml(edit) => Wording {
             title: "Apply changes to",
             ok: "Apply",
-            deliberate: false,
+            // Reviewed to stop every pod of a workload, as a scale to 0 does.
+            deliberate: edit.stops_workload(),
             at_replicas: None,
         },
         WriteAction::Resource(action) => change_wording(action.change()),
@@ -63,8 +64,8 @@ const CAREFUL: Wording = Wording {
 pub(in crate::ui) const COMPLETED_PODS: &str =
     "Completed and failed pods are removed whatever these options say.";
 
-/// How a resource action is worded. Delete, Drain and a scale to 0 cannot be got back: Enter
-/// cancels them.
+/// How a resource action is worded. Delete, Drain, a scale to 0 and a hold at 0 cannot be got
+/// back: Enter cancels them.
 fn change_wording(change: &ResourceChange) -> Wording {
     let (title, ok, deliberate) = match change {
         ResourceChange::Delete => ("Delete", "Delete", true),
@@ -76,7 +77,8 @@ fn change_wording(change: &ResourceChange) -> Wording {
         ResourceChange::Drain { .. } => ("Drain", "Drain", true),
         ResourceChange::Autoscaler { change, .. } => match change {
             HoldChange::Pause => ("Pause", "Pause", false),
-            HoldChange::Hold { .. } => ("Hold", "Hold", false),
+            // A hold at 0 (KEDA) stops every pod of its workload, as a scale to 0 does.
+            HoldChange::Hold { replicas } => ("Hold", "Hold", *replicas == 0),
             HoldChange::Resume => ("Resume", "Resume", false),
         },
         ResourceChange::Disruption { change, .. } => match change {
@@ -283,9 +285,14 @@ fn hold_lines(change: HoldChange) -> Vec<String> {
 fn action_lines(action: &WriteAction) -> Vec<String> {
     match action {
         WriteAction::Resource(action) => change_lines(action.change()),
+        WriteAction::ApplyYaml(edit) if edit.stops_workload() => vec![STOPS_WORKLOAD.to_owned()],
         _ => Vec::new(),
     }
 }
+
+/// What an apply reviewed to set a workload's replicas to 0 says.
+pub(in crate::ui) const STOPS_WORKLOAD: &str =
+    "Replicas go to 0: every pod of this workload stops.";
 
 /// How many managed pods a drain's warning names.
 const WARNED_PODS: usize = 5;
@@ -1047,6 +1054,26 @@ mod tests {
             change_lines(&ResourceChange::Scale { from: 3, to: 0 }),
             ["Replicas: 3 to 0.", "Every pod of this workload stops."]
         );
+        // A KEDA hold at 0 stops every pod as a scale to 0 does: Enter cancels it. A hold at
+        // another count, a pause and a resume keep Enter.
+        use flint_core::autoscaler_hold::{HoldChange, HoldState};
+        let hold = |change| {
+            let change = ResourceChange::Autoscaler {
+                change,
+                from: HoldState::Scaling,
+            };
+            let wording = change_wording(&change);
+            let text = dialog_text_saying(&target(), wording, &[], &[], "prod");
+            assert_eq!(text.default_cancel, wording.deliberate);
+            wording.deliberate
+        };
+        assert!(
+            hold(HoldChange::Hold { replicas: 0 }),
+            "Enter cancels a hold at 0"
+        );
+        assert!(!hold(HoldChange::Hold { replicas: 2 }));
+        assert!(!hold(HoldChange::Pause));
+        assert!(!hold(HoldChange::Resume));
     }
 
     // covers UP-135: an HPA's hold says the range it sets and the one it saves, or keeps from the

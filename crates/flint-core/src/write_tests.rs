@@ -113,6 +113,7 @@ fn reviewed() -> ReviewedEdit {
         body: json!({"data": {"password": "aHVudGVyMg=="}}),
         secret: true,
         creates: false,
+        stops_workload: false,
         reviewed_spec: None,
         reviewed_metadata: None,
         before: String::new(),
@@ -532,4 +533,42 @@ fn an_apply_checks_only_the_metadata_keys_it_sets_or_removes() {
     let created = reviewed_metadata(&body, None, &dry_run);
     assert_eq!(altered_metadata(&created, &stripped), ["annotation note"]);
     assert!(altered_metadata(&created, &json!({})).len() == 2);
+}
+
+// covers UP-53: an apply stops a workload when the object its dry run stored asks for 0
+// replicas and the live one for another count, whatever the YAML typed said: a count the
+// server defaulted or an admission webhook set counts, and a workload already at 0 is not
+// stopped again.
+#[test]
+fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
+    let at = |replicas: Value| json!({"spec": {"replicas": replicas}});
+    let stops = |live: Value, reviewed: Value| stops_workload(&kind(), &live, &reviewed);
+    assert!(stops(at(json!(3)), at(json!(0))));
+    assert!(
+        stops(json!({"spec": {}}), at(json!(0))),
+        "no count read is not 0"
+    );
+    assert!(!stops(at(json!(3)), at(json!(2))));
+    assert!(!stops(at(json!(0)), at(json!(0))), "already stopped");
+    assert!(
+        !stops(at(json!(3)), json!({"spec": {}})),
+        "no count reviewed"
+    );
+    // A kind whose Scale paths are known is read there.
+    let widgets = KindInfo {
+        scale: crate::action_kinds::ScaleSubresource::Paths(
+            crate::action_kinds::ScalePaths::from_crd(".spec.size", ".status.size").unwrap(),
+        ),
+        resource: ApiResource {
+            group: "example.dev".into(),
+            version: "v1".into(),
+            api_version: "example.dev/v1".into(),
+            kind: "Widget".into(),
+            plural: "widgets".into(),
+        },
+        ..kind()
+    };
+    let size = |n: u32| json!({"spec": {"size": n, "replicas": 5}});
+    assert!(stops_workload(&widgets, &size(2), &size(0)));
+    assert!(!stops_workload(&widgets, &size(2), &size(1)));
 }

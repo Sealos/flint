@@ -135,7 +135,8 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     lift_protection(&app, &cluster.context, "UnlockCluster", "unlocked")?;
     open_live(&app, "deployments", 5)?;
 
-    // Delete: Escape and Enter both cancel it, and nothing is sent before Confirm.
+    // Delete: Escape and Enter both cancel it, and nothing is sent before Confirm; Confirm deletes
+    // the version reviewed.
     for key in ["escape", "enter"] {
         let text = confirmation(&app, "web", "workspace::DeleteObject")?;
         assert_names(&text, &cluster, "web");
@@ -143,6 +144,12 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
         dismiss(&app, key)?;
         assert!(fake.writes().is_empty(), "{key}: {:?}", fake.writes());
     }
+    let deployments = fake.gvr("deployments");
+    let version = |name: &str| {
+        fake.object(&deployments, Some("demo"), name)
+            .and_then(|o| o.pointer("/metadata/resourceVersion").cloned())
+    };
+    let reviewed = version("web").context("no web")?;
     confirmation(&app, "web", "workspace::DeleteObject")?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
@@ -150,10 +157,37 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     let delete = one_write(&writes, 0);
     assert_eq!(delete.method, Method::DELETE);
     assert_eq!(delete.path, "/apis/apps/v1/namespaces/demo/deployments/web");
+    // Only the version reviewed is deleted.
+    let sent: Value = serde_json::from_slice(&delete.body)?;
+    assert_eq!(sent["preconditions"]["uid"], "uid-web", "{sent}");
+    assert_eq!(sent["preconditions"]["resourceVersion"], reviewed, "{sent}");
     app.wait_for("/list/rows", Test::at_most(4))?;
 
+    // Delete after a change: podinfo changes (a status update) while its confirmation is open.
+    // Confirm deletes nothing and reviews it again, saying it changed; that review is cancelled.
+    confirmation(&app, "podinfo", "workspace::DeleteObject")?;
+    let mut changed = fake
+        .object(&deployments, Some("demo"), "podinfo")
+        .context("no podinfo")?;
+    changed["metadata"]["resourceVersion"] = "9001".into();
+    changed["status"]["observedGeneration"] = 9001.into();
+    fake.set_object(&deployments, changed);
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for(
+        "/dialog/text",
+        Contains("podinfo changed since the last review".into()),
+    )?;
+    assert_eq!(
+        fake.writes().len(),
+        1,
+        "no delete sent: {:?}",
+        fake.writes()
+    );
+    dismiss(&app, "escape")?;
+    assert_eq!(fake.writes().len(), 1, "{:?}", fake.writes());
+    assert!(fake.object(&deployments, Some("demo"), "podinfo").is_some());
+
     // Rollout restart: cancelled, then sent once, to podinfo alone.
-    let deployments = fake.gvr("deployments");
     let stored = || fake.object(&deployments, Some("demo"), "podinfo");
     let original = stored().context("no podinfo")?;
     assert!(original.pointer(RESTARTED_AT).is_none(), "{original}");
