@@ -276,7 +276,7 @@ fn name_taken(path: &Path, name: &str) -> SettingsError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{AiScope, SETTINGS_FILE, set_ai_exposed, set_trusted};
+    use crate::settings::{SETTINGS_FILE, set_trusted};
 
     fn pins(count: usize) -> Vec<ClusterPin> {
         (0..count)
@@ -580,11 +580,9 @@ cluster_sets = [
     }
 
     #[test]
-    fn saving_keeps_protection_and_exposure_settings() {
+    fn saving_keeps_protection_and_trust_settings() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "protect_local_clusters = true\n");
-        let scope = AiScope::new(vec!["team-a".into()], vec!["pods".into()]);
-        set_ai_exposed(dir.path(), "exposed", Some("https://exposed"), &scope).unwrap();
         set_trusted(dir.path(), "trusted", Some("https://trusted")).unwrap();
 
         create_cluster_set(dir.path(), "first", &pins(2)).unwrap();
@@ -599,10 +597,6 @@ cluster_sets = [
             settings
                 .trust("trusted", Some("https://trusted"))
                 .is_trusted()
-        );
-        assert_eq!(
-            settings.ai_scope("exposed", Some("https://exposed")),
-            Some(scope)
         );
     }
 

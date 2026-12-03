@@ -15,6 +15,7 @@ use flint_core::dashboard::{
     ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser, count_pending_claims,
     count_recent_warnings,
 };
+use flint_core::external_secrets::EsKind;
 use flint_core::metrics_trend::TrendStore;
 use flint_core::problems::{Problem, ProblemSubject, Scaler, WorkloadKind};
 use flint_core::telemetry::{
@@ -42,6 +43,10 @@ pub struct ProblemList {
     pub kind: &'static str,
     /// Empty when the tile counts nothing: the list then shows no rows.
     pub filter: ObjectFilter,
+}
+
+pub(super) fn preferred_external_secrets_list(lists: &[ProblemList]) -> Option<&ProblemList> {
+    lists.iter().find(|list| list.filter.objects.len() > 0)
 }
 
 /// The lists behind each tile: one, one per kind for a tile that counts several, or none while
@@ -581,8 +586,10 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
         problems: Arc::from([]),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
+        grouped_external_secrets: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now),
         metrics: MetricsCheck::Waiting,
         capacity: None,
@@ -640,6 +647,14 @@ fn list(kind: &'static str, label: &str, objects: CountedObjects) -> ProblemList
     }
 }
 
+/// The most likely cause of an External Secrets failure comes first.
+pub(in crate::ui) const EXTERNAL_SECRETS_LIST_ORDER: [EsKind; EsKind::ALL.len()] = [
+    EsKind::SecretStore,
+    EsKind::ClusterSecretStore,
+    EsKind::ClusterExternalSecret,
+    EsKind::ExternalSecret,
+];
+
 /// The lists behind each tile, from the problems and counts of one snapshot.
 pub(in crate::ui) fn lists_of(
     problems: &[Problem],
@@ -654,6 +669,7 @@ pub(in crate::ui) fn lists_of(
     let mut stateful_sets = CountedObjects::default();
     let mut daemon_sets = CountedObjects::default();
     let mut scalers = Scaler::ALL.map(|_| CountedObjects::default());
+    let mut eso = EsKind::ALL.map(|_| CountedObjects::default());
     for problem in problems {
         match &problem.id.subject {
             ProblemSubject::Container {
@@ -694,6 +710,13 @@ pub(in crate::ui) fn lists_of(
             } => {
                 let namespace = Some(namespace.as_str()).filter(|n| !n.is_empty());
                 scalers[scaler.index()].insert(namespace, name, uid.as_deref());
+            }
+            ProblemSubject::ExternalSecrets(subject) => {
+                eso[subject.kind as usize].insert(
+                    subject.namespace.as_deref(),
+                    &subject.name,
+                    subject.uid.as_deref(),
+                );
             }
         }
     }
@@ -740,6 +763,20 @@ pub(in crate::ui) fn lists_of(
         let shown = list(scaler_list_kind(scaler), scaler_list_label(scaler), objects);
         lists.insert(category, vec![shown]);
     }
+    lists.insert(
+        ProblemCategory::ExternalSecrets,
+        EXTERNAL_SECRETS_LIST_ORDER
+            .into_iter()
+            .map(|kind| {
+                let objects = std::mem::take(&mut eso[kind as usize]);
+                list(
+                    kind.qualified_plural(),
+                    "External Secrets problems",
+                    objects,
+                )
+            })
+            .collect(),
+    );
     lists
 }
 

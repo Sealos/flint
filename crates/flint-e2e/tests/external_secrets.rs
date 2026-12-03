@@ -12,10 +12,12 @@ use flint_core::external_secrets::{
 };
 use flint_core::handle::{Command, Event, PinnedReadError, ReadPin};
 use flint_core::{Settings, read};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, fixtures};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb};
 
 #[allow(dead_code)]
 mod core_support;
+mod eso_support;
+use eso_support::fixtures_with_operator;
 use k8s_openapi::jiff::SignedDuration;
 use serde_json::{Value, json};
 
@@ -27,54 +29,6 @@ const SENTINEL_B64: &str = "ZG8tbm90LXJlYWQtN2YzYQ==";
 
 fn gvr(plural: &str) -> Gvr {
     Gvr::new(GROUP, "v1", plural)
-}
-
-/// The committed fixtures plus the operator's four kinds, served at `v1` (preferred) and
-/// `v1beta1`, as a cluster with the operator's CRDs installed.
-fn fixtures_with_operator(dir: &Path) {
-    copy_dir(Path::new(fixtures::FIXTURES_DIR), dir);
-    let resource = |plural: &str, kind: &str, scope: &str, version: &str| {
-        json!({
-            "resource": plural,
-            "responseKind": {"group": GROUP, "kind": kind, "version": version},
-            "scope": scope,
-            "singularResource": kind.to_lowercase(),
-            "verbs": ["delete", "deletecollection", "get", "list", "patch", "create",
-                "update", "watch"],
-        })
-    };
-    let version = |version: &str| {
-        json!({
-            "freshness": "Current",
-            "version": version,
-            "resources": [
-                resource("externalsecrets", "ExternalSecret", "Namespaced", version),
-                resource("clusterexternalsecrets", "ClusterExternalSecret", "Cluster", version),
-                resource("secretstores", "SecretStore", "Namespaced", version),
-                resource("clustersecretstores", "ClusterSecretStore", "Cluster", version),
-            ],
-        })
-    };
-    let path = dir.join("discovery/apis.json");
-    let mut groups = fixtures::read_json(&path).unwrap();
-    groups["items"].as_array_mut().unwrap().push(json!({
-        "metadata": {"name": GROUP},
-        "versions": [version("v1"), version("v1beta1")],
-    }));
-    fixtures::write_json(&path, &groups).unwrap();
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 async fn start_with_operator(dir: &Path) -> FakeApiServer {
@@ -621,6 +575,17 @@ async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is
     let (pin_a, pin_b) = (pin_for(&core, "a").await, pin_for(&core, "b").await);
     assert_ne!(pin_a.server, pin_b.server, "each member has its own server");
 
+    // The core watches the operator's kinds on each member for its problems. Once those watches
+    // run, every new list of them on a server is a pinned read's.
+    watching_the_operator(&a).await;
+    watching_the_operator(&b).await;
+    let lists = |server: &FakeApiServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.verb == Verb::List && r.path.contains(GROUP))
+            .count()
+    };
     let operator = |server: &FakeApiServer| {
         server
             .requests()
@@ -628,27 +593,28 @@ async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is
             .filter(|r| r.path.contains(GROUP))
             .count()
     };
+    let (listed_a, listed_b) = (lists(&a), lists(&b));
     let read_a = core
         .handle
         .external_secrets("a", &pin_a, kinds.clone())
         .await
         .unwrap();
     assert_eq!(read_a.external_secrets.items().len(), 4);
-    assert!(operator(&a) > 0);
-    assert_eq!(operator(&b), 0, "a's read asked nothing of b");
+    assert!(lists(&a) > listed_a);
+    assert_eq!(lists(&b), listed_b, "a's read asked nothing of b");
     let read_b = core
         .handle
         .external_secrets("b", &pin_b, kinds.clone())
         .await
         .unwrap();
     assert_eq!(read_b.external_secrets.items().len(), 4);
-    assert!(operator(&b) > 0);
+    assert!(lists(&b) > listed_b);
 
     // b is repointed at another server: its pinned reads are refused, a's are not.
     flint_e2e::fake_api::write_kubeconfigs(&path, &[(&a, "a", None), (&moved_to, "b", None)])
         .unwrap();
     core.handle.reload_kubeconfig().await.unwrap();
-    let (asked_a, asked_b) = (operator(&a), operator(&b));
+    let (listed_a, asked_b) = (lists(&a), operator(&b));
     assert_eq!(
         core.handle
             .external_secrets("b", &pin_b, kinds.clone())
@@ -669,5 +635,25 @@ async fn up_129_set_members_are_read_on_their_own_servers_and_a_repointed_one_is
             .is_ok(),
         "the other member is still read"
     );
-    assert!(operator(&a) > asked_a);
+    assert!(lists(&a) > listed_a);
+}
+
+/// Waits until `server` has been asked to watch each of the operator's four kinds.
+async fn watching_the_operator(server: &FakeApiServer) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let watched: std::collections::BTreeSet<String> = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.verb == Verb::Watch && r.path.contains(GROUP))
+                .map(|r| r.path)
+                .collect();
+            if watched.len() == EsKind::ALL.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the core watches the operator's kinds");
 }

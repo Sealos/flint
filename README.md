@@ -4,9 +4,7 @@ Flint is a fast, native Kubernetes app for your Mac that keeps many clusters in 
 them as a cluster set, keep them watched in the background, and get a desktop alert when one gets a new problem.
 
 Flint is written in Rust with [GPUI](https://www.gpui.rs/), so it starts
-fast, stays light on memory, and keeps up with large clusters. It runs on macOS and, best effort, Linux. It also ships
-a read-only [MCP](https://modelcontextprotocol.io/) server, `flint mcp`, that lets Claude Code and other AI agents
-read only the clusters you choose (see [MCP server for AI agents](#mcp-server-for-ai-agents)).
+fast, stays light on memory, and keeps up with large clusters. It runs on macOS and, best effort, Linux.
 
 ## Many clusters, one window
 
@@ -21,133 +19,6 @@ read only the clusters you choose (see [MCP server for AI agents](#mcp-server-fo
   clicking it opens that cluster. Notifications are off by default and need `Flint.app`.
 
 See [Status](#status) for everything else that works today.
-
-## MCP server for AI agents
-
-A supporting part of Flint: the desktop app is where you choose which clusters agents may read, and the server is one
-command.
-
-```sh
-claude mcp add flint -- /usr/local/bin/flint mcp     # after installing Flint and exposing a cluster
-```
-
-`flint mcp` serves the Model Context Protocol over stdio. What an agent gets:
-
-- **Only the clusters you choose.** Nothing is exposed by default. You opt in per cluster with **Expose to AI** (the
-  robot button next to a cluster in the sidebar, which asks you to confirm the context and its server; exposed
-  clusters show an "AI" badge). An exposure is tied to the context's API server URL, so a context that is re-pointed,
-  or has the same name in another `KUBECONFIG`, is not exposed until you expose it again. The list is read again on
-  every call, so a change in the app applies to the next call without restarting the agent. A call naming any other
-  cluster fails as if it did not exist.
-- **Only the namespaces and kinds you choose.** The Expose to AI dialog (and Edit AI Scope, from a cluster's agent
-  activity or the palette) can limit a cluster to some namespaces and kinds. With namespaces chosen, cluster-wide kinds such as nodes
-  are hidden unless you check them. Lists across all namespaces, events and pod logs stay inside the scope, and a
-  request outside it gets one "outside the scope" error, the same whether what it named exists or not, so an agent
-  cannot probe what else exists.
-  Text the agent may read can still name things outside the scope (the node a pod runs on), and an older `flint mcp`
-  binary ignores scopes, so point agents at the Flint you configure.
-- **Read-only.** The tools list clusters, resource kinds, objects, events, and pod logs, and nothing else: no tool
-  creates, changes, or deletes anything, and there is no exec or port-forward.
-- **Credentials redacted.** Secret values are always redacted. In pod logs, event messages, other message fields
-  (status, conditions, container termination messages, and list columns), annotations and container `args` and
-  `command`, values that look like credentials are replaced with a marker such as `[REDACTED:password]`, and each
-  result says how many were replaced: `Authorization` and bearer tokens, `Cookie` and `Set-Cookie` headers, passwords
-  in URLs and MySQL DSNs, registry `auth` values in docker config JSON, AWS, GCP, GitHub, GitLab, Slack, Stripe, OpenAI
-  and Anthropic keys and tokens, Slack webhooks, Azure SAS signatures, JWTs, private key blocks, and the values of
-  `password=`, `secret:`, `token=` and `api_key=` style pairs and flags. Flint's own log viewer and events are
-  unchanged: they show text as written.
-- **Bounded.** Lists, events and logs have default and maximum sizes, and when output is cut short the result says
-  so. At most 16 calls run at once (more wait, and past 64 they are refused), each for at most 60 seconds, and an
-  agent that stops reading replies stops getting new calls run.
-- **Best-effort activity log.** Flint records call metadata in its config directory, including when the call ran,
-  the cluster and tool, what it named (kind, namespace, object, container), how much came back, and whether it was
-  cut short or denied. A writer that cannot acquire the log lock within one second skips the record. The log stores
-  only metadata. Click a cluster's "AI" badge or run Show Agent Activity… from the palette to see its calls as they
-  are recorded.
-
-Redaction is pattern matching, so a credential in an unusual format can still get through. Everything else,
-including ConfigMaps and `env` values in pod specs, is sent as the cluster returns it. Only expose clusters whose
-contents, logs and events you are willing to send to your AI provider. The full rules are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#mcp-server).
-
-### Add it to an agent
-
-[Install Flint](#install-from-a-release), link its binary to `/usr/local/bin/flint` (the DMG install shows how, the
-command-line archive installs it there), expose a cluster in the app, then register the server with Claude Code:
-
-```sh
-claude mcp add flint -- /usr/local/bin/flint mcp
-```
-
-The path stays the same when you update Flint or switch between the DMG and the archive. After
-`cargo build --release`, use `"$PWD/target/release/flint"`.
-
-On Linux, register the AppImage the same way; it passes `mcp` through to `flint`:
-
-```sh
-claude mcp add flint -- "$HOME/.local/bin/flint" mcp
-```
-
-Without FUSE, give every `flint mcp` launch its own `TMPDIR` (see [Linux](#linux-appimage)), so it cannot clash with
-the app or another agent's server:
-
-```sh
-claude mcp add flint -- sh -c 'd=$(mktemp -d) || exit 1; TMPDIR=$d APPIMAGE_EXTRACT_AND_RUN=1 "$HOME/.local/bin/flint" mcp; s=$?; rm -rf "$d"; exit $s'
-```
-
-Other MCP clients (Claude Desktop, Cursor) take the same command: `/path/to/flint mcp`.
-
-The app and an agent can read different kubeconfig files: an app opened from Finder ignores a `KUBECONFIG` exported in
-your shell, and an agent started from a terminal inherits it. If a cluster you exposed is in none of the files the
-server read, `list_clusters` says so and lists those files. Add the missing file to `kubeconfig_paths` in
-`settings.toml`, which the app and the server both read.
-
-Where the app cannot run, for example on a Linux server or in a devcontainer, install the
-[static `flint-mcp`](#linux-mcp-server-only-flint-mcp) and register it the same way, without `mcp`:
-
-```sh
-claude mcp add flint -- "$HOME/.local/bin/flint-mcp"
-```
-
-### Expose a cluster without the app
-
-The Expose to AI dialog writes one `ai_exposed_clusters` entry to `settings.toml` per cluster. Without the app, add
-the entry yourself, in the settings file of the machine the server runs on: `$FLINT_CONFIG_DIR/settings.toml` if
-that is set, else `$XDG_CONFIG_HOME/flint/settings.toml` on Linux (default `~/.config/flint/settings.toml`). An entry pins the context name to the API server URL it points to now; print
-that URL with:
-
-```sh
-kubectl config view --minify --context staging -o jsonpath='{.clusters[0].cluster.server}'
-```
-
-```toml
-[[ai_exposed_clusters]]
-context = "staging"
-server = "https://staging.example.com:6443"
-# namespaces = ["shop"]                 # optional: only these namespaces (missing or empty: all)
-# kinds = ["pods", "deployments.apps"]  # optional: only these kinds (missing or empty: all)
-```
-
-Kinds are written as for `kubectl get`: plural, singular, Kind or short name (`pods`, `pod`, `Pod`, `po`), with
-`.group` when needed. A name that matches no kind, or several, grants nothing, and so does a name without a group
-while part of API discovery is failing. `list_clusters` reports such names as
-`unmatched_kinds`, and namespaces that do not exist as `unmatched_namespaces`. The server logs them once to stderr.
-When it could not check everything, it says so in `check_incomplete`, with a count in `unchecked_namespaces`.
-
-An empty list (`namespaces = []`) means no limit, not no access: to keep agents away from a cluster, remove its entry.
-If the file already has `ai_exposed_clusters` as an inline array (`ai_exposed_clusters = [...]`), add the entry to
-that array instead; TOML doesn't allow both forms for one key, and an invalid file turns every exposure off.
-
-- **Pinned.** Both must match: if the context is later re-pointed to another server, or another kubeconfig file has a
-  context of the same name at another server, it is hidden from agents until you update `server`. A trailing slash
-  does not matter.
-- **Checked.** A misspelt key (`namespace` for `namespaces`), or the same context and server listed twice, makes the
-  file invalid. Then nothing is exposed: every call fails and says that `settings.toml` is invalid, with the unknown
-  field and its line and column but no value from the file. The server logs the same reason on stderr when it starts.
-- **Read again on every call**, so an edit applies to the agent's next call without a restart.
-- **Read-only either way.** The entry decides what the server may read, never what it may do: it has no tool that
-  creates, changes or deletes anything. It reads with the kubeconfig's credentials, so a user with read-only RBAC
-  limits it further.
 
 ## Status
 
@@ -199,8 +70,9 @@ Flint is in early development.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.
-- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject and Karpenter NodePool and NodeClaim lists
-  shows only rows with problems, by the same rules as the overview and the alerts.
+- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject, Karpenter NodePool and NodeClaim, and
+  External Secrets lists shows the rows with problems. The **External Secrets problems** count and alerts group
+  failing ExternalSecrets under their broken store or failing ClusterExternalSecret, with an affected count.
 - CPU and memory usage from metrics-server: columns in pod, node and workload lists, drawn as bars against the
   row's request and limit (or the node's allocatable), and rings in the detail pane. A cluster overview and the set
   dashboard show CPU and memory sparklines over the metrics history, 1 to 24 hours (6 by default, a setting with a
@@ -217,8 +89,7 @@ Flint is in early development.
 - Connections through an HTTP CONNECT or SOCKS5 proxy: a kubeconfig cluster's `proxy-url`, the `[proxy]` setting or
   `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Helm cannot use a
   SOCKS proxy yet. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
-  through it, and running port forwards reconnect on the same local ports (one that can't ends and says why). A
-  running `flint mcp` picks up a proxy saved in `settings.toml` on its next call.
+  through it, and running port forwards reconnect on the same local ports (one that can't ends and says why).
 - Regex search in logs: **Toggle Regex Search** (⌥⌘R) reads the search and the Matching Lines Only filter as a regular
   expression, and says why when it is invalid.
 - Fleet actions on a cluster set: **Rollout Restart Across Set…** and **Scale Across Set…** from a Deployment,
@@ -231,9 +102,8 @@ Flint is in early development.
 - A set member that needs a sign-in can be signed in from the set view.
 - A cluster overview's Recent activity lists Deployment rollouts (started, progressing, complete, stalled) next to
   Warning events. Quit and Close Window ask first while port forwards are running.
-- A read-only MCP server, `flint mcp`, for AI agents, limited to the clusters you expose.
-- Builds for macOS (Apple Silicon and Intel) and, best effort, Linux (x86_64 and arm64). From 0.5.0, the 24
-  uploaded release files have [build provenance](#verify-a-download); GitHub's source archives do not.
+- Builds for macOS (Apple Silicon and Intel) and, best effort, Linux (x86_64 and arm64). From 0.5.0, every
+  uploaded release file has [build provenance](#verify-a-download); GitHub's source archives do not.
 
 **Coming next:**
 
@@ -274,7 +144,7 @@ once per downloaded version, either way:
 - remove the quarantine flag in a terminal: `xattr -dr com.apple.quarantine /Applications/Flint.app`.
 
 On macOS 15 and later, Control-click > Open no longer gets past this check. Until you allow it, macOS also stops
-`Flint.app/Contents/MacOS/flint` run from a terminal, `flint mcp` included. A DMG downloaded with `gh` or `curl` is not
+`Flint.app/Contents/MacOS/flint` run from a terminal. A DMG downloaded with `gh` or `curl` is not
 quarantined and opens directly.
 
 **Environment.** Opened from Finder, the Dock or Spotlight, Flint gets no terminal environment. It runs your login
@@ -288,10 +158,9 @@ unless you add files with `kubeconfig_paths`.
 Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Before attaching a log to a bug report,
 remove cluster names, server URLs and other private details. See [Build and run](#build-and-run) for log levels and rotation.
 
-**The command-line binary.** The app's executable is also the `flint` command, for `flint mcp` (see
-[MCP server for AI agents](#mcp-server-for-ai-agents)) and `flint --version`. `flint --help` lists its commands,
-options and the environment variables it reads. Until the Homebrew cask puts it on your
-`PATH`, link it to `/usr/local/bin/flint`, one stable path for your shell and your MCP client configs. `-f` replaces a
+**The command-line binary.** The app's executable is also the `flint` command, for `flint --version`.
+`flint --help` lists its commands, options and the environment variables it reads. Until the Homebrew cask puts it on
+your `PATH`, link it to `/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a
 `flint` installed earlier from the command-line archive below:
 
 ```sh
@@ -334,12 +203,11 @@ flint                                   # opens the window
 ```
 
 **Host libraries.** The AppImage bundles what a desktop may lack, but takes glibc, fontconfig and libxcb from the
-host; without them it does not start at all, not even `--version` or `mcp`. Every desktop has them. On a minimal or
+host; without them it does not start at all, not even `--version`. Every desktop has them. On a minimal or
 headless system install them (on Debian and Ubuntu: `libfontconfig1 libxcb1`, listed in
 [`packaging/linux/ubuntu-runtime-packages.txt`](packaging/linux/ubuntu-runtime-packages.txt); CI runs the AppImage in
 a clean `ubuntu:24.04` with only those). The window also needs an X11 or Wayland session and a GPU driver with
-Vulkan or OpenGL ES (Mesa on most systems). To run only the MCP server on a headless system, an older distribution or
-in a container, use the [static `flint-mcp`](#linux-mcp-server-only-flint-mcp) instead: it needs none of these.
+Vulkan or OpenGL ES (Mesa on most systems).
 
 **FUSE.** AppImages mount themselves with FUSE (the `fusermount` or `fusermount3` command). Without it, for example
 in a container, set `APPIMAGE_EXTRACT_AND_RUN=1` to extract to `$TMPDIR` and run from there instead. Give each such
@@ -356,32 +224,6 @@ Window is Ctrl-Shift-W (Ctrl-W closes the active dock tab, or the window when th
 are Ctrl; [Keys](#keys) marks the exceptions. A focused shell keeps Ctrl with a letter or symbol, including Ctrl-P,
 Ctrl-[, Ctrl-J, Ctrl-W and Ctrl-Q, while Ctrl-Shift shortcuts stay Flint's and Ctrl-Shift-W closes the shell tab.
 Settings and state live in `~/.config/flint/` (`$XDG_CONFIG_HOME/flint/`).
-
-### Linux MCP server only (`flint-mcp`)
-
-Releases after v0.2.1 also have the MCP server on its own, for x86_64 and aarch64:
-`flint-mcp-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` and `flint-mcp-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz`. It is
-the same read-only server as `flint mcp`, without the desktop app. It is a static binary that needs no system
-libraries, not even glibc, so it runs where the AppImage does not: Ubuntu 22.04 and other older distributions, minimal
-containers and devcontainers. CI runs it in a bare `ubuntu:22.04`. A kubeconfig without `certificate-authority-data`
-relies on the system's CA certificates, so a minimal image needs `ca-certificates` installed (or the cluster's CA in
-the kubeconfig). The archive includes musl's license (`LICENSE-MUSL`), since the binary links it statically.
-
-```sh
-gh release download -R Sealos/flint --pattern 'flint-mcp-*-x86_64-unknown-linux-musl.tar.gz*'   # or aarch64
-sha256sum -c flint-mcp-*-x86_64-unknown-linux-musl.tar.gz.sha256 &&
-  tar -xzf flint-mcp-*-x86_64-unknown-linux-musl.tar.gz &&
-  install -D -m 755 flint-mcp/flint-mcp ~/.local/bin/flint-mcp &&
-  "$HOME/.local/bin/flint-mcp" --version
-claude mcp add flint -- "$HOME/.local/bin/flint-mcp"
-```
-
-It reads kubeconfig as `flint` does (`KUBECONFIG`, else `~/.kube/config`, plus `kubeconfig_paths`), and its settings
-from `~/.config/flint/settings.toml` (`$XDG_CONFIG_HOME/flint/`, or `$FLINT_CONFIG_DIR` if set), where it also
-writes its activity log. Like `flint`, it takes `PATH` from your login shell when it starts, so exec auth plugins
-(`aws`, `gke-gcloud-auth-plugin`, `kubelogin`) are found; set `path` in `settings.toml` to skip the shell. It exposes
-nothing until `settings.toml` says so: see [Expose a cluster without the app](#expose-a-cluster-without-the-app).
-The binary is unsigned; see [Verify a download](#verify-a-download).
 
 ### Verify a download
 
@@ -492,7 +334,7 @@ watch_mode = "all"                # or "on_view"
 # big-prod-cluster = "on_view"
 
 # Names Flint shows for clusters, by context name (right-click a cluster to rename it). Flint only:
-# kubeconfig is not changed, and AI agents and shells keep the context name.
+# kubeconfig is not changed, and shells keep the context name.
 [cluster_names]
 # "arn:aws:eks:eu-west-1:123456789012:cluster/example" = "example-eu"
 
@@ -502,15 +344,6 @@ watch_mode = "all"                # or "on_view"
 # context = "staging"
 # server = "https://staging.example.com:6443"
 # tag = "yellow"
-
-# Clusters flint mcp may see, written by the sidebar's Expose to AI toggle. Each entry is a
-# context name and the API server URL it pointed to when you exposed it; if the context later
-# points elsewhere, it is hidden from agents and the sidebar shows "Changed".
-# [[ai_exposed_clusters]]
-# context = "kind-flint-dev"
-# server = "https://127.0.0.1:6443"
-# namespaces = ["shop"]          # optional: only these namespaces (empty or missing: all)
-# kinds = ["pods", "deployments.apps"]  # optional: only these kinds (empty or missing: all)
 
 # Warning thresholds of the cluster overview, written by Settings > Thresholds and Cluster overrides (and Set Pending
 # Pod Threshold…): percent of allocatable (1 to 100), counts per hour (1 to 10000) and seconds (1 to 86400). Defaults:
@@ -545,8 +378,8 @@ watch_mode = "all"                # or "on_view"
 # enabled = false
 
 # Clusters Flint may change (and open shells in) without asking, written by Trust This Cluster in
-# the sidebar's lock menu. Pinned to the server like exposure: a re-pointed context is protected
-# again. Known local clusters are unlocked anyway: a context named exactly kind, minikube,
+# the sidebar's lock menu. Pinned to the server like colour tags: a re-pointed context is
+# protected again. Known local clusters are unlocked anyway: a context named exactly kind, minikube,
 # docker-desktop or orbstack, or starting with kind-, whose server is on this machine (localhost or
 # *.localhost, 127.x.x.x, ::1, Docker Desktop's kubernetes.docker.internal). Any other context on
 # those addresses is protected: unlock or trust it. So is a local cluster on another address, such
@@ -559,14 +392,15 @@ watch_mode = "all"                # or "on_view"
 # server = "https://staging.example.com:6443"
 ```
 
-The app watches `settings.toml` and your kubeconfig files and picks up changes without a restart.
+The app watches `settings.toml` and your kubeconfig files and picks up changes without a restart. Keys Flint does not
+know are ignored, so a key left by an older version, such as the removed AI exposure list, does no harm.
 
-Flint and `flint mcp` log to stderr and share a diagnostic file. On macOS it is `~/Library/Logs/Flint/flint.log`.
+Flint logs to stderr and to a diagnostic file. On macOS it is `~/Library/Logs/Flint/flint.log`.
 On Linux it is `$XDG_STATE_HOME/flint/flint.log`, defaulting to `~/.local/state/flint/flint.log`. The file stores
 Flint's own diagnostics with credential redaction and rotates at 4 MiB, keeping three older files (`flint.log.1`
-through `flint.log.3`). If the file is unavailable, logging continues on stderr. MCP uses stdout for the protocol.
+through `flint.log.3`). If the file is unavailable, logging continues on stderr.
 
-By default stderr shows warnings and errors, and `flint --verbose` (or `flint mcp --verbose`) adds info. The file
+By default stderr shows warnings and errors, and `flint --verbose` adds info. The file
 records info and above by default, so a bug report has context. A valid `FLINT_LOG` takes precedence over `--verbose`
 and sets the filter for both destinations, for example `FLINT_LOG=debug` or `FLINT_LOG=flint_core=debug`; `off` turns
 both off. On stderr the filter applies to Flint's own events, and other crates are capped at warnings and errors
@@ -653,7 +487,7 @@ suite: every test compiles and a named subset runs. Pushes to `master` and PRs t
 in that script, including the CI files, run the full suite. See
 [Which tests a pull request runs](docs/TESTING.md).
 
-- **CI (Linux):** `cargo fmt --check`, and for `flint-core` and `flint-mcp`: clippy with `-D warnings`,
+- **CI (Linux):** `cargo fmt --check`, and for `flint-core`: clippy with `-D warnings`,
   tests as a separate job per crate, and `cargo doc` with `-D warnings`. For the app,
   `linux (flint-app)` runs its clippy and view tests, and `appimage (x86_64)` packages a release build with
   `scripts/package-appimage.sh` and smoke-tests it with `scripts/smoke-appimage.sh`.
@@ -662,9 +496,8 @@ in that script, including the CI files, run the full suite. See
   runners cost about ten times as much as Linux ones, so only work that needs macOS runs there.
 - **macOS packaging, `macos-app (dmg)`:** on PRs that touch the DMG packaging, packages `Flint.app` and its DMG and
   runs `scripts/smoke-macos-app.sh` and its self-test (`scripts/smoke-macos-app-test.sh`). Not required.
-- **Cluster e2e (Linux):** a kind cluster set up by `scripts/cluster-fixtures.sh`, then the `flint-core` and
-  `flint-mcp` tests with `--include-ignored`, the MCP ones through the GPUI-free `flint-mcp` binary. Runs on PRs that
-  touch core or MCP, on master, and nightly (which adds the API-server restart test).
+- **Cluster e2e (Linux):** a kind cluster set up by `scripts/cluster-fixtures.sh`, then the `flint-core` tests with
+  `--include-ignored`. Runs on PRs that touch core, on master, and nightly (which adds the API-server restart test).
 - **Lint (Linux):**
   - `cargo deny check` (advisories, licenses, bans, sources; config in `deny.toml`);
   - `cargo machete` (unused dependencies);
@@ -688,7 +521,7 @@ in that script, including the CI files, run the full suite. See
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
 [Conventional Commits](https://www.conventionalcommits.org/) on `master`. Commit subjects and PR titles follow that
-format, for example `feat(mcp): …` or `fix(core): …`.
+format, for example `feat(app): …` or `fix(core): …`.
 
 The type decides what the release notes show. `feat`, `fix` and `perf` are listed; `refactor`, `docs`, `test`, `ci`,
 `build`, `chore` and `style` are hidden (`release-please-config.json`). Use `feat` only for something a person using
@@ -704,18 +537,16 @@ server, is `refactor`, `test` or `chore` (or `fix` when it repairs a bug a user 
    `flint-vX.Y.Z-macos-universal.dmg` (`scripts/package-macos-app.sh`) and mounts the DMG to check it
    (`scripts/smoke-macos-app.sh`). In parallel it builds an AppImage on x86_64 and aarch64 Ubuntu
    runners (`scripts/package-appimage.sh`): `flint-vX.Y.Z-linux-x86_64.AppImage` and
-   `flint-vX.Y.Z-linux-aarch64.AppImage`, and the MCP server alone as a static musl binary on the same runners
-   (`scripts/package-mcp-linux.sh`): `flint-mcp-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` and
-   `flint-mcp-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz`, each run in a bare `ubuntu:22.04` with the MCP e2e tests.
+   `flint-vX.Y.Z-linux-aarch64.AppImage`.
    Each binary also gets a CycloneDX SBOM, and every file comes with its SHA-256 checksum. The build jobs hold a
-   read-only token. An `attest` job records build provenance for those 24 files, then a separate `upload` job
+   read-only token. An `attest` job records build provenance for those 16 files, then a separate `upload` job
    attaches them to the draft.
-4. Once every upload has succeeded, a `publish` job checks that all 24 files are on the draft and match their
+4. Once every upload has succeeded, a `publish` job checks that all 16 files are on the draft and match their
    checksums, then publishes the release.
 
 Until the first signed release, release binaries are **unsigned** (the app only ad-hoc signed). macOS blocks the
-first launch of a browser download until you allow it ([Install from a release](#install-from-a-release)). AppImages
-and the `flint-mcp` archives stay unsigned.
+first launch of a browser download until you allow it ([Install from a release](#install-from-a-release)). AppImages stay
+unsigned.
 
 After every published release:
 
@@ -739,8 +570,8 @@ The version lives in the workspace `Cargo.toml` (marked `x-release-please-versio
 - [Website](https://sealos.github.io/flint/): the static site in `site/`, published by `.github/workflows/pages.yml`
 - [Architecture](docs/ARCHITECTURE.md)
 - [Terminal-style keymap](docs/KEYMAP.md)
-- [Run `flint-mcp` in a Kubernetes pod](docs/FLINT-MCP-IN-POD.md)
 - [Release checklist](docs/RELEASING.md)
+- [1.0 launch checklist](docs/release/launch-checklist-1.0.md)
 - [Architecture decision records](docs/adr/)
 
 ## License

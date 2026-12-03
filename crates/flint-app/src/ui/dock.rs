@@ -1,6 +1,6 @@
 //! The bottom dock (#13): a resizable panel under the main area with one tab per session that
-//! outlives navigation (UP-42): log tabs, shell tabs (#14) and a cluster's agent activity
-//! (UP-16); AI log analysis (#56) next. Tabs
+//! outlives navigation (UP-42): log tabs, shell tabs (#14), comparisons, port-forwards and Helm
+//! releases; AI log analysis (#56) next. Tabs
 //! keep running when the user switches clusters or views, and end only when closed. Each tab
 //! names the cluster its session runs on and is pinned to it: the context and the API server it
 //! pointed at ([`TabCluster`]). The strip scrolls the active tab into view, and a tab list at its
@@ -37,7 +37,6 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::activity_view::ActivityView;
 use super::compare::CompareView;
 pub use super::dock_model::TabStatus;
 use super::dock_model::{self, LiveSessions, StripFit, TabCluster, chip_labels, chip_tooltip};
@@ -94,8 +93,6 @@ pub fn dock_height(saved: Option<u32>, window_height: f32, two_row_header: bool)
 pub enum TabKey {
     Logs(LogRequest),
     Shell(ShellRequest),
-    /// A cluster's agent activity: no session, one tab per cluster.
-    Activity(ClusterId),
     /// An object compared across clusters, opened from this context: no session.
     Compare(ClusterId, CompareTarget),
     /// A cluster's port-forward panel: one tab per cluster.
@@ -110,10 +107,9 @@ impl TabKey {
         match self {
             TabKey::Logs(request) => &request.cluster,
             TabKey::Shell(request) => &request.cluster,
-            TabKey::Activity(cluster)
-            | TabKey::Compare(cluster, _)
-            | TabKey::Forwards(cluster)
-            | TabKey::Helm(cluster) => cluster,
+            TabKey::Compare(cluster, _) | TabKey::Forwards(cluster) | TabKey::Helm(cluster) => {
+                cluster
+            }
         }
     }
 }
@@ -146,7 +142,6 @@ pub trait DockItem {
 pub enum DockTab {
     Logs(Entity<LogView>),
     Shell(Entity<TerminalView>),
-    Activity(Entity<ActivityView>),
     Compare(Entity<CompareView>),
     Forwards(Entity<PortForwardsView>),
     Helm(Entity<HelmView>),
@@ -157,7 +152,6 @@ impl DockTab {
         match self {
             DockTab::Logs(view) => view.read(cx),
             DockTab::Shell(view) => view.read(cx),
-            DockTab::Activity(view) => view.read(cx),
             DockTab::Compare(view) => view.read(cx),
             DockTab::Forwards(view) => view.read(cx),
             DockTab::Helm(view) => view.read(cx),
@@ -168,7 +162,6 @@ impl DockTab {
         match self {
             DockTab::Logs(view) => view.clone().into(),
             DockTab::Shell(view) => view.clone().into(),
-            DockTab::Activity(view) => view.clone().into(),
             DockTab::Compare(view) => view.clone().into(),
             DockTab::Forwards(view) => view.clone().into(),
             DockTab::Helm(view) => view.clone().into(),
@@ -197,7 +190,6 @@ fn observe(tab: &DockTab, id: u64, cx: &mut Context<Dock>) -> Subscription {
     match tab {
         DockTab::Logs(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Shell(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
-        DockTab::Activity(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Compare(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Forwards(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Helm(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
@@ -474,10 +466,7 @@ impl Dock {
                 TabKey::Shell(_) => (false, &mut live.shells),
                 TabKey::Logs(request) => (request.previous, &mut live.logs),
                 // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
-                TabKey::Activity(_)
-                | TabKey::Compare(..)
-                | TabKey::Forwards(_)
-                | TabKey::Helm(_) => continue,
+                TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => continue,
             };
             if dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous) {
                 *count += 1;
@@ -844,6 +833,7 @@ impl Dock {
         if self.tab(id).is_none() {
             return;
         }
+        self.dismiss_forward_menus(cx);
         self.active = Some(id);
         self.set_visible(true, false, cx);
         self.reveal_active();
@@ -856,6 +846,15 @@ impl Dock {
         if let Some(tab) = self.active_tab() {
             let focus = tab.item(cx).tab_focus();
             window.focus(&focus, cx);
+        }
+    }
+
+    /// Closes every open forward row menu: a tab that is hidden or left is not drawn, so it
+    /// cannot notice that its menu lost focus.
+    fn dismiss_forward_menus(&self, cx: &mut App) {
+        let views: Vec<_> = self.forward_views().cloned().collect();
+        for view in views {
+            view.update(cx, |view, cx| view.dismiss_menu(cx));
         }
     }
 
@@ -912,6 +911,7 @@ impl Dock {
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lost_focus = self.visible && self.has_focus(window, cx);
+        self.dismiss_forward_menus(cx);
         self.set_visible(!self.visible, lost_focus, cx);
         if self.visible {
             self.focus_active(window, cx);

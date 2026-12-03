@@ -2,7 +2,6 @@
 //! and the views it holds.
 // module-tests: workspace_actions.rs
 
-use flint_core::settings::AiExposureState;
 use flint_core::{Appearance, ConnectionState, display};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestQueryExt as _;
@@ -60,11 +59,6 @@ impl Workspace {
                     connection: state_name(&cluster.state),
                     presence: Presence::of(&cluster.state, is_active, states).name(),
                     error,
-                    ai: match model.ai_exposure(cluster) {
-                        AiExposureState::Hidden => "hidden",
-                        AiExposureState::Exposed => "exposed",
-                        AiExposureState::ServerChanged { .. } => "server_changed",
-                    },
                     protection: model.protection(cluster).name(),
                     kubeconfig_unreadable: model.writes_paused(cluster),
                     cursor: cursor.as_deref() == Some(cluster.info.name.as_str()),

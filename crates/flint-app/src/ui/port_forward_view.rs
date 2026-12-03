@@ -1,11 +1,12 @@
 //! The port-forward panel (UP-70, UP-73, UP-74): a dock tab per cluster with a form for the
 //! selected pod or service and the list of its forwards, each with its local address, state and
-//! Stop and Open in Browser buttons.
+//! Stop and Open in Browser actions in buttons and a context menu.
 //!
 //! The core owns the forwarding and its gate ([`flint_core::port_forward`]). A row holds its
 //! forward, so closing the tab or the window, or quitting, stops it. The core ends a forward
 //! when a change of cluster, connection or keep watching calls for it, and its row says so.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flint_core::handle::AdmittedMember;
@@ -17,13 +18,19 @@ use flint_core::{ClusterId, CoreHandle};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::dock::{DockItem, TabKey, TabStatus};
-use super::registry::{self, OpenForwardedPort, StartPortForward, StopPortForward};
+use super::registry::{
+    self, OpenForwardedPort, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
+    StartPortForward, StopPortForward,
+};
+use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 
 /// What the panel says before anything is forwarded.
 pub const EMPTY: &str =
@@ -106,10 +113,12 @@ fn ports_hint(ports: &[DeclaredPort]) -> String {
 
 struct Row {
     id: u64,
+    focus: FocusHandle,
     forward: PortForward,
     declared: Option<DeclaredPort>,
     shown: ForwardSnapshot,
     _updates: Task<()>,
+    _focused: Subscription,
 }
 
 impl Row {
@@ -152,6 +161,14 @@ impl Row {
             state_text(&self.shown)
         )
     }
+
+    fn stop_label(&self) -> &'static str {
+        if self.shown.state.is_finished() {
+            "Dismiss"
+        } else {
+            "Stop"
+        }
+    }
 }
 
 pub struct PortForwardsView {
@@ -164,7 +181,11 @@ pub struct PortForwardsView {
     local: Entity<InputState>,
     error: Option<String>,
     rows: Vec<Row>,
-    _inputs: [Subscription; 2],
+    selected: Option<u64>,
+    scroll: ScrollHandle,
+    row_menus: RowMenus<u64>,
+    menu_unfocused: bool,
+    _inputs: [Subscription; 3],
 }
 
 impl PortForwardsView {
@@ -181,19 +202,29 @@ impl PortForwardsView {
                 window.dispatch_action(Box::new(StartPortForward), cx);
             }
         };
+        let focus = cx.focus_handle();
         let inputs = [
             cx.subscribe_in(&remote, window, on_enter),
             cx.subscribe_in(&local, window, on_enter),
+            // Focus arriving in the panel while a row menu is open means it left the menu
+            // (the form or the panel was focused by an action): the menu closes.
+            cx.on_focus_in(&focus, window, |view, _, cx| {
+                row_menu::dismiss_open_menu(view, cx);
+            }),
         ];
         PortForwardsView {
             cluster,
-            focus: cx.focus_handle(),
+            focus,
             form: None,
             binding: None,
             remote,
             local,
             error: None,
             rows: Vec::new(),
+            selected: None,
+            scroll: ScrollHandle::new(),
+            row_menus: RowMenus::default(),
+            menu_unfocused: false,
             _inputs: inputs,
         }
     }
@@ -244,7 +275,7 @@ impl PortForwardsView {
     }
 
     /// Starts a forward from the form. A wrong port stays in the form, saying why.
-    pub fn start(&mut self, cx: &mut Context<Self>) {
+    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(form), Some(binding)) = (self.form.clone(), self.binding.clone()) else {
             return;
         };
@@ -260,7 +291,7 @@ impl PortForwardsView {
                 return;
             }
         };
-        if !self.make_room() {
+        if !self.make_room(window, cx) {
             self.error = Some("too many forwards: stop one first".to_owned());
             cx.notify();
             return;
@@ -276,27 +307,33 @@ impl PortForwardsView {
             server: Some(binding.server),
             uid: form.uid,
         });
-        self.add_row(forward, declared, cx);
+        self.add_row(forward, declared, window, cx);
     }
 
     /// Forgets the oldest ended row if the panel is full; `false` if all are running.
-    fn make_room(&mut self) -> bool {
+    fn make_room(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.rows.len() < MAX_ROWS {
             return true;
         }
         match self.rows.iter().position(|r| r.shown.state.is_finished()) {
             Some(ix) => {
-                self.rows.remove(ix);
+                self.remove_row(ix, window, cx);
                 true
             }
             None => false,
         }
     }
 
+    /// Closes the open row menu, if any.
+    pub(in crate::ui) fn dismiss_menu(&self, cx: &mut App) {
+        row_menu::dismiss_open_menu(self, cx);
+    }
+
     fn add_row(
         &mut self,
         forward: PortForward,
         declared: Option<DeclaredPort>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -307,7 +344,20 @@ impl PortForwardsView {
                 let snapshot = updates.latest();
                 let kept = this.update(cx, |view, cx| {
                     if let Some(row) = view.rows.iter_mut().find(|r| r.id == id) {
+                        // What its menu offers: Open in Browser and Stop or Dismiss.
+                        // Compared between the old and the new snapshot: `url` reads the live
+                        // state, which is the same on both sides here.
+                        let offers = |s: &ForwardSnapshot| {
+                            (
+                                s.state == ForwardState::Listening && s.local_port.is_some(),
+                                s.state.is_finished(),
+                            )
+                        };
+                        let changed = offers(&row.shown) != offers(&snapshot);
                         row.shown = snapshot;
+                        if changed && view.row_menus.open_row() == Some(&id) {
+                            row_menu::dismiss_open_menu(view, cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -316,12 +366,20 @@ impl PortForwardsView {
                 }
             }
         });
+        let focus = cx.focus_handle().tab_stop(true);
+        let focused = cx.on_focus_in(&focus, window, move |view, _, cx| {
+            if let Some(ix) = view.rows.iter().position(|row| row.id == id) {
+                view.select_index(ix, cx);
+            }
+        });
         self.rows.push(Row {
             id,
+            focus,
             forward,
             declared,
             shown,
             _updates: task,
+            _focused: focused,
         });
         cx.notify();
     }
@@ -330,10 +388,141 @@ impl PortForwardsView {
         self.rows.iter().any(|r| r.id == id)
     }
 
+    pub(super) fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    pub(super) fn can_show_row_menu(&self) -> bool {
+        self.selected.is_some() && !self.row_menus.is_open()
+    }
+
+    /// The panel's answer for Show Row Menu when invoked from inside it.
+    pub(super) fn row_menu_available_in(
+        &self,
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Option<bool> {
+        self.focus
+            .contains(focus, window)
+            .then(|| self.can_show_row_menu() && !self.is_form_input(focus, window, cx))
+    }
+
+    /// The panel's answer for the row-navigation actions when invoked from inside it.
+    pub(super) fn row_navigation_available_in(
+        &self,
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Option<bool> {
+        self.focus.contains(focus, window).then(|| {
+            self.has_rows() && !self.row_menus.is_open() && !self.is_form_input(focus, window, cx)
+        })
+    }
+
+    fn is_form_input(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        [&self.remote, &self.local]
+            .iter()
+            .any(|input| input.read(cx).focus_handle(cx).contains(focus, window))
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let id = self.selected?;
+        self.rows.iter().position(|row| row.id == id)
+    }
+
+    fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.selected = Some(self.rows[ix].id);
+        self.scroll.scroll_to_item(ix);
+        cx.notify();
+    }
+
+    fn focus_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get(ix) {
+            window.focus(&row.focus, cx);
+            self.select_index(ix, cx);
+        }
+    }
+
+    fn navigate_to_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_menus.is_open() {
+            return;
+        }
+        if window
+            .focused(cx)
+            .is_some_and(|focus| self.is_form_input(&focus, window, cx))
+        {
+            cx.propagate();
+            return;
+        }
+        self.focus_row(ix, window, cx);
+    }
+
+    fn show_selected_row_menu(
+        &mut self,
+        _: &ShowRowMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            cx.propagate();
+            return;
+        }
+        if !window
+            .focused(cx)
+            .is_some_and(|focus| self.row_menu_available_in(&focus, window, cx) == Some(true))
+        {
+            return;
+        }
+        let Some(ix) = self.selected_index() else {
+            return;
+        };
+        let shown = self.scroll.bounds();
+        let bottom = self.scroll.bounds_for_item(ix).map_or(shown.top(), |row| {
+            (row.bottom() + self.scroll.offset().y)
+                .max(shown.top())
+                .min(shown.bottom())
+        });
+        self.show_row_menu(ix, point(shown.left() + px(32.), bottom), window, cx);
+    }
+
+    fn show_row_menu(
+        &mut self,
+        ix: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_row(ix, window, cx);
+        let row = &self.rows[ix];
+        let id = row.id;
+        let can_open = row.url().is_some();
+        let stop_label = row.stop_label();
+        let focus = self.focus.clone();
+        let build: RowMenu =
+            Rc::new(move |menu, _, _| {
+                menu.when(can_open, |menu| {
+                    menu.item(PopupMenuItem::new("Open in Browser").on_click(
+                        registry::on_click_in(focus.clone(), OpenForwardedPort { id }),
+                    ))
+                })
+                .item(
+                    PopupMenuItem::new(stop_label)
+                        .on_click(registry::on_click_in(focus.clone(), StopPortForward { id })),
+                )
+            });
+        row_menu::show_row_menu_with(self, id, position, build, window, cx);
+    }
+
     /// Takes `forward` as a row, as Start would; its id.
     #[cfg(test)]
-    pub fn adopt_for_tests(&mut self, forward: PortForward, cx: &mut Context<Self>) -> u64 {
-        self.add_row(forward, None, cx);
+    pub fn adopt_for_tests(
+        &mut self,
+        forward: PortForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.add_row(forward, None, window, cx);
         self.rows.last().expect("just added").id
     }
 
@@ -351,8 +540,23 @@ impl PortForwardsView {
     }
 
     /// Stops forward `id` and takes its row away.
-    pub fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.rows.retain(|r| r.id != id);
+    pub fn stop(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.rows.iter().position(|row| row.id == id) {
+            self.remove_row(ix, window, cx);
+        }
+    }
+
+    fn remove_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.rows.remove(ix);
+        let selected = self.selected == Some(row.id);
+        if selected {
+            self.selected = None;
+        }
+        if row.focus.contains_focused(window, cx)
+            || (selected && self.row_menus.is_open() && self.focus.contains_focused(window, cx))
+        {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -396,9 +600,10 @@ impl PortForwardsView {
         &mut self,
         forward: PortForward,
         declared: DeclaredPort,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, Some(declared), cx);
+        self.add_row(forward, Some(declared), window, cx);
         self.rows.last().expect("just added").id
     }
 
@@ -473,6 +678,7 @@ impl PortForwardsView {
     fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let id = row.id;
+        let selected = self.selected == Some(id);
         let request = row.forward.request();
         let failed = matches!(row.shown.state, ForwardState::Failed(_));
         let warned = row.shown.warning.is_some();
@@ -485,6 +691,35 @@ impl PortForwardsView {
             .id(("forward-row", id))
             .role(Role::Row)
             .aria_label(row.label())
+            .aria_selected(selected)
+            .test_support()
+            .track_focus(&row.focus)
+            .relative()
+            .flex_none()
+            .when(selected, |el| {
+                el.bg(theme.table_active)
+                    .child(super::theme::selection_edge(
+                        theme.table_active_border,
+                        px(0.),
+                    ))
+            })
+            .when(!selected, |el| el.hover(|el| el.bg(theme.table_hover)))
+            // not-an-action: selects the row, as the keys do; its buttons and menu perform actions.
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if let Some(ix) = view.rows.iter().position(|row| row.id == id) {
+                    view.focus_row(ix, window, cx);
+                }
+            }))
+            // not-an-action: opens the row's menu, as the list's rows do; the menu's items perform actions.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if let Some(ix) = view.rows.iter().position(|row| row.id == id) {
+                        view.show_row_menu(ix, event.position, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .px_3()
             .py_1()
             .gap_3()
@@ -518,28 +753,12 @@ impl PortForwardsView {
                 Button::new(("forward-stop", id))
                     .ghost()
                     .xsmall()
-                    .label(if finished { "Dismiss" } else { "Stop" })
+                    .label(row.stop_label())
                     .on_click(registry::on_click_in(
                         self.focus.clone(),
                         StopPortForward { id },
                     )),
             )
-            .test_support()
-            .context_menu({
-                let focus = self.focus.clone();
-                let listening = row.url().is_some();
-                move |menu, _, _| {
-                    // Any listening port can be opened from here, named or not.
-                    menu.item(
-                        PopupMenuItem::new("Open in Browser")
-                            .disabled(!listening)
-                            .on_click(registry::on_click_in(
-                                focus.clone(),
-                                OpenForwardedPort { id },
-                            )),
-                    )
-                }
-            })
     }
 }
 
@@ -583,8 +802,49 @@ impl DockItem for PortForwardsView {
     }
 }
 
+impl RowMenuHost for PortForwardsView {
+    type Row = u64;
+
+    fn row_menus(&self) -> &RowMenus<u64> {
+        &self.row_menus
+    }
+
+    fn row_menus_mut(&mut self) -> &mut RowMenus<u64> {
+        &mut self.row_menus
+    }
+
+    fn is_selected_row(&self, id: &u64) -> bool {
+        self.selected == Some(*id)
+    }
+
+    fn is_listed_row(&self, id: &u64) -> bool {
+        self.has_row(*id)
+    }
+
+    fn rows_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_menu_name(id: &u64) -> String {
+        format!("forward-row-menu-{id}")
+    }
+}
+
 impl Render for PortForwardsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus went to another pane: the menu must not stay drawn over it. The frame a menu
+        // opens in has not drawn it yet, so focus in it shows only from the next frame: the
+        // menu goes after two frames in a row with focus outside the panel.
+        if self.row_menus.is_open() && !self.focus.contains_focused(window, cx) {
+            if self.menu_unfocused {
+                row_menu::dismiss_open_menu(self, cx);
+            } else {
+                self.menu_unfocused = true;
+                cx.notify();
+            }
+        } else {
+            self.menu_unfocused = false;
+        }
         let muted = cx.theme().muted_foreground;
         let form = self.render_form(cx).into_any_element();
         let rows: Vec<AnyElement> = self
@@ -595,6 +855,23 @@ impl Render for PortForwardsView {
         v_flex()
             .id("port-forwards")
             .track_focus(&self.focus)
+            .key_context(registry::PORT_FORWARDS)
+            .on_action(cx.listener(|view, _: &SelectPrev, window, cx| {
+                let ix = view.selected_index().map_or(0, |ix| ix.saturating_sub(1));
+                view.navigate_to_row(ix, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SelectNext, window, cx| {
+                let last = view.rows.len().saturating_sub(1);
+                let ix = view.selected_index().map_or(0, |ix| (ix + 1).min(last));
+                view.navigate_to_row(ix, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SelectFirst, window, cx| {
+                view.navigate_to_row(0, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SelectLast, window, cx| {
+                view.navigate_to_row(view.rows.len().saturating_sub(1), window, cx);
+            }))
+            .on_action(cx.listener(Self::show_selected_row_menu))
             .size_full()
             .child(form)
             .when(rows.is_empty(), |el| {
@@ -615,8 +892,10 @@ impl Render for PortForwardsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .children(rows),
             )
+            .children(row_menu::drawn_row_menu(self, window, cx))
     }
 }
 

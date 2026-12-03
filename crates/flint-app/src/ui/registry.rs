@@ -437,14 +437,6 @@ pub struct SelectCluster {
     pub cluster: String,
 }
 
-/// Ask to expose a cluster to AI agents: opens the confirmation naming its server.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ExposeToAi {
-    pub cluster: String,
-}
-
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
 /// run: that is the cluster's own toggle, which is deliberately not a registered action.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -497,32 +489,6 @@ pub struct DisconnectCluster {
     pub cluster: String,
 }
 
-/// Hide a cluster from AI agents, or remove a stale exposure.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct HideFromAi {
-    pub cluster: String,
-}
-
-/// Change which namespaces and kinds AI agents may read of an exposed cluster: opens the
-/// dialog with its pickers (ADR-0013).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct EditAiScope {
-    pub cluster: String,
-}
-
-/// Show what AI agents asked Flint's MCP server for on a cluster: its agent activity, in a dock
-/// tab that updates while they work (UP-16).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ShowAgentActivity {
-    pub cluster: String,
-}
-
 /// Show a cluster's Helm releases, read-only, in a dock tab: details, history, values with
 /// secrets masked, and the manifest.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -556,36 +522,6 @@ actions!(
         ShowHelmManifest,
     ]
 );
-
-actions!(
-    ai_scope,
-    [
-        /// In the AI scope pickers: let agents read every namespace.
-        ScopeAllNamespaces,
-        /// In the AI scope pickers: let agents read every kind.
-        ScopeAllKinds,
-        /// In the AI scope pickers: let agents read only the namespaces selected.
-        ScopeSelectedNamespaces,
-        /// In the AI scope pickers: let agents read only the kinds selected.
-        ScopeSelectedKinds
-    ]
-);
-
-/// In the AI scope pickers: add a namespace to the scope, or take it out.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = ai_scope, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleScopeNamespace {
-    pub namespace: String,
-}
-
-/// In the AI scope pickers: add a kind (`pods`, `deployments.apps`) to the scope, or take it out.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = ai_scope, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleScopeKind {
-    pub kind: String,
-}
 
 /// Ask to unlock a protected cluster until Flint quits: opens the confirmation naming its
 /// server (ADR-0015).
@@ -715,6 +651,40 @@ pub struct OpenObject {
     pub namespace: Option<String>,
     pub name: String,
     /// Only if this is still the active cluster, as for [`OpenView`].
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Review a refresh of one `ExternalSecret` the External Secrets screen shows, then confirm it
+/// (UP-131).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshExternalSecret {
+    pub namespace: String,
+    pub name: String,
+    /// Only if the screen is still on this cluster, as for [`OpenView`].
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Review a refresh of every failing and stale `ExternalSecret` behind one store the External
+/// Secrets screen shows, then confirm it (UP-131).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshExternalSecretsBehindStore {
+    /// `SecretStore` or `ClusterSecretStore`.
+    pub kind: String,
+    /// The `SecretStore`'s namespace; none for a `ClusterSecretStore`.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    /// Only if the screen is still on this cluster, as for [`OpenView`].
     #[serde(default)]
     pub cluster: Option<String>,
     #[serde(default)]
@@ -1175,7 +1145,7 @@ pub enum Scope {
     Dashboard,
     /// The Settings view and its draft (opening it, too).
     Settings,
-    /// An open dialog (the Expose to AI confirmation).
+    /// An open dialog (a confirmation).
     Dialog,
     /// The bottom dock and its tabs.
     Dock,
@@ -1392,6 +1362,13 @@ impl ActionSpec {
         guard(self.type_id, cx).is_none_or(|g| (g.enabled)(cx))
     }
 
+    fn is_enabled_in(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        guard(self.type_id, cx).is_none_or(|g| match &g.enabled_in {
+            Some(enabled) => enabled(focus, window, cx),
+            None => (g.enabled)(cx),
+        })
+    }
+
     /// Whether these arguments would do something now; `Rejected` says why not.
     pub fn validate(&self, action: &dyn Action, cx: &App) -> Result<(), ActionError> {
         match guard(self.type_id, cx) {
@@ -1411,7 +1388,11 @@ impl ActionSpec {
             Scope::App => true,
             _ => window.is_action_available(&*(self.probe)(), cx),
         };
-        handled && self.is_enabled(cx)
+        handled
+            && match window.focused(cx) {
+                Some(focus) => self.is_enabled_in(&focus, window, cx),
+                None => self.is_enabled(cx),
+            }
     }
 
     /// Like [`ActionSpec::is_available`], from `focus` instead of the focused element. A
@@ -1421,7 +1402,7 @@ impl ActionSpec {
             Scope::App => true,
             _ => window.is_action_available_in(&*(self.probe)(), focus),
         };
-        handled && self.is_enabled(cx)
+        handled && self.is_enabled_in(focus, window, cx)
     }
 
     /// The live key binding to show next to the action ("⌘F", [`keystroke_hint`]), if any: of
@@ -1752,7 +1733,10 @@ pub fn check_in(
         return Err(ActionError::NotAvailable(action.name().to_owned()));
     }
     match spec {
-        Some(spec) => spec.validate(action, cx),
+        Some(spec) if !spec.is_enabled_in(focus, window, cx) => {
+            Err(ActionError::NotAvailable(spec.name.to_owned()))
+        }
+        Some(spec) => guard(spec.type_id, cx).map_or(Ok(()), |g| (g.validate)(action, cx)),
         None => Ok(()),
     }
 }
@@ -1948,12 +1932,15 @@ fn push(
 
 /// A type-erased `enabled` check.
 type Enabled = Rc<dyn Fn(&App) -> bool>;
+/// An enabled check at a particular dispatch origin, including a palette's previous focus.
+type EnabledIn = Rc<dyn Fn(&FocusHandle, &Window, &App) -> bool>;
 /// A type-erased `validate` check.
 type Validate = Rc<dyn Fn(&dyn Action, &App) -> Result<(), ActionError>>;
 
-/// A guard's two checks.
+/// A guard's availability and argument checks.
 struct Guard {
     enabled: Enabled,
+    enabled_in: Option<EnabledIn>,
     validate: Validate,
 }
 
@@ -2006,6 +1993,7 @@ impl<V: 'static> Guards<V> {
                         .upgrade()
                         .is_some_and(|v| enabled(v.read(cx), cx))
                 }),
+                enabled_in: None,
                 validate: Rc::new(move |action, cx| {
                     let Some(action) = action.as_any().downcast_ref::<A>() else {
                         return Ok(());
@@ -2023,6 +2011,25 @@ impl<V: 'static> Guards<V> {
     /// Guards action `A` with an `enabled` check only.
     pub fn when<A: Action>(self, enabled: fn(&V, &App) -> bool) -> Self {
         self.add::<A>(enabled, |_, _, _| Ok(()))
+    }
+
+    /// Like [`Self::when`], with an enabled check for dispatch from a specific focus handle.
+    pub fn when_in<A: Action>(
+        self,
+        enabled: fn(&V, &App) -> bool,
+        enabled_in: fn(&V, &FocusHandle, &Window, &App) -> bool,
+    ) -> Self {
+        let view = self.view.clone();
+        let mut guards = self.when::<A>(enabled);
+        guards
+            .guards
+            .get_mut(&TypeId::of::<A>())
+            .unwrap()
+            .enabled_in = Some(Rc::new(move |focus, window, cx| {
+            view.upgrade()
+                .is_some_and(|v| enabled_in(v.read(cx), focus, window, cx))
+        }));
+        guards
     }
 }
 
@@ -2176,6 +2183,10 @@ const PLAIN: &str = "Workspace && !Input";
 const DASHBOARD_PLAIN: &str = "Dashboard && !Input";
 /// The same, for the list: deeper than the workspace, so it wins there.
 const LIST_ALONE: &str = "ResourceList && !Input";
+/// The port-forward panel's key context.
+pub const PORT_FORWARDS: &str = "PortForwards";
+/// Show Row Menu applies to both the resource list and the forwards panel.
+const ROW_MENU: &str = "(ResourceList || PortForwards) && !Input";
 /// The list's text filter.
 const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
@@ -2519,12 +2530,6 @@ const DRAIN_OPTION: &[Arg] = &[arg(
     "what the drain may also evict",
     ArgKind::Choice(&["delete_emptydir_data", "force"]),
 )];
-const SCOPE_NAMESPACE: &[Arg] = &[arg("namespace", "namespace name", ArgKind::Text)];
-const SCOPE_KIND: &[Arg] = &[arg(
-    "kind",
-    "kind id: plural or plural.group",
-    ArgKind::Text,
-)];
 const NAMESPACE: &[Arg] = &[arg("namespace", "namespace name", ArgKind::Namespace)];
 const KIND: &[Arg] = &[arg(
     "kind",
@@ -2580,6 +2585,28 @@ const OBJECT: &[Arg] = &[
         kind: ArgKind::Namespace,
     },
     arg("name", "object name", ArgKind::Text),
+];
+const EXTERNAL_SECRET: &[Arg] = &[
+    arg(
+        "namespace",
+        "the ExternalSecret's namespace",
+        ArgKind::Namespace,
+    ),
+    arg("name", "the ExternalSecret's name", ArgKind::Text),
+];
+const SECRET_STORE: &[Arg] = &[
+    arg(
+        "kind",
+        "which kind of store",
+        ArgKind::Choice(&["SecretStore", "ClusterSecretStore"]),
+    ),
+    Arg {
+        name: "namespace",
+        description: "the SecretStore's namespace; leave out for a ClusterSecretStore",
+        required: false,
+        kind: ArgKind::Namespace,
+    },
+    arg("name", "the store's name", ArgKind::Text),
 ];
 const ROW: &[Arg] = &[
     Arg {
@@ -3161,12 +3188,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["enter"], Some(SIDEBAR_PLAIN)),
-        Spec::with_args::<ExposeToAi>(
-            "Expose Cluster to AI…",
-            "Let Flint's MCP server read a cluster, after a confirmation naming its server.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
@@ -3203,24 +3224,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
-        Spec::with_args::<HideFromAi>(
-            "Hide Cluster from AI…",
-            "Stop exposing a cluster to Flint's MCP server, or remove a stale exposure.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::with_args::<EditAiScope>(
-            "Edit AI Scope…",
-            "Choose which namespaces and kinds AI agents may read of an exposed cluster.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::with_args::<ShowAgentActivity>(
-            "Show Agent Activity…",
-            "See every call AI agents made to Flint's MCP server on a cluster, as they make them.",
-            CLUSTER,
-        )
-        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ShowHelmReleases>(
             "Show Helm Releases…",
             "See a cluster's Helm releases: details, history, masked values and manifest.",
@@ -3253,44 +3256,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the selected release's manifest, with secrets masked.",
         )
         .of(C::Cluster, S::Workspace),
-        Spec::unit::<ScopeAllNamespaces>(
-            "Scope All Namespaces",
-            "In the AI scope pickers, let agents read every namespace.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeAllKinds>(
-            "Scope All Kinds",
-            "In the AI scope pickers, let agents read every kind.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeSelectedNamespaces>(
-            "Scope Selected Namespaces",
-            "In the AI scope pickers, let agents read only the namespaces selected.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::unit::<ScopeSelectedKinds>(
-            "Scope Selected Kinds",
-            "In the AI scope pickers, let agents read only the kinds selected.",
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::with_args::<ToggleScopeNamespace>(
-            "Toggle Scope Namespace…",
-            "In the AI scope pickers, add a namespace to the scope or take it out.",
-            SCOPE_NAMESPACE,
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
-        Spec::with_args::<ToggleScopeKind>(
-            "Toggle Scope Kind…",
-            "In the AI scope pickers, add a kind (pods, deployments.apps) to the scope or take it out.",
-            SCOPE_KIND,
-        )
-        .of(C::Cluster, S::Dialog)
-        .hidden(),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \
@@ -3300,15 +3265,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<RenameCluster>(
             "Rename Cluster…",
-            "Choose the name Flint shows for a cluster. kubeconfig is not changed, and AI agents \
-             and shells keep the context name.",
+            "Choose the name Flint shows for a cluster. kubeconfig is not changed, and shells \
+             keep the context name.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SetClusterTag>(
             "Set Cluster Colour Tag…",
             "Mark a cluster with a colour, for the server it points at now. Cosmetic: it changes \
-             nothing about protection, trust or AI exposure.",
+             nothing about protection or trust.",
             CLUSTER_TAG,
         )
         .of(C::Cluster, S::Workspace),
@@ -3389,6 +3354,22 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the External Secrets operator's failing resources and stores on the active cluster, when it serves them.",
         )
         .of(C::View, S::Navigation),
+        Spec::with_args::<RefreshExternalSecret>(
+            "Refresh External Secret…",
+            "Have the operator sync an ExternalSecret the External Secrets screen shows now, \
+             after a review and a confirmation.",
+            EXTERNAL_SECRET,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RefreshExternalSecretsBehindStore>(
+            "Refresh External Secrets Behind Store…",
+            "Have the operator sync every failing and stale ExternalSecret behind a store the \
+             External Secrets screen shows, after one review listing them and a confirmation.",
+            SECRET_STORE,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",
@@ -3609,10 +3590,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::unit::<ShowRowMenu>(
             "Show Row Menu",
-            "Open the selected row's menu (Logs, Shell and the row's other actions), as a right-click does.",
+            "Open the menu for the selected resource or port forward, as a right-click does.",
         )
         .of(C::List, S::List)
-        .keys(&["shift-f10", "menu"], Some(LIST_ALONE)),
+        .keys(&["shift-f10", "menu"], Some(ROW_MENU)),
         Spec::with_args::<SelectRow>(
             "Select Object…",
             "Select an object in the open list and show its details.",
@@ -4549,7 +4530,6 @@ pub mod tests {
                     spec.label
                 );
             }
-            assert!(!spec.description.contains("flint mcp"), "{}", spec.name);
         }
         assert_eq!(find("workspace::OpenView").unwrap().label, "Open Kind…");
         assert_eq!(

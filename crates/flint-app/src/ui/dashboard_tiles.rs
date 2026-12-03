@@ -22,6 +22,7 @@ use super::{
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
+use flint_core::dashboard::ProblemCategory;
 use flint_core::problems::ProblemSeverity;
 use flint_core::rollout::RolloutState;
 use flint_core::thresholds::ThresholdLevel;
@@ -107,6 +108,13 @@ pub fn problem_tiles(
     let mut by_kind: &[ProblemList] = &[];
     for tile in tiles.iter().filter(|tile| !tile.hidden()) {
         let drill = lists.get(&tile.category).map(Vec::as_slice);
+        let drill = if tile.category == ProblemCategory::ExternalSecrets {
+            drill
+                .and_then(super::feed::preferred_external_secrets_list)
+                .map(std::slice::from_ref)
+        } else {
+            drill
+        };
         if let Some(several @ [_, _, ..]) = drill.filter(|_| tile.opens_list()) {
             by_kind = several;
         }
@@ -413,7 +421,7 @@ fn problem_row(
                         .min_w_0()
                         .truncate()
                         .text_color(theme.muted_foreground)
-                        .child(row.summary),
+                        .child(row.description().into_owned()),
                 ),
         )
         .on_click(links.on_click(

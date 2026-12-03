@@ -1,7 +1,9 @@
 # Each cluster opens on a dashboard, with hours of in-memory trends
 
 **Amended by [ADR-0023](./0023-external-secrets-view.md).** The problem list adds failing External Secrets resources,
-grouped by broken store.
+grouped by broken store or failing ClusterExternalSecret. External Secrets has one count across all four kinds.
+It is hidden at zero and shows 'cannot be checked' when coverage is incomplete. The count opens affected stores
+first, then failing ClusterExternalSecrets, then ExternalSecrets.
 
 After connecting, Flint used to show "Pick a kind". Users want to know straight away whether anything is wrong and
 how full the cluster is. Each cluster therefore opens on a **dashboard**, also reachable from an **Overview** entry at
@@ -48,8 +50,6 @@ sorted by most problems first, under a totals strip. A count opens the combined 
 - **Thresholds are configurable:** typed defaults in `settings.toml` (for example CPU and memory warnings at 90% of
   allocatable, restarts in the last hour, Warning events in the last hour) with optional per-cluster overrides,
   edited from Settings.
-- **Agents:** no dashboard tool. The MCP server stays at its six read-only tools
-  ([ADR-0009](./0009-read-only-mcp-server.md)).
 
 ## Considered Options
 

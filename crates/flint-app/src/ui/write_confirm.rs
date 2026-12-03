@@ -10,6 +10,7 @@ use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
 };
 use flint_core::display::{ClusterNames, single_line};
+use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WriteAction, WriteError, WriteOutcome, WriteReview,
@@ -82,6 +83,7 @@ fn change_wording(change: &ResourceChange) -> Wording {
             ProtectChange::Protect => ("Protect", "Protect", false),
             ProtectChange::Unprotect => ("Allow disruption of", "Allow Disruption", false),
         },
+        ResourceChange::RefreshExternalSecret { .. } => ("Refresh", "Refresh", false),
         _ => return CAREFUL,
     };
     let at_replicas = match change {
@@ -153,6 +155,10 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             from,
             disrupting,
         } => protect_lines(*change, *from, *disrupting),
+        ResourceChange::RefreshExternalSecret { .. } => vec![format!(
+            "The External Secrets operator syncs it from its store again now: Flint sets its \
+                 {FORCE_SYNC} annotation to the current time. Nothing else changes."
+        )],
         _ => Vec::new(),
     }
 }
@@ -302,7 +308,7 @@ fn evicts_managed_text(pods: &[String]) -> String {
 
 /// What a warning about a change to `target` says. A review reads the live object, so for a
 /// Secret it names only an `ExternalSecret` (an owner reference's name) and otherwise not the
-/// manager: the detail view and MCP show no annotation value of a Secret.
+/// manager: the detail view shows no annotation value of a Secret.
 pub(in crate::ui) fn warning_text(target: &WriteTarget, warning: &WriteWarning) -> String {
     match warning {
         // The name is an owner reference's, never a value or an annotation, so it may be shown
@@ -586,6 +592,7 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
             ProtectChange::Protect => format!("Protected {name} from Karpenter disruption."),
             ProtectChange::Unprotect => format!("Allowed Karpenter disruption of {name}."),
         },
+        ResourceChange::RefreshExternalSecret { .. } => format!("Refresh of {name} requested."),
         _ => format!("Changed {name}."),
     }
 }

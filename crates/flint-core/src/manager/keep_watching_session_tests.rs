@@ -61,7 +61,7 @@ async fn save(manager: &mut ClusterManager, id: &str, on: bool) {
     sync(manager);
 }
 
-/// What `flint mcp` and the next launch read: the settings file.
+/// What the next launch reads: the settings file.
 fn on_disk(dir: &Path) -> Settings {
     crate::settings::load_settings(dir).expect("readable settings")
 }
@@ -82,7 +82,7 @@ async fn on_for_the_session_wins_over_the_saved_choice_and_is_never_written() {
     assert!(manager.settings.watched_cluster("other").is_none());
     assert!(
         on_disk(config.path()).watched_clusters.is_empty(),
-        "flint mcp sees only the saved choice"
+        "the next launch sees only the saved choice"
     );
 
     session(&mut manager, "other", SessionKeepWatching::UseSaved);
@@ -708,10 +708,7 @@ async fn no_consent_is_held_for_a_cluster_off_for_the_session() {
         .expect("a plugin definition");
     let consent = manager.seal_shown_plugin("dev", shown).unwrap();
     let server = manager.cluster("dev").unwrap().info.grant_server().unwrap();
-    let entry = WatchedCluster {
-        context: "dev".into(),
-        server,
-    };
+    let entry = WatchedCluster::new("dev", server);
     let revocations = manager.kept_grants().revocations("dev");
     manager
         .save_watched("dev".into(), entry, Some((consent, revocations)))

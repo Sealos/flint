@@ -178,7 +178,7 @@ impl Workspace {
     pub(super) fn start_port_forward(
         &mut self,
         _: &StartPortForward,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(view) = self.dock.read(cx).active_forwards().cloned() else {
@@ -197,17 +197,17 @@ impl Workspace {
             self.refuse(port_forward_view::refused(why), cx);
             return;
         }
-        view.update(cx, |view, cx| view.start(cx));
+        view.update(cx, |view, cx| view.start(window, cx));
     }
 
     pub(super) fn stop_port_forward(
         &mut self,
         action: &StopPortForward,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.forward_view(action.id, cx) {
-            view.update(cx, |view, cx| view.stop(action.id, cx));
+            view.update(cx, |view, cx| view.stop(action.id, window, cx));
         }
     }
 

@@ -12,7 +12,7 @@
 #![cfg(target_os = "macos")]
 
 mod access;
-mod activity;
+mod ai_tools;
 mod cluster_sets;
 mod compare;
 mod exec_plugins;
@@ -31,6 +31,7 @@ mod m3_edit_actions;
 mod m3_write_requests;
 mod m3_writes;
 mod m4;
+mod namespaces;
 mod notifications;
 mod pointer;
 mod quit;

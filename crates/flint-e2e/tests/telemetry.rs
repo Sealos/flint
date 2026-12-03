@@ -730,3 +730,134 @@ async fn pod_budgets_nodes_and_owners_come_from_the_pods_already_watched() {
     );
     assert!(server.writes().is_empty());
 }
+
+// covers UP-141
+#[tokio::test]
+async fn up_141_external_secrets_are_never_listed_on_an_addon_free_cluster() {
+    use flint_core::external_secrets::{EsKind, GROUP};
+    let server = FakeApiServer::start().await.unwrap();
+    let mut feed = start(&server, &trends()).await;
+    let snapshot = until(&mut feed, "the full check", checked).await;
+    assert_eq!(
+        snapshot.counts.get(ProblemCategory::ExternalSecrets),
+        Some(0)
+    );
+    for kind in EsKind::ALL {
+        assert!(matches!(
+            snapshot.kind(WatchedKind::of_external_secrets(kind)),
+            KindCheck::Failed(failure) if failure.cause == FailureCause::NotServed
+        ));
+    }
+    feed.stop().await;
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| !r.path.contains(GROUP) && !r.is_about(&Gvr::core("secrets")))
+    );
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-141
+#[tokio::test]
+async fn up_141_a_forbidden_external_secrets_kind_is_unknown() {
+    use flint_core::external_secrets::EsKind;
+    use flint_e2e::fake_api::fixtures::{copy_with_external_secrets, external_secrets_gvr};
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_external_secrets(Path::new(FIXTURES_DIR), fixtures.path(), "v1").unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let store = external_secrets_gvr("v1", EsKind::SecretStore);
+    server.inject(
+        Fault::forbidden()
+            .on(&store)
+            .verb(Verb::List)
+            .cluster_wide(),
+    );
+    let mut feed = start(&server, &trends()).await;
+    let snapshot = until(&mut feed, "forbidden SecretStores", |s| {
+        matches!(s.kind(WatchedKind::SecretStores), KindCheck::Failed(f) if f.cause == FailureCause::Forbidden)
+            && EsKind::ALL.into_iter().filter(|kind| *kind != EsKind::SecretStore)
+                .all(|kind| *s.kind(WatchedKind::of_external_secrets(kind)) == KindCheck::Current)
+    }).await;
+    assert_eq!(snapshot.availability, Availability::Partial);
+    assert_eq!(snapshot.counts.get(ProblemCategory::ExternalSecrets), None);
+    feed.stop().await;
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| !r.is_about(&store) || r.verb != Verb::Watch)
+    );
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-141
+#[tokio::test]
+async fn up_141_an_unreadable_target_is_unchecked_and_a_checked_absent_target_is_missing() {
+    use flint_core::external_secrets::EsKind;
+    use flint_core::problems::ExternalSecretsIssue;
+    use flint_e2e::fake_api::fixtures::{
+        copy_with_external_secrets, external_secrets_gvr, external_secrets_object,
+    };
+    use serde_json::json;
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_external_secrets(Path::new(FIXTURES_DIR), fixtures.path(), "v1").unwrap();
+    let server = FakeApiServer::start_with(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let kind = EsKind::ExternalSecret;
+    let external = external_secrets_gvr("v1", kind);
+    let name = "not-created";
+    let mut row = external_secrets_object(
+        "v1",
+        kind,
+        name,
+        json!({
+            "conditions": [{"type": "Ready", "status": "True", "reason": "SecretSynced"}],
+            "refreshTime": "2020-01-01T00:00:00Z",
+        }),
+    );
+    row["spec"]["refreshPolicy"] = json!("OnChange");
+    server.set_object(&external, row);
+    let secrets = Gvr::core("secrets");
+    server.inject(
+        Fault::forbidden()
+            .on(&secrets)
+            .in_namespace("demo")
+            .verb(Verb::List)
+            .times(1),
+    );
+
+    let mut first = start(&server, &trends()).await;
+    let missing = ProblemKind::ExternalSecrets(kind, ExternalSecretsIssue::TargetMissing);
+    server
+        .wait_for_request(WAIT, |r| r.is_about(&secrets) && r.status == Some(403))
+        .await
+        .unwrap();
+    let snapshot = until(&mut first, "the read with an unchecked target", checked).await;
+    // The kind is judged as usual; only this ExternalSecret's own alert is held.
+    assert!(!snapshot.unchecked.contains(&missing));
+    assert_eq!(snapshot.unverified.len(), 1);
+    assert_eq!(snapshot.counts.get(ProblemCategory::ExternalSecrets), None);
+    assert!(!snapshot.problems.iter().any(|p| p.kind() == missing));
+    first.stop().await;
+
+    let mut next = start(&server, &trends()).await;
+    let snapshot = until(&mut next, "the absence of the target", |s| {
+        s.counts.get(ProblemCategory::ExternalSecrets) == Some(1)
+    })
+    .await;
+    assert!(snapshot.problems.iter().any(|p| p.kind() == missing));
+    next.stop().await;
+    assert!(server.writes().is_empty());
+}

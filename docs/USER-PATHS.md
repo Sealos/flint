@@ -18,9 +18,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 | Level | Tool | Used for |
 |---|---|---|
-| **unit** | `cargo test` in `flint-core` / `flint-mcp` | Pure logic: parsing, merging, policy, redaction, validation |
+| **unit** | `cargo test` in `flint-core` | Pure logic: parsing, merging, policy, redaction, validation |
 | **cluster** | `cargo test` with `FLINT_TEST_KUBECONFIG` set to the dev cluster | Anything that talks to the API server |
-| **mcp** | Drive `flint mcp` over stdio (JSON-RPC) | Agent-facing paths |
 | **ui** | GPUI test contexts (`#[gpui::test]`) where the pinned GPUI supports them, otherwise launch with `FLINT_CLUSTER` and take screenshots | What the user sees and clicks |
 | **manual** | A person, on a clean Mac or a real cloud cluster | Packaging, Gatekeeper, real exec-plugin auth |
 
@@ -37,7 +36,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ---
 
-## M0: Clusters and MCP
+## M0: Clusters
 
 ### UP-01 Launch and see my clusters
 - **Given** a kubeconfig with several contexts (several files via `KUBECONFIG`, plus extra paths from settings).
@@ -53,8 +52,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context
   name; kubeconfig is never written (UP-90). The row's second line still starts with the real name, the tooltip has the
   full context and server, and an unlock or trust confirmation names both. A name that reads like another context's name
-  or short name, or another custom name, is not used. Shell tab chips, MCP, `FLINT_CLUSTER`, exposure and trust keep the
-  context name.
+  or short name, or another custom name, is not used. Shell tab chips, `FLINT_CLUSTER` and trust keep the context
+  name.
 - Tests: unit (merge, dedupe, the home screen's cards and list), ui (`ui/workspace_home_tests.rs`, UP-01 e2e).
 
 ### UP-02 Launch with no usable kubeconfig
@@ -94,86 +93,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   file caught half-written does not make clusters flicker away.
 - Tests: unit (watcher), cluster.
 
-### UP-07 Expose a cluster to AI
-- **When** I turn on Expose to AI for a cluster.
-- **Then** a confirmation names the context and its server. Only after I confirm does the row show an "AI" badge, and
-  `settings.toml` stores the context name and server URL. Turning it off needs no confirmation. A stray key press
-  cannot toggle it.
-- Tests: unit (settings write), ui.
-
-### UP-08 An exposed context is re-pointed
-- **Given** an exposed context that now points at a different server.
-- **Then** Flint shows it as "cluster changed" and not exposed. `flint mcp` treats it as unknown until I expose it
-  again.
-- Tests: unit (policy), mcp, ui.
-
-### UP-09 Connect an AI agent
-- **When** I register Flint, for example with `claude mcp add flint -- flint mcp`, and the agent calls `list_clusters`.
-- **Then** only exposed clusters are listed, with reachability. If none are exposed, the result includes a hint to use the
-  toggle in Flint. The Flint app does not need to be open.
-- Tests: mcp.
-
-### UP-10 Agent inspects a cluster
-- **When** the agent lists kinds and resources, gets an object, and reads events and pod logs on an exposed cluster.
-- **Then** results are correct and bounded. Long lists say they were truncated and give a continue token. Secret values
-  and copies of them in annotations are redacted. `managedFields` is removed. `get_resource` names the Argo CD or Flux
-  object that manages the object, on a `# managed_by=` first line. Errors are readable sentences, not
-  debug dumps. A name, pod, namespace or container that is not a single valid path segment (`a/b`, `..`, `%2F`) is
-  refused before any request, with the same not-found error as a missing object.
-- An argument a tool does not have is refused with an error naming it and the accepted arguments, so a filter Flint
-  cannot apply never returns unfiltered data. Standard request metadata (`_meta`) is not an argument.
-  The activity log records a call refused for an unsupported argument by tool and failure only, with no argument
-  values or cluster, so it shows on no cluster's Activity tab.
-- Kinds are named as `kubectl get` takes them, ignoring case: Kind, plural, singular or short name (`Deployment`,
-  `deployments`, `deployment`, `deploy`), optionally with `.group`. A Kind, plural or singular match beats a short
-  name; then the core group beats built-in groups (`apps`, `*.k8s.io`), which beat CRDs. A name still matching
-  kinds in several groups is an error that lists them.
-- Tests: unit (redaction, truncation), mcp + cluster.
-
-### UP-11 Agent asks for a cluster it may not see
-- **When** the agent names a cluster that is unexposed, re-pointed or nonexistent.
-- **Then** all three cases return the same "not found" error, and no connection is attempted.
-- Tests: unit, mcp.
-
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.
-- **Then** the app and `flint mcp` agree on which clusters are exposed. A malformed file shows a banner in the app, and
-  `flint mcp` exposes nothing rather than guessing.
-- Tests: unit, mcp.
-
-### UP-14 Limit what an agent may read
-- **When** I expose a cluster and limit it to some namespaces and kinds in the Expose to AI dialog.
-- **Then** the agent sees only those namespaces and kinds. Asking for anything else returns one "outside the scope"
-  error, byte for byte the same whether what it named exists or not. A cluster that is not exposed stays "not found".
-  Cluster-scoped kinds are hidden unless I named them. Clearing the scope exposes everything
+- **Then** the app picks up the change without a restart. A key it does not know, such as the retired AI exposure
+  list, is ignored. A malformed file shows a banner in the app, and Flint trusts no cluster until it parses
   again.
-- **And** kinds written by hand resolve as `kubectl get` names them. A kind that matches nothing or several grants
-  nothing. `list_clusters` reports it in `unmatched_kinds`, and a namespace that does not exist in
-  `unmatched_namespaces`. When it could not check everything (too many namespaces, a refused or slow lookup, part of
-  API discovery failing), it says so in `check_incomplete`, without naming anything outside the scope.
-- Tests: unit (policy), mcp (fake API server), ui.
-
-### UP-15 Credentials in logs don't reach the agent
-- **When** an agent reads pod logs or events that contain a token, a password pair (also a passphrase of several words
-  after `password: `), a cookie, a private key, a registry `auth` value, a database DSN or a cloud access key,
-  through `get_pod_logs`, `get_events`, `list_resources` or `get_resource` (messages and message lists,
-  annotations, and container `args` and `command`).
-- **Then** each value is replaced with a marker such as `[REDACTED:password]`, and the result says how many were
-  replaced. The rest of the line is unchanged: keys, URL users and hosts, header schemes. The server's instructions
-  tell the agent about the markers and the count.
-- **And** a log line the 256 KiB cap would cut in the middle is left out whole, so no value is returned without its
-  label; when the last line alone is longer than the cap, the log is empty and a `note` says why. ConfigMap data
-  is shown as the cluster returns it.
-- **And** Flint's own log viewer and events still show the text as written.
-- Tests: unit (redactor patterns, ordinary lines untouched, throughput), mcp, core.
-
-### UP-16 See what an agent read
-- **When** an agent has called Flint's MCP tools, and I open a cluster's agent activity.
-- **Then** I see each call: when, which tool, what it named, how much came back, and whether it was cut short or
-  denied. Listing the clusters counts as a call on each cluster it probed. No returned content is stored. The view
-  updates while the agent works, even though `flint mcp` is a separate process. The cluster's "AI" badge opens it,
-  with Edit AI Scope there.
-- Tests: unit (record format, rotation), core (live reload), mcp, ui.
+- Tests: unit, ui (`app/m0.rs::up_12_settings_change_outside_the_app`).
 
 ### UP-13 Appearance follows macOS
 - **When** macOS switches between light and dark.
@@ -181,12 +106,6 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: ui.
 
 ---
-
-### UP-17 Agent asks what's wrong
-- **Status:** not planned. The MCP server stays at its six read-only tools ([ADR-0009](./adr/0009-read-only-mcp-server.md)).
-- **When** an agent calls `get_cluster_summary` for an exposed cluster.
-- **Then** it gets the dashboard's problem counts, usage and recent warnings, limited to the cluster's exposure scope
-  and redacted, and the call appears in the activity log.
 
 ## M1: Browsing resources
 
@@ -225,7 +144,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's eleven kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's fifteen kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -556,10 +475,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   and available for Deployments). Sorting by Ready puts red first, then amber, green and grey, each by the share ready
   (grey by name alone), then by name. During a rollout the cell shows a static ↻ and "rolling out", with no animation; a paused Deployment
   says "paused"; a Deployment past its progress deadline turns red with the condition's message on hover. Wide adds
-  the server's raw columns next to Ready. Jobs and CronJobs keep their own columns. An agent's `list_resources` still
-  gets the server's columns.
+  the server's raw columns next to Ready. Jobs and CronJobs keep their own columns.
 - Tests: unit (`replicas_tests.rs`: status rules per kind, rollout, paused, stuck, surge, sort order; `table_replica_tests.rs`,
-  `view.rs`, `combined_tests.rs`), mcp (`e2e/mcp.rs::up_58_agents_get_the_servers_deployment_columns`), ui (the dot,
+  `view.rs`, `combined_tests.rs`), ui (the dot,
   dimming, sort, Wide and cluster sets), e2e (fake API server with full objects and a rollout:
   `core.rs::ready_follows_a_deployment_through_a_rollout`, `app/workload_ready.rs`).
 
@@ -628,9 +546,8 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-65 See what's wrong when I connect
 - **When** I connect to a cluster, or pick Overview in the resource tree.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
-  and workloads short of replicas, and of HPAs, KEDA ScaledObjects and Karpenter NodePools and NodeClaims with a
-  problem when there are any (UP-133, UP-136, UP-137). Clicking a count opens the
-  list filtered to exactly those objects. Counts update live.
+  and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
+  present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -665,7 +582,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full
-- **Status:** planned (#195, After 1.0), not built yet.
+- **Status:** built (#195).
 - **When** I open Namespaces.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
@@ -674,7 +591,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
   remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
-  metrics, #129).
+  metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 
 M4 used every number in the 6x block, so its later paths continue at UP-120.
 
@@ -826,8 +743,8 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (totals), ui, e2e.
 
 ### UP-122 Show only the rows with problems
-- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects or Karpenter
-  NodePools or NodeClaims (or in a combined list).
+- **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
+  NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
 - Tests: ui (`ui/list_problems_tests.rs`).
@@ -836,8 +753,9 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I choose Keep Watching Cluster… in a cluster's row menu and switch to another cluster.
 - **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
-  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent is not saved: it
-  lasts until the app quits. One sign-in that may open a browser runs at a time, ahead of background sign-ins
+  definition voids the consent, and a failed plugin or token refresh stops until I act. Consent given for the saved
+  choice is saved with it: after a restart the sign-in runs with no click while the definition, the program's path
+  and its SHA-256 are unchanged, and any change asks again (#1016). One sign-in that may open a browser runs at a time, ahead of background sign-ins
   still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
   cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
@@ -863,8 +781,8 @@ Deferred until cluster sets are scheduled (#199).
 - A cluster's own `proxy-url` wins over the setting, and the setting over `HTTPS_PROXY`. A server in the setting's
   `no_proxy` list is reached directly, and so is one `NO_PROXY` names when `HTTPS_PROXY` applies; no list exempts a
   server from its own `proxy-url`. A proxy that is down is never skipped, and its credentials are never shown.
-- A client through a proxy keeps the read-only rule and the write gate of every other client. Trust, unlocks and AI
-  exposure hold for the route they were given on, so another proxy is another definition: a write reviewed before the
+- A client through a proxy keeps the read-only rule and the write gate of every other client. Trust and unlocks hold
+  for the route they were given on, so another proxy is another definition: a write reviewed before the
   proxy changed is refused.
   A port forward on the same definition and server survives the change (`manager/forwards.rs`,
   `same_definition_on_any_route`).
@@ -960,6 +878,13 @@ Deferred until cluster sets are scheduled (#199).
   one cluster.
 - **Then** I see the review and cluster protection of any write before anything changes. There is no refresh across a
   cluster set.
+- A refresh sets the operator's `force-sync` annotation to the current Unix time, as its documentation does, and
+  nothing else. Each is dry-run by the server at review and bound to the connection the screen read the rows on: a
+  context that changed since refuses it before any request.
+- A store's refresh lists every target in one confirmation, with why any will not be refreshed, and names the
+  context, server and store. It runs one target at a time and says what became of each. A target that fails does not
+  stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
+  retried.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret
@@ -1121,6 +1046,27 @@ Deferred until cluster sets are scheduled (#199).
   `telemetry/kept_discovery.rs`), ui (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`,
   `alert_center_tests.rs`), e2e (`dashboard_counts.rs`, `telemetry.rs`).
 
+### UP-141 See broken External Secrets stores and failing secrets
+
+- **When** a watched cluster has an External Secrets sync failure, a store that is not ready, a ClusterExternalSecret
+  with failed namespaces, a missing target Secret, or a stale periodic sync.
+- **Then** the cluster and set dashboards show one **External Secrets problems** count, hidden at zero. Clicking it
+  opens the relevant problem rows in a group-qualified list, prioritizing stores, then ClusterExternalSecrets, then
+  ExternalSecrets. Each of the four resource lists has its own badge and supports the Problems toggle.
+- Each broken store and failing ClusterExternalSecret has one problem and one alert with the number of failing
+  ExternalSecrets grouped under it. Those ExternalSecrets still appear in their own list. Namespaced and cluster
+  stores stay distinct. Changes to the affected count update the open alert silently. Recovery clears the alert
+  according to the usual cooldown.
+- Flint checks discovery before watching any kind and checks again after ten minutes if it is absent. A kind the
+  cluster serves but Flint cannot read leaves the count unknown. An unreadable target is unchecked. Target checks
+  request only the metadata of the named Secret.
+- Left out on purpose: a target the operator deleted on purpose or which has not passed the one-minute grace after
+  sync. Created-once, on-change and windowed resources do not count as stale. Alerts omit condition messages and
+  Secret values.
+- Tests: unit (health and grouping, alert lifecycle, target-check budget and discovery), UI
+  (`dashboard_tests.rs`, `list_problems_tests.rs`, `set_dashboard_tests.rs`, `alert_center_tests.rs`), and
+  fake API (`dashboard_counts.rs`, `telemetry.rs`).
+
 ### UP-138 Keep clusters watched from Settings
 - **When** I open Settings > Cluster overrides.
 - **Then** each row has a **Keep watching** column showing whether the cluster is kept watched (UP-123), and every
@@ -1134,7 +1080,7 @@ Deferred until cluster sets are scheduled (#199).
   cluster whose definition changed since it was turned on is refused too, as is a Save that turns one on and changes
   the kubeconfig files at once.
 - Turning it on for a cluster whose sign-in runs a command shows the same background sign-in switch as the overview,
-  naming the command. Only a click on it gives consent, which is never saved: it is bound, like the toggle's, to the
+  naming the command. Only a click on it gives consent, saved with the entry once given: it is bound, like the toggle's, to the
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
   entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
   (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
@@ -1172,7 +1118,7 @@ Deferred until cluster sets are scheduled (#199).
   and resumes once a slot frees. Turning the saved choice off for a cluster the
   session keeps on leaves a port-forward on its own connection until a switch away. A home row off for the session
   over a saved on offers **Stop Watching**, which saves it off. A context pointed at another server or proxy
-  drops the choice. `flint mcp` sees only the saved choice, which is all that is written.
+  drops the choice. Only the saved choice is written.
 - Tests: unit (`manager/keep_watching_session_tests.rs`, `ui/keep_watching.rs`, `ui/home.rs`), ui
   (`ui/header_tests.rs`).
 
@@ -1229,7 +1175,7 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-81 Install with Homebrew
 - **When** I run `brew install --cask flint`.
-- **Then** the app is installed and `flint mcp` is on my `PATH`.
+- **Then** the app is installed and `flint` is on my `PATH`.
 - Tests: manual, plus a CI smoke test.
 
 ---
@@ -1284,12 +1230,6 @@ Deferred until cluster sets are scheduled (#199).
   signing in resumes it with the gap marked.
 - Tests: unit, ui.
 
-### UP-115 An agent asks what happened
-- **Status:** not planned. The MCP server stays at its six read-only tools ([ADR-0009](./adr/0009-read-only-mcp-server.md)).
-- **When** an agent queries a recording's time range through MCP on an exposed cluster.
-- **Then** it gets lines, events and metrics for that range, redacted and within the cluster's scope, and the call is
-  in the activity log. Unexposed clusters' recordings are invisible to it.
-
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.
 - **Then** I get the logs as text and the events and metrics as CSV, after a warning that they are not redacted.
@@ -1300,7 +1240,7 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-90 Flint never writes kubeconfig files
 - Tests: unit (no write paths), review.
 
-### UP-91 Nothing reaches a cluster unless I selected it or exposed it to AI
+### UP-91 Nothing reaches a cluster unless I selected it or chose to keep watching it
 - Tests: unit, ui (UP-01).
 
 ### UP-92 Destructive actions always show the cluster and namespace

@@ -1,10 +1,7 @@
 //! View tests for what the workspace draws around the list: the cluster sidebar's rows, the
 //! header's controls, and the main area's empty states.
 
-use std::sync::Arc;
-
-use flint_core::settings::AiExposure;
-use flint_core::{ConnectionState, SafeErrorText, ServerVersion, Settings};
+use flint_core::{ConnectionState, SafeErrorText, ServerVersion};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
@@ -43,43 +40,6 @@ fn presence(state: &AppState, name: &str) -> &'static str {
         .find(|c| c.name == name)
         .unwrap()
         .presence
-}
-
-// covers UP-08: "Cluster changed" sits on its own line under the server, so the server keeps the
-// row's width instead of being squeezed to "127.0.0.1:5…" beside the badge.
-#[gpui_kit::test]
-async fn the_cluster_changed_badge_leaves_the_server_its_room(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    t.model.update(cx, |model, cx| {
-        model.settings = Arc::new(Settings {
-            ai_exposed_clusters: vec![AiExposure::new("kind-alpha", "https://10.0.0.1:6443")],
-            ..Default::default()
-        });
-        cx.notify();
-    });
-    render(cx, &t);
-    let state = state(cx, &t);
-    let alpha = state
-        .clusters
-        .iter()
-        .find(|c| c.name == "kind-alpha")
-        .unwrap();
-    assert_eq!(alpha.ai, "server_changed");
-    cx.update_window(t.window, |_, window, _| {
-        let server = window.find("cluster-server-kind-alpha").bounds();
-        let badge = window.find("cluster-changed-kind-alpha").bounds();
-        let title_room = window.find("cluster-server-kind-beta").bounds().size.width;
-        assert!(
-            badge.origin.y >= server.origin.y + server.size.height,
-            "the badge is beside the server, not below it: {badge:?} vs {server:?}"
-        );
-        assert_eq!(
-            server.size.width, title_room,
-            "the server line is narrower than in a row without the badge"
-        );
-    })
-    .unwrap();
 }
 
 // covers UP-24: a cluster switched away from keeps its connection but not its watches, so its
@@ -133,7 +93,20 @@ async fn the_active_cluster_shows_reconnecting_until_a_watch_recovers(cx: &mut T
 
     // The three listed kinds, and the telemetry feed's own typed watch of each kind it follows.
     const VIEW_WATCHES: usize = 3;
-    let expected_watches = VIEW_WATCHES + flint_core::telemetry::WatchedKind::ALL.len();
+    // This server serves no External Secrets types, so the feed never watches those four.
+    let expected_watches = VIEW_WATCHES
+        + flint_core::telemetry::WatchedKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                !matches!(
+                    kind,
+                    flint_core::telemetry::WatchedKind::ExternalSecrets
+                        | flint_core::telemetry::WatchedKind::ClusterExternalSecrets
+                        | flint_core::telemetry::WatchedKind::SecretStores
+                        | flint_core::telemetry::WatchedKind::ClusterSecretStores
+                )
+            })
+            .count();
     let model = t.model.clone();
     cx.wait_for(t.window, WAIT, |_, cx| {
         let states = model.read(cx).core().sync_states("kind-alpha");

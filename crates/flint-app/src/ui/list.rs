@@ -1607,7 +1607,7 @@ impl ResourceList {
         let theme = cx.theme();
         let now = unix_now();
         let stale = !self.shown.state.is_current();
-        // Secret rows show only identity columns, as the MCP server does: a printer column
+        // Secret rows show only identity columns: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
         let ready_col = list_model::ready_column(&self.shown_columns)
@@ -1801,7 +1801,11 @@ impl ResourceList {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
                 true => {
-                    let press = row_press(select, row.uid.to_string(), cx.weak_entity());
+                    let press = row_menu::row_press(
+                        registry::on_click::<(), _>(select),
+                        row.uid.to_string(),
+                        cx.weak_entity(),
+                    );
                     let on_right = press.clone();
                     div()
                         .id(SharedString::from(format!("row-menu-{}", row.uid)))
@@ -2809,17 +2813,6 @@ impl Render for ResourceList {
 
 /// Pressing a row for its menu, at a window position.
 pub(super) type RowPress = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
-
-/// What pressing a row for its menu does: selects the row, then opens the menu on it.
-fn row_press(select: SelectRow, uid: String, list: WeakEntity<ResourceList>) -> RowPress {
-    let select = registry::on_click::<(), _>(select);
-    Rc::new(move |position, window, cx| {
-        select(&(), window, cx);
-        let _ = list.update(cx, |list, cx| {
-            list.show_row_menu(uid.clone(), position, window, cx)
-        });
-    })
-}
 
 /// A finger has no right button: a long press on the row opens its menu too.
 pub(super) fn long_press_area(press: RowPress) -> impl IntoElement {

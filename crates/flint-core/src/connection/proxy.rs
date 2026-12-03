@@ -141,28 +141,6 @@ pub(crate) fn replace_setting(setting: &ProxySetting) -> Result<u64, ReplaceRefu
     Ok(next)
 }
 
-/// Puts `saved`, the setting a `settings.toml` read since startup holds, in use as a process
-/// started now would, unless it is the one in use already: what [`replace_setting`] does for a
-/// process without the manager (`flint mcp`), which notices the file's change itself. Returns
-/// whether it did. Never while the file was unreadable at startup, as for [`replace_setting`].
-pub(crate) fn follow_setting(saved: &ProxySetting) -> bool {
-    let same = |setting: &ProxySetting| setting.normalized() == saved.normalized();
-    let mut settings = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
-    let next = match settings.last() {
-        Some((_, InUse::Unreadable)) => return false,
-        Some((_, InUse::Setting(setting))) if same(setting) => return false,
-        Some((generation, InUse::Setting(_))) => generation + 1,
-        // No setting at startup: the environment decided, as an empty setting does.
-        None if same(&ProxySetting::default()) => return false,
-        None => {
-            settings.push((0, InUse::Setting(ProxySetting::default())));
-            1
-        }
-    };
-    settings.push((next, InUse::Setting(saved.clone())));
-    true
-}
-
 /// How many times the setting in use was replaced while Flint runs ([`replace_setting`]).
 pub(crate) fn generation() -> u64 {
     let settings = SETTINGS.read().unwrap_or_else(|e| e.into_inner());
@@ -186,8 +164,8 @@ pub(crate) fn setting_unreadable_at_startup() -> bool {
 /// proxy setting applies only after a restart, so it still counts as not applied.
 pub(crate) const RESTART_TO_APPLY: &str = "settings.toml can be read again, but its proxy \
      setting applies only after Flint restarts. Until then clusters without a proxy-url of their \
-     own do not connect, and settings.toml is treated as unreadable: nothing is trusted, exposed \
-     to AI or watched in the background";
+     own do not connect, and settings.toml is treated as unreadable: nothing is trusted or \
+     watched in the background";
 
 /// `reason`, with the proxy note when the setting in use is `unreadable`. The note follows the
 /// reason's first line: a TOML parse error goes on with lines that quote the file, and what is
@@ -429,8 +407,8 @@ const ROUTE_KEY_FILE: &str = "proxy-route.key";
 /// Marks an identity made without [`ROUTE_KEY_FILE`]: it holds for this process only.
 const UNKEYED: &str = "#unkeyed-";
 
-/// The config directory whose route key this process uses. Both the app and `flint mcp` set it
-/// at startup, so a grant made in one holds in the other.
+/// The config directory whose route key this process uses, set at startup, so a grant made in
+/// one Flint process holds in another.
 static ROUTE_KEY_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Uses the route key in `config_dir` from now on. The first call wins.
@@ -440,7 +418,7 @@ pub(crate) fn use_route_key_in(config_dir: &Path) {
 
 /// The key in `config_dir`, made if it is missing. None if it can't be read or made.
 fn open_route_key(config_dir: &Path) -> Option<hmac::Key> {
-    match crate::activity::load_or_make_key(config_dir, ROUTE_KEY_FILE) {
+    match crate::keyfile::load_or_make_key(config_dir, ROUTE_KEY_FILE) {
         Ok(secret) => Some(hmac::Key::new(hmac::HMAC_SHA256, &secret)),
         Err(e) => {
             tracing::warn!(error = %e, "cannot read or make the proxy route key");
@@ -639,7 +617,7 @@ fn scheme_of(proxy: &str) -> Option<String> {
     Some(uri.scheme_str()?.to_ascii_lowercase())
 }
 
-/// What a grant (trust, an unlock, AI exposure, keep watching) is pinned to: the server, and the
+/// What a grant (trust, an unlock, keep watching) is pinned to: the server, and the
 /// proxy shown for it. A grant made for one route does not hold for another.
 pub fn grant_endpoint<'a>(server: &'a str, proxy: Option<&str>) -> Cow<'a, str> {
     match proxy {

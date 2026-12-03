@@ -7,6 +7,8 @@
 //! The workspace opens it with [`CombinedResourceList::new`] and a [`CombinedSource`], then calls
 //! [`CombinedResourceList::set_source`] for each update.
 
+// module-tests: list_combined_tests.rs
+
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,8 +50,8 @@ use super::super::set_members;
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, RowPress, limited_text, list_tooltip, long_press_area,
-    notice, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
+    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, long_press_area, notice,
+    ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
     tabular_figures, unlisted_text,
 };
 
@@ -114,6 +116,14 @@ pub struct CombinedObject {
     pub namespace: Option<String>,
     pub name: String,
     pub uid: Box<str>,
+}
+
+/// An object to select, with its uid if already known.
+pub(in crate::ui) struct ObjectIdentity {
+    pub cluster: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub uid: Option<String>,
 }
 
 /// A selection as it stood, to put back.
@@ -185,6 +195,7 @@ pub struct CombinedResourceList {
     view_ready: bool,
     /// Down in the filter while rows were computing: select the first row once they land.
     select_first_in: Option<AnyWindowHandle>,
+    pending_object: Option<(ObjectIdentity, AnyWindowHandle)>,
     /// The widths of the newest list and namespace scope.
     measured: Option<MeasuredWidths>,
     computing: bool,
@@ -268,6 +279,7 @@ impl CombinedResourceList {
             selection_before: None,
             view_ready: false,
             select_first_in: None,
+            pending_object: None,
             measured: None,
             computing: false,
             dirty: false,
@@ -335,6 +347,11 @@ impl CombinedResourceList {
                 .is_some_and(|id| self.is_listed_row(id))
     }
 
+    /// Whether a row's context menu is open on this list.
+    pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
+        self.row_menus.is_open()
+    }
+
     /// The row the open menu is on, by its cluster and uid.
     #[cfg(test)]
     pub(in crate::ui) fn open_row_menu(&self) -> Option<&CombinedRowId> {
@@ -388,6 +405,7 @@ impl CombinedResourceList {
 
     /// Clears the selection, as Esc does.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.pending_object = None;
         let before = self.selection_now();
         self.selected_line = None;
         self.selected_seen = None;
@@ -395,6 +413,51 @@ impl CombinedResourceList {
             self.selection_before = Some(before);
             cx.emit(CombinedListEvent::Selected(None));
             cx.notify();
+        }
+    }
+
+    /// Selects the object when a view containing it is installed.
+    pub(in crate::ui) fn select_object(
+        &mut self,
+        identity: ObjectIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_first_in = None;
+        self.pending_object = Some((identity, window.window_handle()));
+        if self.view_ready && !self.computing {
+            self.select_pending_object(window, cx);
+        }
+    }
+
+    fn select_pending_object(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, _)) = &self.pending_object else {
+            return;
+        };
+        // The person moved on to the filter while the row loaded: leave their typing alone.
+        if self.filter.focus_handle(cx).contains_focused(window, cx) {
+            self.pending_object = None;
+            return;
+        }
+        let list = &self.shown.list;
+        let line = if let Some(uid) = &target.uid {
+            let id = CombinedRowId {
+                cluster: target.cluster.as_str().into(),
+                uid: uid.as_str().into(),
+            };
+            model::line_of(list, &self.view, &id)
+        } else {
+            (0..self.view.line_count()).find(|&line| {
+                matches!(self.view.line(line), Some(CombinedLine::Row(at))
+                if list.members()[at.member()].cluster() == target.cluster
+                    && list.row_info(at).is_some_and(|row| {
+                        row.namespace == target.namespace.as_deref() && row.name == target.name
+                    }))
+            })
+        };
+        if let Some(line) = line {
+            self.pending_object = None;
+            self.select_line(line, window, cx);
         }
     }
 
@@ -543,6 +606,7 @@ impl CombinedResourceList {
 
     /// Ends a dashboard's narrowing and restores what it suspended. Whether there was one.
     fn end_objects(&mut self) -> bool {
+        self.pending_object = None;
         if self.query.objects.take().is_none() {
             return false;
         }
@@ -656,13 +720,15 @@ impl CombinedResourceList {
         });
         self._compute = cx.spawn(async move |this, cx| {
             let computed = job.await;
-            let select_first = this.update(cx, |list, cx| {
+            let select_in = this.update(cx, |list, cx| {
                 list.install_at(revision, computed, source, sort, restart, cx)
             });
-            if let Ok(Some(window)) = select_first {
+            if let Ok(Some(window)) = select_in {
                 let _ = window.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |list, cx| {
-                        if list.focus.is_focused(window) {
+                        if list.pending_object.is_some() {
+                            list.select_pending_object(window, cx);
+                        } else if list.focus.is_focused(window) {
                             list.select_first_if_none(window, cx);
                         }
                     });
@@ -718,7 +784,7 @@ impl CombinedResourceList {
 
     /// Publishes a finished computation: the source, its view and the selection's line
     /// together, so a key never steps from a line of another view. Returns the window to
-    /// select the first row in, once no further computation is due.
+    /// complete a pending selection in, once no further computation is due.
     fn install(
         &mut self,
         computed: Computed,
@@ -769,7 +835,10 @@ impl CombinedResourceList {
         if self.computing {
             None
         } else {
-            self.select_first_in.take()
+            self.pending_object
+                .as_ref()
+                .map(|(_, window)| *window)
+                .or(self.select_first_in.take())
         }
     }
 
@@ -804,6 +873,8 @@ impl CombinedResourceList {
         if self.problems_hide(&id) {
             return;
         }
+        // Any choice of a row ends a wait for another.
+        self.pending_object = None;
         let before = self.selection_now();
         window.focus(&self.focus, cx);
         self.selected_line = Some(line);
@@ -1174,7 +1245,24 @@ impl CombinedResourceList {
                 cluster: member.cluster().into(),
                 uid: info.uid.into(),
             };
-            let press = row_press(id, self.focus.clone(), list_entity.clone());
+            let select = registry::on_click_in::<(), _>(
+                self.focus.clone(),
+                SelectCombinedRow {
+                    cluster: id.cluster.to_string(),
+                    uid: id.uid.to_string(),
+                },
+            );
+            let menu_list = list_entity.clone();
+            let press = row_menu::row_press(
+                move |event, window, cx| {
+                    // Before the selection, so the workspace knows the row is pressed for its menu
+                    // when the selection reaches it.
+                    let _ = menu_list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
+                    select(event, window, cx);
+                },
+                id,
+                list_entity.clone(),
+            );
             let on_right = press.clone();
             long_press = Some(press);
             // not-an-action: opens the menu; `row_press` selects through the registry.
@@ -1701,31 +1789,6 @@ pub(in super::super) fn row_id(cluster: &str, uid: &str) -> String {
 /// A header's element id, by column key, so two columns of one header stay apart.
 fn header_id(key: &ColumnKey) -> String {
     format!("sort-{}-{}", key.key, key.occurrence)
-}
-
-/// What pressing a set's row for its menu does: selects the row, by its cluster and uid, then
-/// opens the menu on it.
-fn row_press(
-    id: CombinedRowId,
-    focus: FocusHandle,
-    list: WeakEntity<CombinedResourceList>,
-) -> RowPress {
-    let select = registry::on_click_in::<(), _>(
-        focus,
-        SelectCombinedRow {
-            cluster: id.cluster.to_string(),
-            uid: id.uid.to_string(),
-        },
-    );
-    std::rc::Rc::new(move |position, window, cx| {
-        // Before the selection, so the workspace knows the row is pressed for its menu when the
-        // selection reaches it.
-        let _ = list.update(cx, |_, cx| cx.emit(CombinedListEvent::MenuPressed));
-        select(&(), window, cx);
-        let _ = list.update(cx, |list, cx| {
-            row_menu::show_row_menu(list, id.clone(), position, window, cx)
-        });
-    })
 }
 
 impl RowMenuHost for CombinedResourceList {

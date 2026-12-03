@@ -37,6 +37,7 @@ fn crash(cluster: &str, pod: &str, since: i64, owner: Option<&str>) -> Problem {
         },
         owner: owner.map(|name| ProblemOwner::workload(WorkloadKind::Deployment, name)),
         owner_known: true,
+        affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
         since: Some(at(since)),
     }

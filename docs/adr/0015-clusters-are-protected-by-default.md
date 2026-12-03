@@ -13,7 +13,7 @@ disabled, and says why.
   Every other context on a local address takes Unlock or Trust like any other cluster, and the
   `protect_local_clusters` setting protects the known local ones as well.
 - **Trusted clusters:** the user can mark any cluster trusted, which keeps it unlocked across restarts. Trust is a
-  typed `trusted_clusters` setting, pinned to the context name and API server URL like AI exposure, so a re-pointed
+  typed `trusted_clusters` setting, pinned to the context name and API server URL like cluster set members, so a re-pointed
   context is protected again.
 - **Session unlock:** a dialog names the cluster and its server, and one click unlocks it until Flint quits. The
   sidebar shows a lock icon for each state (protected, unlocked for this session, trusted). **Lock Again** is in the
@@ -36,7 +36,7 @@ disabled, and says why.
 ## Consequences
 
 - Every write path in `flint-core` takes the cluster's protection state and refuses when protected, so the UI
-  cannot bypass it by mistake. `flint mcp` stays read-only regardless ([ADR-0009](./0009-read-only-mcp-server.md)).
+  cannot bypass it by mistake.
 - Protection lands with M3, the first milestone with write actions. Exec and port-forward (M2, M5) count as
   writes, because they run code in, or open a path into, the cluster; on a protected cluster they ask for an
   unlock. Until M3 ships protection, they work as today.

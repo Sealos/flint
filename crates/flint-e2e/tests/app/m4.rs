@@ -56,14 +56,21 @@ fn up_61_with_metrics_server_the_pod_and_workload_lists_show_cpu_and_memory() ->
         applied["width"].as_f64() == Some(USAGE_WIDTH),
         "the window did not become {USAGE_WIDTH} wide: {applied}"
     );
-    cluster.fake_server().expect("a fake server").set_metrics(
-        &MetricsTarget::pod("demo", "crash-loop"),
-        "30m",
-        "20Mi",
-    );
+    let fake = cluster.fake_server().expect("a fake server");
+    fake.set_metrics(&MetricsTarget::pod("demo", "crash-loop"), "30m", "20Mi");
     open_live(&app, "pods", 17)?;
     app.wait_for("/list/columns", Contains(json!("CPU")))?;
     app.wait_for("/list/columns", Contains(json!("Memory")))?;
+    // The cells carry the metrics-server's readings, pod by pod.
+    fake.set_metrics(&MetricsTarget::pod("demo", "fixture-db-0"), "250m", "64Mi");
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": "fixture-db-0", "cells_by_column": {"CPU": "250m", "Memory": "64Mi"}})),
+    )?;
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": "crash-loop", "cells_by_column": {"CPU": "30m", "Memory": "20Mi"}})),
+    )?;
     app.screenshot_themes("up61-pod-usage-bars")?;
 
     // The workload lists carry the same columns, as totals over their pods.

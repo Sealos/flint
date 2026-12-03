@@ -2,11 +2,15 @@
 //! to (ADR-0012).
 //!
 //! An entry in the settings names a context at its exact server. Agreement to run an exec plugin
-//! is never saved: it is a seal held in memory for the running app, over the whole
-//! definition the person confirmed. Any change to the context, its user or its cluster entry
-//! breaks it, and after a restart the plugin does not run until it is confirmed again. The seal
-//! also names the program the command resolved to when it was given, by path and by a digest of
-//! its contents: once the command would run another file, or the same file changed, it is void.
+//! is a seal over the whole definition the person confirmed. Any change to the context, its user
+//! or its cluster entry breaks it. The seal also names the program the command resolved to when
+//! it was given, by path and by a digest of its contents: once the command would run another
+//! file, or the same file changed, it is void.
+//!
+//! The seal given for the saved choice is saved with the cluster's entry ([`SavedSignIn`], #1016),
+//! so a restart runs the plugin without asking again. At launch it is read back only if it still
+//! seals the definition the files give then and the program still resolves to the same file with
+//! the same contents; anything else voids it, and the cluster asks once more.
 //!
 //! It is a per-cluster toggle, off by default. Turning it on starts from a [`PluginOffer`], which
 //! the core makes for the definition the toggle showed. Approving it gives a [`PluginApproval`]
@@ -43,6 +47,89 @@ pub struct WatchedCluster {
     /// The exact API server it was turned on for, with its proxy if it has one
     /// ([`crate::kubeconfig::ContextInfo::grant_server`]).
     pub server: String,
+    /// The background sign-in consent given for this entry, if any (#1016). Only the core writes
+    /// it, after the person turned the toggle on for the saved choice.
+    #[serde(
+        default,
+        deserialize_with = "readable_sign_in",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sign_in: Option<SavedSignIn>,
+}
+
+/// A saved background sign-in this version can't read is none: the entry stays on, and the
+/// cluster asks for its sign-in again.
+fn readable_sign_in<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SavedSignIn>, D::Error> {
+    Ok(toml::Value::deserialize(deserializer)?.try_into().ok())
+}
+
+impl WatchedCluster {
+    /// An entry for `context` on `server`, without a saved background sign-in.
+    pub fn new(context: impl Into<String>, server: impl Into<String>) -> Self {
+        WatchedCluster {
+            context: context.into(),
+            server: server.into(),
+            sign_in: None,
+        }
+    }
+
+    /// Whether both name the same context on the same route, whatever their saved sign-ins.
+    pub fn same_route(&self, other: &WatchedCluster) -> bool {
+        self.context == other.context && self.server == other.server
+    }
+}
+
+/// A background sign-in consent as saved with its keep-watching entry (#1016): the same binding
+/// as the one held in memory. It holds no part of the definition, only a keyed digest of it, and
+/// is read back at launch only while the definition, the program's path and its contents are
+/// still the ones agreed to.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SavedSignIn {
+    /// The random key of the seal, in hex.
+    pub salt: String,
+    /// HMAC-SHA256 under `salt` of the context's whole definition (the context, its user entry and
+    /// its cluster entry), in hex.
+    pub seal: String,
+    /// The absolute path of the program the command resolved to.
+    pub program: String,
+    /// The SHA-256 of that program's contents, in hex.
+    pub sha256: String,
+}
+
+impl std::fmt::Debug for SavedSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The path stays out of logs, as for the consent in memory.
+        f.debug_struct("SavedSignIn").finish_non_exhaustive()
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The bytes `text` spells in lowercase hex, if it is exactly `N` of them.
+fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != N * 2 {
+        return None;
+    }
+    let value = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; N];
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = (value(*high)? << 4) | value(*low)?;
+    }
+    Some(bytes)
 }
 
 /// Turning keep watching on from the Settings view ([`crate::settings::SettingsWrite::KeepWatching`]):
@@ -65,7 +152,7 @@ pub struct KeepWatchingOn {
 }
 
 /// The entries of `watched_clusters` this version can read. One it can't is left out, and never
-/// makes the settings file unreadable, which would also hide every cluster from the MCP server.
+/// makes the settings file unreadable, which would also drop every trust and keep-watching pin.
 pub(crate) fn readable_watched<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<WatchedCluster>, D::Error> {
@@ -83,7 +170,7 @@ pub(crate) fn watched_entries(value: toml::Value) -> Vec<WatchedCluster> {
         .collect()
 }
 
-/// Agreement to run one exact definition, for as long as the app runs. Neither saved nor shown.
+/// Agreement to run one exact definition. Never shown; saved only as a [`SavedSignIn`].
 pub(crate) struct PluginConsent {
     salt: [u8; SALT_BYTES],
     seal: Vec<u8>,
@@ -123,6 +210,71 @@ impl PluginConsent {
         };
         consent.read_in_background();
         Some(consent)
+    }
+
+    /// The consent `saved` records, if it seals exactly `definition` and the definition's command
+    /// still resolves to the program saved, whose contents still have the digest saved. Reads
+    /// the program in full, so it runs off the manager's loop. `None` for anything it can't
+    /// confirm.
+    pub(crate) fn restore(definition: &PluginDefinition, saved: &SavedSignIn) -> Option<Self> {
+        Self::restore_under(definition, saved, std::env::var_os("PATH").as_deref())
+    }
+
+    /// [`Self::restore`] with `path_var` as the app's own `PATH`.
+    fn restore_under(
+        definition: &PluginDefinition,
+        saved: &SavedSignIn,
+        path_var: Option<&OsStr>,
+    ) -> Option<Self> {
+        let salt = from_hex::<SALT_BYTES>(&saved.salt)?;
+        let seal = from_hex::<32>(&saved.seal)?;
+        let agreed = from_hex::<32>(&saved.sha256)?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
+        hmac::verify(&key, &definition.canonical, &seal).ok()?;
+        let path = definition.program.resolve(path_var)?;
+        if path.as_os_str() != OsStr::new(&saved.program) {
+            return None;
+        }
+        let (digest, stamp) = digest_of(&path)?;
+        if digest.as_ref() != agreed {
+            return None;
+        }
+        Some(PluginConsent {
+            salt,
+            seal: seal.to_vec(),
+            binary: Arc::new(PluginBinary {
+                path,
+                state: Mutex::new(BinaryState {
+                    digest: Some(digest),
+                    checked: stamp.clone(),
+                    looked: None,
+                    reading: false,
+                }),
+                sealed: stamp,
+            }),
+            void: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// What saves this with its keep-watching entry, if it is still in force: the program is read
+    /// in full if its agreed contents are not known yet, so it runs off the manager's loop. A
+    /// program that changed since this was given ends it, and gives nothing to save; so does a
+    /// path that is not UTF-8, which a settings file can't hold.
+    pub(crate) fn saved(&self) -> Option<SavedSignIn> {
+        if self.is_void() {
+            return None;
+        }
+        if !self.binary.verify(&self.binary.path) {
+            self.end();
+            return None;
+        }
+        let digest = self.binary.state.lock().ok()?.digest?;
+        Some(SavedSignIn {
+            salt: to_hex(&self.salt),
+            seal: to_hex(&self.seal),
+            program: self.binary.path.to_str()?.to_owned(),
+            sha256: to_hex(digest.as_ref()),
+        })
     }
 
     /// Whether this is in force for exactly `definition`, whose command still runs the same
@@ -725,8 +877,8 @@ pub enum KeepWatching {
     Watching,
     /// Stopped after a failure, until the person acts.
     SignInNeeded,
-    /// Its sign-in has no agreement for this definition, because it changed or the app restarted:
-    /// nothing runs until it is confirmed again.
+    /// Its sign-in has no agreement for this definition, because it changed, its program changed,
+    /// or none was given: nothing runs until it is confirmed again.
     NeedsConfirming,
     /// A kubeconfig file that can't be read could change its definition. It resumes by itself.
     Paused,
@@ -791,7 +943,7 @@ pub enum ApprovalOrigin {
 }
 
 /// A keep-watching choice for the running session only (#962), over the saved one. It is never
-/// written, so `flint mcp` and the next launch see only the saved choice. Turning it on lets no
+/// written, so the next launch sees only the saved choice. Turning it on lets no
 /// exec plugin run: that takes the background sign-in toggle, as for the saved choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionKeepWatching {
@@ -1356,5 +1508,142 @@ mod tests {
             searched.program_problem_under(Some(&both)),
             Some(ProgramProblem::NotExecutable)
         );
+    }
+
+    /// A consent given over `definition`, saved as its keep-watching entry would save it.
+    fn saved_over(definition: &PluginDefinition) -> SavedSignIn {
+        let consent = settled(PluginConsent::seal(definition).expect("a seal"));
+        consent.saved().expect("a consent in force saves")
+    }
+
+    #[test]
+    fn a_saved_consent_reads_back_over_the_same_definition_and_program() {
+        let programs = Programs::new();
+        let found = definition(&config(&absolute_plugin(&programs)));
+        let saved = saved_over(&found);
+        assert_eq!(
+            saved.program,
+            programs.dir("bin").join("aws").to_str().unwrap()
+        );
+        assert_eq!(saved.sha256.len(), 64);
+        assert_eq!(format!("{saved:?}"), "SavedSignIn { .. }");
+        let text = toml::to_string(&saved).expect("typed fields");
+        assert_eq!(
+            toml::from_str::<SavedSignIn>(&text).expect("read back"),
+            saved
+        );
+
+        let restored = PluginConsent::restore(&found, &saved).expect("it holds");
+        assert!(restored.holds(&found));
+        assert!(restored.verify(&found));
+        assert_eq!(
+            restored.saved().as_ref(),
+            Some(&saved),
+            "saved the same again"
+        );
+    }
+
+    #[test]
+    fn a_saved_consent_is_void_on_a_definition_change() {
+        let programs = Programs::new();
+        let user = absolute_plugin(&programs);
+        let saved = saved_over(&definition(&config(&user)));
+        let original = text(&user);
+        for (from, to) in [
+            ("get-token", "get-other"),
+            ("value: prod", "value: staging"),
+            ("https://a.example", "https://b.example"),
+            ("user: u\n", "user: u\n    namespace: other\n"),
+        ] {
+            let edited = Kubeconfig::from_yaml(&original.replace(from, to)).expect("a kubeconfig");
+            assert!(
+                PluginConsent::restore(&definition(&edited), &saved).is_none(),
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_consent_is_void_once_its_program_changes_or_moves() {
+        let programs = Programs::new();
+        let found = definition(&config(&absolute_plugin(&programs)));
+        let saved = saved_over(&found);
+
+        // Another program at the same path: a CLI upgrade.
+        programs.write("bin", "aws", "b");
+        assert!(
+            PluginConsent::restore(&found, &saved).is_none(),
+            "new contents"
+        );
+        // The same contents again are the program agreed to.
+        programs.write("bin", "aws", "a");
+        assert!(PluginConsent::restore(&found, &saved).is_some());
+        std::fs::remove_file(programs.dir("bin").join("aws")).expect("removed");
+        assert!(PluginConsent::restore(&found, &saved).is_none(), "missing");
+
+        // Found on `PATH`: another directory first is another program, the same contents too.
+        programs.write("first", "aws", "a");
+        programs.write("second", "aws", "a");
+        let on_path = definition(&config(&plugin("aws")));
+        let first = programs.dir("first").into_os_string();
+        let consent = settled(PluginConsent::seal_under(&on_path, Some(&first)).expect("a seal"));
+        let saved = consent.saved().expect("saved");
+        assert!(PluginConsent::restore_under(&on_path, &saved, Some(&first)).is_some());
+        let second =
+            std::env::join_paths([programs.dir("second"), programs.dir("first")]).expect("a PATH");
+        assert!(PluginConsent::restore_under(&on_path, &saved, Some(&second)).is_none());
+    }
+
+    #[test]
+    fn a_tampered_saved_consent_never_holds() {
+        let programs = Programs::new();
+        let found = definition(&config(&absolute_plugin(&programs)));
+        let saved = saved_over(&found);
+        let tampered = |edit: &dyn Fn(&mut SavedSignIn)| {
+            let mut copy = saved.clone();
+            edit(&mut copy);
+            PluginConsent::restore(&found, &copy).is_none()
+        };
+        assert!(tampered(&|s| s.seal = "00".repeat(32)));
+        assert!(tampered(&|s| s.salt = "11".repeat(SALT_BYTES)));
+        assert!(tampered(&|s| s.sha256 = "00".repeat(32)));
+        assert!(tampered(&|s| s.seal = s.seal.to_uppercase()));
+        assert!(tampered(&|s| s.salt.push('0')));
+        assert!(tampered(&|s| s.program = "/usr/bin/true".to_owned()));
+    }
+
+    #[test]
+    fn a_void_consent_saves_nothing() {
+        let programs = Programs::new();
+        let found = definition(&config(&absolute_plugin(&programs)));
+        let consent = settled(PluginConsent::seal(&found).expect("a seal"));
+        consent.void();
+        assert!(consent.saved().is_none());
+        let changed = settled(PluginConsent::seal(&found).expect("a seal"));
+        programs.write("bin", "aws", "longer contents");
+        assert!(changed.saved().is_none(), "its program changed");
+        assert!(changed.is_void());
+    }
+
+    #[test]
+    fn an_entry_reads_with_or_without_a_saved_sign_in() {
+        let plain: WatchedCluster =
+            toml::from_str("context = \"dev\"\nserver = \"https://a.example\"\n")
+                .expect("an entry");
+        assert_eq!(plain, WatchedCluster::new("dev", "https://a.example"));
+        let mut entry = plain.clone();
+        entry.sign_in = Some(SavedSignIn {
+            salt: "00".repeat(SALT_BYTES),
+            seal: "00".repeat(32),
+            program: "/usr/local/bin/aws".to_owned(),
+            sha256: "00".repeat(32),
+        });
+        let text = toml::to_string(&entry).expect("toml");
+        assert!(text.contains("sha256 = "), "{text}");
+        assert_eq!(
+            toml::from_str::<WatchedCluster>(&text).expect("read back"),
+            entry
+        );
+        assert!(entry.same_route(&plain));
     }
 }

@@ -11,7 +11,7 @@ use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::problems::{Classifier, Problem, ProblemKind, ProblemSeverity};
-use flint_core::settings::{AiScope, SETTINGS_FILE, set_ai_exposed, set_ai_scope};
+use flint_core::settings::SETTINGS_FILE;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
@@ -25,8 +25,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_RECENT,
-    MutedClusters, Reading, SettingsDir, TrackerInput, check_origin, menu_row, out_of_scope_kinds,
-    reading, send_batch, verified_discovery,
+    MutedClusters, Reading, TrackerInput, check_origin, menu_row, out_of_scope_kinds, reading,
+    send_batch, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -96,8 +96,10 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Current)),
         problems: problems.into(),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
+        grouped_external_secrets: Arc::default(),
         counts,
         metrics: MetricsCheck::Waiting,
         capacity: None,
@@ -710,21 +712,16 @@ async fn a_cluster_kept_watching_from_launch_alerts_before_it_is_selected(cx: &m
 }
 
 #[gpui_kit::test]
-async fn a_scope_narrowed_during_activation_stops_the_prompt(cx: &mut TestAppContext) {
+async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
     cx.run_until_parked();
-    let whole = AiScope::default();
-    let exposed = set_ai_exposed(&t.dir, "kind-alpha", Some(&t.server), &whole).unwrap();
     let model = t.model.clone();
     let center = cx.update(|cx| {
-        cx.set_global(SettingsDir(t.dir.clone()));
         cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
         cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx))
     });
-    t.model
-        .update(cx, |model, _| model.settings = Arc::new(exposed));
     let tag = center.update(cx, |center, cx| {
         let summary = center.model.read(cx).active_cluster().unwrap().clone();
         let event = AlertEvent::Summary(AlertSummary {
@@ -744,15 +741,20 @@ async fn a_scope_narrowed_during_activation_stops_the_prompt(cx: &mut TestAppCon
     });
 
     center.update(cx, |center, cx| center.investigate(&tag, cx));
-    let narrowed = AiScope {
-        namespaces: vec!["shop".to_owned()],
-        ..AiScope::default()
-    };
-    set_ai_scope(&t.dir, "kind-alpha", &t.server, &whole, &narrowed).unwrap();
-    cx.run_until_parked();
+    // Copied once the core answers the activation, on its own runtime.
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text != "before")
+    })
+    .await;
 
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("before"));
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(copied.contains("cluster: \"kind-alpha\""), "{copied}");
+    assert!(copied.contains("do not change anything"), "{copied}");
 }
 
 #[test]
@@ -1226,4 +1228,77 @@ async fn a_node_pool_that_cannot_launch_nodes_raises_an_alert(cx: &mut TestAppCo
             .any(|r| &*r.notification.cluster == "b" && r.notification.body.contains("gpu-pool"))
     });
     assert!(server.writes().is_empty(), "{:?}", server.writes());
+}
+
+// covers UP-141
+#[gpui_kit::test]
+async fn up_141_a_kept_external_secrets_store_raises_one_alert_with_its_affected_count(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::external_secrets::EsKind;
+    use flint_e2e::fake_api::fixtures::{
+        FIXTURES_DIR, copy_with_external_secrets, external_secrets_gvr, external_secrets_object,
+    };
+    use serde_json::json;
+
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_external_secrets(std::path::Path::new(FIXTURES_DIR), fixtures.path(), "v1").unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    let external = external_secrets_gvr("v1", EsKind::ExternalSecret);
+    let stores = external_secrets_gvr("v1", EsKind::SecretStore);
+    let failure = json!({"conditions": [{
+        "type": "Ready", "status": "False", "reason": "InvalidProviderConfig",
+        "message": "sensitive provider detail",
+    }]});
+    for name in ["backend", "frontend"] {
+        let mut object =
+            external_secrets_object("v1", EsKind::ExternalSecret, name, failure.clone());
+        object["spec"]["secretStoreRef"]["name"] = json!("vault");
+        server.set_object(&external, object);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&server, "b", Some("demo"))]).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\nserver = \"{}\"\n",
+            server.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    }).await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, sender, cx)));
+    pass_until(cx, &center, "b is checked", |center| {
+        center.tracker.checked.contains("b")
+    });
+
+    server.set_object(
+        &stores,
+        external_secrets_object("v1", EsKind::SecretStore, "vault", failure),
+    );
+    server.send_watch(&stores, WatchStep::Expired);
+    pass_until(cx, &center, "a grouped alert", |center| {
+        center
+            .tracker
+            .recent()
+            .any(|r| r.notification.body.contains("demo/vault"))
+    });
+    let alerts = center.read_with(cx, |center, _| {
+        center
+            .tracker
+            .recent()
+            .filter(|r| &*r.notification.cluster == "b")
+            .map(|r| r.notification.body.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("2 affected"), "{alerts:?}");
+    assert!(!alerts[0].contains("sensitive provider detail"));
+    assert!(server.writes().is_empty());
 }
