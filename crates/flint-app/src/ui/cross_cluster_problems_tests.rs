@@ -444,3 +444,17 @@ fn row_ids_stay_apart_whatever_the_names_hold() {
         .collect();
     assert_eq!(ids.len(), 6, "{ids:?}");
 }
+
+// covers UP-128
+#[test]
+fn a_cluster_with_unverified_alerts_is_not_called_fully_checked() {
+    let mut east = card("east", vec![], vec![]);
+    east.complete = false;
+    let list = CrossClusterProblems::build([("east", Some(&east))], at(180));
+    let state = list.view_state();
+    assert_eq!(state.partial, ["east"]);
+    assert_eq!(
+        state.status,
+        "No problems in the parts that could be checked."
+    );
+}
