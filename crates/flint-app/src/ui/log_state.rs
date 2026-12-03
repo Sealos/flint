@@ -97,6 +97,14 @@ impl LogView {
 
     /// The session's state, and the status line as drawn.
     pub fn status_state(&self) -> (TabStatusState, String) {
+        if let Some(reason) = self.workload_failure() {
+            return (
+                TabStatusState::Failed {
+                    reason: reason.clone(),
+                },
+                reason,
+            );
+        }
         let pod = !self.is_workload();
         (
             status(&self.snapshot.state, pod),

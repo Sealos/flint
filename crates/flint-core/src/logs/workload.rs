@@ -1260,12 +1260,17 @@ mod tests {
         let ended = |s: &LogSnapshot| matches!(s.state, LogState::Ended { error: None, .. });
         let s = run.until(ended).await;
         assert_eq!(pods_of(&s).failed(), 1);
+        assert_eq!(
+            s.workload_stream_error(),
+            Some("Forbidden: web-b/app is forbidden")
+        );
 
         run.logs.fail.lock().unwrap().remove("web-b/app");
         ask(&retry, "web-b", "b");
         run.opened("web-b/app").await;
         let s = run.until(|s| pods_of(s).live() == 1).await;
         assert_eq!(s.state, LogState::Streaming, "reading again");
+        assert!(s.workload_stream_error().is_none());
         run.logs.close("web-b/app");
         let s = run.until(ended).await;
         assert_eq!(pods_of(&s).failed(), 0);

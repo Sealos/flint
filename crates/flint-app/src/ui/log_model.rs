@@ -2907,6 +2907,7 @@ mod tests {
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: true,
         };
         assert!(all_lines_dropped(&ended));

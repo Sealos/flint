@@ -207,7 +207,7 @@ fn fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
-const UNKNOWN_POD_UID: &str = "Cannot reconnect because the original pod UID could not be read.";
+const UNPINNED_NOTICE: &str = "Following by name because the pod UID could not be read. A replacement pod cannot be detected.";
 
 enum Phase {
     Identify(BoxFuture<'static, Result<Option<String>, LogError>>),
@@ -331,12 +331,10 @@ impl Stream {
             cluster_error: false,
             confirm_uid: false,
         };
-        stream.phase = match stream.single_pin.as_ref().map(|pin| pin.get()) {
-            Some(None) => Phase::Identify(stream.source.pod_uid(&stream.target)),
-            Some(Some(None)) => Phase::Connect(
-                futures::future::ready(Err(LogError::fatal(UNKNOWN_POD_UID))).boxed(),
-            ),
-            _ => stream.connect(&stream.first_request()),
+        stream.phase = if stream.needs_uid() {
+            Phase::Identify(stream.source.pod_uid(&stream.target))
+        } else {
+            stream.reopen()
         };
         stream
     }
@@ -374,6 +372,21 @@ impl Stream {
             .is_some_and(|pin| pin.get().is_none())
     }
 
+    fn unpinned(&self) -> bool {
+        matches!(
+            self.single_pin.as_ref().and_then(|pin| pin.get()),
+            Some(None)
+        )
+    }
+
+    fn follows(&self) -> bool {
+        self.options.follow && !self.options.previous
+    }
+
+    pub fn follow_notice(&self) -> Option<&'static str> {
+        (self.unpinned() && self.follows()).then_some(UNPINNED_NOTICE)
+    }
+
     fn single_uid(&self) -> Option<&str> {
         self.single_pin.as_ref()?.get()?.as_deref()
     }
@@ -389,7 +402,7 @@ impl Stream {
             target: self.target.clone(),
             uid: self.uid().map(str::to_owned),
             confirm_uid: self.confirm_uid || self.single_uid().is_some(),
-            follow: self.options.follow && !self.options.previous && !self.draining,
+            follow: self.follows() && !self.draining,
             tail_lines: Some(self.tail),
             since: self.options.since,
             previous: self.options.previous,
@@ -471,7 +484,7 @@ impl Stream {
                 let request = self.first_request();
                 let pin = self.single_pin.as_ref().expect("single-pod lookup");
                 if pin.set(uid).is_ok() {
-                    // This lookup verified the name. Still check after opening, before delivery.
+                    // A known UID is checked again after opening, before delivery.
                     self.connect(&request)
                 } else {
                     // An overlapping range read established the pin first.
@@ -807,7 +820,7 @@ impl Stream {
     fn at_end(&mut self) -> Phase {
         if self.draining {
             self.drained()
-        } else if !self.options.follow || self.options.previous {
+        } else if !self.follows() {
             let notice = self.notice.take();
             self.end(notice)
         } else {
@@ -847,12 +860,14 @@ impl Stream {
 
     /// Opens the log again, from where it was left.
     fn reopen(&mut self) -> Phase {
-        if self
-            .single_pin
-            .as_ref()
-            .is_some_and(|pin| pin.get() == Some(&None))
-        {
-            return self.end(Some(UNKNOWN_POD_UID.into()));
+        // Only a follow opts into continuing by name. A one-shot range still needs its original pod.
+        if self.unpinned() && !self.follows() {
+            return Phase::Connect(
+                futures::future::ready(Err(LogError::fatal(
+                    "Cannot reopen this log read because the original pod UID is unavailable.",
+                )))
+                .boxed(),
+            );
         }
         let request = self.resume_request();
         self.connect(&request)
@@ -2016,16 +2031,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn logs_only_access_can_read_once_but_cannot_resume_by_name() {
-        let mut s = stream(&["original"], None);
+    async fn logs_only_access_keeps_following_by_name_after_a_disconnect() {
+        let mut s = stream(&["from the pod"], None);
         s.handle(Step::Identified(Ok(None)), &mut |_| {});
-        assert_eq!(texts(&drain(&mut s).await), ["original"]);
-        s.handle(Step::Line(Err(LogError::retry("reset"))), &mut |_| {});
-        s.handle(Step::Retry, &mut |_| {});
-        assert!(s.is_done());
-        assert!(
-            matches!(s.state(), LogState::Ended { error: Some(reason), .. } if reason.contains("original pod UID"))
-        );
+        assert_eq!(texts(&drain(&mut s).await), ["from the pod"]);
+        for _ in 0..2 {
+            s.handle(Step::Line(Err(LogError::retry("reset"))), &mut |_| {});
+            assert!(matches!(s.state(), LogState::Reconnecting { .. }));
+            let retry = futures::future::poll_fn(|cx| s.poll_step(cx)).await;
+            assert!(matches!(retry, Step::Retry));
+            s.handle(retry, &mut |_| {});
+            assert_eq!(texts(&drain(&mut s).await), ["from the pod"]);
+            assert_eq!(s.state(), &LogState::Streaming);
+            assert_eq!(s.follow_notice(), Some(UNPINNED_NOTICE));
+            let request = s.first_request();
+            assert!(request.follow && !request.confirm_uid && request.uid.is_none());
+        }
     }
 
     // covers UP-45

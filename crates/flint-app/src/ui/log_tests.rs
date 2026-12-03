@@ -104,6 +104,7 @@ impl Feed {
             held_back,
             version: self.version,
             pods: None,
+            follow_notice: None,
             trimmed: false,
         })
     }
@@ -298,6 +299,7 @@ async fn an_ended_tab_says_when_all_its_lines_were_dropped(cx: &mut TestAppConte
             held_back: 0,
             version,
             pods: None,
+            follow_notice: None,
             trimmed,
         })
     };
@@ -914,6 +916,7 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
             held_back: 0,
             version: 1,
             pods: Some(Arc::new(pods)),
+            follow_notice: None,
             trimmed: false,
         }),
     );
@@ -972,6 +975,7 @@ async fn a_far_match_is_scrolled_into_view(cx: &mut TestAppContext) {
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: false,
         }),
     );
@@ -1174,6 +1178,7 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
                 held_back: 53,
                 version: 1,
                 pods: Some(Arc::new(pods)),
+                follow_notice: None,
                 trimmed: false,
             }),
         );
@@ -1447,6 +1452,7 @@ async fn timestamps_line_up_and_the_current_match_stands_out(cx: &mut TestAppCon
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: false,
         }),
     );
@@ -1617,6 +1623,7 @@ async fn the_overflow_menu_stays_reachable_and_holds_save(cx: &mut TestAppContex
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: false,
         })
     };
@@ -1697,6 +1704,7 @@ async fn a_dated_separator_starts_each_day(cx: &mut TestAppContext) {
             held_back: 0,
             version: 1,
             pods: None,
+            follow_notice: None,
             trimmed: false,
         }),
     );
@@ -1915,6 +1923,7 @@ async fn the_state_reports_a_workloads_streams_and_sources(cx: &mut TestAppConte
             held_back: 0,
             version: 1,
             pods: Some(Arc::new(pods)),
+            follow_notice: None,
             trimmed: false,
         }),
     );
@@ -3420,6 +3429,65 @@ async fn failed_and_empty_ranges_keep_the_earlier_lines(cx: &mut TestAppContext)
     }
 }
 
+#[gpui_kit::test]
+async fn a_workload_with_no_remaining_reader_shows_the_stream_failure(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let mut fresh = Feed::new(10);
+    let mut failed = fresh.streaming();
+    let stream = |pod: &str, reason: &str| StreamStatus {
+        source: Arc::new(LineSource::new(pod, "app")),
+        uid: format!("uid-{pod}"),
+        state: LogState::Ended {
+            error: Some(reason.into()),
+            hop: Default::default(),
+            pod_deleted: false,
+        },
+        queued: false,
+    };
+    Arc::make_mut(&mut failed).pods = Some(Arc::new(PodSetStatus {
+        pods: 2,
+        streams: vec![
+            stream("web-1", "Permission denied"),
+            stream("web-2", "Log missing"),
+        ],
+        ..Default::default()
+    }));
+    let reason = "Stream failed: Permission denied · See Streams for details.";
+    feed(cx, &view, failed.clone());
+    draw(cx, window);
+    let texts = drawn_texts(cx, window);
+    assert!(texts.iter().any(|text| text == reason));
+    assert!(!texts.iter().any(|text| text == "Waiting for log lines…"));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tab_status(), TabStatus::Failed);
+        assert_eq!(v.tab_status_text(), reason);
+        assert_eq!(v.status_state().1, reason);
+    });
+
+    let mut partial = (*failed).clone();
+    Arc::make_mut(partial.pods.as_mut().unwrap()).streams[1].state = LogState::Streaming;
+    feed(cx, &view, Arc::new(partial));
+    view.read_with(cx, |v, _| assert_eq!(v.tab_status(), TabStatus::Live));
+
+    feed(cx, &view, Feed::new(10).push(0, 3).streaming());
+    view.update(cx, |v, cx| {
+        v.set_range(flint_core::LogRange::Tail(100), cx);
+        v.stop_streaming();
+    });
+    feed(cx, &view, failed);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.snapshot.lines.len(), 3);
+        assert_eq!(v.tab_status(), TabStatus::Failed);
+        assert_eq!(
+            v.range_notice(),
+            Some(format!(
+                "Range change failed. {reason} Earlier lines are kept."
+            ))
+        );
+    });
+}
+
 // covers #265: a range takes one of a line count, seconds and a time, each above zero.
 #[test]
 fn a_range_action_is_checked() {
@@ -3643,7 +3711,21 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
         pod: "talker".into(),
         container: Some("app".into()),
     });
-    let (server, _dir, window, _view) = on_fake_api(cx, pod);
+    let (server, _dir, window, view) = on_fake_api_with(cx, pod, |server| {
+        use flint_e2e::fake_api::{Fault, Gvr, Verb};
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::core("pods"))
+                .verb(Verb::Get)
+                .named("talker")
+                .times(1),
+        );
+    });
+    view.update(cx, |v, cx| v._pump = LogView::pump(&v.session, cx));
+    cx.wait_for(window, WAIT, |_, cx| {
+        !view.read(cx).snapshot.lines.is_empty()
+    })
+    .await;
     run(
         cx,
         window,
@@ -3654,6 +3736,18 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
         q.tail_lines == Some(100) && q.since_seconds.is_none()
     })
     .await;
+
+    cx.wait_for(window, WAIT, |_, cx| {
+        let v = view.read(cx);
+        !v.retaining_range && v.snapshot.follow_notice.is_some()
+    })
+    .await;
+    draw(cx, window);
+    assert!(
+        drawn_texts(cx, window)
+            .iter()
+            .any(|text| text.contains("replacement pod cannot be detected"))
+    );
 
     let workload = LogSubject::Workload(WorkloadTarget {
         namespace: "demo".into(),

@@ -1535,7 +1535,7 @@ impl LogView {
     /// group that never wraps, and in a narrow tab the toggles and Save fold into a "⋯" menu.
     fn render_toolbar(&self, theme: &Theme) -> impl IntoElement {
         let fit = log_model::toolbar_fit(self.laid_out_width);
-        let status = log_model::state_text(&self.snapshot.state, !self.is_workload());
+        let status = self.status_text();
         let state_color = Self::tone_color(status.tone, theme);
         let lines = &self.snapshot.lines;
         let ended = self.has_ended();
@@ -2108,8 +2108,31 @@ impl LogView {
         )
     }
 
+    fn workload_failure(&self) -> Option<String> {
+        let error = self.snapshot.workload_stream_error()?;
+        let reason = flint_core::redact::hide_server_credentials(error);
+        Some(format!(
+            "Stream failed: {} · See Streams for details.",
+            flint_core::redact::first_line(&reason, 200)
+        ))
+    }
+
+    fn status_text(&self) -> log_model::StatusText {
+        match self.workload_failure() {
+            Some(text) => log_model::StatusText {
+                tone: Tone::Danger,
+                text,
+                tooltip: None,
+            },
+            None => log_model::state_text(&self.snapshot.state, !self.is_workload()),
+        }
+    }
+
     fn range_notice(&self) -> Option<String> {
         self.retaining_range.then(|| {
+            if let Some(reason) = self.workload_failure() {
+                return format!("Range change failed. {reason} Earlier lines are kept.");
+            }
             let result = match &self.snapshot.state {
                 LogState::PodReplaced { .. }
                 | LogState::Ended { error: Some(_), .. }
@@ -2146,7 +2169,13 @@ impl LogView {
                     .into_any_element(),
             );
         }
-        let selection = self.selection?;
+        let Some(selection) = self.selection else {
+            return self.snapshot.follow_notice.map(|text| {
+                notice("log-note", text, theme.warning)
+                    .test_support()
+                    .into_any_element()
+            });
+        };
         let lines = &self.snapshot.lines;
         let count = self.selected_rows();
         let mut text = format!(
@@ -2212,6 +2241,9 @@ impl LogView {
             .snapshot
             .state
         {
+            _ if let Some(failure) = self.workload_failure() => {
+                (false, theme.danger, failure, None)
+            }
             LogState::Connecting => (true, theme.muted_foreground, "Connecting…".into(), None),
             LogState::Streaming if self.follows() => (
                 false,
@@ -2289,7 +2321,11 @@ impl LogView {
         };
         // The tab is empty because its lines were given back, not because the pod logged none.
         let (text, detail) = if log_model::all_lines_dropped(&self.snapshot) {
-            log_model::with_lines_dropped(text, detail, self.has_error())
+            log_model::with_lines_dropped(
+                text,
+                detail,
+                self.has_error() || self.snapshot.workload_stream_error().is_some(),
+            )
         } else {
             (text, detail)
         };
@@ -2466,6 +2502,7 @@ impl DockItem for LogView {
 
     fn tab_status(&self) -> TabStatus {
         match &self.snapshot.state {
+            _ if self.snapshot.workload_stream_error().is_some() => TabStatus::Failed,
             LogState::Connecting => TabStatus::Starting,
             LogState::Streaming => TabStatus::Live,
             LogState::Reconnecting { .. } | LogState::Waiting { .. } => TabStatus::Retrying,
@@ -2475,7 +2512,7 @@ impl DockItem for LogView {
     }
 
     fn tab_status_text(&self) -> String {
-        log_model::state_text(&self.snapshot.state, !self.is_workload()).text
+        self.status_text().text
     }
 
     fn tab_focus(&self) -> FocusHandle {

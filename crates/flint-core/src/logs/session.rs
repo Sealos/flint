@@ -101,7 +101,7 @@ impl Default for LogOptions {
 }
 
 /// The first identity lookup is shared by every range read in a single-pod tab.
-/// A stored `None` permits the initial logs-only read, but cannot authorize a second open.
+/// A stored `None` means a follow reconnects by name without a UID pin.
 pub(crate) type PodPin = Arc<std::sync::OnceLock<Option<String>>>;
 
 #[derive(Clone, Debug)]
@@ -249,6 +249,8 @@ impl LogState {
 pub struct LogSnapshot {
     pub lines: LogLines,
     pub state: LogState,
+    /// A persistent note about how this session follows the pod.
+    pub follow_notice: Option<&'static str>,
     /// Delivery is paused: `lines` stay as they were when the session was paused, while the
     /// buffer keeps filling.
     pub paused: bool,
@@ -265,6 +267,25 @@ pub struct LogSnapshot {
 }
 
 impl LogSnapshot {
+    /// The first stream error when a workload has no remaining reader. Its pod watch can
+    /// still discover new streams. A failure of the session itself takes precedence.
+    pub fn workload_stream_error(&self) -> Option<&str> {
+        let pods = self.pods.as_ref()?;
+        if matches!(self.state, LogState::Ended { error: Some(_), .. })
+            || pods.capped > 0
+            || pods
+                .streams
+                .iter()
+                .any(|s| s.queued || !s.state.has_ended())
+        {
+            return None;
+        }
+        pods.streams.iter().find_map(|s| match &s.state {
+            LogState::Ended { error, .. } => error.as_deref(),
+            _ => None,
+        })
+    }
+
     pub(crate) fn connecting() -> Self {
         LogSnapshot {
             lines: LogLines::default(),
@@ -274,6 +295,7 @@ impl LogSnapshot {
             version: 0,
             pods: None,
             trimmed: false,
+            follow_notice: None,
         }
     }
 }
@@ -384,6 +406,13 @@ impl PodFeed {
 
 impl Feed for PodFeed {
     fn poll(&mut self, cx: &mut Context<'_>, out: &mut Output) -> Poll<()> {
+        if out.follow_notice.is_none()
+            && let Some(note) = self.stream.follow_notice()
+        {
+            out.follow_notice = Some(note);
+            out.dirty = true;
+            return Poll::Ready(());
+        }
         if !self.stream.is_done()
             && let Some((pods, recheck)) = &mut self.check
             && let Poll::Ready(result) = recheck.poll_check(cx, || pods.check())
@@ -406,6 +435,7 @@ impl Feed for PodFeed {
 pub(crate) struct Output {
     buffer: LogBuffer,
     state: LogState,
+    follow_notice: Option<&'static str>,
     pods: Option<Arc<PodSetStatus>>,
     /// The lines of the last snapshot published; pausing freezes these, so lines the front end
     /// never saw count as held back.
@@ -434,6 +464,7 @@ impl Output {
             frozen: None,
             frozen_dropped: 0,
             trimmed: false,
+            follow_notice: None,
             version: 0,
             dirty: true,
             report_due: false,
@@ -527,6 +558,7 @@ impl Output {
             version: self.version,
             pods: self.pods.clone(),
             trimmed: self.trimmed,
+            follow_notice: self.follow_notice,
         }));
         self.dirty = false;
     }
