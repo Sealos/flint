@@ -500,6 +500,11 @@ pub(super) fn ring(
         .child(control)
 }
 
+/// The delivery line under the alerts state: left out when it only repeats the refusal shown.
+pub(super) fn delivery_note(refusal: Option<&String>, delivery: Option<String>) -> Option<String> {
+    delivery.filter(|status| refusal != Some(status))
+}
+
 pub struct AlertsNotes {
     pub refusal: Option<String>,
     pub delivery: Option<String>,
@@ -764,6 +769,7 @@ fn section_body(
         .into_any_element()),
         Section::Alerts => {
             let alerts = shown.global_alerts_while(super::clusters::any_watching(&keep.views));
+            let refusal = notes.refusal.clone().filter(|_| alerts.is_on() && !invalid);
             let controls = group(
                 "Desktop notifications",
                 "Post a notification when a watched cluster has a new problem. On by default once a \
@@ -796,16 +802,18 @@ fn section_body(
                         format!("Alerts: {}", alerts.label())
                     }),
             )
-            .children(notes.refusal.filter(|_| alerts.is_on() && !invalid).map(|why| {
+            .children(refusal.clone().map(|why| {
                 div()
                     .id("settings-alerts-refusal")
                     .text_xs()
                     .text_color(theme.danger)
                     .child(why)
             }))
-            .children(notes.delivery.map(|status| {
-                div().id("settings-alerts-delivery").text_xs().child(status)
-            }))
+            // The same refusal is not said twice.
+            .children(
+                delivery_note(refusal.as_ref(), notes.delivery)
+                    .map(|status| div().id("settings-alerts-delivery").text_xs().child(status)),
+            )
             .child(h_flex().child(ring(
                 page,
                 Stop::SendTestNotification,

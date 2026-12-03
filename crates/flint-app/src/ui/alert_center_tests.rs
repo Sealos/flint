@@ -718,6 +718,115 @@ async fn sending_a_test_while_alerts_are_off_only_updates_the_test_status(cx: &m
     assert_eq!(sent[0].tag, super::TEST_TAG);
 }
 
+/// Refuses every send and counts the permission requests it is asked for.
+#[derive(Default)]
+struct RefusingSender {
+    prepared: AtomicUsize,
+}
+
+impl NotificationSender for RefusingSender {
+    fn prepare(&self) -> Result<(), DeliveryError> {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn send(&self, _: &Notification) -> Result<(), DeliveryError> {
+        Err(DeliveryError::NotPermitted)
+    }
+}
+
+#[gpui_kit::test]
+async fn a_test_notification_never_asks_the_os_for_permission(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let sender = Arc::new(RefusingSender::default());
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, sender.clone(), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| center.send_test_notification(cx));
+    cx.run_until_parked();
+    center.read_with(cx, |_, cx| {
+        assert_eq!(
+            super::test_status(cx),
+            Some(format!(
+                "Test notification: {}",
+                DeliveryError::NotPermitted.message()
+            ))
+        );
+    });
+    assert_eq!(sender.prepared.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+async fn settings_shows_a_granted_permission_before_the_first_alert(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| {
+        center.permission_answered(Ok(()), cx);
+    });
+    center.read_with(cx, |_, cx| {
+        let status = super::delivery_status(cx).unwrap();
+        assert!(status.starts_with("Notifications are allowed"), "{status}");
+    });
+}
+
+#[gpui_kit::test]
+async fn turning_alerts_off_keeps_the_last_delivery_and_permission(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    // Alerts were on and delivered one; the setting now reads off.
+    center.update(cx, |center, cx| {
+        center.enabled = true;
+        center.permission = Some(Ok(()));
+        center.delivery = Some(Delivery::Accepted);
+        center.sync_enabled(cx);
+        assert!(!center.enabled);
+    });
+    center.read_with(cx, |center, cx| {
+        assert_eq!(center.delivery, Some(Delivery::Accepted));
+        assert_eq!(center.permission, Some(Ok(())));
+        assert_eq!(
+            super::delivery_status(cx),
+            Some(super::ACCEPTED_TEXT.to_owned())
+        );
+    });
+    // Work that never got an answer is dropped.
+    center.update(cx, |center, cx| {
+        center.enabled = true;
+        center.delivery = Some(Delivery::Sending);
+        center.sync_enabled(cx);
+        assert_eq!(center.delivery, None);
+    });
+}
+
+#[gpui_kit::test]
+async fn a_permission_refusal_goes_once_the_permission_is_granted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(CountingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    center.update(cx, |center, cx| {
+        center.permission_answered(Err(DeliveryError::NotPermitted), cx);
+        assert_eq!(
+            center.delivery,
+            Some(Delivery::Refused(DeliveryError::NotPermitted))
+        );
+        center.permission_answered(Ok(()), cx);
+        assert_eq!(center.delivery, None);
+    });
+}
+
 #[test]
 fn a_cancelled_batch_stops_before_its_next_submission() {
     let prod = connected(PROD);

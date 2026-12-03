@@ -929,8 +929,11 @@ pub struct AlertCenter {
     /// Activations asked for by a click and not answered yet: the cluster and the navigation
     /// epoch of the click.
     activating: Vec<(String, u64)>,
-    /// What the OS last answered, from turning on or from a notification.
+    /// What the OS last answered about a real alert, or about the permission it was asked for.
+    /// Turning alerts off or on again keeps it: only work still waiting for an answer is dropped.
     delivery: Option<Delivery>,
+    /// What the OS last answered when alerts were turned on, kept while they are off.
+    permission: Option<Result<(), DeliveryError>>,
     test: Option<TestOutcome>,
     /// Changes at each toggle: work started under an older value is cancelled.
     session: Arc<AtomicU64>,
@@ -1136,6 +1139,7 @@ impl AlertCenter {
             following: None,
             activating: Vec::new(),
             delivery: None,
+            permission: None,
             test: None,
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
@@ -1192,7 +1196,13 @@ impl AlertCenter {
         let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
         self.held.clear();
         self.awaiting_permission = enabled;
-        self.delivery = None;
+        // Only what never got an answer goes. The last real result and the permission answer stay.
+        if matches!(
+            self.delivery,
+            Some(Delivery::Sending | Delivery::AwaitingPermission)
+        ) {
+            self.delivery = None;
+        }
         cx.notify();
         if !enabled {
             return;
@@ -1216,10 +1226,16 @@ impl AlertCenter {
         // What waited is sent even if its inbox entry was evicted meanwhile: the inbox is a
         // list of what happened, not the queue of what is still to be delivered.
         let held: Vec<Notification> = self.held.drain(..).collect();
+        // A refusal shown for the permission goes once the permission is granted.
+        if let Some(Err(old)) = self.permission.take()
+            && self.delivery == Some(Delivery::Refused(old))
+            && answer.is_ok()
+        {
+            self.delivery = None;
+        }
+        self.permission = Some(answer.clone());
         match answer {
-            Ok(()) if held.is_empty() => {
-                self.delivery = None;
-            }
+            Ok(()) if held.is_empty() => {}
             Ok(()) => {
                 for notification in &held {
                     self.tracker.delivered(&notification.tag, Delivery::Sending);
@@ -1315,18 +1331,15 @@ impl AlertCenter {
         cx.notify();
         let notification = Notification {
             title: "Flint test notification".to_owned(),
-            body: "This is only a test. It is not an alert and no cluster has a problem."
-                .to_owned(),
+            body: "This is only a test. It does not report on your clusters.".to_owned(),
             cluster: Arc::from(""),
             tag: TEST_TAG.to_owned(),
         };
         let sender = Arc::clone(&self.sender);
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    sender.prepare()?;
-                    sender.send(&notification)
-                })
+                // Never `prepare`: it asks the OS for permission, and only turning alerts on does.
+                .background_spawn(async move { sender.send(&notification) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.test = Some(TestOutcome::Answered(result));
@@ -1828,10 +1841,13 @@ pub fn refusal(cx: &App) -> Option<String> {
 /// What Settings shows about delivery of real alerts.
 pub fn delivery_status(cx: &App) -> Option<String> {
     let center = cx.try_global::<Alerts>()?.0.read(cx);
-    Some(center.delivery.as_ref().map_or_else(
-        || "No alert notification has been sent yet. Send a test to check that notifications arrive.".to_owned(),
-        Delivery::text,
-    ))
+    Some(match (&center.delivery, &center.permission) {
+        (Some(delivery), _) => delivery.text(),
+        (None, Some(Ok(()))) => "Notifications are allowed. No alert notification has been sent yet."
+            .to_owned(),
+        (None, _) => "No alert notification has been sent yet. Send a test to check that notifications arrive."
+            .to_owned(),
+    })
 }
 
 /// What Settings shows about the most recent test notification.
@@ -1919,6 +1935,19 @@ pub(in crate::ui) fn install_with(
     let c = center.clone();
     cx.on_action(move |_: &SendTestNotification, cx| {
         c.update(cx, AlertCenter::send_test_notification);
+        // Its answer shows in Settings > Alerts, so run from anywhere it brings that into view.
+        cx.defer(|cx| {
+            if let Some(window) = cx.windows().first().copied() {
+                let _ = window.update(cx, |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(super::settings_view::ShowSettingsSection {
+                            section: super::settings_view::Section::Alerts,
+                        }),
+                        cx,
+                    );
+                });
+            }
+        });
     });
     let c = center.clone();
     cx.on_action(move |_: &AcknowledgeAllAlerts, cx| {
@@ -1942,9 +1971,13 @@ pub(in crate::ui) fn install_with(
         });
     });
     cx.on_system_notification_response(move |response, cx| {
+        // A test notification only checks delivery: clicking it brings nothing forward.
+        if response.tag == TEST_TAG {
+            return;
+        }
         // Flint may be running with no window while clusters are kept watching.
         super::background::show_window(cx);
-        if response.tag != super::background::NOTICE_TAG && response.tag != TEST_TAG {
+        if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }
     });

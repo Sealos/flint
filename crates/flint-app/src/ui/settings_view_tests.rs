@@ -904,3 +904,20 @@ async fn focus_taken_behind_the_modal_comes_back(cx: &mut TestAppContext) {
     assert_eq!(state(cx, &t).focus, Focus::Settings);
     assert!(modal_open(cx, &t));
 }
+
+#[test]
+fn the_delivery_line_does_not_repeat_the_refusal() {
+    let refusal = "Notifications are not permitted.".to_owned();
+    assert_eq!(
+        super::settings_view::delivery_note(Some(&refusal), Some(refusal.clone())),
+        None
+    );
+    assert_eq!(
+        super::settings_view::delivery_note(Some(&refusal), Some("Accepted.".to_owned())),
+        Some("Accepted.".to_owned())
+    );
+    assert_eq!(
+        super::settings_view::delivery_note(None, Some(refusal.clone())),
+        Some(refusal)
+    );
+}

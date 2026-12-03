@@ -803,7 +803,7 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - **Snooze for 1 hour** in the Alerts menu removes that entry from the badge for an hour. It stays in the inbox and new problems still notify.
-- **Send test notification** in Settings > Alerts works even with desktop alerts off. Settings shows the system's answer beside the test button and reports delivery for real alerts separately.
+- **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`).
 
 ### UP-159 Keep watching with no window open
