@@ -125,8 +125,8 @@ use clusters::ClustersModel;
 use gpui_kit::component::input;
 use registry::{
     About, AppearanceDark, AppearanceLight, AppearanceSystem, GoBack, GoForward, Hide, HideOthers,
-    MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleCommandPalette,
-    ToggleResourceSwitcher, ZoomWindow,
+    MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleClusterSwitcher,
+    ToggleCommandPalette, ToggleResourceSwitcher, ZoomWindow,
 };
 use ui_state::UiState;
 use workspace::Workspace;
@@ -481,6 +481,10 @@ fn view_menu(
         MenuItem::action(
             registry::label::<ToggleResourceSwitcher>(),
             ToggleResourceSwitcher,
+        ),
+        MenuItem::action(
+            registry::label::<ToggleClusterSwitcher>(),
+            ToggleClusterSwitcher,
         ),
         MenuItem::action(registry::label::<GoBack>(), GoBack),
         MenuItem::action(registry::label::<GoForward>(), GoForward),

@@ -147,6 +147,8 @@ mod tests {
         NavEntry {
             label: id.plural().into(),
             kind: id.plural().into(),
+            singular: String::new(),
+            short_names: Vec::new(),
             api_version: "v1".into(),
             id,
             namespaced: true,

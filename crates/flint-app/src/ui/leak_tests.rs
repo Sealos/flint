@@ -35,6 +35,8 @@ async fn a_closed_window_releases_the_workspace(cx: &mut TestAppContext) {
         id: KindId::pods(),
         label: "Pods".into(),
         kind: "Pod".into(),
+        singular: String::new(),
+        short_names: Vec::new(),
         api_version: "v1".into(),
         namespaced: true,
         listable: true,
