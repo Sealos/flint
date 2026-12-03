@@ -77,10 +77,10 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 
 # UI. gpui-kit is the single crate upstream (longbridge/gpui-kit) tells applications to depend on.
-# It pins the exact GPUI snapshot (`gpui-pre =0.3.12`) that gpui-component 0.10.0 was built against
+# It pins the exact GPUI snapshot (`gpui-pre =0.3.15`) that gpui-component 0.12.0 was built against
 # and re-exports GPUI and gpui-component. Pin exactly: GPUI APIs change between releases.
 # `tree-sitter-yaml` highlights the read-only YAML view.
-gpui-kit = { version = "=0.10.0", features = ["tree-sitter-yaml", "gpui-fast"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["component", "assets", "x11", "web-threads", "tree-sitter-yaml", "gpui-fast"] }
 
 [profile.release]
 strip = true
@@ -89,8 +89,7 @@ lto = "thin"
 [profile.dev.package]
 # Recommended by gpui-kit: these are very slow unoptimized.
 resvg = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
-gpui-pre = { opt-level = 3 }
+harfrust = { opt-level = 3 }
 gpui-fast = { opt-level = 3 }
 # PNG encoding for automation screenshots (test builds): a 2560x1490 capture takes about 0.4 s
 # instead of 0.9 s.
