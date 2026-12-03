@@ -342,6 +342,10 @@ pub(crate) enum Request {
     RunningSet {
         reply: oneshot::Sender<Vec<MemberReport>>,
     },
+    /// The connection of each context a write could be asked for on now.
+    ConnectionIdentities {
+        reply: oneshot::Sender<std::collections::BTreeMap<ClusterId, ConnectionIdentity>>,
+    },
     /// Makes the running set exactly these pins, or changes nothing if any does not hold.
     AdmitRunningSet {
         pins: Vec<ClusterPin>,
@@ -349,6 +353,11 @@ pub(crate) enum Request {
     },
     /// Makes the running set the pins that can join now, and says why the others can't.
     OpenRunningSet {
+        pins: Vec<ClusterPin>,
+        reply: oneshot::Sender<Result<OpenedSet, String>>,
+    },
+    /// What `OpenRunningSet` would do with these pins now, changing nothing.
+    PreviewRunningSet {
         pins: Vec<ClusterPin>,
         reply: oneshot::Sender<Result<OpenedSet, String>>,
     },
@@ -692,6 +701,31 @@ impl ClusterSummary {
             definition: self.definition,
         }
     }
+
+    /// Which connection of this context a write's dialogs are about now; `None` while no write
+    /// could be asked for on it (provisional or paused).
+    pub fn connection_identity(&self) -> Option<ConnectionIdentity> {
+        (!self.provisional && !self.paused).then(|| ConnectionIdentity {
+            generation: self.generation,
+            definition: self.definition,
+            endpoint: self.endpoint,
+            write_epoch: self.write_epoch,
+            server: self.info.server.clone(),
+        })
+    }
+}
+
+/// Which connection of a context a write was reviewed or confirmed on. The core's counters only
+/// go up, so a context moved and put back, or disconnected and connected again, never compares
+/// equal to what it was before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionIdentity {
+    generation: u64,
+    definition: u64,
+    endpoint: u64,
+    /// Moves on a disconnect: what was reviewed before it is never written after it.
+    write_epoch: u64,
+    server: Option<String>,
 }
 
 /// The slot and definition of a context a view shows ([`ClusterSummary::generation`] and
@@ -989,6 +1023,17 @@ impl CoreHandle {
         async move { rx.await.unwrap_or_default() }
     }
 
+    /// The connection of each context a write could be asked for on now, as the core holds it.
+    /// Empty if the core stopped: then no connection is the one anything was reviewed on.
+    pub fn connection_identities(
+        &self,
+    ) -> impl Future<Output = std::collections::BTreeMap<ClusterId, ConnectionIdentity>> + Send + 'static
+    {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.requests.push(Request::ConnectionIdentities { reply });
+        async move { rx.await.unwrap_or_default() }
+    }
+
     /// Each cluster's keep-watching toggle. Empty if the core stopped.
     pub fn keep_watching(
         &self,
@@ -1226,6 +1271,26 @@ impl CoreHandle {
     ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::OpenRunningSet { pins, reply });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// What [`Self::open_running_set`] would do with `pins` if sent now, changing nothing: the
+    /// members it would admit, under the same checks. Too few admits none and leaves the running
+    /// set as it is. Taken in the order sent, so it sees every change sent before it.
+    pub fn preview_running_set(
+        &self,
+        pins: Vec<ClusterPin>,
+    ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::PreviewRunningSet { pins, reply });
         async move {
             if sent.is_err() {
                 return Err("the core is not running".to_owned());

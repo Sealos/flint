@@ -834,7 +834,7 @@ async fn sidebar_badge_follows_the_feed_while_a_cluster_is_open(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn the_cluster_filter_has_a_shortcut_and_a_tab_stop(cx: &mut TestAppContext) {
+async fn the_cluster_filter_has_a_shortcut_a_tab_stop_and_esc_leaves_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let in_filter = |cx: &mut TestAppContext| {
@@ -860,5 +860,13 @@ async fn the_cluster_filter_has_a_shortcut_and_a_tab_stop(cx: &mut TestAppContex
     assert_eq!(in_filter(cx), (true, false));
     t.dispatch(cx, "workspace::FocusPreviousPane", json!(null))
         .unwrap();
+    assert_eq!(in_filter(cx), (false, true));
+    // Esc clears what the filter holds and stays; with it empty, Esc leaves it for the rows.
+    t.dispatch(cx, "sidebar::FocusClusterFilter", json!(null))
+        .unwrap();
+    t.type_text(cx, "zzz");
+    t.press(cx, "escape");
+    assert_eq!(in_filter(cx), (true, false));
+    t.press(cx, "escape");
     assert_eq!(in_filter(cx), (false, true));
 }

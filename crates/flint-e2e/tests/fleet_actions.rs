@@ -393,10 +393,18 @@ async fn the_first_failure_stops_the_run_and_nothing_reaches_a_skipped_cluster()
     assert_eq!(real_writes(c), 0);
 }
 
-// covers UP-100: a member re-pointed after its preview is refused at its turn, nothing reaches
-// either server for it, and the run stops.
+/// Every member skipped because `b`'s connection is not the one reviewed: the run stopped
+/// before any member's work.
+fn stopped_for_b(results: &[FleetStatus]) {
+    let changed = FleetStatus::Skipped(FleetSkip::ConnectionChanged("b".to_owned()));
+    assert_eq!(results, [changed.clone(), changed.clone(), changed]);
+}
+
+// covers UP-100, UP-102: a member re-pointed after its preview stops the run before the first
+// turn: the run checks every acting member's connection, so no member is written and nothing
+// reaches either server for the re-pointed one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_member_repointed_mid_run_is_refused_and_stops_the_run() {
+async fn a_member_repointed_before_the_run_stops_it_before_any_write() {
     let fleet = Fleet::start(&[]).await;
     let elsewhere = FakeApiServer::start().await.unwrap();
     elsewhere.set_object(&deployments(), deployment("uid-elsewhere", 2));
@@ -405,18 +413,49 @@ async fn a_member_repointed_mid_run_is_refused_and_stops_the_run() {
     fleet.repoint_b(&elsewhere).await;
 
     let report = fleet.run(preview).await;
-    let results = statuses(&report);
-    assert_eq!(results[0], FleetStatus::Done);
-    assert!(is_connection_refusal(&results[1]), "{results:?}");
-    assert_eq!(results[2], AFTER_FAILURE);
+    stopped_for_b(&statuses(&report));
     assert_eq!(all_writes(&elsewhere), 0, "nothing reached the new server");
     assert_eq!(replicas(&elsewhere), 2);
+    for server in &fleet.servers {
+        assert_eq!(real_writes(server), 0);
+        assert_eq!(replicas(server), 2);
+    }
+}
+
+// covers UP-100, UP-102: a member re-pointed while an earlier member is written stops the run
+// before its own turn; the earlier write, already past its gate, stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_repointed_mid_run_stops_the_run_before_its_turn() {
+    let fleet = Fleet::start(&[]).await;
+    let elsewhere = FakeApiServer::start().await.unwrap();
+    elsewhere.set_object(&deployments(), deployment("uid-elsewhere", 2));
+    let action = FleetAction::Scale { to: 5 };
+    let preview = fleet.preview(action.clone()).await;
+    let hold = hold_patch(fleet.server("a"), &action);
+    let run = tokio::spawn(
+        fleet
+            .core
+            .handle
+            .run_fleet(preview, FleetCancel::new(), |_| {}),
+    );
+    tokio::time::timeout(WAIT, hold.reached()).await.unwrap();
+    fleet.repoint_b(&elsewhere).await;
+    hold.release();
+
+    let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
+    let changed = FleetStatus::Skipped(FleetSkip::ConnectionChanged("b".to_owned()));
+    assert_eq!(
+        statuses(&report),
+        [FleetStatus::Done, changed.clone(), changed]
+    );
+    assert_eq!(replicas(fleet.server("a")), 5);
+    assert_eq!(all_writes(&elsewhere), 0, "nothing reached the new server");
     assert_eq!(real_writes(fleet.server("b")), 0);
     assert_eq!(real_writes(fleet.server("c")), 0);
 }
 
-// covers UP-100: a member moved away and back shows the same URL, but is not the definition
-// admitted, so it is refused too.
+// covers UP-100, UP-102: a member moved away and back shows the same URL, but is not the
+// connection reviewed: its counters only go up, so the run's check stops the run all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_repointed_and_back_is_refused() {
     let fleet = Fleet::start(&[]).await;
@@ -431,11 +470,50 @@ async fn a_member_repointed_and_back_is_refused() {
     assert!(original.arrivals().len() > arrivals, "b reconnected");
 
     let report = fleet.run(preview).await;
-    let results = statuses(&report);
-    assert!(is_connection_refusal(&results[1]), "{results:?}");
-    assert_eq!(results[2], AFTER_FAILURE);
-    assert_eq!(real_writes(original), 0);
+    stopped_for_b(&statuses(&report));
+    assert!(fleet.servers.iter().all(|s| real_writes(s) == 0));
     assert_eq!(all_writes(&elsewhere), 0);
+}
+
+// covers UP-100: the write gate stays the last check. A member re-pointed after the run's check
+// let its turn start, while its write reads the object, is refused before the write is sent,
+// and the run stops: moved away, and moved away and back alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_repointed_during_its_turn_is_refused_by_the_gate() {
+    for back in [false, true] {
+        let fleet = Fleet::start(&[]).await;
+        let elsewhere = FakeApiServer::start().await.unwrap();
+        elsewhere.set_object(&deployments(), deployment("uid-elsewhere", 2));
+        let preview = fleet.preview(FleetAction::Scale { to: 5 }).await;
+        let original = fleet.server("b");
+        let hold = hold_read(original);
+        let run = tokio::spawn(
+            fleet
+                .core
+                .handle
+                .run_fleet(preview, FleetCancel::new(), |_| {}),
+        );
+        // b's turn started, so the run's check passed; its write reads the object first.
+        tokio::time::timeout(WAIT, hold.reached()).await.unwrap();
+        fleet.repoint_b(&elsewhere).await;
+        if back {
+            fleet.repoint_b(original).await;
+        }
+        hold.release();
+
+        let report = tokio::time::timeout(WAIT, run).await.unwrap().unwrap();
+        let results = statuses(&report);
+        assert_eq!(results[0], FleetStatus::Done, "back {back}");
+        assert!(
+            is_connection_refusal(&results[1]),
+            "back {back}: {results:?}"
+        );
+        assert_eq!(results[2], AFTER_FAILURE, "back {back}");
+        assert_eq!(real_writes(original), 0, "back {back}");
+        assert_eq!(replicas(original), 2, "back {back}");
+        assert_eq!(all_writes(&elsewhere), 0, "back {back}");
+        assert_eq!(real_writes(fleet.server("c")), 0, "back {back}");
+    }
 }
 
 // covers UP-100: with a kubeconfig that can no longer be read, the definition is provisional, so

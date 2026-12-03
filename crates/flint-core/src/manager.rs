@@ -875,6 +875,14 @@ impl ClusterManager {
             Request::KeepWatching { reply } => {
                 let _ = reply.send(self.keep_watching_views());
             }
+            Request::ConnectionIdentities { reply } => {
+                let identities = self
+                    .summaries()
+                    .into_iter()
+                    .filter_map(|c| Some((c.info.name.clone(), c.connection_identity()?)))
+                    .collect();
+                let _ = reply.send(identities);
+            }
             Request::OfferKeepWatching {
                 cluster,
                 shown,
@@ -1113,6 +1121,9 @@ impl ClusterManager {
             }
             Request::OpenRunningSet { pins, reply } => {
                 let _ = reply.send(self.open_running_set(pins));
+            }
+            Request::PreviewRunningSet { pins, reply } => {
+                let _ = reply.send(self.classify_running_set(pins));
             }
             Request::CheckMember { member, reply } => {
                 let _ = reply.send(self.member_changed(&member));
@@ -7092,6 +7103,39 @@ users:
         );
         assert_eq!(manager.members.len(), 2, "the running set stays");
         assert!(manager.members.contains_key("dev"));
+    }
+
+    // A preview runs the opening's checks and changes nothing: it names the members opening
+    // would admit, dropping one pinned to a server its context no longer shows.
+    #[tokio::test]
+    async fn previewing_a_set_admits_as_opening_would_and_changes_nothing() {
+        use crate::handle::LeftOutReason;
+        use crate::settings::ClusterPin;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _) = manager_with_a_late_member(dir.path()).await;
+        let running = vec![
+            ClusterPin::new("dev", "https://remote-a"),
+            ClusterPin::new("other", "https://other"),
+        ];
+        manager.admit_running_set(running).unwrap();
+        let pins = vec![
+            ClusterPin::new("dev", "https://replacement"),
+            ClusterPin::new("other", "https://other"),
+            ClusterPin::new("third", "https://third"),
+        ];
+
+        let previewed = manager.classify_running_set(pins.clone()).unwrap();
+        assert_eq!(manager.members.len(), 2, "a preview changes nothing");
+        let admitted = |set: &crate::handle::OpenedSet| -> Vec<String> {
+            set.members.iter().map(|m| m.context().to_owned()).collect()
+        };
+        assert_eq!(admitted(&previewed), ["other", "third"]);
+        let reasons: Vec<_> = previewed.left_out.iter().map(|m| m.reason).collect();
+        assert_eq!(reasons, [LeftOutReason::Changed]);
+
+        let opened = manager.open_running_set(pins).unwrap();
+        assert_eq!(admitted(&opened), admitted(&previewed));
+        assert!(!manager.members.contains_key("dev"), "opening drops it");
     }
 
     // Moved and put back, a member's reads stay refused: it is not the connection admitted.

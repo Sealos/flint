@@ -197,7 +197,7 @@ fn a_partial_failure_reports_each_member() {
         ]
     );
     assert_eq!(
-        summary(&lines),
+        summary(&lines, None),
         "Finished: 1 done, 1 failed, 1 not tried, 1 left out."
     );
 }
@@ -230,7 +230,10 @@ fn each_member_says_where_its_rollout_stands() {
         "{said:?}"
     );
     assert!(!said[1].contains('\n'), "{said:?}");
-    assert_eq!(summary(&lines), "Finished: 1 done, 1 failed, 1 not tried.");
+    assert_eq!(
+        summary(&lines, None),
+        "Finished: 1 done, 1 failed, 1 not tried."
+    );
 
     let mut lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
     let timed_out = RolloutFailure::TimedOut(std::time::Duration::from_secs(600));
@@ -311,10 +314,10 @@ fn the_target_list_offers_only_members_whose_dry_run_passed() {
     );
     let dialog = targets_dialog(&FleetAction::Delete, &object());
     assert_eq!(dialog.title, "Delete web: choose the clusters");
-    assert!(FleetChoice::ApplyYaml.drops_by_hand());
-    assert!(FleetChoice::Delete.drops_by_hand());
-    assert!(!FleetChoice::RolloutRestart.drops_by_hand());
-    assert!(!FleetChoice::Scale.drops_by_hand());
+    assert!(FleetChoice::ApplyYaml.chooses_targets());
+    assert!(FleetChoice::Delete.chooses_targets());
+    assert!(!FleetChoice::RolloutRestart.chooses_targets());
+    assert!(!FleetChoice::Scale.chooses_targets());
 }
 
 // covers UP-101: the plan shows each member's dry-run diff under its line.
@@ -443,10 +446,10 @@ fn a_run_that_did_not_start_says_why() {
     );
 }
 
-// covers UP-100: the results show each member as it ends, and closing them stops the run before
-// its next member.
+// covers UP-100, UP-102: the results show each member as it ends, and dropping them (their window
+// closing) stops the run before its next member.
 #[gpui_kit::test]
-async fn closing_the_results_stops_the_run(cx: &mut TestAppContext) {
+async fn dropping_the_results_stops_the_run(cx: &mut TestAppContext) {
     let cancel = FleetCancel::new();
     let lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
     let view = cx.new(|_| FleetRunView::new(lines, cancel.clone()));
@@ -461,4 +464,232 @@ async fn closing_the_results_stops_the_run(cx: &mut TestAppContext) {
     // Released at the end of the next update.
     cx.update(|_| {});
     assert!(cancel.is_cancelled());
+}
+
+// covers UP-102: a stopped run says why before its counts; a member the run never told the end
+// of is unknown, not done or not tried; only the members never tried remain for Continue.
+#[test]
+fn an_ended_run_is_honest_about_stopped_and_unknown_members() {
+    let mut lines = result_lines(&[
+        acts("a", "x"),
+        acts("b", "x"),
+        acts("c", "x"),
+        left_out("d", "d is protected"),
+    ]);
+    record(&mut lines, &result("a", FleetStatus::RolledOut));
+    record(&mut lines, &result("b", FleetStatus::WaitingForRollout));
+    ended(&mut lines);
+    assert_eq!(
+        texts(&lines, true),
+        [
+            "a: rolled out",
+            "b: changed; Flint can't tell whether its rollout finished",
+            "c: Flint can't tell whether this cluster was changed",
+            "d: left out: d is protected",
+        ]
+    );
+    assert_eq!(
+        summary(&lines, Some("the connection of b changed")),
+        "Stopped: the connection of b changed. 1 done, 2 unknown, 1 left out."
+    );
+    assert!(ended_badly(&lines, false));
+    assert!(
+        remaining(&lines).is_empty(),
+        "an unknown member is not tried again"
+    );
+
+    let mut lines = result_lines(&[acts("a", "x"), acts("b", "x"), acts("c", "x")]);
+    record(&mut lines, &result("a", FleetStatus::Done));
+    record(
+        &mut lines,
+        &result("b", FleetStatus::Skipped(FleetSkip::Cancelled)),
+    );
+    record(
+        &mut lines,
+        &result("c", FleetStatus::Skipped(FleetSkip::Cancelled)),
+    );
+    ended(&mut lines);
+    assert_eq!(remaining(&lines), ["b", "c"]);
+    assert_eq!(
+        summary(&lines, Some("you stopped it")),
+        "Stopped: you stopped it. 1 done, 2 not tried."
+    );
+    assert!(!ended_badly(&lines[..1], false));
+}
+
+// covers UP-102: the strip says where a run is while it goes, that it is stopping, and how it
+// ended.
+#[test]
+fn the_strip_says_where_a_run_stands() {
+    let title = "Restarting web on 2 clusters";
+    let mut lines = result_lines(&[acts("a", "x"), acts("b", "x"), left_out("c", "why")]);
+    assert_eq!(
+        strip_text(title, &lines, false, None),
+        "Restarting web on 2 clusters: 0 of 2 ended, now on a…"
+    );
+    record(&mut lines, &result("a", FleetStatus::Done));
+    assert_eq!(
+        strip_text(title, &lines, false, None),
+        "Restarting web on 2 clusters: 1 of 2 ended, now on b…"
+    );
+    assert_eq!(
+        strip_text(title, &lines, false, Some("you stopped it")),
+        "Restarting web on 2 clusters: stopping after the current cluster (you stopped it)…"
+    );
+    record(&mut lines, &result("b", FleetStatus::Done));
+    assert_eq!(
+        strip_text(title, &lines, true, None),
+        "Restarting web on 2 clusters: Finished: 2 done, 1 left out."
+    );
+}
+
+// covers UP-102: closing the results only hides them, and the run dialog says how it stops.
+#[test]
+fn the_run_dialog_says_closing_hides_it() {
+    let text = run_dialog(&FleetAction::RolloutRestart, &object(), 2).text;
+    assert!(text.contains("Closing this only hides it"), "{text}");
+    assert!(text.contains("Show Fleet Run Report"), "{text}");
+    assert!(text.contains("a cluster's connection changes"), "{text}");
+}
+
+// covers UP-102: a run stops once an acting member's connection is not the one it was reviewed
+// on, and says which; a later stop keeps that first reason.
+#[gpui_kit::test]
+fn a_changed_connection_stops_the_run(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::ui::write_binding::ConnectionGuard;
+
+    let cancel = FleetCancel::new();
+    let lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
+    let held = Rc::new(Cell::new(true));
+    let check = held.clone();
+    let guards = vec![
+        ("a".to_owned(), ConnectionGuard::always()),
+        (
+            "b".to_owned(),
+            ConnectionGuard::from_check(move || check.get()),
+        ),
+    ];
+    let view = cx.new(|_| FleetRunView::new(lines, cancel.clone()).with_guards(guards));
+    view.update(cx, |view, cx| view.check_connections(cx));
+    assert!(!cancel.is_cancelled());
+    held.set(false);
+    view.update(cx, |view, cx| {
+        view.check_connections(cx);
+        view.stop("you stopped it".to_owned(), cx);
+        view.heard(&result("a", FleetStatus::Done), cx);
+        view.heard(&result("b", FleetStatus::Skipped(FleetSkip::Cancelled)), cx);
+        view.finish(cx);
+    });
+    assert!(cancel.is_cancelled());
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.texts(),
+            ["a: done", "b: not tried: the run was stopped"]
+        );
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: the connection of b changed. 1 done, 1 not tried."
+        );
+    });
+}
+
+// covers UP-102: the core's own check before a member's turn stops the run and says which
+// member's connection changed, though this window's guards still hold.
+#[gpui_kit::test]
+fn the_cores_connection_check_says_why_the_run_stopped(cx: &mut TestAppContext) {
+    let cancel = FleetCancel::new();
+    let lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
+    let view = cx.new(|_| FleetRunView::new(lines, cancel.clone()));
+    let changed = FleetStatus::Skipped(FleetSkip::ConnectionChanged("b".to_owned()));
+    view.update(cx, |view, cx| {
+        view.heard(&result("a", FleetStatus::Done), cx);
+        view.heard(&result("b", changed), cx);
+        view.finish(cx);
+    });
+    assert!(cancel.is_cancelled());
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.texts(),
+            ["a: done", "b: not tried: the run was stopped"]
+        );
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: the connection of b changed. 1 done, 1 not tried."
+        );
+    });
+}
+
+// covers UP-102: a stop asked for while the last member ran, which then ended with nothing
+// skipped and no rollout cut, is reported as finished; one that cut a rollout wait is a stop.
+#[gpui_kit::test]
+fn a_stop_that_changed_nothing_reads_as_finished(cx: &mut TestAppContext) {
+    let view = cx.new(|_| {
+        FleetRunView::new(
+            result_lines(&[acts("a", "x"), acts("b", "x")]),
+            FleetCancel::new(),
+        )
+    });
+    view.update(cx, |view, cx| {
+        view.heard(&result("a", FleetStatus::Done), cx);
+        view.stop("you stopped it".to_owned(), cx);
+        view.heard(&result("b", FleetStatus::Done), cx);
+        view.finish(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.summary_text(), "Finished: 2 done.");
+    });
+
+    let view = cx.new(|_| FleetRunView::new(result_lines(&[acts("a", "x")]), FleetCancel::new()));
+    view.update(cx, |view, cx| {
+        view.stop("you stopped it".to_owned(), cx);
+        view.heard(&result("a", FleetStatus::RolloutNotAwaited), cx);
+        view.finish(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: you stopped it. 1 not awaited."
+        );
+    });
+}
+
+// covers UP-101: a member's large dry-run diff is cut in the plan, which says how much is left
+// out, and the whole diff stays reachable for that member.
+#[test]
+fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
+    let diff: Vec<String> = (0..5_000).map(|i| format!("+line {i}")).collect();
+    let big = PlanLine {
+        cluster: "a".to_owned(),
+        shown: "a".to_owned(),
+        verdict: Verdict::Acts {
+            change: vec!["Changes it: 5000 lines added, 0 lines removed.".to_owned()],
+            warnings: Vec::new(),
+            diff: diff.clone(),
+            stops_workload: false,
+        },
+    };
+    let lines = [big, acts("b", "Restarts it.")];
+    let manifest = flint_core::fleet::FleetManifest::new("kind: Deployment\n");
+    let (text, _) = plan_dialog(&FleetAction::ApplyYaml { manifest }, &object(), &lines);
+    let laid_out = text.text.lines().count();
+    assert!(
+        laid_out < DIFF_SHOWN + 20,
+        "{laid_out} lines laid out for a 5000-line diff"
+    );
+    assert!(text.text.contains("    +line 39\n"), "{}", text.text);
+    assert!(!text.text.contains("+line 40\n"), "{}", text.text);
+    assert!(
+        text.text
+            .contains("    … 4960 lines not shown here. View Full Diff below shows them all."),
+        "{}",
+        text.text
+    );
+    assert_eq!(
+        cut_diffs(&lines),
+        [("a".to_owned(), "a".to_owned(), diff)],
+        "only the cut member, with its whole diff"
+    );
 }

@@ -106,6 +106,10 @@ pub struct Column {
 }
 
 impl Column {
+    pub(crate) fn is_status(&self) -> bool {
+        self.role == ColumnRole::Value && self.name.eq_ignore_ascii_case("Status")
+    }
+
     /// The column's identity, apart from its header text: what a remembered sort is saved by.
     /// The columns Flint draws from the object's metadata are `flint:name`, `flint:namespace`
     /// and `flint:age`; Ready is `flint:ready`. The server's other columns are `server:<header>`.

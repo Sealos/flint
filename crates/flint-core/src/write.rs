@@ -31,6 +31,7 @@ use serde_json::Value;
 use crate::ClusterId;
 use crate::api_error::ApiError;
 use crate::autoscaler_hold::{HoldChange, HoldState};
+use crate::blast_radius::{self, BlastRadius};
 use crate::credential::CredentialBinding;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
@@ -269,6 +270,7 @@ pub struct WriteReview {
     target: WriteTarget,
     action: WriteAction,
     warnings: Vec<WriteWarning>,
+    blast: BlastRadius,
 }
 
 impl WriteReview {
@@ -283,6 +285,12 @@ impl WriteReview {
 
     pub fn warnings(&self) -> &[WriteWarning] {
         &self.warnings
+    }
+
+    /// What the change reaches beyond its object, read live through the review's gate
+    /// ([`crate::blast_radius`]). Only for the confirmation to say: the write does not use it.
+    pub fn blast(&self) -> &BlastRadius {
+        &self.blast
     }
 
     /// What to pass to [`CoreHandle::run_write`] once confirmed.
@@ -583,7 +591,19 @@ impl CoreHandle {
         target: WriteTarget,
         proposal: WriteProposal,
     ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
-        self.review_write_read(target, proposal, None)
+        self.review_write_read(target, proposal, None, false)
+    }
+
+    /// [`Self::review_write`], also reading what the change reaches beyond its object
+    /// ([`WriteReview::blast`]), for a confirmation of one object to say. Those reads go through
+    /// the review's gate within [`blast_radius::BUDGET`]; one that fails is a gap in what the
+    /// review says, never a failed review, and none of them feeds the write.
+    pub fn review_write_with_blast(
+        &self,
+        target: WriteTarget,
+        proposal: WriteProposal,
+    ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
+        self.review_write_read(target, proposal, None, true)
     }
 
     /// [`Self::review_write`] for an object a view read on `read` ([`ReadBinding`]): the review,
@@ -596,7 +616,7 @@ impl CoreHandle {
         proposal: WriteProposal,
         read: &ReadBinding,
     ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
-        self.review_write_read(target, proposal, Some(read.clone()))
+        self.review_write_read(target, proposal, Some(read.clone()), false)
     }
 
     fn review_write_read(
@@ -604,6 +624,7 @@ impl CoreHandle {
         target: WriteTarget,
         proposal: WriteProposal,
         read: Option<ReadBinding>,
+        reads_blast: bool,
     ) -> impl Future<Output = Result<WriteReview, WriteError>> + Send + 'static {
         let core = self.clone();
         let task = self.on_runtime(async move {
@@ -619,6 +640,7 @@ impl CoreHandle {
                         target,
                         action,
                         warnings: Vec::new(),
+                        blast: BlastRadius::None,
                     });
                 }
                 live => live?,
@@ -631,10 +653,29 @@ impl CoreHandle {
             {
                 warnings.push(WriteWarning::EvictsManaged(action.reviewed.pods.clone()));
             }
+            let blast = match &action {
+                WriteAction::Resource(reviewed) if reads_blast => {
+                    let scaled_objects = match reviewed.change {
+                        ResourceChange::Scale { .. } => scaled_object_kind(&core, &target).await,
+                        _ => None,
+                    };
+                    blast_radius::read(
+                        &mut gate,
+                        &kind,
+                        &target,
+                        &live,
+                        &reviewed.change,
+                        scaled_objects.as_ref(),
+                    )
+                    .await?
+                }
+                WriteAction::Resource(_) | WriteAction::ApplyYaml(_) => BlastRadius::None,
+            };
             Ok(WriteReview {
                 target,
                 action,
                 warnings,
+                blast,
             })
         });
         async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
@@ -731,6 +772,14 @@ impl CoreHandle {
         });
         async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
     }
+}
+
+/// The KEDA ScaledObject kind, if `target`'s cluster serves it.
+async fn scaled_object_kind(core: &CoreHandle, target: &WriteTarget) -> Option<KindInfo> {
+    let discovery = core.discovery(&target.cluster).await?;
+    discovery
+        .kind(&KindId::new("keda.sh", "scaledobjects"))
+        .cloned()
 }
 
 async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, WriteError> {

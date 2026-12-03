@@ -12,50 +12,72 @@
 //!
 //! Nothing here decides access. A member is left out before the preview when its row could not
 //! be acted on (it left its admitted server, is paused, not connected or protected), and after
-//! it when its review or dry run was refused: a left-out member gets no request. For apply and
-//! delete a refused member is not left out on its own: the failures are shown first, and nothing
-//! runs until they are left out (the core refuses to start a preview that still has one). Locked
-//! members stay locked; there is no unlock here. The confirmation holds only while every acting member
-//! keeps the connection it was planned on, and each member's object is claimed while the run
-//! goes, as a single-cluster write claims it.
+//! it when its review or dry run was refused: a left-out member gets no request, and the plan and
+//! the report say why. Apply and delete then list the members that passed, to leave more out.
+//! Locked members stay locked; there is no unlock here. The confirmation holds only while every
+//! acting member keeps the connection it was planned on, and each member's object is claimed
+//! while the run goes, as a single-cluster write claims it.
+//!
+//! A run belongs to its window ([`FleetRun`], #1066). Closing its results only hides them: the
+//! run goes on, a strip says where it is, and Show Fleet Run Report opens the results again,
+//! also once it has ended. It never outlives what was confirmed: it stops before its next member
+//! once it is stopped, once any acting member's connection is no longer the one it was reviewed
+//! on (the core checks that itself right before each member's turn; this window's watch only
+//! says so sooner), or once its window closes, which asks first while it goes. Continue with the
+//! remaining members is a new run, on the same cluster set only: they are reviewed and dry-run
+//! again, and confirmed again.
 
 // module-tests: fleet_tests.rs
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flint_core::action_kinds;
+use flint_core::display::single_line;
 use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetResult,
+    FleetSkip, FleetStatus,
 };
 use flint_core::handle::AdmittedMember;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::protected_reason;
 use super::fleet_plan::{
-    FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, outcome_text, plan_dialog,
-    plan_lines, record, result_lines, run_dialog, running_write, summary, target_rows,
-    targets_dialog, targets_state,
+    FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
+    outcome_text, plan_dialog, plan_lines, record, remaining, result_lines, run_dialog,
+    running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
+    targets_state,
 };
-use super::registry::{self, Bind, EditFleetManifestAgain, OnView, ToggleFleetTarget};
+use super::notice::notice_with;
+use super::registry::{
+    self, Bind, ContinueFleetRun, DismissFleetRun, EditFleetManifestAgain, OnView, ShowFleetRun,
+    StopFleetRun, ToggleFleetTarget, ViewFleetDiff,
+};
 use super::resource_actions::{
     ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, scale_field,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
+use super::workspace::OpenSet;
 use super::workspace::Workspace;
 use super::write_binding::{ConnectionGuard, connection_changed_text};
 
 /// Whether `choice` can run on the selected row now, and why not: what the row menu shows, the
 /// guards check, and the handler checks again.
 pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) -> Availability {
+    if ws.fleet_run.as_ref().is_some_and(|run| run.is_running(cx)) {
+        return Err("a fleet run is still going in this window".to_owned());
+    }
     let Some(members) = ws.set_members_to_act_on(cx) else {
         return Err("no cluster set is open".to_owned());
     };
@@ -128,6 +150,19 @@ struct Planned {
     refused: Vec<(String, String)>,
     /// The selected row's member and the uid it shows: that member's review is bound to it.
     shown: Option<(String, String)>,
+    /// The cluster set it was planned from.
+    set: Option<OpenSet>,
+    /// The ended run it continues, if it is a Continue.
+    continues: Option<Continues>,
+}
+
+/// A Continue's hold on the ended run it continues, from its review to its run: while one is
+/// held, Continue is not offered again, and its run starts only while that run is still the
+/// window's.
+#[derive(Clone)]
+struct Continues {
+    run: u64,
+    _held: Rc<()>,
 }
 
 impl Planned {
@@ -135,22 +170,72 @@ impl Planned {
     fn guard(&self) -> ConnectionGuard {
         ConnectionGuard::all(self.guards.clone())
     }
+
+    /// Each acting member with the guard on the connection it is planned on.
+    fn member_guards(&self) -> Vec<(String, ConnectionGuard)> {
+        self.acting
+            .iter()
+            .map(|m| m.context().to_owned())
+            .zip(self.guards.iter().cloned())
+            .collect()
+    }
 }
 
-fn plan_members(ws: &Workspace, cx: &App) -> Planned {
+/// The open set's members split for `object`. With `only`, just those clusters, in that order:
+/// one no longer in the open set is left out, and says so.
+fn plan_members(
+    ws: &Workspace,
+    object: &FleetObject,
+    only: Option<&[String]>,
+    cx: &App,
+) -> Planned {
     let names = ws.cluster_names(cx);
+    // The shown object binds its member's review only while it is the object acted on.
     let shown = ws.detail_view().and_then(|detail| {
-        let object = detail.read(cx).object();
-        (!object.uid.is_empty()).then(|| (object.cluster.to_string(), object.uid.to_string()))
+        let shown = detail.read(cx).object();
+        let same = shown.kind == object.kind
+            && shown.namespace == object.namespace
+            && shown.name == object.name;
+        (same && !shown.uid.is_empty()).then(|| (shown.cluster.to_string(), shown.uid.to_string()))
     });
+    let members = ws.set_members_to_act_on(cx).unwrap_or_default();
+    let Some(only) = only else {
+        return plan_from(ws, &names, members, shown, cx);
+    };
+    let chosen = only
+        .iter()
+        .filter_map(|cluster| members.iter().find(|(m, _)| m.context() == cluster))
+        .cloned()
+        .collect();
+    let mut planned = plan_from(ws, &names, chosen, shown, cx);
+    for cluster in only {
+        if !planned.order.contains(cluster) {
+            let why = "it is no longer in the open cluster set".to_owned();
+            planned.refused.push((cluster.clone(), why));
+        }
+    }
+    // In the order asked for, those gone too.
+    planned.order = only.to_vec();
+    planned
+}
+
+fn plan_from(
+    ws: &Workspace,
+    names: &flint_core::display::ClusterNames,
+    members: Vec<(AdmittedMember, Option<String>)>,
+    shown: Option<(String, String)>,
+    cx: &App,
+) -> Planned {
     let mut planned = Planned {
         order: Vec::new(),
         acting: Vec::new(),
         guards: Vec::new(),
         refused: Vec::new(),
         shown,
+        set: ws.open_set_identity(),
+        continues: None,
     };
-    for (member, why) in ws.set_members_to_act_on(cx).unwrap_or_default() {
+    for (member, why) in members {
         let cluster = member.context().to_owned();
         planned.order.push(cluster.clone());
         let why = why
@@ -193,7 +278,7 @@ pub(in crate::ui) fn request(
     let Some(object) = fleet_object(ws, cx) else {
         return;
     };
-    let planned = plan_members(ws, cx);
+    let planned = plan_members(ws, &object, None, cx);
     if planned.acting.is_empty() {
         let names = ws.cluster_names(cx);
         let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
@@ -442,12 +527,13 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    if FleetChoice::from(preview.action()).drops_by_hand() {
+    // A member whose review or dry run failed is left out at once: it gets no request, and the
+    // plan and the report say why.
+    preview.drop_refused();
+    if FleetChoice::from(preview.action()).chooses_targets() {
         choose_targets(ws, planned, object, preview, window, cx);
         return;
     }
-    // Left in, a refused member would keep the run from starting.
-    preview.drop_refused();
     confirm_plan(ws, planned, object, preview, window, cx);
 }
 
@@ -630,36 +716,187 @@ fn confirm_plan(
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
+    // A diff the plan cuts stays reachable whole, from a button under the plan.
+    let cut = cut_diffs(&lines);
+    let content = (!cut.is_empty()).then(|| cx.new(|cx| FleetDiffs::new(cut, cx)).into());
     let core = ws.core(cx).clone();
     let this = cx.weak_entity();
     let preview = Rc::new(RefCell::new(Some(preview)));
+    let started = Started {
+        guards: planned.member_guards(),
+        set: planned.set.clone(),
+        continues: planned.continues.clone(),
+    };
     let on_ok = move |window: &mut Window, cx: &mut App| {
         // Runs once, whatever asks twice.
         if let Some(preview) = preview.borrow_mut().take() {
             let (this, core, object, lines) =
                 (this.clone(), core.clone(), object.clone(), lines.clone());
+            let started = started.clone();
             // Once the plan has closed: the results are a dialog of their own.
             window.defer(cx, move |window, cx| {
-                start_run(&this, &core, preview, &object, &lines, window, cx);
+                let _ = this.update(cx, |ws, cx| {
+                    start_run(ws, &core, preview, &object, &lines, started, window, cx)
+                });
             });
         }
         true
     };
-    confirm::open_pinned_guarded(window, cx, text, pinned, None, guard, on_ok);
+    confirm::open_pinned_guarded(window, cx, text, pinned, content, guard, on_ok);
 }
 
-/// Claims each acting member's object, opens the results and starts the run. Nothing runs if
-/// any of those objects has a write running already.
+/// What a confirmed plan hands its run.
+#[derive(Clone)]
+struct Started {
+    /// Each acting member's connection as reviewed: once one changes, the run stops.
+    guards: Vec<(String, ConnectionGuard)>,
+    set: Option<OpenSet>,
+    continues: Option<Continues>,
+}
+
+/// The buttons under a plan that cut some members' diffs: each opens that member's whole diff.
+pub(in crate::ui) struct FleetDiffs {
+    focus: FocusHandle,
+    /// Each cut member: its cluster, as shown, and its whole diff.
+    diffs: Vec<(String, String, Vec<String>)>,
+}
+
+impl FleetDiffs {
+    fn new(diffs: Vec<(String, String, Vec<String>)>, cx: &mut Context<Self>) -> Self {
+        FleetDiffs {
+            focus: cx.focus_handle(),
+            diffs,
+        }
+    }
+
+    /// Every action of the buttons and its handler, for [`Bind`].
+    pub(in crate::ui) fn bind_actions<B: Bind<Self>>(bind: B) -> B {
+        bind.bind::<ViewFleetDiff>(|this, action, window, cx| {
+            if let Some((_, shown, diff)) = this.diffs.iter().find(|d| d.0 == action.cluster) {
+                open_full_diff(shown, diff, window, cx);
+            }
+        })
+    }
+}
+
+/// Opens one member's whole dry-run diff over the plan, in a read-only editor that lays out
+/// only the lines in view, however long it is.
+fn open_full_diff(shown: &str, diff: &[String], window: &mut Window, cx: &mut App) {
+    let text = diff.join("\n");
+    let editor = cx.new(|cx| {
+        let mut state = EditorState::new(window, cx)
+            .line_number(true)
+            .soft_wrap(false);
+        state.set_value(text, window, cx);
+        state
+    });
+    let view = cx.new(|_| FullDiff { editor });
+    let dialog = DialogText {
+        title: format!(
+            "Dry-Run Diff on {}",
+            confirm::title_name(&single_line(shown))
+        ),
+        text: format!(
+            "All {} lines of what the server dry run answered for this cluster.",
+            diff.len()
+        ),
+        ok: "Close".into(),
+        cancel: String::new(),
+        id: "fleet-full-diff-description",
+        default_cancel: false,
+    };
+    confirm::open_with(window, cx, dialog, Some(view.into()), |_, _| true);
+}
+
+/// One member's whole diff, read-only.
+pub(in crate::ui) struct FullDiff {
+    pub(in crate::ui) editor: Entity<EditorState>,
+}
+
+impl Render for FullDiff {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("fleet-full-diff")
+            .h(px(360.))
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius)
+            .child(
+                Editor::new(&self.editor)
+                    .readonly(true)
+                    .bordered(false)
+                    .h_full(),
+            )
+            .test_support()
+    }
+}
+
+impl Render for FleetDiffs {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let element = v_flex()
+            .id("fleet-diffs")
+            .track_focus(&self.focus)
+            .mt_2()
+            .gap_1()
+            .children(
+                self.diffs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (cluster, shown, _))| {
+                        h_flex().child(
+                            Button::new(("fleet-full-diff", i))
+                                .small()
+                                .label(format!("View Full Diff on {}", single_line(shown)))
+                                .on_click(registry::on_click_in(
+                                    self.focus.clone(),
+                                    ViewFleetDiff {
+                                        cluster: cluster.clone(),
+                                    },
+                                )),
+                        )
+                    }),
+            );
+        Self::bind_actions(OnView::new(element, cx)).into_element()
+    }
+}
+
+/// Claims each acting member's object, opens the results and starts the run, which this window
+/// then holds. Nothing runs if any of those objects has a write running already, or if a
+/// Continue's run is no longer the window's.
+#[allow(clippy::too_many_arguments)]
 fn start_run(
-    this: &WeakEntity<Workspace>,
+    ws: &mut Workspace,
     core: &flint_core::CoreHandle,
     preview: FleetPreview,
     object: &FleetObject,
     lines: &[PlanLine],
+    started: Started,
     window: &mut Window,
-    cx: &mut App,
+    cx: &mut Context<Workspace>,
 ) {
     let action = preview.action().clone();
+    let choice = FleetChoice::from(&action);
+    // The question could have been answered after another run started here.
+    if ws.fleet_run.as_ref().is_some_and(|run| run.is_running(cx)) {
+        ws.refuse(
+            refusal(choice, "a fleet run is still going in this window"),
+            cx,
+        );
+        return;
+    }
+    // A Continue runs only on the ended run it was planned from: a second confirmation of the
+    // same members, answered after the first one's run replaced it, runs nothing.
+    if let Some(continues) = &started.continues
+        && ws.fleet_run.as_ref().map(|run| run.id) != Some(continues.run)
+    {
+        ws.refuse(
+            refusal(choice, "that fleet run was continued or dismissed already"),
+            cx,
+        );
+        return;
+    }
+    let Started { guards, set, .. } = started;
     let keys: Vec<WriteKey> = lines
         .iter()
         .filter(|l| l.acts())
@@ -678,30 +915,58 @@ fn start_run(
             for key in &claimed {
                 release(key, cx);
             }
-            let choice = FleetChoice::from(&action);
-            let _ = this.update(cx, |ws, cx| ws.refuse(refusal(choice, &why), cx));
+            ws.refuse(refusal(choice, &why), cx);
             return;
         }
         claimed.push(key.clone());
     }
+    let acting: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.acts())
+        .map(|l| l.cluster.as_str())
+        .collect();
+    let guards: Vec<(String, ConnectionGuard)> = guards
+        .into_iter()
+        .filter(|(cluster, _)| acting.contains(&cluster.as_str()))
+        .collect();
     let cancel = FleetCancel::new();
-    let view = cx.new(|_| FleetRunView::new(result_lines(lines), cancel.clone()));
     let text = run_dialog(&action, object, keys.len());
-    // Cancelled as it closes, not when the view drops after the exit animation: a write that
-    // answers in between must not start the next cluster's.
-    let stop = cancel.clone();
-    confirm::open_with_closing(window, cx, text, Some(view.clone().into()), move || {
-        stop.cancel()
+    let view =
+        cx.new(|_| FleetRunView::new(result_lines(lines), cancel.clone()).with_guards(guards));
+    // A connection that changed between the confirmation and now stops it before any write.
+    view.update(cx, |view, cx| view.check_connections(cx));
+    // For prompt feedback only: the core checks every acting member's connection itself right
+    // before each member's turn, whatever this window has heard so far.
+    let connections = ws.observe_connections(cx, |ws, cx| {
+        if let Some(run) = &ws.fleet_run {
+            run.view.update(cx, |view, cx| view.check_connections(cx));
+        }
     });
+    let run = FleetRun {
+        id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
+        view: view.clone(),
+        text,
+        action,
+        object: object.clone(),
+        set,
+        open: RefCell::new(Weak::new()),
+        _connections: connections,
+    };
+    run.show(window, cx);
+    // Replaces the report of an earlier run, which has ended.
+    ws.fleet_run = Some(run);
+    cx.notify();
     let (sender, receiver) = async_channel::unbounded::<FleetResult>();
     let run = core.run_fleet(preview, cancel, move |result| {
         let _ = sender.try_send(result.clone());
     });
     let view = view.downgrade();
-    cx.spawn(async move |cx| {
+    let this = cx.weak_entity();
+    cx.spawn(async move |_, cx| {
         let run = cx.background_spawn(run);
         while let Ok(result) = receiver.recv().await {
             let _ = view.update(cx, |view, cx| view.heard(&result, cx));
+            let _ = this.update(cx, |_, cx| cx.notify());
         }
         run.await;
         cx.update(|cx| {
@@ -710,16 +975,249 @@ fn start_run(
                 release(key, cx);
             }
             let _ = view.update(cx, |view, cx| view.finish(cx));
+            let _ = this.update(cx, |_, cx| cx.notify());
         });
     })
     .detach();
 }
 
-/// The results of a running fleet action, a line per member, under its dialog's text.
+/// Tells fleet runs apart, so a Continue planned from one never runs once another has replaced
+/// it.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
+/// A fleet run of this window and its results, from its start until it is dismissed or another
+/// run replaces it. Dropped with its window, which stops it before its next member.
+pub(in crate::ui) struct FleetRun {
+    id: u64,
+    view: Entity<FleetRunView>,
+    text: DialogText,
+    action: FleetAction,
+    object: FleetObject,
+    /// The cluster set it was planned from: Continue plans only on that set.
+    set: Option<OpenSet>,
+    /// Held by its results' dialog while that is open: gone once the dialog is, by whatever
+    /// path, and `false` from the moment it is answered or dismissed.
+    open: RefCell<Weak<Cell<bool>>>,
+    _connections: Subscription,
+}
+
+impl FleetRun {
+    pub(in crate::ui) fn is_running(&self, cx: &App) -> bool {
+        !self.view.read(cx).finished
+    }
+
+    fn can_stop(&self, cx: &App) -> bool {
+        let view = self.view.read(cx);
+        !view.finished && view.stopped.is_none()
+    }
+
+    /// The members Continue would review again, once the run has ended and while no Continue
+    /// of it is under review.
+    fn remaining(&self, cx: &App) -> Vec<String> {
+        let view = self.view.read(cx);
+        match view.finished && !view.is_continuing() {
+            true => remaining(&view.lines),
+            false => Vec::new(),
+        }
+    }
+
+    /// Whether its results' dialog is open.
+    fn is_open(&self) -> bool {
+        self.open.borrow().upgrade().is_some_and(|open| open.get())
+    }
+
+    /// Opens its results, unless they are open already. Closing them only hides them.
+    fn show(&self, window: &mut Window, cx: &mut App) {
+        if self.is_open() {
+            return;
+        }
+        let open = Rc::new(Cell::new(true));
+        *self.open.borrow_mut() = Rc::downgrade(&open);
+        confirm::open_with_closing(
+            window,
+            cx,
+            self.text.clone(),
+            Some(self.view.clone().into()),
+            move || open.set(false),
+        );
+    }
+}
+
+/// Whether each fleet-run action can run now, for the registry's guards.
+pub(in crate::ui) fn can_show(ws: &Workspace) -> bool {
+    ws.fleet_run.is_some()
+}
+
+pub(in crate::ui) fn can_stop(ws: &Workspace, cx: &App) -> bool {
+    ws.fleet_run.as_ref().is_some_and(|run| run.can_stop(cx))
+}
+
+pub(in crate::ui) fn can_continue(ws: &Workspace, cx: &App) -> bool {
+    ws.fleet_run
+        .as_ref()
+        .is_some_and(|run| !run.remaining(cx).is_empty())
+}
+
+pub(in crate::ui) fn can_dismiss(ws: &Workspace, cx: &App) -> bool {
+    ws.fleet_run.as_ref().is_some_and(|run| !run.is_running(cx))
+}
+
+/// How many fleet runs closing this window would stop: one while its run is going.
+pub(in crate::ui) fn running(ws: &Workspace, cx: &App) -> usize {
+    usize::from(ws.fleet_run.as_ref().is_some_and(|run| run.is_running(cx)))
+}
+
+/// Takes this window's watch on its run's connections away, so only the core's own check can
+/// stop the run, for tests.
+#[cfg(test)]
+pub(in crate::ui) fn forget_run_guards(ws: &Workspace, cx: &mut App) {
+    if let Some(run) = &ws.fleet_run {
+        run.view.update(cx, |view, _| view.forget_guards());
+    }
+}
+
+/// Show Fleet Run Report.
+pub(in crate::ui) fn show(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if let Some(run) = &ws.fleet_run {
+        run.show(window, cx);
+    }
+}
+
+/// Stop Fleet Run: the member whose turn it is runs to its end; no later one starts.
+pub(in crate::ui) fn stop(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    if let Some(run) = &ws.fleet_run {
+        run.view
+            .update(cx, |view, cx| view.stop("you stopped it".to_owned(), cx));
+        cx.notify();
+    }
+}
+
+/// Dismiss Fleet Run Report, once the run has ended.
+pub(in crate::ui) fn dismiss(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    if can_dismiss(ws, cx) {
+        ws.fleet_run = None;
+        cx.notify();
+    }
+}
+
+/// Continue with the remaining members of an ended run: they are reviewed, dry-run and confirmed
+/// again, as a new run, on the connections they have now. The run's report closes first.
+pub(in crate::ui) fn continue_run(
+    ws: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(run) = &ws.fleet_run else {
+        return;
+    };
+    let (action, object) = (run.action.clone(), run.object.clone());
+    // Empty while a Continue of it is under review already.
+    let only = run.remaining(cx);
+    let choice = FleetChoice::from(&action);
+    if only.is_empty() {
+        return;
+    }
+    // Only on the set it ran on: another set opened since says nothing about these members.
+    let open = ws.open_set_identity();
+    if open.is_none() || open != run.set {
+        let why = match run.set.as_ref().and_then(OpenSet::saved_name) {
+            Some(name) => format!(
+                "open the cluster set {} again to continue",
+                single_line(name)
+            ),
+            None => "open the same clusters together again to continue".to_owned(),
+        };
+        ws.refuse(refusal(choice, &why), cx);
+        return;
+    }
+    if run.is_open() {
+        confirm::close_newest(window, cx);
+    }
+    let held = Rc::new(());
+    run.view.update(cx, |view, cx| {
+        view.continuing = Rc::downgrade(&held);
+        cx.notify();
+    });
+    let continues = Continues {
+        run: run.id,
+        _held: held,
+    };
+    let mut planned = plan_members(ws, &object, Some(&only), cx);
+    planned.continues = Some(continues);
+    cx.notify();
+    if planned.acting.is_empty() {
+        let names = ws.cluster_names(cx);
+        let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
+        let (text, _) = plan_dialog(&action, &object, &lines);
+        window.defer(cx, move |window, cx| {
+            confirm::open(window, cx, text, |_, _| {})
+        });
+        return;
+    }
+    let this = cx.weak_entity();
+    // Once the report has closed: the review opens dialogs of its own.
+    window.defer(cx, move |window, cx| {
+        let _ = this.update(cx, |ws, cx| {
+            start_preview(ws, planned, action, object, window, cx)
+        });
+    });
+}
+
+/// The window's strip for its fleet run: where it is, or how it ended, with its report.
+pub(in crate::ui) fn run_strip(ws: &Workspace, theme: &Theme, cx: &App) -> Option<AnyElement> {
+    let run = ws.fleet_run.as_ref()?;
+    let view = run.view.read(cx);
+    let text = strip_text(
+        &run.text.title,
+        &view.lines,
+        view.finished,
+        view.stopped.as_deref(),
+    );
+    let color = match (
+        view.finished,
+        ended_badly(&view.lines, view.stopped.is_some()),
+    ) {
+        (_, true) => theme.warning,
+        (false, false) => theme.info,
+        (true, false) => theme.success,
+    };
+    let finished = view.finished;
+    let controls = h_flex()
+        .gap_1()
+        .child(
+            Button::new("fleet-run-show")
+                .label(if finished { "View Report" } else { "Show" })
+                .xsmall()
+                .on_click(registry::on_click(ShowFleetRun)),
+        )
+        .when(finished, |el| {
+            el.child(
+                Button::new("fleet-run-dismiss")
+                    .label("Dismiss")
+                    .xsmall()
+                    .on_click(registry::on_click(DismissFleetRun)),
+            )
+        });
+    Some(
+        notice_with("fleet-run-status", text.clone(), color, controls)
+            .aria_label(text)
+            .test_support()
+            .into_any_element(),
+    )
+}
+
+/// The results of a fleet run, a line per member, under its dialog's text.
 pub(in crate::ui) struct FleetRunView {
     lines: Vec<ResultLine>,
     finished: bool,
     cancel: FleetCancel,
+    /// Each acting member and its connection as reviewed.
+    guards: Vec<(String, ConnectionGuard)>,
+    /// Why the run was stopped before its end, if it was.
+    stopped: Option<String>,
+    /// Held by a Continue of this run from its review to its run: while it is, Continue is not
+    /// offered again.
+    continuing: Weak<()>,
 }
 
 impl FleetRunView {
@@ -728,17 +1226,90 @@ impl FleetRunView {
             lines,
             finished: false,
             cancel,
+            guards: Vec::new(),
+            stopped: None,
+            continuing: Weak::new(),
         }
+    }
+
+    /// Whether a Continue of this run is being reviewed or confirmed.
+    fn is_continuing(&self) -> bool {
+        self.continuing.upgrade().is_some()
+    }
+
+    /// Stops the run once any of `guards` stops holding.
+    pub(in crate::ui) fn with_guards(mut self, guards: Vec<(String, ConnectionGuard)>) -> Self {
+        self.guards = guards;
+        self
     }
 
     pub(in crate::ui) fn heard(&mut self, result: &FleetResult, cx: &mut Context<Self>) {
         record(&mut self.lines, result);
+        // The core's own check before a member's turn, which this window may not have heard of.
+        if let FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster)) = &result.status {
+            let why = format!("the connection of {} changed", self.shown(cluster));
+            self.stop(why, cx);
+        }
         cx.notify();
     }
 
     pub(in crate::ui) fn finish(&mut self, cx: &mut Context<Self>) {
         self.finished = true;
+        ended(&mut self.lines);
+        // A stop that kept no member from its turn and cut no rollout wait changed nothing: the
+        // run finished.
+        if !stop_took_effect(&self.lines) {
+            self.stopped = None;
+        }
         cx.notify();
+    }
+
+    /// `cluster` as its line names it.
+    fn shown(&self, cluster: &str) -> String {
+        self.lines
+            .iter()
+            .find(|l| l.cluster == cluster)
+            .map_or_else(|| cluster.to_owned(), |l| l.shown.clone())
+    }
+
+    /// Forgets the connections it watches, so only the core's own check can stop the run, for
+    /// tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn forget_guards(&mut self) {
+        self.guards.clear();
+    }
+
+    /// Stops the run before its next member, saying why. Only the first reason is kept.
+    pub(in crate::ui) fn stop(&mut self, why: String, cx: &mut Context<Self>) {
+        self.cancel.cancel();
+        if self.finished || self.stopped.is_some() {
+            return;
+        }
+        self.stopped = Some(why);
+        cx.notify();
+    }
+
+    /// Stops the run once an acting member's connection is no longer the one it was reviewed
+    /// on: the run never goes on over a connection nobody reviewed.
+    pub(in crate::ui) fn check_connections(&mut self, cx: &mut Context<Self>) {
+        if self.finished || self.stopped.is_some() {
+            return;
+        }
+        let changed = self
+            .guards
+            .iter()
+            .find(|(_, guard)| !guard.holds(cx))
+            .map(|(cluster, _)| cluster.clone());
+        if let Some(cluster) = changed {
+            let why = format!("the connection of {} changed", self.shown(&cluster));
+            self.stop(why, cx);
+        }
+    }
+
+    /// The summary as drawn once the run has ended, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn summary_text(&self) -> String {
+        summary(&self.lines, self.stopped.as_deref())
     }
 
     /// Each line as drawn, for tests.
@@ -759,8 +1330,8 @@ impl FleetRunView {
     }
 }
 
-/// Closing the results stops the run before its next member. The member whose turn it is runs
-/// to its end: a write is never cut off halfway.
+/// Dropped with its window: the run stops before its next member. The member whose turn it is
+/// runs to its end: a write is never cut off halfway.
 impl Drop for FleetRunView {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -771,6 +1342,7 @@ impl Render for FleetRunView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let current = current(&self.lines, self.finished);
+        let left = remaining(&self.lines).len();
         v_flex()
             .id("fleet-results")
             .gap_1()
@@ -780,6 +1352,7 @@ impl Render for FleetRunView {
                 let color = match line.outcome {
                     Outcome::Done | Outcome::RolledOut => theme.success,
                     Outcome::Failed(_) => theme.danger,
+                    Outcome::Unknown(_) => theme.warning,
                     _ => theme.muted_foreground,
                 };
                 let label = format!("{}: {text}", line.shown);
@@ -795,8 +1368,32 @@ impl Render for FleetRunView {
                     .child(div().text_color(color).child(text))
                     .test_support()
             }))
+            .when(!self.finished && self.stopped.is_some(), |el| {
+                let said = format!(
+                    "Stopping after the current cluster: {}.",
+                    self.stopped.as_deref().unwrap_or_default()
+                );
+                el.child(
+                    div()
+                        .id("fleet-stopping")
+                        .pt_1()
+                        .aria_label(said.clone())
+                        .child(said)
+                        .test_support(),
+                )
+            })
+            .when(!self.finished && self.stopped.is_none(), |el| {
+                el.child(
+                    h_flex().pt_1().child(
+                        Button::new("fleet-run-stop")
+                            .small()
+                            .label("Stop Run")
+                            .on_click(registry::on_click(StopFleetRun)),
+                    ),
+                )
+            })
             .when(self.finished, |el| {
-                let said = summary(&self.lines);
+                let said = summary(&self.lines, self.stopped.as_deref());
                 el.child(
                     div()
                         .id("fleet-summary")
@@ -804,6 +1401,17 @@ impl Render for FleetRunView {
                         .aria_label(said.clone())
                         .child(said)
                         .test_support(),
+                )
+            })
+            .when(self.finished && left > 0, |el| {
+                el.child(
+                    h_flex().pt_1().child(
+                        Button::new("fleet-run-continue")
+                            .small()
+                            .label(format!("Continue with the Remaining {left}"))
+                            .disabled(self.is_continuing())
+                            .on_click(registry::on_click(ContinueFleetRun)),
+                    ),
                 )
             })
     }

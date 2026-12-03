@@ -35,6 +35,7 @@ use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
 };
 use super::Workspace;
+use super::forwards::{Confirmed, ForwardMove, SWITCH_QUESTION};
 
 /// How long a click waits for a discovery that vouches for its kind, after one that could not.
 pub(super) const PARTIAL_DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -573,6 +574,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_problem_confirmed(action, &Confirmed::none(), window, cx);
+    }
+
+    /// [`Self::open_cross_cluster_problem`], again after `confirmed` was: the row must still be
+    /// on the dashboard shown, for its cluster and server, and only a forward the question did
+    /// not name asks again.
+    fn open_problem_confirmed(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_confirmed(confirmed, |ws| {
+            ws.open_problem_checked(action, confirmed, window, cx)
+        });
+    }
+
+    fn open_problem_checked(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok((pin, slot)) = self.check_cross_cluster_problem(action, cx) else {
             return;
         };
@@ -588,7 +614,29 @@ impl Workspace {
         }) {
             return;
         }
+        let mv = self.problem_move(&action.object);
+        let again = action.clone();
+        if self.asks_before_ending_forwards(
+            &mv,
+            &SWITCH_QUESTION,
+            confirmed,
+            window,
+            cx,
+            move |ws, confirmed, window, cx| {
+                ws.open_problem_confirmed(&again, confirmed, window, cx);
+            },
+        ) {
+            return;
+        }
+        self.expect_forward_ends(&mv, cx);
         self.begin_problem(action.object.clone(), slot, pin, window, cx);
+    }
+
+    /// Opening a problem on `object`'s cluster: [`Self::begin_problem`] selects it and leaves an
+    /// open set.
+    pub(super) fn problem_move(&self, object: &OpenObject) -> ForwardMove {
+        let cluster = object.cluster.as_deref().unwrap_or_default();
+        self.switch_move(cluster, self.sets.is_open())
     }
 
     /// The click on a problem, once the dashboard it is on and anything open have agreed.
@@ -645,6 +693,7 @@ impl Workspace {
             self.home._activate_problem.clear();
         }
         self.home.activations_out += 1;
+        let refused_cluster = cluster.to_owned();
         let task = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |ws, window, cx| {
@@ -658,6 +707,9 @@ impl Workspace {
                 {
                     ws.home.opening_problem = None;
                     tracing::warn!(?error, "problem's cluster could not be selected");
+                    // It ends no forward after all.
+                    let doing = ws.switch_move(&refused_cluster, false).doing;
+                    ws.withdraw_forward_ends(&doing, cx);
                     ws.refuse(
                         "The problem's cluster could not be selected.".to_owned(),
                         cx,
@@ -902,8 +954,11 @@ impl Workspace {
             &actions,
             &on_sign_in,
             &self.focus,
-            &self.home_focus,
-            &self.home.scroll,
+            home::HomeScroll {
+                scope: &self.home_focus,
+                scroll: &self.home.scroll,
+            },
+            super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
             theme,
         ))
     }
@@ -933,7 +988,7 @@ impl Workspace {
 
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn home_state(&self, cx: &App) -> super::super::view_state::Main {
-        use super::super::view_state::{HomeCardState, HomeRowState, Main};
+        use super::super::view_state::{HomeCardState, HomeRowState, Main, level_name};
         let view = self.home_view(cx);
         Main::Home {
             coverage: home::Coverage::of(&view.watched).line(),
@@ -946,6 +1001,14 @@ impl Workspace {
                     cluster: watched.cluster.clone(),
                     status: home::status_word(watched.status),
                     sign_in_wait: watched.waiting_for.clone(),
+                    cpu_level: watched
+                        .card
+                        .and_then(|c| c.card.cpu.as_ref())
+                        .map(|tile| level_name(tile.level)),
+                    memory_level: watched
+                        .card
+                        .and_then(|c| c.card.memory.as_ref())
+                        .map(|tile| level_name(tile.level)),
                     card: watched.card.map(|card| card.card.description()),
                     updated: watched.card.and_then(HomeCard::updated),
                     stale: watched.card.is_some_and(HomeCard::stale),

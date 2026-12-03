@@ -26,7 +26,6 @@ use flint_core::table::unix_now;
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -795,13 +794,14 @@ impl CombinedResourceList {
     ) -> Option<AnyWindowHandle> {
         self.reconcile_problem_selection(cx);
         self.computing = false;
-        self.view_ready = true;
+        let first_install = !std::mem::replace(&mut self.view_ready, true);
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
         self.shown = source;
         self.view = Arc::new(computed.view);
+        let sort_changed = self.applied_sort != sort;
         self.applied_sort = sort;
         self.drawn = self.layout(self.laid_out_width);
         self.problems.set_awaiting(computed.awaiting);
@@ -827,6 +827,12 @@ impl CombinedResourceList {
                 .as_ref()
                 .and_then(|id| model::line_of(&self.shown.list, &self.view, id));
             self.dirty = true;
+        }
+        if sort_changed
+            && !first_install
+            && let Some(line) = self.selected_line
+        {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Center);
         }
         cx.notify();
         if self.dirty {
@@ -1346,7 +1352,7 @@ impl CombinedResourceList {
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
         let mut header = h_flex()
-            .h(px(ROW_HEIGHT + 2.))
+            .h(px(super::COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
             .bg(theme.table_head)
@@ -1865,14 +1871,7 @@ impl Render for CombinedResourceList {
                                 ),
                         ),
                 )
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::horizontal(&self.hscroll)
-                            .id("list-hscrollbar")
-                            .mode(ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                )
+                .child(super::list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),
         };
         v_flex()

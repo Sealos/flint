@@ -597,7 +597,7 @@ fn start_review(
 ) {
     let review = request
         .core
-        .review_write(request.target.clone(), request.proposal.clone());
+        .review_write_with_blast(request.target.clone(), request.proposal.clone());
     // A copy fetched after this may already show a change the review's read missed.
     let asked = jiff::Timestamp::now();
     let handle = window.window_handle();

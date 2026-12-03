@@ -17,6 +17,7 @@ mod automation;
 mod background;
 #[cfg(test)]
 mod background_tests;
+mod blast_text;
 mod closing;
 #[cfg(test)]
 mod closing_tests;

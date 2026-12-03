@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.9.0](https://github.com/Sealos/flint/compare/v0.8.0...v0.9.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* remove the MCP server and the Expose to AI surface ([#1029](https://github.com/Sealos/flint/issues/1029))
+
+### Features
+
+* **app:** external secrets across a cluster set ([#1018](https://github.com/Sealos/flint/issues/1018)) ([6995b3d](https://github.com/Sealos/flint/commit/6995b3d9e578bbb672eb8790ea486d4d51551a38))
+* **app:** honest cluster status, problem badges and a filter in the sidebar ([#1081](https://github.com/Sealos/flint/issues/1081)) ([7e0f0b1](https://github.com/Sealos/flint/commit/7e0f0b18aaaebe04695eddfc37ebcc541db27fec))
+* **app:** keep background sign-in consent across restarts ([#1027](https://github.com/Sealos/flint/issues/1027)) ([02c1b42](https://github.com/Sealos/flint/commit/02c1b421fcecc52ec1947c8819db75a554fb96a2))
+* **app:** keep watching after the last window closes ([#1061](https://github.com/Sealos/flint/issues/1061)) ([f5ea3bd](https://github.com/Sealos/flint/commit/f5ea3bd8ec79eb308fcc31adcfaee0361f66b7d4))
+* **app:** open the failing object from an alert ([#1078](https://github.com/Sealos/flint/issues/1078)) ([7fdcc31](https://github.com/Sealos/flint/commit/7fdcc31eddfcce0176baecc1463cc0b73f00ce9d)), closes [#210](https://github.com/Sealos/flint/issues/210)
+* **app:** problems, pods, CPU and memory columns on the Namespaces list ([#1020](https://github.com/Sealos/flint/issues/1020)) ([bfb3ae1](https://github.com/Sealos/flint/commit/bfb3ae1c205ee84adf015ea7e7d433f149e06fe5)), closes [#195](https://github.com/Sealos/flint/issues/195)
+* **app:** publish the Helm tab's pane lines in the automation state ([#1025](https://github.com/Sealos/flint/issues/1025)) ([2817709](https://github.com/Sealos/flint/commit/281770936f68461c5841c5f20df13ab5a0240b30))
+* **app:** refresh External Secrets ([#1019](https://github.com/Sealos/flint/issues/1019)) ([e6591ee](https://github.com/Sealos/flint/commit/e6591ee1172fef6a4f05487a150dbc41b5344e04))
+* **app:** row menu on cluster-set rows ([#1006](https://github.com/Sealos/flint/issues/1006)) ([3f7ee50](https://github.com/Sealos/flint/commit/3f7ee506168ed8ea7f5d3468594e4dbdebd96771)), closes [#1000](https://github.com/Sealos/flint/issues/1000)
+* **app:** select port-forward rows and open their menu by keyboard ([#1028](https://github.com/Sealos/flint/issues/1028)) ([393ce2a](https://github.com/Sealos/flint/commit/393ce2ab86a95a3623c4e182d1112ea844206f35))
+* **app:** show coverage and data age on Home ([#1076](https://github.com/Sealos/flint/issues/1076)) ([689289e](https://github.com/Sealos/flint/commit/689289e3b8f5d44464b4b4667cc0c1efcfe5df97))
+* **app:** show Open in Browser only on HTTP ports ([#1013](https://github.com/Sealos/flint/issues/1013)) ([1ea03a8](https://github.com/Sealos/flint/commit/1ea03a8ed509d1ca51b68d96cf2a6a7d64d42ea0))
+* **app:** turn alerts on when a cluster is kept watching ([#1063](https://github.com/Sealos/flint/issues/1063)) ([e652a0e](https://github.com/Sealos/flint/commit/e652a0e8c3f4b805c32f98d5fd8799b238251d2a)), closes [#210](https://github.com/Sealos/flint/issues/210)
+* **core:** report External Secrets problems ([#974](https://github.com/Sealos/flint/issues/974)) ([19108f3](https://github.com/Sealos/flint/commit/19108f357878331f8a38e64f13f1a27a538d5bbf))
+* remove the MCP server and the Expose to AI surface ([#1029](https://github.com/Sealos/flint/issues/1029)) ([1c5d8d0](https://github.com/Sealos/flint/commit/1c5d8d020ec2757df14db7d0b62e2aae5cf0b360)), closes [#1017](https://github.com/Sealos/flint/issues/1017)
+
+
+### Bug Fixes
+
+* **app:** align usage bars in list CPU and memory columns ([#1008](https://github.com/Sealos/flint/issues/1008)) ([53e4d6f](https://github.com/Sealos/flint/commit/53e4d6f5750f3245f00d61fd93dd27b7701c0ec8)), closes [#1007](https://github.com/Sealos/flint/issues/1007)
+* **app:** ask before ending port-forwards ([#1084](https://github.com/Sealos/flint/issues/1084)) ([f279b27](https://github.com/Sealos/flint/commit/f279b27c708684979e2dba972a8028d8c61658bc))
+* **app:** ask before multi-line pastes and closing a running shell ([#1077](https://github.com/Sealos/flint/issues/1077)) ([ea62009](https://github.com/Sealos/flint/commit/ea62009c4526055c8db1adcd074722ee71df8030))
+* **app:** finish the external secrets screen for cluster sets ([#1030](https://github.com/Sealos/flint/issues/1030)) ([27e72ed](https://github.com/Sealos/flint/commit/27e72ed97635355820f1246ecae5d0f149997adb))
+* **app:** keep a cluster watched after disconnect ([#1062](https://github.com/Sealos/flint/issues/1062)) ([ab460c6](https://github.com/Sealos/flint/commit/ab460c6d4719ae40ba420206903c092872a6ebfc))
+* **app:** keep a set's list from reflowing under a row menu ([#1026](https://github.com/Sealos/flint/issues/1026)) ([e570550](https://github.com/Sealos/flint/commit/e570550998c46cd06d6a2d9010ed8d070ace46ce))
+* **app:** keep log evidence across range changes, saves and pod replacement ([#1080](https://github.com/Sealos/flint/issues/1080)) ([237918a](https://github.com/Sealos/flint/commit/237918a7048ec651d222befd5cebd5ec72d9f1b8)), closes [#23](https://github.com/Sealos/flint/issues/23)
+* **app:** kinds-in-use edge cases after cluster, discovery and membership changes ([#1005](https://github.com/Sealos/flint/issues/1005)) ([c824b2b](https://github.com/Sealos/flint/commit/c824b2b321f2bf69d9705c9d39c1741ae743580a))
+* **app:** make enter cancel a scale to zero ([#1051](https://github.com/Sealos/flint/issues/1051)) ([f04469d](https://github.com/Sealos/flint/commit/f04469dcbf77663f0669fb9d2b2a78b7930d92bd)), closes [#134](https://github.com/Sealos/flint/issues/134)
+* **app:** make enter cancel every write to zero and delete only the reviewed version ([#1059](https://github.com/Sealos/flint/issues/1059)) ([368ecf8](https://github.com/Sealos/flint/commit/368ecf83604aec66c40992d75066b22e66a81298)), closes [#134](https://github.com/Sealos/flint/issues/134)
+* **app:** name the cluster in the metrics-server install command ([#1057](https://github.com/Sealos/flint/issues/1057)) ([2db77a9](https://github.com/Sealos/flint/commit/2db77a949a965f1f3b96caaf5bc817945b1464a1))
+* **core:** alert when a watched cluster never connects ([#1060](https://github.com/Sealos/flint/issues/1060)) ([3a8c47b](https://github.com/Sealos/flint/commit/3a8c47b7f68e49070936dc63bfa5bbba40c2f0e6))
+* **core:** count namespace problems for readable namespaces under limited access ([#1033](https://github.com/Sealos/flint/issues/1033)) ([2e7eefd](https://github.com/Sealos/flint/commit/2e7eefd77d702626029dca153fc6c9d28f4ad100))
+* **core:** keep alerting when part of a cluster cannot be checked ([#1079](https://github.com/Sealos/flint/issues/1079)) ([9adee22](https://github.com/Sealos/flint/commit/9adee22ee6b8e7a1006e9e22c9253e418c88425a))
+* **core:** open namespaces in a cluster set without a crash ([#1058](https://github.com/Sealos/flint/issues/1058)) ([d27db5a](https://github.com/Sealos/flint/commit/d27db5a34b373dca4da428a8120f40fbad604dd1))
+* **core:** show where settings.toml stops parsing under a running app ([#1054](https://github.com/Sealos/flint/issues/1054)) ([f112c3f](https://github.com/Sealos/flint/commit/f112c3f6f6f2954754481aadd30c0dc80913a83b))
+* **core:** sort integers exactly in single-cluster lists ([#1012](https://github.com/Sealos/flint/issues/1012)) ([5aa0acb](https://github.com/Sealos/flint/commit/5aa0acbaa0ff23ca74c4e4fec742e41af275e922))
+* **e2e:** tell the core's External Secrets watches apart from the reads and refreshes under test ([#1049](https://github.com/Sealos/flint/issues/1049)) ([002d756](https://github.com/Sealos/flint/commit/002d75628141a24aaed21af79c8cd775b527b767))
+* **release:** notice texts for kube 5.2.0 ([#1022](https://github.com/Sealos/flint/issues/1022)) ([9bad778](https://github.com/Sealos/flint/commit/9bad778d82105836e7f81e2916317d9728d3e75f))
+
+
+### Performance
+
+* **app:** adopt the gpui-fast backend ([#947](https://github.com/Sealos/flint/issues/947)) ([f353f72](https://github.com/Sealos/flint/commit/f353f7266158169bccb239f68a61801c890aa822))
+* **app:** back off pod relists for a workload whose status keeps changing ([#1034](https://github.com/Sealos/flint/issues/1034)) ([d0e9610](https://github.com/Sealos/flint/commit/d0e9610810049f5fc59b22683bea6edb20a4180b)), closes [#1024](https://github.com/Sealos/flint/issues/1024)
+
 ## [0.8.0](https://github.com/Sealos/flint/compare/v0.7.0...v0.8.0) (2026-12-02)
 
 

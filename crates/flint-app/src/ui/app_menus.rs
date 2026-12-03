@@ -23,10 +23,10 @@ use super::registry::{
     ProtectNode, Refresh, RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler,
     RetryConnection, SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject,
     SelectCluster, SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces,
-    ShowDrainReport, ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml,
-    ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
-    UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode, WatchAllKinds,
-    WatchClusterSet, WatchOpenViewsOnly,
+    ShowDrainReport, ShowFleetRun, ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml,
+    StopFleetRun, ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleKeepWatching,
+    ToggleNavigation, UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode,
+    WatchAllKinds, WatchClusterSet, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -282,6 +282,9 @@ pub(super) fn resource_menu(enabled: Enabled) -> Menu {
             item(RestartAcrossSet, enabled),
             item(ApplyAcrossSet, enabled),
             item(DeleteAcrossSet, enabled),
+            MenuItem::separator(),
+            item(ShowFleetRun, enabled),
+            item(StopFleetRun, enabled),
         ])),
     ])
 }
