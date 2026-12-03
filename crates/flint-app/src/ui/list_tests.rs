@@ -424,11 +424,13 @@ async fn a_text_filter_keeps_the_column_widths(cx: &mut TestAppContext) {
 }
 
 // covers UP-23: beside an open detail pane the list is narrow; the names of one workload must
-// stay distinguishable (cut in the middle), and NAMESPACE keeps room for its header.
+// stay distinguishable (cut in the middle), and NAMESPACE keeps room for its header. Only the
+// columns through Namespace (no Status here) count against the width, so the pane is narrower
+// than Name plus Namespace need (about 380 px) for the names to give way.
 #[gpui_kit::test]
 async fn a_narrow_list_cuts_names_in_the_middle(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_sized(cx, core, "Pods", 400.);
+    let (window, list) = open_sized(cx, core, "Pods", 300.);
     list.update(cx, |list, cx| {
         list.set_snapshot(
             pods(
@@ -470,7 +472,8 @@ async fn a_narrow_list_cuts_names_in_the_middle(cx: &mut TestAppContext) {
     );
     assert!(
         names.iter().all(|n| n.contains('…')),
-        "names are not cut: {names:?}"
+        "names are not cut in a 300 px pane (Name {} wide, Namespace {namespace} wide): {names:?}",
+        header_width(cx, window, "Name"),
     );
 }
 

@@ -1890,23 +1890,37 @@ mod tests {
         squeeze_identity(&mut roomy, &columns, 1000., name_min, namespace_min);
         assert_eq!(roomy, drawn(), "nothing changes when everything fits");
 
-        // A little short: only Namespace gives way, and the names stay whole.
+        // The columns through Status need 782 px (400 + 170 + 60 + 152). A little short: only
+        // Namespace gives way, and the names stay whole.
         let mut close = drawn();
-        squeeze_identity(&mut close, &columns, 900., name_min, namespace_min);
-        assert_eq!((close[0].1, close[1].1), (400., 132.));
+        squeeze_identity(&mut close, &columns, 700., name_min, namespace_min);
+        assert_eq!(
+            (close[0].1, close[1].1),
+            (400., 88.),
+            "Name and Namespace widths at 700 px"
+        );
 
         // Mid-size: Namespace is at its minimum, then Name gives way.
         let mut mid = drawn();
-        squeeze_identity(&mut mid, &columns, 800., name_min, namespace_min);
-        assert_eq!((mid[0].1, mid[1].1), (348., 84.));
+        squeeze_identity(&mut mid, &columns, 650., name_min, namespace_min);
+        assert_eq!(
+            (mid[0].1, mid[1].1),
+            (354., 84.),
+            "Name and Namespace widths at 650 px"
+        );
 
-        // Columns after Status overflow into the scroll instead of shrinking the names.
+        // Columns after Status overflow into the scroll instead of shrinking the names: the
+        // columns through Status fit in 800 px, the whole row does not.
         let mut tail = drawn();
         tail.push((6, 300.));
         let mut columns_tail = columns.clone();
         columns_tail.push(col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number));
-        squeeze_identity(&mut tail, &columns_tail, 1000., name_min, namespace_min);
-        assert_eq!(tail[0].1, 400., "a trailing column does not truncate names");
+        squeeze_identity(&mut tail, &columns_tail, 800., name_min, namespace_min);
+        assert_eq!(
+            (tail[0].1, tail[1].1),
+            (400., 170.),
+            "a trailing column does not truncate names"
+        );
 
         // The list's 360 px minimum beside a detail pane: Status starts well inside the list.
         let mut tight = drawn();
