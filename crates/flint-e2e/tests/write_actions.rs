@@ -1413,6 +1413,22 @@ async fn a_changed_or_provisional_definition_sends_no_action() {
 async fn an_unchanged_object_is_read_then_written() {
     let server = FakeApiServer::start().await.unwrap();
     let core = Core::start(&server, Settings::default()).await;
+    // The connection's check, then the cluster's feed reading the version once after it starts:
+    // that second read could otherwise land between an action's read and its write.
+    let versions = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/version")
+            .count()
+    };
+    tokio::time::timeout(WAIT, async {
+        while versions() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the feed reads the version");
     for (target, proposal, _, path) in every_action(&server) {
         workload(&server, 2);
         node(&server);
