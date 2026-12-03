@@ -247,19 +247,27 @@ pub fn close_tab(app: &App, id: u64) -> Result<()> {
             .as_array()
             .and_then(|tabs| tabs.iter().find(|t| t["id"] == id).cloned())
     };
-    let live_shell =
-        tab(&app.state()?).is_some_and(|t| t["kind"] == "shell" && t["shell"]["live"] == true);
     app.dispatch("dock::CloseTab", json!({ "tab": id }))?;
-    if live_shell {
-        app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    // Either the tab goes at once, or its shell was running and the question opens.
+    let state = until(
+        "the tab to close or ask",
+        || app.state().ok(),
+        |state| {
+            state
+                .as_ref()
+                .is_some_and(|s| tab(s).is_none() || s["dialog"]["title"] == "End the shell?")
+        },
+    )?
+    .context("the app's state")?;
+    if tab(&state).is_some() {
         app.dispatch("ui::Confirm", Value::Null)?;
         app.wait_for("/dialog", Equals(Value::Null))?;
+        until(
+            "the tab to close",
+            || app.state().map(|s| tab(&s).is_none()),
+            |closed| matches!(closed, Ok(true)),
+        )??;
     }
-    until(
-        "the tab to close",
-        || app.state().map(|s| tab(&s).is_none()),
-        |closed| matches!(closed, Ok(true)),
-    )??;
     Ok(())
 }
 

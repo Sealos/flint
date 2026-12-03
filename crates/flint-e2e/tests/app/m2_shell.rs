@@ -898,17 +898,16 @@ fn up_41_restart_stays_on_the_shells_server() -> Result<()> {
         .and_then(|b| b.iter().find(|b| b["id"] == "action-error"))
         .context("the refusal")?;
     let text = banner["text"].as_str().unwrap_or_default();
+    // The banner may cut a long sentence: the reason and both servers lead it. The full wording
+    // is the model's test (`dock_model.rs`).
     let server = |url: &str| url.trim_end_matches('/').to_owned();
-    assert_eq!(
-        text,
-        format!(
-            "Can't restart the shell: the context {} now points at {}, not {}, where this shell \
-             was opened. Open a new shell from the pod to reach the new server.",
-            cluster.context,
-            server(&other.url()),
-            server(&cluster.server)
-        )
+    let lead = format!(
+        "Can't restart the shell: the context {} now points at {}, not {},",
+        cluster.context,
+        server(&other.url()),
+        server(&cluster.server)
     );
+    assert!(text.starts_with(&lead), "{text}");
     assert_eq!(tab_ids(&state), [shell], "no new tab");
     app.screenshot_themes("up41-shell-restart-repointed")?;
     std::thread::sleep(Duration::from_millis(500));

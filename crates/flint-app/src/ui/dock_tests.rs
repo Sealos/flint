@@ -244,10 +244,10 @@ fn shown_dialog(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Dial
 async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
     let (window, dock) = open_dock(cx);
     let (id, mut fake) = open_shell(cx, window, &dock);
-    let ask = |cx: &mut TestAppContext, action: &str| {
+    let ask = |cx: &mut TestAppContext, action: &str, tab: u64| {
         cx.update_window(window, |_, window, cx| {
             let args = match action {
-                "dock::CloseTab" => json!({ "tab": id }),
+                "dock::CloseTab" => json!({ "tab": tab }),
                 _ => json!(null),
             };
             registry::dispatch(action, args, window, cx)
@@ -260,7 +260,7 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
         ("dock::CloseTab", "enter"),
         ("dock::CloseActiveTab", "escape"),
     ] {
-        ask(cx, action);
+        ask(cx, action, id);
         let dialog = shown_dialog(cx, window).expect("a question");
         assert_eq!(dialog.title, "End the shell?");
         assert_eq!(
@@ -284,7 +284,7 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
         assert!(!fake.is_closed(), "the shell runs on");
     }
     // Its OK closes the tab, ending the shell.
-    ask(cx, "dock::CloseTab");
+    ask(cx, "dock::CloseTab", id);
     cx.update_window(window, |_, window, cx| {
         registry::dispatch("ui::Confirm", json!(null), window, cx)
     })
@@ -303,7 +303,7 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
         d.tab(ended),
         Some(DockTab::Shell(view)) if !view.read(cx).is_live()
     )));
-    ask(cx, "dock::CloseTab");
+    ask(cx, "dock::CloseTab", ended);
     assert!(!has_dialog(cx, window));
     assert!(dock.read_with(cx, |d, _| d.tab(ended).is_none()));
 }

@@ -54,7 +54,9 @@ impl ShellRequest {
         };
         format!(
             "pod {}{container} in namespace {} on {}",
-            self.pod, self.namespace, self.cluster
+            self.pod,
+            self.namespace,
+            flint_core::display::single_line(&self.cluster)
         )
     }
 
@@ -187,15 +189,14 @@ pub fn paste_check(text: &str) -> PasteCheck {
     }
 }
 
-/// `text`'s lines, split at `\r\n`, `\r` or `\n`; a line break at the very end does not start
-/// another.
+/// `text`'s lines, split at `\r\n`, `\r` or `\n`. Only the one line break at the very end
+/// starts no line; blank lines before it count, since each is a Return of its own.
 fn paste_lines(text: &str) -> Vec<&str> {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    trimmed
-        .split("\r\n")
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    body.split("\r\n")
         .flat_map(|line| line.split(['\r', '\n']))
         .collect()
 }
@@ -206,18 +207,22 @@ const PREVIEW_LINES: usize = 6;
 const PREVIEW_CHARS: usize = 100;
 
 /// What a paste question shows of `text`: its first [`PREVIEW_LINES`] lines, each cut at
-/// [`PREVIEW_CHARS`], with control characters drawn as their symbols (an escape as `␛`), so
-/// what would run reads as it is, then how many lines are left out.
+/// [`PREVIEW_CHARS`], with control characters drawn as their symbols (an escape as `␛`) and
+/// invisible or reordering ones as `\u{...}` escapes, so what would run reads as it is, then how
+/// many lines are left out. Only the preview changes: the paste is sent as it is.
 pub fn paste_preview(text: &str) -> String {
     let lines = paste_lines(text);
-    if lines.is_empty() {
-        return "│ (only a line break)".to_owned();
-    }
     let mut shown: Vec<String> = lines
         .iter()
         .take(PREVIEW_LINES)
         .map(|line| {
-            let mut out: String = line.chars().take(PREVIEW_CHARS).map(visible_char).collect();
+            if line.is_empty() {
+                return "│ (empty line)".to_owned();
+            }
+            let mut out = String::new();
+            for c in line.chars().take(PREVIEW_CHARS) {
+                push_visible(&mut out, c);
+            }
             if line.chars().count() > PREVIEW_CHARS {
                 out.push('…');
             }
@@ -232,12 +237,19 @@ pub fn paste_preview(text: &str) -> String {
     shown.join("\n")
 }
 
-/// `c`, or the symbol for it if it is a control character (Unicode's Control Pictures).
-fn visible_char(c: char) -> char {
+/// Pushes `c` as it reads: a C0 control or DEL as its symbol (Unicode's Control Pictures), any
+/// other control, invisible, reordering or line-breaking character as a `\u{...}` escape.
+fn push_visible(out: &mut String, c: char) {
     match u32::from(c) {
-        code @ 0..=0x1f => char::from_u32(0x2400 + code).unwrap_or('?'),
-        0x7f => '\u{2421}',
-        _ => c,
+        code @ 0..=0x1f => out.push(char::from_u32(0x2400 + code).unwrap_or('?')),
+        0x7f => out.push('\u{2421}'),
+        _ if c.is_control()
+            || flint_core::display::is_invisible(c)
+            || (c.is_whitespace() && c != ' ') =>
+        {
+            out.extend(c.escape_unicode())
+        }
+        _ => out.push(c),
     }
 }
 
@@ -709,7 +721,18 @@ mod tests {
         assert_eq!(paste_question("a\nb\n", 2, &request).0, "Paste 2 lines?");
         // The preview: control characters as symbols, long lines cut, the rest counted.
         assert_eq!(paste_preview("a\x1b[2Jb\n"), "│ a␛[2Jb");
-        assert_eq!(paste_preview("\r\n"), "│ (only a line break)");
+        assert_eq!(paste_preview("\r\n"), "│ (empty line)");
+        // Blank lines before the last line break are Returns too.
+        assert_eq!(paste_check("echo ok\n\n"), PasteCheck::Lines { lines: 2 });
+        assert_eq!(
+            paste_preview("echo ok\r\n\r\n"),
+            "│ echo ok\n│ (empty line)"
+        );
+        // Invisible and reordering characters show as escapes.
+        assert_eq!(
+            paste_preview("rm\u{202e}x\u{200b}\n"),
+            "│ rm\\u{202e}x\\u{200b}"
+        );
         let long = format!("{}\n", "x".repeat(PREVIEW_CHARS + 5));
         assert_eq!(
             paste_preview(&long),

@@ -880,13 +880,15 @@ impl Dock {
     /// all come here), asking first if it holds a shell still running: closing ends it, and
     /// whatever runs in it, in the pod. Enter cancels that question; only its OK closes the tab.
     fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // Read before the question takes focus: confirming hands it on as closing at once does.
+        let had_focus = self.focus.contains_focused(window, cx);
         let Some(dialog) = self.close_question(id, cx) else {
-            self.close_now(id, window, cx);
+            self.close_now(id, had_focus, window, cx);
             return;
         };
         let dock = cx.weak_entity();
         confirm::open(window, cx, dialog, move |window, cx| {
-            let _ = dock.update(cx, |dock, cx| dock.close_now(id, window, cx));
+            let _ = dock.update(cx, |dock, cx| dock.close_now(id, had_focus, window, cx));
         });
     }
 
@@ -912,12 +914,12 @@ impl Dock {
     }
 
     /// Closes tab `id`, ending its session. The tab next to it is shown; closing the last one
-    /// hides the dock.
-    fn close_now(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// hides the dock. If the dock `had_focus` when the close was asked for, focus moves to the
+    /// tab shown next, or back to the workspace.
+    fn close_now(&mut self, id: u64, had_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        let had_focus = self.focus.contains_focused(window, cx);
         self.tabs.remove(ix);
         if self.active == Some(id) {
             self.active = self

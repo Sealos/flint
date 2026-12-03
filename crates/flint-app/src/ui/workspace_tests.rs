@@ -1108,13 +1108,9 @@ async fn a_re_pointed_context_ends_its_shells(cx: &mut TestAppContext) {
     let t = open_workspace(cx, dir.path()).await;
     let (id, mut fake) = open_fake_shell(cx, &t);
     assert_eq!(tab_status(cx, &t, id), TabStatus::Live);
-    let connected = t.model.read_with(cx, |m, _| {
-        m.clusters
-            .iter()
-            .find(|c| c.info.name == "kind-alpha")
-            .unwrap()
-            .state
-            .clone()
+    let connected = flint_core::ConnectionState::Connected(flint_core::ServerVersion {
+        git_version: "v1.31.0".into(),
+        platform: "linux/arm64".into(),
     });
     // Another change to the context (its connection) leaves the shell alone.
     change_cluster(cx, &t, "kind-alpha", |c| {

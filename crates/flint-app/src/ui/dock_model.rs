@@ -505,18 +505,27 @@ pub fn repointed_note(context: &str) -> String {
 }
 
 /// Why Restart Shell refuses a tab opened on server `was` of `context`, which points at `now`
-/// instead (`None`: no server).
+/// instead (`None`: no server). Servers show only their origin (scheme, host and port), and
+/// every name is kept on one line, so neither a credential nor a proxy path shows, and a
+/// kubeconfig value cannot pass for other text.
 pub fn restart_server_changed(context: &str, was: Option<&str>, now: Option<&str>) -> String {
     let server = |s: Option<&str>| {
         s.map_or("no API server".to_owned(), |s| {
-            flint_core::redact::server_url(&normalize_server(s))
+            display::single_line(&flint_core::redact::server_origin(s))
         })
     };
+    let context = display::single_line(context);
+    let (was, now) = (server(was), server(now));
+    let open_new = "Open a new shell from the pod to reach the new server.";
+    if was == now {
+        return format!(
+            "the context {context} now points at another API server than this shell was opened \
+             on. Both show as {now}: what changed is in a part of the URL Flint hides. {open_new}"
+        );
+    }
     format!(
-        "the context {context} now points at {}, not {}, where this shell was opened. Open a \
-         new shell from the pod to reach the new server.",
-        server(now),
-        server(was)
+        "the context {context} now points at {now}, not {was}, where this shell was opened. \
+         {open_new}"
     )
 }
 
@@ -864,6 +873,20 @@ mod tests {
         assert!(
             restart_server_changed("prod", Some("https://a"), None)
                 .starts_with("the context prod now points at no API server, not https://a,")
+        );
+        // Proxy paths stay hidden; servers that differ only there say so.
+        let same = restart_server_changed(
+            "prod\u{202e}x",
+            Some("https://proxy:443/k8s/clusters/a"),
+            Some("https://proxy:443/k8s/clusters/b"),
+        );
+        assert!(!same.contains("clusters/"), "{same}");
+        assert!(
+            same.starts_with(
+                "the context prod\\u{202e}x now points at another API server than this shell was \
+                 opened on. Both show as https://proxy"
+            ),
+            "{same}"
         );
     }
 }
