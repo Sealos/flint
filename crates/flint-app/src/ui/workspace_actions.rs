@@ -1507,9 +1507,6 @@ impl Workspace {
         cx: &App,
     ) -> Option<Vec<(String, Vec<String>)>> {
         let active = self.cluster.as_deref().filter(|active| *active != target)?;
-        if self.sets.has_member(Some(active)) && self.sets.has_member(Some(target)) {
-            return None;
-        }
         if super::disconnect::stays_watched(self.model.read(cx).keep_watching(active)) {
             return None;
         }
