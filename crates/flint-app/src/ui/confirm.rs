@@ -136,6 +136,9 @@ struct Guards {
     object: Option<ObjectGuard>,
     /// Told the moment the dialog is answered or dismissed, before any exit animation.
     closed: Option<Rc<dyn Fn()>>,
+    /// Told when the dialog is cancelled (Cancel, Escape, or Enter where it cancels), and only
+    /// then: not when it closes any other way.
+    cancelled: Option<Rc<dyn Fn()>>,
 }
 
 /// [`open_with`] for a dialog whose content must stop at once when it is answered or dismissed
@@ -155,6 +158,27 @@ pub(in crate::ui) fn open_with_closing(
     open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
 }
 
+/// [`open`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
+/// [`DialogText::default_cancel`] one). Closing any other way, as with its window, tells neither:
+/// a caller that must act unless cancelled watches for that itself.
+pub(in crate::ui) fn open_cancellable(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel: impl Fn() + 'static,
+) {
+    let guards = Guards {
+        cancelled: Some(Rc::new(on_cancel)),
+        ..Guards::default()
+    };
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        on_ok(window, cx);
+        true
+    };
+    open_dialog(window, cx, dialog, 0, None, None, guards, on_ok);
+}
+
 /// [`open`] for a write, with the last `pinned` lines always on show: it can be answered only
 /// while `guard` holds. Once it does not,
 /// OK runs nothing and closes the dialog, and [`close_stale`] closes it unanswered.
@@ -171,6 +195,7 @@ pub(in crate::ui) fn open_pinned_guarded(
         connection: Some(guard),
         object: None,
         closed: None,
+        cancelled: None,
     };
     open_dialog(window, cx, dialog, pinned, content, None, guards, on_ok);
 }
@@ -190,6 +215,7 @@ pub(in crate::ui) fn open_pinned_watched(
         connection: Some(guard),
         object: Some(object),
         closed: None,
+        cancelled: None,
     };
     open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
 }
@@ -242,6 +268,7 @@ pub(in crate::ui) fn open_gated_guarded(
             connection: Some(guard),
             object: None,
             closed: None,
+            cancelled: None,
         },
         on_ok,
     );
@@ -278,10 +305,12 @@ fn open_dialog(
     // What a gated footer's buttons answer from: opening the dialog does not focus it.
     let gate_focus = gate.as_ref().map(|_| cx.focus_handle());
     let closed = guards.closed.clone();
+    let cancelled = guards.cancelled.clone();
     let live = LiveDialog::open(window, guards, cx);
     window.open_alert_dialog(cx, move |alert, window, cx| {
         let on_ok = on_ok.clone();
         let (closed_ok, closed_cancel) = (closed.clone(), closed.clone());
+        let cancelled = cancelled.clone();
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
         let gated = gate.as_ref().map(|gate| gate(cx));
@@ -372,7 +401,11 @@ fn open_dialog(
                 if let Some(closed) = &closed_cancel {
                     closed();
                 }
-                live_cancel.retire(window, cx)
+                let retired = live_cancel.retire(window, cx);
+                if retired && let Some(cancelled) = &cancelled {
+                    cancelled();
+                }
+                retired
             })
             .on_ok(move |_, window, cx| {
                 if !live_ok.is_newest(window, cx)

@@ -1975,7 +1975,10 @@ pub(in crate::ui) fn install_with(
         if response.tag == TEST_TAG {
             return;
         }
-        // Flint may be running with no window while clusters are kept watching.
+        // Flint may be running with no window while clusters are kept watching: `show_window`
+        // opens a main window first, so opening the alert asks in it before ending any port
+        // forward (a new window has none). Only when no window holding a workspace came up
+        // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
