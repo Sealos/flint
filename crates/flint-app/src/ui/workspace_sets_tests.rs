@@ -1301,7 +1301,9 @@ async fn deleting_the_open_set_closes_it_and_stops_the_core(cx: &mut TestAppCont
     let window = t.window;
     let workspace = t.workspace.clone();
     cx.update_window(window, |_, window, cx| {
-        workspace.update(cx, |ws, cx| ws.delete_set(id, window, cx))
+        workspace.update(cx, |ws, cx| {
+            ws.delete_set(id, super::Confirmed::none(), window, cx)
+        })
     })
     .unwrap();
     let workspace = t.workspace.clone();
@@ -1336,7 +1338,7 @@ async fn deleting_a_set_stops_its_open_on_the_way(cx: &mut TestAppContext) {
             };
             ws.open_set(set.members, Some(saved), window, cx);
             assert!(ws.sets.opening.is_some(), "still on its way");
-            ws.close_deleted_set(&id, window, cx);
+            ws.close_deleted_set(&id, &super::Confirmed::none(), window, cx);
             assert!(ws.sets.opening.is_none(), "no longer wanted");
         })
     })

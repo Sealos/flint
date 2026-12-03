@@ -1,6 +1,14 @@
 //! The workspace's port-forward actions: Forward Port on the selected pod or service, the panel,
 //! and its Start, Stop and Open in Browser. Each refuses, saying why, under the same checks as a
 //! shell; the core's gate decides again ([`flint_core::port_forward`]).
+//!
+//! A move that ends running forwards (a switch, leaving a set, no longer keeping a cluster
+//! watched) asks first, naming them ([`Workspace::asks_before_ending_forwards`]). Confirming
+//! goes through the move's whole path again, its checks included: it goes ahead without asking
+//! only while it ends no forward the question did not name.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use flint_core::ClusterId;
 use flint_core::handle::{AdmittedMember, SlotBinding};
@@ -61,6 +69,64 @@ pub(in crate::ui) const LEAVE_SET_QUESTION: ForwardQuestion = ForwardQuestion {
     id: "leave-set-forwards-description",
 };
 
+/// Why a move that would end forwards did nothing: another question is open, which this one
+/// does not wait behind.
+pub(in crate::ui) const ANOTHER_QUESTION_OPEN: &str =
+    "Nothing changed: answer the open question first, then try again.";
+
+/// Why an alert click did nothing: the window whose forwards it might end could not be asked.
+const WINDOW_UNREACHABLE: &str =
+    "The alert was not opened: Flint could not ask first about the port forwards it would end.";
+
+/// What the person confirmed on the way to a move: the forwards a question named, and whether
+/// an unsaved set's Discard was answered before it. Going through the move again with it asks
+/// nothing about those, and again about any forward it did not name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::ui) struct Confirmed {
+    /// The running forwards the confirmed question named, by row.
+    forwards: BTreeSet<u64>,
+    /// Leaving the unsaved set was confirmed before the question.
+    pub(in crate::ui) leave_set: bool,
+}
+
+impl Confirmed {
+    /// Nothing confirmed yet: a move asks about every forward it ends.
+    pub(in crate::ui) fn none() -> Self {
+        Self::default()
+    }
+
+    /// This, with leaving the unsaved set answered too if `leave_set`.
+    pub(in crate::ui) fn leaving_set(&self, leave_set: bool) -> Self {
+        Self {
+            leave_set: self.leave_set || leave_set,
+            ..self.clone()
+        }
+    }
+
+    /// Whether every forward in `ends` was named.
+    fn covers(&self, ends: &Ends) -> bool {
+        ends.iter()
+            .flat_map(|(_, rows)| rows)
+            .all(|(id, _)| self.forwards.contains(id))
+    }
+}
+
+/// The running forwards a move ends, by cluster: each row's id and line.
+type Ends = Vec<(String, Vec<(u64, String)>)>;
+
+/// Running forwards by cluster, as a question names them.
+pub(in crate::ui) type Groups = Vec<(String, Vec<String>)>;
+
+/// The lines of `ends`, as a question names them.
+fn lines(ends: &Ends) -> Groups {
+    ends.iter()
+        .map(|(cluster, rows)| {
+            let lines = rows.iter().map(|(_, line)| line.clone()).collect();
+            (cluster.clone(), lines)
+        })
+        .collect()
+}
+
 /// `doing` with a capital first letter, to start the question's sentence.
 fn capitalized(doing: &str) -> String {
     let mut chars = doing.chars();
@@ -69,50 +135,78 @@ fn capitalized(doing: &str) -> String {
     })
 }
 
-/// Before an alert click selects `context` (#1086): asks in the window whose port forwards that
-/// would end, naming them, and runs `then` once confirmed. Enter cancels. Returns whether it
-/// asked; when it did not, nothing ends and the caller goes ahead itself.
-pub(in crate::ui) fn asks_before_alert_switch(
+/// What an alert click may do about the forwards its switch would end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) enum AlertSwitch {
+    /// Nothing would end: the click goes ahead.
+    Go,
+    /// A question is open; confirming it runs the click.
+    Asked,
+    /// Nothing happens, for this reason.
+    Refused(String),
+}
+
+/// Before an alert click selects `context` (#1086): asks in each window whose port forwards
+/// that would end, naming them, and runs `then` once confirmed. Enter cancels. Must run outside
+/// any window's update (a click or the palette holds its window: defer to get here). Fails
+/// closed: a window that cannot be reached, or one with another question open, refuses the
+/// click.
+pub(in crate::ui) fn alert_switch(
     context: &str,
     cx: &mut App,
-    then: impl Fn(&mut App) + 'static,
-) -> bool {
-    // One main window at most ([`super::super::background::show_window`]).
-    let Some(handle) = cx.windows().first().copied() else {
-        return false;
-    };
-    let context = context.to_owned();
-    handle
-        .update(cx, |_, window, cx| {
+    then: Rc<dyn Fn(&mut App)>,
+) -> AlertSwitch {
+    let mut asked = false;
+    for handle in cx.windows() {
+        let then = then.clone();
+        let answer = handle.update(cx, |_, window, cx| {
             let Some(workspace) = super::super::closing::workspace(window, cx) else {
-                return false;
+                return Ok(false);
             };
             workspace.update(cx, |ws, cx| {
-                // Opening the alert then leaves an open set, as a problem's click does, so the
-                // question is asked here once ([`Workspace::open_alert_object`] asks no other).
-                let mv = ws.switch_move(&context, ws.sets.is_open());
-                let groups = ws.forwards_ended(&mv, cx);
-                if groups.is_empty() {
-                    ws.expect_forward_ends(&mv, cx);
-                    return false;
-                }
-                let then = std::rc::Rc::new(then);
-                ws.ask_ending_forwards(
-                    mv,
-                    groups,
-                    &SWITCH_QUESTION,
-                    window,
-                    cx,
-                    move |_, _, cx| {
-                        // Outside the workspace's update: the activation reads other entities.
-                        let then = then.clone();
-                        cx.defer(move |cx| then(cx));
-                    },
-                );
-                true
+                ws.ask_before_alert_switch(context, &Confirmed::none(), window, cx, then)
             })
-        })
-        .unwrap_or(false)
+        });
+        match answer {
+            Ok(Ok(true)) => asked = true,
+            Ok(Ok(false)) => {}
+            Ok(Err(why)) => return AlertSwitch::Refused(why),
+            Err(_) => return AlertSwitch::Refused(WINDOW_UNREACHABLE.to_owned()),
+        }
+    }
+    if asked {
+        AlertSwitch::Asked
+    } else {
+        AlertSwitch::Go
+    }
+}
+
+/// An alert's switch going ahead after [`alert_switch`]: the rows it ends say so once the core
+/// stops them. Outside any window's update, as [`alert_switch`].
+pub(in crate::ui) fn expect_alert_switch(context: &str, cx: &mut App) {
+    each_workspace(cx, |ws, cx| {
+        let mv = ws.alert_move(context);
+        ws.expect_forward_ends(&mv, cx);
+    });
+}
+
+/// The core refused an alert's switch to `context`: it ends nothing after all.
+pub(in crate::ui) fn withdraw_alert_switch(context: &str, cx: &mut App) {
+    each_workspace(cx, |ws, cx| {
+        let doing = ws.alert_move(context).doing;
+        ws.withdraw_forward_ends(&doing, cx);
+    });
+}
+
+/// Runs `f` on the workspace of each window that has one.
+fn each_workspace(cx: &mut App, f: impl Fn(&mut Workspace, &mut Context<Workspace>)) {
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(workspace) = super::super::closing::workspace(window, cx) {
+                workspace.update(cx, |ws, cx| f(ws, cx));
+            }
+        });
+    }
 }
 
 impl Workspace {
@@ -126,6 +220,12 @@ impl Workspace {
         }
     }
 
+    /// An alert click on `context`: it selects it, and opening the alert then leaves an open
+    /// set, as a problem's click does ([`Workspace::open_alert_object`] asks no other question).
+    fn alert_move(&self, context: &str) -> ForwardMove {
+        self.switch_move(context, self.sets.is_open())
+    }
+
     /// Leaving the open set for the selected cluster's own view.
     pub(in crate::ui) fn leave_set_move(&self) -> ForwardMove {
         ForwardMove {
@@ -136,7 +236,7 @@ impl Workspace {
         }
     }
 
-    /// Opening a set of `contexts` in place of the one open, if any.
+    /// Opening a set whose admitted members are `contexts`, in place of the one open, if any.
     pub(in crate::ui) fn open_set_move(&self, contexts: Vec<String>) -> ForwardMove {
         ForwardMove {
             doing: "opening another cluster set".to_owned(),
@@ -191,69 +291,98 @@ impl Workspace {
         switched || left_set
     }
 
-    /// The running forwards `mv` would end, by cluster, as the question names them.
-    pub(in crate::ui) fn forwards_ended(
-        &self,
-        mv: &ForwardMove,
-        cx: &App,
-    ) -> Vec<(String, Vec<String>)> {
-        self.dock
-            .read(cx)
-            .forward_groups(None, cx)
+    /// The running forwards `mv` would end, by cluster, with their rows.
+    fn forward_ends(&self, mv: &ForwardMove, cx: &App) -> Ends {
+        self.forward_views(cx)
             .into_iter()
-            .filter(|(cluster, _)| self.move_ends(mv, cluster, cx))
+            .map(|view| {
+                let view = view.read(cx);
+                (view.tab_cluster().to_string(), view.running_rows())
+            })
+            .filter(|(cluster, rows)| !rows.is_empty() && self.move_ends(mv, cluster, cx))
             .collect()
     }
 
-    /// Tells each forwards tab whether `mv`, going ahead now, ends its running forwards, so a
-    /// row the core then stops says what stopped it.
+    /// The forwards `mv` would end, all of them as the question names them, with what
+    /// confirming that question confirms; `None` when it ends none that `confirmed` did not
+    /// name.
+    pub(in crate::ui) fn unconfirmed_ends(
+        &self,
+        mv: &ForwardMove,
+        confirmed: &Confirmed,
+        cx: &App,
+    ) -> Option<(Groups, Confirmed)> {
+        let ends = self.forward_ends(mv, cx);
+        if confirmed.covers(&ends) {
+            return None;
+        }
+        let named = Confirmed {
+            forwards: ends
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|(id, _)| *id))
+                .collect(),
+            leave_set: confirmed.leave_set || self.sets.leave_confirmed(),
+        };
+        Some((lines(&ends), named))
+    }
+
+    /// `mv` goes ahead now: the rows it ends say so once the core stops them. Rows it does not
+    /// end keep what an earlier move said.
     pub(in crate::ui) fn expect_forward_ends(&self, mv: &ForwardMove, cx: &mut App) {
         for view in self.forward_views(cx) {
             let cluster = view.read(cx).tab_cluster().to_string();
-            let doing = self
-                .move_ends(mv, &cluster, cx)
-                .then_some(mv.doing.as_str());
-            view.update(cx, |view, cx| {
-                view.expect_end(doing);
-                cx.notify();
-            });
+            if self.move_ends(mv, &cluster, cx) {
+                view.update(cx, |view, cx| {
+                    view.expect_end(&mv.doing);
+                    cx.notify();
+                });
+            }
         }
     }
 
-    /// Asks before `mv` ends running port forwards, naming each by cluster; Enter cancels. With
-    /// nothing to end it runs `then` at once, else once confirmed. Returns whether it asked (or
-    /// found another question open, which this one waits behind): the caller then stops.
+    /// The move `doing` was refused: its rows no longer expect it.
+    pub(in crate::ui) fn withdraw_forward_ends(&self, doing: &str, cx: &mut App) {
+        for view in self.forward_views(cx) {
+            view.update(cx, |view, _| view.withdraw_end(doing));
+        }
+    }
+
+    /// Runs `f` with an unsaved set's Discard taken as answered when `confirmed` says it was,
+    /// so going through a move again after its forwards question does not ask that again.
+    pub(in crate::ui) fn with_confirmed<R>(
+        &mut self,
+        confirmed: &Confirmed,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = self.sets.leave_confirmed();
+        if confirmed.leave_set {
+            self.sets.set_leave_confirmed(true);
+        }
+        let result = f(self);
+        self.sets.set_leave_confirmed(before);
+        result
+    }
+
+    /// Asks before `mv` ends running port forwards that `confirmed` did not name, naming each
+    /// by cluster; Enter cancels. Returns whether the caller must stop: it asked, or another
+    /// question is open, which refuses the move with a notice. Otherwise the caller goes ahead,
+    /// calling [`Self::expect_forward_ends`] as it does. Confirming runs `again` with what was
+    /// confirmed, once the dialog has closed: the caller's whole path, its checks included.
     pub(in crate::ui) fn asks_before_ending_forwards(
         &mut self,
-        mv: ForwardMove,
+        mv: &ForwardMove,
         question: &ForwardQuestion,
+        confirmed: &Confirmed,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        again: impl Fn(&mut Self, &Confirmed, &mut Window, &mut Context<Self>) + 'static,
     ) -> bool {
-        let groups = self.forwards_ended(&mv, cx);
-        if groups.is_empty() {
-            self.expect_forward_ends(&mv, cx);
-            then(self, window, cx);
+        let Some((groups, named)) = self.unconfirmed_ends(mv, confirmed, cx) else {
             return false;
-        }
-        self.ask_ending_forwards(mv, groups, question, window, cx, then);
-        true
-    }
-
-    /// Opens the question for `mv` ending the forwards `groups` lists, unless another question is
-    /// open. Confirming runs `then`.
-    fn ask_ending_forwards(
-        &mut self,
-        mv: ForwardMove,
-        groups: Vec<(String, Vec<String>)>,
-        question: &ForwardQuestion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
+        };
         if confirm::any_open(window, cx) {
-            return;
+            self.refuse(ANOTHER_QUESTION_OPEN.to_owned(), cx);
+            return true;
         }
         let dialog = port_forward_view::ending_dialog(
             question.title,
@@ -263,12 +392,57 @@ impl Workspace {
             &groups,
         );
         let view = cx.weak_entity();
+        let again = Rc::new(again);
         confirm::open(window, cx, dialog, move |window, cx| {
-            let _ = view.update(cx, |ws, cx| {
-                ws.expect_forward_ends(&mv, cx);
-                then(ws, window, cx);
+            let (again, named) = (again.clone(), named.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| again(ws, &named, window, cx));
             });
         });
+        true
+    }
+
+    /// [`alert_switch`] in this window: `Ok(true)` once it asked, `Ok(false)` when the switch
+    /// ends nothing `confirmed` did not name. Confirming asks again if more would end by then,
+    /// else runs `then` outside this update.
+    fn ask_before_alert_switch(
+        &mut self,
+        context: &str,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: Rc<dyn Fn(&mut App)>,
+    ) -> Result<bool, String> {
+        let mv = self.alert_move(context);
+        let Some((groups, named)) = self.unconfirmed_ends(&mv, confirmed, cx) else {
+            return Ok(false);
+        };
+        if confirm::any_open(window, cx) {
+            return Err(ANOTHER_QUESTION_OPEN.to_owned());
+        }
+        let dialog = port_forward_view::ending_dialog(
+            SWITCH_QUESTION.title,
+            &capitalized(&mv.doing),
+            SWITCH_QUESTION.ok,
+            SWITCH_QUESTION.id,
+            &groups,
+        );
+        let view = cx.weak_entity();
+        let context = context.to_owned();
+        confirm::open(window, cx, dialog, move |window, cx| {
+            let (then, named, context) = (then.clone(), named.clone(), context.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| {
+                    match ws.ask_before_alert_switch(&context, &named, window, cx, then.clone()) {
+                        Ok(true) => {}
+                        // Outside the workspace's update: the activation reads other entities.
+                        Ok(false) => cx.defer(move |cx| then(cx)),
+                        Err(why) => ws.refuse(why, cx),
+                    }
+                });
+            });
+        });
+        Ok(true)
     }
 
     /// Every forwards tab's view.

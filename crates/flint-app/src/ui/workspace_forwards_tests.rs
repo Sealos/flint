@@ -1261,3 +1261,271 @@ async fn restart_refuses_a_context_with_another_user(cx: &mut TestAppContext) {
         )
     );
 }
+
+/// Installs the alert center as the app does, and records a summary alert raised by kind-beta:
+/// its tag.
+fn beta_alert(cx: &mut TestAppContext, t: &TestWorkspace) -> String {
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::{Alerts, install_with};
+    use std::sync::Arc;
+    let model = t.model.clone();
+    cx.update(|cx| install_with(&model, Arc::new(FreedesktopSender), cx));
+    let center = cx.update(|cx| cx.global::<Alerts>().0.clone());
+    center.update(cx, |center, cx| {
+        center.summary_alert_for_test("kind-beta", cx)
+    })
+}
+
+fn active(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.model.read_with(cx, |m, _| m.active.clone())
+}
+
+// covers #1086: an alert's menu row and its Investigate dispatch their action while the click
+// holds the window. The question is still asked there, and Enter cancels; confirming switches,
+// and the row the core then stops says what stopped it, though a move since did not end it.
+#[gpui_kit::test]
+async fn alert_actions_ask_before_ending_forwards(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 1);
+    let tag = beta_alert(cx, &t);
+
+    for action in ["workspace::OpenAlert", "workspace::InvestigateAlert"] {
+        t.dispatch(cx, action, json!({ "tag": tag })).unwrap();
+        let asked = shown_dialog(cx, &t).await;
+        assert_eq!(asked.title, "Switch cluster?", "{action}");
+        assert!(
+            asked.text.starts_with(
+                "Switching to \"kind-beta\" stops 1 running port forward, on \"kind-alpha\""
+            ),
+            "{action}: {}",
+            asked.text
+        );
+        t.press(cx, "enter");
+        cx.run_until_parked();
+        closed(cx, &t).await;
+        assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"), "{action}");
+        assert!(!fakes[0].is_stopped(), "{action}");
+    }
+
+    t.dispatch(cx, "workspace::OpenAlert", json!({ "tag": tag }))
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active.as_deref() == Some("kind-beta")
+    })
+    .await;
+
+    // A move that does not end it leaves the reason on the row.
+    t.workspace.update(cx, |ws, cx| {
+        let unrelated = ws.stop_watching_move("kind-beta");
+        ws.expect_forward_ends(&unrelated, cx);
+    });
+    fakes[0].end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows[0].ends_with("Stopped by switching to \"kind-beta\""),
+        "{rows:?}"
+    );
+}
+
+// An alert click with another question open does not switch, and says why.
+#[gpui_kit::test]
+async fn an_alert_click_behind_another_question_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 1);
+    let tag = beta_alert(cx, &t);
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+
+    let center = cx.update(|cx| cx.global::<crate::ui::alert_center::Alerts>().0.clone());
+    center.update(cx, |center, cx| center.open(&tag, cx));
+    cx.run_until_parked();
+    let error = t.model.read_with(cx, |m, _| m.last_error.clone());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("answer the open question first")),
+        "{error:?}"
+    );
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(
+        asked.title, "Stop all port forwards?",
+        "the first question stays"
+    );
+    assert!(!fakes[0].is_stopped());
+}
+
+// A forward started while the question was open is not ended unasked: confirming asks again,
+// naming both.
+#[gpui_kit::test]
+async fn a_forward_started_while_asking_is_asked_about_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    adopt(cx, &t, &view, 1);
+
+    t.dispatch(
+        cx,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-beta"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert!(
+        asked.text.contains("stops 1 running port forward,"),
+        "{}",
+        asked.text
+    );
+    adopt(cx, &t, &view, 1);
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"), "not yet");
+    let asked = shown_dialog(cx, &t).await;
+    assert!(
+        asked.text.contains("stops 2 running port forwards"),
+        "{}",
+        asked.text
+    );
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active.as_deref() == Some("kind-beta")
+    })
+    .await;
+}
+
+// The saved Keep Watching turned off ends a cluster's forwards whatever its status shows, unless
+// a choice for the session keeps it watched: with the session's choice Off, it asks.
+#[gpui_kit::test]
+async fn the_saved_toggle_asks_while_the_session_choice_is_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = KeepWatchView {
+        status: KeepWatching::Off,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        session: Some(false),
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
+        cx.notify();
+    });
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let forwards = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &forwards, 1);
+
+    t.dispatch(
+        cx,
+        "workspace::ToggleKeepWatching",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Stop watching?");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    assert!(!fakes[0].is_stopped());
+}
+
+// Deleting the open saved set names the forwards closing it ends, before anything is deleted:
+// Enter keeps the set saved and open. Confirming deletes it and closes it, asking nothing more.
+#[gpui_kit::test]
+async fn deleting_the_open_set_asks_about_forwards_before_deleting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| cx.set_global(super::super::sets::SettingsDir(dir.path().to_owned())));
+    show_web(cx, &t).await;
+    let beta = beta_panel(cx, &t);
+    let fakes = adopt(cx, &t, &beta, 1);
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )
+        .unwrap();
+    }
+    t.dispatch(
+        cx,
+        "cluster_sets::SaveClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).sets.has_saved()
+    })
+    .await;
+    t.dispatch(
+        cx,
+        "cluster_sets::OpenClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+
+    t.dispatch(
+        cx,
+        "cluster_sets::DeleteClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Delete both?");
+    assert!(
+        asked
+            .text
+            .contains("Closing it stops 1 running port forward, on \"kind-beta\""),
+        "{}",
+        asked.text
+    );
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    assert!(t.settings_toml().contains("both"), "nothing is deleted");
+    assert!(set_open(cx, &t));
+    assert!(!fakes[0].is_stopped());
+
+    t.dispatch(
+        cx,
+        "cluster_sets::DeleteClusterSet",
+        json!({ "name": "both" }),
+    )
+    .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        !ws.sets.has_saved() && !ws.sets.is_open()
+    })
+    .await;
+    assert!(!dialog_open(cx, &t), "nothing asked again");
+}

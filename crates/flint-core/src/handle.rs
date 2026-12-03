@@ -352,6 +352,11 @@ pub(crate) enum Request {
         pins: Vec<ClusterPin>,
         reply: oneshot::Sender<Result<OpenedSet, String>>,
     },
+    /// What `OpenRunningSet` would do with these pins now, changing nothing.
+    PreviewRunningSet {
+        pins: Vec<ClusterPin>,
+        reply: oneshot::Sender<Result<OpenedSet, String>>,
+    },
     /// Why `member` no longer stands for its context, or `None`. Never contacts the server.
     CheckMember {
         member: AdmittedMember,
@@ -1218,6 +1223,26 @@ impl CoreHandle {
     ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::OpenRunningSet { pins, reply });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// What [`Self::open_running_set`] would do with `pins` if sent now, changing nothing: the
+    /// members it would admit, under the same checks. Too few admits none and leaves the running
+    /// set as it is. Taken in the order sent, so it sees every change sent before it.
+    pub fn preview_running_set(
+        &self,
+        pins: Vec<ClusterPin>,
+    ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::PreviewRunningSet { pins, reply });
         async move {
             if sent.is_err() {
                 return Err("the core is not running".to_owned());

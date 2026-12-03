@@ -175,9 +175,14 @@ struct Row {
     declared: Option<DeclaredPort>,
     /// The connection the forward started on, which a restart starts through again.
     binding: Option<FormBinding>,
-    /// What ended it, or is about to: this panel (Stop All), or a move the workspace asked
-    /// about. `None` for a forward the core ended on its own account.
+    /// What ended it, or is about to: this panel (Stop All), or the move that was going ahead
+    /// when the core reported it stopped. `None` for a forward the core ended on its own
+    /// account.
     ended_by: Option<EndedBy>,
+    /// The move going ahead that ends it (`switching to "prod"`), until the core reports it
+    /// stopped: then it says what stopped it. Only a move that ends it replaces it, and one that
+    /// was refused withdraws it.
+    expected: Option<String>,
     shown: ForwardSnapshot,
     _updates: Task<()>,
     _focused: Subscription,
@@ -437,6 +442,10 @@ impl PortForwardsView {
                             )
                         };
                         let changed = offers(&row.shown) != offers(&snapshot);
+                        if !row.shown.state.is_finished() && snapshot.state.is_finished() {
+                            let expected = row.expected.take().map(EndedBy::Move);
+                            row.ended_by = row.ended_by.take().or(expected);
+                        }
                         row.shown = snapshot;
                         if changed && view.row_menus.open_row() == Some(&id) {
                             row_menu::dismiss_open_menu(view, cx);
@@ -462,6 +471,7 @@ impl PortForwardsView {
             declared,
             binding,
             ended_by: None,
+            expected: None,
             shown,
             _updates: task,
             _focused: focused,
@@ -665,22 +675,42 @@ impl PortForwardsView {
         cx.notify();
     }
 
-    /// Says on each running row that `doing` (`switching to "prod"`) is about to end it, or with
-    /// `None` that the move under way does not: an earlier move's words do not stay on a row it
-    /// did not end.
-    pub fn expect_end(&mut self, doing: Option<&str>) {
+    /// Says on each running row that `doing` (`switching to "prod"`), going ahead now, ends it:
+    /// once the core reports it stopped, the row says so. A move that does not end a row leaves
+    /// what an earlier one said on it.
+    pub fn expect_end(&mut self, doing: &str) {
         for row in self
             .rows
             .iter_mut()
             .filter(|r| !r.shown.state.is_finished())
         {
-            row.ended_by = doing.map(|d| EndedBy::Move(d.to_owned()));
+            row.expected = Some(doing.to_owned());
+        }
+    }
+
+    /// `doing` was refused and ends nothing: a row still running no longer expects it to.
+    pub fn withdraw_end(&mut self, doing: &str) {
+        for row in self
+            .rows
+            .iter_mut()
+            .filter(|r| !r.shown.state.is_finished() && r.expected.as_deref() == Some(doing))
+        {
+            row.expected = None;
         }
     }
 
     /// One line per running forward, for the question that precedes ending them: target, local
     /// address and remote port.
     pub fn running_lines(&self) -> Vec<String> {
+        self.running_rows()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// Each running forward's id and line ([`Self::running_lines`]): what a question names, and
+    /// what its answer covers.
+    pub fn running_rows(&self) -> Vec<(u64, String)> {
         self.rows
             .iter()
             .filter(|r| !r.shown.state.is_finished())
@@ -691,10 +721,11 @@ impl PortForwardsView {
                     .local_port
                     .or(request.local_port)
                     .map_or("a free port".to_owned(), |p| format!("127.0.0.1:{p}"));
-                format!(
+                let line = format!(
                     "{}/{} ({local} → {})",
                     request.namespace, request.target, request.remote_port
-                )
+                );
+                (r.id, line)
             })
             .collect()
     }
