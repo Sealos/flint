@@ -1253,6 +1253,26 @@ pub fn set_watched_sign_in(
     }
 }
 
+/// Removes every background sign-in consent saved for `context`, on any route: a revocation,
+/// written without waiting for anything else (#1099). Leaves the file untouched when none is
+/// saved.
+pub fn forget_watched_sign_in(dir: &Path, context: &str) -> Result<Settings, SettingsError> {
+    edit_settings_if_changed(dir, |table, _| {
+        let Some(value) = table.get("watched_clusters").cloned() else {
+            return Ok(false);
+        };
+        let mut current = crate::keep_watching::watched_entries(value);
+        let mut changed = false;
+        for entry in current.iter_mut().filter(|entry| entry.context == context) {
+            changed |= entry.sign_in.take().is_some();
+        }
+        if changed {
+            table.insert("watched_clusters".into(), toml::Value::try_from(&current)?);
+        }
+        Ok(changed)
+    })
+}
+
 /// What [`set_watched_sign_in`] does to an entry's saved background sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchedSignIn {
@@ -4041,6 +4061,53 @@ mod tests {
             !empty.path().join(SETTINGS_FILE).exists(),
             "clearing what is not set writes nothing"
         );
+    }
+
+    // #1099: forgetting a cluster's saved background sign-in removes it at once, whatever it
+    // is, keeps the entry and other clusters' consents, and writes nothing when none is saved.
+    #[test]
+    fn forgetting_a_saved_sign_in_removes_it_and_nothing_else() {
+        use crate::keep_watching::{SavedSignIn, WatchedCluster};
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = SavedSignIn {
+            salt: "01".repeat(16),
+            seal: "02".repeat(32),
+            program: "/usr/local/bin/aws".to_owned(),
+            sha256: "03".repeat(32),
+        };
+        let route = "https://a.example";
+        for context in ["dev", "prod"] {
+            set_watched_cluster(
+                dir.path(),
+                context,
+                Some(WatchedCluster::new(context, route)),
+            )
+            .unwrap();
+            set_watched_sign_in(
+                dir.path(),
+                context,
+                route,
+                WatchedSignIn::Save(sign_in.clone()),
+            )
+            .unwrap();
+        }
+        forget_watched_sign_in(dir.path(), "dev").unwrap();
+        let reloaded = load_settings(dir.path()).unwrap();
+        let saved = |context: &str| {
+            reloaded
+                .watched_cluster(context)
+                .map(|entry| entry.sign_in.clone())
+        };
+        assert_eq!(
+            saved("dev"),
+            Some(None),
+            "the entry stays, its consent goes"
+        );
+        assert_eq!(saved("prod"), Some(Some(sign_in)));
+        let path = dir.path().join(SETTINGS_FILE);
+        let before = std::fs::read_to_string(&path).unwrap();
+        forget_watched_sign_in(dir.path(), "dev").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     // #1016: a background sign-in consent is saved only with its own entry and route, kept when

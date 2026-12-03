@@ -359,6 +359,8 @@ pub(crate) enum Request {
     /// What `OpenRunningSet` would do with these pins now, changing nothing.
     PreviewRunningSet {
         pins: Vec<ClusterPin>,
+        /// With it, one connection per pin: a context no longer on its own stays out.
+        drawn: Option<Vec<Option<ConnectionIdentity>>>,
         reply: oneshot::Sender<Result<OpenedSet, String>>,
     },
     /// Why `member` no longer stands for its context, or `None`. Never contacts the server.
@@ -956,6 +958,8 @@ pub struct CoreHandle {
     /// Set by [`Self::bound_to`]: one-off reads go only to this member.
     bound: Option<Arc<AdmittedMember>>,
     runtime: tokio::runtime::Handle,
+    /// Where `settings.toml` is: [`Self::revoke_background_sign_in_now`] writes it directly.
+    config_dir: Arc<std::path::Path>,
     _runtime: Arc<RuntimeGuard>,
 }
 
@@ -977,6 +981,7 @@ impl CoreHandle {
         let (event_tx, event_rx) = crate::events::queue();
         let hubs = HubRegistry::default();
         let unlocks = SessionUnlocks::default();
+        let config_dir: Arc<std::path::Path> = Arc::from(config.config_dir.as_path());
         let manager = ClusterManager::new(config, event_tx, hubs.clone(), unlocks.clone());
         let log_budget = manager.log_budget();
         let telemetry = manager.telemetry_board();
@@ -1001,8 +1006,21 @@ impl CoreHandle {
             access: Arc::default(),
             bound: None,
             runtime: runtime.handle().clone(),
+            config_dir,
             _runtime: Arc::new(RuntimeGuard(Some(runtime))),
         })
+    }
+
+    /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed
+    /// from `settings.toml` before this returns, whatever its route: for a quit, which does not
+    /// wait for the manager's queue to write the removal (#1099). Removing it is the safe
+    /// direction: at worst the next launch asks again. Blocks on the settings lock, for up to
+    /// the save lock's wait.
+    pub fn revoke_background_sign_in_now(&self, cluster: &str) -> Result<(), String> {
+        self.send(Command::RevokeBackgroundSignIn(cluster.to_owned()));
+        crate::settings::forget_watched_sign_in(&self.config_dir, cluster)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// Each member of the running set and its state, in kubeconfig order. Empty if the core
@@ -1278,9 +1296,36 @@ impl CoreHandle {
         pins: Vec<ClusterPin>,
     ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        let sent = self
-            .requests
-            .push(Request::PreviewRunningSet { pins, reply });
+        let sent = self.requests.push(Request::PreviewRunningSet {
+            pins,
+            drawn: None,
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// [`Self::preview_running_set`] for pins each drawn on a connection
+    /// ([`ClusterSummary::connection_identity`] as the caller showed it): a context also stays
+    /// out, as [`LeftOutReason::Changed`], unless the core has it on exactly that connection now.
+    /// What a view that drew its clusters asks, so the core never admits a definition, endpoint,
+    /// slot or write epoch the view did not show, even before the view has caught up.
+    pub fn preview_running_set_drawn(
+        &self,
+        drawn: Vec<(ClusterPin, Option<ConnectionIdentity>)>,
+    ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let (pins, drawn) = drawn.into_iter().unzip();
+        let sent = self.requests.push(Request::PreviewRunningSet {
+            pins,
+            drawn: Some(drawn),
+            reply,
+        });
         async move {
             if sent.is_err() {
                 return Err("the core is not running".to_owned());

@@ -25,6 +25,7 @@ use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, CardState, ClusterCard, ClusterRead, render_card,
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
+use super::fleet_view::home::HomeFleet;
 use super::focus::link_focus_then;
 use super::keep_watching;
 use super::registry::{self, CancelSignIn, SelectCluster, ToggleHomeOrder, ToggleKeepWatching};
@@ -472,6 +473,8 @@ pub(super) struct HomeView<'a> {
     pub watched: Vec<WatchedCard<'a>>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
+    /// The workloads with a problem on several clusters, and the fleet actions on each.
+    pub fleet: Vec<HomeFleet>,
     /// The cards are ordered worst first, and not in the sidebar's order.
     pub worst_first: bool,
     /// Why the last Sign in was refused.
@@ -754,6 +757,77 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
         .test_support()
 }
 
+/// One fleet action's button on a workload of [`render_fleet`]: what a click performs, or
+/// disabled, saying why.
+fn fleet_button(
+    id: String,
+    label: String,
+    offer: &Result<super::registry::FleetFromHomeProblem, String>,
+    focus: &FocusHandle,
+) -> Button {
+    let button = Button::new(SharedString::from(id))
+        .xsmall()
+        .outline()
+        .label(label);
+    match offer {
+        Ok(action) => button
+            .tooltip(
+                "Review and dry-run it on each of these clusters first. Nothing changes before \
+                 you confirm the plan.",
+            )
+            .on_click(registry::on_click_in(focus.clone(), action.clone())),
+        Err(why) => button.disabled(true).tooltip(why.clone()),
+    }
+}
+
+/// The workloads with a problem on several watched clusters, each with the fleet actions that
+/// act on it on those clusters (UP-103). A click opens the same review as a cluster set's.
+fn render_fleet(fleet: &[HomeFleet], focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
+    v_flex()
+        .id("home-fleet")
+        .gap_1()
+        .max_w(px(720.))
+        .child(section_title("SAME WORKLOAD ON SEVERAL CLUSTERS", theme))
+        .children(fleet.iter().map(|entry| {
+            let workload = &entry.workload;
+            // Each name after its length, so no two entries share an id.
+            let key = format!(
+                "{}-{}:{}-{}:{}",
+                workload.plural(),
+                workload.namespace.len(),
+                workload.namespace,
+                workload.name.len(),
+                workload.name
+            );
+            let count = entry.shown.len();
+            let text = entry.text();
+            h_flex()
+                .id(SharedString::from(format!("home-fleet-{key}")))
+                .aria_label(text.clone())
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(text))
+                .child(fleet_button(
+                    format!("home-fleet-restart-{key}"),
+                    format!("Restart on {count} Clusters…"),
+                    &entry.restart,
+                    focus,
+                ))
+                .when_some(entry.scale.as_ref(), |el, scale| {
+                    el.child(fleet_button(
+                        format!("home-fleet-scale-{key}"),
+                        format!("Scale on {count} Clusters…"),
+                        scale,
+                        focus,
+                    ))
+                })
+                .test_support()
+        }))
+        .test_support()
+}
+
 /// The focus scope and scroll position of the home screen.
 pub(super) struct HomeScroll<'a> {
     pub scope: &'a FocusHandle,
@@ -868,6 +942,9 @@ pub(super) fn render(
     }
     let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
     content = content.child(problems);
+    if !view.fleet.is_empty() {
+        content = content.child(render_fleet(&view.fleet, focus, theme));
+    }
     if !view.unwatched.is_empty() {
         content = content.child(
             v_flex()

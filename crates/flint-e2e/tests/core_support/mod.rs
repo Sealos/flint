@@ -89,8 +89,9 @@ impl Core {
         core
     }
 
-    /// Activates `context` and waits for its discovery.
-    async fn activate(&self, context: &str) {
+    /// Activates `context` and waits for its discovery. The cluster active before keeps its
+    /// client and discovery (ADR-0008).
+    pub async fn activate(&self, context: &str) {
         let events = self.handle.events();
         self.handle.send(Command::Activate(context.to_owned()));
         tokio::time::timeout(WAIT, async {

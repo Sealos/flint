@@ -351,7 +351,13 @@ actions!(
         ProtectNode,
         /// Remove the selected Karpenter node's protection from disruption, after a review and a
         /// confirmation.
-        UnprotectNode
+        UnprotectNode,
+        /// Stop the selected CronJob from starting Jobs on its schedule, after a review and a
+        /// confirmation.
+        SuspendCronJob,
+        /// Let the selected suspended CronJob start Jobs on its schedule again, after a review
+        /// and a confirmation.
+        ResumeCronJob
     ]
 );
 actions!(
@@ -735,6 +741,28 @@ pub struct OpenCrossClusterProblem {
     pub object: OpenObject,
     #[serde(skip)]
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
+}
+
+/// Restart or scale a workload on the clusters Home's problem list shows it on (UP-103), through
+/// the same review, plan, confirmation and run as a fleet action from a cluster set. Refused
+/// unless Home shows the workload's problem on exactly these clusters, each still on the
+/// connection Home showed it on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FleetFromHomeProblem {
+    /// `restart` or `scale`.
+    pub action: String,
+    /// `deployments`, `statefulsets` or `daemonsets`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    /// The clusters Home shows its problem on, in the order to run.
+    pub clusters: Vec<String>,
+    /// Each cluster as Home drew it, for a click: its card's feed and its connection then. A
+    /// dispatch without it is held to what Home shows when it arrives.
+    #[serde(skip)]
+    pub(in crate::ui) drawn: Vec<super::fleet_view::home::DrawnTarget>,
 }
 
 /// Open or close a navigation section or its more row.
@@ -2533,6 +2561,25 @@ const COMPARE_OBJECT: &[Arg] = &[
     arg("name", "the object's name", ArgKind::Text),
 ];
 const SET_NAME: &[Arg] = &[arg("name", "the cluster set's name", ArgKind::Text)];
+const HOME_FLEET: &[Arg] = &[
+    arg(
+        "action",
+        "restart or scale",
+        ArgKind::Choice(&["restart", "scale"]),
+    ),
+    arg(
+        "kind",
+        "the workload's kind",
+        ArgKind::Choice(&["deployments", "statefulsets", "daemonsets"]),
+    ),
+    arg("namespace", "the workload's namespace", ArgKind::Text),
+    arg("name", "the workload's name", ArgKind::Text),
+    arg(
+        "clusters",
+        "the clusters Home shows its problem on",
+        ArgKind::List,
+    ),
+];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
@@ -3548,6 +3595,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<FleetFromHomeProblem>(
+            "Start Fleet Action From Home Problem…",
+            "Restart or scale a workload on the clusters Home's problem list shows it on, after \
+             a per-cluster plan and one confirmation.",
+            HOME_FLEET,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
         Spec::unit::<GoBack>("Go Back", "Go back to the kind and object shown before.")
             .of(C::View, S::Workspace)
             .keys(&["secondary-["], Some(WORKSPACE)),
@@ -4075,6 +4130,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<UnprotectNode>(
             "Allow Disruption of Selected Node",
             "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<SuspendCronJob>(
+            "Suspend Selected CronJob",
+            "Stop the selected CronJob from starting Jobs on its schedule, after a confirmation. \
+             Jobs already running keep running.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ResumeCronJob>(
+            "Resume Selected CronJob",
+            "Let the selected suspended CronJob start Jobs on its schedule again, after a \
+             confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use flint_core::access::{Access, AccessCheck};
 use flint_core::action_kinds;
+use flint_core::cronjob_suspend;
 use flint_core::{KindId, SlotBinding};
 use gpui_kit::*;
 
@@ -58,7 +59,7 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
         gated.push(Gated::PortForward);
     }
     gated.extend(
-        resource_actions::offered_for(kind, scalable, true, None, None)
+        resource_actions::offered_for(kind, scalable, true, None, None, None)
             .into_iter()
             .map(Gated::Write),
     );
@@ -71,6 +72,14 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
         gated.extend([
             Gated::Write(ResourceAction::Protect),
             Gated::Write(ResourceAction::Unprotect),
+        ]);
+    }
+    // Likewise a CronJob's Suspend and Resume Schedule: which one it offers follows its loaded
+    // `spec.suspend` (`resource_actions::offered`).
+    if cronjob_suspend::is_cron_jobs(kind) {
+        gated.extend([
+            Gated::Write(ResourceAction::SuspendCronJob),
+            Gated::Write(ResourceAction::ResumeCronJob),
         ]);
     }
     gated
@@ -206,7 +215,8 @@ impl ObjectAccess {
                     ..on("", "pods", None, None, "list")
                 },
             ],
-            // An autoscaler's pause and a node's protection are merge patches of annotations.
+            // An autoscaler's pause and a node's protection are merge patches of annotations, a
+            // CronJob's suspension one of its `spec.suspend`.
             Gated::Write(
                 ResourceAction::RolloutRestart
                 | ResourceAction::Cordon
@@ -215,7 +225,9 @@ impl ObjectAccess {
                 | ResourceAction::HoldReplicas
                 | ResourceAction::Resume
                 | ResourceAction::Protect
-                | ResourceAction::Unprotect,
+                | ResourceAction::Unprotect
+                | ResourceAction::SuspendCronJob
+                | ResourceAction::ResumeCronJob,
             ) => vec![object("patch")],
         }
     }
@@ -489,7 +501,7 @@ mod tests {
         let gated = gated_for(&nodes, Subject::of(&nodes), false);
         assert!(protect.iter().all(|what| gated.contains(what)), "{gated:?}");
         for cordoned in [None, Some(false), Some(true)] {
-            let offered = offered_for(&nodes, false, true, cordoned, None);
+            let offered = offered_for(&nodes, false, true, cordoned, None, None);
             assert!(
                 !offered.contains(&ResourceAction::Protect)
                     && !offered.contains(&ResourceAction::Unprotect),
@@ -507,6 +519,35 @@ mod tests {
             let asked = wanted(&access, what);
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].verb.as_str(), "patch");
+        }
+    }
+
+    // covers UP-160: every CronJob's pane checks the access of Suspend and Resume Schedule (a
+    // patch of the CronJob), and no other kind checks them.
+    #[test]
+    fn a_cron_jobs_suspension_is_checked_as_a_patch_of_it() {
+        let suspension = [
+            Gated::Write(ResourceAction::SuspendCronJob),
+            Gated::Write(ResourceAction::ResumeCronJob),
+        ];
+        let cron_jobs = KindId::new("batch", "cronjobs");
+        let gated = gated_for(&cron_jobs, Subject::of(&cron_jobs), false);
+        assert!(
+            suspension.iter().all(|what| gated.contains(what)),
+            "{gated:?}"
+        );
+        let jobs = KindId::new("batch", "jobs");
+        let gated = gated_for(&jobs, Subject::of(&jobs), false);
+        assert!(
+            !suspension.iter().any(|what| gated.contains(what)),
+            "{gated:?}"
+        );
+        let access = object("batch", "cronjobs", Some("demo"), "nightly");
+        for what in suspension {
+            let asked = wanted(&access, what);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].verb.as_str(), "patch");
+            assert_eq!(asked[0].resource.as_str(), "cronjobs");
         }
     }
 

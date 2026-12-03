@@ -65,8 +65,8 @@ use super::super::registry::{
     WatchOpenViewsOnly,
 };
 use super::super::registry::{
-    ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, RestartAcrossSet,
-    ScaleAcrossSet, ShowFleetRun, StopFleetRun,
+    ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
+    RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
     BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
@@ -82,7 +82,8 @@ use super::super::registry::{
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
-    ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
+    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, SuspendCronJob, UncordonNode,
+    UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -146,6 +147,9 @@ impl Workspace {
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
+        .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
+            fleet_view::home::request(this, action, window, cx)
+        })
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
         .bind::<BackToList>(Self::back_to_list)
@@ -274,6 +278,12 @@ impl Workspace {
         })
         .bind::<UnprotectNode>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Unprotect, window, cx)
+        })
+        .bind::<SuspendCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::SuspendCronJob, window, cx)
+        })
+        .bind::<ResumeCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::ResumeCronJob, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -450,6 +460,13 @@ impl Workspace {
             .add::<OpenCrossClusterProblem>(
                 |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),
                 |ws, action, cx| ws.check_cross_cluster_problem(action, cx).map(drop),
+            )
+            .add::<FleetFromHomeProblem>(
+                |ws, cx| ws.home_shown(cx),
+                |ws, action, cx| {
+                    fleet_view::home::can_start(ws, action, cx)
+                        .map_err(ActionError::rejected::<FleetFromHomeProblem>)
+                },
             )
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
@@ -642,6 +659,12 @@ impl Workspace {
             })
             .when::<UnprotectNode>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Unprotect, cx).is_ok()
+            })
+            .when::<SuspendCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::SuspendCronJob, cx).is_ok()
+            })
+            .when::<ResumeCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::ResumeCronJob, cx).is_ok()
             })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
@@ -1287,7 +1310,11 @@ impl Workspace {
     }
 
     /// [`Self::sessions_blocked`] as the cluster's own connection says.
-    fn cluster_sessions_blocked(&self, cluster: &str, cx: &App) -> Option<String> {
+    pub(in crate::ui) fn cluster_sessions_blocked(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Option<String> {
         let summary = self.cluster_summary(cluster, cx);
         // Only the words depend on the cause: whether this blocks is decided around it.
         let waiting = || {

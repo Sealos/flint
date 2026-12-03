@@ -125,8 +125,10 @@ pub struct FleetPlan {
     action: FleetAction,
     object: FleetObject,
     members: Vec<AdmittedMember>,
-    /// The uid of the object as shown on a member, which binds that member's review to it.
-    shown: Option<(ClusterId, String)>,
+    /// The uid of the object as shown on members, each binding that member's review to it.
+    shown: Vec<(ClusterId, String)>,
+    /// The connection a member was drawn on, which its review must still be on.
+    drawn: Vec<(ClusterId, ConnectionIdentity)>,
     rollout_timeout: Duration,
 }
 
@@ -157,7 +159,8 @@ impl FleetPlan {
             action,
             object,
             members,
-            shown: None,
+            shown: Vec::new(),
+            drawn: Vec::new(),
             rollout_timeout: ROLLOUT_TIMEOUT,
         })
     }
@@ -171,7 +174,8 @@ impl FleetPlan {
 
     /// Binds `cluster`'s review to the object shown there, by its uid: another object of that
     /// name there by then is refused, and an apply does not create it again. The other members
-    /// are matched by kind, namespace and name.
+    /// are matched by kind, namespace and name unless bound too. A later uid for the same
+    /// cluster replaces the earlier one.
     pub fn with_shown_uid(mut self, cluster: &str, uid: &str) -> Result<Self, FleetPlanError> {
         if uid.is_empty() {
             return Err(FleetPlanError::InvalidObject);
@@ -179,7 +183,26 @@ impl FleetPlan {
         if !self.members.iter().any(|m| m.context() == cluster) {
             return Err(FleetPlanError::NotAMember(cluster.to_owned()));
         }
-        self.shown = Some((cluster.to_owned(), uid.to_owned()));
+        self.shown.retain(|(c, _)| c != cluster);
+        self.shown.push((cluster.to_owned(), uid.to_owned()));
+        Ok(self)
+    }
+
+    /// Binds `cluster`'s review to the connection it was drawn on
+    /// ([`ClusterSummary::connection_identity`](crate::ClusterSummary::connection_identity)):
+    /// unless the core has it on exactly that connection when the preview starts, the cluster
+    /// is refused as [`WriteError::ConnectionChanged`] and not reviewed. A later connection for
+    /// the same cluster replaces the earlier one.
+    pub fn with_drawn_connection(
+        mut self,
+        cluster: &str,
+        connection: ConnectionIdentity,
+    ) -> Result<Self, FleetPlanError> {
+        if !self.members.iter().any(|m| m.context() == cluster) {
+            return Err(FleetPlanError::NotAMember(cluster.to_owned()));
+        }
+        self.drawn.retain(|(c, _)| c != cluster);
+        self.drawn.push((cluster.to_owned(), connection));
         Ok(self)
     }
 
@@ -449,22 +472,31 @@ impl CoreHandle {
                 object,
                 members,
                 shown,
+                drawn,
                 rollout_timeout,
             } = plan;
             // Taken before any review: a connection that changes during one is not the one
             // reviewed.
             let connections = core.connection_identities().await;
             let (core, action_ref, object_ref, shown_ref) = (&core, &action, &object, &shown);
-            let connections = &connections;
+            let (connections, drawn) = (&connections, &drawn);
             // Each member's review asks its own gate on a handle bound to it: none shares a
             // client or a check with another.
             let entries = in_order(members, PREVIEW_CONCURRENCY, |member| async move {
                 let uid = shown_ref
-                    .as_ref()
-                    .filter(|(cluster, _)| cluster == member.context())
+                    .iter()
+                    .find(|(cluster, _)| cluster == member.context())
                     .map(|(_, uid)| uid.clone());
                 let connection = connections.get(member.context()).cloned();
-                let review = review_member(core, &member, action_ref, object_ref, uid).await;
+                // A member drawn on another connection than the core's now is not reviewed.
+                let moved = drawn
+                    .iter()
+                    .find(|(cluster, _)| cluster == member.context())
+                    .is_some_and(|(_, drawn)| connection.as_ref() != Some(drawn));
+                let review = match moved {
+                    true => Err(WriteError::ConnectionChanged),
+                    false => review_member(core, &member, action_ref, object_ref, uid).await,
+                };
                 FleetPreviewEntry {
                     member,
                     review,

@@ -18,8 +18,8 @@
 //!
 //! To add an action: a [`WriteProposal`] variant, a [`WriteAction`] variant, and an arm in
 //! `prepare` and in `execute`. Each request goes through `RequestGate::client`. The resource
-//! actions (delete, scale, restart, cordon, drain, an autoscaler's pause) are in
-//! `write_actions`.
+//! actions (delete, scale, restart, cordon, drain, an autoscaler's pause, a CronJob's
+//! suspension) are in `write_actions`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -33,6 +33,7 @@ use crate::api_error::ApiError;
 use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::blast_radius::{self, BlastRadius};
 use crate::credential::CredentialBinding;
+use crate::cronjob_suspend::SuspendChange;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
 use crate::handle::{ReadPin, SlotBinding};
@@ -124,6 +125,8 @@ pub enum WriteProposal {
     RefreshExternalSecret {
         store: Option<crate::external_secrets::StoreKey>,
     },
+    /// Suspend a CronJob, or resume it ([`crate::cronjob_suspend`]).
+    Suspend(SuspendChange),
 }
 
 /// A reviewed change, ready to run.
@@ -234,6 +237,15 @@ pub enum ResourceChange {
         /// The store it was reviewed as reading from, for a store's refresh: one it no longer
         /// reads from by the run is a conflict.
         store: Option<crate::external_secrets::StoreKey>,
+    },
+    /// Set a CronJob's `spec.suspend`, from the raw value the review read: another one by then,
+    /// or another `startingDeadlineSeconds`, is a conflict. What the confirmation says, read from the same object: its
+    /// `startingDeadlineSeconds`, which says whether a run missed while suspended starts once
+    /// resumed, and how many Jobs it reported running, which a suspension leaves running.
+    Suspend {
+        change: SuspendChange,
+        starting_deadline: Option<i64>,
+        active_jobs: usize,
     },
 }
 
@@ -1039,13 +1051,15 @@ async fn prepare(
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
-            // The server checks a pause, a node's protection or a refresh before it is offered:
-            // RBAC or a webhook refusing it shows at review, and nothing is stored.
+            // The server checks a pause, a node's protection, a refresh or a CronJob's suspension
+            // before it is offered: RBAC or a webhook refusing it shows at review, and nothing is
+            // stored.
             if matches!(
                 change,
                 ResourceChange::Autoscaler { .. }
                     | ResourceChange::Disruption { .. }
                     | ResourceChange::RefreshExternalSecret { .. }
+                    | ResourceChange::Suspend { .. }
             ) {
                 write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
             }

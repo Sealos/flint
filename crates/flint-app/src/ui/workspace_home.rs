@@ -105,6 +105,9 @@ pub(in crate::ui) struct HomePage {
     _activate_problem: Vec<Task<()>>,
     /// Ends the wait for a fuller discovery.
     _partial_wait: Option<Task<()>>,
+    /// The cards were given by a test, and are not read again.
+    #[cfg(test)]
+    frozen: bool,
 }
 
 /// A cluster the person picked, asked for again (pinned to what they picked) once the
@@ -350,6 +353,10 @@ impl Workspace {
 
     /// Reads the cards again off the UI thread, one read at a time, while the home screen shows.
     pub(super) fn refresh_home(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.home.frozen {
+            return;
+        }
         if !self.home_shown(cx) {
             self.home.current = false;
             return;
@@ -392,6 +399,10 @@ impl Workspace {
                 let _ =
                     this.update(cx, |ws, cx| {
                         ws.home.reading = false;
+                        #[cfg(test)]
+                        if ws.home.frozen {
+                            return;
+                        }
                         // Read from a feed that has since been replaced or stopped: read again.
                         let stale = cards.iter().any(|card| {
                             !ws.feed_still_runs(card.cluster(), card.card.feed.as_ref(), cx)
@@ -509,9 +520,11 @@ impl Workspace {
             )
             .expandable(self.home.problems_expanded)
         };
+        let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         HomeView {
             worst_first: !self.home.sidebar_order,
             watched,
+            fleet,
             problems,
             error: self.home.sign_in_error.clone(),
             unwatched: plan
@@ -533,6 +546,11 @@ impl Workspace {
                 })
                 .collect(),
         }
+    }
+
+    /// The problem list Home shows now.
+    pub(in crate::ui) fn home_problems(&self, cx: &App) -> CrossClusterProblems {
+        self.home_view(cx).problems
     }
 
     /// A row can only open while the dashboard still shows data from its cluster and server.
@@ -727,6 +745,42 @@ impl Workspace {
             });
         });
         self.home._activate_problem.push(task);
+    }
+
+    /// Shows `cards` on Home as if its feeds had read them, and reads none again, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn show_home_cards_for_test(
+        &mut self,
+        cards: Vec<HomeCard>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home.frozen = true;
+        self.home.built_for = self.home_plan(cx).watched;
+        self.home.current = true;
+        self.home.problems = CrossClusterProblems::build(
+            cards.iter().map(|card| (card.cluster(), Some(&card.card))),
+            Timestamp::now(),
+        )
+        .expandable(self.home.problems_expanded)
+        .with_focus(&self.home.problems, cx);
+        self.home.cards = cards;
+        cx.notify();
+    }
+
+    /// Home's fleet action on its first workload with a problem on several clusters, as a
+    /// click would perform it, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn home_fleet_for_test(
+        &self,
+        scale: bool,
+        cx: &App,
+    ) -> Result<registry::FleetFromHomeProblem, String> {
+        let fleet = self.home_view(cx).fleet;
+        let entry = fleet.first().ok_or("no fleet entry")?;
+        match scale {
+            false => entry.restart.clone(),
+            true => entry.scale.clone().ok_or("no scale")?,
+        }
     }
 
     /// Whether a problem click is waiting for its cluster.
