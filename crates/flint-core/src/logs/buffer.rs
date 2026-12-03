@@ -35,6 +35,14 @@ const ORDER_BYTES: usize = 2 * std::mem::size_of::<LineKey>();
 /// out at once, so only memory waits.
 const PURGE_EVERY: u64 = 256;
 
+/// Retention of the lines in a buffer or snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogRetention {
+    pub evicted: u64,
+    /// Earliest timestamp among the retained lines that have one.
+    pub oldest_time: Option<jiff::Timestamp>,
+}
+
 /// The lines of a session, oldest first, bounded by a line limit and a byte budget.
 #[derive(Debug)]
 pub struct LogBuffer {
@@ -66,11 +74,38 @@ pub struct LogBuffer {
     purged_to: LineId,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Block {
     start: LineId,
     bytes: usize,
     lines: Arc<[LogLine]>,
+    oldest_time: Option<jiff::Timestamp>,
+}
+
+fn oldest_time(lines: &[LogLine]) -> Option<jiff::Timestamp> {
+    lines.iter().filter_map(|line| line.timestamp).min()
+}
+
+// Whole sealed blocks have cached minima. Only the open tail and a partially retained
+// first block need a scan, each bounded by CHUNK_LINES.
+fn retention<'a>(
+    blocks: impl Iterator<Item = &'a Block>,
+    tail: &[LogLine],
+    tail_start: LineId,
+    first: LineId,
+) -> LogRetention {
+    let sealed = blocks.filter_map(|block| {
+        if first <= block.start {
+            block.oldest_time
+        } else {
+            oldest_time(&block.lines[(first - block.start) as usize..])
+        }
+    });
+    let tail = &tail[first.saturating_sub(tail_start) as usize..];
+    LogRetention {
+        evicted: first,
+        oldest_time: sealed.chain(oldest_time(tail)).min(),
+    }
 }
 
 impl LogBuffer {
@@ -197,6 +232,7 @@ impl LogBuffer {
         self.chunks.push_back(Block {
             start,
             bytes: std::mem::take(&mut self.tail_bytes),
+            oldest_time: oldest_time(&lines),
             lines,
         });
     }
@@ -269,14 +305,18 @@ impl LogBuffer {
         self.bytes
     }
 
+    pub fn retention(&self) -> LogRetention {
+        retention(self.chunks.iter(), &self.tail, self.tail_start, self.first)
+    }
+
     /// An immutable view of the buffer as it is now.
     pub fn view(&self) -> LogLines {
         LogLines {
-            starts: self.chunks.iter().map(|b| b.start).collect(),
-            chunks: self.chunks.iter().map(|b| b.lines.clone()).collect(),
+            chunks: self.chunks.iter().cloned().collect(),
             tail: Arc::from(self.tail.as_slice()),
             tail_start: self.tail_start,
             first: self.first,
+            retention: self.retention(),
             end: self.next,
             order: LogOrder::Arrival,
             indexed: self.indexed == Some(true),
@@ -290,9 +330,8 @@ impl LogBuffer {
 /// [`LineId`]: `first_id()..end_id()` are present. Cheap to clone.
 #[derive(Debug, Clone, Default)]
 pub struct LogLines {
-    /// The id of the first line of each block in `chunks`.
-    starts: Arc<[LineId]>,
-    chunks: Arc<[Arc<[LogLine]>]>,
+    pub retention: LogRetention,
+    chunks: Arc<[Block]>,
     tail: Arc<[LogLine]>,
     tail_start: LineId,
     first: LineId,
@@ -337,8 +376,12 @@ impl LogLines {
         if id >= self.tail_start {
             return self.tail.get((id - self.tail_start) as usize);
         }
-        let block = self.starts.partition_point(|s| *s <= id).checked_sub(1)?;
-        self.chunks[block].get((id - self.starts[block]) as usize)
+        let index = self
+            .chunks
+            .partition_point(|block| block.start <= id)
+            .checked_sub(1)?;
+        let block = &self.chunks[index];
+        block.lines.get((id - block.start) as usize)
     }
 
     /// These lines in `order`. Everything that goes by position ([`LogLines::at`],
@@ -448,25 +491,15 @@ impl LogLines {
     /// A paused session trims its frozen view to the live buffer's oldest line this way, so the
     /// pause never keeps evicted blocks alive.
     pub fn trimmed(&self, first: LineId) -> LogLines {
+        let first = first.min(self.end);
         if first <= self.first {
             return self.clone();
         }
-        let first = first.min(self.end);
         // Keep the block holding `first` and everything after it.
         let keep_from = self
-            .starts
-            .partition_point(|s| *s <= first)
-            .saturating_sub(1);
-        let keep_from = if self
-            .starts
-            .get(keep_from)
-            .zip(self.chunks.get(keep_from))
-            .is_some_and(|(s, c)| s + c.len() as u64 <= first)
-        {
-            keep_from + 1
-        } else {
-            keep_from
-        };
+            .chunks
+            .partition_point(|block| block.start + block.lines.len() as u64 <= first);
+        let chunks = &self.chunks[keep_from..];
         // A tail none of whose lines remain is let go too: a paused view must not keep a block
         // the buffer has dropped (it keeps `end`, for the held-back count).
         let tail = if first >= self.tail_start + self.tail.len() as u64 {
@@ -475,11 +508,11 @@ impl LogLines {
             self.tail.clone()
         };
         LogLines {
-            starts: self.starts[keep_from..].into(),
-            chunks: self.chunks[keep_from..].into(),
+            chunks: chunks.into(),
             tail,
             tail_start: self.tail_start,
             first,
+            retention: retention(chunks.iter(), &self.tail, self.tail_start, first),
             end: self.end,
             order: self.order,
             indexed: self.indexed,
@@ -505,6 +538,55 @@ mod tests {
 
     fn texts(lines: &LogLines) -> Vec<String> {
         lines.iter().map(|(_, l)| l.text.to_string()).collect()
+    }
+
+    #[test]
+    fn retention_counts_line_evictions_and_shared_budget_trims() {
+        let mut buffer = LogBuffer::new(2);
+        for second in 0..4 {
+            buffer.push(LogLine::parse(
+                &format!("2024-05-01T12:00:0{second}Z line"),
+                false,
+            ));
+        }
+        let retained = buffer.view().retention;
+        assert_eq!(retained.evicted, 2);
+        assert_eq!(
+            retained.oldest_time,
+            Some("2024-05-01T12:00:02Z".parse().unwrap())
+        );
+        buffer.seal_tail();
+        assert!(buffer.trim_to(0));
+        assert_eq!(
+            buffer.retention(),
+            LogRetention {
+                evicted: 4,
+                oldest_time: None
+            }
+        );
+    }
+
+    #[test]
+    fn retention_finds_the_earliest_timestamp_across_blocks_and_the_tail() {
+        let mut buffer = LogBuffer::new(6);
+        let stamped = |second| LogLine::parse(&format!("2024-05-01T12:00:0{second}Z line"), false);
+        buffer.push(stamped(1));
+        buffer.push(line(1));
+        buffer.push(stamped(7));
+        buffer.seal_tail();
+        buffer.push(stamped(6));
+        buffer.push(stamped(3));
+        buffer.seal_tail();
+        buffer.push(stamped(5));
+        buffer.push(line(6)); // Evicts the minimum from part of the first block.
+
+        let view = buffer.view();
+        assert_eq!(view.retention.oldest_time, stamped(3).timestamp);
+        assert_eq!(view.trimmed(4).retention.oldest_time, stamped(3).timestamp);
+        assert_eq!(view.trimmed(5).retention.oldest_time, stamped(5).timestamp);
+        assert_eq!(view.trimmed(6).retention.oldest_time, None);
+        buffer.push(stamped(2));
+        assert_eq!(buffer.retention().oldest_time, stamped(2).timestamp);
     }
 
     // covers UP-40, UP-42: a paused view whose open tail block was later sealed and dropped

@@ -122,6 +122,16 @@ impl LogView {
         self.filter.is_some()
     }
 
+    /// Includes new lines delivered between a scan finishing and the next frame.
+    pub(super) fn filter_pending(&self) -> bool {
+        self.filtering
+            || self.catching_up
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(|filter| filter.pending(&self.snapshot.lines) > 0)
+    }
+
     /// The rows the filter shows, while one is on and has scanned.
     pub(super) fn filter_rows(&self) -> Option<&std::collections::VecDeque<LineKey>> {
         self.filter.as_ref().map(LogFilter::rows)

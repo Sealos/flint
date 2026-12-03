@@ -108,15 +108,19 @@ fn path(name: &str) -> String {
     format!("/apis/external-secrets.io/v1/namespaces/shop/externalsecrets/{name}")
 }
 
-/// The requests since `from` about `ExternalSecret`s other than the core's own list and watch of
-/// all of them (its problems), which run whenever the context is connected: what a review reads
-/// and dry-runs, of any name in any namespace.
+/// The requests since `from` about `ExternalSecret`s other than the core's own lists and watches
+/// of all `ExternalSecret`s and `ClusterExternalSecret`s (its problems), which run whenever the
+/// context is connected and start again, in the background, after it is pointed elsewhere: what a
+/// review reads and dry-runs, of any name in any namespace.
 fn asked_about_one(server: &FakeApiServer, from: usize) -> Vec<String> {
-    const ALL: &str = "/apis/external-secrets.io/v1/externalsecrets";
+    const ALL: [&str; 2] = [
+        "/apis/external-secrets.io/v1/externalsecrets",
+        "/apis/external-secrets.io/v1/clusterexternalsecrets",
+    ];
     server.requests()[from..]
         .iter()
         .filter(|r| r.path.contains("externalsecrets"))
-        .filter(|r| !(r.path == ALL && matches!(r.verb, Verb::List | Verb::Watch)))
+        .filter(|r| !(ALL.contains(&r.path.as_str()) && matches!(r.verb, Verb::List | Verb::Watch)))
         .map(|r| format!("{} {}", r.method, r.path))
         .collect()
 }
