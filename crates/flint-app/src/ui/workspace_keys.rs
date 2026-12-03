@@ -13,7 +13,8 @@ use super::super::focus::release_unfocused_input;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
     ActionError, ActivateSelectedCluster, Bind, GoBack, GoForward, OpenObject, SelectCluster,
-    SelectNextCluster, SelectPreviousCluster, ToggleResourceSwitcher,
+    SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
+    ToggleSelectedClusterInChoice,
 };
 use super::super::switcher_model::{Index, Object};
 use super::Workspace;
@@ -210,6 +211,7 @@ impl Workspace {
         bind.bind::<SelectPreviousCluster>(|this, _, _, cx| this.move_sidebar_cursor(-1, cx))
             .bind::<SelectNextCluster>(|this, _, _, cx| this.move_sidebar_cursor(1, cx))
             .bind::<ActivateSelectedCluster>(Self::activate_sidebar_cursor)
+            .bind::<ToggleSelectedClusterInChoice>(Self::toggle_sidebar_cursor_in_choice)
     }
 
     /// Moves focus into the sidebar's cluster filter, from anywhere.
@@ -283,8 +285,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // While choosing, Enter must not connect to a cluster the user is only picking.
+        if self.sets.picking() {
+            return;
+        }
         if let Some(cluster) = self.sidebar_cursor(cx) {
             self.select_cluster(&SelectCluster { cluster }, window, cx);
+        }
+    }
+
+    /// Space in the sidebar while choosing clusters: the cluster under the cursor joins the choice,
+    /// or leaves it, as a click on it does.
+    fn toggle_sidebar_cursor_in_choice(
+        &mut self,
+        _: &ToggleSelectedClusterInChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sets.picking() {
+            return;
+        }
+        if let Some(cluster) = self.sidebar_cursor(cx) {
+            self.toggle_picked(&TogglePickedCluster { cluster }, window, cx);
         }
     }
 

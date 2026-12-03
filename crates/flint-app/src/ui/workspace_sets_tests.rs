@@ -1735,6 +1735,42 @@ async fn a_member_back_after_the_view_looked_joins(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn in_the_sidebar_space_chooses_a_cluster_and_enter_does_not_connect(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    let focus_rows = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| {
+            let rows = t.workspace.read(cx).sidebar_focus_for_test();
+            window.focus(&rows, cx);
+        })
+        .unwrap();
+    };
+    let picked = |cx: &mut TestAppContext| t.workspace.read_with(cx, |ws, _| ws.sets.picked.len());
+    let active = |cx: &mut TestAppContext| t.model.read_with(cx, |model, _| model.active.clone());
+    focus_rows(cx);
+    // Outside choosing, Space does nothing.
+    t.press(cx, "space");
+    assert_eq!(picked(cx), 0);
+
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    focus_rows(cx);
+    let before = active(cx);
+    t.press(cx, "space");
+    assert_eq!(picked(cx), 1);
+    t.press(cx, "down");
+    t.press(cx, "space");
+    assert_eq!(picked(cx), 2);
+    // Enter while choosing leaves the active cluster alone.
+    t.press(cx, "enter");
+    assert_eq!(active(cx), before);
+    t.press(cx, "space");
+    assert_eq!(picked(cx), 1);
+}
+
+#[gpui_kit::test]
 async fn sidebar_marks_and_counts_current_set_members(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (window, workspace, _) = open_sidebar_workspace(cx, dir.path()).await;

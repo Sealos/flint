@@ -583,7 +583,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_picked(
+    pub(super) fn toggle_picked(
         &mut self,
         action: &TogglePickedCluster,
         _: &mut Window,

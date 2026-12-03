@@ -35,6 +35,7 @@ click the list, and the letters work again.
 | `m` | Open the selected row's menu | Show Row Menu |
 | `Ctrl-D` | Delete the selected object: opens the delete confirmation | Delete Object |
 | `Left`, `Right` | With the list's rows focused, scroll the table sideways to reach columns past the pane's edge | |
+| `Space` | With the sidebar focused while choosing several clusters, add the selected cluster to the choice or take it out. Enter does not connect while choosing | Toggle Selected Cluster in Choice |
 | `Enter`, `Esc`, the arrows | As in Flint's own keys | |
 
 The keys are for a US keyboard layout.
