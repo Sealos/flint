@@ -468,7 +468,7 @@ impl WorkloadFeed {
         let stream = Stream::new(
             self.logs.clone(),
             target,
-            self.options.clone(),
+            self.options.clone().into(),
             self.tail,
             self.config.backoff,
             Some(member),
@@ -1574,7 +1574,7 @@ mod tests {
         let config = config(100, 32);
         let feed = crate::logs::session::feed(
             subject,
-            LogOptions::default(),
+            LogOptions::default().into(),
             &config,
             logs,
             pods.clone(),
@@ -1710,7 +1710,7 @@ mod tests {
         });
         let feed = crate::logs::session::feed(
             subject,
-            LogOptions::default(),
+            LogOptions::default().into(),
             &config,
             logs.clone(),
             pods.clone(),

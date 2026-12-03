@@ -3489,6 +3489,23 @@ async fn a_new_range_keeps_the_shown_tab_and_the_pause(cx: &mut TestAppContext) 
         assert!(v.is_paused(), "the pause stays");
         assert!(v.session.is_paused(), "and the new stream starts paused");
     });
+    let mut pending = Feed::new(100);
+    for held_back in [0, 2] {
+        feed(
+            cx,
+            &view,
+            pending.snapshot(LogState::Streaming, true, held_back),
+        );
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.range_notice().as_deref(),
+                Some("Tab paused. New lines are held until resumed. Earlier lines are kept.")
+            );
+        });
+    }
+    run(cx, window, "logs::TogglePause", serde_json::Value::Null);
+    feed(cx, &view, pending.push(3, 5).streaming());
+    view.read_with(cx, |v, _| assert!(v.range_notice().is_none()));
 }
 
 // covers #265: a filtered tab's new range shows only the lines its filter passes, from the very
@@ -3654,6 +3671,41 @@ async fn a_new_range_is_asked_of_the_api_server(cx: &mut TestAppContext) {
         q.since_seconds == Some(300) && q.container.as_deref() == Some("app")
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn changing_range_after_pod_replacement_keeps_the_original_lines(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{ContainerLog, FakePod};
+
+    let pod = LogSubject::Pod(LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: Some("app".into()),
+    });
+    let (server, _dir, window, view) = on_fake_api(cx, pod);
+    view.update(cx, |v, cx| v._pump = LogView::pump(&v.session, cx));
+    cx.wait_for(window, WAIT, |_, cx| {
+        !view.read(cx).snapshot.lines.is_empty()
+    })
+    .await;
+    server.replace_pod("demo", "talker", FakePod::new("demo", "talker", &["app"]));
+    server.append_log(&ContainerLog::new("demo", "talker"), "replacement\n");
+
+    for tail in [100, 50] {
+        view.update(cx, |v, cx| {
+            v.set_range(flint_core::LogRange::Tail(tail), cx)
+        });
+        cx.wait_for(window, WAIT, |_, cx| {
+            matches!(view.read(cx).snapshot.state, LogState::PodReplaced { .. })
+        })
+        .await;
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.snapshot.lines.len(), 1);
+            assert_eq!(&*v.snapshot.lines.get(0).unwrap().text, "hello");
+        });
+        draw(cx, window);
+        assert!(drawn_texts(cx, window).contains(&crate::ui::log_model::replaced_text("talker")));
+    }
 }
 
 /// A quick measure of what one frame of a log tab costs while lines stream in fast: each frame

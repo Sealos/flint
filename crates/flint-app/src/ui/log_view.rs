@@ -133,8 +133,6 @@ pub struct LogView {
     range: LogRange,
     /// The displayed lines still belong to the preceding session.
     retaining_range: bool,
-    /// The server the session is pinned to, kept to open it again.
-    server: Option<Option<String>>,
     core: CoreHandle,
     /// Dropping the view drops the session, which stops the stream.
     session: LogSession,
@@ -316,8 +314,16 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (session, pump) =
-            Self::open_session(&core, &request, LogRange::default(), server.clone(), cx);
+        let session = match server {
+            Some(server) => core.open_logs_at(
+                &request.cluster,
+                server.as_deref(),
+                request.subject.clone(),
+                request.options(),
+            ),
+            None => core.open_logs(&request.cluster, request.subject.clone(), request.options()),
+        };
+        let pump = Self::pump(&session, cx);
         let list = ListState::new(0, ListAlignment::Top, px(LINE_HEIGHT * 20.));
         list.set_follow_mode(FollowMode::Tail);
         // Redraw the toolbar's Jump button when scrolling starts or stops following.
@@ -357,7 +363,6 @@ impl LogView {
             request,
             range: LogRange::default(),
             retaining_range: false,
-            server,
             core,
             session,
             show_error_details: false,
@@ -419,26 +424,9 @@ impl LogView {
         }
     }
 
-    /// Opens the session `request` names, and the task that hands its snapshots to the view.
-    fn open_session(
-        core: &CoreHandle,
-        request: &LogRequest,
-        range: LogRange,
-        server: Option<Option<String>>,
-        cx: &mut Context<Self>,
-    ) -> (LogSession, Task<()>) {
-        let options = range.apply(request.options());
-        let session = match server {
-            Some(server) => core.open_logs_at(
-                &request.cluster,
-                server.as_deref(),
-                request.subject.clone(),
-                options,
-            ),
-            None => core.open_logs(&request.cluster, request.subject.clone(), options),
-        };
+    fn pump(session: &LogSession, cx: &mut Context<Self>) -> Task<()> {
         let mut updates = session.updates();
-        let pump = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             while updates.changed().await {
                 let snapshot = updates.latest();
                 if this
@@ -448,8 +436,7 @@ impl LogView {
                     break;
                 }
             }
-        });
-        (session, pump)
+        })
     }
 
     pub(super) fn request(&self) -> &LogRequest {
@@ -474,11 +461,9 @@ impl LogView {
         }
         self.range = range;
         let shown = self.session.is_shown();
-        let (session, pump) =
-            Self::open_session(&self.core, &self.request, range, self.server.clone(), cx);
-        self.session = session;
+        self.session = self.core.reopen_log_range(&self.session, range);
         self.session.set_shown(shown);
-        self._pump = pump;
+        self._pump = Self::pump(&self.session, cx);
         self.retaining_range = true;
         self.sync_pause();
         self.clear_note();
@@ -935,7 +920,7 @@ impl LogView {
     /// The server the session is pinned to, as it was opened: `None` for a test's tab that
     /// takes the server its context points at.
     pub(in crate::ui) fn pinned_server(&self) -> Option<Option<&str>> {
-        self.server.as_ref().map(Option::as_deref)
+        self.session.pinned_server()
     }
 
     /// Whether pod `pod` with uid `uid` is still among the pods this workload tab reads, as
@@ -2132,6 +2117,7 @@ impl LogView {
                 LogState::Ended { .. } if self.snapshot.held_back == 0 => {
                     "No lines found in this range"
                 }
+                _ if self.user_paused => "Tab paused. New lines are held until resumed",
                 LogState::Streaming if self.snapshot.held_back == 0 => "No lines in this range yet",
                 _ => "Waiting for lines in this range",
             };

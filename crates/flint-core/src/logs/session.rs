@@ -100,6 +100,34 @@ impl Default for LogOptions {
     }
 }
 
+/// The first identity lookup is shared by every range read in a single-pod tab.
+/// A stored `None` permits the initial logs-only read, but cannot authorize a second open.
+pub(crate) type PodPin = Arc<std::sync::OnceLock<Option<String>>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionRead {
+    pub options: LogOptions,
+    pub pod_pin: PodPin,
+}
+
+impl From<LogOptions> for SessionRead {
+    fn from(options: LogOptions) -> Self {
+        Self {
+            options,
+            pod_pin: PodPin::default(),
+        }
+    }
+}
+
+impl SessionRead {
+    pub fn with_range(&self, range: super::LogRange) -> Self {
+        Self {
+            options: range.apply(self.options.clone()),
+            pod_pin: self.pod_pin.clone(),
+        }
+    }
+}
+
 /// Why a container has no log to read yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerWait {
@@ -298,7 +326,7 @@ pub(crate) trait Feed: Send {
 /// Builds the feed for `subject`.
 pub(crate) fn feed(
     subject: LogSubject,
-    options: LogOptions,
+    read: SessionRead,
     config: &SessionConfig,
     logs: Arc<dyn LogSource>,
     pods: Arc<dyn PodSource>,
@@ -307,10 +335,10 @@ pub(crate) fn feed(
 ) -> Box<dyn Feed> {
     match subject {
         LogSubject::Pod(target) => {
-            Box::new(PodFeed::new(logs, target, options, config).rechecking(pods, route_changes))
+            Box::new(PodFeed::new(logs, target, read, config).rechecking(pods, route_changes))
         }
         LogSubject::Workload(target) => Box::new(
-            WorkloadFeed::new(logs, pods, target, options, *config)
+            WorkloadFeed::new(logs, pods, target, read.options, *config)
                 .rechecking_on(route_changes)
                 .retrying_on(retries),
         ),
@@ -332,12 +360,12 @@ impl PodFeed {
     pub fn new(
         source: Arc<dyn LogSource>,
         target: LogTarget,
-        options: LogOptions,
+        read: SessionRead,
         config: &SessionConfig,
     ) -> Self {
-        let tail = config.tail(options.tail_lines);
+        let tail = config.tail(read.options.tail_lines);
         PodFeed {
-            stream: Stream::new(source, target, options, tail, config.backoff, None),
+            stream: Stream::new(source, target, read, tail, config.backoff, None),
             check: None,
         }
     }
@@ -488,14 +516,7 @@ impl Output {
 
     fn publish(&mut self, tx: &watch::Sender<Arc<LogSnapshot>>) {
         self.version += 1;
-        let lines = match &self.frozen {
-            Some(frozen) => {
-                let mut lines = frozen.clone();
-                lines.retention = self.buffer.retention();
-                lines
-            }
-            None => self.buffer.view(),
-        };
+        let lines = self.frozen.clone().unwrap_or_else(|| self.buffer.view());
         self.published = lines.clone();
         let end = self.buffer.last_id().map_or(0, |id| id + 1);
         tx.send_replace(Arc::new(LogSnapshot {
@@ -739,7 +760,7 @@ mod tests {
         tx: watch::Sender<Arc<LogSnapshot>>,
         paused: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        let feed = PodFeed::new(fake, target(), options, &config);
+        let feed = PodFeed::new(fake, target(), options.into(), &config);
         tokio::spawn(run(Box::new(feed), config, tx, paused, None))
     }
 
@@ -812,7 +833,7 @@ mod tests {
                 budget: PER_SESSION,
                 ..config(1_000_000)
             };
-            let feed = PodFeed::new(fake, target(), LogOptions::default(), &config);
+            let feed = PodFeed::new(fake, target(), LogOptions::default().into(), &config);
             let budgeted = Budgeted::new(budget.clone(), id);
             tokio::spawn(run(Box::new(feed), config, tx, paused_rx, Some(budgeted)));
             feeds.push(lines);
@@ -909,7 +930,7 @@ mod tests {
             budget: 1 << 30,
             ..config(1_000_000)
         };
-        let feed = PodFeed::new(fake, target(), LogOptions::default(), &config);
+        let feed = PodFeed::new(fake, target(), LogOptions::default().into(), &config);
         let budgeted = Budgeted::new(budget.clone(), 1);
         let cutoff = budgeted.cutoff();
         tokio::spawn(run(Box::new(feed), config, tx, paused_rx, Some(budgeted)));
@@ -1192,6 +1213,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_previous_range_checks_the_original_uid_even_after_the_log_opens() {
+        let source = Arc::new(Fake::default());
+        source.scripts.lock().unwrap().extend([
+            Script::Lines(owned(["original"]), None),
+            Script::ReplaceOnOpen,
+        ]);
+        let original = SessionRead::from(LogOptions {
+            previous: true,
+            follow: false,
+            ..LogOptions::default()
+        });
+        let config = config(100);
+        let read_to_end = async |read| {
+            let mut feed = PodFeed::new(source.clone(), target(), read, &config);
+            let mut out = Output::new(&config);
+            while !out.has_ended() {
+                std::future::poll_fn(|cx| feed.poll(cx, &mut out)).await;
+            }
+            out
+        };
+        let first = read_to_end(original.clone()).await;
+        assert_eq!(
+            first.buffer.view().get(0).unwrap().text.as_ref(),
+            "original"
+        );
+        let next = read_to_end(original.with_range(crate::LogRange::Tail(2))).await;
+        assert_eq!(next.state, LogState::PodReplaced { pod: "p".into() });
+        assert!(next.buffer.is_empty());
+        let requests = source.requests.lock().unwrap();
+        assert_eq!(requests[1].tail_lines, Some(2));
+        assert_eq!(requests[1].uid.as_deref(), Some("0"));
+        assert!(requests[1].previous && requests[1].confirm_uid);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replacement_between_the_uid_check_and_log_open_never_delivers_a_line() {
         let mut run = start(
             vec![
@@ -1279,6 +1335,45 @@ mod tests {
         let paused = run.until(|s| s.paused).await;
         assert_eq!(texts(&paused), ["one", "two"]);
         assert_eq!(paused.held_back, 1);
+    }
+
+    #[test]
+    fn paused_retention_describes_only_the_published_lines() {
+        let mut out = Output::new(&config(3));
+        let (tx, rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
+        let stamped = |second| LogLine::parse(&format!("2024-05-01T12:00:0{second}Z line"), false);
+        out.append(stamped(3));
+        out.buffer.seal_tail();
+        out.append(stamped(6));
+        out.append(stamped(4));
+        out.publish(&tx);
+        out.set_paused(true);
+        out.append(stamped(1)); // Drops the first sealed block from both views.
+        out.append(stamped(0)); // The live line limit advances inside the open block.
+        out.publish(&tx);
+        let held = rx.borrow().clone();
+        assert_eq!(
+            (held.lines.first_id(), held.lines.len(), held.held_back),
+            (1, 2, 2)
+        );
+        assert_eq!(held.lines.retention.evicted, 1);
+        assert_eq!(held.lines.retention.oldest_time, stamped(4).timestamp);
+
+        out.buffer.seal_tail();
+        for _ in 0..3 {
+            out.append(stamped(2));
+        }
+        out.publish(&tx);
+        assert!(rx.borrow().lines.is_empty());
+        assert_eq!(rx.borrow().lines.retention.evicted, 3);
+        assert_eq!(rx.borrow().lines.retention.oldest_time, None);
+        out.set_paused(false);
+        out.publish(&tx);
+        assert_eq!(rx.borrow().lines.retention.evicted, 5);
+        assert_eq!(
+            rx.borrow().lines.retention.oldest_time,
+            stamped(2).timestamp
+        );
     }
 
     // covers UP-40

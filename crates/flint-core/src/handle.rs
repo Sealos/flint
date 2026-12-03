@@ -496,7 +496,7 @@ pub(crate) enum Request {
         /// How many times `cluster` had been disconnected when the tab asked.
         disconnects: u64,
         subject: LogSubject,
-        options: LogOptions,
+        read: crate::logs::SessionRead,
         snapshots: watch::Sender<Arc<LogSnapshot>>,
         paused: watch::Receiver<bool>,
         /// Registered when the session was opened, so whether it is shown counts from the
@@ -1693,7 +1693,7 @@ impl CoreHandle {
         subject: impl Into<LogSubject>,
         options: LogOptions,
     ) -> LogSession {
-        self.open_logs_with(cluster, None, subject.into(), options)
+        self.open_logs_with(cluster, None, subject.into(), options.into())
     }
 
     /// As [`CoreHandle::open_logs`], for the context's definition at `server`: the server the
@@ -1711,7 +1711,17 @@ impl CoreHandle {
             cluster,
             Some(server.map(str::to_owned)),
             subject.into(),
-            options,
+            options.into(),
+        )
+    }
+
+    /// Reopens the same log tab at a new range, retaining its server and pod identity.
+    pub fn reopen_log_range(&self, session: &LogSession, range: crate::LogRange) -> LogSession {
+        self.open_logs_with(
+            session.cluster(),
+            session.server.clone(),
+            session.subject.clone(),
+            session.read.with_range(range),
         )
     }
 
@@ -1720,7 +1730,7 @@ impl CoreHandle {
         cluster: &str,
         server: Option<Option<String>>,
         subject: LogSubject,
-        options: LogOptions,
+        read: crate::logs::SessionRead,
     ) -> LogSession {
         let (snapshots, mut rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
         rx.mark_changed();
@@ -1732,11 +1742,11 @@ impl CoreHandle {
         let _ = self.requests.push(Request::OpenLogs {
             id,
             cluster: cluster.to_owned(),
-            server,
+            server: server.clone(),
             member: self.bound.as_deref().cloned(),
             disconnects: self.disconnects.of(cluster),
             subject: subject.clone(),
-            options: options.clone(),
+            read: read.clone(),
             snapshots,
             paused: paused_rx,
             budget,
@@ -1747,7 +1757,8 @@ impl CoreHandle {
             id,
             cluster: cluster.to_owned(),
             subject,
-            options,
+            server,
+            read,
             rx,
             paused,
             requests: self.requests.clone(),
@@ -2497,7 +2508,8 @@ pub struct LogSession {
     id: u64,
     cluster: ClusterId,
     subject: LogSubject,
-    options: LogOptions,
+    server: Option<Option<String>>,
+    read: crate::logs::SessionRead,
     rx: watch::Receiver<Arc<LogSnapshot>>,
     paused: watch::Sender<bool>,
     requests: crate::core_queue::CoreQueue<Request>,
@@ -2524,8 +2536,13 @@ impl LogSession {
         }
     }
 
+    /// The server this tab requested, if it opened with an explicit server selection.
+    pub fn pinned_server(&self) -> Option<Option<&str>> {
+        self.server.as_ref().map(Option::as_deref)
+    }
+
     pub fn options(&self) -> &LogOptions {
-        &self.options
+        &self.read.options
     }
 
     /// Waits until a snapshot newer than the last one read with [`LogSession::latest`] is
@@ -2638,7 +2655,7 @@ impl std::fmt::Debug for LogSession {
         f.debug_struct("LogSession")
             .field("cluster", &self.cluster)
             .field("subject", &self.subject)
-            .field("options", &self.options)
+            .field("options", self.options())
             .finish_non_exhaustive()
     }
 }

@@ -247,7 +247,7 @@ pub(crate) enum AfterEnd {
 }
 
 pub(crate) trait LogSource: Send + Sync + 'static {
-    /// Identifies a single followed pod before reading. A logs-only role can read once.
+    /// Identifies a single pod before reading. A logs-only role can read once.
     fn pod_uid(&self, target: &LogTarget) -> BoxFuture<'static, Result<Option<String>, LogError>>;
 
     /// Opens a log stream.

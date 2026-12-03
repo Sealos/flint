@@ -20,6 +20,7 @@ use tokio::time::Sleep;
 use super::line::{LineSource, LogLine, MAX_LINE_BYTES, Severity};
 use super::session::{
     ContainerWait, FailedHop, LogOptions, LogSince, LogState, LogTarget, PREVIOUS_NOT_AVAILABLE,
+    PodPin, SessionRead,
 };
 use super::source::{
     AfterEnd, CRASH_LOOP, ErrorKind, LogError, LogRequest, LogSource, RawLine, RawLines,
@@ -206,13 +207,7 @@ fn fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Identity checks for a standalone pod. Workload streams get the uid from their pod watch.
-enum SinglePodPin {
-    ByName,
-    Lookup,
-    Known(String),
-    Unavailable,
-}
+const UNKNOWN_POD_UID: &str = "Cannot reconnect because the original pod UID could not be read.";
 
 enum Phase {
     Identify(BoxFuture<'static, Result<Option<String>, LogError>>),
@@ -250,7 +245,7 @@ pub(crate) struct Stream {
     start_wait: Retry,
     /// The pod set this stream belongs to (workload sessions).
     member: Option<Member>,
-    single_pin: SinglePodPin,
+    single_pin: Option<PodPin>,
     phase: Phase,
     state: LogState,
     /// The state changed in the current [`Stream::handle`].
@@ -303,21 +298,17 @@ impl Stream {
     pub fn new(
         source: Arc<dyn LogSource>,
         target: LogTarget,
-        options: LogOptions,
+        read: SessionRead,
         tail: i64,
         backoff: Backoff,
         member: Option<Member>,
     ) -> Self {
-        let single_pin = if member.is_none() && options.follow && !options.previous {
-            SinglePodPin::Lookup
-        } else {
-            SinglePodPin::ByName
-        };
+        let single_pin = member.is_none().then_some(read.pod_pin);
         let mut stream = Stream {
             single_pin,
             source,
             target,
-            options,
+            options: read.options,
             tail,
             retry: Retry::new(backoff),
             start_wait: Retry::new(backoff),
@@ -340,9 +331,12 @@ impl Stream {
             cluster_error: false,
             confirm_uid: false,
         };
-        stream.phase = match stream.single_pin {
-            SinglePodPin::Lookup => Phase::Identify(stream.source.pod_uid(&stream.target)),
-            _ => Phase::Connect(stream.source.open(&stream.first_request())),
+        stream.phase = match stream.single_pin.as_ref().map(|pin| pin.get()) {
+            Some(None) => Phase::Identify(stream.source.pod_uid(&stream.target)),
+            Some(Some(None)) => Phase::Connect(
+                futures::future::ready(Err(LogError::fatal(UNKNOWN_POD_UID))).boxed(),
+            ),
+            _ => stream.connect(&stream.first_request()),
         };
         stream
     }
@@ -374,11 +368,19 @@ impl Stream {
         self.phase = self.end_with(error);
     }
 
+    fn needs_uid(&self) -> bool {
+        self.single_pin
+            .as_ref()
+            .is_some_and(|pin| pin.get().is_none())
+    }
+
+    fn single_uid(&self) -> Option<&str> {
+        self.single_pin.as_ref()?.get()?.as_deref()
+    }
+
     fn uid(&self) -> Option<&str> {
-        match &self.single_pin {
-            SinglePodPin::Known(uid) => Some(uid),
-            _ => self.member.as_ref().map(|member| member.uid.as_str()),
-        }
+        self.single_uid()
+            .or_else(|| self.member.as_ref().map(|member| member.uid.as_str()))
     }
 
     /// The first request: as asked, with the tail as given.
@@ -386,7 +388,7 @@ impl Stream {
         LogRequest {
             target: self.target.clone(),
             uid: self.uid().map(str::to_owned),
-            confirm_uid: self.confirm_uid || matches!(self.single_pin, SinglePodPin::Known(_)),
+            confirm_uid: self.confirm_uid || self.single_uid().is_some(),
             follow: self.options.follow && !self.options.previous && !self.draining,
             tail_lines: Some(self.tail),
             since: self.options.since,
@@ -466,10 +468,15 @@ impl Stream {
         );
         let next = match step {
             Step::Identified(Ok(uid)) => {
-                // This lookup just verified the name. Every subsequent open checks the pin.
                 let request = self.first_request();
-                self.single_pin = uid.map_or(SinglePodPin::Unavailable, SinglePodPin::Known);
-                self.connect(&request)
+                let pin = self.single_pin.as_ref().expect("single-pod lookup");
+                if pin.set(uid).is_ok() {
+                    // This lookup verified the name. Still check after opening, before delivery.
+                    self.connect(&request)
+                } else {
+                    // An overlapping range read established the pin first.
+                    self.reopen()
+                }
             }
             // The kubelet could not read the log. For the previous instance that is the end.
             // For the current one it is an end of stream like any other, with the kubelet's
@@ -602,9 +609,7 @@ impl Stream {
             // Pods of a workload come and go; that is no error.
             Step::AfterEnd(Ok(AfterEnd::Gone)) if self.member.is_some() => self.end(None),
             Step::AfterEnd(Ok(AfterEnd::Gone)) => self.end_deleted(),
-            Step::Retry if matches!(self.single_pin, SinglePodPin::Lookup) => {
-                Phase::Identify(self.source.pod_uid(&self.target))
-            }
+            Step::Retry if self.needs_uid() => Phase::Identify(self.source.pod_uid(&self.target)),
             // An unscheduled pod's log answers with an empty stream: asking the status instead
             // keeps the tab from flashing "Streaming" at each poll.
             Step::Retry if unscheduled => self.check_pod(),
@@ -819,10 +824,10 @@ impl Stream {
     /// consuming any bytes, in case the pod changed between the lookup and the open.
     fn connect(&self, request: &LogRequest) -> Phase {
         let open = self.source.open(request);
-        let SinglePodPin::Known(uid) = &self.single_pin else {
+        let Some(uid) = self.single_uid() else {
             return Phase::Connect(open);
         };
-        let uid = uid.clone();
+        let uid = uid.to_owned();
         let target = self.target.clone();
         let source = self.source.clone();
         Phase::Connect(
@@ -842,10 +847,12 @@ impl Stream {
 
     /// Opens the log again, from where it was left.
     fn reopen(&mut self) -> Phase {
-        if matches!(self.single_pin, SinglePodPin::Unavailable) {
-            return self.end(Some(
-                "Cannot reconnect because the original pod UID could not be read.".into(),
-            ));
+        if self
+            .single_pin
+            .as_ref()
+            .is_some_and(|pin| pin.get() == Some(&None))
+        {
+            return self.end(Some(UNKNOWN_POD_UID.into()));
         }
         let request = self.resume_request();
         self.connect(&request)
@@ -972,7 +979,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),
@@ -1538,7 +1545,7 @@ mod tests {
                     pod: "p".into(),
                     container: Some("c".into()),
                 },
-                LogOptions::default(),
+                LogOptions::default().into(),
                 10,
                 Backoff {
                     first: Duration::from_secs(1),
@@ -1582,7 +1589,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),
@@ -1791,7 +1798,7 @@ mod tests {
                 pod: "p".into(),
                 container: Some("c".into()),
             },
-            LogOptions::default(),
+            LogOptions::default().into(),
             10,
             Backoff {
                 first: Duration::from_secs(1),

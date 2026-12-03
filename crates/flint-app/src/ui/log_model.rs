@@ -1596,29 +1596,40 @@ pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
 /// The file name suggested for an export, qualified by cluster and namespace.
 pub fn suggested_file_name(cluster: &str, subject: &LogSubject, previous: bool) -> String {
     let (name, container) = subject_name(subject);
-    let mut stem = format!(
-        "{cluster}_{}_{}",
-        subject.namespace(),
-        name.trim_start_matches("-l ")
-    );
-    if let Some(container) = container {
-        stem.push('_');
-        stem.push_str(container);
+    const MAX_BYTES: usize = 199;
+    let suffix = if previous { "_previous.log" } else { ".log" };
+    let mut parts: Vec<String> = [
+        Some(cluster),
+        Some(subject.namespace()),
+        Some(name.trim_start_matches("-l ")),
+        container,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|part| {
+        part.chars()
+            .take(MAX_BYTES)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    })
+    .collect();
+
+    // Give short parts their full length, then divide the remaining bytes among long parts.
+    let mut remaining = MAX_BYTES - suffix.len() - (parts.len() - 1);
+    let mut by_length: Vec<_> = parts.iter_mut().collect();
+    by_length.sort_by_key(|part| part.len());
+    let count = by_length.len();
+    for (index, part) in by_length.into_iter().enumerate() {
+        part.truncate(remaining / (count - index));
+        remaining -= part.len();
     }
-    if previous {
-        stem.push_str("_previous");
-    }
-    let stem: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{stem}.log")
+    parts.join("_") + suffix
 }
 
 /// How many lines [`save_text`] writes for `scope`, without building the text: cheap enough
@@ -2713,6 +2724,40 @@ mod tests {
             suggested_file_name("dev/us", &bare, false),
             "dev_us_demo_a_b_c.log"
         );
+    }
+
+    #[test]
+    fn long_export_names_keep_short_parts_and_the_suffix() {
+        let mut target = LogTarget {
+            namespace: "demo".into(),
+            pod: "web".into(),
+            container: Some("app".into()),
+        };
+        let cluster = "ø/".repeat(300);
+        for previous in [false, true] {
+            let name = suggested_file_name(&cluster, &LogSubject::Pod(target.clone()), previous);
+            let suffix = if previous {
+                "_demo_web_app_previous.log"
+            } else {
+                "_demo_web_app.log"
+            };
+            assert_eq!(name.len(), 199);
+            assert!(
+                name.strip_suffix(suffix)
+                    .unwrap()
+                    .bytes()
+                    .all(|b| b == b'_')
+            );
+        }
+        target.pod = "p".repeat(500);
+        let name = suggested_file_name(&"c".repeat(500), &LogSubject::Pod(target), true);
+        let (cluster, pod) = name
+            .strip_suffix("_app_previous.log")
+            .unwrap()
+            .split_once("_demo_")
+            .unwrap();
+        assert_eq!(name.len(), 199);
+        assert!(cluster.len().abs_diff(pod.len()) <= 1);
     }
 
     // covers UP-44 and #75: saved and copied text is exactly what is shown, not redacted.
