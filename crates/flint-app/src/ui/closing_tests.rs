@@ -455,6 +455,7 @@ fn the_dialog_names_the_forwards_that_stop() {
         live: LiveSessions { shells, logs: 0 },
         forwards,
         edits,
+        watching: 0,
     };
     assert_eq!(
         dialog(Ending::App, losses(1, 0, 0)).text,
@@ -473,6 +474,25 @@ fn the_dialog_names_the_forwards_that_stop() {
         dialog(Ending::App, losses(1, 0, 1)).text,
         "Quitting stops 1 running port forward. It also discards 1 unapplied YAML edit, which \
          cannot be undone."
+    );
+}
+
+// A quit names the clusters kept watching, whose watches and alerts stop, in the singular and
+// the plural, after what else ends.
+#[test]
+fn the_quit_dialog_says_watching_stops() {
+    let watching = |forwards, watching| Losses {
+        forwards,
+        watching,
+        ..Losses::default()
+    };
+    assert_eq!(
+        dialog(Ending::App, watching(0, 1)).text,
+        "Quitting stops watching 1 cluster in the background."
+    );
+    assert_eq!(
+        dialog(Ending::App, watching(1, 3)).text,
+        "Quitting stops 1 running port forward, and stops watching 3 clusters in the background."
     );
 }
 

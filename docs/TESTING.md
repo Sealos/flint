@@ -218,6 +218,10 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     automation`, and the state carries no more than that bounded tail.
   - `state` draws the window before it answers, so menus and dialogs (read from what is drawn) are current even
     while the window is in the background and gets no frames of its own.
+  - `state` always has `background` (`{windows, watching, notice, delivery}`: open windows, clusters kept watching,
+    the no-window notice once posted and what the OS answered for it). With no window open (Flint runs on while a
+    cluster is kept watching, UP-159) it has only `background` and `alerts`, and `quit_unless_dialog` quits at
+    once. Once a window opens again, commands act on it.
   - `wait_for {pointer, <test>, timeout_ms?}`: polls `state` every 50 ms, on the app's clock, until the value at a
     JSON Pointer passes one test, and returns that state. Tests: `equals`, `not_equals`, `at_least`, `at_most`
     (numbers, or an array's length), `exists`, `contains` (a substring, or an array element matching), and `any` (an

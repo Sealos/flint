@@ -1903,3 +1903,54 @@ async fn selecting_a_member_with_a_queued_background_sign_in_prompts() {
     drop(ahead);
     plugin.wait_started().await;
 }
+
+// A kept cluster whose first connection waits its turn behind slower ones has not been tried, so
+// nothing may count it unreachable yet. Its turn ends the wait, and a later retry does not bring
+// it back.
+#[tokio::test]
+async fn a_kept_connection_waits_its_first_turn_until_it_starts() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    // Slower clusters' connections ahead of it hold every permit.
+    let all = u32::try_from(CONCURRENT_CONNECTS).unwrap();
+    let ahead = Arc::clone(&manager.keep.connects)
+        .acquire_many_owned(all)
+        .await
+        .unwrap();
+    let definition = manager.keep_watching_views()["other"].definition;
+    manager
+        .set_keep_watching("other".to_owned(), definition)
+        .await;
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(view.status, KeepWatching::Watching);
+    assert!(view.waiting_turn, "queued behind the slower ones");
+
+    drop(ahead);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.keep.tried.contains("other") {
+            let internal = manager.internal_rx.as_mut().unwrap();
+            if let Ok(Some(message)) =
+                tokio::time::timeout(Duration::from_millis(50), internal.recv()).await
+            {
+                manager.handle_internal(message).await;
+            }
+        }
+    })
+    .await
+    .expect("its turn came");
+    sync(&mut manager);
+    assert!(!manager.keep_watching_views()["other"].waiting_turn);
+
+    // A new attempt queued again, as a retry is, has been tried before.
+    let _ahead = Arc::clone(&manager.keep.connects)
+        .acquire_many_owned(all)
+        .await
+        .unwrap();
+    manager.keep.feeds.remove("other");
+    manager.keep.retry_at.remove("other");
+    sync(&mut manager);
+    assert!(manager.keep.feeds["other"].connecting.is_some());
+    assert!(!manager.keep_watching_views()["other"].waiting_turn);
+}

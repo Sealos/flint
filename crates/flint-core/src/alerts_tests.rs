@@ -817,6 +817,101 @@ fn unavailable_before_any_read_tracks_nothing() {
 }
 
 #[test]
+fn an_expected_cluster_never_read_reports_unavailable_and_then_recovery() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    let early = engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    assert!(early.is_empty(), "{early:?}");
+    assert!(engine.tracks(CLUSTER));
+    let still = engine.observe_expected_unavailable(&name, at(1)).unwrap();
+    assert!(still.is_empty(), "{still:?}");
+    let down = engine.observe_expected_unavailable(&name, at(2)).unwrap();
+    let down: Vec<String> = down.iter().map(render).collect();
+    assert_eq!(down, ["unavailable open=0"]);
+    let again = engine.observe_expected_unavailable(&name, at(9)).unwrap();
+    assert!(again.is_empty(), "reported once: {again:?}");
+    // Its first read is the baseline: what is already wrong raises nothing.
+    let seen = [node("n1")];
+    let back = engine
+        .observe(&name, at(10), ClusterSnapshot::complete(&seen))
+        .unwrap();
+    let back: Vec<String> = back.iter().map(render).collect();
+    assert_eq!(back, ["available"]);
+    assert_eq!(engine.open(CLUSTER)[0].state, OpenAlertState::Open);
+}
+
+#[test]
+fn an_expected_cluster_that_connects_in_time_reports_nothing() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    let up = engine
+        .observe(&name, at(1), ClusterSnapshot::complete(&[]))
+        .unwrap();
+    assert!(up.is_empty(), "{up:?}");
+    // A later outage starts its own timer.
+    engine
+        .observe(&name, at(5), ClusterSnapshot::Unavailable)
+        .unwrap();
+    let early = engine
+        .observe(&name, at(6), ClusterSnapshot::Unavailable)
+        .unwrap();
+    assert!(early.is_empty(), "{early:?}");
+    let down = engine
+        .observe(&name, at(7), ClusterSnapshot::Unavailable)
+        .unwrap();
+    assert_eq!(
+        down.iter().map(render).collect::<Vec<_>>(),
+        ["unavailable open=0"]
+    );
+}
+
+#[test]
+fn an_expected_outage_ends_unreported_once_it_is_no_longer_expected() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    engine.observe_expected_unavailable(&name, at(1)).unwrap();
+    for minute in [2, 10] {
+        let events = engine.observe(&name, at(minute), ClusterSnapshot::Unavailable);
+        assert_eq!(events, Ok(vec![]));
+    }
+    assert!(!engine.tracks(CLUSTER));
+}
+
+#[test]
+fn a_reported_expected_outage_stays_until_its_recovery() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    let down = engine.observe_expected_unavailable(&name, at(2)).unwrap();
+    assert_eq!(down.len(), 1, "{down:?}");
+    // No longer expected, as when keep watching is turned off on a selected cluster.
+    let events = engine.observe(&name, at(3), ClusterSnapshot::Unavailable);
+    assert_eq!(events, Ok(vec![]));
+    assert!(engine.tracks(CLUSTER));
+    let back = engine
+        .observe(&name, at(4), ClusterSnapshot::complete(&[]))
+        .unwrap();
+    assert_eq!(back.iter().map(render).collect::<Vec<_>>(), ["available"]);
+}
+
+#[test]
+fn expected_clusters_respect_the_cluster_limit() {
+    let mut engine = AlertEngine::new(config());
+    for n in 0..MAX_CLUSTERS {
+        let name: Arc<str> = Arc::from(format!("c{n}"));
+        engine.observe_expected_unavailable(&name, at(0)).unwrap();
+    }
+    let one_more: Arc<str> = Arc::from("extra");
+    assert_eq!(
+        engine.observe_expected_unavailable(&one_more, at(0)),
+        Err(ClusterLimitReached)
+    );
+    assert!(!engine.tracks("extra"));
+}
+
+#[test]
 fn tracking_is_bounded_and_overflow_is_summarised_once() {
     let mut engine = AlertEngine::new(config());
     engine

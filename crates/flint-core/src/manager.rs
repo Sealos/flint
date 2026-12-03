@@ -399,6 +399,11 @@ enum Internal {
         attempt: u64,
         result: Result<Client, bool>,
     },
+    /// A kept cluster's background connection had its turn and started connecting.
+    KeepWatchStarted {
+        cluster: ClusterId,
+        attempt: u64,
+    },
     /// A kept cluster's credential failed or was refused.
     KeepWatchFailed {
         cluster: ClusterId,
@@ -1953,6 +1958,9 @@ impl ClusterManager {
                 attempt,
                 result,
             } => self.kept_connected(&cluster, attempt, result),
+            Internal::KeepWatchStarted { cluster, attempt } => {
+                self.kept_started(&cluster, attempt);
+            }
             Internal::KeepWatchFailed { cluster, attempt } => self.kept_failed(&cluster, attempt),
             // The loop's sync starts what is due.
             Internal::KeepWatchRetry => {}

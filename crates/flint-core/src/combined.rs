@@ -390,6 +390,10 @@ impl CombinedList {
                 let secret = is_secret_list(snapshot.kind.as_str());
                 let mut slots = vec![Slot::Absent; columns.len()];
                 for (i, key) in column_keys(&snapshot.columns).iter().enumerate() {
+                    // The namespace aggregates belong to the single-cluster list (see `union_columns`).
+                    if snapshot.columns[i].role.is_namespace_aggregate() {
+                        continue;
+                    }
                     slots[index[key]] = if is_masked_column(secret, &snapshot.columns, i) {
                         Slot::Masked
                     } else {

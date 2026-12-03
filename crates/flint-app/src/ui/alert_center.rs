@@ -24,9 +24,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ClusterSnapshot};
+use flint_core::alerts::{
+    AlertConfig, AlertEngine, AlertEvent, ClusterLimitReached, ClusterSnapshot,
+};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
+use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
 use gpui_kit::component::Sizable as _;
@@ -312,6 +315,14 @@ fn feed_reading<'a>(
     }
 }
 
+/// Whether a cluster with keep-watching toggle `kept` is being watched, so it should be readable
+/// ([`TrackerInput::watching`]). One that needs a sign-in or a confirmation is not: it says so
+/// itself, and nothing runs for it until the person acts, so it has no outage. Nor is one whose
+/// first connection still waits its turn behind others': its outage starts once it is tried.
+pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
+    kept.is_some_and(|view| view.status == KeepWatching::Watching && !view.waiting_turn)
+}
+
 /// The kinds of problem discovery cannot vouch for: all of them until it has run.
 pub fn out_of_scope_kinds(discovery: Option<&ClusterDiscovery>) -> Vec<ProblemKind> {
     let Some(discovery) = discovery else {
@@ -364,6 +375,9 @@ pub struct TrackerInput<'a> {
     /// What the notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub label: String,
     pub reading: Reading<'a>,
+    /// It is kept watching ([`kept_watching`]), so it should be readable whether or not it has
+    /// been read yet: while no feed of it can read it, its outage runs, from the launch on.
+    pub watching: bool,
 }
 
 /// What the OS last said about a notification.
@@ -442,6 +456,15 @@ impl AlertTracker {
         }
     }
 
+    /// A tracker whose engine runs on `config`, so a test need not wait the default outage.
+    #[cfg(test)]
+    pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
+        Self {
+            engine: AlertEngine::new(config),
+            ..Self::new(run)
+        }
+    }
+
     /// Forgets every cluster, so turning notifications on again starts from a new baseline
     /// rather than a backlog. What was still on its way is cancelled.
     pub fn reset(&mut self) {
@@ -517,15 +540,14 @@ impl AlertTracker {
                     self.mute(&input.cluster);
                     continue;
                 }
-                Reading::NotWatched => {
+                Reading::NotWatched if !input.watching => {
                     self.note_unwatched(&input.cluster, now);
                     continue;
                 }
-                Reading::Lost => {
+                Reading::Lost | Reading::NotWatched => {
                     self.unwatched_since.remove(&input.cluster);
                     self.checked.remove(&input.cluster);
-                    self.engine
-                        .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
+                    self.unavailable(input, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     self.unwatched_since.remove(&input.cluster);
@@ -547,19 +569,21 @@ impl AlertTracker {
                     } else {
                         self.checked.remove(&input.cluster);
                     }
-                    let pass = match snapshot.alert_snapshot() {
+                    match snapshot.alert_snapshot() {
                         ClusterSnapshot::Available {
                             problems,
                             unverified,
                             ..
-                        } => ClusterSnapshot::Available {
-                            problems,
-                            unchecked: &unchecked,
-                            unverified,
-                        },
-                        ClusterSnapshot::Unavailable => ClusterSnapshot::Unavailable,
-                    };
-                    self.engine.observe(&input.cluster, now, pass)
+                        } => {
+                            let pass = ClusterSnapshot::Available {
+                                problems,
+                                unchecked: &unchecked,
+                                unverified,
+                            };
+                            self.engine.observe(&input.cluster, now, pass)
+                        }
+                        ClusterSnapshot::Unavailable => self.unavailable(input, now),
+                    }
                 }
             };
             let events = match events {
@@ -574,6 +598,9 @@ impl AlertTracker {
             if self.engine.tracks(&input.cluster) {
                 self.origins
                     .insert(Arc::clone(&input.cluster), input.origin.clone());
+            } else {
+                // Its expected outage ended unreported, or it was never admitted.
+                self.origins.remove(&input.cluster);
             }
             for event in events {
                 sent.push(self.record(event, input));
@@ -593,11 +620,32 @@ impl AlertTracker {
         sent
     }
 
+    /// A pass that could not read `input`'s cluster. One kept watching starts its outage even if
+    /// it has never been read.
+    fn unavailable(
+        &mut self,
+        input: &TrackerInput<'_>,
+        now: Timestamp,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        if input.watching {
+            self.engine
+                .observe_expected_unavailable(&input.cluster, now)
+        } else {
+            self.engine
+                .observe(&input.cluster, now, ClusterSnapshot::Unavailable)
+        }
+    }
+
     /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
     /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`].
     fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
         self.checked.remove(cluster);
         if !self.origins.contains_key(cluster) {
+            return;
+        }
+        // An outage only expected has no history to keep: a later one starts its own timer.
+        if self.engine.expected_only(cluster) {
+            self.forget(cluster);
             return;
         }
         self.engine.mark_unknown(cluster);
@@ -913,6 +961,7 @@ impl AlertCenter {
                     } else {
                         Reading::Muted
                     },
+                    watching: kept_watching(model.keep_watching(id)),
                 }
             })
             .collect();
@@ -1279,8 +1328,11 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
         });
     });
     cx.on_system_notification_response(move |response, cx| {
-        cx.activate(true);
-        center.update(cx, |center, cx| center.open(&response.tag, cx));
+        // Flint may be running with no window while clusters are kept watching.
+        super::background::show_window(cx);
+        if response.tag != super::background::NOTICE_TAG {
+            center.update(cx, |center, cx| center.open(&response.tag, cx));
+        }
     });
 }
 

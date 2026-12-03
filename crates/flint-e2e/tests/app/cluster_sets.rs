@@ -500,6 +500,35 @@ fn up_83_a_set_error_never_quotes_the_settings_file() -> Result<()> {
     Ok(())
 }
 
+// covers UP-84: Namespaces open in a set, without the single-cluster aggregate columns.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_84_namespaces_open_in_a_set() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+
+    app.open_view("namespaces")?;
+    app.wait_for("/sets/open/list/kind", Equals("namespaces".into()))?;
+    let gvr = Gvr::core("namespaces");
+    let expected = two.a.rows(&gvr).len() + two.b.rows(&gvr).len();
+    let state = app.wait_for(ROWS, Test::at_least(expected as u32))?;
+    let columns = &state["sets"]["open"]["list"]["columns"];
+    ensure!(columns[0] == "Cluster", "{columns}");
+    ensure!(
+        columns
+            .as_array()
+            .is_some_and(|c| !c.iter().any(|n| n == "Problems" || n == "Pods")),
+        "{columns}"
+    );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
 // covers UP-84
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]

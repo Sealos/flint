@@ -652,6 +652,10 @@ pub(super) struct KeepWatch {
     consent_routes: HashMap<ClusterId, String>,
     grants: KeptGrants,
     retry_at: HashMap<ClusterId, Instant>,
+    /// Clusters whose kept connection has had its turn to connect at least once this run. One
+    /// still waiting for its first is not yet expected to be readable
+    /// ([`KeepWatchView::waiting_turn`]).
+    tried: HashSet<ClusterId>,
     next_attempt: u64,
     connects: Arc<Semaphore>,
     discovery_pace: Arc<DiscoveryPace>,
@@ -687,6 +691,7 @@ impl Default for KeepWatch {
             consent_routes: HashMap::new(),
             grants: KeptGrants::default(),
             retry_at: HashMap::new(),
+            tried: HashSet::new(),
             next_attempt: 1,
             connects: Arc::new(Semaphore::new(CONCURRENT_CONNECTS)),
             discovery_pace: Arc::default(),
@@ -1339,6 +1344,10 @@ impl ClusterManager {
                 },
                 None => None,
             };
+            let _ = internal.send(Internal::KeepWatchStarted {
+                cluster: name.clone(),
+                attempt,
+            });
             // Under the proxy setting this load chose its routes with.
             let result = crate::connection::proxy::pinned_to(
                 proxy_generation,
@@ -1471,6 +1480,29 @@ impl ClusterManager {
                 });
             }
         }
+    }
+
+    /// Attempt `attempt` of `id`'s kept connection had its turn and started connecting.
+    pub(super) fn kept_started(&mut self, id: &str, attempt: u64) {
+        if self
+            .keep
+            .feeds
+            .get(id)
+            .is_some_and(|kept| kept.attempt == attempt)
+        {
+            self.keep.tried.insert(id.to_owned());
+        }
+    }
+
+    /// Whether `id`'s kept connection is waiting for its first turn to connect this run, behind
+    /// others: nothing has tried to reach it yet.
+    fn waiting_turn(&self, id: &str) -> bool {
+        !self.keep.tried.contains(id)
+            && self
+                .keep
+                .feeds
+                .get(id)
+                .is_some_and(|kept| kept.connecting.is_some())
     }
 
     /// The credential of attempt `attempt` failed or was refused. A feed handed over to the
@@ -2460,6 +2492,7 @@ impl ClusterManager {
                     status,
                     may_need_browser: status == KeepWatching::SignInNeeded
                         && self.keep.out_of_time.contains(&id),
+                    waiting_turn: self.waiting_turn(&id),
                     sign_in,
                     command,
                     shown_sign_in,
