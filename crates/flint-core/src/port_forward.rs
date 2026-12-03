@@ -1287,6 +1287,11 @@ impl FakeForward {
         });
     }
 
+    /// Says it ended in `state`, as the core does when a switch or a failure ends it.
+    pub fn end(&self, state: ForwardState) {
+        self.0.out.send_modify(|s| s.state = state);
+    }
+
     /// Whether it was told to stop, or its handle is gone.
     pub fn is_stopped(&self) -> bool {
         *self.0.stop.borrow() || self.0.stop.has_changed().is_err()

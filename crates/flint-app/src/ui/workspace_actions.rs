@@ -37,6 +37,7 @@ use super::super::list::ResourceList;
 use super::super::log_view::{LogRequest, LogView};
 use super::super::nav::NavPanel;
 use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent};
+use super::super::port_forward_view;
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
@@ -79,8 +80,8 @@ use super::super::registry::{
     ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
 };
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
-    StopPortForward,
+    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
+    StopAllPortForwards, StopPortForward,
 };
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::terminal_view::TerminalView;
@@ -176,6 +177,7 @@ impl Workspace {
         .bind::<ShowPortForwards>(Self::show_port_forwards)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
+        .bind::<RestartPortForward>(Self::restart_port_forward)
         .bind::<StopAllPortForwards>(Self::stop_all_port_forwards)
         .bind::<OpenForwardedPort>(Self::open_forwarded_port)
         .bind::<UnlockCluster>(Self::unlock_cluster)
@@ -561,6 +563,14 @@ impl Workspace {
                     ws.has_forward(a.id, cx)
                         .then_some(())
                         .ok_or_else(ActionError::unavailable::<StopPortForward>)
+                },
+            )
+            .add::<RestartPortForward>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.can_restart_forward(a.id, cx)
+                        .then_some(())
+                        .ok_or_else(ActionError::unavailable::<RestartPortForward>)
                 },
             )
             .add::<OpenForwardedPort>(
@@ -1446,6 +1456,7 @@ impl Workspace {
                 let leaves_set =
                     self.sets.is_open() && !self.sets.has_member(Some(&action.cluster));
                 let again = action.clone();
+                let after_questions = action.clone();
                 // The edit first, as every other way out of a set asks: after its Discard the
                 // question comes again with nothing left to ask about but the set, which
                 // asking about the set first would ask a second time.
@@ -1464,6 +1475,59 @@ impl Workspace {
                 {
                     return;
                 }
+                if let Some(groups) = self.forwards_ended_by_switch(&action.cluster, cx) {
+                    if confirm::any_open(window, cx) {
+                        return;
+                    }
+                    let dialog = port_forward_view::ending_dialog(
+                        "Switch cluster?",
+                        "Switching",
+                        "Switch",
+                        "switch-cluster-description",
+                        &groups,
+                    );
+                    let view = cx.weak_entity();
+                    confirm::open(window, cx, dialog, move |window, cx| {
+                        let picked = after_questions.clone();
+                        let _ = view.update(cx, |ws, cx| ws.pick_cluster(&picked, window, cx));
+                    });
+                    return;
+                }
+                self.pick_cluster(&after_questions, window, cx);
+            }
+            Err(e) => tracing::warn!("{e}"),
+        }
+    }
+
+    /// The running forwards on the active cluster that switching to `target` would stop: those
+    /// of a cluster not kept watching, unless `target` is in the same open set. `None` if none.
+    fn forwards_ended_by_switch(
+        &self,
+        target: &str,
+        cx: &App,
+    ) -> Option<Vec<(String, Vec<String>)>> {
+        let active = self.cluster.as_deref().filter(|active| *active != target)?;
+        if self.sets.has_member(Some(active)) && self.sets.has_member(Some(target)) {
+            return None;
+        }
+        if super::disconnect::stays_watched(self.model.read(cx).keep_watching(active)) {
+            return None;
+        }
+        let groups = self.dock.read(cx).forward_groups(Some(active), cx);
+        (!groups.is_empty()).then_some(groups)
+    }
+
+    /// Goes ahead with a pick of a cluster, once its questions are answered.
+    fn pick_cluster(
+        &mut self,
+        action: &SelectCluster,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
+            Ok(()) => {
+                let leaves_set =
+                    self.sets.is_open() && !self.sets.has_member(Some(&action.cluster));
                 // The pick goes ahead: a click waiting on an earlier navigation is over.
                 self.navigated(cx);
                 // Selecting any cluster leaves Home, also for the active one's own view.

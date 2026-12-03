@@ -19,7 +19,7 @@ const DISCONNECT: &str = "workspace::DisconnectCluster";
 #[test]
 fn the_confirmation_says_what_ends_and_that_it_stays_disconnected() {
     let live = LiveSessions { shells: 1, logs: 2 };
-    let dialog = confirm_dialog("prod", live, false);
+    let dialog = confirm_dialog("prod", live, "", false);
     assert_eq!(dialog.title, "Disconnect prod?");
     assert!(dialog.text.contains("1 shell and 2 log streams"));
     assert!(dialog.text.contains("output stays in the dock"));
@@ -43,7 +43,7 @@ fn the_note_names_what_ended() {
 #[test]
 fn a_watched_cluster_is_said_to_stay_watched() {
     let live = LiveSessions { shells: 1, logs: 0 };
-    let dialog = confirm_dialog("prod", live, true);
+    let dialog = confirm_dialog("prod", live, "", true);
     assert!(
         dialog.text.contains("Keep Watching stays on for"),
         "{}",

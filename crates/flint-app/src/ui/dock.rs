@@ -46,7 +46,7 @@ use super::helm_view::HelmView;
 use super::log_view::{LogRequest, LogView};
 use super::menu_fit;
 use super::menu_record;
-use super::port_forward_view::PortForwardsView;
+use super::port_forward_view::{self, PortForwardsView};
 use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
     PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
@@ -438,6 +438,17 @@ impl Dock {
             .filter(|view| view.tab_cluster().as_str() == context)
             .map(PortForwardsView::running)
             .sum()
+    }
+
+    /// The running forwards, by cluster, as [`port_forward_view::describe_forwards`] takes them:
+    /// those on `context`, or every one.
+    pub fn forward_groups(&self, context: Option<&str>, cx: &App) -> Vec<(String, Vec<String>)> {
+        self.forward_views()
+            .map(|view| view.read(cx))
+            .filter(|view| context.is_none_or(|c| view.tab_cluster().as_str() == c))
+            .map(|view| (view.tab_cluster().to_string(), view.running_lines()))
+            .filter(|(_, lines)| !lines.is_empty())
+            .collect()
     }
 
     /// Ends the shells on `context`, saying why in each. Their output stays in the tab.
@@ -893,10 +904,27 @@ impl Dock {
     }
 
     /// What closing tab `id` asks first, if anything: whether to end its shell, while that shell
-    /// runs (or is still connecting). Other tabs, and a shell that ended, close at once.
+    /// runs (or is still connecting), or to stop its port forwards, while any runs. Other tabs,
+    /// and a shell or forwards tab that ended, close at once.
     pub(in crate::ui) fn close_question(&self, id: u64, cx: &App) -> Option<DialogText> {
-        let DockTab::Shell(view) = self.tab(id)? else {
-            return None;
+        let view = match self.tab(id)? {
+            DockTab::Shell(view) => view,
+            DockTab::Forwards(view) => {
+                let groups = vec![(
+                    view.read(cx).tab_cluster().to_string(),
+                    view.read(cx).running_lines(),
+                )];
+                return (port_forward_view::count_forwards(&groups) > 0).then(|| {
+                    port_forward_view::ending_dialog(
+                        "Stop port forwards?",
+                        "Closing this tab",
+                        "Stop Forwards",
+                        "close-forwards-description",
+                        &groups,
+                    )
+                });
+            }
+            _ => return None,
         };
         let view = view.read(cx);
         if !view.is_live() {

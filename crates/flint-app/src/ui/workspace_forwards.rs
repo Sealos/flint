@@ -5,11 +5,12 @@
 use flint_core::ClusterId;
 use gpui_kit::*;
 
+use super::super::confirm;
 use super::super::dock::{DockTab, TabKey};
 use super::super::port_forward_view::{self, FormBinding, FormTarget, PortForwardsView};
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, ShowPortForwards, StartPortForward, StopAllPortForwards,
-    StopPortForward,
+    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
+    StopAllPortForwards, StopPortForward,
 };
 use super::Workspace;
 
@@ -211,13 +212,61 @@ impl Workspace {
         }
     }
 
+    /// Stop All Port Forwards: names the running forwards by cluster and asks first. Enter
+    /// cancels.
     pub(super) fn stop_all_port_forwards(
         &mut self,
         _: &StopAllPortForwards,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stop_forwards(cx);
+        let groups = self.dock.read(cx).forward_groups(None, cx);
+        if groups.is_empty() {
+            return;
+        }
+        if confirm::any_open(window, cx) {
+            return;
+        }
+        let dialog = port_forward_view::ending_dialog(
+            "Stop all port forwards?",
+            "Stop All Port Forwards",
+            "Stop Forwards",
+            "stop-all-forwards-description",
+            &groups,
+        );
+        let view = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |_, cx| {
+            let _ = view.update(cx, |ws, cx| ws.stop_forwards(cx));
+        });
+    }
+
+    /// Whether forward `id` ended and can start again.
+    pub(super) fn can_restart_forward(&self, id: u64, cx: &App) -> bool {
+        self.forward_view(id, cx)
+            .is_some_and(|view| view.read(cx).can_restart_row(id))
+    }
+
+    /// Restart: starts an ended forward again under the checks a new one takes.
+    pub(super) fn restart_port_forward(
+        &mut self,
+        action: &RestartPortForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.forward_view(action.id, cx) else {
+            return;
+        };
+        let cluster = view.read(cx).tab_cluster().clone();
+        if let Some(why) = self.forward_blocked(&cluster, cx) {
+            self.refuse(port_forward_view::refused(&why), cx);
+            return;
+        }
+        let member = self.session_member(&cluster, cx).ok().flatten();
+        let id = action.id;
+        let restarted = view.update(cx, |view, cx| view.restart(id, member.as_ref(), window, cx));
+        if let Err(why) = restarted {
+            self.refuse(port_forward_view::refused(&why), cx);
+        }
     }
 
     pub(super) fn open_forwarded_port(

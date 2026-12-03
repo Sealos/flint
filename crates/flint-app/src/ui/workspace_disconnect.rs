@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
 use super::super::dock_model::LiveSessions;
+use super::super::port_forward_view;
 use super::super::registry::{ActionError, DisconnectCluster};
 use super::Workspace;
 
@@ -34,21 +35,29 @@ fn what_stays(name: &str, watched: bool) -> String {
     }
 }
 
-/// The confirmation for ending `live` sessions, at least one a shell, by disconnecting `name`,
-/// which stays watched in the background if `watched`.
-fn confirm_dialog(name: &str, live: LiveSessions, watched: bool) -> DialogText {
+/// The confirmation for ending `live` sessions (when any) and the port forwards `forwards`
+/// lists (when any) by disconnecting `name`, which stays watched in the background if
+/// `watched`.
+fn confirm_dialog(name: &str, live: LiveSessions, forwards: &str, watched: bool) -> DialogText {
     let (verb, output) = match live.total() {
         1 => ("ends", "Its"),
         _ => ("end", "Their"),
     };
+    let mut text = String::new();
+    if !live.is_empty() {
+        text.push_str(&format!(
+            "{} on this cluster {verb} now. {output} output stays in the dock, and the commands \
+             do not come back. ",
+            live.described(),
+        ));
+    }
+    if !forwards.is_empty() {
+        text.push_str(&format!("These port forwards stop now, {forwards}. "));
+    }
+    text.push_str(&what_stays(name, watched));
     DialogText {
         title: format!("Disconnect {name}?"),
-        text: format!(
-            "{} on this cluster {verb} now. {output} output stays in the dock, and the commands \
-             do not come back. {}",
-            live.described(),
-            what_stays(name, watched),
-        ),
+        text,
         ok: "Disconnect".into(),
         cancel: "Cancel".into(),
         id: "disconnect-cluster-description",
@@ -109,7 +118,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Disconnects at once, unless that would end a live shell: then it asks first.
+    /// Disconnects at once, unless that would end a live shell or a port forward (those of a
+    /// cluster that stays watched survive): then it asks first.
     pub(super) fn ask_disconnect(
         &mut self,
         action: &DisconnectCluster,
@@ -123,14 +133,24 @@ impl Workspace {
         self.navigated(cx);
         let cluster = action.cluster.clone();
         let live = self.dock.read(cx).live_sessions_on(&cluster, cx);
-        if live.shells == 0 {
+        let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
+        let groups = if watched {
+            Vec::new()
+        } else {
+            self.dock.read(cx).forward_groups(Some(&cluster), cx)
+        };
+        if live.shells == 0 && groups.is_empty() {
             self.disconnect(&cluster, cx);
             return;
         }
         let name = self.cluster_names(cx).exact(&cluster);
-        let watched = stays_watched(self.model.read(cx).keep_watching(&cluster));
         let view = cx.weak_entity();
-        let dialog = confirm_dialog(&name, live, watched);
+        let dialog = confirm_dialog(
+            &name,
+            live,
+            &port_forward_view::describe_forwards(&groups),
+            watched,
+        );
         confirm::open(window, cx, dialog, move |_, cx| {
             let _ = view.update(cx, |ws, cx| ws.disconnect(&cluster, cx));
         });
