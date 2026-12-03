@@ -20,6 +20,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 
+use super::blast_text;
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
 use super::resource_actions::{hold_state_text, range_text};
@@ -485,6 +486,7 @@ pub(in crate::ui) fn open_noted(
         .into_iter()
         .chain(note.map(str::to_owned))
         .chain(action_lines(review.action()))
+        .chain(blast_text::lines(review.blast()))
         .collect();
     let text = dialog_text_saying(review.target(), worded, review.warnings(), &saying, &shown);
     let pinned = target_lines(review.target()).len();

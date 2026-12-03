@@ -164,6 +164,23 @@ impl ClusterManager {
     /// change can land between the two. Fewer than a set's minimum changes nothing and admits
     /// nobody. A malformed list is refused whole.
     pub(super) fn open_running_set(&mut self, pins: Vec<ClusterPin>) -> Result<OpenedSet, String> {
+        let opened = self.classify_running_set(pins)?;
+        if !opened.members.is_empty() {
+            let ids = opened
+                .members
+                .iter()
+                .map(|m| m.context().to_owned())
+                .collect();
+            self.set_running_set(ids);
+        }
+        Ok(opened)
+    }
+
+    /// What [`Self::open_running_set`] would do with `pins` now, changing nothing: the members it
+    /// would admit (none for too few, which leaves the running set as it is) and why the others
+    /// can't join, or why it refuses the list whole. The same checks, so a preview never shows a
+    /// member staying that opening would drop.
+    pub(super) fn classify_running_set(&self, pins: Vec<ClusterPin>) -> Result<OpenedSet, String> {
         let mut seen: Vec<&str> = Vec::with_capacity(pins.len());
         for pin in &pins {
             if seen.contains(&pin.context.as_str()) {
@@ -196,7 +213,6 @@ impl ClusterManager {
         if let Some(problem) = self.set_problem(&ids) {
             return Err(problem);
         }
-        self.set_running_set(ids);
         Ok(OpenedSet { members, left_out })
     }
 

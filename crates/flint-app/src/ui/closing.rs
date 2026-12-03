@@ -6,6 +6,9 @@
 //! one prompt, never two. Unsaved edits in Settings are asked about first, on their own: Save,
 //! Discard or Cancel; Save and Discard go on to close or quit, asking the rest then.
 //!
+//! A fleet run still going in a window is a loss too: closing the window or quitting stops it
+//! before its next cluster and drops its report, so both ask first, and Enter cancels.
+//!
 //! Quitting also asks while clusters are kept watching, since their watches and alerts stop.
 //! Closing the last window does not stop them: Flint runs on with no window
 //! ([`super::background`]).
@@ -199,7 +202,7 @@ fn close_window_after(window: &mut Window, cx: &mut App) {
     });
 }
 
-fn workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+pub(in crate::ui) fn workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
     window
         .root::<Root>()
         .flatten()
@@ -218,6 +221,8 @@ pub struct Losses {
     /// Clusters kept watching in the background, which only quitting stops: closing the last
     /// window leaves Flint running for them ([`super::background`]).
     pub watching: usize,
+    /// Fleet runs still going, each stopped before its next cluster, its report lost.
+    pub fleet_runs: usize,
 }
 
 impl Losses {
@@ -230,14 +235,15 @@ impl Losses {
                 forwards: ws.running_forwards(cx),
                 edits: usize::from(ws.unapplied_edit(cx).is_some()),
                 watching: 0,
+                fleet_runs: super::fleet_view::running(ws, cx),
             }
         })
     }
 
-    /// Sessions, forwards or kept watches would end: what needs the question when no edit asks
-    /// it.
+    /// Sessions, forwards, kept watches or a fleet run would end: what needs the question when
+    /// no edit asks it.
     fn ends_more(self) -> bool {
-        !self.live.is_empty() || self.forwards > 0 || self.watching > 0
+        !self.live.is_empty() || self.forwards > 0 || self.watching > 0 || self.fleet_runs > 0
     }
 }
 
@@ -247,6 +253,7 @@ impl std::ops::AddAssign for Losses {
         self.forwards += other.forwards;
         self.edits += other.edits;
         self.watching += other.watching;
+        self.fleet_runs += other.fleet_runs;
     }
 }
 
@@ -266,6 +273,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         forwards,
         edits,
         watching,
+        fleet_runs,
     } = losses;
     let mut ends = Vec::new();
     let mut note = "";
@@ -284,6 +292,16 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         ends.push(match forwards {
             1 => "stops 1 running port forward".to_owned(),
             n => format!("stops {n} running port forwards"),
+        });
+    }
+    if fleet_runs > 0 {
+        ends.push(match fleet_runs {
+            1 => "stops a fleet run still going before its next cluster and loses its report"
+                .to_owned(),
+            n => format!(
+                "stops {n} fleet runs still going before their next cluster and loses their \
+                 reports"
+            ),
         });
     }
     if watching > 0 {

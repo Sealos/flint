@@ -44,6 +44,7 @@ click the list, and the letters work again.
 | `s` | Open a shell in the selected pod | Open Shell |
 | `m` | Open the selected row's menu | Show Row Menu |
 | `Ctrl-D` | Delete the selected object: opens the delete confirmation | Delete Object |
+| `Left`, `Right` | With the list's rows focused, scroll the table sideways to reach columns past the pane's edge | |
 | `Enter`, `Esc`, the arrows | As in Flint's own keys | |
 
 The keys are for a US keyboard layout.

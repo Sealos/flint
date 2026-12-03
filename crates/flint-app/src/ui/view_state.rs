@@ -9,6 +9,7 @@
 //! [`connection_error_text`]).
 
 use flint_core::redact::safe_error_summary;
+use flint_core::thresholds::ThresholdLevel;
 use flint_core::{SafeErrorText, SyncState};
 use serde::Serialize;
 
@@ -136,11 +137,24 @@ pub struct ExternalSecretsStoreState {
     pub readers: Option<usize>,
 }
 
+pub(super) fn level_name(level: ThresholdLevel) -> &'static str {
+    match level {
+        ThresholdLevel::Healthy => "healthy",
+        ThresholdLevel::Unknown => "unknown",
+        ThresholdLevel::Warning => "warning",
+    }
+}
+
 /// The open dashboard of one cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DashboardState {
+    /// The visible CPU and memory tiles' threshold levels, when drawn.
+    pub cpu_level: Option<&'static str>,
+    pub memory_level: Option<&'static str>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
+    /// What the feed says while one or both sources are missing.
+    pub warnings_notice: Option<String>,
     /// What the feed counted, including rows beyond those shown.
     pub warnings_total: usize,
     /// The feed's rows, newest first.
@@ -686,6 +700,9 @@ pub enum Main {
 /// A watched cluster's card on the home screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HomeCardState {
+    /// The visible CPU and memory tiles' threshold levels, when drawn.
+    pub cpu_level: Option<&'static str>,
+    pub memory_level: Option<&'static str>,
     pub cluster: String,
     /// `watching`, `sign-in needed` or `paused`.
     pub status: &'static str,

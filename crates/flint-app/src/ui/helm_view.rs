@@ -14,6 +14,7 @@ use flint_core::helm::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -191,6 +192,11 @@ pub fn keep_selection(releases: &[HelmRelease], previous: Option<(&str, &str)>) 
     Some(kept.unwrap_or(0))
 }
 
+/// The list's width bounds, and the most the namespace column takes of a row.
+const LIST_MIN_WIDTH: f32 = 180.;
+const LIST_MAX_WIDTH: f32 = 360.;
+const NAMESPACE_MAX_WIDTH: f32 = 110.;
+
 /// One row, in one line, for accessibility and tests.
 pub fn release_label(r: &HelmRelease) -> String {
     format!(
@@ -201,6 +207,26 @@ pub fn release_label(r: &HelmRelease) -> String {
         one_line(&r.status),
         one_line(&r.chart),
     )
+}
+
+/// The colour a release's status reads in: red when failed, amber while something is under way.
+fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
+    match status {
+        "deployed" | "superseded" | "uninstalled" => theme.muted_foreground,
+        "failed" => theme.danger,
+        _ => theme.warning,
+    }
+}
+
+/// A time of day in the local zone, with the date when it is not today.
+fn read_clock(at: jiff::Timestamp) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let local = at.to_zoned(tz.clone());
+    if local.date() == jiff::Timestamp::now().to_zoned(tz).date() {
+        local.strftime("%H:%M:%S").to_string()
+    } else {
+        local.strftime("%Y-%m-%d %H:%M:%S").to_string()
+    }
 }
 
 enum Load<T> {
@@ -224,6 +250,12 @@ pub struct HelmView {
     binary_warning: Option<String>,
     focus: FocusHandle,
     releases: Load<Arc<[HelmRelease]>>,
+    /// When `releases` was last read successfully.
+    read_at: Option<jiff::Timestamp>,
+    /// Why the latest read failed while `releases` still holds the one before it.
+    read_error: Option<HelmError>,
+    /// A read of the list is in flight.
+    refreshing: bool,
     truncated: bool,
     selected: Option<usize>,
     /// The selected release's name and namespace, kept across a refresh.
@@ -257,6 +289,9 @@ impl HelmView {
             binary_warning: None,
             focus: cx.focus_handle(),
             releases: Load::Loading,
+            read_at: None,
+            read_error: None,
+            refreshing: false,
             truncated: false,
             selected: None,
             last_selected: None,
@@ -276,7 +311,16 @@ impl HelmView {
         use super::view_state::TabStatusState as S;
         match &self.releases {
             Load::Loading => (S::Connecting, "Loading…".to_owned()),
-            Load::Ready(_) => (S::Watching, "Live".to_owned()),
+            Load::Ready(_) if self.refreshing => (S::Connecting, "Reading…".to_owned()),
+            Load::Ready(_) => match &self.read_error {
+                Some(error) => (
+                    S::Failed {
+                        reason: error.to_string(),
+                    },
+                    self.status_text(),
+                ),
+                None => (S::Watching, self.status_text()),
+            },
             Load::HelmMissing(error) => (
                 S::Ended {
                     reason: Some(error.to_string()),
@@ -305,6 +349,22 @@ impl HelmView {
         }
     }
 
+    /// When the list was read, or what went wrong reading it again: the one line beside the
+    /// release count. The list is read on opening and on Refresh only, so it is never "live".
+    fn status_text(&self) -> String {
+        let at = self.read_at.map(read_clock);
+        match (&self.read_error, at) {
+            (_, Some(at)) if self.refreshing => format!("Reading… (last list from {at})"),
+            (_, None) if self.refreshing => "Reading…".to_owned(),
+            // The time comes first so a narrow dock that cuts the line keeps it. Errors end
+            // in a period already.
+            (Some(error), Some(at)) => format!("List from {at}. Could not read: {error}"),
+            (Some(error), None) => format!("Could not read: {error}"),
+            (None, Some(at)) => format!("Read at {at}"),
+            (None, None) => "Not read yet".to_owned(),
+        }
+    }
+
     /// What the selected release's pane shows, as the window's state reports it.
     #[cfg(any(test, feature = "automation"))]
     pub fn view_state(&self) -> super::view_state::HelmTabState {
@@ -329,6 +389,15 @@ impl HelmView {
         }
     }
 
+    /// Whether this view's pin can no longer read, so only a new view can.
+    fn needs_reopen(&self) -> bool {
+        matches!(self.pin, Some(Err(_)))
+            || matches!(
+                self.read_error,
+                Some(HelmError::Changed | HelmError::CredentialFileChanged)
+            )
+    }
+
     fn selected_release(&self) -> Option<&HelmRelease> {
         match &self.releases {
             Load::Ready(releases) => releases.get(self.selected?),
@@ -342,8 +411,13 @@ impl HelmView {
         let Some(pin) = self.pin.clone() else {
             return;
         };
-        self.pane_task = None;
-        self.releases = Load::Loading;
+        // A list already read stays on screen while it is read again, and when that fails.
+        if matches!(self.releases, Load::Ready(_)) {
+            self.refreshing = true;
+        } else {
+            self.pane_task = None;
+            self.releases = Load::Loading;
+        }
         let core = self.core.clone();
         let cluster = self.cluster.clone();
         self.list_task = Some(cx.spawn(async move |this, cx| {
@@ -367,11 +441,15 @@ impl HelmView {
         let previous = self
             .selected_or_last()
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
+        self.refreshing = false;
+        let kept = matches!(self.releases, Load::Ready(_));
         match result {
             Ok(HelmOutput::Releases {
                 releases,
                 truncated,
             }) => {
+                self.read_at = Some(jiff::Timestamp::now());
+                self.read_error = None;
                 self.selected = keep_selection(
                     &releases,
                     previous.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
@@ -384,7 +462,9 @@ impl HelmView {
                 self.releases = Load::Ready(releases);
                 self.load_pane(cx);
             }
+            Ok(_) if kept => self.read_error = Some(HelmError::BadOutput),
             Ok(_) => self.releases = Load::Failed(HelmError::BadOutput),
+            Err(error) if kept => self.read_error = Some(error),
             Err(error @ HelmError::NotInstalled) => self.releases = Load::HelmMissing(error),
             Err(error) => self.releases = Load::Failed(error),
         }
@@ -566,8 +646,20 @@ impl HelmView {
                         .child(
                             div()
                                 .flex_none()
+                                .max_w(px(NAMESPACE_MAX_WIDTH))
+                                .truncate()
                                 .text_color(theme.muted_foreground)
                                 .child(release.namespace.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(status_color(&release.status, &theme))
+                                .child(format!(
+                                    "#{} {}",
+                                    release.revision,
+                                    one_line(&release.status)
+                                )),
                         )
                         .on_click(registry::on_click(SelectHelmRelease {
                             namespace: release.namespace.clone(),
@@ -652,10 +744,21 @@ impl DockItem for HelmView {
     fn tab_status(&self) -> TabStatus {
         match self.releases {
             Load::Loading => TabStatus::Starting,
+            // The pin no longer fits: opening Helm releases again must make a new view with a
+            // new pin, not land on this one. Its rows stay readable.
+            Load::Ready(_) if self.needs_reopen() => TabStatus::Failed,
+            Load::Ready(_) if self.read_error.is_some() => TabStatus::Retrying,
             Load::Ready(_) => TabStatus::Live,
             // Nothing will come and nothing failed: a neutral tab, not a red one.
             Load::HelmMissing(_) => TabStatus::Ended,
             Load::Failed(_) => TabStatus::Failed,
+        }
+    }
+
+    fn tab_status_text(&self) -> String {
+        match &self.releases {
+            Load::Ready(_) => self.status_text(),
+            _ => self.tab_status().word().to_owned(),
         }
     }
 
@@ -679,6 +782,10 @@ impl Render for HelmView {
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
             (Load::Ready(_), false) => format!("{count} releases"),
         };
+        let read_status = match &self.releases {
+            Load::Ready(_) => self.status_text(),
+            _ => String::new(),
+        };
         let body = match &self.releases {
             Load::Loading => self
                 .message("helm-loading", "Loading…".to_owned(), cx)
@@ -699,7 +806,10 @@ impl Render for HelmView {
                 .size_full()
                 .child(
                     div()
-                        .w(px(260.))
+                        // Half the dock, so a narrow one keeps room for the details.
+                        .w(relative(0.5))
+                        .min_w(px(LIST_MIN_WIDTH))
+                        .max_w(px(LIST_MAX_WIDTH))
                         .flex_none()
                         .h_full()
                         .border_r_1()
@@ -787,10 +897,32 @@ impl Render for HelmView {
                     .child(
                         div()
                             .id("helm-count")
-                            .flex_1()
+                            .flex_none()
                             .text_color(theme.muted_foreground)
                             .aria_label(summary.clone())
                             .child(summary)
+                            .test_support(),
+                    )
+                    .child(
+                        div()
+                            .id("helm-read-status")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(if self.read_error.is_some() {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .aria_label(read_status.clone())
+                            .when(!read_status.is_empty(), |el| {
+                                let full = read_status.clone();
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(full.clone()).build(window, cx)
+                                })
+                            })
+                            .child(read_status)
                             .test_support(),
                     )
                     .child(
@@ -859,6 +991,77 @@ mod tests {
         t.workspace
             .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
             .unwrap()
+    }
+
+    // A failed read leaves the last list on screen, says when it was read and why the new read
+    // failed; a good read clears the error. The list is never called "Live".
+    #[gpui_kit::test]
+    async fn a_failed_read_keeps_the_last_list_and_says_so(cx: &mut TestAppContext) {
+        use crate::ui::dock::TabStatus;
+        use crate::ui::view_state::TabStatusState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        let list = || HelmOutput::Releases {
+            releases: [release("web", "demo")].into(),
+            truncated: false,
+        };
+        view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
+        let (state, status, text) = view.read_with(cx, |view, _| {
+            (view.status_state(), view.tab_status(), view.status_text())
+        });
+        assert!(matches!(state.0, TabStatusState::Watching), "{state:?}");
+        assert!(text.starts_with("Read at "), "{text}");
+        assert_ne!(state.1, "Live");
+        assert_eq!(status, TabStatus::Live);
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotStarted), cx)
+        });
+        let (state, status) =
+            view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
+        assert!(
+            matches!(state.0, TabStatusState::Failed { .. }),
+            "{state:?}"
+        );
+        assert!(
+            state.1.contains(&HelmError::NotStarted.to_string()),
+            "{state:?}"
+        );
+        let at = view.read_with(cx, |view, _| super::read_clock(view.read_at.unwrap()));
+        assert_eq!(
+            state.1,
+            format!("List from {at}. Could not read: {}", HelmError::NotStarted),
+        );
+        assert!(!state.1.contains(".."), "{state:?}");
+        assert_eq!(status, TabStatus::Retrying);
+        assert!(crate::ui::dock_model::reopens(status, false));
+
+        // Reading again says so, with the old list's time, not the old error.
+        view.update(cx, |view, _| view.refreshing = true);
+        let text = view.read_with(cx, |view, _| view.status_text());
+        assert_eq!(text, format!("Reading… (last list from {at})"));
+        view.update(cx, |view, _| view.refreshing = false);
+
+        // A pin that no longer fits keeps the rows but is never reused for a reopen.
+        view.update(cx, |view, cx| view.list_loaded(Err(HelmError::Changed), cx));
+        let (status, rows) = view.read_with(cx, |view, _| (view.tab_status(), view.row_labels()));
+        assert_eq!(status, TabStatus::Failed);
+        assert!(!crate::ui::dock_model::reopens(status, false));
+        assert!(rows[0].contains("deployed"), "{rows:?}");
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotStarted), cx)
+        });
+        let status = view.read_with(cx, |view, _| view.tab_status());
+        assert_eq!(status, TabStatus::Retrying);
+        let rows = view.read_with(cx, |view, _| view.row_labels());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("deployed"), "{rows:?}");
+
+        view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
+        let state = view.read_with(cx, |view, _| view.status_state());
+        assert!(matches!(state.0, TabStatusState::Watching), "{state:?}");
     }
 
     #[gpui_kit::test]

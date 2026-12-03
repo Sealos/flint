@@ -11,6 +11,7 @@ pub mod api_error;
 mod api_path;
 mod auth_plugin;
 pub mod autoscaler_hold;
+pub mod blast_radius;
 pub mod bootstrap;
 pub mod cache;
 pub mod cluster;
@@ -83,10 +84,10 @@ pub use exec::{
     ExecFailure, ExecFailureKind, ExecRequest, ExecSession, ExecSnapshot, ExecState, ExecUpdates,
 };
 pub use handle::{
-    ClusterSummary, ClustersSnapshot, Command, ConnectionProgress, ConnectionState, CoreConfig,
-    CoreHandle, Event, ForwardReconnect, LogSession, LogUpdates, OverviewInterest,
-    PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError, SignInWait, SlotBinding,
-    Subscription, WatchTiming,
+    ClusterSummary, ClustersSnapshot, Command, ConnectionIdentity, ConnectionProgress,
+    ConnectionState, CoreConfig, CoreHandle, Event, ForwardReconnect, LogSession, LogUpdates,
+    OverviewInterest, PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError,
+    SignInWait, SlotBinding, Subscription, WatchTiming,
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{

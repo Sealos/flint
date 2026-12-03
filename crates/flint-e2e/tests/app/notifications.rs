@@ -26,6 +26,15 @@ fn only_alert_tag(state: &Value) -> Result<String> {
     Ok(recent[0]["tag"].as_str().context("its tag")?.to_owned())
 }
 
+fn crashing_pod(name: &str) -> FakePod {
+    FakePod::new("demo", name, &["app"])
+        .restarted("app")
+        .restarted("app")
+        .restarted("app")
+        .restarted("app")
+        .waiting("app", "CrashLoopBackOff")
+}
+
 // covers #210
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
@@ -129,14 +138,7 @@ fn an_alert_for_a_crash_looping_pod_opens_that_pod() -> Result<()> {
     app.wait_for("/alerts/enabled", Equals(true.into()))?;
     app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
 
-    two.a.add_pod(
-        FakePod::new("demo", "late-crash", &["app"])
-            .restarted("app")
-            .restarted("app")
-            .restarted("app")
-            .restarted("app")
-            .waiting("app", "CrashLoopBackOff"),
-    );
+    two.a.add_pod(crashing_pod("late-crash"));
     app.wait_for(
         "/alerts/recent",
         Any(json!({"cluster": TwoClusters::A, "delivery": "needs_app_bundle"})),
@@ -150,5 +152,68 @@ fn an_alert_for_a_crash_looping_pod_opens_that_pod() -> Result<()> {
     app.wait_for("/detail/name", Equals("late-crash".into()))?;
     app.wait_for("/detail/fetch", Equals("loaded".into()))?;
     anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
+    Ok(())
+}
+
+// covers #1065
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn acknowledging_a_crashing_pod_leaves_the_next_pods_alert_unacknowledged() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = true\n"))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+
+    two.a.add_pod(crashing_pod("first-crash"));
+    let state = app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    let tag = only_alert_tag(&state)?;
+    app.dispatch("workspace::AcknowledgeAlert", json!({"tag": tag}))?;
+    app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
+    app.wait_for(
+        "/alerts/recent",
+        Any(json!({"tag": tag, "acknowledged": true})),
+    )?;
+
+    two.a.add_pod(crashing_pod("second-crash"));
+    app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    let state = app.wait_for(
+        "/alerts/recent",
+        Any(json!({
+            "cluster": TwoClusters::A, "acknowledged": false, "delivery": "needs_app_bundle"
+        })),
+    )?;
+    let newest = &state["alerts"]["recent"][0];
+    anyhow::ensure!(
+        newest["tag"] != tag && newest["acknowledged"] == false,
+        "{newest}"
+    );
+    anyhow::ensure!(
+        newest["body"]
+            .as_str()
+            .context("alert body")?
+            .contains("second-crash"),
+        "{newest}"
+    );
+    Ok(())
+}
+
+// covers #1065: turning notifications off leaves the incident in the inbox, unsent.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn an_incident_on_a_cluster_with_alerts_off_is_still_listed() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = false\n"))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/muted", Contains(TwoClusters::A.into()))?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+
+    two.a.add_pod(crashing_pod("quiet-crash"));
+    app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    app.wait_for(
+        "/alerts/recent",
+        Any(json!({"cluster": TwoClusters::A, "delivery": "off", "acknowledged": false})),
+    )?;
     Ok(())
 }

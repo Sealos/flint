@@ -650,7 +650,7 @@ impl CombinedList {
         &self.members[at.member()].snapshot.rows[at.row as usize]
     }
 
-    /// The ordering of [`crate::view::compare_cells`].
+    /// Use the member's printer column at its local index when building the shared sort key.
     fn sort_key(&self, at: RowRef, column: usize, now: i64) -> SortKey<'_> {
         if column == CLUSTER_COLUMN {
             return SortKey::Int(i64::from(at.member));
@@ -658,7 +658,14 @@ impl CombinedList {
         let Slot::Shown(index) = self.members[at.member()].slots[column] else {
             return SortKey::Empty;
         };
-        SortKey::of_cell(self.row_at(at), index as usize, now)
+        let index = index as usize;
+        let snapshot = &self.members[at.member()].snapshot;
+        SortKey::of_cell(
+            self.row_at(at),
+            index,
+            now,
+            snapshot.columns[index].is_status(),
+        )
     }
 }
 

@@ -18,7 +18,7 @@ use super::super::super::list::{CountedObjects, ObjectFilter};
 use super::super::super::registry;
 use super::super::super::support_tests::{TestWorkspace, WAIT, objects, open_workspace};
 use super::super::feed::{FeedId, ProblemList, ProblemLists};
-use super::super::{METRICS_WAITING, NO_VALUE, ProblemTile, category_label};
+use super::super::{METRICS_WAITING, Missing, NO_VALUE, ProblemTile, category_label};
 use super::{
     CardState, MemberRead, SetCard, SetDashboardModel, SetDashboardView, TestFeeds, TotalTile,
     assemble, build, card, kind_entry, total_kind,
@@ -31,6 +31,7 @@ fn tiles(count: impl Fn(ProblemCategory) -> Option<u32>) -> Vec<ProblemTile> {
             category,
             label: category_label(category),
             count: count(category),
+            missing: Missing::Loading,
             level: ThresholdLevel::Healthy,
         })
         .collect()
@@ -242,12 +243,12 @@ fn cards_show_each_members_own_metrics() {
     );
     for (cluster, cpu, memory) in [("active", "250m", "64 MiB"), ("member", "750m", "128 MiB")] {
         let card = model.card(cluster).unwrap();
-        assert_eq!(card.cpu.as_ref().unwrap().tile.value.as_deref(), Some(cpu));
+        assert_eq!(card.cpu.as_ref().unwrap().value.as_deref(), Some(cpu));
+        assert_eq!(card.memory.as_ref().unwrap().value.as_deref(), Some(memory));
         assert_eq!(
-            card.memory.as_ref().unwrap().tile.value.as_deref(),
-            Some(memory)
+            card.note().as_deref(),
+            Some("Thresholds need a nonzero allocatable amount for CPU and memory.")
         );
-        assert_eq!(card.note(), None);
     }
 }
 
@@ -299,7 +300,7 @@ fn cards_explain_when_cpu_and_memory_are_unavailable() {
                 .into_iter()
                 .flatten()
                 .all(|metric| {
-                    metric.tile.value.is_none() && metric.level == ThresholdLevel::Unknown
+                    metric.value.is_none() && metric.level == ThresholdLevel::Unknown
                 })
         );
         assert!(

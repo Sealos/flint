@@ -90,7 +90,7 @@ fn two_clusters() -> CombinedList {
             "dev",
             vec![name_col(), ns_col(), value("Status"), value("IP")],
             vec![
-                row("a", "web", "uid-1", &[text("Crash"), text("10.0.0.1")]),
+                row("a", "web", "uid-1", &[text("StartError"), text("10.0.0.1")]),
                 row("c", "cache", "uid-3", &[text("Running"), text("10.0.0.2")]),
             ],
         ),
@@ -460,7 +460,7 @@ fn sorting_on_the_cluster_column_orders_by_cluster() {
 }
 
 #[test]
-fn a_shared_column_sorts_across_clusters() {
+fn a_shared_status_column_sorts_by_severity_across_clusters() {
     let list = two_clusters();
     let view = list.compute(&sorted(key("Status"), false), NOW);
     assert_eq!(

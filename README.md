@@ -71,7 +71,10 @@ Flint is in early development.
   off until Flint quits without saving it; **Use Saved Keep Watching Setting…** goes back to the saved choice.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
   **Toggle Desktop Notifications** turns them on or off (on by default once a cluster is kept watching, off before that; they need `Flint.app`), and **Set Cluster Alerts…**
-  overrides that for one cluster.
+  overrides that for one cluster. **Show Alerts** focuses the header's Alerts button. Press Enter to open the inbox.
+  The button counts unacknowledged problem alerts. Choose **Acknowledge** for one entry or **Acknowledge all**
+  for the current inbox. New incidents still notify. Turning notifications off for a cluster only stops the OS
+  notification: its incidents are still listed in the inbox.
 - **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject, Karpenter NodePool and NodeClaim, and
   External Secrets lists shows the rows with problems. The **External Secrets problems** count and alerts group
   failing ExternalSecrets under their broken store or failing ClusterExternalSecret, with an affected count.

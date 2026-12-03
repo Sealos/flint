@@ -402,10 +402,14 @@ async fn a_saved_sort_on_a_column_that_is_gone_keeps_the_default_order(cx: &mut 
     .await;
 }
 
-/// `PODS` with one more column, `header`, of `priority` (1 and up: wide), whose cell for each
+/// Pod rows with one more column, `header`, of `priority` (1 and up: wide), whose cell for each
 /// pod is `cell(name)`.
-fn pods_with(header: &str, priority: i32, cell: fn(&str) -> &'static str) -> Arc<KindSnapshot> {
-    let base = pods(PODS);
+fn pods_with(
+    base: Arc<KindSnapshot>,
+    header: &str,
+    priority: i32,
+    cell: fn(&str) -> &'static str,
+) -> Arc<KindSnapshot> {
     let mut columns: Vec<Column> = base.columns.to_vec();
     columns.push(Column {
         name: header.into(),
@@ -434,9 +438,58 @@ fn pods_with(header: &str, priority: i32, cell: fn(&str) -> &'static str) -> Arc
     })
 }
 
+#[gpui_kit::test]
+async fn status_sort_puts_problems_first_and_reveals_the_selected_pod(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    cx.simulate_window_resize(
+        t.window,
+        gpui_kit::size(gpui_kit::px(1700.), gpui_kit::px(700.)),
+    );
+    let names: Vec<_> = (0..60).map(|i| format!("pod-{i:02}")).collect();
+    let rows: Vec<_> = names
+        .iter()
+        .map(|name| ("demo", name.as_str(), 0))
+        .collect();
+    let snapshot = pods_with(pods(&rows), "Status", 0, |name| match name {
+        "pod-00" => "Completed",
+        "pod-01" => "Pending",
+        _ => "StartError",
+    });
+    t.open_kind(cx, "pods", snapshot).await;
+    t.click(cx, "row-uid-pod-00");
+    t.click(cx, "sort-Status");
+
+    let mut expected = names[2..].to_vec();
+    expected.extend([names[1].clone(), names[0].clone()]);
+    expect_rows(cx, &t, (sorted("Status", false), expected)).await;
+    let selected = |cx: &mut TestAppContext| {
+        t.list(cx).unwrap().read_with(cx, |list, _| {
+            list.view_state()
+                .rows
+                .into_iter()
+                .find(|r| r.selected)
+                .unwrap()
+                .id
+        })
+    };
+    assert_eq!(selected(cx), "row-uid-pod-00");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window
+            .try_find("row-uid-pod-00")
+            .is_some_and(|row| row.visible())
+    })
+    .await;
+    t.dispatch(cx, "resource_list::SelectPrev", Value::Null)
+        .unwrap();
+    assert_eq!(selected(cx), "row-uid-pod-01");
+}
+
 /// `PODS` with a wide Node column: web on node-a, db on node-b, api on node-c.
 fn pods_with_nodes() -> Arc<KindSnapshot> {
-    pods_with("Node", 1, |name| match name {
+    pods_with(pods(PODS), "Node", 1, |name| match name {
         "web" => "node-a",
         "db" => "node-b",
         _ => "node-c",
@@ -493,9 +546,9 @@ async fn a_saved_sort_on_a_wide_column_waits_for_wide(cx: &mut TestAppContext) {
     .await;
 }
 
-// covers UP-20, UP-21: Wide is on, but the pane is too narrow for Node.
+// covers UP-20, UP-21: the wide column can scroll past the edge of the pane.
 #[gpui_kit::test]
-async fn a_saved_sort_waits_while_a_narrow_pane_leaves_its_column_out(cx: &mut TestAppContext) {
+async fn a_wide_column_keeps_its_sort_in_a_narrow_pane(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(STATE_FILE),
@@ -514,34 +567,13 @@ async fn a_saved_sort_waits_while_a_narrow_pane_leaves_its_column_out(cx: &mut T
     );
     expect_rows(cx, &t, applied.clone()).await;
 
-    // Narrow: Node is left out, and so is its sort; the preference stays saved.
     cx.simulate_window_resize(
         t.window,
         gpui_kit::size(gpui_kit::px(560.), gpui_kit::px(700.)),
     );
     cx.run_until_parked();
-    cx.wait_for(t.window, WAIT, |window, _| {
-        window.try_find("sort-Node").is_none()
-    })
-    .await;
-    expect_rows(
-        cx,
-        &t,
-        (None, vec!["db".into(), "api".into(), "web".into()]),
-    )
-    .await;
-    assert!(
-        std::fs::read_to_string(dir.path().join(STATE_FILE))
-            .unwrap()
-            .contains("server:Node")
-    );
-
-    // Wide enough again: sorted by Node.
-    cx.simulate_window_resize(
-        t.window,
-        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(700.)),
-    );
-    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     expect_rows(cx, &t, applied).await;
 }
 
@@ -553,7 +585,7 @@ async fn sorting_by_header_never_matches_a_key(cx: &mut TestAppContext) {
     t.connect_alpha(cx, super::support_tests::standard_sections())
         .await;
     // A CRD printer column headed "flint:name": web z, db y, api x.
-    let snapshot = pods_with("flint:name", 0, |name| match name {
+    let snapshot = pods_with(pods(PODS), "flint:name", 0, |name| match name {
         "web" => "z",
         "db" => "y",
         _ => "x",
@@ -630,9 +662,8 @@ async fn rows_and_their_sort_arrow_always_agree(cx: &mut TestAppContext) {
     let default = (None, vec!["db".into(), "api".into(), "web".into()]);
     expect_rows(cx, &t, by_node.clone()).await;
 
-    // A new snapshot is sorted by Node while the pane narrows and leaves Node out. The sort is
-    // held until the narrow layout is drawn, then the jobs are let through one at a time: the
-    // rows sorted for the old layout are dropped, never shown under the new header.
+    // Turn Wide off while the next snapshot is sorting by Node. Release the jobs one at
+    // a time to check the header and the published rows stay in sync.
     let list = t.list(cx).unwrap();
     let permits = list.update(cx, |list, _| list.hold_computes());
     let done = |cx: &mut TestAppContext| list.read_with(cx, |list, _| list.computes_done());
@@ -642,16 +673,9 @@ async fn rows_and_their_sort_arrow_always_agree(cx: &mut TestAppContext) {
         ..(*pods_with_nodes()).clone()
     });
     list.update(cx, |list, cx| list.set_snapshot(newer, cx));
-    cx.simulate_window_resize(
-        t.window,
-        gpui_kit::size(gpui_kit::px(560.), gpui_kit::px(700.)),
-    );
-    // Drawn twice: the width is known after the first layout.
-    for _ in 0..2 {
-        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        cx.run_until_parked();
-    }
+    t.dispatch(cx, "resource_list::ToggleWide", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
     cx.wait_for(t.window, WAIT, |window, _| {
         window.try_find("sort-Node").is_none()
     })
@@ -666,7 +690,7 @@ async fn rows_and_their_sort_arrow_always_agree(cx: &mut TestAppContext) {
         })
     };
     // The new snapshot's states, after each job comes back, until it is drawn sorted for the
-    // narrow layout.
+    // default columns.
     let mut seen = Vec::new();
     for job in 1..=5 {
         permits.try_send(()).unwrap();

@@ -16,6 +16,7 @@ mod ai_tools;
 mod background;
 mod cluster_sets;
 mod compare;
+mod dashboard_thresholds;
 mod exec_plugins;
 mod glance;
 mod harness;

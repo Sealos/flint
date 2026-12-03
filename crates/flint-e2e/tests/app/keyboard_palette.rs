@@ -102,9 +102,14 @@ fn up_33_panes_sections_and_go_back_by_key() -> Result<()> {
     press(&app, "down", "/detail/name", first.as_str())?;
     app.wait_for("/focus", Equals("list".into()))?;
 
-    // Shift-Tab walks the panes backwards and Tab forwards.
+    // Shift-Tab walks the panes backwards and Tab forwards; the cluster filter is a stop of its
+    // own, right after the sidebar's rows. Esc in the empty filter returns to the rows.
     press(&app, "shift-tab", "/focus", "navigation")?;
+    press(&app, "shift-tab", "/focus", "cluster_filter")?;
     press(&app, "shift-tab", "/focus", "sidebar")?;
+    press(&app, "tab", "/focus", "cluster_filter")?;
+    press(&app, "escape", "/focus", "sidebar")?;
+    press(&app, "tab", "/focus", "cluster_filter")?;
     press(&app, "tab", "/focus", "navigation")?;
 
     // Left closes the section of the kind under the cursor, and Right opens it again.

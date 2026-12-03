@@ -15,11 +15,10 @@ use std::sync::Arc;
 
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
-use flint_core::metrics_trend::{TrendResource, TrendScope};
 use flint_core::problems::Problem;
 use flint_core::settings::ClusterTag;
-use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, MetricsCheck, WatchedKind};
-use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
+use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
+use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Theme, h_flex, v_flex};
@@ -32,7 +31,7 @@ use super::super::registry;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
 use super::{
-    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, ProblemTile, category_name,
+    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, ProblemTile, category_name,
 };
 
 /// The width of a card.
@@ -116,6 +115,19 @@ impl CardState {
         matches!(self, Self::Live | Self::Partial(_))
     }
 
+    /// Why the card has taken down its counts while it waits for a usable feed. Only the reason:
+    /// each tile adds its own "cannot be checked", so the sentence of the card's note would say
+    /// it twice.
+    fn missing(&self) -> Missing {
+        match self {
+            Self::Blocked(why) => Missing::Because(reason_of(why, "")),
+            Self::Unavailable(why) => {
+                Missing::Because(reason_of(why, "This cluster cannot be checked"))
+            }
+            _ => Missing::Loading,
+        }
+    }
+
     /// The state in a few words, when there is something to say.
     pub fn note(&self) -> Option<String> {
         match self {
@@ -123,6 +135,18 @@ impl CardState {
             Self::Partial(why) | Self::Unavailable(why) | Self::Blocked(why) => Some(why.clone()),
             Self::Waiting => Some(METRICS_WAITING.to_owned()),
         }
+    }
+}
+
+/// The reason in `sentence`: without a leading `lead` and its colon, and without the closing
+/// full stop. Nothing left says only that the cluster is unavailable.
+fn reason_of(sentence: &str, lead: &str) -> String {
+    let rest = sentence.strip_prefix(lead).unwrap_or(sentence);
+    let reason = rest.trim_start_matches(':').trim().trim_end_matches('.');
+    if reason.is_empty() {
+        "unavailable".to_owned()
+    } else {
+        reason.to_owned()
     }
 }
 
@@ -139,14 +163,6 @@ pub struct ClusterRead {
     pub thresholds: Thresholds,
 }
 
-/// CPU or memory on a card.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CardMetric {
-    pub tile: MetricTile,
-    /// Against this member's own threshold.
-    pub level: ThresholdLevel,
-}
-
 /// One cluster's card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClusterCard {
@@ -158,8 +174,8 @@ pub struct ClusterCard {
     pub counts: ProblemCounts,
     /// Against this member's own thresholds.
     pub level: ThresholdLevel,
-    pub cpu: Option<CardMetric>,
-    pub memory: Option<CardMetric>,
+    pub cpu: Option<MetricTile>,
+    pub memory: Option<MetricTile>,
     pub(super) metrics_notice: Option<String>,
     /// The kinds its short-workloads count opens. Empty while they cannot be told apart.
     pub short_kinds: Vec<&'static str>,
@@ -200,6 +216,7 @@ impl ClusterCard {
         self.state = state;
         for tile in &mut self.tiles {
             tile.count = None;
+            tile.missing = self.state.missing();
             tile.level = ThresholdLevel::Unknown;
         }
         self.counts = ProblemCounts::from_fn(|_| None);
@@ -223,45 +240,6 @@ pub(in crate::ui) fn unreadable_state(availability: &Availability) -> Option<Car
         Availability::CannotBeChecked(_) => Some(CardState::Unavailable(
             "This cluster cannot be checked.".to_owned(),
         )),
-    }
-}
-
-/// How much of the allocatable `resource` the newest poll used, in percent.
-fn used_percent(telemetry: &ClusterTelemetry, resource: TrendResource) -> Option<u64> {
-    let allocatable = telemetry.snapshot.capacity.as_ref()?.allocatable();
-    let whole = match resource {
-        TrendResource::Cpu => allocatable.cpu?.nanos(),
-        TrendResource::Memory => allocatable.memory?.bytes(),
-    };
-    let used = telemetry.with_trends(|trends| {
-        trends
-            .series(
-                &telemetry.snapshot.cluster,
-                TrendScope::Total,
-                resource,
-                Timestamp::MIN,
-            )?
-            .last()
-            .flatten()
-    })?;
-    (whole > 0).then(|| (u128::from(used) * 100 / u128::from(whole)) as u64)
-}
-
-fn card_metric(
-    telemetry: &ClusterTelemetry,
-    tile: MetricTile,
-    resource: TrendResource,
-    metric: ThresholdMetric,
-    thresholds: &Thresholds,
-) -> CardMetric {
-    // A tile with no value has no current sample, so an old total must not set its level.
-    let percent = tile
-        .value
-        .as_ref()
-        .and_then(|_| used_percent(telemetry, resource));
-    CardMetric {
-        tile,
-        level: thresholds.evaluate(metric, percent),
     }
 }
 
@@ -310,6 +288,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         .map(|tile| match usable {
             Some(_) => tile,
             None => ProblemTile {
+                missing: state.missing(),
                 count: None,
                 level: ThresholdLevel::Unknown,
                 ..tile
@@ -329,40 +308,13 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
             (None, None, Some("No metrics-server installed.".to_owned()))
         }
         (
-            Some(telemetry),
+            Some(_),
             MetricsPanel::Tiles {
                 cpu,
                 memory,
                 notice,
             },
-        ) => {
-            let notice = notice.or_else(|| {
-                (cpu.value.is_none() || memory.value.is_none()).then(|| {
-                    match telemetry.snapshot.metrics {
-                        MetricsCheck::Current { nodes: 0 } => "No node metrics were returned.",
-                        _ => "Waiting for fresh metrics from all nodes.",
-                    }
-                    .to_owned()
-                })
-            });
-            (
-                Some(card_metric(
-                    telemetry,
-                    cpu,
-                    TrendResource::Cpu,
-                    ThresholdMetric::CpuPercent,
-                    &member.thresholds,
-                )),
-                Some(card_metric(
-                    telemetry,
-                    memory,
-                    TrendResource::Memory,
-                    ThresholdMetric::MemoryPercent,
-                    &member.thresholds,
-                )),
-                notice,
-            )
-        }
+        ) => (Some(cpu), Some(memory), notice),
     };
     let level = [cpu.as_ref(), memory.as_ref()]
         .into_iter()
@@ -473,10 +425,10 @@ pub(in crate::ui) fn count_link(
     }
 }
 
-fn metric_row(id: String, metric: &CardMetric, theme: &Theme) -> impl IntoElement {
+fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElement {
     v_flex()
         .id(SharedString::from(id))
-        .aria_label(metric.tile.description())
+        .aria_label(metric.description())
         .flex_1()
         .min_w_0()
         .gap_0p5()
@@ -484,22 +436,18 @@ fn metric_row(id: String, metric: &CardMetric, theme: &Theme) -> impl IntoElemen
             h_flex()
                 .justify_between()
                 .text_xs()
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(metric.tile.label),
-                )
+                .child(div().text_color(theme.muted_foreground).child(metric.label))
                 .child(
                     div()
                         .text_color(level_color(metric.level, theme))
-                        .child(metric.tile.shown_value().to_owned()),
+                        .child(metric.shown_value().to_owned()),
                 ),
         )
         .child(
             div()
                 .h(px(SPARKLINE_HEIGHT))
                 .w_full()
-                .child(sparkline(metric.tile.shape.clone(), theme.primary)),
+                .child(sparkline(metric.shape.clone(), theme.primary)),
         )
         .test_support()
 }

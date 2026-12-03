@@ -41,6 +41,7 @@ use super::super::external_secrets_set::ExternalSecretsSetView;
 use super::super::focus::release_unfocused_input;
 use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
+use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, Bind, CloseClusterSet, CloseDetail, DeleteClusterSet, FocusFilter, Forward,
     Guards, OpenClusterSet, OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow,
@@ -56,6 +57,7 @@ use super::super::validated_field::ValidatedField;
 use super::super::view_state::{ClusterSetsState, OpenSetState, SetGroupState, SetMemberState};
 #[cfg(any(test, feature = "automation"))]
 use super::WRITES_PAUSED;
+use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed, LEAVE_SET_QUESTION};
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -87,6 +89,8 @@ pub(super) struct ClusterSets {
     pub(super) restart: Task<()>,
     _enter: Vec<Subscription>,
     _admit: Task<()>,
+    /// The core's answer to whom an opening would admit, before its forwards question.
+    _preview: Task<()>,
     _io: Task<()>,
 }
 
@@ -101,6 +105,29 @@ pub(super) struct Gone {
 impl Gone {
     fn contains(&self, cluster: &str) -> bool {
         self.changed.contains(cluster) || self.disconnected.contains(cluster)
+    }
+}
+
+/// A cluster set as it was open: its saved id, if it has one, and its members. Two are the same
+/// set when both are; the label is only what it was called then.
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct OpenSet {
+    set_id: Option<String>,
+    /// Sorted.
+    members: Vec<ClusterId>,
+    label: String,
+}
+
+impl OpenSet {
+    /// What it is called, if it is a saved set.
+    pub(in crate::ui) fn saved_name(&self) -> Option<&str> {
+        self.set_id.as_ref().map(|_| self.label.as_str())
+    }
+}
+
+impl PartialEq for OpenSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.set_id == other.set_id && self.members == other.members
     }
 }
 
@@ -193,12 +220,28 @@ impl ClusterSets {
             tab_pins: HashMap::new(),
             restart: Task::ready(()),
             _admit: Task::ready(()),
+            _preview: Task::ready(()),
             _io: Task::ready(()),
         }
     }
 
     pub(super) fn is_open(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Whether leaving the unsaved open set was confirmed for the action under way.
+    pub(super) fn leave_confirmed(&self) -> bool {
+        self.leave_confirmed
+    }
+
+    pub(super) fn set_leave_confirmed(&mut self, confirmed: bool) {
+        self.leave_confirmed = confirmed;
+    }
+
+    /// Whether any set is saved.
+    #[cfg(test)]
+    pub(super) fn has_saved(&self) -> bool {
+        !self.saved.is_empty()
     }
 
     /// Whether a set is waiting for the core to admit it.
@@ -743,56 +786,130 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = self.check_saved::<DeleteClusterSet>(&action.name) {
+        self.ask_delete_set_confirmed(&action.name, None, window, cx);
+    }
+
+    /// Asks before deleting the saved set `name`, naming the port forwards closing it would
+    /// end, before anything is written. Going through here again with what was `confirmed`
+    /// deletes it, unless more would end by then: that asks again.
+    fn ask_delete_set_confirmed(
+        &mut self,
+        name: &str,
+        confirmed: Option<&Confirmed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let none = Confirmed::none();
+        if let Err(e) = self.check_saved::<DeleteClusterSet>(name) {
             tracing::warn!("{e}");
             return;
         }
-        let Some(id) = self.saved_id(&action.name) else {
+        let Some(id) = self.saved_id(name) else {
             return;
         };
-        let name = action.name.clone();
+        let mut text = "This removes the saved set and closes it if it is open. Its clusters and \
+                        kubeconfig are not changed."
+            .to_owned();
+        // What closing it would end, asked here: nothing is deleted before the answer.
+        let (forwards, named) = match self.deleting_closes(&id).then(|| {
+            let mv = self.leave_set_move();
+            self.unconfirmed_ends(&mv, confirmed.unwrap_or(&none), cx)
+        }) {
+            Some(Some((groups, named))) => (Some(groups), named),
+            _ => (None, confirmed.unwrap_or(&none).clone()),
+        };
+        if let Some(groups) = &forwards {
+            let n = port_forward_view::count_forwards(groups);
+            let stops = match n {
+                1 => "1 running port forward".to_owned(),
+                n => format!("{n} running port forwards"),
+            };
+            text = format!(
+                "{text} Closing it stops {stops}, {}. They do not come back by themselves.",
+                port_forward_view::describe_forwards(groups)
+            );
+        } else if let Some(confirmed) = confirmed {
+            // Confirmed, and nothing more would end since.
+            self.delete_set(id, confirmed.clone(), window, cx);
+            return;
+        }
+        if confirm::any_open(window, cx) {
+            self.refuse(ANOTHER_QUESTION_OPEN.to_owned(), cx);
+            return;
+        }
         let dialog = DialogText {
             title: format!("Delete {name}?"),
-            text: "This removes the saved set and closes it if it is open. Its clusters and \
-                   kubeconfig are not changed."
-                .to_owned(),
+            text,
             ok: "Delete".into(),
             cancel: "Cancel".into(),
             id: "delete-set-description",
             default_cancel: true,
         };
         let view = cx.weak_entity();
+        let name = name.to_owned();
         confirm::open(window, cx, dialog, move |window, cx| {
-            let id = id.clone();
-            let _ = view.update(cx, |ws, cx| ws.delete_set(id, window, cx));
+            let (name, named) = (name.clone(), named.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| {
+                    // Every check again: what would end may have grown meanwhile.
+                    ws.ask_delete_set_confirmed(&name, Some(&named), window, cx);
+                });
+            });
         });
     }
 
-    fn delete_set(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether deleting the saved set `id` closes what is open: the set itself, or one an open
+    /// of it on its way replaces ([`Self::close_deleted_set`]).
+    fn deleting_closes(&self, id: &str) -> bool {
+        let is_it = |set_id: &Option<String>| set_id.as_deref() == Some(id);
+        let open = self.sets.running.as_ref().is_some_and(|r| is_it(&r.set_id));
+        let pending = self.sets.opening.as_ref().is_some_and(|o| is_it(&o.set_id));
+        open || (pending && self.sets.is_open())
+    }
+
+    fn delete_set(
+        &mut self,
+        id: String,
+        confirmed: Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = id.clone();
         self.write_sets(
             move |dir| delete_cluster_set(dir, &target),
-            move |ws, window, cx| ws.close_deleted_set(&id, window, cx),
+            move |ws, window, cx| ws.close_deleted_set(&id, &confirmed, window, cx),
             window,
             cx,
         );
     }
 
-    /// Closes the view of a set just deleted. An open of it still on its way is called off. The
-    /// core may already run its members in place of another open set, so that set closes too;
-    /// with none open, the answer to the admission stops them and any other list stays.
-    fn close_deleted_set(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the view of a set just deleted, under what its question confirmed. An open of it
+    /// still on its way is called off. The core may already run its members in place of another
+    /// open set, so that set closes too; with none open, the answer to the admission stops them
+    /// and any other list stays. The set open is no longer the saved one: should it stay open
+    /// (a forward started since asks again, or an edit), it stays as an unsaved set.
+    fn close_deleted_set(
+        &mut self,
+        id: &str,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_it = |set_id: &Option<String>| set_id.as_deref() == Some(id);
-        let open = self.sets.running.as_ref().is_some_and(|r| is_it(&r.set_id));
+        let closes = self.deleting_closes(id);
         let pending = self.sets.opening.as_ref().is_some_and(|o| is_it(&o.set_id));
         if pending {
             // Called off whatever is answered about the view that is open.
             self.sets.opening = None;
         }
-        if open || (pending && self.sets.is_open()) {
-            self.close_set(&CloseClusterSet, window, cx);
-        } else if pending {
-            self.sets.opening = None;
+        // Deleting it was the answer about leaving it: it is not asked about as unsaved.
+        let mut confirmed = confirmed.clone();
+        if let Some(run) = self.sets.running.as_mut().filter(|r| is_it(&r.set_id)) {
+            run.set_id = None;
+            confirmed.leave_set = true;
+        }
+        if closes {
+            self.close_set_confirmed(&confirmed, window, cx);
         }
     }
 
@@ -944,6 +1061,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_set_confirmed(pins, saved, &Confirmed::none(), window, cx);
+    }
+
+    /// [`Self::open_set`], again after `confirmed` was: every question asks again, but only a
+    /// forward the forwards question did not name asks that one again.
+    fn open_set_confirmed(
+        &mut self,
+        pins: Vec<ClusterPin>,
+        saved: Option<SavedOpening>,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // As asked for: opening again after a question must open the same set.
         let again = (pins.clone(), saved.clone());
         if self.asks_before_leaving(window, cx, move |ws, window, cx| {
@@ -953,12 +1083,81 @@ impl Workspace {
             return;
         }
         let again = (pins.clone(), saved.clone());
-        if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
-            let (pins, saved) = again.clone();
-            ws.open_set(pins, saved, window, cx);
-        }) {
+        let asked = self.with_confirmed(confirmed, |ws| {
+            ws.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+                let (pins, saved) = again.clone();
+                ws.open_set(pins, saved, window, cx);
+            })
+        });
+        if asked {
             return;
         }
+        // Answered for this opening: carried past the core's preview below.
+        let confirmed = confirmed.leaving_set(self.sets.leave_confirmed());
+        if self.dock.read(cx).forward_groups(None, cx).is_empty() {
+            self.start_open_set(pins, saved, window, cx);
+            return;
+        }
+        // Which members the core would admit decides which forwards end: one pinned to a
+        // server its context no longer shows is dropped, and its forwards with it.
+        let preview = self.model.read(cx).core().preview_running_set(pins.clone());
+        self.sets._preview = cx.spawn_in(window, async move |this, cx| {
+            let previewed = preview.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.open_set_previewed(pins, saved, previewed, &confirmed, window, cx)
+            });
+        });
+    }
+
+    /// The forwards question for opening `pins`, once the core said whom it would admit. Too
+    /// few, or a refusal, changes nothing that runs: the opening goes on to say why.
+    fn open_set_previewed(
+        &mut self,
+        pins: Vec<ClusterPin>,
+        saved: Option<SavedOpening>,
+        previewed: Result<OpenedSet, String>,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let admitted = match &previewed {
+            Ok(set) if !set.members.is_empty() => Some(
+                set.members
+                    .iter()
+                    .map(|m| m.context().to_owned())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        if let Some(admitted) = admitted {
+            let mv = self.open_set_move(admitted);
+            let again = (pins.clone(), saved.clone());
+            if self.asks_before_ending_forwards(
+                &mv,
+                &LEAVE_SET_QUESTION,
+                confirmed,
+                window,
+                cx,
+                move |ws, confirmed, window, cx| {
+                    let (pins, saved) = again.clone();
+                    ws.open_set_confirmed(pins, saved, confirmed, window, cx);
+                },
+            ) {
+                return;
+            }
+            self.expect_forward_ends(&mv, cx);
+        }
+        self.start_open_set(pins, saved, window, cx);
+    }
+
+    /// Opening a set, once its questions are answered.
+    fn start_open_set(
+        &mut self,
+        pins: Vec<ClusterPin>,
+        saved: Option<SavedOpening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigated(cx);
         self.sets.error = None;
         let token = self.sets.next_opening;
@@ -1436,6 +1635,20 @@ impl Workspace {
 
     /// Every member of the open set, as admitted, with why a row of it cannot be acted on now, if
     /// so; `None` when no set is open. What a fleet action plans from.
+    /// Which cluster set is open: what a fleet run started from it holds, to tell later whether
+    /// the same set is still the open one.
+    pub(in crate::ui) fn open_set_identity(&self) -> Option<OpenSet> {
+        let run = self.sets.running.as_ref()?;
+        let mut members: Vec<ClusterId> =
+            run.members.iter().map(|m| m.context().to_owned()).collect();
+        members.sort_unstable();
+        Some(OpenSet {
+            set_id: run.set_id.clone(),
+            members,
+            label: run.label.clone(),
+        })
+    }
+
     pub(in crate::ui) fn set_members_to_act_on(
         &self,
         cx: &App,
@@ -1718,16 +1931,47 @@ impl Workspace {
     }
 
     fn close_set(&mut self, _: &CloseClusterSet, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_set_confirmed(&Confirmed::none(), window, cx);
+    }
+
+    /// Close Set, again after `confirmed` was: every question asks again, but only a forward
+    /// the forwards question did not name asks that one again.
+    fn close_set_confirmed(
+        &mut self,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.asks_before_leaving(window, cx, |ws, window, cx| {
             ws.close_set(&CloseClusterSet, window, cx)
         }) {
             return;
         }
-        if self.asks_before_leaving_set(window, cx, |ws, window, cx| {
-            ws.close_set(&CloseClusterSet, window, cx)
-        }) {
+        let asked = self.with_confirmed(confirmed, |ws| {
+            ws.asks_before_leaving_set(window, cx, |ws, window, cx| {
+                ws.close_set(&CloseClusterSet, window, cx)
+            })
+        });
+        if asked {
             return;
         }
+        let mv = self.leave_set_move();
+        if self.asks_before_ending_forwards(
+            &mv,
+            &LEAVE_SET_QUESTION,
+            confirmed,
+            window,
+            cx,
+            |ws, confirmed, window, cx| ws.close_set_confirmed(confirmed, window, cx),
+        ) {
+            return;
+        }
+        self.expect_forward_ends(&mv, cx);
+        self.close_set_now(window, cx);
+    }
+
+    /// Close Set, once its questions are answered.
+    fn close_set_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigated(cx);
         self.close_list(cx);
         let focus = self.focus.clone();

@@ -3,8 +3,8 @@
 
 // module-tests: dashboard_tests.rs
 
-use super::super::view_state::{DashboardState, WarningRowState};
-use super::{DashboardModel, DashboardView, WarningsPanel};
+use super::super::view_state::{DashboardState, WarningRowState, level_name};
+use super::{DashboardModel, DashboardView, MetricsPanel, WarningsPanel};
 
 impl DashboardView {
     pub(in crate::ui) fn view_state(&self) -> DashboardState {
@@ -14,11 +14,30 @@ impl DashboardView {
 
 impl DashboardModel {
     pub(in crate::ui) fn view_state(&self) -> DashboardState {
-        let (available, total, rows) = match &self.warnings {
-            WarningsPanel::Unavailable => (false, 0, &[][..]),
-            WarningsPanel::Rows { rows, total } => (true, *total, rows.as_slice()),
+        let (available, total, rows, notice) = match &self.warnings {
+            WarningsPanel::Unavailable(missing) => (
+                false,
+                0,
+                &[][..],
+                Some(missing.activity_note("Warning events")),
+            ),
+            WarningsPanel::Rows {
+                rows,
+                total,
+                notice,
+                ..
+            } => (true, *total, rows.as_slice(), notice.clone()),
+        };
+        let (cpu_level, memory_level) = match &self.metrics {
+            MetricsPanel::Tiles { cpu, memory, .. } => {
+                (Some(level_name(cpu.level)), Some(level_name(memory.level)))
+            }
+            MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None),
         };
         DashboardState {
+            cpu_level,
+            memory_level,
+            warnings_notice: notice,
             warnings_available: available,
             warnings_total: total,
             warnings: rows

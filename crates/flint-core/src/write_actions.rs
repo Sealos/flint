@@ -1380,14 +1380,14 @@ fn progress_of(
 
 /// What a drain does with a pod.
 #[derive(Debug, PartialEq, Eq)]
-enum PodPlan {
+pub(crate) enum PodPlan {
     Evict,
     Skip,
     Block(BlockedReason),
 }
 
 /// As `kubectl drain --ignore-daemonsets`, with its two opt-ins.
-fn plan(pod: &Pod, options: &DrainOptions) -> PodPlan {
+pub(crate) fn plan(pod: &Pod, options: &DrainOptions) -> PodPlan {
     if pod.annotations().contains_key(MIRROR_POD) {
         return PodPlan::Skip;
     }
@@ -1519,7 +1519,7 @@ fn stop_not_rechecked(report: &mut DrainReport, pods: &[Pod], error: ActionError
     report.stopped = Some(WriteError::NodeNotRechecked(Box::new(error.into())));
 }
 
-fn pod_name(pod: &Pod) -> PodName {
+pub(crate) fn pod_name(pod: &Pod) -> PodName {
     PodName {
         namespace: pod.namespace().unwrap_or_default(),
         name: pod.name_any(),

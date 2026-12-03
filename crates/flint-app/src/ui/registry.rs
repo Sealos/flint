@@ -39,7 +39,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use super::alert_center::{
-    InvestigateAlert, OpenAlert, SetClusterAlerts, ToggleDesktopNotifications,
+    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SetClusterAlerts,
+    ShowAlerts, ToggleDesktopNotifications,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -575,6 +576,14 @@ pub struct ToggleFleetTarget {
     pub cluster: String,
 }
 
+/// Under a fleet plan that cuts a cluster's dry-run diff: open that cluster's whole diff.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFleetDiff {
+    pub cluster: String,
+}
+
 actions!(
     cluster_sets,
     [
@@ -808,7 +817,15 @@ actions!(
         ApplyAcrossSet,
         /// Delete the selected object on every member of the running set, one at a time, after
         /// a per-member dry run and one confirmation.
-        DeleteAcrossSet
+        DeleteAcrossSet,
+        /// Open the results of this window's fleet run, running or ended.
+        ShowFleetRun,
+        /// Stop this window's fleet run before its next cluster.
+        StopFleetRun,
+        /// Review, dry-run and confirm again the clusters an ended fleet run did not try.
+        ContinueFleetRun,
+        /// Take the report of this window's ended fleet run away.
+        DismissFleetRun
     ]
 );
 
@@ -2864,6 +2881,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Notify about new problems on clusters watching all kinds.",
         )
         .of(C::Flint, S::App),
+        Spec::unit::<ShowAlerts>(
+            "Show Alerts",
+            "Focus the alerts button. Press Enter to open the inbox.",
+        )
+        .of(C::Flint, S::App),
+        Spec::with_args::<AcknowledgeAlert>(
+            "Acknowledge Alert…",
+            "Mark one alert as acknowledged.",
+            ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::unit::<AcknowledgeAllAlerts>(
+            "Acknowledge All Alerts",
+            "Mark every alert in the inbox as acknowledged.",
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
         Spec::with_args::<OpenAlert>("Open Alert…", "Open the cluster that raised an alert.", ALERT)
             .of(C::Flint, S::App)
             .hidden(),
@@ -3757,6 +3792,28 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              after a per-member dry run and one confirmation.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::unit::<ShowFleetRun>(
+            "Show Fleet Run Report",
+            "Open the results of this window's fleet run, while it runs or once it has ended.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<StopFleetRun>(
+            "Stop Fleet Run",
+            "Stop this window's fleet run before its next cluster. The cluster whose turn it is \
+             runs to its end.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ContinueFleetRun>(
+            "Continue Fleet Run on the Remaining Clusters",
+            "Review, dry-run and confirm again the clusters an ended fleet run did not try, then \
+             run on them.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<DismissFleetRun>(
+            "Dismiss Fleet Run Report",
+            "Take the report of this window's ended fleet run away.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<OpenSetMember>(
             "Open Set Member…",
             "Open the combined list filtered to one member.",
@@ -4034,6 +4091,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ToggleFleetTarget>(
             "Toggle Fleet Target…",
             "In a fleet action's target list, take a cluster out of the run or put it back.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Dialog)
+        .hidden(),
+        Spec::with_args::<ViewFleetDiff>(
+            "View Fleet Diff…",
+            "Under a fleet plan, open one cluster's whole dry-run diff.",
             CLUSTER,
         )
         .of(C::Cluster, S::Dialog)
