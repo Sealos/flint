@@ -82,7 +82,8 @@ use super::super::registry::{
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
-    ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
+    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, SuspendCronJob, UncordonNode,
+    UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -274,6 +275,12 @@ impl Workspace {
         })
         .bind::<UnprotectNode>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Unprotect, window, cx)
+        })
+        .bind::<SuspendCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::SuspendCronJob, window, cx)
+        })
+        .bind::<ResumeCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::ResumeCronJob, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -642,6 +649,12 @@ impl Workspace {
             })
             .when::<UnprotectNode>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Unprotect, cx).is_ok()
+            })
+            .when::<SuspendCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::SuspendCronJob, cx).is_ok()
+            })
+            .when::<ResumeCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::ResumeCronJob, cx).is_ok()
             })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()

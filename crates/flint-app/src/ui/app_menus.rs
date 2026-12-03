@@ -21,12 +21,13 @@ use super::registry::{
     LockCluster, MaximizeDock, OpenClusterOverview, OpenClusterSetDashboard, OpenLogs,
     OpenNamespaceFilter, OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler,
     ProtectNode, Refresh, RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler,
-    RetryConnection, SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet, ScaleObject,
-    SelectCluster, SelectNextCluster, SelectPreviousCluster, SetClusterTag, ShowAllNamespaces,
-    ShowDrainReport, ShowFleetRun, ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml,
-    StopFleetRun, ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleKeepWatching,
-    ToggleNavigation, ToggleSelectedClusterInChoice, UncordonNode, UnlockCluster, UnprotectNode,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    ResumeCronJob, RetryConnection, SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet,
+    ScaleObject, SelectCluster, SelectNextCluster, SelectPreviousCluster, SetClusterTag,
+    ShowAllNamespaces, ShowDrainReport, ShowFleetRun, ShowHelmReleases, ShowOverview,
+    ShowPortForwards, ShowYaml, StopFleetRun, SuspendCronJob, ToggleClusterPicking,
+    ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
+    ToggleSelectedClusterInChoice, UncordonNode, UnlockCluster, UnprotectNode, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -276,6 +277,9 @@ pub(super) fn resource_menu(enabled: Enabled) -> Menu {
         MenuItem::separator(),
         item(ProtectNode, enabled),
         item(UnprotectNode, enabled),
+        MenuItem::separator(),
+        item(SuspendCronJob, enabled),
+        item(ResumeCronJob, enabled),
         MenuItem::separator(),
         MenuItem::submenu(Menu::new("Across Cluster Set").items([
             item(ScaleAcrossSet, enabled),

@@ -640,6 +640,76 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
     }
 }
 
+// covers UP-160: a CronJob offers Suspend, or Resume Schedule once suspended, only once it has
+// loaded, and neither over a suspend field Flint can't read.
+#[gpui_kit::test]
+async fn a_cron_jobs_suspension_follows_its_loaded_spec(cx: &mut TestAppContext) {
+    use flint_core::SectionKind;
+
+    use super::row_actions_tests::show_loading;
+    use crate::ui::support_tests::{entry, section};
+    // The row menu looks up the CronJob's latest Job for Logs: it has none.
+    cx.update(|cx| {
+        cx.set_global(crate::ui::detail::TestJobLister(std::rc::Rc::new(
+            |_, _, _, _| Box::pin(async { Ok(None) }),
+        )));
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_alpha(cx, dir.path(), "").await;
+    let mut sections = standard_sections();
+    sections.push(section(
+        "batch",
+        SectionKind::ApiGroup,
+        vec![entry("batch", "cronjobs", "CronJob", "CronJobs", true)],
+    ));
+    t.connect_alpha(cx, sections.clone()).await;
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-alpha".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(sections))),
+            error: None,
+        },
+    );
+    let cron_jobs = objects(
+        KindId::new("batch", "cronjobs"),
+        &[("demo", "nightly", 0)],
+        SyncState::Synced,
+        1,
+    );
+    t.open_kind(cx, "cronjobs.batch", cron_jobs).await;
+    right_click(cx, &t, "nightly").await;
+    t.press(cx, "escape");
+    const ACTIONS: [&str; 2] = ["workspace::SuspendCronJob", "workspace::ResumeCronJob"];
+    let offered = |cx: &mut TestAppContext| {
+        let available = t.available(cx);
+        ACTIONS.map(|action| available.contains(&action))
+    };
+    show_loading(cx, &t);
+    assert_eq!(offered(cx), [false; 2], "nothing before the CronJob loads");
+    let cron_job = |spec: Value| {
+        fetched(json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "uid-nightly"},
+            "spec": spec,
+        }))
+    };
+    for (spec, expected) in [
+        (json!({"schedule": "0 3 * * *"}), [true, false]),
+        (json!({"suspend": false}), [true, false]),
+        (json!({"suspend": true}), [false, true]),
+        (json!({"suspend": "yes"}), [false, false]),
+    ] {
+        show_fetched(cx, &t, cron_job(spec.clone()));
+        assert_eq!(offered(cx), expected, "{spec}");
+    }
+    show_fetched(cx, &t, cron_job(json!({"suspend": true})));
+    let refused = t.dispatch(cx, "workspace::SuspendCronJob", Value::Null);
+    assert!(refused.is_err(), "{refused:?}");
+}
+
 // covers UP-135: an HPA's Hold Replicas and Resume wait for it to load; once it has, Resume is
 // offered only over a saved hold Flint reads, and neither is offered over one it can't read or
 // on an HPA a KEDA ScaledObject runs. An HPA has no Pause.

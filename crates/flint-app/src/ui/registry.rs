@@ -351,7 +351,13 @@ actions!(
         ProtectNode,
         /// Remove the selected Karpenter node's protection from disruption, after a review and a
         /// confirmation.
-        UnprotectNode
+        UnprotectNode,
+        /// Stop the selected CronJob from starting Jobs on its schedule, after a review and a
+        /// confirmation.
+        SuspendCronJob,
+        /// Let the selected suspended CronJob start Jobs on its schedule again, after a review
+        /// and a confirmation.
+        ResumeCronJob
     ]
 );
 actions!(
@@ -4086,6 +4092,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<UnprotectNode>(
             "Allow Disruption of Selected Node",
             "Let Karpenter disrupt the selected node it manages again, after a confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<SuspendCronJob>(
+            "Suspend Selected CronJob",
+            "Stop the selected CronJob from starting Jobs on its schedule, after a confirmation. \
+             Jobs already running keep running.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ResumeCronJob>(
+            "Resume Selected CronJob",
+            "Let the selected suspended CronJob start Jobs on its schedule again, after a \
+             confirmation.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(
