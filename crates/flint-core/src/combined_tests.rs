@@ -246,6 +246,45 @@ fn columns_are_the_union_by_name_after_the_cluster_column() {
 }
 
 #[test]
+fn namespaces_of_two_clusters_merge_without_the_aggregate_columns() {
+    let columns = || {
+        vec![
+            name_col(),
+            column("Status", ColumnRole::Value),
+            age_col(),
+            column("Problems", ColumnRole::NamespaceProblems),
+            column("Pods", ColumnRole::NamespacePods),
+            column("CPU", ColumnRole::NamespaceCpu),
+            column("Memory", ColumnRole::NamespaceMemory),
+        ]
+    };
+    let namespace_row = |name: &str, uid: &str| {
+        let mut r = (*row("", name, uid, &[text("Active")])).clone();
+        r.namespace = None;
+        r.cells = vec![
+            Cell::Name,
+            text("Active"),
+            Cell::Age,
+            Cell::Empty,
+            Cell::Empty,
+        ]
+        .into_iter()
+        .chain([Cell::Empty, Cell::Empty])
+        .collect();
+        Arc::new(r)
+    };
+    let snap = |cluster: &str, uid: &str| {
+        let mut s = (*snapshot(cluster, columns(), vec![namespace_row("demo", uid)])).clone();
+        s.kind = KindId::new("", "namespaces");
+        s.namespaced = false;
+        Arc::new(s)
+    };
+    let list = list(vec![snap("prod", "u1"), snap("dev", "u2")]);
+    assert_eq!(names(&list), ["Cluster", "Name", "Status", "Age"]);
+    assert_eq!(list.members().len(), 2);
+}
+
+#[test]
 fn a_new_column_lands_after_its_neighbour_not_after_age() {
     let list = list(vec![
         snapshot("a", vec![name_col(), value("Status"), age_col()], vec![]),
