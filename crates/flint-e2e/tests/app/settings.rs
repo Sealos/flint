@@ -154,6 +154,53 @@ fn up_67_settings_sets_a_threshold_and_a_cluster_override() -> Result<()> {
     Ok(())
 }
 
+// covers UP-67: values typed by hand into settings.toml are what Settings shows, and what the
+// app keeps when it saves. A global value and an override pinned to this cluster's server load
+// as typed; a value out of range falls back to the default for that field alone.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_67_thresholds_typed_in_settings_toml_are_loaded_and_kept() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let server = cluster.fake_server().expect("a fake server").url();
+    let typed = format!(
+        "[thresholds]\ncpu_percent = 90\nmemory_percent = 500\n\n\
+         [[thresholds.clusters]]\ncontext = \"{}\"\nserver = \"{server}\"\ncpu_percent = 80\n",
+        cluster.context
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig).settings(&typed))?;
+    connect(&app, &cluster.context)?;
+
+    app.press_key("secondary-,")?;
+    app.wait_for("/settings/open", Equals(true.into()))?;
+    app.dispatch(
+        "settings::ShowSettingsSection",
+        json!({ "section": "thresholds" }),
+    )?;
+    let state = app.wait_for("/settings/thresholds/global/cpu_percent", Equals(90.into()))?;
+    let thresholds = &state["settings"]["thresholds"];
+    assert_eq!(
+        thresholds["global"]["memory_percent"],
+        Value::Null,
+        "{thresholds}"
+    );
+    assert_eq!(thresholds["rejected"], json!([]), "{thresholds}");
+
+    // This cluster's override: its own CPU value, the global one for everything else.
+    let row = &thresholds["overrides"][0];
+    assert_eq!(row["cluster"], cluster.context.as_str(), "{row}");
+    assert_eq!(row["bound"], true, "{row}");
+    assert_eq!(row["thresholds"]["cpu_percent"], 80, "{row}");
+    assert_eq!(row["thresholds"]["memory_percent"], Value::Null, "{row}");
+    app.screenshot("up67-typed-in-settings-toml")?;
+
+    // Nothing was edited, so the typed file is as it was.
+    assert_eq!(state["settings"]["edited"], json!([]));
+    let stored = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    assert!(stored.contains("cpu_percent = 80"), "{stored}");
+    assert!(stored.contains("memory_percent = 500"), "{stored}");
+    Ok(())
+}
+
 // covers UP-127
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
