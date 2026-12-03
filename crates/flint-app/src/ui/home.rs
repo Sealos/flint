@@ -1224,6 +1224,7 @@ mod tests {
                 )
                 .remove(0);
                 card.card.state = state.clone();
+                card.card.complete = *state == CardState::Live;
                 card.card.problems = problems.clone().map(Into::into);
                 card
             })
