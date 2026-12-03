@@ -1281,7 +1281,11 @@ impl Workspace {
     }
 
     /// [`Self::sessions_blocked`] as the cluster's own connection says.
-    fn cluster_sessions_blocked(&self, cluster: &str, cx: &App) -> Option<String> {
+    pub(in crate::ui) fn cluster_sessions_blocked(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Option<String> {
         let summary = self.cluster_summary(cluster, cx);
         // Only the words depend on the cause: whether this blocks is decided around it.
         let waiting = || {

@@ -2479,3 +2479,139 @@ async fn a_fleet_from_home_leaves_out_a_cluster_that_moved_since_home_showed_it(
     assert_eq!(all_writes(&elsewhere), 0);
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
+
+// covers UP-103: the core admits a cluster for a fleet action from Home only on the connection
+// Home drew it on. A context moved away and back at the same URL after Home drew it is a cluster
+// Home never showed, even before the window catches up: admitted by its server alone it would
+// pass, held to what Home drew it is left out as changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_from_home_is_admitted_only_on_the_connections_home_drew() {
+    use flint_core::handle::LeftOutReason;
+    let fleet = Fleet::start(&[]).await;
+    let drawn = fleet.core.handle.connection_identities().await;
+    let pins = || -> Vec<ClusterPin> {
+        NAMES
+            .iter()
+            .map(|name| ClusterPin::new(*name, fleet.server(name).url()))
+            .collect()
+    };
+    let with_drawn = || {
+        pins()
+            .into_iter()
+            .map(|pin| {
+                let connection = drawn.get(&pin.context).cloned();
+                (pin, connection)
+            })
+            .collect::<Vec<_>>()
+    };
+    let admitted = fleet
+        .core
+        .handle
+        .preview_running_set_drawn(with_drawn())
+        .await
+        .unwrap();
+    assert_eq!(admitted.members.len(), 3, "{:?}", admitted.left_out);
+
+    let elsewhere = FakeApiServer::start_with(finished()).await.unwrap();
+    fleet.repoint_b(&elsewhere).await;
+    fleet.repoint_b(fleet.server("b")).await;
+    let by_server = fleet.core.handle.preview_running_set(pins()).await.unwrap();
+    assert!(
+        by_server.members.iter().any(|m| m.context() == "b"),
+        "the same URL again passes a check by server alone: {:?}",
+        by_server.left_out
+    );
+
+    let admitted = fleet
+        .core
+        .handle
+        .preview_running_set_drawn(with_drawn())
+        .await
+        .unwrap();
+    let members: Vec<&str> = admitted.members.iter().map(|m| m.context()).collect();
+    assert_eq!(members, ["a", "c"]);
+    let left: Vec<_> = admitted
+        .left_out
+        .iter()
+        .map(|l| (l.context.as_str(), l.reason))
+        .collect();
+    assert_eq!(left, [("b", LeftOutReason::Changed)]);
+
+    // One drawn with no connection is never admitted: with b changed, a alone is too few.
+    let mut none_for_c = with_drawn();
+    none_for_c[2].1 = None;
+    let admitted = fleet
+        .core
+        .handle
+        .preview_running_set_drawn(none_for_c)
+        .await
+        .unwrap();
+    assert!(admitted.members.is_empty(), "{:?}", admitted.left_out);
+    assert_eq!(all_writes(&elsewhere), 0);
+}
+
+// covers UP-103: a fleet plan from Home binds each cluster's review to the connection Home drew
+// it on, in the core: one the core has on another connection at the same URL is refused before
+// its review, with no dry run. Continue's plan is held the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_bound_to_a_drawn_connection_is_refused_once_it_changed() {
+    let fleet = Fleet::start(&[]).await;
+    let drawn = fleet.core.handle.connection_identities().await;
+    let elsewhere = FakeApiServer::start_with(finished()).await.unwrap();
+    fleet.repoint_b(&elsewhere).await;
+    fleet.repoint_b(fleet.server("b")).await;
+    let b = fleet.server("b");
+    let before = all_writes(b);
+
+    let mut plan = FleetPlan::new(
+        FleetAction::Scale { to: 5 },
+        object(),
+        fleet.members.clone(),
+    )
+    .unwrap();
+    for name in NAMES {
+        plan = plan
+            .with_drawn_connection(name, drawn[name].clone())
+            .unwrap();
+    }
+    let preview = fleet.core.handle.preview_fleet(plan).await;
+    assert_eq!(preview.entries()[0].refusal(), None);
+    assert_eq!(
+        preview.entries()[1].refusal(),
+        Some(&WriteError::ConnectionChanged)
+    );
+    assert_eq!(preview.entries()[2].refusal(), None);
+    assert_eq!(all_writes(b), before, "not even a dry run");
+    assert!(matches!(
+        FleetPlan::new(FleetAction::Delete, object(), fleet.members.clone())
+            .unwrap()
+            .with_drawn_connection("elsewhere", drawn["a"].clone()),
+        Err(flint_core::fleet::FleetPlanError::NotAMember(_))
+    ));
+}
+
+// covers UP-103: a fleet action from Home binds every cluster whose row showed the workload's
+// uid to it, not only one: the same name deleted and created again on any of them is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_cluster_is_bound_to_the_uid_its_row_showed() {
+    let fleet = Fleet::start(&[]).await;
+    for name in ["b", "c"] {
+        fleet
+            .server(name)
+            .set_object(&deployments(), deployment("uid-again", 2));
+    }
+    let plan = FleetPlan::new(FleetAction::RolloutRestart, object(), fleet.members.clone())
+        .unwrap()
+        .with_shown_uid("a", "uid-0")
+        .unwrap()
+        .with_shown_uid("b", "uid-1")
+        .unwrap()
+        .with_shown_uid("c", "uid-2")
+        .unwrap();
+    let preview = fleet.core.handle.preview_fleet(plan).await;
+    assert_eq!(preview.entries()[0].refusal(), None);
+    assert_eq!(preview.entries()[1].refusal(), Some(&WriteError::Replaced));
+    assert_eq!(preview.entries()[2].refusal(), Some(&WriteError::Replaced));
+    assert_eq!(all_writes(fleet.server("b")), 0);
+    assert_eq!(all_writes(fleet.server("c")), 0);
+}

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
 use flint_core::problems::{
@@ -36,6 +37,8 @@ pub(in crate::ui) struct CrossClusterProblems {
     expandable: bool,
     /// Every row is shown, with [`Self::expandable`].
     expanded: bool,
+    /// [`Self::workload_groups`], worked out once from `rows` when the list is built.
+    groups: Arc<[WorkloadGroup]>,
 }
 
 /// The Deployment, StatefulSet or DaemonSet a problem row names: a fleet action from Home acts
@@ -49,8 +52,9 @@ pub(in crate::ui) struct ProblemWorkload {
 
 impl ProblemWorkload {
     /// The workload `row` names, as it opens it: the row's own subject, or the controller a row
-    /// of several problems groups under. A row about one pod names no workload.
-    fn of(row: &problem_list::ProblemRow) -> Option<Self> {
+    /// of several problems groups under. A row about one pod names no workload. With it, the
+    /// workload's uid when the row's subject is that workload and its uid is known.
+    fn of(row: &problem_list::ProblemRow) -> Option<(Self, Option<String>)> {
         let (_, _, namespace, _) = subject_parts(&row.subject);
         let workload = match (&row.owner, &row.subject) {
             (Some(owner), _) if row.count > 1 => Self {
@@ -65,7 +69,15 @@ impl ProblemWorkload {
             },
             _ => return None,
         };
-        (!workload.namespace.is_empty() && !workload.name.is_empty()).then_some(workload)
+        let uid = match &row.subject {
+            ProblemSubject::Workload {
+                kind, name, uid, ..
+            } if *kind == workload.kind && *name == workload.name => {
+                uid.clone().filter(|uid| !uid.is_empty())
+            }
+            _ => None,
+        };
+        (!workload.namespace.is_empty() && !workload.name.is_empty()).then_some((workload, uid))
     }
 
     /// Its kind's plural, in the `apps` group.
@@ -122,20 +134,23 @@ pub(in crate::ui) struct WorkloadGroup {
     pub on: Vec<WorkloadOn>,
 }
 
-/// One cluster of a [`WorkloadGroup`]: the context, the server its row was read from, and the
-/// feed its card was read from.
+/// One cluster of a [`WorkloadGroup`]: the context, the server its row was read from, the feed
+/// its card was read from, and the workload's uid there when a row of it says it.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct WorkloadOn {
     pub cluster: String,
     pub server: Option<String>,
     pub feed: Option<FeedId>,
+    /// The uid of the first of its rows that names one: a fleet action's review there is bound
+    /// to it, so the same name deleted and created again is refused.
+    pub uid: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     open: OpenObject,
-    /// The workload it names, if any.
-    workload: Option<ProblemWorkload>,
+    /// The workload it names, if any, and its uid when the row says it.
+    workload: Option<(ProblemWorkload, Option<String>)>,
     feed: Option<FeedId>,
     cluster: String,
     object: String,
@@ -220,6 +235,48 @@ impl Row {
     }
 }
 
+/// [`CrossClusterProblems::workload_groups`] of `rows`, in one pass: each workload and each of
+/// its clusters is looked up by key, not by scanning the groups.
+fn workload_groups(rows: &[Row]) -> Vec<WorkloadGroup> {
+    let mut groups: Vec<WorkloadGroup> = Vec::new();
+    let mut index: HashMap<&ProblemWorkload, usize> = HashMap::new();
+    let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
+    for row in rows {
+        let (Some((workload, uid)), Some(cluster)) = (&row.workload, &row.open.cluster) else {
+            continue;
+        };
+        let group = *index.entry(workload).or_insert_with(|| {
+            groups.push(WorkloadGroup {
+                workload: workload.clone(),
+                on: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        match seen.get(&(group, cluster.as_str())) {
+            // A cluster with two rows about it (a stuck rollout and its crashing pods) is one
+            // cluster of the group, bound to the first uid its rows say.
+            Some(&at) => {
+                let on = &mut groups[group].on[at];
+                if on.uid.is_none() {
+                    on.uid = uid.clone();
+                }
+            }
+            None => {
+                let on = &mut groups[group].on;
+                seen.insert((group, cluster.as_str()), on.len());
+                on.push(WorkloadOn {
+                    cluster: cluster.clone(),
+                    server: row.open.server.clone(),
+                    feed: row.feed.clone(),
+                    uid: uid.clone(),
+                });
+            }
+        }
+    }
+    groups.retain(|group| group.on.len() > 1);
+    groups
+}
+
 fn age(age: SignedDuration) -> String {
     let seconds = age.as_secs();
     match seconds {
@@ -254,18 +311,20 @@ impl CrossClusterProblems {
             .collect();
         partial.sort_unstable();
         let list = problem_list::build_capped(inputs, now, usize::MAX);
+        let rows: Vec<Row> = list
+            .rows
+            .into_iter()
+            .map(|row| {
+                let card = cards[row.cluster.as_str()].expect("a row has a card");
+                Row::new(row, card)
+            })
+            .collect();
         Self {
             partial,
             expandable: false,
             expanded: false,
-            rows: list
-                .rows
-                .into_iter()
-                .map(|row| {
-                    let card = cards[row.cluster.as_str()].expect("a row has a card");
-                    Row::new(row, card)
-                })
-                .collect(),
+            groups: workload_groups(&rows).into(),
+            rows,
             total: list.total,
             covered: list.covered_clusters,
             not_covered: list.not_covered,
@@ -350,31 +409,9 @@ impl CrossClusterProblems {
 
     /// Each workload that has a problem row on more than one cluster, with those clusters in the
     /// list's order, the worst first. Every row counts, shown or not: the plan names every
-    /// cluster before anything runs.
-    pub fn workload_groups(&self) -> Vec<WorkloadGroup> {
-        let mut groups: Vec<WorkloadGroup> = Vec::new();
-        for row in &self.rows {
-            let (Some(workload), Some(cluster)) = (&row.workload, &row.open.cluster) else {
-                continue;
-            };
-            let on = WorkloadOn {
-                cluster: cluster.clone(),
-                server: row.open.server.clone(),
-                feed: row.feed.clone(),
-            };
-            match groups.iter_mut().find(|g| g.workload == *workload) {
-                // A cluster with two rows about it (a stuck rollout and its crashing pods) is one
-                // cluster of the group.
-                Some(group) if group.on.iter().any(|o| o.cluster == *cluster) => {}
-                Some(group) => group.on.push(on),
-                None => groups.push(WorkloadGroup {
-                    workload: workload.clone(),
-                    on: vec![on],
-                }),
-            }
-        }
-        groups.retain(|group| group.on.len() > 1);
-        groups
+    /// cluster before anything runs. Worked out when the list is built, not on each call.
+    pub fn workload_groups(&self) -> &[WorkloadGroup] {
+        &self.groups
     }
 
     /// Whether every cluster in scope was read in full, so an empty list means none.

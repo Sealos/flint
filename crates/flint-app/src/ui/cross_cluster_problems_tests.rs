@@ -493,4 +493,93 @@ fn a_workload_with_rows_on_several_clusters_is_one_group() {
     on.sort_unstable();
     assert_eq!(on, [("a", Some("https://a")), ("b", Some("https://b"))]);
     assert!(group.on.iter().all(|on| on.feed.is_some()));
+    assert!(
+        group.on.iter().all(|on| on.uid.is_none()),
+        "no row says one"
+    );
+}
+
+/// A short-replicas problem on the Deployment `name` itself, with `uid` if known.
+fn short(cluster: &str, name: &str, uid: Option<&str>, since: i64) -> Problem {
+    Problem {
+        id: ProblemId {
+            cluster: cluster.into(),
+            kind: ProblemKind::WorkloadShort,
+            subject: ProblemSubject::Workload {
+                kind: WorkloadKind::Deployment,
+                namespace: "demo".into(),
+                name: name.into(),
+                uid: uid.map(Into::into),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: Some(at(since)),
+    }
+}
+
+// covers UP-103: each cluster of a group carries the workload's uid where one of its rows says
+// it, even when its first row is about the workload's pods, so a fleet action from Home binds
+// that cluster's review to it.
+#[test]
+fn a_group_carries_each_clusters_workload_uid() {
+    let cards = [
+        card("a", vec![short("a", "web", Some("uid-a"), 100)], vec![]),
+        card(
+            "b",
+            vec![
+                crash("b", "web-1", 170, Some("web")),
+                crash("b", "web-2", 170, Some("web")),
+                short("b", "web", Some("uid-b"), 100),
+            ],
+            vec![],
+        ),
+        card("c", vec![short("c", "web", None, 100)], vec![]),
+    ];
+    let list = CrossClusterProblems::build(
+        cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
+        at(180),
+    );
+    let groups = list.workload_groups();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let mut uids: Vec<(&str, Option<&str>)> = groups[0]
+        .on
+        .iter()
+        .map(|on| (on.cluster.as_str(), on.uid.as_deref()))
+        .collect();
+    uids.sort_unstable();
+    assert_eq!(
+        uids,
+        [("a", Some("uid-a")), ("b", Some("uid-b")), ("c", None)]
+    );
+}
+
+// covers UP-103: grouping a long list by workload is one pass, worked out when the list is
+// built: 50,000 rows on 5 clusters take well under a second, and asking again costs nothing.
+#[test]
+fn grouping_a_long_problem_list_is_linear_and_built_once() {
+    let clusters = ["a", "b", "c", "d", "e"];
+    let cards: Vec<ClusterCard> = clusters
+        .iter()
+        .map(|cluster| {
+            let problems = (0..10_000)
+                .map(|i| short(cluster, &format!("web-{i}"), None, 100))
+                .collect();
+            card(cluster, problems, vec![])
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let list = CrossClusterProblems::build(
+        cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
+        at(180),
+    );
+    let groups = list.workload_groups();
+    assert_eq!(groups.len(), 10_000);
+    assert!(groups.iter().all(|group| group.on.len() == 5));
+    let again = list.workload_groups();
+    assert!(std::ptr::eq(groups, again), "not worked out again");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

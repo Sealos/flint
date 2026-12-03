@@ -4,11 +4,14 @@
 //! Home adds no path to a write. A click names the workload and the clusters its rows are on,
 //! with each cluster's feed and connection as Home drew them, and is refused unless Home still
 //! shows exactly those rows, each on that connection. The core then admits each cluster on the
-//! server its row was read from, under the checks that admit a cluster set's member, without
-//! opening a set or connecting anything; it is held to that again once the core has answered.
-//! From there it is a cluster set's fleet action: the same preview, plan, confirmation and run.
-//! A cluster that is not connected, paused or protected is left out with why, and the run stops
-//! once any acting cluster's connection is no longer the one it was reviewed on.
+//! server its row was read from and on exactly the connection Home drew it on, under the checks
+//! that admit a cluster set's member, without opening a set or connecting anything; it is held
+//! to that again once the core has answered. From there it is a cluster set's fleet action: the
+//! same preview, plan, confirmation and run, with each cluster's review bound to the workload's
+//! uid its row showed and, in the core, to the connection Home drew. A cluster that is not
+//! connected, paused or protected is left out with why, by its own checks and not any cluster
+//! set's row, and the run stops once any acting cluster's connection is no longer the one it was
+//! reviewed on. Continue holds the clusters left to the same connections and uids.
 
 use flint_core::ConnectionIdentity;
 use flint_core::KindId;
@@ -30,12 +33,25 @@ use super::super::registry::FleetFromHomeProblem;
 use super::super::workspace::Workspace;
 use super::{Origin, Planned, ask_replicas, plan_from, refusal, start_preview};
 
-/// A cluster of a Home fleet action as Home drew it: its card's feed and its connection then.
+/// A cluster of a Home fleet action as Home drew it: its card's feed, its connection then, and
+/// the workload's uid its row showed, if any.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct DrawnTarget {
     pub cluster: String,
     pub feed: Option<FeedId>,
     pub connection: Option<ConnectionIdentity>,
+    pub uid: Option<String>,
+}
+
+/// A cluster the core admitted for a Home fleet action, as Home drew it: what its review, and a
+/// Continue's, is held to.
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct HomeMember {
+    pub member: AdmittedMember,
+    /// The connection Home drew it on, which the core admitted it on.
+    pub connection: ConnectionIdentity,
+    /// The workload's uid its row showed, if any.
+    pub uid: Option<String>,
 }
 
 /// A workload Home shows a problem of on several clusters, and the fleet actions it offers on
@@ -92,16 +108,12 @@ fn size_refusal(count: usize) -> Option<String> {
 }
 
 /// The fleet actions Home offers on each of `groups`, with each cluster as drawn now.
-pub(in crate::ui) fn offers(
-    ws: &Workspace,
-    groups: Vec<WorkloadGroup>,
-    cx: &App,
-) -> Vec<HomeFleet> {
+pub(in crate::ui) fn offers(ws: &Workspace, groups: &[WorkloadGroup], cx: &App) -> Vec<HomeFleet> {
     let names = ws.cluster_names(cx);
     let running = (super::running(ws, cx) > 0)
         .then(|| "a fleet run is still going in this window".to_owned());
     groups
-        .into_iter()
+        .iter()
         .map(|group| {
             let why = running.clone().or_else(|| size_refusal(group.on.len()));
             let drawn: Vec<DrawnTarget> = group
@@ -113,6 +125,7 @@ pub(in crate::ui) fn offers(
                     connection: ws
                         .cluster_summary(&on.cluster, cx)
                         .and_then(|summary| summary.connection_identity()),
+                    uid: on.uid.clone(),
                 })
                 .collect();
             let action = |choice: FleetChoice| {
@@ -134,7 +147,7 @@ pub(in crate::ui) fn offers(
                 restart: action(FleetChoice::RolloutRestart),
                 scale: (group.workload.kind != WorkloadKind::DaemonSet)
                     .then(|| action(FleetChoice::Scale)),
-                workload: group.workload,
+                workload: group.workload.clone(),
             }
         })
         .collect()
@@ -177,9 +190,9 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
     let on: Vec<WorkloadOn> = ws
         .home_problems(cx)
         .workload_groups()
-        .into_iter()
+        .iter()
         .find(|group| group.workload == workload)
-        .map(|group| group.on)
+        .map(|group| group.on.clone())
         .unwrap_or_default();
     let changed = || {
         "Home no longer shows this problem on the same clusters and connections. Look at Home \
@@ -215,7 +228,7 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
                 .find(|d| d.cluster == *cluster)
                 .ok_or_else(changed)?;
             let feed_moved = shown.feed.is_some() && shown.feed != row.feed;
-            if feed_moved || shown.connection != connection {
+            if feed_moved || shown.connection != connection || shown.uid != row.uid {
                 return Err(changed());
             }
         }
@@ -224,6 +237,7 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
             cluster: cluster.clone(),
             feed: row.feed.clone(),
             connection,
+            uid: row.uid.clone(),
         });
     }
     Ok(Checked {
@@ -275,7 +289,13 @@ pub(in crate::ui) fn request(
         drawn: checked.drawn,
         ..action.clone()
     };
-    let admit = ws.core(cx).preview_running_set(checked.pins);
+    // The core admits each cluster only on the connection Home drew, even before this window
+    // has caught up with a change.
+    let pins = checked.pins.into_iter().zip(held.drawn.iter());
+    let admit = ws.core(cx).preview_running_set_drawn(
+        pins.map(|(pin, drawn)| (pin, drawn.connection.clone()))
+            .collect(),
+    );
     let handle = window.window_handle();
     let task = cx.spawn(async move |this, cx| {
         let admitted = admit.await;
@@ -314,7 +334,29 @@ fn admitted_then(
             return;
         }
     };
-    let mut planned = plan_admitted(ws, opened.members, &action.clusters, cx);
+    // Each admitted cluster with what Home drew of it. The core admitted only clusters on the
+    // connection drawn, so one without it is not acted on.
+    let mut members = Vec::new();
+    let mut refused = Vec::new();
+    for member in opened.members {
+        let drawn = checked.drawn.iter().find(|d| d.cluster == member.context());
+        match drawn.and_then(|d| Some((d.connection.clone()?, d.uid.clone()))) {
+            Some((connection, uid)) => members.push(HomeMember {
+                member,
+                connection,
+                uid,
+            }),
+            None => refused.push((
+                member.context().to_owned(),
+                format!(
+                    "{} changed since Home showed it",
+                    names.exact(member.context())
+                ),
+            )),
+        }
+    }
+    let mut planned = plan_admitted(ws, members, &action.clusters, cx);
+    planned.refused.extend(refused);
     for left in &opened.left_out {
         let why = left_out_why(left, &names);
         planned.refused.push((left.context.clone(), why));
@@ -340,22 +382,43 @@ fn admitted_then(
 }
 
 /// The plan of a Home fleet action on `only` of the clusters `admitted` for it, in that order,
-/// each left out where a cluster set's member would be. Also what Continue plans on: the
-/// clusters as admitted then, which the core refuses once changed.
+/// each left out where its own cluster's checks say, or once its connection is not the one Home
+/// drew. Each review is bound to that connection and to the uid its row showed. Also what
+/// Continue plans on: the clusters as admitted then, which a credentials change and restore at
+/// the same server no longer matches.
 pub(super) fn plan_admitted(
     ws: &Workspace,
-    admitted: Vec<AdmittedMember>,
+    admitted: Vec<HomeMember>,
     only: &[String],
     cx: &App,
 ) -> Planned {
     let names = ws.cluster_names(cx);
-    let chosen = only
+    let chosen: Vec<&HomeMember> = only
         .iter()
-        .filter_map(|cluster| admitted.iter().find(|m| m.context() == cluster))
-        .map(|member| (member.clone(), None))
+        .filter_map(|cluster| admitted.iter().find(|m| m.member.context() == cluster))
         .collect();
-    let mut planned = plan_from(ws, &names, chosen, None, cx);
-    planned.origin = Origin::Home(admitted);
+    let members = chosen
+        .iter()
+        .map(|home| {
+            let cluster = home.member.context();
+            let now = ws
+                .cluster_summary(cluster, cx)
+                .and_then(|summary| summary.connection_identity());
+            let why = (now.as_ref() != Some(&home.connection))
+                .then(|| format!("{} changed since Home showed it", names.exact(cluster)));
+            (home.member.clone(), why)
+        })
+        .collect();
+    let shown = chosen
+        .iter()
+        .filter_map(|home| Some((home.member.context().to_owned(), home.uid.clone()?)))
+        .collect();
+    let drawn = chosen
+        .iter()
+        .map(|home| (home.member.context().to_owned(), home.connection.clone()))
+        .collect();
+    let mut planned = plan_from(ws, &names, members, shown, Origin::Home(admitted), cx);
+    planned.drawn = drawn;
     planned.order = only.to_vec();
     planned
 }

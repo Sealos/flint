@@ -46,7 +46,7 @@ use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetResult,
     FleetSkip, FleetStatus,
 };
-use flint_core::handle::AdmittedMember;
+use flint_core::handle::{AdmittedMember, ConnectionIdentity};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -155,8 +155,12 @@ struct Planned {
     acting: Vec<AdmittedMember>,
     guards: Vec<ConnectionGuard>,
     refused: Vec<(String, String)>,
-    /// The selected row's member and the uid it shows: that member's review is bound to it.
-    shown: Option<(String, String)>,
+    /// Each member and the uid shown of the object there (the selected row's, or each Home row's
+    /// that says one): that member's review is bound to it.
+    shown: Vec<(String, String)>,
+    /// Each member and the connection it was drawn on (Home's), which the core holds its review
+    /// to: a member the core has on another connection is refused before its review.
+    drawn: Vec<(String, ConnectionIdentity)>,
     /// Where it was started from.
     origin: Origin,
     /// The ended run it continues, if it is a Continue.
@@ -168,9 +172,10 @@ struct Planned {
 enum Origin {
     /// From a row of this cluster set.
     Set(Option<OpenSet>),
-    /// From Home's problem list, on these clusters as they were admitted then: Continue plans on
-    /// them as they were, and the core refuses any that changed since.
-    Home(Vec<AdmittedMember>),
+    /// From Home's problem list, on these clusters as they were admitted then, each with the
+    /// connection Home drew it on and the uid its row showed: Continue plans on them as they
+    /// were, refused for any whose connection is no longer that one, even at the same server.
+    Home(Vec<home::HomeMember>),
 }
 
 impl Origin {
@@ -225,16 +230,18 @@ fn plan_members(
             && shown.name == object.name;
         (same && !shown.uid.is_empty()).then(|| (shown.cluster.to_string(), shown.uid.to_string()))
     });
+    let shown: Vec<_> = shown.into_iter().collect();
     let members = ws.set_members_to_act_on(cx).unwrap_or_default();
+    let origin = Origin::Set(ws.open_set_identity());
     let Some(only) = only else {
-        return plan_from(ws, &names, members, shown, cx);
+        return plan_from(ws, &names, members, shown, origin, cx);
     };
     let chosen = only
         .iter()
         .filter_map(|cluster| members.iter().find(|(m, _)| m.context() == cluster))
         .cloned()
         .collect();
-    let mut planned = plan_from(ws, &names, chosen, shown, cx);
+    let mut planned = plan_from(ws, &names, chosen, shown, origin, cx);
     for cluster in only {
         if !planned.order.contains(cluster) {
             let why = "it is no longer in the open cluster set".to_owned();
@@ -246,11 +253,14 @@ fn plan_members(
     planned
 }
 
+/// `members` split into those that act and those left out, with why. A set's member is held to
+/// its set row too; one from Home only to its own cluster's checks, with no set row in between.
 fn plan_from(
     ws: &Workspace,
     names: &flint_core::display::ClusterNames,
     members: Vec<(AdmittedMember, Option<String>)>,
-    shown: Option<(String, String)>,
+    shown: Vec<(String, String)>,
+    origin: Origin,
     cx: &App,
 ) -> Planned {
     let mut planned = Planned {
@@ -259,14 +269,18 @@ fn plan_from(
         guards: Vec::new(),
         refused: Vec::new(),
         shown,
-        origin: Origin::Set(ws.open_set_identity()),
+        drawn: Vec::new(),
+        origin,
         continues: None,
     };
     for (member, why) in members {
         let cluster = member.context().to_owned();
         planned.order.push(cluster.clone());
         let why = why
-            .or_else(|| ws.sessions_blocked(&cluster, cx))
+            .or_else(|| match &planned.origin {
+                Origin::Set(_) => ws.sessions_blocked(&cluster, cx),
+                Origin::Home(_) => ws.home_member_blocked(&member, cx),
+            })
             .or_else(|| ws.writes_paused_why(&cluster, cx))
             .or_else(|| {
                 ws.is_protected(&cluster, cx)
@@ -511,14 +525,23 @@ fn start_preview(
 ) {
     let choice = FleetChoice::from(&action);
     let plan = FleetPlan::new(action, object.clone(), planned.acting.clone()).and_then(|plan| {
-        // The selected row's member is held to the object it shows, by uid. A member left out
-        // before the preview is not reviewed at all.
-        match &planned.shown {
-            Some((cluster, uid)) if planned.acting.iter().any(|m| m.context() == cluster) => {
+        // A member is held to the object shown there, by uid, and to the connection it was
+        // drawn on. A member left out before the preview is not reviewed at all.
+        let acts = |cluster: &str| planned.acting.iter().any(|m| m.context() == cluster);
+        let plan = planned
+            .shown
+            .iter()
+            .filter(|(cluster, _)| acts(cluster))
+            .try_fold(plan, |plan, (cluster, uid)| {
                 plan.with_shown_uid(cluster, uid)
-            }
-            _ => Ok(plan),
-        }
+            })?;
+        planned
+            .drawn
+            .iter()
+            .filter(|(cluster, _)| acts(cluster))
+            .try_fold(plan, |plan, (cluster, connection)| {
+                plan.with_drawn_connection(cluster, connection.clone())
+            })
     });
     let plan = match plan {
         Ok(plan) => plan,

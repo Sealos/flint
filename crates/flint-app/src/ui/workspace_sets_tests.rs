@@ -3545,3 +3545,98 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
 }
+
+// covers UP-103: Continue of a run from Home holds the clusters left to the connection Home drew
+// them on, not only to their server: one whose connection the core replaced since (a credential
+// changed and put back at the same URL) is left out with why, and nothing reaches it.
+#[gpui_kit::test]
+async fn continue_from_home_refuses_a_cluster_whose_connection_was_replaced(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    offer_home_restart(cx, t).await;
+    home.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = home.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    home.hold_alpha.store(false, Ordering::SeqCst);
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "Stopped: you stopped it. 1 done, 1 not tried.",
+    )
+    .await;
+    close_fleet_results(cx, t).await;
+    // Beta's slot is replaced at the same server, as a credential change and back replaces it.
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.generation += 1;
+        cx.notify();
+    });
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    let plan = wait_for_plan(cx, t).await;
+    assert!(plan.title.starts_with("Nothing to run"), "{}", plan.title);
+    assert!(
+        plan.text.contains("kind-beta changed since Home showed it"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    cx.run_until_parked();
+    assert_eq!(
+        home.beta_writes.load(Ordering::SeqCst),
+        1,
+        "its first dry run only"
+    );
+}
+
+// covers UP-103: a cluster acted on from Home is held to its own checks, not to what an open
+// cluster set says of its row: a set row discarded as changed does not refuse it, while the
+// cluster's own pause still does.
+#[gpui_kit::test]
+async fn a_home_cluster_is_held_to_its_own_checks_not_a_set_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    t.workspace.update(cx, |ws, cx| {
+        ws.discard_member("kind-beta", "kind-beta changed".into(), cx);
+    });
+    let (set_row, own) = t.workspace.read_with(cx, |ws, cx| {
+        let beta = ws.sets.member("kind-beta").cloned().unwrap();
+        (
+            ws.sessions_blocked("kind-beta", cx),
+            ws.home_member_blocked(&beta, cx),
+        )
+    });
+    assert!(set_row.is_some_and(|why| why.contains("changed")));
+    assert_eq!(own, None, "the set's row is not the cluster's own check");
+
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.paused = true;
+        cx.notify();
+    });
+    let own = t.workspace.read_with(cx, |ws, cx| {
+        let beta = ws.sets.member("kind-beta").cloned().unwrap();
+        ws.home_member_blocked(&beta, cx)
+    });
+    assert!(own.is_some(), "its own pause still refuses it");
+}
