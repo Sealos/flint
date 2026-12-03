@@ -157,7 +157,7 @@ struct LiveGrants {
     forwards_undecided: HashMap<ClusterId, Vec<(u64, HashSet<u64>)>>,
 }
 
-/// An access held with the grants until dropped ([`KeptGrants::hold_access`]).
+/// An access held with the grants until dropped (`KeptGrants::hold_access`).
 pub(crate) struct HeldAccess {
     grants: KeptGrants,
     key: u64,
@@ -212,7 +212,7 @@ impl KeptGrants {
         self.hold_access_from(id, access, ends)
     }
 
-    /// [`Self::hold_access`] for a run counted when `id`'s held accesses had been ended `ends`
+    /// `Self::hold_access` for a run counted when `id`'s held accesses had been ended `ends`
     /// times: one ended since, by a disconnect that leaves the cluster watched too, is revoked
     /// at once, so its plugin never starts.
     pub(crate) fn hold_access_from(
