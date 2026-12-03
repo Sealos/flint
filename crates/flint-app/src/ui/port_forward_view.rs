@@ -374,6 +374,7 @@ impl PortForwardsView {
             local_port,
             server: Some(binding.server.clone()),
             uid: form.uid,
+            definition: Some(binding.definition),
         });
         self.add_row(forward, declared, Some(binding), window, cx);
     }

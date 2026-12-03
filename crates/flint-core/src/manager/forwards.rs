@@ -212,9 +212,16 @@ impl ClusterManager {
         &mut self,
         cluster: ClusterId,
         server: Option<Option<String>>,
+        definition: Option<u64>,
         target: String,
         admitted: Option<&Arc<AdmittedMember>>,
     ) -> Result<ForwardGrant, WriteError> {
+        // Asked for on a definition the context no longer has (a restart after a move, also
+        // one put back): another cluster may answer under the same name and server.
+        if definition.is_some() && self.slot_binding(&cluster).map(|on| on.definition) != definition
+        {
+            return Err(WriteError::ConnectionChanged);
+        }
         let (_, pin, credential) = self.bound_write_client(&cluster, server, None)?;
         if admitted.is_some_and(|member| {
             !member.holds(&cluster, &pin) || !self.members.contains_key(&cluster)

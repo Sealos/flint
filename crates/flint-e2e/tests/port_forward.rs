@@ -30,6 +30,7 @@ fn request(target: ForwardTarget, remote_port: u16) -> ForwardRequest {
         local_port: None,
         server: None,
         uid: None,
+        definition: None,
     }
 }
 
@@ -166,6 +167,50 @@ async fn a_re_pointed_context_ends_the_forward() {
         "{shown:?}"
     );
     assert!(other.forward_requests().is_empty());
+}
+
+// A forward asked for on the definition it first started on (a restart) is refused once the
+// context was moved, also after a move back to the same server, before anything reaches either
+// server; the same request without a definition takes the context as it is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_on_a_moved_context_is_refused() {
+    let server = FakeApiServer::start().await.unwrap();
+    let other = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    let definition = core.handle.keep_watching().await[CONTEXT].definition;
+    assert!(definition.is_some());
+    let pinned = || ForwardRequest {
+        definition,
+        ..request(ForwardTarget::Pod(WEB.into()), 8080)
+    };
+    // On its definition it starts.
+    let first = core.handle.port_forward(pinned());
+    listening(&first).await;
+    first.stop();
+    until(&first, |s| s.state.is_finished()).await;
+
+    let kubeconfig = core.dir.path().join("kubeconfig");
+    other.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    server.write_kubeconfig(&kubeconfig, Some("demo")).unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let sent = server.forward_requests().len();
+
+    let again = core.handle.port_forward(pinned());
+    let shown = until(&again, |s| s.state.is_finished()).await;
+    assert!(ended_as(&shown, ForwardFailureKind::Refused), "{shown:?}");
+    assert_eq!(shown.local_port, None, "it never listened");
+    assert_eq!(
+        server.forward_requests().len(),
+        sent,
+        "nothing reached the server"
+    );
+    assert!(other.forward_requests().is_empty());
+
+    let fresh = core
+        .handle
+        .port_forward(request(ForwardTarget::Pod(WEB.into()), 8080));
+    listening(&fresh).await;
 }
 
 /// `WEB` deleted and created again under its name, with another uid.

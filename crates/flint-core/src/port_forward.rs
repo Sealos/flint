@@ -103,6 +103,11 @@ pub struct ForwardRequest {
     pub server: Option<Option<String>>,
     /// For a pod, the uid selected. `None` pins the uid its first connection finds.
     pub uid: Option<String>,
+    /// The context's confirmed definition the forward is for
+    /// ([`crate::ClusterSummary::definition`]): the core refuses it, before any client is built,
+    /// unless the context is still on it. A context moved and back has the same server under
+    /// another definition. `None` for whatever the context has when the core takes the request.
+    pub definition: Option<u64>,
 }
 
 impl std::fmt::Debug for ForwardRequest {
@@ -1433,6 +1438,7 @@ mod tests {
             local_port,
             server: None,
             uid: None,
+            definition: None,
         }
     }
 

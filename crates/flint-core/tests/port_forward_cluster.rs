@@ -180,6 +180,7 @@ fn request(
         local_port,
         server: None,
         uid: None,
+        definition: None,
     }
 }
 
