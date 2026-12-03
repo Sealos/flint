@@ -251,6 +251,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A prompt may have been open meanwhile: the cluster must still be the one that raised it.
+        if self.cluster.as_deref() != Some(wanted.context.as_str())
+            || self.generation != Some(wanted.generation)
+        {
+            return;
+        }
         let Some(center) = cx.try_global::<Alerts>().map(|alerts| alerts.0.clone()) else {
             return;
         };
@@ -348,9 +354,13 @@ impl Workspace {
         if list.pending_object() == Some(&asked) {
             return Followed::Waiting(Some(model.navigation_epoch));
         }
+        let expected = match &asked.0 {
+            Some(ns) => format!("{name} no longer exists in {ns}."),
+            None => format!("{name} no longer exists."),
+        };
         match list.missing_text() {
-            Some(text) => Followed::Gone(text),
-            None => Followed::Waiting(Some(model.navigation_epoch)),
+            Some(text) if text == expected => Followed::Gone(text),
+            _ => Followed::Waiting(Some(model.navigation_epoch)),
         }
     }
 }
