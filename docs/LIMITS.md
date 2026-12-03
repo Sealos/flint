@@ -27,9 +27,12 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   when its last window closes, watches or not.
 - **Closing the last window keeps a selected cluster selected when it has a keep-watching choice.** A selected
   cluster with no choice is disconnected, but one set for the session or saved (even when off) stays selected and
-  connected until Quit, because disconnecting would drop that choice.
-- **Background sign-in consent resets on restart.** A cluster whose watching depends on a sign-in plugin asks again
-  after Flint restarts.
+  connected until Quit, because disconnecting would end a choice for the session.
+- **Disconnect keeps a saved Keep Watching.** A cluster whose saved choice is on goes back to background watching,
+  with its saved background sign-in; Stop Watching ends that. A choice for the session alone, and a cluster with no
+  saved choice, end with the disconnect.
+- **Background sign-in consent survives a restart, with checks.** It is saved per cluster and server, and read back
+  at launch only if it still matches the sign-in program and its recorded checks; otherwise the cluster asks again.
 - **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
   keep-watching for a cluster with a static credential stay.
 

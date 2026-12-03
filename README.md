@@ -364,10 +364,13 @@ watch_mode = "all"                # or "on_view"
 # [[cluster_sets]]
 # id = "set-1"
 # name = "staging"
-# members = [{ context = "staging-eu", server = "https://eu.example.com:6443" }]
+# members = [
+#   { context = "staging-eu", server = "https://eu.example.com:6443" },
+#   { context = "staging-us", server = "https://us.example.com:6443" },
+# ]
 
 # Clusters kept watched in the background (Keep Watching Cluster…), pinned to the server. Agreement to run an
-# exec plugin is not stored: it lasts until the app quits.
+# exec plugin is saved per cluster, and asked for again if the plugin changes.
 # [[watched_clusters]]
 # context = "staging"
 # server = "https://staging.example.com:6443"

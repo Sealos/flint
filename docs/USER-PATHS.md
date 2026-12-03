@@ -139,11 +139,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: cluster, ui.
 
 ### UP-24 Switch clusters
-- **When** I switch to another cluster and back, and the old cluster is not kept warm (`warm_clusters = 1`, or it went
-  cold).
-- **Then** the old cluster's watches stop. Switching back loads fresh data. Log and exec sessions keep running across
-  the switch; a port-forward keeps running only if its cluster has keep watching on. (Before M5.5 every cluster behaves this way. Warm clusters are UP-78.)
-- Tests: cluster, ui (from M5.5 with `warm_clusters = 1`).
+- **When** I switch to another cluster and back, and the old cluster is not kept watching.
+- **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
+  lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
+  cluster has keep watching on.
+- Tests: cluster, ui.
 
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
@@ -585,7 +585,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   (`flint-e2e/tests/app/settings.rs`).
 
 ### UP-68 Follow recent activity
-- **Status:** planned (#101, not in 0.5.0), not built yet.
+- **Status:** built (#101).
 - **When** a rollout starts or a Warning event fires while the dashboard is open.
 - **Then** it appears at the top of the activity feed within seconds, and clicking it opens the object. A
   Deployment's rollout is one row that moves from started to progressing to complete (or stalled, once the progress
@@ -630,9 +630,10 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - Tests: cluster (`podinfo`).
 
 ### UP-72 Change a Helm release
-- **When** I roll back, upgrade with edited values, or uninstall.
-- **Then** each action asks for confirmation and the result is visible. If `helm` is not installed, I see an install
-  hint instead of a failure. Works with Helm v3 and v4.
+- **When** I open Helm releases.
+- **Then** the list is read-only: releases with details, history, masked values and manifest. Flint has no roll back,
+  upgrade or uninstall. If `helm` is not installed, I see an install hint instead of a failure. Works with Helm v3
+  and v4.
 - Tests: cluster.
 
 ### UP-73 Choose the local port
@@ -653,7 +654,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 ## M5.5: Multi-cluster and AI
 
 Cluster sets (UP-82 to UP-85), keeping clusters watched (UP-123) and alerting (UP-124) shipped in 0.6.0; the
-namespace-level set views (UP-86, UP-87) did not. Warm clusters (UP-78, UP-79) are after 1.0 (#247). AI log analysis (UP-75 to UP-77) is not scheduled.
+namespace-level set views (UP-86, UP-87) did not. UP-78 and UP-79 are covered by per-cluster keep watching. AI log analysis (UP-75 to UP-77) is not scheduled.
 
 M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 and uses UP-75 to UP-79.
 
@@ -687,24 +688,22 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   error.
 - Tests: unit (CLI lookup), ui.
 
-### UP-78 Switch between recent clusters instantly
-- **Status:** planned (#247, After 1.0), not built yet.
-- **When** I use clusters A, B and C, then switch back to A.
-- **Then** A's lists show current data at once, with no loading state (in mode All, Events, Leases and
-  EndpointSlices reload, because warm clusters drop them). The sidebar marks A as active and B and C as
-  warm. Changes made on a warm cluster while I was away are already there. Relaunching Flint connects nothing
-  until I select a cluster.
-- Tests: unit (warm set), cluster, ui.
+### UP-78 Switch back to a cluster that is kept watching
+- **Status:** built (#247 was replaced by per-cluster Keep Watching, UP-123).
+- **Given** clusters A and B are kept watching and I am using A.
+- **When** I switch to B, then back to A.
+- **Then** A's lists show current data at once, with no loading state. Changes made on A while I was away are already
+  there. A cluster that is not kept watching loads fresh data when I switch back. Relaunching Flint connects only the
+  clusters kept watching, until I select another.
+- Tests: unit, ui, cluster.
 
-### UP-79 Warm clusters stay bounded and quiet
-- **Status:** planned (#247, After 1.0), not built yet.
-- **When** I use more clusters than `warm_clusters`, a warm
-  cluster sits unused for 30 minutes, the Mac sleeps, or a warm cluster's credential expires.
-- **Then** the least recently used (or the affected) cluster goes cold, and the sidebar shows it. An expired
-  credential shows a "sign-in needed" badge, and no exec plugin runs until I click the cluster. Background errors
-  show only in the sidebar, never as toasts. Disconnect makes a warm cluster cold by hand. With 3 idle warm
-  clusters, Flint uses under 1% CPU.
-- Tests: unit (eviction, idle limit), cluster, manual (exec-plugin cluster).
+### UP-79 Kept clusters stay bounded and quiet
+- **Status:** built (#247 was replaced by per-cluster Keep Watching, UP-123).
+- **When** I keep more than 32 clusters watching, or a kept cluster's credential expires.
+- **Then** Flint refuses the 33rd cluster. An expired credential shows a "sign-in needed" badge, and no sign-in
+  plugin runs until I click the cluster. Background errors show only in the sidebar, never as toasts. There is no idle
+  limit: a kept cluster stays watched until I turn Keep Watching off.
+- Tests: unit, cluster.
 
 ---
 
@@ -1234,7 +1233,8 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-101 Apply one manifest to several clusters
 - **When** I choose Apply YAML Across Set… or Delete Across Set… in a cluster set.
 - **Then** I see a server-side dry-run result per member before anything changes. A member whose review or dry run
-  failed is dropped from the list by hand before the run can start. Protected, paused and disconnected members are left
+  failed is shown as left out and cannot be chosen; the other members start chosen and can be unchecked, and the run
+  goes only to the chosen ones (restart and scale leave failed members out the same way). Protected, paused and disconnected members are left
   out as above, and the run goes one member at a time and stops at the first failure. Apply YAML waits for each
   member's rollout before the next; delete does not wait.
 - Tests: unit, e2e (`flint-e2e/tests/fleet_actions.rs`).

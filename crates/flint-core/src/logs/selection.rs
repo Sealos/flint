@@ -5,7 +5,7 @@
 //! view, the lines between the two ends in that view, whatever their ids. When the ring buffer
 //! evicts the start of a selection, [`LineSelection::clamp`] shrinks it to the lines still
 //! present (or drops it when all are gone), and [`LineSelection::is_cut`] says so, so the UI can
-//! tell the user. Copy uses [`LineSelection::text`]; AI log analysis (#56) sends the same lines.
+//! tell the user. Copy uses [`LineSelection::text`].
 
 use std::ops::Range;
 
