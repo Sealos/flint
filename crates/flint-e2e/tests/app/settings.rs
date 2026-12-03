@@ -201,6 +201,49 @@ fn up_67_thresholds_typed_in_settings_toml_are_loaded_and_kept() -> Result<()> {
     Ok(())
 }
 
+// covers UP-67: saving an unrelated setting keeps what was typed by hand. The global CPU value
+// and the cluster's override stay in the file as typed. The out-of-range memory value was
+// dropped on load (the field falls back to its default), so a save does not write it back: the
+// documented behaviour is that only valid values survive a save.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_67_saving_an_unrelated_setting_keeps_the_typed_thresholds() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let server = cluster.fake_server().expect("a fake server").url();
+    let typed = format!(
+        "[thresholds]\ncpu_percent = 90\nmemory_percent = 500\n\n\
+         [[thresholds.clusters]]\ncontext = \"{}\"\nserver = \"{server}\"\ncpu_percent = 80\n",
+        cluster.context
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig).settings(&typed))?;
+    connect(&app, &cluster.context)?;
+
+    app.press_key("secondary-,")?;
+    app.wait_for("/settings/open", Equals(true.into()))?;
+    app.dispatch(
+        "settings::ShowSettingsSection",
+        json!({ "section": "logs" }),
+    )?;
+    app.dispatch("settings::EditLogBufferLines", json!({ "lines": 20000 }))?;
+    let state = app.wait_for("/settings/can_save", Equals(true.into()))?;
+    assert_eq!(state["settings"]["edited"], json!(["log_buffer_lines"]));
+    app.dispatch("settings::SaveSettings", Value::Null)?;
+    app.wait_for("/settings/dirty", Equals(false.into()))?;
+
+    let stored = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    assert!(stored.contains("log_buffer_lines = 20000"), "{stored}");
+    assert!(stored.contains("cpu_percent = 90"), "{stored}");
+    assert!(stored.contains("[[thresholds.clusters]]"), "{stored}");
+    assert!(
+        stored.contains(&format!("context = \"{}\"", cluster.context)),
+        "{stored}"
+    );
+    assert!(stored.contains("cpu_percent = 80"), "{stored}");
+    // Normalized: the out-of-range value is not written back.
+    assert!(!stored.contains("memory_percent"), "{stored}");
+    Ok(())
+}
+
 // covers UP-127
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
