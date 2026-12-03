@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::ui::closing::Quits;
 use crate::ui::detail::access::Gated;
 use crate::ui::dock::DockItem as _;
-use crate::ui::port_forward_view::{FormBinding, PortForwardsView};
+use crate::ui::port_forward_view::PortForwardsView;
 use crate::ui::registry::ActionError;
 use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
@@ -817,7 +817,7 @@ async fn disconnect_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
 }
 
 // A forward the core ended says why and offers Restart, which starts it again in place of the
-// row.
+// row while its context still has the server and definition it started on.
 #[gpui_kit::test]
 async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -827,18 +827,7 @@ async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
     let view = panel(cx, &t).unwrap();
     let (forward, fake) = FakeForward::new(request());
     fake.listen(18099);
-    let binding = FormBinding {
-        core: t.model.read_with(cx, |m, _| m.core().clone()),
-        server: None,
-        member: None,
-    };
-    let id = cx
-        .update_window(t.window, |_, window, cx| {
-            view.update(cx, |v, cx| {
-                v.adopt_bound_for_tests(forward, binding, window, cx)
-            })
-        })
-        .unwrap();
+    let id = adopt_bound(cx, &t, &view, forward);
     assert!(
         t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
             .is_err(),
@@ -856,4 +845,113 @@ async fn an_ended_forward_says_why_and_restarts(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!view.read_with(cx, |v, _| v.has_row(id)), "replaced");
     assert_eq!(view.read_with(cx, |v, _| v.row_labels().len()), 1);
+}
+
+/// Takes `forward` as a row started now on kind-alpha, through the connection Start binds.
+fn adopt_bound(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    forward: PortForward,
+) -> u64 {
+    let binding = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.forward_binding("kind-alpha", None, cx));
+    cx.update_window(t.window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.adopt_bound_for_tests(forward, binding, window, cx)
+        })
+    })
+    .unwrap()
+}
+
+fn change_alpha(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    change: impl FnOnce(&mut flint_core::ClusterSummary),
+) {
+    t.model.update(cx, |model, cx| {
+        let alpha = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap();
+        change(alpha);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The ended forward's row stays as it was and nothing new started: what the panel shows after
+/// a refused Restart, and the error it left.
+fn refused_restart(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    id: u64,
+) -> String {
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.has_row(id)), "the row stays");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.row_labels().len()),
+        1,
+        "no forward started"
+    );
+    t.workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+        .expect("Restart says why it refused")
+}
+
+// A forward starts again only on the cluster it started on: once its context points at another
+// server, Restart is refused, naming both, and nothing reaches either server.
+#[gpui_kit::test]
+async fn restart_refuses_a_re_pointed_context(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18098);
+    let id = adopt_bound(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+
+    // The new server listens, so a connection to it would show.
+    let new_server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    new_server.set_nonblocking(true).unwrap();
+    let new_url = format!("https://{}", new_server.local_addr().unwrap());
+    let moved = new_url.clone();
+    change_alpha(cx, &t, move |c| {
+        c.info.server = Some(moved);
+        c.definition += 1;
+    });
+    let error = refused_restart(cx, &t, &view, id);
+    assert_eq!(
+        error,
+        format!(
+            "Can't forward a port: the context kind-alpha now points at {new_url}, not {}, where \
+             this forward was started. Forward the port again from the pod or service to reach \
+             the new server.",
+            t.server.trim_end_matches('/')
+        )
+    );
+    assert!(
+        matches!(new_server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "nothing reached the new server"
+    );
+
+    // Moved back to the old server is still another definition than the forward started on.
+    let back = t.server.clone();
+    change_alpha(cx, &t, move |c| c.info.server = Some(back));
+    let error = refused_restart(cx, &t, &view, id);
+    assert!(
+        error.starts_with(
+            "Can't forward a port: the context kind-alpha was re-pointed since this forward was \
+             started"
+        ),
+        "{error}"
+    );
 }

@@ -436,7 +436,7 @@ pub fn chip_tooltip(cluster: &TabCluster) -> String {
 }
 
 /// `https://host:6443/` and `https://host:6443` are the same server.
-fn normalize_server(server: &str) -> String {
+pub(crate) fn normalize_server(server: &str) -> String {
     server.trim_end_matches('/').to_owned()
 }
 
@@ -509,24 +509,65 @@ pub fn repointed_note(context: &str) -> String {
 /// every name is kept on one line, so neither a credential nor a proxy path shows, and a
 /// kubeconfig value cannot pass for other text.
 pub fn restart_server_changed(context: &str, was: Option<&str>, now: Option<&str>) -> String {
-    let server = |s: Option<&str>| {
-        s.map_or("no API server".to_owned(), |s| {
-            display::single_line(&flint_core::redact::server_origin(s))
-        })
-    };
+    restart_moved(
+        context,
+        was,
+        now,
+        "this shell was opened",
+        "Open a new shell from the pod to reach the new server.",
+    )
+}
+
+/// Why Restart refuses a port forward started on server `was` of `context`, which points at
+/// `now` instead: [`restart_server_changed`] for a forward.
+pub fn forward_restart_server_changed(
+    context: &str,
+    was: Option<&str>,
+    now: Option<&str>,
+) -> String {
+    restart_moved(context, was, now, "this forward was started", FORWARD_AGAIN)
+}
+
+/// Why Restart refuses a port forward whose context was moved since it started, though it
+/// points at the same server `now` again: another definition, which the forward did not start
+/// on.
+pub fn forward_restart_moved_back(context: &str, now: Option<&str>) -> String {
+    format!(
+        "the context {} was re-pointed since this forward was started, even if it shows {} \
+         again. {FORWARD_AGAIN}",
+        display::single_line(context),
+        server_origin_text(now)
+    )
+}
+
+const FORWARD_AGAIN: &str =
+    "Forward the port again from the pod or service to reach the new server.";
+
+/// A server as a refusal names it: its origin only, on one line.
+fn server_origin_text(server: Option<&str>) -> String {
+    server.map_or("no API server".to_owned(), |s| {
+        display::single_line(&flint_core::redact::server_origin(s))
+    })
+}
+
+/// Why a session (`what`, "this shell was opened") does not start again on `context`, moved
+/// from `was` to `now`; `open_new` says what to do instead.
+fn restart_moved(
+    context: &str,
+    was: Option<&str>,
+    now: Option<&str>,
+    what: &str,
+    open_new: &str,
+) -> String {
     let context = display::single_line(context);
-    let (was, now) = (server(was), server(now));
-    let open_new = "Open a new shell from the pod to reach the new server.";
+    let (was, now) = (server_origin_text(was), server_origin_text(now));
     if was == now {
         return format!(
-            "the context {context} now points at another API server than this shell was opened \
-             on. Both show as {now}: what changed is in a part of the URL Flint hides. {open_new}"
+            "the context {context} now points at another API server than {what} on. Both show \
+             as {now}: what changed is in a part of the URL Flint hides. {open_new}"
         );
     }
-    format!(
-        "the context {context} now points at {now}, not {was}, where this shell was opened. \
-         {open_new}"
-    )
+    format!("the context {context} now points at {now}, not {was}, where {what}. {open_new}")
 }
 
 #[cfg(test)]
@@ -887,6 +928,24 @@ mod tests {
                  opened on. Both show as https://proxy"
             ),
             "{same}"
+        );
+
+        // A forward says the same of itself, and tells a move back apart.
+        assert_eq!(
+            forward_restart_server_changed(
+                "prod",
+                Some("https://10.0.0.1:6443"),
+                Some("https://u:pw@10.0.0.9:6443/x")
+            ),
+            "the context prod now points at https://10.0.0.9:6443, not https://10.0.0.1:6443, \
+             where this forward was started. Forward the port again from the pod or service to \
+             reach the new server."
+        );
+        assert_eq!(
+            forward_restart_moved_back("prod", Some("https://u:pw@10.0.0.1:6443")),
+            "the context prod was re-pointed since this forward was started, even if it shows \
+             https://10.0.0.1:6443 again. Forward the port again from the pod or service to \
+             reach the new server."
         );
     }
 }

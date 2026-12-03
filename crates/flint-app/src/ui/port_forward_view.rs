@@ -136,6 +136,9 @@ pub struct FormTarget {
 pub struct FormBinding {
     pub core: CoreHandle,
     pub server: Option<String>,
+    /// The context's confirmed definition ([`flint_core::ClusterSummary::definition`]) when the
+    /// target was selected: a restart starts only while the context still has it.
+    pub definition: u64,
     pub member: Option<AdmittedMember>,
 }
 
@@ -667,6 +670,14 @@ impl PortForwardsView {
                 )
             })
             .collect()
+    }
+
+    /// The connection forward `id` started on, if known.
+    pub fn row_binding(&self, id: u64) -> Option<&FormBinding> {
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.binding.as_ref())
     }
 
     /// Whether forward `id` has ended and can start again.
