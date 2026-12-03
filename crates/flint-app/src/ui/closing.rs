@@ -6,6 +6,10 @@
 //! one prompt, never two. Unsaved edits in Settings are asked about first, on their own: Save,
 //! Discard or Cancel; Save and Discard go on to close or quit, asking the rest then.
 //!
+//! Quitting also asks while clusters are kept watching, since their watches and alerts stop.
+//! Closing the last window does not stop them: Flint runs on with no window
+//! ([`super::background`]).
+//!
 //! Quitting from outside the app (the Dock icon's Quit, logging out) is not asked about, and
 //! loses an unapplied YAML edit: GPUI offers no hook that can cancel it.
 
@@ -97,6 +101,8 @@ fn quit(cx: &mut App) {
             losses += more;
         }
     }
+    // Asked about over a window only: with none open, the notice already said Quit stops them.
+    losses.watching = super::background::watching(cx);
     let front = cx.active_window().or_else(|| cx.windows().first().copied());
     // An edit with more to lose: one question for all of it.
     if losses.edits > 0
@@ -209,6 +215,9 @@ pub struct Losses {
     pub forwards: usize,
     /// Unapplied YAML edits.
     pub edits: usize,
+    /// Clusters kept watching in the background, which only quitting stops: closing the last
+    /// window leaves Flint running for them ([`super::background`]).
+    pub watching: usize,
 }
 
 impl Losses {
@@ -220,13 +229,15 @@ impl Losses {
                 live: ws.live_sessions(cx),
                 forwards: ws.running_forwards(cx),
                 edits: usize::from(ws.unapplied_edit(cx).is_some()),
+                watching: 0,
             }
         })
     }
 
-    /// Sessions or forwards would end: what needs the question when no edit asks it.
+    /// Sessions, forwards or kept watches would end: what needs the question when no edit asks
+    /// it.
     fn ends_more(self) -> bool {
-        !self.live.is_empty() || self.forwards > 0
+        !self.live.is_empty() || self.forwards > 0 || self.watching > 0
     }
 }
 
@@ -235,6 +246,7 @@ impl std::ops::AddAssign for Losses {
         self.live += other.live;
         self.forwards += other.forwards;
         self.edits += other.edits;
+        self.watching += other.watching;
     }
 }
 
@@ -253,6 +265,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         live,
         forwards,
         edits,
+        watching,
     } = losses;
     let mut ends = Vec::new();
     let mut note = "";
@@ -271,6 +284,12 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         ends.push(match forwards {
             1 => "stops 1 running port forward".to_owned(),
             n => format!("stops {n} running port forwards"),
+        });
+    }
+    if watching > 0 {
+        ends.push(match watching {
+            1 => "stops watching 1 cluster in the background".to_owned(),
+            n => format!("stops watching {n} clusters in the background"),
         });
     }
     let mut text = format!("{doing} {}.{note}", ends.join(", and "));
@@ -292,7 +311,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
 }
 
 /// Quits now. Test builds also count it: the test platform's quit does nothing.
-fn quit_now(cx: &mut App) {
+pub(super) fn quit_now(cx: &mut App) {
     #[cfg(test)]
     {
         cx.default_global::<Quits>().0 += 1;
