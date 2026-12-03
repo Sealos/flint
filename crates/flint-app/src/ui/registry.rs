@@ -806,7 +806,15 @@ actions!(
         ApplyAcrossSet,
         /// Delete the selected object on every member of the running set, one at a time, after
         /// a per-member dry run and one confirmation.
-        DeleteAcrossSet
+        DeleteAcrossSet,
+        /// Open the results of this window's fleet run, running or ended.
+        ShowFleetRun,
+        /// Stop this window's fleet run before its next cluster.
+        StopFleetRun,
+        /// Review, dry-run and confirm again the clusters an ended fleet run did not try.
+        ContinueFleetRun,
+        /// Take the report of this window's ended fleet run away.
+        DismissFleetRun
     ]
 );
 
@@ -3749,6 +3757,28 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              after a per-member dry run and one confirmation.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::unit::<ShowFleetRun>(
+            "Show Fleet Run Report",
+            "Open the results of this window's fleet run, while it runs or once it has ended.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<StopFleetRun>(
+            "Stop Fleet Run",
+            "Stop this window's fleet run before its next cluster. The cluster whose turn it is \
+             runs to its end.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ContinueFleetRun>(
+            "Continue Fleet Run with the Remaining Clusters",
+            "Review, dry-run and confirm again the clusters an ended fleet run did not try, then \
+             run on them.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<DismissFleetRun>(
+            "Dismiss Fleet Run Report",
+            "Take the report of this window's ended fleet run away.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<OpenSetMember>(
             "Open Set Member…",
             "Open the combined list filtered to one member.",

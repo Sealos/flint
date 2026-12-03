@@ -68,10 +68,10 @@ impl FleetChoice {
         }
     }
 
-    /// Whether a member whose review or dry run failed must be left out by hand before the run
-    /// can start, rather than being left out on its own. Apply and delete: what each member
-    /// gets differs, so a failure is shown first.
-    pub(in crate::ui) fn drops_by_hand(self) -> bool {
+    /// Whether the members that passed their dry run are listed first, to leave more out. Apply
+    /// and delete: what each member gets differs. A member whose review or dry run failed is
+    /// left out on its own either way.
+    pub(in crate::ui) fn chooses_targets(self) -> bool {
         matches!(self, FleetChoice::ApplyYaml | FleetChoice::Delete)
     }
 }
@@ -95,9 +95,6 @@ pub(in crate::ui) fn running_write(action: &FleetAction) -> RunningWrite {
     }
 }
 
-/// The most lines of one member's diff a plan shows.
-const DIFF_LINES: usize = 80;
-
 /// What an apply does on one member, from its server dry run: creates the object, changes it
 /// (how many lines), or leaves it as it is.
 pub(in crate::ui) fn edit_lines(edit: &ReviewedEdit) -> Vec<String> {
@@ -110,9 +107,10 @@ pub(in crate::ui) fn edit_lines(edit: &ReviewedEdit) -> Vec<String> {
     lines
 }
 
-/// The member's dry-run diff, as the review shows it (Secret values hidden).
+/// The member's whole dry-run diff, as the review shows it (Secret values hidden): what is
+/// confirmed is all of what each member gets, so none of it is cut.
 pub(in crate::ui) fn edit_diff(edit: &ReviewedEdit) -> Vec<String> {
-    yaml_diff::hunk_lines(edit.before(), edit.after(), DIFF_LINES)
+    yaml_diff::hunk_lines(edit.before(), edit.after(), usize::MAX)
 }
 
 /// How `after` differs from `before`, in lines added and removed.
@@ -373,8 +371,8 @@ pub(in crate::ui) fn targets_dialog(action: &FleetAction, object: &FleetObject) 
     };
     DialogText {
         title: format!("{what}: choose the clusters"),
-        text: "Each cluster's dry run is below. Clear a cluster to leave it out: it is sent \
-               nothing. The next step shows the plan for the clusters chosen, to confirm."
+        text: "Each cluster's dry run is below. A cluster whose review or dry run failed is left out \
+               already. Clear a cluster to leave it out too: it is sent nothing. The next step shows the plan for the clusters chosen, to confirm."
             .to_owned(),
         ok: "Continue".to_owned(),
         cancel: "Cancel".to_owned(),
@@ -451,16 +449,20 @@ pub(in crate::ui) fn run_dialog(
     };
     // As the core decides: a delete, and a kind with no rollout, wait for none.
     let waits = *action != FleetAction::Delete && flint_core::action_kinds::restarts(&object.kind);
-    let text = if waits {
+    let order = if waits {
         "One cluster at a time, each waiting for its rollout to finish; the first failure \
-         stops the rest. Closing this stops the run before the next cluster."
+         stops the rest."
     } else {
-        "One cluster at a time; the first failure stops the rest. Closing this stops the run \
-         before the next cluster."
+        "One cluster at a time; the first failure stops the rest."
     };
+    let text = format!(
+        "{order} Closing this only hides it: the run goes on in this window, and Show Fleet \
+         Run Report opens it again. It stops before the next cluster once you stop it, a \
+         cluster's connection changes or this window closes."
+    );
     DialogText {
         title,
-        text: text.to_owned(),
+        text,
         ok: "Close".to_owned(),
         cancel: String::new(),
         id: "fleet-run-description",
@@ -485,6 +487,8 @@ pub(in crate::ui) enum Outcome {
     Refused(String),
     /// Its turn never came, and why.
     NotTried(&'static str),
+    /// The run ended without saying how this member did, and what is known.
+    Unknown(&'static str),
 }
 
 /// One member's line of the results.
@@ -567,8 +571,33 @@ pub(in crate::ui) fn outcome_text(outcome: &Outcome, current: bool) -> String {
         }
         Outcome::Failed(why) => format!("failed: {why}"),
         Outcome::Refused(why) => format!("left out: {why}"),
-        Outcome::NotTried(why) => (*why).to_owned(),
+        Outcome::NotTried(why) | Outcome::Unknown(why) => (*why).to_owned(),
     }
+}
+
+/// The lines once the run has ended. A member it never told the end of is not reported as done
+/// or as not tried: what is known of it is said, no more.
+pub(in crate::ui) fn ended(lines: &mut [ResultLine]) {
+    for line in lines {
+        line.outcome = match line.outcome {
+            Outcome::Waiting => {
+                Outcome::Unknown("Flint can't tell whether this cluster was changed")
+            }
+            Outcome::RollingOut => {
+                Outcome::Unknown("changed; Flint can't tell whether its rollout finished")
+            }
+            _ => continue,
+        };
+    }
+}
+
+/// The members a run never tried, in run order: what Continue reviews again.
+pub(in crate::ui) fn remaining(lines: &[ResultLine]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| matches!(l.outcome, Outcome::NotTried(_)))
+        .map(|l| l.cluster.clone())
+        .collect()
 }
 
 /// The member whose turn it is while the run goes: the first still waiting.
@@ -581,8 +610,18 @@ pub(in crate::ui) fn current(lines: &[ResultLine], finished: bool) -> Option<usi
         .position(|l| matches!(l.outcome, Outcome::RollingOut | Outcome::Waiting))
 }
 
-/// The count under the results once the run has ended ("2 done, 1 failed, 1 not tried").
-pub(in crate::ui) fn summary(lines: &[ResultLine]) -> String {
+/// The count under the results once the run has ended ("Finished: 2 done, 1 failed, 1 not
+/// tried."), or, for a run stopped before its end, why first.
+pub(in crate::ui) fn summary(lines: &[ResultLine], stopped: Option<&str>) -> String {
+    let said = counts(lines);
+    match stopped {
+        Some(why) => format!("Stopped: {why}. {said}."),
+        None => format!("Finished: {said}."),
+    }
+}
+
+/// How the members stand, counted ("2 done, 1 failed").
+fn counts(lines: &[ResultLine]) -> String {
     let count = |f: fn(&Outcome) -> bool| lines.iter().filter(|l| f(&l.outcome)).count();
     let parts = [
         (
@@ -591,6 +630,7 @@ pub(in crate::ui) fn summary(lines: &[ResultLine]) -> String {
         ),
         (count(|o| *o == Outcome::NotAwaited), "not awaited"),
         (count(|o| matches!(o, Outcome::Failed(_))), "failed"),
+        (count(|o| matches!(o, Outcome::Unknown(_))), "unknown"),
         (
             count(|o| matches!(o, Outcome::NotTried(_) | Outcome::Waiting)),
             "not tried",
@@ -602,7 +642,51 @@ pub(in crate::ui) fn summary(lines: &[ResultLine]) -> String {
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
-    format!("Finished: {}.", said.join(", "))
+    said.join(", ")
+}
+
+/// Whether a run's end needs a look: a member failed or is unknown, or the run was stopped.
+pub(in crate::ui) fn ended_badly(lines: &[ResultLine], stopped: bool) -> bool {
+    stopped
+        || lines
+            .iter()
+            .any(|l| matches!(l.outcome, Outcome::Failed(_) | Outcome::Unknown(_)))
+}
+
+/// What the window's strip says of a fleet run. `title` is its results' title ("Restarting web
+/// on 3 clusters").
+pub(in crate::ui) fn strip_text(
+    title: &str,
+    lines: &[ResultLine],
+    finished: bool,
+    stopped: Option<&str>,
+) -> String {
+    if finished {
+        return format!("{title}: {}", summary(lines, stopped));
+    }
+    if let Some(why) = stopped {
+        return format!("{title}: stopping after the current cluster ({why})…");
+    }
+    let acting = lines
+        .iter()
+        .filter(|l| !matches!(l.outcome, Outcome::Refused(_)))
+        .count();
+    let ended = lines
+        .iter()
+        .filter(|l| {
+            !matches!(
+                l.outcome,
+                Outcome::Refused(_) | Outcome::Waiting | Outcome::RollingOut
+            )
+        })
+        .count();
+    match current(lines, false) {
+        Some(i) => format!(
+            "{title}: {ended} of {acting} ended, now on {}…",
+            lines[i].shown
+        ),
+        None => format!("{title}: {ended} of {acting} ended…"),
+    }
 }
 
 #[cfg(test)]

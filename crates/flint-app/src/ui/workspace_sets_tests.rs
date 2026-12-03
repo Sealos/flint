@@ -33,7 +33,7 @@ use crate::ui::list::combined::row_id;
 use crate::ui::resource_actions::{ResourceAction, available, request, target_of};
 use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, kubeconfig_yaml, objects, open_window_over,
-    open_workspace, open_workspace_with, standard_sections,
+    open_workspace_with, standard_sections,
 };
 
 fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
@@ -2073,15 +2073,29 @@ async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppCo
     .await;
 }
 
-// covers #891: closing the results stops the run at once, not when the dialog's view is dropped
-// after its exit animation: a write that answers meanwhile must not start the next cluster's.
+/// Waits until the results are the only dialog with an OK, then closes them with it.
+async fn close_fleet_results(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+    })
+    .await;
+    t.click(cx, "ok");
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        !confirm::any_open(window, cx)
+    })
+    .await;
+}
+
+// covers UP-102: closing the results only hides them: the run goes on to the next member, the
+// window's strip says how it ended, and Show Fleet Run Report opens the results again.
 #[gpui_kit::test]
-async fn closing_the_fleet_results_stops_the_next_write(cx: &mut TestAppContext) {
+async fn closing_the_fleet_results_keeps_the_run_going(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let row = open_beta_row(cx, dir.path()).await;
     let t = &row.t;
     offer_fleet_restart(cx, t).await;
-    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
     row.hold_alpha.store(true, Ordering::SeqCst);
     t.click(cx, "ok");
     let alpha = row.alpha_writes.clone();
@@ -2089,21 +2103,64 @@ async fn closing_the_fleet_results_stops_the_next_write(cx: &mut TestAppContext)
         alpha.load(Ordering::SeqCst) == 2
     })
     .await;
-    // Alpha's write is held on its way: close the results, then let it answer.
-    cx.wait_for(t.window, WAIT, |window, cx| {
-        window.render_frame(cx);
-        window.find_all("ok").len() == 1
+    close_fleet_results(cx, t).await;
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    t.wait_for_label(
+        cx,
+        "fleet-run-status",
+        "Restarting web on 2 clusters: Finished: 2 done.",
+    )
+    .await;
+    assert_eq!(
+        row.beta_writes.load(Ordering::SeqCst),
+        2,
+        "its dry run and write"
+    );
+    t.dispatch(cx, "cluster_sets::ShowFleetRun", Value::Null)
+        .unwrap();
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::DismissFleetRun", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(t.label(cx, "fleet-run-status"), None);
+}
+
+// covers UP-102: a hidden run whose next member's connection changes stops before that member,
+// and says why.
+#[gpui_kit::test]
+async fn a_changed_connection_stops_a_hidden_fleet_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
     })
     .await;
-    t.click(cx, "ok");
+    close_fleet_results(cx, t).await;
+    // Beta's connection is replaced while alpha's write is on its way.
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.write_epoch += 1;
+        cx.notify();
+    });
     row.hold_alpha.store(false, Ordering::SeqCst);
-    // Long enough for the run to have started beta's write, had it not been stopped.
-    for _ in 0..20 {
-        cx.executor()
-            .timer(std::time::Duration::from_millis(50))
-            .await;
-        cx.run_until_parked();
-    }
+    t.wait_for_label(
+        cx,
+        "fleet-run-status",
+        "Restarting web on 2 clusters: Stopped: the connection of kind-beta changed. 1 done, 1 \
+         not tried.",
+    )
+    .await;
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
         1,
@@ -2111,38 +2168,54 @@ async fn closing_the_fleet_results_stops_the_next_write(cx: &mut TestAppContext)
     );
 }
 
-// covers #891: Close and Escape stop the run in the handler itself. The test keeps the results'
-// view alive, as a dialog's exit animation does, so only that handler can have done it.
+// covers UP-102: a stopped run's remaining member is reviewed and confirmed again before
+// Continue runs on it.
 #[gpui_kit::test]
-async fn closing_the_fleet_results_cancels_before_the_view_drops(cx: &mut TestAppContext) {
+async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    for key in [None, Some("escape")] {
-        let cancel = flint_core::fleet::FleetCancel::new();
-        let view = cx.new(|_| fleet_view::FleetRunView::new(Vec::new(), cancel.clone()));
-        let (stop, content) = (cancel.clone(), view.clone().into());
-        let text = confirm::DialogText {
-            title: "Restarting web on 2 clusters".into(),
-            text: "Results.".into(),
-            ok: "Close".into(),
-            cancel: String::new(),
-            id: "fleet-run-description",
-            default_cancel: false,
-        };
-        cx.update_window(t.window, |_, window, cx| {
-            confirm::open_with_closing(window, cx, text, Some(content), move || stop.cancel())
-        })
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
-        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        assert!(!cancel.is_cancelled());
-        match key {
-            None => t.click(cx, "ok"),
-            Some(key) => t.press(cx, key),
-        }
-        assert!(cancel.is_cancelled(), "stopped by {key:?}, view still held");
-        drop(view);
-    }
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    t.wait_for_label(
+        cx,
+        "fleet-run-status",
+        "Restarting web on 2 clusters: Stopped: you stopped it. 1 done, 1 not tried.",
+    )
+    .await;
+    assert_eq!(
+        row.beta_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
+        .await;
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let plan = cx
+        .update_window(t.window, |_, window, cx| confirm::shown(window, cx))
+        .unwrap()
+        .expect("the plan");
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2, "alpha is done");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+        .await;
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 3);
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2);
 }
 
 // covers UP-100: the first member's failure stops the run: the next gets its dry run and nothing
@@ -2263,6 +2336,9 @@ async fn a_fleet_delete_leaves_a_failed_dry_run_out(cx: &mut TestAppContext) {
     press_only_ok(cx, t).await;
     t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
         .await;
+    // The report says why the dropped member got nothing.
+    let dropped = t.label(cx, ("fleet-result", 0usize)).unwrap();
+    assert_eq!(dropped, format!("kind-alpha: {alpha}"));
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,

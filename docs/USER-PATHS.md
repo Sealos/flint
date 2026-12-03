@@ -1234,12 +1234,24 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-101 Apply one manifest to several clusters
 - **When** I choose Apply YAML Across Set… or Delete Across Set… in a cluster set.
-- **Then** I see a server-side dry-run result per member before anything changes. A member whose review or dry run
-  failed is shown as left out and cannot be chosen; the other members start chosen and can be unchecked, and the run
-  goes only to the chosen ones (restart and scale leave failed members out the same way). Protected, paused and disconnected members are left
-  out as above, and the run goes one member at a time and stops at the first failure. Apply YAML waits for each
+- **Then** I see a server-side dry-run result per member before anything changes. A member that fails before its
+  write (it cannot connect, cannot be reviewed, or its dry run is refused) is left out on its own, without asking,
+  and gets no request; the target list, the confirmation and the run's report each list it with why. Restart and
+  scale leave such members out the same way. The other members start chosen and can be unchecked, and the run goes
+  only to the chosen ones. Protected, paused and disconnected members are left out as above. The run goes one member
+  at a time; a failed write, or a rollout that fails or times out, stops the whole run. Apply YAML waits for each
   member's rollout before the next; delete does not wait.
-- Tests: unit, e2e (`flint-e2e/tests/fleet_actions.rs`).
+- Tests: unit, e2e (`flint-e2e/tests/fleet_actions.rs`), ui (`workspace_sets_tests.rs`).
+
+### UP-102 Keep a fleet run going and read its report later
+- **When** I close a fleet run's results while it is still going.
+- **Then** the run goes on in that window, one member at a time, and a strip says where it is. Show Fleet Run Report
+  opens the results again, while it runs and after it ends; the report lists each member as done, failed with why,
+  left out with why, not tried, or unknown when Flint cannot tell how it ended. Stop Fleet Run stops it before the
+  next member. It also stops before the next member, saying why, once any member's connection is no longer the one
+  it was reviewed on, or once the window closes. After a stop, Continue with the Remaining N reviews, dry-runs and
+  confirms the members not tried again, on their current connections, as a new run.
+- Tests: unit (`fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
 
 ## M8: Recordings (after 1.0)
 
