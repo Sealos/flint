@@ -39,6 +39,11 @@ use super::{
 /// How often an open dashboard reads again with no change from the feed.
 const AGE_OUT_INTERVAL: Duration = Duration::from_secs(15);
 
+/// How long an open dashboard waits for its cluster's feed to appear before it says it could not
+/// start reading the cluster. A running feed shows "Checking…" itself, so this only covers a feed
+/// that never began, such as a registration the core did not take.
+const FEED_START_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The list behind one problem tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProblemList {
@@ -83,6 +88,8 @@ pub(super) struct Feed {
     source: Option<(WeakEntity<ClustersModel>, ClusterId)>,
     /// The slot this view follows: its server is the one that labels the feed's values.
     generation: u64,
+    /// When this view began waiting for its feed.
+    waiting_since: Option<std::time::Instant>,
     /// Binds this view to its slot's feed, and is the only way this view reads it, so it never
     /// shows a later slot of the same context.
     interest: Option<OverviewInterest>,
@@ -130,6 +137,7 @@ impl DashboardView {
         view.feed.interest = Some(interest);
         view.feed.source = Some((model.downgrade(), cluster));
         view.feed.generation = generation;
+        view.feed.waiting_since = Some(std::time::Instant::now());
         // A feed already running changes nothing on the board when this view registers.
         view.feed._registered = Some(cx.spawn(async move |this, cx| {
             registered.await;
@@ -250,16 +258,25 @@ impl DashboardView {
         let server = active.info.server.clone();
         let telemetry = self.feed.interest.as_ref().and_then(|i| i.telemetry());
         let feed = telemetry.as_ref().map(FeedId::of);
+        let stalled = telemetry.is_none()
+            && self
+                .feed
+                .waiting_since
+                .is_some_and(|since| since.elapsed() >= FEED_START_TIMEOUT);
         self.feed.reading = true;
         self.feed.dirty = false;
         let job = cx.background_spawn(async move {
-            read(
+            let (mut model, lists) = read(
                 telemetry.as_ref(),
                 &cluster,
                 server.as_deref(),
                 &thresholds,
                 Timestamp::now(),
-            )
+            );
+            if stalled {
+                model.could_not_start_reading();
+            }
+            (model, lists)
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {
             let (model, lists) = job.await;

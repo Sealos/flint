@@ -679,11 +679,18 @@ pub fn warnings_section(
             rows,
             total,
             notice,
+            loading,
         } => v_flex()
             .w_full()
             .min_w_0()
             .when_some(notice.clone(), |el, text| {
-                el.child(note("dashboard-warnings-notice", text, theme.warning))
+                // Still reading is not a warning: only a source that cannot be read is.
+                let color = if *loading {
+                    theme.muted_foreground
+                } else {
+                    theme.warning
+                };
+                el.child(note("dashboard-warnings-notice", text, color))
             })
             .when(rows.is_empty() && notice.is_none(), |el| {
                 el.child(note(

@@ -238,6 +238,7 @@ fn a_healthy_cluster_counts_zero_everywhere() {
             rows: Vec::new(),
             total: 0,
             notice: None,
+            loading: false,
         }
     );
 }
@@ -296,6 +297,7 @@ fn events_and_claims_that_were_not_read_stay_unknown() {
             rows: vec![],
             total: 0,
             notice: Some("Warning events cannot be checked: no permission".into()),
+            loading: false,
         }
     );
 }
@@ -1431,4 +1433,180 @@ async fn up_141_the_external_secrets_tile_is_hidden_at_zero_and_shown_when_unkno
         label(cx, window, tile_content_id(&shown)).as_deref(),
         Some("External Secrets problems: cannot be checked: no permission")
     );
+}
+
+fn node_metrics_of(names: &[&str], cpu: u64) -> MetricsList<NodeMetrics> {
+    MetricsList {
+        items: names.iter().map(|name| node_metrics(name, cpu)).collect(),
+        skipped: 0,
+    }
+}
+
+fn node_capacity(name: &str, cpu: u64) -> NodeCapacity {
+    NodeCapacity {
+        name: name.into(),
+        allocatable: Allocatable {
+            cpu: Some(Cpu::from_nanos(cpu)),
+            memory: Some(Memory::from_bytes(4 << 30)),
+            pods: Some(110),
+        },
+        requests: Default::default(),
+        limits: Default::default(),
+        pods: Some(0),
+    }
+}
+
+// A node added or removed since the poll must not give a percentage of two different clusters.
+#[test]
+fn a_poll_and_a_node_list_of_different_nodes_give_no_threshold_level() {
+    let mut store = TrendStore::new();
+    store.record(
+        CLUSTER,
+        now(),
+        &Ok(node_metrics_of(&["a", "b"], 1_000_000_000)),
+    );
+    for (capacity_nodes, level) in [
+        (&["a", "b"][..], ThresholdLevel::Healthy),
+        // "b" was removed from the list, and the usage still includes it: 200%.
+        (&["a"][..], ThresholdLevel::Unknown),
+        // "c" was added to the list and has no usage in this poll.
+        (&["a", "b", "c"][..], ThresholdLevel::Unknown),
+    ] {
+        let snapshot = TelemetrySnapshot {
+            capacity: Some(ClusterCapacity {
+                nodes: capacity_nodes
+                    .iter()
+                    .map(|name| node_capacity(name, 2_000_000_000))
+                    .collect(),
+            }),
+            ..checked()
+        };
+        let model = build(&snapshot, &store, Some(&[]), Some(&[]));
+        let MetricsPanel::Tiles { cpu, notice, .. } = &model.metrics else {
+            panic!("{:?}", model.metrics);
+        };
+        assert_eq!(cpu.level, level, "{capacity_nodes:?}");
+        assert!(cpu.value.is_some(), "the sample itself is still shown");
+        if level == ThresholdLevel::Unknown {
+            assert!(
+                notice.as_deref().unwrap().contains("nodes changed"),
+                "{notice:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_count_names_its_own_kinds_failure() {
+    let mut snapshot = snapshot(
+        Availability::CannotBeChecked(Some(failure(FailureCause::Forbidden, "denied"))),
+        MetricsCheck::Waiting,
+    );
+    snapshot.kinds[WatchedKind::Pods as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Forbidden, "denied"));
+    snapshot.kinds[WatchedKind::Nodes as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Failed, "timed out"));
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    assert_eq!(
+        tile(&model, ProblemCategory::FailingPods).missing,
+        Missing::Because("no permission".into())
+    );
+    assert_eq!(
+        tile(&model, ProblemCategory::NotReadyNodes).missing,
+        Missing::Because("timed out".into())
+    );
+    // No kind of its own failed: the cluster-wide reason.
+    assert_eq!(
+        tile(&model, ProblemCategory::FailedJobs).missing,
+        Missing::Because("no permission".into())
+    );
+}
+
+#[test]
+fn a_forbidden_node_list_explains_the_missing_usage_comparison() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Nodes as usize].1 =
+        KindCheck::Failed(failure(FailureCause::Forbidden, "denied"));
+    let model = build(&snapshot, &TrendStore::new(), Some(&[]), Some(&[]));
+    let MetricsPanel::Tiles { notice, .. } = &model.metrics else {
+        panic!("{:?}", model.metrics);
+    };
+    assert_eq!(notice.as_deref(), Some("Cannot list nodes: no permission."));
+}
+
+#[test]
+fn both_missing_activity_sources_are_named() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Deployments as usize].1 = KindCheck::TooLarge;
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let WarningsPanel::Unavailable(Missing::Because(why)) = &model.warnings else {
+        panic!("{:?}", model.warnings);
+    };
+    assert!(why.contains("no permission"), "{why}");
+    assert!(
+        why.contains("Deployment rollouts cannot be checked: too many objects"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_loading_activity_source_is_marked_loading_not_failed() {
+    let mut snapshot = checked();
+    snapshot.kinds[WatchedKind::Deployments as usize].1 = KindCheck::Starting;
+    let model = build(&snapshot, &TrendStore::new(), Some(&[]), Some(&[]));
+    let WarningsPanel::Rows {
+        notice, loading, ..
+    } = &model.warnings
+    else {
+        panic!("{:?}", model.warnings);
+    };
+    assert_eq!(notice.as_deref(), Some("Checking Deployment rollouts…"));
+    assert!(loading);
+}
+
+#[test]
+fn a_feed_that_never_began_says_it_could_not_start() {
+    let (mut model, _) = feed::read(None, CLUSTER, None, &Thresholds::default(), now());
+    assert_eq!(model.status, DashboardStatus::Starting);
+    model.could_not_start_reading();
+    assert!(matches!(model.status, DashboardStatus::CannotBeChecked(_)));
+    for tile in &model.tiles {
+        assert_eq!(tile.count, None);
+        assert!(!tile.missing.is_loading(), "{}", tile.label);
+    }
+}
+
+#[test]
+fn a_card_tile_names_only_the_reason() {
+    use cluster_card::CardState;
+    for (state, expected) in [
+        (
+            CardState::Unavailable("This cluster cannot be checked: no permission.".into()),
+            "Failing pods: cannot be checked: no permission",
+        ),
+        (
+            CardState::Unavailable("This cluster cannot be checked.".into()),
+            "Failing pods: cannot be checked: unavailable",
+        ),
+    ] {
+        let mut card = cluster_card::card(
+            cluster_card::ClusterRead {
+                cluster: CLUSTER.into(),
+                shown: CLUSTER.into(),
+                tag: None,
+                blocked: None,
+                telemetry: None,
+                server: String::new(),
+                thresholds: Thresholds::default(),
+            },
+            now(),
+        );
+        card.take_down(state);
+        let tile = card
+            .tiles
+            .iter()
+            .find(|tile| tile.category == ProblemCategory::FailingPods)
+            .unwrap();
+        assert_eq!(tile.description(), expected);
+    }
 }

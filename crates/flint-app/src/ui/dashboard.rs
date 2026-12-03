@@ -257,6 +257,10 @@ pub enum Missing {
 }
 
 impl Missing {
+    pub(super) const fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
     fn activity_note(&self, subject: &str) -> String {
         match self {
             Self::Loading => format!("Checking {subject}…"),
@@ -410,6 +414,8 @@ pub enum WarningsPanel {
         total: usize,
         /// Why the other activity source has no rows.
         notice: Option<String>,
+        /// The notice only says the other source is still being read.
+        loading: bool,
     },
 }
 
@@ -484,6 +490,18 @@ impl DashboardModel {
 }
 
 impl DashboardModel {
+    /// Says a cluster whose feed never began could not be read, in place of "Checking…" forever.
+    /// Nothing that was waiting turns into a value.
+    pub(super) fn could_not_start_reading(&mut self) {
+        const WHY: &str = "Flint could not start reading this cluster";
+        self.status = DashboardStatus::CannotBeChecked(format!("{WHY}."));
+        for tile in &mut self.tiles {
+            if tile.count.is_none() {
+                tile.missing = Missing::Because("could not start reading this cluster".to_owned());
+            }
+        }
+    }
+
     /// Whether `action` is one of the problem or Warning rows' links.
     pub(in crate::ui) fn links_object(&self, action: &OpenObject) -> bool {
         matches!(&self.problems, ProblemsPanel::Rows { rows, .. }
@@ -627,7 +645,7 @@ fn tile_count(category: ProblemCategory, input: &DashboardInput<'_>) -> Result<u
             .map(count_pending_claims)
             .ok_or_else(|| input.claims_missing.clone()),
         _ => {
-            readable(&snapshot.availability)?;
+            readable(snapshot, category)?;
             snapshot
                 .counts
                 .get(category)
@@ -636,22 +654,44 @@ fn tile_count(category: ProblemCategory, input: &DashboardInput<'_>) -> Result<u
     }
 }
 
-fn readable(availability: &Availability) -> Result<(), Missing> {
-    match availability {
+/// Whether the cluster can be read for `category`. When it cannot, the reason is the one of the
+/// kinds this count needs, so a tile never names another kind's failure. Only when none of its
+/// own kinds failed does it fall back to the cluster-wide reason.
+fn readable(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Result<(), Missing> {
+    readable_kinds(snapshot, category_kinds(category))
+}
+
+/// [`readable`] for the count of `kinds`.
+fn readable_kinds(snapshot: &TelemetrySnapshot, kinds: &[WatchedKind]) -> Result<(), Missing> {
+    match &snapshot.availability {
         Availability::Checked | Availability::Partial => Ok(()),
         Availability::Starting => Err(Missing::Loading),
-        Availability::CannotBeChecked(failure) => Err(Missing::Because(
-            failure
-                .as_ref()
-                .map_or_else(|| "cluster unavailable".to_owned(), failure_label),
-        )),
+        Availability::CannotBeChecked(failure) => {
+            Err(own_failure(snapshot, kinds).unwrap_or_else(|| {
+                Missing::Because(
+                    failure
+                        .as_ref()
+                        .map_or_else(|| "cluster unavailable".to_owned(), failure_label),
+                )
+            }))
+        }
     }
 }
 
-/// Which input kept this category from being counted on a readable snapshot.
-fn missing_count(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Missing {
+/// The failure of the first of `kinds` that has one of its own.
+fn own_failure(snapshot: &TelemetrySnapshot, kinds: &[WatchedKind]) -> Option<Missing> {
+    kinds
+        .iter()
+        .find_map(|&kind| match kind_missing(snapshot.kind(kind)) {
+            Some(missing @ Missing::Because(_)) => Some(missing),
+            _ => None,
+        })
+}
+
+/// The kinds `category` counts.
+fn category_kinds(category: ProblemCategory) -> &'static [WatchedKind] {
     use WatchedKind::*;
-    let kinds: &[WatchedKind] = match category {
+    match category {
         ProblemCategory::FailingPods => &[Pods],
         ProblemCategory::NotReadyNodes => &[Nodes],
         ProblemCategory::FailedJobs => &[Jobs],
@@ -666,8 +706,12 @@ fn missing_count(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Mis
             ClusterSecretStores,
         ],
         ProblemCategory::WarningEvents | ProblemCategory::PendingClaims => &[],
-    };
-    for &kind in kinds {
+    }
+}
+
+/// Which input kept this category from being counted on a readable snapshot.
+fn missing_count(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Missing {
+    for &kind in category_kinds(category) {
         let check = snapshot.kind(kind);
         if !check.known(kind)
             && let Some(missing) = kind_missing(check)
@@ -721,12 +765,22 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
         .as_ref()
         .map(|capacity| capacity.allocatable())
         .unwrap_or_default();
+    let (cpu_whole, cpu_changed) = sample_capacity(
+        input,
+        TrendResource::Cpu,
+        allocatable.cpu.map(|cpu| cpu.nanos()),
+    );
+    let (memory_whole, memory_changed) = sample_capacity(
+        input,
+        TrendResource::Memory,
+        allocatable.memory.map(|memory| memory.bytes()),
+    );
     let cpu = metric_tile(
         input,
         "CPU",
         TrendResource::Cpu,
         ThresholdMetric::CpuPercent,
-        allocatable.cpu.map(|cpu| cpu.nanos()),
+        cpu_whole,
         format_cpu,
     );
     let memory = metric_tile(
@@ -734,10 +788,11 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
         "Memory",
         TrendResource::Memory,
         ThresholdMetric::MemoryPercent,
-        allocatable.memory.map(|memory| memory.bytes()),
+        memory_whole,
         format_memory,
     );
-    let notice = notice.or_else(|| usage_notice(&input.snapshot.metrics, &cpu, &memory));
+    let notice = notice
+        .or_else(|| usage_notice(input.snapshot, &cpu, &memory, cpu_changed || memory_changed));
     MetricsPanel::Tiles {
         cpu,
         memory,
@@ -745,16 +800,61 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
     }
 }
 
+/// The allocatable total to judge the newest poll's total of `resource` against: `whole` if the
+/// nodes the poll reported are the nodes the capacity counts, otherwise `None` and `true`. A node
+/// added or removed since the poll would otherwise give a usage and a capacity of different
+/// clusters, and a percentage of neither.
+fn sample_capacity(
+    input: &DashboardInput<'_>,
+    resource: TrendResource,
+    whole: Option<u64>,
+) -> (Option<u64>, bool) {
+    let (Some(capacity), Some(total)) = (
+        input.snapshot.capacity.as_ref(),
+        latest_poll_total(input, resource),
+    ) else {
+        return (whole, false);
+    };
+    let polled = capacity.nodes.iter().try_fold(0u64, |sum, node| {
+        let used = input
+            .trends
+            .series(
+                &input.snapshot.cluster,
+                TrendScope::Node(&node.name),
+                resource,
+                Timestamp::MIN,
+            )?
+            .last()
+            .flatten()?;
+        sum.checked_add(used)
+    });
+    if polled == Some(total) {
+        (whole, false)
+    } else {
+        (None, true)
+    }
+}
+
 /// Why a current usage comparison is missing after a successful poll.
-fn usage_notice(check: &MetricsCheck, cpu: &MetricTile, memory: &MetricTile) -> Option<String> {
+fn usage_notice(
+    snapshot: &TelemetrySnapshot,
+    cpu: &MetricTile,
+    memory: &MetricTile,
+    nodes_changed: bool,
+) -> Option<String> {
+    // Without the node list there is no allocatable amount, whatever the metrics say.
+    let nodes = match kind_missing(snapshot.kind(WatchedKind::Nodes)) {
+        Some(Missing::Because(why)) => Some(format!("Cannot list nodes: {why}.")),
+        _ => None,
+    };
     if cpu.value.is_none() || memory.value.is_none() {
-        return Some(
-            match check {
+        return Some(nodes.unwrap_or_else(|| {
+            match snapshot.metrics {
                 MetricsCheck::Current { nodes: 0 } => "No node metrics were returned.",
                 _ => "Waiting for fresh metrics from all nodes.",
             }
-            .to_owned(),
-        );
+            .to_owned()
+        }));
     }
     let missing = match (cpu.level, memory.level) {
         (ThresholdLevel::Unknown, ThresholdLevel::Unknown) => "CPU and memory",
@@ -762,6 +862,16 @@ fn usage_notice(check: &MetricsCheck, cpu: &MetricTile, memory: &MetricTile) -> 
         (_, ThresholdLevel::Unknown) => "memory",
         _ => return None,
     };
+    if let Some(nodes) = nodes {
+        return Some(format!(
+            "Thresholds for {missing} need the node list. {nodes}"
+        ));
+    }
+    if nodes_changed {
+        return Some(format!(
+            "Thresholds for {missing} wait for the next sample: the nodes changed since it was taken."
+        ));
+    }
     Some(format!(
         "Thresholds need a nonzero allocatable amount for {missing}."
     ))
@@ -820,17 +930,25 @@ use super::list_usage::{cpu_amount as format_cpu, memory_amount as format_memory
 
 fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
     let snapshot = input.snapshot;
-    let rollouts = readable(&snapshot.availability).and_then(|()| {
+    let rollouts = readable_kinds(snapshot, &[WatchedKind::Deployments]).and_then(|()| {
         match kind_missing(snapshot.kind(WatchedKind::Deployments)) {
             Some(missing) => Err(missing),
             None => Ok(snapshot.rollouts.as_ref()),
         }
     });
-    let notice = match (input.warning_events, &rollouts) {
-        (None, Err(_)) => return WarningsPanel::Unavailable(input.events_missing.clone()),
-        (None, Ok(_)) => Some(input.events_missing.activity_note("Warning events")),
-        (Some(_), Err(missing)) => Some(missing.activity_note("Deployment rollouts")),
-        (Some(_), Ok(_)) => None,
+    let (notice, loading) = match (input.warning_events, &rollouts) {
+        (None, Err(rollouts)) => {
+            return WarningsPanel::Unavailable(both_missing(&input.events_missing, rollouts));
+        }
+        (None, Ok(_)) => (
+            Some(input.events_missing.activity_note("Warning events")),
+            input.events_missing.is_loading(),
+        ),
+        (Some(_), Err(missing)) => (
+            Some(missing.activity_note("Deployment rollouts")),
+            missing.is_loading(),
+        ),
+        (Some(_), Ok(_)) => (None, false),
     };
     let recent = input
         .warning_events
@@ -872,6 +990,22 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
         rows,
         total,
         notice,
+        loading,
+    }
+}
+
+/// Why neither the Warning events nor the Deployment rollouts can be shown. The rollouts' reason
+/// is added when it is not just that they are still loading, so neither hides the other.
+fn both_missing(events: &Missing, rollouts: &Missing) -> Missing {
+    match (events, rollouts) {
+        (events, rollouts) if events == rollouts => events.clone(),
+        (Missing::Because(events), Missing::Because(rollouts)) => Missing::Because(format!(
+            "{events}. Deployment rollouts cannot be checked: {rollouts}"
+        )),
+        (Missing::Loading, Missing::Because(rollouts)) => Missing::Because(format!(
+            "still loading. Deployment rollouts cannot be checked: {rollouts}"
+        )),
+        _ => events.clone(),
     }
 }
 

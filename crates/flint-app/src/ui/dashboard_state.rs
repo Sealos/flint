@@ -25,6 +25,7 @@ impl DashboardModel {
                 rows,
                 total,
                 notice,
+                ..
             } => (true, *total, rows.as_slice(), notice.clone()),
         };
         let (cpu_level, memory_level) = match &self.metrics {

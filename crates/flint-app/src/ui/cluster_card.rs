@@ -115,10 +115,15 @@ impl CardState {
         matches!(self, Self::Live | Self::Partial(_))
     }
 
-    /// Why the card has taken down its counts while it waits for a usable feed.
+    /// Why the card has taken down its counts while it waits for a usable feed. Only the reason:
+    /// each tile adds its own "cannot be checked", so the sentence of the card's note would say
+    /// it twice.
     fn missing(&self) -> Missing {
         match self {
-            Self::Blocked(why) | Self::Unavailable(why) => Missing::Because(why.clone()),
+            Self::Blocked(why) => Missing::Because(reason_of(why, "")),
+            Self::Unavailable(why) => {
+                Missing::Because(reason_of(why, "This cluster cannot be checked"))
+            }
             _ => Missing::Loading,
         }
     }
@@ -130,6 +135,18 @@ impl CardState {
             Self::Partial(why) | Self::Unavailable(why) | Self::Blocked(why) => Some(why.clone()),
             Self::Waiting => Some(METRICS_WAITING.to_owned()),
         }
+    }
+}
+
+/// The reason in `sentence`: without a leading `lead` and its colon, and without the closing
+/// full stop. Nothing left says only that the cluster is unavailable.
+fn reason_of(sentence: &str, lead: &str) -> String {
+    let rest = sentence.strip_prefix(lead).unwrap_or(sentence);
+    let reason = rest.trim_start_matches(':').trim().trim_end_matches('.');
+    if reason.is_empty() {
+        "unavailable".to_owned()
+    } else {
+        reason.to_owned()
     }
 }
 

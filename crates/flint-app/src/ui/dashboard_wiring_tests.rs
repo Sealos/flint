@@ -629,6 +629,7 @@ fn show_warning_row(
             notice: None,
             rows: vec![row],
             total: 1,
+            loading: false,
         };
         view.set_model(model, cx);
     });
@@ -676,6 +677,7 @@ fn show_warnings(cx: &mut TestAppContext, view: &Entity<DashboardView>, rows: Ve
             rows,
             total,
             notice: None,
+            loading: false,
         };
         view.set_model(model, cx);
     });
@@ -926,6 +928,7 @@ async fn a_warning_gone_from_the_model_opens_nothing_from_the_last_frame(cx: &mu
                 notice: None,
                 rows: Vec::new(),
                 total: 0,
+                loading: false,
             };
             view.set_model(model, cx);
         });
