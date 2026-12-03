@@ -829,6 +829,7 @@ fn tab_stays_in_the_editor_after_a_dialog_closes() -> Result<()> {
     app.wait_for("/focus", Equals("detail_yaml".into()))?;
     app.press_key("tab")?;
     assert_editor_keeps_keys(&app, &exec)?;
+    app.screenshot("up51-yaml-editor")?;
     Ok(())
 }
 

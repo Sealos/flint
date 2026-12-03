@@ -80,7 +80,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 # It pins the exact GPUI snapshot (`gpui-pre =0.3.12`) that gpui-component 0.10.0 was built against
 # and re-exports GPUI and gpui-component. Pin exactly: GPUI APIs change between releases.
 # `tree-sitter-yaml` highlights the read-only YAML view.
-gpui-kit = { version = "=0.10.0", features = ["tree-sitter-yaml"] }
+gpui-kit = { version = "=0.10.0", features = ["tree-sitter-yaml", "gpui-fast"] }
 
 [profile.release]
 strip = true
@@ -91,6 +91,7 @@ lto = "thin"
 resvg = { opt-level = 3 }
 rustybuzz = { opt-level = 3 }
 gpui-pre = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
 # PNG encoding for automation screenshots (test builds): a 2560x1490 capture takes about 0.4 s
 # instead of 0.9 s.
 image = { opt-level = 3 }

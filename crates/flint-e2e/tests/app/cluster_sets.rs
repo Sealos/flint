@@ -857,6 +857,7 @@ fn up_85_set_dashboard() -> Result<()> {
     assert_eq!(dashboard(&state)["problems"]["not_covered"], json!([C]));
     assert_eq!(dashboard(&state)["cards"][1]["tag"], "blue");
     assert_eq!(dashboard(&state)["cards"][0]["tag"], Value::Null);
+    app.screenshot("up85-set-dashboard")?;
 
     // The totals add up what could be counted and say what could not.
     let failing = total(&state, "failing_pods");

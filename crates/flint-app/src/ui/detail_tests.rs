@@ -868,3 +868,48 @@ async fn a_closed_detail_pane_is_released(cx: &mut TestAppContext) {
     pane.assert_released();
     cx.update(|cx| cx.assert_no_new_leaks(&snapshot));
 }
+
+/// A quick measure of what one frame of the YAML view costs for a large document (a Pod with
+/// 8,000 annotations, about 8,000 lines). Ignored: run it with an optimized build,
+/// `--ignored --nocapture`.
+#[gpui_kit::test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+async fn measure_frame_cost_with_a_large_yaml_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_and_select(cx, &t, KindId::pods(), &[("demo", "api", 0)], "api").await;
+    wait_for_failed_fetch(cx, &t).await;
+    let annotations: serde_json::Map<String, Value> = (0..8_000)
+        .map(|i| {
+            (
+                format!("example.com/key-{i:05}"),
+                json!(format!("value {i}")),
+            )
+        })
+        .collect();
+    let big = fetched(
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "api", "namespace": "demo", "uid": "uid-api",
+                "resourceVersion": "1", "annotations": annotations
+            },
+            "spec": {"containers": [{"name": "app", "image": "nginx"}]}
+        }),
+        vec![],
+    );
+    show_fetched(cx, &t, big);
+    focus_yaml(cx, &t);
+    let frames = 300usize;
+    let mut times = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let started = std::time::Instant::now();
+        cx.update_window(t.window, |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        times.push(started.elapsed());
+    }
+    times.sort();
+    let (p50, p95) = (times[frames / 2], times[frames * 95 / 100]);
+    eprintln!("large YAML: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
+}
