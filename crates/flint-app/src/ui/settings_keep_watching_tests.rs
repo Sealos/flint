@@ -261,7 +261,7 @@ async fn a_sign_in_command_without_consent_stays_off(cx: &mut TestAppContext) {
         );
     }
     t.click(cx, "settings-save");
-    wait_for_file(cx, &t, |s| s.desktop_notifications).await;
+    wait_for_file(cx, &t, |s| s.desktop_notifications == Some(true)).await;
     let alpha = row(cx, &t, "kind-alpha").expect("the row stays to say why");
     assert!(!alpha.keep_watching);
     assert_eq!(alpha.keep_watching_note.as_deref(), Some(DECLINED));
@@ -358,7 +358,7 @@ async fn a_sign_in_command_with_consent_is_watched(cx: &mut TestAppContext) {
     )
     .unwrap();
     t.click(cx, "settings-save");
-    wait_for_file(cx, &t, |s| s.desktop_notifications).await;
+    wait_for_file(cx, &t, |s| s.desktop_notifications == Some(true)).await;
     wait_for_sign_in(cx, &t, "kind-alpha", BackgroundSignIn::On).await;
     assert!(row(cx, &t, "kind-alpha").unwrap().keep_watching);
 }

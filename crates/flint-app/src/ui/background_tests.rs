@@ -26,6 +26,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         saved: true,
         route: None,
         grant_route: None,
+        waiting_turn: false,
     }
 }
 

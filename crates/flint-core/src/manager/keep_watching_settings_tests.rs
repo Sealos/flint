@@ -138,7 +138,7 @@ async fn a_settings_save_over_a_changed_definition_is_refused() {
     let why = save(&mut manager, writes).await.unwrap_err();
     assert!(why.contains("changed"), "{why}");
     assert!(
-        !manager.settings.desktop_notifications,
+        manager.settings.desktop_notifications.is_none(),
         "nothing is written"
     );
     assert!(manager.settings.watched_cluster("other").is_none());
@@ -246,7 +246,7 @@ async fn a_replaced_sign_in_program_refuses_the_settings_save() {
     .unwrap_err();
     assert!(why.contains("background sign-in"), "{why}");
     assert!(
-        !manager.settings.desktop_notifications,
+        manager.settings.desktop_notifications.is_none(),
         "nothing is written"
     );
     assert!(manager.settings.watched_cluster("dev").is_none());

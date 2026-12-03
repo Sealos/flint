@@ -572,7 +572,7 @@ async fn a_change_on_disk_during_the_confirmation_saves_nothing(cx: &mut TestApp
     // What the Alerts menu's toggle does, while the question is open.
     t.model
         .update(cx, |model, _| model.set_desktop_notifications(true));
-    wait_for_file(cx, &t, |s| s.desktop_notifications).await;
+    wait_for_file(cx, &t, |s| s.desktop_notifications == Some(true)).await;
     t.click(cx, "ok");
     no_dialog(cx, &t).await;
     let s = state(cx, &t);

@@ -18,7 +18,7 @@ fast, stays light on memory, and keeps up with large clusters. It runs on macOS 
   window, still watching and alerting; launch Flint again, or click its Dock icon or a notification, to bring the
   window back, and Quit to stop.
 - **Get alerts.** A new problem on a watched cluster can post a desktop notification that names the cluster, and
-  clicking it opens that cluster. Notifications are off by default and need `Flint.app`.
+  clicking it opens that cluster. Notifications turn on by themselves once a cluster is kept watching, unless you turned them off, and need `Flint.app`.
 
 See [Status](#status) for everything else that works today.
 
@@ -70,7 +70,7 @@ Flint is in early development.
   the background first. The caret beside the button, or **Keep Watching Cluster For This Session…**, turns it on or
   off until Flint quits without saving it; **Use Saved Keep Watching Setting…** goes back to the saved choice.
 - Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
-  **Toggle Desktop Notifications** turns them on (off by default; they need `Flint.app`), and **Set Cluster Alerts…**
+  **Toggle Desktop Notifications** turns them on or off (on by default once a cluster is kept watching, off before that; they need `Flint.app`), and **Set Cluster Alerts…**
   overrides that for one cluster.
 - **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject, Karpenter NodePool and NodeClaim, and
   External Secrets lists shows the rows with problems. The **External Secrets problems** count and alerts group
@@ -320,7 +320,7 @@ kubeconfig_paths = ["~/work/kubeconfig"]
 # helm = "/opt/homebrew/bin/helm"
 watch_mode = "all"                # or "on_view"
 # protect_local_clusters = false  # true protects known local clusters too (see trusted_clusters)
-# desktop_notifications = false   # true posts a notification for a new problem on a watched cluster (Flint.app)
+# desktop_notifications = false   # true posts a notification for a new problem on a watched cluster (Flint.app); left out, it is on while a cluster is kept watching
 # log_buffer_lines = 100000       # lines each log session keeps
 # log_buffer_mib = 64             # MiB each log session keeps
 # log_total_mib = 512             # MiB all log sessions keep together

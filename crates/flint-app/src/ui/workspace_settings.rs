@@ -582,7 +582,12 @@ impl Workspace {
             Stop::Keymap(keymap) => self.edit_settings(Change::Keymap(keymap), cx),
             Stop::DesktopNotifications => {
                 let file = self.model.read(cx).settings.clone();
-                let on = self.settings_page.draft.shown(&file).desktop_notifications;
+                let on = self
+                    .settings_page
+                    .draft
+                    .shown(&file)
+                    .global_alerts()
+                    .is_on();
                 self.edit_settings(Change::DesktopNotifications(!on), cx)
             }
             Stop::WatchMode(mode) => self.edit_settings(Change::WatchMode(mode), cx),
@@ -628,6 +633,7 @@ impl Workspace {
             model.settings_error.is_some(),
             &clusters,
             &keep,
+            super::super::alert_center::refusal(cx),
             theme,
         ))
     }
@@ -641,12 +647,14 @@ impl Workspace {
     pub(super) fn settings_view_state(&self, cx: &App) -> SettingsState {
         let clusters = self.settings_clusters(cx);
         let model = self.model.read(cx);
-        self.settings_page.state(
+        let mut state = self.settings_page.state(
             &model.settings,
             model.settings_error.is_some(),
             &clusters,
             &model.keep_watching_views(),
-        )
+        );
+        state.alerts_refusal = super::super::alert_center::refusal(cx);
+        state
     }
 
     /// Whether Settings holds edits not yet written, a Save under way included: the draft (its

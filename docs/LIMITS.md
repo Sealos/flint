@@ -35,6 +35,9 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 
 ## Alerts and confirmations
 
+- **Alerts need system permission.** Desktop alerts are on by default once a cluster is kept watching, unless you turned
+  them off. If the system has not allowed Flint to post notifications, or Flint is not running as `Flint.app`,
+  Settings > Alerts shows why and nothing is delivered.
 - **Alerts can fire for Pending pods.** A pod that stays Pending for over five minutes counts as a problem, like in the
   dashboard.
 - **On view still watches the fifteen problem kinds.** The selected cluster and open set members run the problem feed

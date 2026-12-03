@@ -557,6 +557,6 @@ fn an_applied_proxy_does_not_show_the_on_disk_banner() {
     let mut applied = (*file).clone();
     applied.proxy = with_password();
     assert!(!draft.changed_on_disk(&applied));
-    applied.desktop_notifications = !applied.desktop_notifications;
+    applied.desktop_notifications = Some(!applied.global_alerts().is_on());
     assert!(draft.changed_on_disk(&applied));
 }
