@@ -231,15 +231,11 @@ fn up_67_saving_an_unrelated_setting_keeps_the_typed_thresholds() -> Result<()> 
 
     let stored = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
     assert!(stored.contains("log_buffer_lines = 20000"), "{stored}");
-    assert!(stored.contains("cpu_percent = 90"), "{stored}");
-    assert!(stored.contains("[[thresholds.clusters]]"), "{stored}");
-    assert!(
-        stored.contains(&format!("context = \"{}\"", cluster.context)),
-        "{stored}"
-    );
-    assert!(stored.contains("cpu_percent = 80"), "{stored}");
-    // Not normalized: the out-of-range value is ignored at run time but left in the file as typed.
-    assert!(stored.contains("memory_percent = 500"), "{stored}");
+    // The thresholds table is as typed: both CPU values in their scopes, the override's server
+    // pin, and the out-of-range value, which is ignored at run time but left in the file.
+    let saved: toml::Table = stored.parse()?;
+    let typed: toml::Table = typed.parse()?;
+    assert_eq!(saved["thresholds"], typed["thresholds"], "{stored}");
     Ok(())
 }
 
