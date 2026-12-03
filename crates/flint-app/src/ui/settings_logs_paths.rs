@@ -580,6 +580,7 @@ pub fn content_row(stop: Stop, kubeconfigs: usize) -> Option<usize> {
         Stop::Network(stop) => Some(stop.row()),
         Stop::Appearance(_)
         | Stop::Keymap(_)
+        | Stop::SendTestNotification
         | Stop::DesktopNotifications
         | Stop::WatchMode(_)
         | Stop::ProtectLocalClusters => Some(0),

@@ -32,6 +32,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use super::alert_center::{self, SendTestNotification};
 use super::registry;
 use super::settings_draft::{Field, SettingsDraft};
 use super::settings_keep_watching::KeepWatchingColumn;
@@ -211,6 +212,7 @@ pub enum Stop {
     Appearance(Appearance),
     Keymap(Keymap),
     DesktopNotifications,
+    SendTestNotification,
     WatchMode(WatchMode),
     Threshold(ThresholdStop),
     /// A text field of the Logs or Paths section.
@@ -239,6 +241,7 @@ impl Stop {
             Stop::Keymap(Keymap::Default) => "settings-keymap-default".into(),
             Stop::Keymap(Keymap::Terminal) => "settings-keymap-terminal".into(),
             Stop::DesktopNotifications => "settings-desktop-notifications".into(),
+            Stop::SendTestNotification => "settings-alerts-test".into(),
             Stop::WatchMode(WatchMode::All) => "settings-watch-all".into(),
             Stop::WatchMode(WatchMode::OnView) => "settings-watch-on-view".into(),
             Stop::Threshold(stop) => stop.id(),
@@ -271,7 +274,7 @@ pub fn stops(
             [Appearance::System, Appearance::Light, Appearance::Dark].map(Stop::Appearance),
         ),
         Section::Keyboard => stops.extend([Keymap::Default, Keymap::Terminal].map(Stop::Keymap)),
-        Section::Alerts => stops.push(Stop::DesktopNotifications),
+        Section::Alerts => stops.extend([Stop::DesktopNotifications, Stop::SendTestNotification]),
         Section::Watching => stops.extend([WatchMode::All, WatchMode::OnView].map(Stop::WatchMode)),
         Section::Thresholds => stops.extend(
             settings_thresholds::global_stops()
@@ -369,6 +372,8 @@ impl SettingsPage {
             desktop_notifications: shown.global_alerts().is_on(),
             alerts: shown.global_alerts().label(),
             alerts_refusal: None,
+            alerts_delivery: None,
+            alerts_test: None,
             watch_mode: watch_mode_name(shown.watch_mode),
             log_buffer_lines: shown.log_buffer_lines,
             log_buffer_mib: shown.log_buffer_mib,
@@ -495,6 +500,22 @@ pub(super) fn ring(
         .child(control)
 }
 
+pub struct AlertsNotes {
+    pub refusal: Option<String>,
+    pub delivery: Option<String>,
+    pub test: Option<String>,
+}
+
+impl AlertsNotes {
+    pub fn from_center(cx: &App) -> Self {
+        Self {
+            refusal: alert_center::refusal(cx),
+            delivery: alert_center::delivery_status(cx),
+            test: alert_center::test_status(cx),
+        }
+    }
+}
+
 /// The Settings view, over `file` as the core last reported it, with the kubeconfig's
 /// `clusters` and what the Keep watching column needs: the modal's content, filling it.
 pub fn render(
@@ -503,7 +524,7 @@ pub fn render(
     invalid: bool,
     clusters: &[KnownCluster],
     keep: &KeepWatchingColumn,
-    alerts_refusal: Option<String>,
+    notes: AlertsNotes,
     theme: &Theme,
 ) -> AnyElement {
     let draft = &page.draft;
@@ -571,13 +592,7 @@ pub fn render(
                         .p_4()
                         .gap_3()
                         .children(section_body(
-                            page,
-                            &shown,
-                            invalid,
-                            clusters,
-                            keep,
-                            alerts_refusal.as_deref(),
-                            theme,
+                            page, &shown, invalid, clusters, keep, notes, theme,
                         )),
                 ),
         )
@@ -681,7 +696,7 @@ fn section_body(
     invalid: bool,
     clusters: &[KnownCluster],
     keep: &KeepWatchingColumn,
-    alerts_refusal: Option<&str>,
+    notes: AlertsNotes,
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let draft = &page.draft;
@@ -749,46 +764,61 @@ fn section_body(
         .into_any_element()),
         Section::Alerts => {
             let alerts = shown.global_alerts_while(super::clusters::any_watching(&keep.views));
-            one(group(
-            "Desktop notifications",
-            "Post a notification when a watched cluster has a new problem. On by default once a \
-             cluster is kept watching, until you choose. Only clusters that watch all kinds are \
-             covered. A cluster's own choice (Cluster overrides, or the Alerts menu) overrides \
-             this.",
-            draft.is_edited(&Field::DesktopNotifications),
-            theme,
-        )
-        .child(
-            h_flex().child(ring(
-                page,
-                Stop::DesktopNotifications,
+            let controls = group(
+                "Desktop notifications",
+                "Post a notification when a watched cluster has a new problem. On by default once a \
+                 cluster is kept watching, until you choose. Only clusters that watch all kinds are \
+                 covered. A cluster's own choice (Cluster overrides, or the Alerts menu) overrides \
+                 this.",
+                draft.is_edited(&Field::DesktopNotifications),
                 theme,
-                Checkbox::new(Stop::DesktopNotifications.id())
-                    .label("Desktop notifications")
-                    .checked(alerts.is_on())
-                    .on_click(registry::on_click(EditDesktopNotifications {
-                        enabled: !alerts.is_on(),
-                    })),
-            )),
-        )
-        .child(
-            div()
-                .id("settings-alerts-state")
-                .text_xs()
-                .child(if invalid {
-                    "Alerts: paused until settings.toml is readable".to_owned()
-                } else {
-                    format!("Alerts: {}", alerts.label())
-                }),
-        )
-        .children(alerts_refusal.filter(|_| alerts.is_on() && !invalid).map(|why| {
-            div()
-                .id("settings-alerts-refusal")
-                .text_xs()
-                .text_color(theme.danger)
-                .child(why.to_owned())
-        }))
-        .into_any_element())
+            )
+            .child(
+                h_flex().child(ring(
+                    page,
+                    Stop::DesktopNotifications,
+                    theme,
+                    Checkbox::new(Stop::DesktopNotifications.id())
+                        .label("Desktop notifications")
+                        .checked(alerts.is_on())
+                        .on_click(registry::on_click(EditDesktopNotifications {
+                            enabled: !alerts.is_on(),
+                        })),
+                )),
+            )
+            .child(
+                div()
+                    .id("settings-alerts-state")
+                    .text_xs()
+                    .child(if invalid {
+                        "Alerts: paused until settings.toml is readable".to_owned()
+                    } else {
+                        format!("Alerts: {}", alerts.label())
+                    }),
+            )
+            .children(notes.refusal.filter(|_| alerts.is_on() && !invalid).map(|why| {
+                div()
+                    .id("settings-alerts-refusal")
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(why)
+            }))
+            .children(notes.delivery.map(|status| {
+                div().id("settings-alerts-delivery").text_xs().child(status)
+            }))
+            .child(h_flex().child(ring(
+                page,
+                Stop::SendTestNotification,
+                theme,
+                Button::new(Stop::SendTestNotification.id())
+                    .small()
+                    .label("Send test notification")
+                    .on_click(registry::on_click(SendTestNotification)),
+            )))
+            .children(notes.test.map(|status| {
+                div().id("settings-alerts-test-status").text_xs().child(status)
+            }));
+            one(controls.into_any_element())
         }
         Section::Watching => one(group(
             "Default watch mode",

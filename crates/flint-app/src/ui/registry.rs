@@ -39,8 +39,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use super::alert_center::{
-    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SetClusterAlerts,
-    ShowAlerts, ToggleDesktopNotifications,
+    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -2879,6 +2879,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Notify about new problems on clusters watching all kinds.",
         )
         .of(C::Flint, S::App),
+        Spec::unit::<SendTestNotification>(
+            "Send Test Notification",
+            "Post a notification that says it is a test, to check that notifications arrive.",
+        )
+        .of(C::Flint, S::App),
         Spec::unit::<ShowAlerts>(
             "Show Alerts",
             "Focus the alerts button. Press Enter to open the inbox.",
@@ -2887,6 +2892,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<AcknowledgeAlert>(
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
+            ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<SnoozeAlert>(
+            "Snooze Alert…",
+            "Snooze one alert for an hour.",
             ALERT,
         )
         .of(C::Flint, S::App)
