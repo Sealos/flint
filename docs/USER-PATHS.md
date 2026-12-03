@@ -1313,6 +1313,25 @@ Deferred until cluster sets are scheduled (#199).
   nothing and says to open that set again.
 - Tests: unit (`fleet_tests.rs`, `closing_tests.rs`, core `fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
 
+### UP-103 Start a fleet action from Home's problem list
+- **When** Home's problem list shows a problem of the same Deployment, StatefulSet or DaemonSet on two to five
+  clusters kept watching, and I choose Restart on N Clusters… or Scale on N Clusters… under "Same workload on
+  several clusters".
+- **Then** the same review, server dry run, plan, confirmation and run as UP-100 follow, on those clusters, without
+  opening a cluster set and without connecting anything: a cluster that is not connected (selected earlier in this
+  session), is paused, protected, or no longer on the exact connection Home drew it on (the same URL under a
+  changed definition or a replaced connection included, even before the window has caught up) is left out with why
+  and sent nothing. Each cluster is judged by its own checks, never by what an open cluster set says of its row.
+  Where a cluster's row showed the workload's uid, its review is bound to it: the same name deleted and created
+  again there is refused. The click is refused, and nothing is reviewed, if Home no longer shows that problem on
+  exactly those clusters, each on the connection and uid Home showed it with. Consent covers that one run; a failed
+  write or rollout stops it, and the run stops before its next cluster once any acting cluster's connection changes
+  (UP-102). Continue with the Remaining N plans the clusters not tried as they were admitted from Home, held to the
+  same connections and uids: one whose connection changed or was replaced since, even back at the same server, is
+  left out with why. While a fleet run goes in the window, Home's fleet actions are disabled, saying why.
+- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`), ui (`workspace_sets_tests.rs`), e2e
+  (`flint-e2e/tests/fleet_actions.rs`).
+
 ## M8: Recordings (after 1.0)
 
 ### UP-110 Record a workload

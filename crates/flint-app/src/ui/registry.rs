@@ -743,6 +743,28 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
+/// Restart or scale a workload on the clusters Home's problem list shows it on (UP-103), through
+/// the same review, plan, confirmation and run as a fleet action from a cluster set. Refused
+/// unless Home shows the workload's problem on exactly these clusters, each still on the
+/// connection Home showed it on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FleetFromHomeProblem {
+    /// `restart` or `scale`.
+    pub action: String,
+    /// `deployments`, `statefulsets` or `daemonsets`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    /// The clusters Home shows its problem on, in the order to run.
+    pub clusters: Vec<String>,
+    /// Each cluster as Home drew it, for a click: its card's feed and its connection then. A
+    /// dispatch without it is held to what Home shows when it arrives.
+    #[serde(skip)]
+    pub(in crate::ui) drawn: Vec<super::fleet_view::home::DrawnTarget>,
+}
+
 /// Open or close a navigation section or its more row.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -2544,6 +2566,25 @@ const COMPARE_OBJECT: &[Arg] = &[
     arg("name", "the object's name", ArgKind::Text),
 ];
 const SET_NAME: &[Arg] = &[arg("name", "the cluster set's name", ArgKind::Text)];
+const HOME_FLEET: &[Arg] = &[
+    arg(
+        "action",
+        "restart or scale",
+        ArgKind::Choice(&["restart", "scale"]),
+    ),
+    arg(
+        "kind",
+        "the workload's kind",
+        ArgKind::Choice(&["deployments", "statefulsets", "daemonsets"]),
+    ),
+    arg("namespace", "the workload's namespace", ArgKind::Text),
+    arg("name", "the workload's name", ArgKind::Text),
+    arg(
+        "clusters",
+        "the clusters Home shows its problem on",
+        ArgKind::List,
+    ),
+];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
@@ -3564,6 +3605,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             OBJECT,
         )
         .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<FleetFromHomeProblem>(
+            "Start Fleet Action From Home Problem…",
+            "Restart or scale a workload on the clusters Home's problem list shows it on, after \
+             a per-cluster plan and one confirmation.",
+            HOME_FLEET,
+        )
+        .of(C::Cluster, S::Workspace)
         .hidden(),
         Spec::unit::<GoBack>("Go Back", "Go back to the kind and object shown before.")
             .of(C::View, S::Workspace)

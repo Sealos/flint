@@ -359,6 +359,8 @@ pub(crate) enum Request {
     /// What `OpenRunningSet` would do with these pins now, changing nothing.
     PreviewRunningSet {
         pins: Vec<ClusterPin>,
+        /// With it, one connection per pin: a context no longer on its own stays out.
+        drawn: Option<Vec<Option<ConnectionIdentity>>>,
         reply: oneshot::Sender<Result<OpenedSet, String>>,
     },
     /// Why `member` no longer stands for its context, or `None`. Never contacts the server.
@@ -1296,9 +1298,36 @@ impl CoreHandle {
         pins: Vec<ClusterPin>,
     ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        let sent = self
-            .requests
-            .push(Request::PreviewRunningSet { pins, reply });
+        let sent = self.requests.push(Request::PreviewRunningSet {
+            pins,
+            drawn: None,
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// [`Self::preview_running_set`] for pins each drawn on a connection
+    /// ([`ClusterSummary::connection_identity`] as the caller showed it): a context also stays
+    /// out, as [`LeftOutReason::Changed`], unless the core has it on exactly that connection now.
+    /// What a view that drew its clusters asks, so the core never admits a definition, endpoint,
+    /// slot or write epoch the view did not show, even before the view has caught up.
+    pub fn preview_running_set_drawn(
+        &self,
+        drawn: Vec<(ClusterPin, Option<ConnectionIdentity>)>,
+    ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let (pins, drawn) = drawn.into_iter().unzip();
+        let sent = self.requests.push(Request::PreviewRunningSet {
+            pins,
+            drawn: Some(drawn),
+            reply,
+        });
         async move {
             if sent.is_err() {
                 return Err("the core is not running".to_owned());
