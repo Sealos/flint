@@ -265,12 +265,12 @@ fn namespaces_of_two_clusters_merge_without_the_aggregate_columns() {
             Cell::Name,
             text("Active"),
             Cell::Age,
-            Cell::Empty,
-            Cell::Empty,
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
         ]
-        .into_iter()
-        .chain([Cell::Empty, Cell::Empty])
-        .collect();
+        .into();
         Arc::new(r)
     };
     let snap = |cluster: &str, uid: &str| {
