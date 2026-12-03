@@ -40,6 +40,7 @@ fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
         short_kinds: vec!["pods"],
         feed: counting.then(|| FeedId::for_test(cluster)),
         problems: counting.then(|| [].into()),
+        complete: counting,
         server: format!("https://{cluster}"),
         state,
     }

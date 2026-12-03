@@ -167,6 +167,8 @@ pub struct ClusterCard {
     pub feed: Option<FeedId>,
     /// Current problems after settling, from the same snapshot as the counts.
     pub problems: Option<Arc<[Problem]>>,
+    /// Its problems were judged in full: none of its kinds or alerts went unchecked or unverified.
+    pub complete: bool,
     pub server: String,
 }
 
@@ -208,6 +210,7 @@ impl ClusterCard {
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
+        self.complete = false;
     }
 }
 
@@ -367,6 +370,9 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         .map(|metric| metric.level)
         .fold(counts.overall_level(&member.thresholds), Ord::max);
     ClusterCard {
+        complete: usable.is_some_and(|telemetry| {
+            telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
+        }),
         short_kinds: if usable.is_some() {
             short_kinds(&lists)
         } else {
