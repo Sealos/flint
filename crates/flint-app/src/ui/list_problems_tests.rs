@@ -70,8 +70,10 @@ fn snapshot_judging(
         kinds,
         problems: problems.into(),
         unchecked: Vec::new(),
+        unverified: Vec::new(),
         settling: Vec::new(),
         checked: Arc::new(checked),
+        grouped_external_secrets: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
         capacity: None,
@@ -135,6 +137,7 @@ fn crash_loop(name: &str, uid: &str) -> Problem {
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     }
@@ -199,6 +202,7 @@ fn a_stuck_pending_pod_is_kept_by_the_filter_and_counted() {
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     };
@@ -389,6 +393,7 @@ fn pending_member(threshold_passed: bool) -> ClusterProblems {
         },
         owner: None,
         owner_known: true,
+        affected: 0,
         reason: None,
         since: None,
     };
@@ -488,6 +493,7 @@ fn filtering_ten_thousand_rows_stays_responsive() {
             },
             owner: None,
             owner_known: true,
+            affected: 0,
             reason: None,
             since: None,
         })
@@ -1146,4 +1152,164 @@ fn karpenter_lists_are_checked_only_when_read_or_not_served() {
         });
     let filter = filter_of("c", ClusterProblems::read(Some(&read)));
     assert!(filter.is_checked(&node_pools, "c"));
+}
+
+// covers UP-141
+#[gpui_kit::test]
+async fn up_141_external_secrets_lists_badge_and_filter_grouped_and_standalone_findings(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::dashboard::ProblemCategory;
+    use flint_core::external_secrets::EsKind;
+    use flint_e2e::fake_api::fixtures::{
+        FIXTURES_DIR, copy_with_external_secrets, external_secrets_gvr, external_secrets_object,
+    };
+    use serde_json::json;
+
+    cx.executor().allow_parking();
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_external_secrets(std::path::Path::new(FIXTURES_DIR), fixtures.path(), "v1").unwrap();
+    let server = FakeApiServer::start_blocking(Options {
+        fixtures: fixtures.path().to_owned(),
+        ..Options::default()
+    })
+    .unwrap();
+    for kind in EsKind::ALL {
+        let gvr = external_secrets_gvr("v1", kind);
+        let mut troubled = external_secrets_object(
+            "v1",
+            kind,
+            "broken",
+            json!({
+                "conditions": [{"type": "Ready", "status": "False", "reason": "SecretSyncedError"}],
+            }),
+        );
+        if kind == EsKind::ExternalSecret {
+            troubled["spec"]["secretStoreRef"]["name"] = json!("broken");
+        }
+        server.set_object(&gvr, troubled);
+        server.set_object(
+            &gvr,
+            external_secrets_object(
+                "v1",
+                kind,
+                "fine",
+                json!({
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                }),
+            ),
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        server.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+        .await;
+    let nav = t.workspace.read_with(cx, |ws, _| ws.nav_view());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        EsKind::ALL.into_iter().all(|kind| {
+            nav.read(cx)
+                .problem_badge(&kind.id())
+                .is_some_and(|badge| badge.text == "1")
+        })
+    })
+    .await;
+
+    for kind in EsKind::ALL {
+        t.dispatch(
+            cx,
+            "workspace::OpenView",
+            json!({"kind": kind.qualified_plural()}),
+        )
+        .unwrap();
+        let list = t.list(cx).unwrap();
+        let watching = list.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            watching.read(cx).view_state().rows.len() == 2
+        })
+        .await;
+        t.dispatch(cx, "resource_list::ToggleProblemsOnly", json!({}))
+            .unwrap();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            let view = list.read(cx).view_state();
+            view.problems_only
+                && view.banners.is_empty()
+                && view.rows.len() == 1
+                && view.rows[0].name == "broken"
+        })
+        .await;
+        t.dispatch(cx, "resource_list::ToggleProblemsOnly", json!({}))
+            .unwrap();
+    }
+
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let overview = t
+        .workspace
+        .read_with(cx, |ws, _| ws.dashboard_view())
+        .unwrap();
+    let store = EsKind::SecretStore;
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = overview.read(cx);
+        view.model()
+            .tiles
+            .iter()
+            .any(|tile| tile.category == ProblemCategory::ExternalSecrets && tile.count == Some(3))
+            && view
+                .problem_list(ProblemCategory::ExternalSecrets)
+                .is_some_and(|list| {
+                    list.kind == store.qualified_plural() && list.filter.objects.len() == 1
+                })
+    })
+    .await;
+    t.click(
+        cx,
+        ("dashboard-tile", ProblemCategory::ExternalSecrets as usize),
+    );
+    let (kind, filter) = t
+        .list(cx)
+        .unwrap()
+        .read_with(cx, |list, _| (list.kind().clone(), list.only().cloned()));
+    assert_eq!(kind, store.id());
+    assert_eq!(filter.unwrap().objects.len(), 1);
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-141
+#[test]
+fn up_141_forbidden_external_secrets_lists_keep_rows_and_badge_unknown() {
+    use flint_core::external_secrets::EsKind;
+    use flint_core::telemetry::{CheckFailure, FailureCause};
+
+    let mut read = snapshot(Vec::new(), Availability::Partial, KindCheck::Current);
+    for kind in EsKind::ALL {
+        let watched = WatchedKind::of_external_secrets(kind);
+        read.kinds[watched as usize].1 = KindCheck::Failed(CheckFailure {
+            cause: FailureCause::Forbidden,
+            detail: flint_core::SafeErrorText::reduced("forbidden"),
+        });
+    }
+    let problems = ClusterProblems::read(Some(&read));
+    let badges = nav_badges(std::slice::from_ref(&problems), &[]);
+    let filter = filter_of("c", problems);
+    for kind in EsKind::ALL.map(EsKind::id) {
+        assert_eq!(badges[&kind].text, "?");
+        assert!(!filter.is_checked(&kind, "c"));
+        assert!(
+            filter
+                .row_filter(&kind, "c")
+                .unwrap()
+                .keeps(&row("unknown", "uid-unknown"))
+        );
+    }
 }
