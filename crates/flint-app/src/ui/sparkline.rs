@@ -20,6 +20,9 @@ use jiff::{SignedDuration, Timestamp};
 const LINE_WIDTH: f32 = 1.5;
 /// The side of the mark for a sample with no neighbour, which a line could not show.
 const DOT_SIZE: f32 = 2.;
+/// The dashes of the threshold guide, and the gaps between them.
+const GUIDE_DASH: f32 = 4.;
+const GUIDE_GAP: f32 = 3.;
 /// How opaque the band behind the line is.
 const BAND_OPACITY: f32 = 0.3;
 
@@ -90,18 +93,22 @@ pub struct Plot {
     pub runs: Vec<Vec<(f32, f32)>>,
     /// The buckets that hold more than one value.
     pub bands: Vec<Band>,
+    /// Height of the horizontal threshold line on the same scale as the samples.
+    pub threshold: Option<f32>,
 }
 
 /// A series, oldest sample first, with `None` for each gap.
 ///
-/// The vertical scale runs from zero to the largest value, so a flat series does not look like a
-/// swing.
+/// The vertical scale runs from zero to the larger of the highest sample and the threshold.
 #[derive(Clone, Debug)]
 pub struct SparklineShape {
-    values: Vec<Option<u64>>,
+    values: Arc<[Option<u64>]>,
+    /// First visible slot in both shared arrays.
+    start: usize,
+    threshold: Option<u64>,
     /// When each sample was polled, aligned with `values`; empty or `None` where unknown, which
     /// reads as `end` minus `step` for each sample after it.
-    times: Vec<Option<Timestamp>>,
+    times: Arc<[Option<Timestamp>]>,
     /// When the newest sample was taken.
     end: Timestamp,
     /// The time between two samples.
@@ -112,7 +119,10 @@ pub struct SparklineShape {
 
 impl PartialEq for SparklineShape {
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values && self.end == other.end && self.step == other.step
+        self.values() == other.values()
+            && self.threshold == other.threshold
+            && self.end == other.end
+            && self.step == other.step
     }
 }
 
@@ -128,17 +138,43 @@ impl SparklineShape {
         format: fn(u64) -> String,
     ) -> Self {
         Self {
-            values,
-            times,
+            values: values.into(),
+            start: 0,
+            threshold: None,
+            times: times.into(),
             end,
             step,
             format,
         }
     }
 
+    pub fn with_threshold(mut self, threshold: Option<u64>) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    pub fn values(&self) -> &[Option<u64>] {
+        &self.values[self.start..]
+    }
+
+    /// The newest slots, with the corresponding poll times and the same end time.
+    pub fn tail(&self, steps: usize) -> Self {
+        Self {
+            start: self.start.max(self.values.len().saturating_sub(steps)),
+            ..self.clone()
+        }
+    }
+
     /// The line and bands at `buckets` buckets.
     pub fn plot(&self, buckets: usize) -> Plot {
-        let top = self.values.iter().flatten().copied().max().unwrap_or(0);
+        let top = self
+            .values()
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.threshold)
+            .max()
+            .unwrap_or(0);
         let scale = |value: u64| {
             if top == 0 {
                 0.
@@ -146,9 +182,12 @@ impl SparklineShape {
                 (value as f64 / top as f64) as f32
             }
         };
-        let buckets = downsample(&self.values, buckets);
+        let buckets = downsample(self.values(), buckets);
         let last = buckets.len().saturating_sub(1).max(1) as f64;
-        let mut plot = Plot::default();
+        let mut plot = Plot {
+            threshold: self.threshold.map(scale),
+            ..Plot::default()
+        };
         let mut run = Vec::new();
         for (index, bucket) in buckets.iter().enumerate() {
             let x = (index as f64 / last) as f32;
@@ -158,8 +197,8 @@ impl SparklineShape {
                     let before = index
                         .checked_sub(1)
                         .and_then(|before| buckets[before])
-                        .is_none_or(|before| self.values[before.end - 1].is_none());
-                    if (before || self.values[bucket.first].is_none()) && !run.is_empty() {
+                        .is_none_or(|before| self.values()[before.end - 1].is_none());
+                    if (before || self.values()[bucket.first].is_none()) && !run.is_empty() {
                         plot.runs.push(std::mem::take(&mut run));
                     }
                     run.push((x, scale(bucket.mean)));
@@ -183,15 +222,15 @@ impl SparklineShape {
 
     /// Whether there is nothing to draw.
     pub fn is_empty(&self) -> bool {
-        self.values.iter().all(Option::is_none)
+        self.values().iter().all(Option::is_none)
     }
 
     /// The time of sample `index`.
     fn time_of(&self, index: usize) -> Timestamp {
-        if let Some(Some(polled)) = self.times.get(index) {
+        if let Some(Some(polled)) = self.times.get(self.start + index) {
             return *polled;
         }
-        let behind = self.values.len().saturating_sub(1 + index);
+        let behind = self.values().len().saturating_sub(1 + index);
         let step = SignedDuration::try_from(self.step).unwrap_or(SignedDuration::ZERO);
         let back = i32::try_from(behind)
             .ok()
@@ -203,27 +242,25 @@ impl SparklineShape {
     /// What to say about bucket `index` of `buckets`: its time, or time range, and its lowest and
     /// highest value. `None` if there is no such bucket.
     pub fn readout(&self, buckets: usize, index: usize, zone: &TimeZone) -> Option<String> {
-        let buckets = buckets.min(self.values.len());
+        let buckets = buckets.min(self.values().len());
         if index >= buckets {
             return None;
         }
-        let (first, end) = bucket_range(self.values.len(), buckets, index);
-        let at = |sample: usize, pattern: &str| {
-            self.time_of(sample)
-                .to_zoned(zone.clone())
-                .strftime(pattern)
-                .to_string()
-        };
-        let when = if end - first == 1 {
-            at(first, "%H:%M:%S")
+        let (first, end) = bucket_range(self.values().len(), buckets, index);
+        let local = |sample: usize| self.time_of(sample).to_zoned(zone.clone());
+        // A window that crosses midnight repeats its clock times: name the weekday too.
+        let pattern = if local(0).date() == local(self.values().len() - 1).date() {
+            "%H:%M:%S"
         } else {
-            format!(
-                "{}\u{2013}{}",
-                at(first, "%H:%M:%S"),
-                at(end - 1, "%H:%M:%S")
-            )
+            "%a %H:%M:%S"
         };
-        let present = || self.values[first..end].iter().flatten().copied();
+        let at = |sample: usize| local(sample).strftime(pattern).to_string();
+        let when = if end - first == 1 {
+            at(first)
+        } else {
+            format!("{}\u{2013}{}", at(first), at(end - 1))
+        };
+        let present = || self.values()[first..end].iter().flatten().copied();
         Some(match (present().min(), present().max()) {
             (Some(min), Some(max)) if min == max => format!("{when}  {}", (self.format)(min)),
             (Some(min), Some(max)) => format!(
@@ -252,45 +289,108 @@ fn bucket_at(x: f32, width: f32, buckets: usize) -> usize {
 }
 
 /// What the chart remembers between frames.
-#[derive(Default)]
 struct Hover {
     /// Where the chart was last painted, so that the pointer maps to a bucket.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Pixels from the left edge of the chart to the pointer, while it is over the chart.
     at: Option<f32>,
+    focus: Option<FocusHandle>,
+    cursor: Option<usize>,
+}
+
+/// A key the chart handles, including at the ends of the series.
+#[derive(Clone, Copy)]
+enum CursorKey {
+    Left,
+    Right,
+    Home,
+    End,
+    Escape,
+}
+
+fn step_cursor(cursor: Option<usize>, key: CursorKey, buckets: usize) -> Option<usize> {
+    let last = buckets.checked_sub(1)?;
+    let cursor = cursor.map(|index| index.min(last));
+    match key {
+        CursorKey::Left => Some(cursor.map_or(last, |index| index.saturating_sub(1))),
+        CursorKey::Right => Some(cursor.map_or(last, |index| index.saturating_add(1).min(last))),
+        CursorKey::Home => Some(0),
+        CursorKey::End => Some(last),
+        CursorKey::Escape => None,
+    }
 }
 
 /// `shape` painted in `color`, filling the element's bounds, with a readout under the pointer.
 pub fn sparkline(shape: Arc<SparklineShape>, color: Hsla) -> impl IntoElement {
-    Sparkline { shape, color }
+    Sparkline {
+        shape,
+        color,
+        keyboard_label: None,
+    }
+}
+
+/// A dashboard chart with a focusable readout for the same buckets the pointer inspects.
+pub fn sparkline_keyboard(shape: SparklineShape, color: Hsla, label: String) -> impl IntoElement {
+    Sparkline {
+        shape: Arc::new(shape),
+        color,
+        keyboard_label: Some(label),
+    }
 }
 
 #[derive(IntoElement)]
 struct Sparkline {
+    keyboard_label: Option<String>,
     shape: Arc<SparklineShape>,
     color: Hsla,
 }
 
 impl RenderOnce for Sparkline {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hover = window.use_keyed_state("sparkline-hover", cx, |_, _| Hover::default());
-        let (painted, at) = {
-            let hover = hover.read(cx);
-            (hover.bounds.clone(), hover.at)
-        };
-        let width = plot_width(painted.get());
-        let buckets = bucket_count(self.shape.values.len(), width);
-        let readout = at.and_then(|x| {
-            let text =
-                self.shape
-                    .readout(buckets, bucket_at(x, width, buckets), &TimeZone::system())?;
-            Some((text, x > f32::from(painted.get().size.width) / 2.))
+        let hover = window.use_keyed_state("sparkline-hover", cx, |_, cx| Hover {
+            bounds: Rc::default(),
+            at: None,
+            focus: self
+                .keyboard_label
+                .as_ref()
+                .map(|_| cx.focus_handle().tab_stop(true)),
+            cursor: None,
         });
+        let state = hover.read(cx);
+        let painted = state.bounds.clone();
+        let width = plot_width(painted.get());
+        let samples = self.shape.values().len();
+        let buckets = bucket_count(samples, width);
+        let focus = state.focus.clone();
+        let cursor = state
+            .cursor
+            .filter(|_| focus.as_ref().is_some_and(|f| f.is_focused(window)));
+        let pointer = state.at.map(|x| {
+            (
+                bucket_at(x, width, buckets),
+                x > f32::from(painted.get().size.width) / 2.,
+            )
+        });
+        let readout = cursor
+            .map(|index| {
+                let index = index.min(buckets.saturating_sub(1));
+                (index, index >= buckets.div_ceil(2))
+            })
+            .or(pointer)
+            .and_then(|(index, right)| {
+                self.shape
+                    .readout(buckets, index, &TimeZone::system())
+                    .map(|text| (text, right))
+            });
+        let readout_text = readout.as_ref().map(|(text, _)| text.clone());
         let theme = cx.theme().clone();
         let shape = self.shape;
         let color = self.color;
+        let guide = theme.muted_foreground;
         let on_move = hover.clone();
-        div()
+        let on_key = hover.clone();
+        let on_close = hover.clone();
+        let chart = div()
             .id("sparkline")
             .relative()
             .size_full()
@@ -299,6 +399,8 @@ impl RenderOnce for Sparkline {
                     let at = f32::from(event.position.x - hover.bounds.get().origin.x);
                     if hover.at != Some(at) {
                         hover.at = Some(at);
+                        // Moving the pointer hands the readout back to it.
+                        hover.cursor = None;
                         cx.notify();
                     }
                 });
@@ -314,7 +416,7 @@ impl RenderOnce for Sparkline {
             .child(
                 canvas(
                     move |bounds, _, _| painted.set(bounds),
-                    move |bounds, _, window, _| paint(&shape, color, bounds, window),
+                    move |bounds, _, window, _| paint(&shape, color, guide, bounds, window),
                 )
                 .size_full(),
             )
@@ -338,15 +440,75 @@ impl RenderOnce for Sparkline {
                         .child(text)
                         .test_support(),
                 )
-            })
+            });
+        if let Some((label, focus)) = self.keyboard_label.zip(focus) {
+            // The border is always there, clear until focused, so that the plot does not shift.
+            chart
+                .border_1()
+                .border_color(theme.transparent)
+                .role(Role::Slider)
+                .aria_label(label)
+                .when_some(readout_text, |el, text| el.aria_value(text))
+                .focus(|style| style.border_color(theme.ring))
+                // Esc is Close Detail in the keymap, and bindings run before key listeners: take
+                // it here while a readout is open, and let it go on when none is.
+                .on_action(move |_: &crate::ui::registry::Close, _, cx| {
+                    let open = on_close.update(cx, |hover, cx| {
+                        let open = hover.cursor.take().is_some();
+                        if open {
+                            cx.notify();
+                        }
+                        open
+                    });
+                    if !open {
+                        cx.propagate();
+                    }
+                })
+                .on_key_down(move |event, _, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let key = match event.keystroke.key.as_str() {
+                        "left" => CursorKey::Left,
+                        "right" => CursorKey::Right,
+                        "home" => CursorKey::Home,
+                        "end" => CursorKey::End,
+                        "escape" => CursorKey::Escape,
+                        _ => return,
+                    };
+                    let handled = on_key.update(cx, |hover, cx| {
+                        // Esc with no readout open is not the chart's: it goes on to close the
+                        // detail pane, as it does anywhere else.
+                        let handled = !matches!(key, CursorKey::Escape) || hover.cursor.is_some();
+                        let buckets = bucket_count(samples, plot_width(hover.bounds.get()));
+                        hover.cursor = step_cursor(hover.cursor, key, buckets);
+                        cx.notify();
+                        handled
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                })
+                .test_support()
+                .track_focus(&focus)
+                .into_any_element()
+        } else {
+            chart.into_any_element()
+        }
     }
 }
 
-fn paint(shape: &SparklineShape, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
+fn paint(
+    shape: &SparklineShape,
+    color: Hsla,
+    guide: Hsla,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
     let inset = LINE_WIDTH;
     let width = plot_width(bounds);
     let height = (f32::from(bounds.size.height) - 2. * inset).max(0.);
-    let buckets = bucket_count(shape.values.len(), width);
+    let buckets = bucket_count(shape.values().len(), width);
     let plot = shape.plot(buckets);
     let x_of = |x: f32| bounds.origin.x + px(inset + x * width);
     let y_of = |y: f32| bounds.origin.y + px(inset + (1. - y) * height);
@@ -366,6 +528,19 @@ fn paint(shape: &SparklineShape, color: Hsla, bounds: Bounds<Pixels>, window: &m
             ),
             color.opacity(BAND_OPACITY),
         ));
+    }
+    // The threshold is a dashed guide in a neutral colour, so that it is not mistaken for the
+    // usage line (which turns to the warning colour over it) and a gap in that line stays visible.
+    if let Some(y) = plot.threshold {
+        let mut at = 0.;
+        while at < width {
+            let dash = GUIDE_DASH.min(width - at);
+            window.paint_quad(fill(
+                Bounds::new(point(x_of(0.) + px(at), y_of(y)), size(px(dash), px(1.))),
+                guide,
+            ));
+            at += GUIDE_DASH + GUIDE_GAP;
+        }
     }
     for run in &plot.runs {
         if let [(x, y)] = run.as_slice() {
@@ -396,7 +571,9 @@ fn paint(shape: &SparklineShape, color: Hsla, bounds: Bounds<Pixels>, window: &m
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Bucket, SparklineShape, bucket_at, bucket_count, downsample};
+    use super::{
+        Band, Bucket, CursorKey, SparklineShape, bucket_at, bucket_count, downsample, step_cursor,
+    };
     use jiff::tz::TimeZone;
     use std::time::Duration;
 
@@ -430,6 +607,113 @@ mod tests {
     fn the_scale_starts_at_zero() {
         let plot = shape(&[Some(90), Some(100)]).plot(usize::MAX);
         assert_eq!(plot.runs[0], vec![(0., 0.9), (1., 1.)]);
+    }
+
+    #[test]
+    fn threshold_and_samples_share_the_scale() {
+        let series = shape(&[Some(20), Some(40)]);
+        assert_eq!(series.plot(2).threshold, None);
+        let above = series.clone().with_threshold(Some(80)).plot(2);
+        assert_eq!(above.threshold, Some(1.));
+        assert_eq!(above.runs[0], [(0., 0.25), (1., 0.5)]);
+        let below = series.with_threshold(Some(20)).plot(2);
+        assert_eq!(below.threshold, Some(0.5));
+        assert_eq!(below.runs[0], [(0., 0.5), (1., 1.)]);
+        assert_eq!(
+            shape(&[Some(0)]).with_threshold(Some(0)).plot(1).threshold,
+            Some(0.)
+        );
+    }
+
+    #[test]
+    fn tail_keeps_poll_times_and_estimated_times_aligned() {
+        let end = "2026-01-01T12:00:00Z".parse().unwrap();
+        let earlier = "2026-01-01T11:59:41Z".parse().unwrap();
+        let all = SparklineShape::new(
+            series(&[1, 2, 3]),
+            vec![None, Some(earlier)],
+            end,
+            Duration::from_secs(15),
+            plain,
+        );
+        let tail = all.tail(2);
+        assert_eq!(tail.values(), &[Some(2), Some(3)]);
+        assert_eq!(
+            tail.readout(2, 0, &TimeZone::UTC).as_deref(),
+            Some("11:59:41  2")
+        );
+        assert_eq!(
+            tail.readout(2, 1, &TimeZone::UTC).as_deref(),
+            Some("12:00:00  3")
+        );
+        assert_eq!(tail.tail(usize::MAX), tail);
+        assert!(all.tail(0).values().is_empty());
+    }
+
+    #[test]
+    fn cursor_starts_at_the_newest_bucket_and_stops_at_each_end() {
+        use CursorKey::*;
+        for key in [Left, Right] {
+            assert_eq!(step_cursor(None, key, 3), Some(2));
+        }
+        assert_eq!(step_cursor(Some(2), Left, 3), Some(1));
+        assert_eq!(step_cursor(Some(1), Right, 3), Some(2));
+        assert_eq!(step_cursor(Some(0), Left, 3), Some(0));
+        assert_eq!(step_cursor(Some(2), Right, 3), Some(2));
+        assert_eq!(step_cursor(Some(8), Left, 3), Some(1));
+        assert_eq!(step_cursor(None, Home, 3), Some(0));
+        assert_eq!(step_cursor(Some(0), End, 3), Some(2));
+        assert_eq!(step_cursor(Some(2), Escape, 3), None);
+        assert_eq!(step_cursor(None, Right, 0), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_focused_chart_reads_buckets_without_a_pointer(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Window,
+            div, px,
+        };
+
+        struct Chart;
+        impl Render for Chart {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(150.))
+                    .h(px(40.))
+                    .child(super::sparkline_keyboard(
+                        shape(&[Some(10), Some(20), Some(30)]),
+                        cx.theme().primary,
+                        "CPU history".into(),
+                    ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|_, _| Chart);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.focus_next(cx);
+            for (key, value) in [
+                ("left", "30"),
+                ("left", "20"),
+                ("shift-left", "20"),
+                ("home", "10"),
+                ("right", "20"),
+                ("end", "30"),
+            ] {
+                window.press(key, cx);
+                let readout = window.find("sparkline-readout");
+                assert!(
+                    readout.label().unwrap().ends_with(&format!("  {value}")),
+                    "{key}: {readout:?}"
+                );
+            }
+            window.press("escape", cx);
+            assert!(window.try_find("sparkline-readout").is_none());
+        })
+        .unwrap();
     }
 
     #[test]
@@ -595,6 +879,21 @@ mod tests {
             s.readout(2, 0, &TimeZone::UTC).as_deref(),
             Some("11:59:45  7")
         );
+    }
+
+    #[test]
+    fn a_window_across_midnight_names_the_weekday() {
+        let end: jiff::Timestamp = "2026-01-01T00:00:15Z".parse().unwrap();
+        let s = SparklineShape::new(
+            series(&[5, 6, 7]),
+            Vec::new(),
+            end,
+            Duration::from_secs(15),
+            plain,
+        );
+        let utc = TimeZone::UTC;
+        assert_eq!(s.readout(3, 0, &utc).as_deref(), Some("Wed 23:59:45  5"));
+        assert_eq!(s.readout(3, 2, &utc).as_deref(), Some("Thu 00:00:15  7"));
     }
 
     #[test]

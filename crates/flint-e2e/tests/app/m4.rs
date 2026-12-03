@@ -5,7 +5,7 @@
 //!
 //! Not here: UP-60 (the detail pane's container states, rollout progress and endpoints) has no
 //! automation state to read yet, UP-62 to UP-64 need the diagram, which is not built, and
-//! UP-66's sparkline needs a clock control. UP-66's figures and UP-65's counts are in
+//! watching UP-66's sparkline grow needs a clock control. UP-66's figures and UP-65's counts are in
 //! `dashboard_usage.rs` and `dashboard_counts.rs`; what a count opens is below.
 
 use std::time::Duration;
@@ -161,6 +161,19 @@ fn up_68_activity_feed() -> Result<()> {
     assert_eq!(state["detail"]["namespace"], "demo", "{}", state["detail"]);
     assert_eq!(state["dashboard"], Value::Null);
     assert!(fake.writes().is_empty());
+    Ok(())
+}
+
+// covers UP-66: both charts explain when the selected range exceeds the cluster's retention.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_66_a_day_of_history_shows_how_much_the_cluster_keeps() -> Result<()> {
+    let (_cluster, app) = fake_app(Options::default())?;
+    app.click("nav-overview")?;
+    app.wait_for("/dashboard/cpu_level", Exists(true))?;
+    app.dispatch("dashboard::SetHistoryRange", json!({"range": "24h"}))?;
+    let note = "Only the last 6 h are kept for this cluster.";
+    app.wait_for("/dashboard/history_notes", Equals(json!([note, note])))?;
     Ok(())
 }
 

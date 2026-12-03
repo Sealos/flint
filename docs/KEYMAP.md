@@ -49,6 +49,14 @@ click the list, and the letters work again.
 
 The keys are for a US keyboard layout.
 
+### Reading a history chart
+
+On a focused CPU or memory history chart, press `Left` or `Right` to read the newest sample.
+Press again to move one chart bucket earlier or later. `Home` jumps to the oldest bucket, `End` jumps
+to the newest, and `Esc` clears the keyboard readout; with no readout open, `Esc` goes on to its usual
+use. Moving the pointer over the chart gives the readout back to the pointer. These are Flint's own keys and work with or
+without the terminal-style keymap.
+
 ## Writes still ask
 
 `Ctrl-D` is the only key in this keymap that leads to a change on a cluster, and it only opens the same review and

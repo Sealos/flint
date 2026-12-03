@@ -498,6 +498,54 @@ fn metrics_show_the_newest_sample_and_the_hour() {
     assert!(!cpu.shape.is_empty());
 }
 
+#[test]
+fn the_selected_range_draws_only_the_newest_kept_slots() {
+    let count = STEPS_PER_HOUR;
+    let samples: Vec<_> = (0..count as u64).map(|cpu| (cpu, 100)).collect();
+    let mut store = trends(&samples);
+    store.set_window_hours(1);
+    let model = build(&checked(), &store, None, None);
+    let MetricsPanel::Tiles { cpu, .. } = model.metrics else {
+        panic!("expected usage tiles")
+    };
+    assert_eq!(cpu.kept_steps, count);
+    assert_eq!(HistoryRange::default(), HistoryRange::OneHour);
+    for range in HistoryRange::ALL {
+        let shape = cpu.history(range);
+        let drawn = range.steps().min(count);
+        assert_eq!(shape.values().len(), drawn);
+        assert_eq!(shape.values()[0], Some((count - drawn) as u64));
+        assert_eq!(shape.values()[drawn - 1], Some((count - 1) as u64));
+        let action: SetHistoryRange =
+            serde_json::from_value(serde_json::json!({"range": range.name()})).unwrap();
+        assert_eq!(action.range, range);
+    }
+    assert_eq!(cpu.shape.values().len(), count);
+}
+
+#[test]
+fn history_notes_explain_retention_or_partial_collection() {
+    let hour = STEPS_PER_HOUR;
+    assert_eq!(
+        history_note(24 * hour, 6 * hour, &[]).as_deref(),
+        Some("Only the last 6 h are kept for this cluster.")
+    );
+    let mut values = vec![None; 2 * hour];
+    assert_eq!(
+        history_note(hour, 2 * hour, &values).as_deref(),
+        Some("0 min of 1 h collected so far")
+    );
+    // An older sample outside the selected window and missed polls inside it.
+    values[0] = Some(0);
+    values[2 * hour - hour / 4] = Some(1);
+    values[2 * hour - 1] = Some(2);
+    assert_eq!(
+        history_note(hour, 2 * hour, &values).as_deref(),
+        Some("15 min of 1 h collected so far")
+    );
+    assert_eq!(history_note(hour / 4, 2 * hour, &values), None);
+}
+
 fn one_node_capacity(cpu: u64, memory: u64) -> ClusterCapacity {
     ClusterCapacity {
         nodes: Arc::from([NodeCapacity {
@@ -548,6 +596,9 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
         let mut telemetry =
             ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false)
                 .with_trends_for_tests(trends(sample.as_slice()));
+        let known_capacity = capacity
+            .as_ref()
+            .is_some_and(|c| c.allocatable().cpu.is_some_and(|v| v.nanos() > 0));
         telemetry.snapshot = Arc::new(TelemetrySnapshot {
             capacity,
             ..checked()
@@ -568,13 +619,25 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
             },
             now(),
         );
+        assert_eq!(cpu.threshold, known_capacity.then_some(1_200_000_000));
+        assert_eq!(memory.threshold, known_capacity.then_some(400));
+        assert!(cpu.description().ends_with(", threshold 60%"));
+        assert!(memory.description().ends_with(", threshold 40%"));
+        assert_eq!(
+            cpu.history(HistoryRange::OneHour)
+                .plot(1)
+                .threshold
+                .is_some(),
+            known_capacity
+        );
+        assert_eq!(cpu.shape.plot(1).threshold, None, "card sparkline");
         assert_eq!((cpu.level, memory.level), expected);
         assert_eq!(card.cpu.unwrap().level, cpu.level);
         assert_eq!(card.memory.unwrap().level, memory.level);
         for tile in [cpu, memory] {
             assert_eq!(tile.value.is_some(), sample.is_some());
             assert_eq!(
-                tile.description().ends_with(" (over its threshold)"),
+                tile.description().contains(" (over its threshold)"),
                 tile.level == Warning
             );
         }
@@ -841,6 +904,90 @@ fn label(
     .unwrap()
 }
 
+/// A window with the workspace's key context around the dashboard, counting Close Detail.
+struct KeyHost {
+    dashboard: Entity<DashboardView>,
+    closed: Rc<std::cell::Cell<usize>>,
+}
+
+impl Render for KeyHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let closed = self.closed.clone();
+        div()
+            .size_full()
+            .key_context("Workspace")
+            .on_action(move |_: &crate::ui::registry::Close, _, _| closed.set(closed.get() + 1))
+            .child(self.dashboard.clone())
+    }
+}
+
+// covers UP-66: through the real keymap, where Home, End and Esc are the workspace's own keys, a
+// focused history chart reads with Left, Right, Home and End and clears with Esc, and Esc with
+// no readout still goes on to Close Detail.
+#[gpui_kit::test]
+async fn the_focused_history_chart_gets_its_keys_from_the_real_keymap(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(crate::ui::registry::init);
+    let model = full_model();
+    let closed = Rc::new(std::cell::Cell::new(0));
+    let window = cx.add_window({
+        let closed = closed.clone();
+        move |_, cx| KeyHost {
+            dashboard: cx.new(|cx| DashboardView::new(model, cx)),
+            closed,
+        }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..40 {
+            if window.within("dashboard-cpu").find("sparkline").focused() == Some(true) {
+                break;
+            }
+            window.focus_next(cx);
+            window.render_frame(cx);
+        }
+        let chart = window.within("dashboard-cpu").find("sparkline");
+        assert_eq!(chart.focused(), Some(true));
+        assert_eq!(chart.role(), Some(Role::Slider));
+        assert!(
+            window
+                .within("dashboard-cpu")
+                .try_find("sparkline-readout")
+                .is_none()
+        );
+        let mut read = |window: &mut Window, key: &str| {
+            window.press(key, cx);
+            let chart = window.within("dashboard-cpu");
+            let readout = chart.find("sparkline-readout").label().unwrap().to_owned();
+            assert_eq!(
+                chart.find("sparkline").value(),
+                Some(readout.as_str()),
+                "{key}"
+            );
+            readout
+        };
+        let newest = read(window, "left");
+        assert!(newest.ends_with("  1.50 cores"), "{newest}");
+        let before = read(window, "left");
+        assert_ne!(before, newest);
+        assert_eq!(read(window, "right"), newest);
+        let oldest = read(window, "home");
+        assert_ne!(oldest, newest);
+        assert_eq!(read(window, "end"), newest);
+        window.press("escape", cx);
+        assert!(
+            window
+                .within("dashboard-cpu")
+                .try_find("sparkline-readout")
+                .is_none()
+        );
+        assert_eq!(closed.get(), 0, "Esc cleared the readout and stopped there");
+        window.press("escape", cx);
+        assert_eq!(closed.get(), 1, "with no readout, Esc reaches Close Detail");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
     let model = full_model();
@@ -861,12 +1008,26 @@ async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, "dashboard-cpu").as_deref(),
-        Some("CPU: 1.50 cores")
+        Some("CPU: 1.50 cores, threshold 90%")
     );
     assert_eq!(
         label(cx, window, "dashboard-memory").as_deref(),
-        Some("Memory: 2.0 GiB")
+        Some("Memory: 2.0 GiB, threshold 90%")
     );
+    cx.update_window(window, |_, window, _| {
+        let cpu = window.within("dashboard-cpu");
+        assert_eq!(cpu.find("history-window").label(), Some("last 1 h"));
+        assert_eq!(cpu.find("history-threshold").label(), Some("threshold 90%"));
+        assert_eq!(
+            cpu.find("history-note").label(),
+            Some("30 s of 1 h collected so far")
+        );
+        assert_eq!(
+            cpu.find("sparkline").label(),
+            Some("CPU history, last 1 h. Left and Right read each sample.")
+        );
+    })
+    .unwrap();
     let row = label(cx, window, warning_id).unwrap();
     assert!(row.contains("Pod shop/web-0"), "{row}");
     assert_eq!(label(cx, window, "dashboard-status"), None);
@@ -932,7 +1093,7 @@ async fn draws_the_unavailable_state(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, "dashboard-cpu").as_deref(),
-        Some("CPU: —")
+        Some("CPU: —, threshold 90%")
     );
 }
 
