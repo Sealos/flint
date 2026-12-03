@@ -721,7 +721,7 @@ fn section_body(
             "Keymap",
             "Flint's own keys, or Flint's keys plus a terminal-style set: j and k move, / filters, \
              l opens logs, s a shell, d the overview, y the YAML, 0 shows every namespace and Ctrl-D asks before deleting. \
-             The extra keys work outside text fields and shell tabs. Docs: docs/KEYMAP.md.",
+             The extra keys work outside text fields and shell tabs. Docs: https://github.com/Sealos/flint/blob/master/docs/KEYMAP.md.",
             draft.is_edited(&Field::Keymap),
             theme,
         )

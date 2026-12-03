@@ -16,8 +16,7 @@
 //!   [`flint_core::SearchQuery::match_ranges`].
 //! - **Selection** is a [`LineSelection`] of line ids, counted without visiting its lines: copy
 //!   and save write its lines as shown (timestamps only when shown, in full), without
-//!   redaction, and build the text off the UI thread. AI log analysis (#56) reads the same
-//!   selection.
+//!   redaction, and build the text off the UI thread.
 //! - **Toolbar** is one row at any width ([`log_model::toolbar_fit`]): the status has a slot that
 //!   truncates, and in a narrow tab the toggles and Save move into a "⋯" menu. Under it, one
 //!   strip says the last transient thing (the selection, a copy, a save); a copy or save note

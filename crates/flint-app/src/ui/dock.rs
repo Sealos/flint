@@ -1,6 +1,6 @@
 //! The bottom dock (#13): a resizable panel under the main area with one tab per session that
 //! outlives navigation (UP-42): log tabs, shell tabs (#14), comparisons, port-forwards and Helm
-//! releases; AI log analysis (#56) next. Tabs
+//! releases. Tabs
 //! keep running when the user switches clusters or views, and end only when closed. Each tab
 //! names the cluster its session runs on and is pinned to it: the context and the API server it
 //! pointed at ([`TabCluster`]). The strip scrolls the active tab into view, and a tab list at its
