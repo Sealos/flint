@@ -902,6 +902,9 @@ pub struct KeepWatchView {
     /// It needs a sign-in because its background sign-in did not finish within
     /// [`BACKGROUND_SIGN_IN_DEADLINE`]: the sign-in may need a browser.
     pub may_need_browser: bool,
+    /// Its background connection waits for its first turn to connect this run, behind other
+    /// clusters' connections: nothing has tried to reach it yet, so it is not unreachable.
+    pub waiting_turn: bool,
     pub sign_in: BackgroundSignIn,
     /// The command the background sign-in toggle names, when the credential is an exec plugin.
     pub command: Option<String>,

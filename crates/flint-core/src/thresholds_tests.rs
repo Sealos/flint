@@ -1,5 +1,5 @@
 use super::ThresholdMetric::{
-    AtLimitSeconds, CpuPercent, HistoryHours, MemoryPercent, PendingPodSeconds, RestartsLastHour,
+    AtLimitSeconds, CpuPercent, HistoryHours, MemoryPercent, PendingPodSeconds,
     WarningEventsLastHour,
 };
 use super::*;
@@ -36,7 +36,6 @@ fn defaults_are_in_range_with_unique_keys() {
     let expected = [
         (CpuPercent, "cpu_percent", 90),
         (MemoryPercent, "memory_percent", 90),
-        (RestartsLastHour, "restarts_last_hour", 5),
         (WarningEventsLastHour, "warning_events_last_hour", 10),
         (PendingPodSeconds, "pending_pod_seconds", 300),
         (AtLimitSeconds, "at_limit_seconds", 900),
@@ -62,9 +61,6 @@ fn evaluation_is_a_pure_comparison_and_missing_data_is_unknown() {
         (CpuPercent, Some(90), ThresholdLevel::Warning),
         (CpuPercent, Some(250), ThresholdLevel::Warning),
         (MemoryPercent, None, ThresholdLevel::Unknown),
-        (RestartsLastHour, None, ThresholdLevel::Unknown),
-        (RestartsLastHour, Some(4), ThresholdLevel::Healthy),
-        (RestartsLastHour, Some(5), ThresholdLevel::Warning),
         (WarningEventsLastHour, None, ThresholdLevel::Unknown),
         (WarningEventsLastHour, Some(9), ThresholdLevel::Healthy),
         (
@@ -101,17 +97,16 @@ fn the_worst_level_never_hides_missing_data_as_healthy() {
 #[test]
 fn overrides_merge_field_by_field() {
     let settings = ThresholdSettings {
-        global: overrides(&[(CpuPercent, 80), (RestartsLastHour, 3)]),
+        global: overrides(&[(CpuPercent, 80), (WarningEventsLastHour, 3)]),
         clusters: vec![cluster("prod", &[(CpuPercent, 70), (MemoryPercent, 60)])],
     };
     let cases = [
         ("prod", CpuPercent, 70),
         ("prod", MemoryPercent, 60),
-        ("prod", RestartsLastHour, 3),
-        ("prod", WarningEventsLastHour, 10),
+        ("prod", WarningEventsLastHour, 3),
         ("dev", CpuPercent, 80),
         ("dev", MemoryPercent, 90),
-        ("dev", RestartsLastHour, 3),
+        ("dev", WarningEventsLastHour, 3),
     ];
     for (context, metric, value) in cases {
         assert_eq!(
@@ -148,8 +143,8 @@ fn set_validates_the_range_and_keeps_the_old_value() {
         (CpuPercent, 1, true),
         (CpuPercent, 100, true),
         (CpuPercent, 101, false),
-        (RestartsLastHour, 0, false),
-        (RestartsLastHour, 10_000, true),
+        (WarningEventsLastHour, 0, false),
+        (WarningEventsLastHour, 10_000, true),
         (WarningEventsLastHour, 10_001, false),
     ];
     for (metric, value, valid) in cases {
@@ -197,14 +192,14 @@ fn an_invalid_cluster_value_falls_back_to_the_global_value() {
         "cpu_percent = 80\n\
          [[clusters]]\ncontext = \"prod\"\nserver = \"{A}\"\n\
          cpu_percent = 500\nmemory_percent = 60\n\
-         [[clusters]]\ncontext = \"dev\"\nserver = \"{A}\"\nrestarts_last_hour = 2\n",
+         [[clusters]]\ncontext = \"dev\"\nserver = \"{A}\"\nwarning_events_last_hour = 2\n",
     ));
     assert_eq!(issues, [invalid(Some(0), CpuPercent)]);
     let prod = settings.for_cluster("prod", Some(A));
     assert_eq!(prod.get(CpuPercent), 80);
     assert_eq!(prod.get(MemoryPercent), 60);
     let dev = settings.for_cluster("dev", Some(A));
-    assert_eq!(dev.get(RestartsLastHour), 2);
+    assert_eq!(dev.get(WarningEventsLastHour), 2);
 }
 
 #[test]
@@ -305,7 +300,7 @@ fn settings_round_trip_through_toml_and_stay_out_when_empty() {
             global: overrides(&[(CpuPercent, 80)]),
             clusters: vec![
                 cluster("prod.example", &[(MemoryPercent, 60)]),
-                cluster("dev", &[(RestartsLastHour, 2)]),
+                cluster("dev", &[(WarningEventsLastHour, 2)]),
             ],
         },
     };
@@ -393,4 +388,42 @@ fn a_cluster_override_of_history_hours_wins_over_the_global_value() {
     assert_eq!(hours("other", Some("https://o.example")), 12);
     // An invalid override falls back to the global value, not to the default.
     assert_eq!(hours("bad", Some("https://b.example")), 12);
+}
+
+// covers UP-67: a file that still holds the retired restarts threshold loads without an issue, and
+// a threshold write drops the key instead of carrying it along.
+#[test]
+fn the_retired_restarts_threshold_is_ignored_and_not_written_back() {
+    let text = format!(
+        "cpu_percent = 80\nrestarts_last_hour = 3\n\
+         [[clusters]]\ncontext = \"dev\"\nserver = \"{A}\"\nrestarts_last_hour = 2\n"
+    );
+    let (settings, issues) = load(&text);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(settings.for_cluster("dev", Some(A)).get(CpuPercent), 80);
+
+    let text = text.replace("[[clusters]]", "[[thresholds.clusters]]");
+    let mut root: toml::Table = toml::from_str(&format!("[thresholds]\n{text}")).unwrap();
+    let pin = ClusterPin::new("dev", A);
+    write_value(&mut root, Some(&pin), MemoryPercent, Some(60)).unwrap();
+    write_value(&mut root, None, CpuPercent, Some(70)).unwrap();
+    let written = toml::to_string(&root).unwrap();
+    assert!(!written.contains("restarts_last_hour"), "{written}");
+    assert!(written.contains("memory_percent = 60"), "{written}");
+}
+
+// covers UP-67: a write that sets what is already set still counts as a change when it removes the
+// retired key, and an entry that held only that key goes with it.
+#[test]
+fn removing_the_retired_key_counts_as_a_change_and_prunes_empty_entries() {
+    let mut root: toml::Table = toml::from_str(&format!(
+        "[thresholds]\ncpu_percent = 70\nrestarts_last_hour = 3\n\
+         [[thresholds.clusters]]\ncontext = \"dev\"\nserver = \"{A}\"\nrestarts_last_hour = 2\n"
+    ))
+    .unwrap();
+    assert!(write_value(&mut root, None, CpuPercent, Some(70)).unwrap());
+    let written = toml::to_string(&root).unwrap();
+    assert!(!written.contains("restarts_last_hour"), "{written}");
+    assert!(!written.contains("clusters"), "{written}");
+    assert!(!write_value(&mut root, None, CpuPercent, Some(70)).unwrap());
 }

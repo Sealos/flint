@@ -5,28 +5,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flint_core::alerts::{AlertEvent, AlertSummary};
+use flint_core::alerts::{AlertConfig, AlertEvent, AlertSummary};
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::problems::{Classifier, Problem, ProblemKind, ProblemSeverity};
 use flint_core::settings::SETTINGS_FILE;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
-use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, WatchStep, write_kubeconfigs};
+use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, WatchStep, write_kubeconfigs};
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_RECENT,
-    MutedClusters, Reading, TrackerInput, check_origin, menu_row, out_of_scope_kinds, reading,
-    send_batch, verified_discovery,
+    MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
+    out_of_scope_kinds, reading, send_batch, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -124,6 +125,15 @@ fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a>
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        watching: false,
+    }
+}
+
+/// [`input`] of a cluster kept watching.
+fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+    TrackerInput {
+        watching: true,
+        ..input(cluster, reading)
     }
 }
 
@@ -711,6 +721,253 @@ async fn a_cluster_kept_watching_from_launch_alerts_before_it_is_selected(cx: &m
     assert!(b.writes().is_empty(), "{:?}", b.writes());
 }
 
+fn keep_view(status: KeepWatching) -> KeepWatchView {
+    KeepWatchView {
+        status,
+        may_need_browser: false,
+        waiting_turn: false,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: status != KeepWatching::Off,
+        route: Some(SERVER.into()),
+        grant_route: Some(SERVER.into()),
+    }
+}
+
+fn short_outage() -> AlertConfig {
+    AlertConfig {
+        unavailable_after: SignedDuration::from_secs(1),
+        ..AlertConfig::default()
+    }
+}
+
+#[test]
+fn only_a_cluster_watching_expects_to_be_readable() {
+    assert!(kept_watching(Some(&keep_view(KeepWatching::Watching))));
+    // Needing a sign-in or a confirmation is shown on its own, not as an outage.
+    for status in [
+        KeepWatching::Off,
+        KeepWatching::SignInNeeded,
+        KeepWatching::NeedsConfirming,
+        KeepWatching::Paused,
+    ] {
+        assert!(!kept_watching(Some(&keep_view(status))), "{status:?}");
+    }
+    assert!(!kept_watching(None));
+}
+
+#[test]
+fn a_kept_cluster_unreachable_from_launch_reports_unavailable_then_recovery() {
+    let prod = summary(PROD, ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    for second in [0, 60] {
+        let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(120));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(&*sent[0].cluster, PROD);
+    let recent = tracker.find(&sent[0].tag).expect("listed");
+    assert!(matches!(
+        recent.event,
+        AlertEvent::ClusterUnavailable { open: 0, .. }
+    ));
+    let again = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(300));
+    assert!(again.is_empty(), "{again:?}");
+
+    // Its first read is a baseline: the problem already there raises nothing.
+    let prod = connected(PROD);
+    let back = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(310));
+    assert_eq!(back.len(), 1, "{back:?}");
+    let recent = tracker.find(&back[0].tag).expect("listed");
+    assert!(matches!(recent.event, AlertEvent::ClusterAvailable { .. }));
+}
+
+#[test]
+fn a_kept_cluster_whose_feed_never_reads_it_reports_unavailable() {
+    let prod = connected(PROD);
+    let mut starting = snapshot(PROD, Vec::new(), at(0));
+    starting.availability = Availability::Starting;
+    let discovery = complete();
+    let reading = Reading::Feed {
+        snapshot: &starting,
+        discovery: Some(&discovery),
+    };
+    let mut tracker = tracker();
+    assert!(tracker.observe(&[kept(&prod, reading)], at(0)).is_empty());
+    let sent = tracker.observe(&[kept(&prod, reading)], at(120));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    // The same feed of a cluster not kept watching starts nothing.
+    let mut tracker = AlertTracker::new("other".to_owned());
+    for second in [0, 120, 600] {
+        assert!(
+            tracker
+                .observe(&[input(&prod, reading)], at(second))
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_pending_outage_ends_when_keep_watching_is_turned_off() {
+    let lost = summary(
+        PROD,
+        ConnectionState::Failed(flint_core::SafeErrorText::reduced("x")),
+    );
+    let mut tracker = tracker();
+    assert!(
+        tracker
+            .observe(&[kept(&lost, Reading::Lost)], at(0))
+            .is_empty()
+    );
+    for second in [60, 120, 600] {
+        let sent = tracker.observe(&[input(&lost, Reading::Lost)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+}
+
+#[test]
+fn an_expected_outage_restarts_after_a_pause_in_watching() {
+    let prod = summary(PROD, ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    assert!(
+        tracker
+            .observe(&[kept(&prod, Reading::NotWatched)], at(0))
+            .is_empty()
+    );
+    assert!(
+        tracker
+            .observe(&[kept(&prod, Reading::NotWatched)], at(110))
+            .is_empty()
+    );
+    // Watching off for a moment, then on again: the outage starts over.
+    assert!(
+        tracker
+            .observe(&[input(&prod, Reading::NotWatched)], at(115))
+            .is_empty()
+    );
+    assert!(!tracker.origins.contains_key(PROD));
+    for second in [125, 200] {
+        let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(245));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[test]
+fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
+    let mut queued = keep_view(KeepWatching::Watching);
+    queued.waiting_turn = true;
+    assert!(!kept_watching(Some(&queued)));
+    let tried = keep_view(KeepWatching::Watching);
+
+    // A slow first cluster holds the connections; the second waits its turn for five minutes.
+    let second = summary("second", ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    for at_second in [0, 120, 300] {
+        let input = TrackerInput {
+            watching: kept_watching(Some(&queued)),
+            ..input(&second, Reading::NotWatched)
+        };
+        let sent = tracker.observe(&[input], at(at_second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    // Its turn comes and it still cannot be reached: the outage runs from then.
+    for at_second in [310, 400] {
+        let input = TrackerInput {
+            watching: kept_watching(Some(&tried)),
+            ..input(&second, Reading::NotWatched)
+        };
+        let sent = tracker.observe(&[input], at(at_second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    let input = TrackerInput {
+        watching: kept_watching(Some(&tried)),
+        ..input(&second, Reading::NotWatched)
+    };
+    assert_eq!(tracker.observe(&[input], at(430)).len(), 1);
+}
+
+#[test]
+fn a_cluster_not_kept_watching_that_never_connects_reports_nothing() {
+    let lost = summary(
+        PROD,
+        ConnectionState::Failed(flint_core::SafeErrorText::reduced("refused")),
+    );
+    let idle = summary("idle", ConnectionState::Disconnected);
+    let mut tracker = tracker();
+    for second in [0, 120, 600] {
+        let inputs = [
+            input(&lost, reading(&lost, None, None)),
+            input(&idle, reading(&idle, None, None)),
+        ];
+        assert!(tracker.observe(&inputs, at(second)).is_empty());
+    }
+}
+
+// covers #210
+#[gpui_kit::test]
+async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
+    cx: &mut TestAppContext,
+) {
+    let a = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let b = FakeApiServer::start_blocking(Options::default()).unwrap();
+    // Every request to b fails from the launch on, as a cluster that cannot be reached.
+    b.inject(Fault::drop_connection());
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        let servers = [(&a, "a", Some("demo")), (&b, "b", Some("demo"))];
+        write_kubeconfigs(&path, &servers).unwrap();
+        let settings = format!(
+            "desktop_notifications = true\n\n[[watched_clusters]]\ncontext = \"b\"\n\
+             server = \"{}\"\n",
+            b.url()
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let notifier = Arc::clone(&sender);
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
+    center.update(cx, |center, _| {
+        center.tracker = AlertTracker::with_config("test".to_owned(), short_outage());
+    });
+
+    pass_until(cx, &center, "b reports it can't be checked", |center| {
+        center.tracker.recent().any(|r| {
+            &*r.notification.cluster == "b"
+                && matches!(r.event, AlertEvent::ClusterUnavailable { .. })
+        })
+    });
+    let (status, feed) = t.model.read_with(cx, |model, _| {
+        (
+            model.keep_watching("b").map(|view| view.status),
+            model.core().telemetry("b"),
+        )
+    });
+    assert_eq!(status, Some(KeepWatching::Watching));
+    assert!(feed.is_none(), "b was never read");
+    center.read_with(cx, |center, _| {
+        let others: Vec<_> = center
+            .tracker
+            .recent()
+            .filter(|r| &*r.notification.cluster != "b")
+            .map(|r| r.notification.clone())
+            .collect();
+        assert!(others.is_empty(), "{others:?}");
+        assert!(!center.tracker.checked.contains("b"));
+    });
+    assert!(b.writes().is_empty(), "{:?}", b.writes());
+}
+
 #[gpui_kit::test]
 async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -736,6 +993,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });
@@ -902,6 +1160,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });
@@ -1010,6 +1269,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             origin: AlertOrigin::of(&summary),
             label: "kind-gamma".to_owned(),
             reading: Reading::Muted,
+            watching: false,
         };
         center.tracker.record(event, &input).tag
     });

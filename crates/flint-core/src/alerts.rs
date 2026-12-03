@@ -24,6 +24,8 @@
 //! - Availability changes are rate-limited: a cluster reports unavailable at most once per
 //!   [`AlertConfig::burst_window`], all clusters share [`AlertConfig::burst_limit`] changes per
 //!   window, and recovery is reported only by a pass that checked every kind.
+//! - A cluster that has never been read starts no outage, unless the caller expects it to be
+//!   readable ([`AlertEngine::observe_expected_unavailable`]), as for one kept watching.
 //!
 //! # Hold-down
 //!
@@ -611,6 +613,9 @@ struct ClusterState {
     /// How many groups of each kind did not fit when it was last checked, so only growth is
     /// reported. A kind that cannot be checked keeps its count.
     last_untracked: HashMap<ProblemKind, u32>,
+    /// It has had a pass that could read it. One tracked only because it was expected to be
+    /// readable has not, and is dropped once that expectation ends.
+    read: bool,
 }
 
 /// Availability changes sent across all clusters in the current window. A change held back here
@@ -762,6 +767,7 @@ impl ClusterState {
             unavailable_reported: false,
             unavailable_announced: None,
             last_untracked: HashMap::new(),
+            read: false,
         }
     }
 
@@ -825,7 +831,9 @@ impl AlertEngine {
     /// Applies one pass over `cluster` at time `now`, returning what to deliver.
     ///
     /// Problems naming another cluster are ignored. An unavailable cluster that has never
-    /// been read has nothing to keep and is not tracked.
+    /// been read has nothing to keep and is not tracked; see
+    /// [`Self::observe_expected_unavailable`] for one that should be readable. An outage started
+    /// that way, for a cluster still never read, ends here without a report.
     pub fn observe(
         &mut self,
         cluster: &Arc<str>,
@@ -833,22 +841,58 @@ impl AlertEngine {
         snapshot: ClusterSnapshot<'_>,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         match snapshot {
-            ClusterSnapshot::Unavailable => Ok(self.observe_unavailable(cluster, now)),
+            ClusterSnapshot::Unavailable => {
+                if self.expected_only(cluster) {
+                    self.forget(cluster);
+                }
+                Ok(self.observe_unavailable(cluster, now))
+            }
             ClusterSnapshot::Available {
                 problems,
                 unchecked,
                 unverified,
             } => {
-                if !self.clusters.contains_key(cluster) {
-                    if self.clusters.len() >= MAX_CLUSTERS {
-                        return Err(ClusterLimitReached);
-                    }
-                    self.clusters
-                        .insert(Arc::clone(cluster), ClusterState::new(now));
+                self.admit(cluster, now)?;
+                if let Some(state) = self.clusters.get_mut(cluster) {
+                    state.read = true;
                 }
                 Ok(self.observe_available(cluster, now, problems, unchecked, unverified))
             }
         }
+    }
+
+    /// [`Self::observe`] of an unavailable cluster that should be readable, such as one kept
+    /// watching: its outage starts even if it has never been read, so one that stays unreachable
+    /// from launch is reported as unavailable, as one that dropped is. Its first read is still a
+    /// baseline.
+    pub fn observe_expected_unavailable(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        self.admit(cluster, now)?;
+        Ok(self.observe_unavailable(cluster, now))
+    }
+
+    /// Whether `cluster` is tracked only for an outage expected by
+    /// [`Self::observe_expected_unavailable`]: never read, and not reported. Once reported, it is
+    /// kept, so its recovery is reported too.
+    pub fn expected_only(&self, cluster: &str) -> bool {
+        self.clusters
+            .get(cluster)
+            .is_some_and(|state| !state.read && !state.unavailable_reported)
+    }
+
+    /// Starts tracking `cluster` with no history, unless it already is.
+    fn admit(&mut self, cluster: &Arc<str>, now: Timestamp) -> Result<(), ClusterLimitReached> {
+        if !self.clusters.contains_key(cluster) {
+            if self.clusters.len() >= MAX_CLUSTERS {
+                return Err(ClusterLimitReached);
+            }
+            self.clusters
+                .insert(Arc::clone(cluster), ClusterState::new(now));
+        }
+        Ok(())
     }
 
     /// Drops all history for a cluster, so its next check is a baseline again.
