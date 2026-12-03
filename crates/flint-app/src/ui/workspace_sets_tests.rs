@@ -3608,25 +3608,21 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
         alpha.load(Ordering::SeqCst) == 2
     })
     .await;
+    close_fleet_results(cx, t).await;
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     home.hold_alpha.store(false, Ordering::SeqCst);
-    t.wait_for_label(
-        cx,
-        "fleet-summary",
-        "Stopped: you stopped it. 1 done, 1 not tried.",
-    )
-    .await;
-    close_fleet_results(cx, t).await;
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
     let plan = wait_for_plan(cx, t).await;
-    assert_eq!(plan.title, "Restart web on 1 of 1 clusters?");
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
     t.click(cx, "ok");
     t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
-    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
 }
 
 // covers UP-103: Continue of a run from Home holds the clusters left to the connection Home drew
@@ -3647,16 +3643,11 @@ async fn continue_from_home_refuses_a_cluster_whose_connection_was_replaced(
         alpha.load(Ordering::SeqCst) == 2
     })
     .await;
+    close_fleet_results(cx, t).await;
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     home.hold_alpha.store(false, Ordering::SeqCst);
-    t.wait_for_label(
-        cx,
-        "fleet-summary",
-        "Stopped: you stopped it. 1 done, 1 not tried.",
-    )
-    .await;
-    close_fleet_results(cx, t).await;
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
     // Beta's slot is replaced at the same server, as a credential change and back replaces it.
     t.model.update(cx, |model, cx| {
         let beta = model
