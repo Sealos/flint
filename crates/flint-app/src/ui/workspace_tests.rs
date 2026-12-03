@@ -652,6 +652,8 @@ async fn a_read_only_kind_is_offered_compare_and_copy_name(cx: &mut TestAppConte
         id: flint_core::KindId::new("metrics.k8s.io", "pods"),
         label: "Pod Metrics".into(),
         kind: "PodMetrics".into(),
+        singular: String::new(),
+        short_names: Vec::new(),
         api_version: "metrics.k8s.io/v1beta1".into(),
         namespaced: true,
         listable: true,

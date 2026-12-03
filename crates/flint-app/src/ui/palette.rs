@@ -32,8 +32,8 @@ use super::palette_model::{self, Candidate, Recents};
 use super::registry::{
     self, ActionError, ActionSpec, Arg, ArgKind, Bind, Category, CloseWindow, OnView, OpenObject,
     OpenView, PaletteBack, PaletteConfirm, PaletteDismiss, PaletteDown, PalettePick, PaletteUp,
-    PasteText, Quit, Scope, ShowDrainReport, ToggleCommandPalette, ToggleResourceSwitcher,
-    Visibility,
+    PasteText, Quit, Scope, SelectCluster, ShowDrainReport, ToggleClusterSwitcher,
+    ToggleCommandPalette, ToggleResourceSwitcher, Visibility,
 };
 use super::switcher_model::{Index, Search};
 
@@ -59,6 +59,8 @@ pub enum Mode {
     Actions,
     /// The active cluster's kinds and the objects in memory (Cmd-P).
     Resources,
+    /// The cluster argument of Select Cluster (Cmd-K).
+    Clusters,
 }
 
 /// One value an argument can take, as the palette lists it.
@@ -70,6 +72,8 @@ pub struct Choice {
     pub label: String,
     /// Said beside it, muted (a context's full name, a kind's id).
     pub detail: Option<String>,
+    /// Additional names to match when searching for a resource kind.
+    pub aliases: Vec<String>,
 }
 
 impl Choice {
@@ -80,6 +84,7 @@ impl Choice {
             label: value.clone(),
             value,
             detail: None,
+            aliases: Vec::new(),
         }
     }
 }
@@ -110,6 +115,15 @@ pub enum PaletteEvent {
 struct RecentActions(Recents);
 
 impl Global for RecentActions {}
+
+#[derive(Default)]
+struct RecentClusters(Recents);
+
+impl Global for RecentClusters {}
+
+pub(super) fn note_cluster(context: &str, cx: &mut App) {
+    cx.default_global::<RecentClusters>().0.used(context);
+}
 
 /// An action the palette lists.
 struct Entry {
@@ -275,30 +289,6 @@ pub struct CommandPalette {
 impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
-    /// A palette over the actions available from `previous` (or, once that is no longer drawn,
-    /// from `fallback`), with `contexts` the key contexts at `previous` (read while it still has
-    /// focus) and arguments' choices from `choices`. Its list is empty until
-    /// [`CommandPalette::load`]: listing reads the guards, which read the workspace, so the
-    /// workspace loads it once its own update is done.
-    pub fn new(
-        previous: FocusHandle,
-        fallback: FocusHandle,
-        contexts: Vec<KeyContext>,
-        choices: ChoiceSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::build(
-            previous,
-            fallback,
-            contexts,
-            choices,
-            Mode::Actions,
-            window,
-            cx,
-        )
-    }
-
     /// The resource switcher over `scope`. Enter runs Open Kind… or Open Object… from
     /// `previous` (or `fallback`), as the palette runs any action. The objects come later,
     /// through [`CommandPalette::set_index`].
@@ -310,7 +300,7 @@ impl CommandPalette {
         cx: &mut Context<Self>,
     ) -> Self {
         let choices: ChoiceSource = Rc::new(|_, _, _| ArgInput::Text);
-        let mut palette = Self::build(
+        let mut palette = Self::new(
             previous,
             fallback,
             Vec::new(),
@@ -423,7 +413,12 @@ impl CommandPalette {
         self.mode
     }
 
-    fn build(
+    /// A palette over the actions available from `previous` (or, once that is no longer drawn,
+    /// from `fallback`), with `contexts` the key contexts at `previous` (read while it still has
+    /// focus) and arguments' choices from `choices`. Its list is empty until
+    /// [`CommandPalette::load`]: listing reads the guards, which read the workspace, so the
+    /// workspace loads it once its own update is done.
+    pub fn new(
         previous: FocusHandle,
         fallback: FocusHandle,
         contexts: Vec<KeyContext>,
@@ -492,6 +487,12 @@ impl CommandPalette {
     /// Lists the actions available from where the palette came from, with their shortcuts
     /// there. Must not run while the workspace is being updated (the guards read it).
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Clusters {
+            let spec = registry::find(SelectCluster::name_for_type())
+                .expect("Select Cluster is registered");
+            self.ask(spec, 0, Map::new(), Vec::new(), window, cx);
+            return;
+        }
         let origin = self.origin(window);
         // From the workspace's target, the contexts down to the workspace's own.
         let contexts: Vec<KeyContext> = if origin == self.previous {
@@ -602,7 +603,7 @@ impl CommandPalette {
             (Some(Row::Typed(text)), _) => Some(Err(text.clone())),
             _ => None,
         };
-        self.candidates = candidates_of(&fresh);
+        self.candidates = candidates_of(&fresh, spec, cx);
         if let Step::Argument { input, .. } = &mut self.step {
             *input = fresh;
         }
@@ -877,7 +878,7 @@ impl CommandPalette {
             return;
         };
         let input = (self.choices)(spec, &spec.args[arg], cx);
-        self.candidates = candidates_of(&input);
+        self.candidates = candidates_of(&input, spec, cx);
         self.step = Step::Argument {
             spec,
             arg,
@@ -885,13 +886,20 @@ impl CommandPalette {
             picked,
             input,
         };
-        let placeholder = capitalized(spec.args[arg].description);
+        let placeholder = if self.mode == Mode::Clusters {
+            "Go to a cluster…".to_owned()
+        } else {
+            capitalized(spec.args[arg].description)
+        };
         self.set_query(String::new(), placeholder, window, cx);
     }
 
     /// Goes back a step: to the argument asked before, with the earlier picks kept, or to the
     /// actions, with the query that found this one. `false` while it lists actions.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode == Mode::Clusters {
+            return false;
+        }
         let Step::Argument {
             spec, args, picked, ..
         } = &mut self.step
@@ -967,7 +975,9 @@ impl CommandPalette {
     /// Backspace: in the empty field of an argument step, goes back a step; else the field
     /// deletes, as usual.
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.query_text.is_empty() || !self.back(window, cx) {
+        if self.query_text.is_empty() && self.mode == Mode::Clusters {
+            self.dismiss(window, cx);
+        } else if !self.query_text.is_empty() || !self.back(window, cx) {
             cx.propagate();
         }
     }
@@ -1204,6 +1214,7 @@ impl CommandPalette {
             mode: match self.mode {
                 Mode::Actions => "actions",
                 Mode::Resources => "resources",
+                Mode::Clusters => "clusters",
             },
             query: self.query_text.clone(),
             action,
@@ -1347,16 +1358,22 @@ fn action_priority(spec: &ActionSpec) -> u8 {
     }
 }
 
-/// What the query is matched against for an argument: each choice's label, and its stored
-/// value too where that differs.
-fn candidates_of(input: &ArgInput) -> Vec<Candidate> {
+/// Matches argument choices by label, stored value and any discovered resource aliases.
+fn candidates_of(input: &ArgInput, spec: &ActionSpec, cx: &App) -> Vec<Candidate> {
+    let recents = cx
+        .try_global::<RecentClusters>()
+        .filter(|_| spec.name == SelectCluster::name_for_type());
     match input {
         ArgInput::Choices { items, .. } => items
             .iter()
             .map(|c| Candidate {
                 label: c.label.clone(),
-                alt: (c.value != c.label).then(|| c.value.clone()),
-                recent: None,
+                alt: if c.aliases.is_empty() {
+                    (c.value != c.label).then(|| c.value.clone())
+                } else {
+                    Some(format!("{} {}", c.value, c.aliases.join(" ")))
+                },
+                recent: recents.and_then(|r| r.0.rank(&c.value)),
                 last: false,
             })
             .collect(),
@@ -1365,10 +1382,10 @@ fn candidates_of(input: &ArgInput) -> Vec<Candidate> {
 }
 
 /// [`exactness`] of a choice that is not what was typed.
-const NOT_EXACT: u8 = 4;
+const NOT_EXACT: u8 = 5;
 
 /// How exactly `choice` is what was `typed` (`folded`: in lower case), best first: its stored value as typed, the value
-/// ignoring case, the label as typed, the label ignoring case, then neither. Case counts first,
+/// ignoring case, the label as typed, the label ignoring case, a discovery alias, then none of those. Case counts first,
 /// so contexts `ABC` and `abc` do not collide.
 fn exactness(typed: &str, folded: &str, choice: &Choice) -> u8 {
     if choice.value == typed {
@@ -1379,6 +1396,8 @@ fn exactness(typed: &str, folded: &str, choice: &Choice) -> u8 {
         2
     } else if choice.label.to_lowercase() == folded {
         3
+    } else if choice.aliases.iter().any(|a| a.eq_ignore_ascii_case(typed)) {
+        4
     } else {
         NOT_EXACT
     }
@@ -1495,6 +1514,9 @@ impl Render for CommandPalette {
             .map(|el| match self.mode {
                 Mode::Actions => {
                     el.on_mouse_down_out(registry::on_click_passing(ToggleCommandPalette))
+                }
+                Mode::Clusters => {
+                    el.on_mouse_down_out(registry::on_click_passing(ToggleClusterSwitcher))
                 }
                 Mode::Resources => {
                     el.on_mouse_down_out(registry::on_click_passing(ToggleResourceSwitcher))

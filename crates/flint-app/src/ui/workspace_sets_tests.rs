@@ -316,6 +316,8 @@ fn deployments_entry() -> NavEntry {
         id: KindId::new("apps", "deployments"),
         label: "Deployments".into(),
         kind: "Deployment".into(),
+        singular: String::new(),
+        short_names: Vec::new(),
         api_version: "apps/v1".into(),
         namespaced: true,
         listable: true,
