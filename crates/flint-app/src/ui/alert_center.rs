@@ -519,10 +519,9 @@ impl AlertTracker {
         self.recent.len() != before
     }
 
-    /// Stops following `cluster`, so turning it on again starts from a new baseline. Its alerts
-    /// stay listed, and what was still on its way is cancelled.
-    fn mute(&mut self, cluster: &str) {
-        self.forget(cluster);
+    /// Cancels what was still on its way to the OS for `cluster`. Its alerts stay listed and its
+    /// incident state is kept.
+    fn cancel_pending(&mut self, cluster: &str) {
         for recent in &mut self.recent {
             if &*recent.notification.cluster == cluster
                 && matches!(
@@ -532,6 +531,26 @@ impl AlertTracker {
             {
                 recent.delivery = Delivery::Cancelled;
             }
+        }
+    }
+
+    /// Moves `cluster`'s incident state to the engine of its new kind, so what was open stays
+    /// open there: nothing raised again, and a recovery still reported. Turning notifications off
+    /// also cancels what was on its way.
+    fn switch_engine(&mut self, cluster: &Arc<str>, deliver: bool) {
+        let (from, to) = if deliver {
+            (&mut self.quiet_engine, &mut self.engine)
+        } else {
+            (&mut self.engine, &mut self.quiet_engine)
+        };
+        if let Some(history) = from.take_history(cluster) {
+            to.adopt_history(cluster, history);
+        }
+        if deliver {
+            self.quiet.remove(cluster);
+        } else {
+            self.quiet.insert(Arc::clone(cluster));
+            self.cancel_pending(cluster);
         }
     }
 
@@ -546,6 +565,8 @@ impl AlertTracker {
         for cluster in gone {
             self.forget(&cluster);
         }
+        self.quiet
+            .retain(|known| inputs.iter().any(|input| input.cluster == *known));
         self.purge_removed(|cluster| inputs.iter().any(|i| &*i.cluster == cluster));
         let mut sent = Vec::new();
         for input in inputs {
@@ -557,15 +578,10 @@ impl AlertTracker {
             {
                 self.forget(&input.cluster);
             }
-            // Turning notifications on or off for a cluster starts a new baseline, in the engine
-            // of its new kind, and cancels what was on its way. Its alerts stay listed.
+            // Turning notifications on or off for a cluster carries its state to the engine of
+            // its new kind. Its alerts stay listed.
             if self.quiet.contains(&input.cluster) == input.deliver {
-                self.mute(&input.cluster);
-                if input.deliver {
-                    self.quiet.remove(&input.cluster);
-                } else {
-                    self.quiet.insert(Arc::clone(&input.cluster));
-                }
+                self.switch_engine(&input.cluster, input.deliver);
             }
             let events = match input.reading {
                 Reading::NotWatched if !input.watching => {
@@ -753,6 +769,11 @@ impl AlertTracker {
         notification
     }
 
+    /// Changes whenever an entry is added or removed.
+    fn inbox_version(&self) -> (u64, usize) {
+        (self.next, self.recent.len())
+    }
+
     pub fn find(&self, tag: &str) -> Option<&RecentAlert> {
         self.recent.iter().find(|r| r.notification.tag == tag)
     }
@@ -779,13 +800,15 @@ impl AlertTracker {
             .iter()
             .filter(|r| {
                 !r.acknowledged
-                    && matches!(
-                        r.event,
-                        AlertEvent::Raised(_)
-                            | AlertEvent::Summary(_)
-                            | AlertEvent::FleetSummary(_)
-                            | AlertEvent::ClusterUnavailable { .. }
-                    )
+                    && match &r.event {
+                        AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => true,
+                        // A summary of recoveries alone needs no attention.
+                        AlertEvent::Summary(summary) => summary.new > 0 || summary.untracked > 0,
+                        AlertEvent::FleetSummary(summary) => {
+                            summary.new > 0 || summary.untracked > 0
+                        }
+                        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => false,
+                    }
             })
             .count()
     }
@@ -1016,10 +1039,13 @@ impl AlertCenter {
         let observe = cx.observe(&model, |this, model, cx| {
             // At once, and with alerts off too: no pass may come to clear a removed context.
             let clusters = &model.read(cx).clusters;
-            if this
+            let purged = this
                 .tracker
-                .purge_removed(|id| clusters.iter().any(|c| c.info.name == id))
-            {
+                .purge_removed(|id| clusters.iter().any(|c| c.info.name == id));
+            // Nothing is sent for a context that left kubeconfig.
+            this.held
+                .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
+            if purged {
                 cx.notify();
             }
             this.sync_enabled(cx);
@@ -1094,7 +1120,7 @@ impl AlertCenter {
             cx.notify();
         }
         for cluster in &newly_muted {
-            self.tracker.mute(cluster);
+            self.tracker.cancel_pending(cluster);
             self.held.retain(|n| &*n.cluster != cluster.as_str());
         }
         if enabled == self.enabled {
@@ -1129,11 +1155,9 @@ impl AlertCenter {
     /// Sends what waited for the permission prompt, or records why it cannot be sent.
     fn permission_answered(&mut self, answer: Result<(), DeliveryError>, cx: &mut Context<Self>) {
         self.awaiting_permission = false;
-        let held: Vec<Notification> = self
-            .held
-            .drain(..)
-            .filter(|n| self.tracker.find(&n.tag).is_some())
-            .collect();
+        // What waited is sent even if its inbox entry was evicted meanwhile: the inbox is a
+        // list of what happened, not the queue of what is still to be delivered.
+        let held: Vec<Notification> = self.held.drain(..).collect();
         match answer {
             Ok(()) if held.is_empty() => {
                 self.delivery = None;
@@ -1197,8 +1221,13 @@ impl AlertCenter {
                 }
             })
             .collect();
+        let before = self.tracker.inbox_version();
         let notifications = self.tracker.observe(&inputs, Timestamp::now());
         drop(inputs);
+        // The badge and the list follow the inbox, which changes even when nothing is sent.
+        if self.tracker.inbox_version() != before {
+            cx.notify();
+        }
         if notifications.is_empty() {
             return;
         }
@@ -1644,14 +1673,31 @@ pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let c = center.clone();
     cx.on_action(move |_: &ShowAlerts, cx| {
         let focus = c.read(cx).button_focus.clone();
+        let center = c.clone();
         // The palette dispatches through the window. Focus it once dispatch finishes.
         cx.defer(move |cx| {
             super::background::show_window(cx);
-            if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-                let _ = window.update(cx, |_, window, cx| {
-                    if focus.is_rendered(window) {
-                        focus.focus(window, cx);
-                    }
+            let focused = cx
+                .active_window()
+                .or_else(|| cx.windows().first().copied())
+                .and_then(|window| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            let shown = focus.is_rendered(window);
+                            if shown {
+                                focus.focus(window, cx);
+                            }
+                            shown
+                        })
+                        .ok()
+                })
+                .unwrap_or(false);
+            if !focused {
+                center.update(cx, |center, cx| {
+                    center.refuse(
+                        "The alerts button is not shown in this view.".to_owned(),
+                        cx,
+                    );
                 });
             }
         });
@@ -1710,7 +1756,8 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
         "Alerts: off"
     };
     let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
-        (Some(note), _) => note.into(),
+        (Some(note), 0) => note.into(),
+        (Some(note), count) => format!("{note} ({count})").into(),
         (None, 0) => setting.into(),
         (None, count) => format!("{setting} ({count})").into(),
     };
@@ -1788,6 +1835,9 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                         PopupMenuItem::new(text)
                             .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
                     );
+                    if alert.delivery == Delivery::Off {
+                        menu = menu.label(alert.delivery.text());
+                    }
                     if !alert.acknowledged {
                         menu =
                             menu.item(PopupMenuItem::new("Acknowledge").on_click(

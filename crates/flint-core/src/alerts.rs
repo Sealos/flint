@@ -595,6 +595,14 @@ impl RateWindow {
         }
     }
 
+    /// Forgets what was waiting for a summary, so none is sent for changes counted before.
+    fn drop_pending(&mut self) {
+        self.pending_new = 0;
+        self.pending_resolved = 0;
+        self.pending_untracked = 0;
+        self.pending_highest = None;
+    }
+
     /// The pending summary, at most one per window.
     fn take_summary(&mut self, cluster: &Arc<str>) -> Option<AlertEvent> {
         let pending = self.pending_new + self.pending_resolved + self.pending_untracked;
@@ -808,6 +816,11 @@ impl ClusterState {
     }
 }
 
+/// One cluster's incident state, moved from one engine to another by
+/// [`AlertEngine::take_history`] and [`AlertEngine::adopt_history`].
+#[derive(Debug)]
+pub struct ClusterHistory(ClusterState);
+
 /// A group seen in the current pass.
 struct Seen {
     affected: u32,
@@ -927,6 +940,23 @@ impl AlertEngine {
     pub fn forget(&mut self, cluster: &str) {
         self.clusters.remove(cluster);
         self.fleet.held.remove(cluster);
+    }
+
+    /// Removes `cluster`'s history and returns it, to carry to another engine. What was waiting
+    /// for a summary is dropped, so the move sends no burst of what was counted before.
+    pub fn take_history(&mut self, cluster: &str) -> Option<ClusterHistory> {
+        self.fleet.held.remove(cluster);
+        let mut state = self.clusters.remove(cluster)?;
+        state.window.drop_pending();
+        Some(ClusterHistory(state))
+    }
+
+    /// Continues `cluster` from `history` taken from another engine, so what was open there is
+    /// neither raised again nor lost when it resolves. Dropped if this engine is full.
+    pub fn adopt_history(&mut self, cluster: &Arc<str>, history: ClusterHistory) {
+        if self.clusters.len() < MAX_CLUSTERS || self.clusters.contains_key(cluster) {
+            self.clusters.insert(Arc::clone(cluster), history.0);
+        }
     }
 
     /// What the app-wide budget held back, at most once per window. Call after each full pass.

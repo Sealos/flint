@@ -1904,3 +1904,152 @@ fn an_alert_about_many_opens_the_list_of_problems() {
     });
     assert_eq!(AlertGoal::of(&fleet), AlertGoal::Fleet);
 }
+
+#[test]
+fn an_incident_open_before_muting_still_reports_its_recovery_silently() {
+    let prod = connected(PROD);
+    let id = prod.info.name.clone();
+    let discovery = complete();
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "n1");
+    let bad = snapshot(&id, vec![bad_node(&id, "n1")], at(650));
+    let sent = tracker.observe(&[quiet(&prod, feed_of(&bad, &discovery))], at(650));
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(
+        tracker.recent().count(),
+        1,
+        "the open incident is not raised again"
+    );
+
+    let calm = snapshot(&id, Vec::new(), at(700));
+    assert!(
+        tracker
+            .observe(&[quiet(&prod, feed_of(&calm, &discovery))], at(700))
+            .is_empty()
+    );
+    let calm = snapshot(&id, Vec::new(), at(1300));
+    let sent = tracker.observe(&[quiet(&prod, feed_of(&calm, &discovery))], at(1300));
+    assert!(sent.is_empty(), "nothing is sent while off: {sent:?}");
+    let newest = tracker.recent().next().unwrap();
+    assert!(
+        matches!(newest.event, AlertEvent::Resolved(_)),
+        "{newest:?}"
+    );
+    assert_eq!(newest.delivery, Delivery::Off);
+}
+
+#[test]
+fn an_incident_open_while_off_reports_its_recovery_once_on() {
+    let prod = connected(PROD);
+    let id = prod.info.name.clone();
+    let discovery = complete();
+    let mut tracker = tracker();
+    let calm = snapshot(&id, Vec::new(), at(0));
+    tracker.observe(&[quiet(&prod, feed_of(&calm, &discovery))], at(0));
+    let bad = snapshot(&id, vec![bad_node(&id, "n1")], at(600));
+    tracker.observe(&[quiet(&prod, feed_of(&bad, &discovery))], at(600));
+    assert_eq!(tracker.recent().count(), 1);
+
+    // On again: the open incident is not raised a second time.
+    let bad = snapshot(&id, vec![bad_node(&id, "n1")], at(700));
+    let sent = tracker.observe(&[input(&prod, feed_of(&bad, &discovery))], at(700));
+    assert!(sent.is_empty(), "no stale burst: {sent:?}");
+    assert_eq!(tracker.recent().count(), 1);
+
+    let calm = snapshot(&id, Vec::new(), at(800));
+    assert!(
+        tracker
+            .observe(&[input(&prod, feed_of(&calm, &discovery))], at(800))
+            .is_empty()
+    );
+    let calm = snapshot(&id, Vec::new(), at(1400));
+    let sent = tracker.observe(&[input(&prod, feed_of(&calm, &discovery))], at(1400));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(matches!(
+        tracker.find(&sent[0].tag).unwrap().event,
+        AlertEvent::Resolved(_)
+    ));
+}
+
+#[test]
+fn a_summary_of_recoveries_alone_is_not_counted_unacknowledged() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let input = input(&prod, Reading::Lost);
+    let summary = |new, untracked| {
+        AlertEvent::Summary(AlertSummary {
+            cluster: input.cluster.clone(),
+            new,
+            resolved: 3,
+            untracked,
+            highest: None,
+        })
+    };
+    tracker.record(summary(0, 0), &input);
+    assert_eq!(tracker.unacknowledged_count(), 0);
+    tracker.record(summary(1, 0), &input);
+    tracker.record(summary(0, 1), &input);
+    assert_eq!(tracker.unacknowledged_count(), 2);
+}
+
+#[test]
+fn a_cluster_that_left_is_no_longer_followed_as_quiet() {
+    let prod = connected(PROD);
+    let other = connected("other");
+    let mut tracker = tracker();
+    tracker.observe(
+        &[quiet(&prod, Reading::Lost), quiet(&other, Reading::Lost)],
+        at(0),
+    );
+    assert_eq!(tracker.quiet.len(), 2);
+    tracker.observe(&[quiet(&prod, Reading::Lost)], at(10));
+    assert_eq!(tracker.quiet.len(), 1);
+    assert!(tracker.quiet.contains(PROD));
+}
+
+#[test]
+fn alerts_off_everywhere_record_incidents_and_send_nothing() {
+    // `AlertCenter::pass` asks for delivery only where a cluster's alerts are on and the
+    // center is enabled, so with the global setting off every input is quiet.
+    let clusters: Vec<ClusterSummary> = (0..3).map(|n| connected(&format!("c{n}"))).collect();
+    let discovery = complete();
+    let mut tracker = tracker();
+    let pass = |tracker: &mut AlertTracker, problems: usize, now: Timestamp| {
+        let snapshots: Vec<TelemetrySnapshot> = clusters
+            .iter()
+            .map(|c| {
+                let id = &c.info.name;
+                let list = (0..problems)
+                    .map(|n| bad_node(id, &format!("n{n}")))
+                    .collect();
+                snapshot(id, list, now)
+            })
+            .collect();
+        let inputs: Vec<TrackerInput<'_>> = clusters
+            .iter()
+            .zip(&snapshots)
+            .map(|(c, s)| quiet(c, feed_of(s, &discovery)))
+            .collect();
+        tracker.observe(&inputs, now)
+    };
+    assert!(pass(&mut tracker, 0, at(0)).is_empty());
+    assert!(pass(&mut tracker, 2, at(600)).is_empty());
+    assert!(
+        tracker.recent().count() >= 3,
+        "every cluster's incident is listed"
+    );
+    assert!(tracker.recent().all(|r| r.delivery == Delivery::Off));
+}
+
+#[gpui_kit::test]
+async fn show_alerts_reaches_the_inbox_on_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| super::install(&t.model, cx));
+    t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
+        .unwrap();
+    assert!(t.find(cx, "alerts-menu").is_some(), "Home shows the inbox");
+    t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
+        .unwrap();
+    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+}

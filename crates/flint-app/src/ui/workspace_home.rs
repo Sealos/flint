@@ -902,8 +902,11 @@ impl Workspace {
             &actions,
             &on_sign_in,
             &self.focus,
-            &self.home_focus,
-            &self.home.scroll,
+            home::HomeScroll {
+                scope: &self.home_focus,
+                scroll: &self.home.scroll,
+            },
+            super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
             theme,
         ))
     }
