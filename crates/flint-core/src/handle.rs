@@ -956,6 +956,8 @@ pub struct CoreHandle {
     /// Set by [`Self::bound_to`]: one-off reads go only to this member.
     bound: Option<Arc<AdmittedMember>>,
     runtime: tokio::runtime::Handle,
+    /// Where `settings.toml` is: [`Self::revoke_background_sign_in_now`] writes it directly.
+    config_dir: Arc<std::path::Path>,
     _runtime: Arc<RuntimeGuard>,
 }
 
@@ -978,6 +980,7 @@ impl CoreHandle {
         let hubs = HubRegistry::default();
         let unlocks = SessionUnlocks::default();
         let helm_runs = crate::helm::runs_root(&config.config_dir);
+        let config_dir: Arc<std::path::Path> = Arc::from(config.config_dir.as_path());
         runtime.spawn_blocking(move || crate::helm::reap_stale(&helm_runs));
         let manager = ClusterManager::new(config, event_tx, hubs.clone(), unlocks.clone());
         let log_budget = manager.log_budget();
@@ -1003,8 +1006,21 @@ impl CoreHandle {
             access: Arc::default(),
             bound: None,
             runtime: runtime.handle().clone(),
+            config_dir,
             _runtime: Arc::new(RuntimeGuard(Some(runtime))),
         })
+    }
+
+    /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed
+    /// from `settings.toml` before this returns, whatever its route: for a quit, which does not
+    /// wait for the manager's queue to write the removal (#1099). Removing it is the safe
+    /// direction: at worst the next launch asks again. Blocks on the settings lock, for up to
+    /// the save lock's wait.
+    pub fn revoke_background_sign_in_now(&self, cluster: &str) -> Result<(), String> {
+        self.send(Command::RevokeBackgroundSignIn(cluster.to_owned()));
+        crate::settings::forget_watched_sign_in(&self.config_dir, cluster)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// Each member of the running set and its state, in kubeconfig order. Empty if the core

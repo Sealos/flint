@@ -390,6 +390,19 @@ impl ClustersModel {
         self.send(Command::RevokeBackgroundSignIn(cluster));
     }
 
+    /// [`Self::revoke_background_sign_in`] on the way out: the consent saved for `cluster` is
+    /// removed from the settings before this returns, as a quit does not wait for the core to
+    /// write it (#1099).
+    pub(in crate::ui) fn revoke_background_sign_in_at_quit(&mut self, cluster: &str) {
+        self.last_error = None;
+        #[cfg(test)]
+        self.sent
+            .push(Command::RevokeBackgroundSignIn(cluster.to_owned()));
+        if let Err(e) = self.core.revoke_background_sign_in_now(cluster) {
+            tracing::warn!("the saved background sign-in of {cluster:?} was not removed: {e}");
+        }
+    }
+
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
     /// definition `shown`, or off (`None`), which takes effect at once.
     pub fn turn_background_sign_in(

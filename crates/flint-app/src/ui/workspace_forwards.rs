@@ -116,11 +116,15 @@ pub(in crate::ui) fn sign_in_off_notice(cluster: &str, why: &str, groups: &Group
 /// A background sign-in turned off while its forwards question is open (#1099): turned off
 /// anyway unless that question is cancelled or confirmed. Dropped unsettled (the dialog closed
 /// some other way, as with its window), or still unsettled at quit, it turns the sign-in off.
+/// The consent saved with the cluster's entry (#1016) is then removed too: by the core once it
+/// handles the Off, or, at quit, which waits for neither the core nor any task, before the quit
+/// hook returns.
 struct PendingSignInOff {
     state: Rc<OffState>,
     workspace: WeakEntity<Workspace>,
     app: AsyncApp,
-    _on_quit: Subscription,
+    /// Kept until the sign-in is off: a dropped token's task holds it until it runs.
+    on_quit: Option<Subscription>,
 }
 
 /// What a [`PendingSignInOff`] and its quit hook share.
@@ -143,6 +147,17 @@ impl OffState {
             model.update(cx, |m, _| m.revoke_background_sign_in(cluster));
         }
     }
+
+    /// The quit hook: turns the sign-in off, its saved consent removed before this returns.
+    fn revoke_at_quit(&self, cx: &mut App) {
+        if self.take()
+            && let Some(model) = self.model.upgrade()
+        {
+            model.update(cx, |m, _| {
+                m.revoke_background_sign_in_at_quit(&self.cluster)
+            });
+        }
+    }
 }
 
 impl PendingSignInOff {
@@ -153,18 +168,17 @@ impl PendingSignInOff {
             model,
         });
         let at_quit = state.clone();
-        // No task runs after a quit: the sign-in is turned off on the way out.
+        // No task runs after a quit, and the core's queue is not waited for: the sign-in is
+        // turned off, and its saved consent removed, on the way out.
         let on_quit = App::on_app_quit(cx, move |cx| {
-            if at_quit.take() {
-                at_quit.revoke(cx);
-            }
+            at_quit.revoke_at_quit(cx);
             async {}
         });
         Self {
             state,
             workspace: cx.weak_entity(),
             app: cx.to_async(),
-            _on_quit: on_quit,
+            on_quit: Some(on_quit),
         }
     }
 
@@ -176,15 +190,20 @@ impl PendingSignInOff {
 
 impl Drop for PendingSignInOff {
     fn drop(&mut self) {
-        if !self.state.take() {
+        if self.state.settled.get() {
             return;
         }
         let (state, workspace) = (self.state.clone(), self.workspace.clone());
-        let app = self.app.clone();
+        let (app, on_quit) = (self.app.clone(), self.on_quit.take());
         // Dropped inside an update (the dialog's or its window's): turned off right after it.
+        // A quit before then still has its hook, which turns it off first.
         self.app
             .foreground_executor()
             .spawn(async move {
+                let _on_quit = on_quit;
+                if !state.take() {
+                    return;
+                }
                 app.update(|cx| match workspace.upgrade() {
                     Some(ws) => ws.update(cx, |ws, cx| {
                         ws.sign_in_off_unasked(&state.cluster, SIGN_IN_OFF_UNANSWERED, cx);

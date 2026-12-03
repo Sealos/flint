@@ -1783,6 +1783,46 @@ async fn background_sign_in_question_open_as_its_window_closes_turns_it_off(
     assert_eq!(alpha_revokes(cx, &t), 1);
 }
 
+// covers #1099: quitting with the question open turns the sign-in off, and removes the consent
+// saved with the cluster's entry (#1016) before the quit hooks return: a quit waits neither for
+// the core's queue nor for any task, so the next launch must not find it.
+#[gpui_kit::test]
+async fn quitting_with_the_sign_in_question_open_removes_the_saved_consent(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::keep_watching::{SavedSignIn, WatchedCluster};
+    use flint_core::settings::{self, WatchedSignIn};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let route = t.server.clone();
+    let sign_in = SavedSignIn {
+        salt: "01".repeat(16),
+        seal: "02".repeat(32),
+        program: "/usr/local/bin/aws".to_owned(),
+        sha256: "03".repeat(32),
+    };
+    let entry = WatchedCluster::new("kind-alpha", route.as_str());
+    settings::set_watched_cluster(dir.path(), "kind-alpha", Some(entry)).unwrap();
+    let change = WatchedSignIn::Save(sign_in.clone());
+    settings::set_watched_sign_in(dir.path(), "kind-alpha", &route, change).unwrap();
+    let saved = |dir: &std::path::Path| {
+        settings::load_settings(dir)
+            .unwrap()
+            .watched_cluster("kind-alpha")
+            .and_then(|entry| entry.sign_in.clone())
+    };
+    assert_eq!(saved(dir.path()), Some(sign_in));
+    alpha_signed_in(cx, &t, None);
+    let (_view, _fake) = forward_and_sign_in_toggle(cx, &t).await;
+    t.click(cx, "background-sign-in");
+    shown_dialog(cx, &t).await;
+    assert_eq!(alpha_revokes(cx, &t), 0, "not while it asks");
+
+    cx.update(|cx| cx.shutdown());
+    assert_eq!(alpha_revokes(cx, &t), 1);
+    assert_eq!(saved(dir.path()), None, "the saved consent is gone");
+}
+
 /// Sends nothing.
 struct Silent;
 

@@ -1169,7 +1169,8 @@ Deferred until cluster sets are scheduled (#199).
   whether it is watched, but its sign-in has to be turned on again, and its port-forwards go on), and the background
   sign-in switch. Turning the switch off ends the cluster's port-forwards too, a session's choice or not, so it asks
   first when any run (UP-24); only Cancel keeps the sign-in on, and a question that cannot be shown or closes
-  unanswered turns it off anyway. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
+  unanswered turns it off anyway; a quit with it open removes the saved consent before Flint exits, so the next
+  launch asks again. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
   click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
   written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
   which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of
