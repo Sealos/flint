@@ -854,8 +854,9 @@ reconnects, and new connections on a cluster signing in through a plugin wait un
 ### Helm
 
 `flint_core::helm` reads releases from the records Helm keeps in the cluster, with the cluster's read client and
-no `helm` program ([ADR-0025](./adr/0025-read-helm-releases-natively.md)). Lists ask for metadata only and records
-are fetched by name; each record is decoded with bounded memory, keeping only the fields shown. Every read is held to
+no `helm` program ([ADR-0025](./adr/0025-read-helm-releases-natively.md)). List requests ask for metadata only, and
+the records the list and history show are then fetched by name, four at a time; each record is decoded with bounded
+memory, keeping only the fields shown. A release in both drivers is read from its Secrets. Every read is held to
 the definition the Helm tab opened on, checked before, during and after it. Upgrade, rollback and uninstall are not
 built (#451).
 

@@ -2,7 +2,7 @@
 //! path checks, the kubeconfig list, and the confirmation before Save turns local cluster
 //! protection off. The view tests run against loopback fixtures only, never a real kubeconfig.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -73,32 +73,24 @@ fn the_path_override_takes_absolute_folders_only() {
 }
 
 #[test]
-fn helm_is_a_path_and_kubeconfigs_must_be_files() {
+fn kubeconfigs_must_be_files() {
     let dir = tempfile::tempdir().unwrap();
-    let helm = dir.path().join("helm");
-    std::fs::write(&helm, "").unwrap();
+    let config = dir.path().join("config");
+    std::fs::write(&config, "").unwrap();
     let home = Some(dir.path());
 
-    assert_eq!(TextField::Helm.parse(""), Ok(Change::Helm(None)));
-    assert_eq!(
-        TextField::Helm.parse(helm.to_str().unwrap()),
-        Ok(Change::Helm(Some(helm.clone())))
-    );
-    // `~` is the home folder. The disk is not looked at as it is typed.
-    assert_eq!(
-        TextField::Helm.parse("~/missing"),
-        Ok(Change::Helm(Some(PathBuf::from("~/missing"))))
-    );
-    assert!(TextField::Helm.parse("helm").is_err(), "relative");
     assert!(TextField::Path.parse("/usr/bin\0x").is_err(), "NUL");
-    assert!(existing_file(Path::new("~/helm"), None).is_err(), "no HOME");
+    assert!(
+        existing_file(Path::new("~/config"), None).is_err(),
+        "no HOME"
+    );
 
-    let listed = with_kubeconfig(&[], &helm, home).unwrap();
-    assert_eq!(listed, std::slice::from_ref(&helm));
-    let twice = with_kubeconfig(&listed, &helm, home).unwrap_err();
+    let listed = with_kubeconfig(&[], &config, home).unwrap();
+    assert_eq!(listed, std::slice::from_ref(&config));
+    let twice = with_kubeconfig(&listed, &config, home).unwrap_err();
     assert!(twice.contains("already"), "{twice}");
     // The same file under `~` is the same file.
-    let tilde = with_kubeconfig(&listed, Path::new("~/helm"), home).unwrap_err();
+    let tilde = with_kubeconfig(&listed, Path::new("~/config"), home).unwrap_err();
     assert!(tilde.contains("already"), "{tilde}");
     assert!(with_kubeconfig(&listed, Path::new("/no/such/config"), home).is_err());
 }
@@ -132,7 +124,6 @@ fn the_keyboard_reaches_every_control_of_the_sections() {
         "settings-kubeconfig-remove-1",
         "settings-kubeconfig-add",
         "settings-path",
-        "settings-helm",
     ] {
         assert!(paths.iter().any(|p| p == id), "{id}");
     }
@@ -426,12 +417,10 @@ async fn kubeconfig_files_are_added_and_removed(cx: &mut TestAppContext) {
     assert!(!written.contains("extra-config"), "{written}");
 }
 
-// covers UP-127: PATH and helm are text fields; empty is the default and leaves no key.
+// covers UP-127: PATH is a text field; empty is the default and leaves no key.
 #[gpui_kit::test]
-async fn path_and_helm_are_saved_and_cleared(cx: &mut TestAppContext) {
+async fn path_is_saved_and_cleared(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let helm = dir.path().join("helm");
-    std::fs::write(&helm, "").unwrap();
     let t = open_settings(cx, dir.path()).await;
     show(cx, &t, "paths");
     t.dispatch(
@@ -452,28 +441,22 @@ async fn path_and_helm_are_saved_and_cleared(cx: &mut TestAppContext) {
         json!({ "path": "/opt/bin:/usr/bin" }),
     )
     .unwrap();
-    t.dispatch(
-        cx,
-        "settings::EditHelmPath",
-        json!({ "path": helm.display().to_string() }),
-    )
-    .unwrap();
     let s = state(cx, &t);
     assert!(s.settings.field_errors.is_empty(), "{s:?}");
-    assert_eq!(s.settings.edited, ["path", "helm"]);
+    assert_eq!(s.settings.edited, ["path"]);
     t.click(cx, "settings-save");
-    wait_for_file(cx, &t, |s| s.helm.is_some()).await;
+    wait_for_file(cx, &t, |s| s.path.is_some()).await;
     let written = t.settings_toml();
     assert!(
         written.contains("path = \"/opt/bin:/usr/bin\""),
         "{written}"
     );
 
-    t.dispatch(cx, "settings::EditHelmPath", json!({ "path": "" }))
+    t.dispatch(cx, "settings::EditPathOverride", json!({ "path": "" }))
         .unwrap();
     t.click(cx, "settings-save");
-    wait_for_file(cx, &t, |s| s.helm.is_none()).await;
-    assert!(!t.settings_toml().contains("helm"));
+    wait_for_file(cx, &t, |s| s.path.is_none()).await;
+    assert!(!t.settings_toml().contains("path"));
 }
 
 // covers UP-127: turning local cluster protection on needs no confirmation, and the core's gate

@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::helm::{HelmError, HelmOutput, HelmQuery, MASK, ReleaseRef};
+use flint_core::helm::{Driver, HelmError, HelmOutput, HelmQuery, MASK, ReleaseRef};
 use flint_e2e::fake_api::{
-    CONTEXT, FakeApiServer, Fault, Gvr, Verb, helm_release_config_map, helm_release_secret,
+    CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, helm_release_config_map, helm_release_secret,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +21,10 @@ const PASSWORD: &str = "q9-hunter-value";
 
 fn secrets() -> Gvr {
     Gvr::core("secrets")
+}
+
+fn config_maps() -> Gvr {
+    Gvr::core("configmaps")
 }
 
 /// A record of `release` at `version`, whose values hold [`PASSWORD`] and whose manifest copies
@@ -129,7 +133,7 @@ async fn releases_are_listed_from_their_records() {
         panic!("a list");
     };
     assert!(!truncated);
-    assert_eq!(limited, None);
+    assert_eq!(limited, []);
     let rows: Vec<_> = releases
         .iter()
         .map(|r| {
@@ -213,9 +217,14 @@ async fn one_release_reads_masked_from_its_newest_record() {
         "{manifest}"
     );
 
-    let HelmOutput::History(history) = read(&core, HelmQuery::History(web())).await.unwrap() else {
+    let HelmOutput::History {
+        revisions: history,
+        truncated,
+    } = read(&core, HelmQuery::History(web())).await.unwrap()
+    else {
         panic!("history");
     };
+    assert!(!truncated);
     let revisions: Vec<_> = history
         .iter()
         .map(|r| (r.revision, r.status.as_str(), r.chart.as_str()))
@@ -302,7 +311,9 @@ async fn secrets_refused_across_the_cluster_give_a_limited_view() {
     else {
         panic!("a list");
     };
-    let limited = limited.expect("a limited view");
+    assert_eq!(limited.len(), 1, "ConfigMaps are listed across the cluster");
+    let limited = &limited[0];
+    assert_eq!(limited.driver, Driver::Secrets);
     assert!(limited.read.contains(&"apps".to_owned()), "{limited:?}");
     assert!(!limited.read.contains(&"data".to_owned()), "{limited:?}");
     assert!(limited.unread >= 5, "{limited:?}");
@@ -331,11 +342,190 @@ async fn without_namespaces_the_contexts_own_is_read() {
         panic!("a list");
     };
     assert_eq!(
-        limited.map(|l| l.read),
-        Some(vec!["demo".to_owned()]),
+        limited.into_iter().map(|l| l.read).collect::<Vec<_>>(),
+        [vec!["demo".to_owned()]],
         "the kubeconfig's namespace"
     );
     assert!(releases.iter().any(|r| r.name == "podinfo"), "{releases:?}");
+}
+
+// Each driver falls back to reading namespace by namespace apart from the other: ConfigMaps
+// that may be read where Secrets may not still show their releases, and ConfigMaps that may be
+// read nowhere are said as such while Secrets show.
+#[tokio::test]
+async fn each_driver_is_read_as_far_as_it_may_be() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.set_object(
+        &Gvr::core("configmaps"),
+        helm_release_config_map(
+            "tools",
+            "cm-app",
+            3,
+            "deployed",
+            &record("cm-app", "tools", 3, "deployed", ""),
+        ),
+    );
+    server.set_object(
+        &Gvr::core("namespaces"),
+        json!({"apiVersion": "v1", "kind": "Namespace",
+               "metadata": {"name": "tools", "uid": "tools", "resourceVersion": "1"}}),
+    );
+    // Secrets nowhere, ConfigMaps only namespace by namespace.
+    server.inject(Fault::forbidden().on(&secrets()));
+    server.inject(Fault::forbidden().on(&config_maps()).cluster_wide());
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    let names: Vec<_> = releases.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["cm-app"]);
+    let drivers: Vec<_> = limited
+        .iter()
+        .map(|l| (l.driver, l.read.is_empty()))
+        .collect();
+    assert_eq!(
+        drivers,
+        [(Driver::Secrets, true), (Driver::ConfigMaps, false)]
+    );
+    assert!(limited[1].read.contains(&"tools".to_owned()), "{limited:?}");
+
+    // ConfigMaps readable nowhere: Secrets' releases show, and the list says what it missed.
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(Fault::forbidden().on(&config_maps()));
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert!(releases.iter().any(|r| r.name == "web"), "{releases:?}");
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].driver, Driver::ConfigMaps);
+    assert!(limited[0].read.is_empty());
+    assert!(
+        limited[0].note().contains("may not read ConfigMaps"),
+        "{}",
+        limited[0].note()
+    );
+}
+
+// A release not in Secrets is "not found" only when ConfigMaps were read and hold none: a
+// refused or failed ConfigMap list is said as it is.
+#[tokio::test]
+async fn a_failed_config_map_lookup_is_not_a_missing_release() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(
+        Fault::forbidden()
+            .on(&config_maps())
+            .in_namespace("apps")
+            .verb(Verb::List)
+            .times(1),
+    );
+    let core = started(&server).await;
+    let missing = || ReleaseRef::new("nope", "apps").unwrap();
+    assert_eq!(
+        read(&core, HelmQuery::Details(missing())).await,
+        Err(HelmError::ConfigMapsForbidden)
+    );
+    server.inject(
+        Fault::status(500)
+            .on(&config_maps())
+            .in_namespace("apps")
+            .verb(Verb::List)
+            .times(1),
+    );
+    assert_eq!(
+        read(&core, HelmQuery::History(missing())).await,
+        Err(HelmError::Failed(500))
+    );
+    assert_eq!(
+        read(&core, HelmQuery::Details(missing())).await,
+        Err(HelmError::NotFound)
+    );
+    // A release kept in Secrets never asks ConfigMaps.
+    server.inject(Fault::status(500).on(&config_maps()));
+    assert!(read(&core, HelmQuery::Details(web())).await.is_ok());
+}
+
+// A release found in both drivers is read from its Secrets in the list and in its panes, even
+// where a ConfigMap holds a higher revision.
+#[tokio::test]
+async fn a_release_in_both_drivers_is_read_from_its_secrets() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.set_object(
+        &Gvr::core("configmaps"),
+        helm_release_config_map(
+            "apps",
+            "web",
+            7,
+            "failed",
+            &record("web", "apps", 7, "failed", "stale"),
+        ),
+    );
+    let core = started(&server).await;
+    let HelmOutput::Releases { releases, .. } = read(&core, HelmQuery::List).await.unwrap() else {
+        panic!("a list");
+    };
+    let row = releases.iter().find(|r| r.name == "web").expect("web");
+    assert_eq!((row.revision, row.status.as_str()), (2, "deployed"));
+    let HelmOutput::Details(details) = read(&core, HelmQuery::Details(web())).await.unwrap() else {
+        panic!("details");
+    };
+    assert_eq!((details.revision, details.status.as_str()), (2, "deployed"));
+}
+
+// An error answer is said by its status alone and never read: one whose body never ends does
+// not hold the read.
+#[tokio::test]
+async fn an_endless_error_answer_is_not_read() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(Fault::endless_error().on(&secrets()).verb(Verb::Get));
+    let core = started(&server).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        read(&core, HelmQuery::Values(web())),
+    )
+    .await
+    .expect("the error ends the read");
+    assert_eq!(refused, Err(HelmError::Failed(503)));
+}
+
+// A server that answers a metadata-only list with whole objects, Secrets' data included, is
+// refused: nothing it sent is used, and no record is fetched.
+#[tokio::test]
+async fn whole_objects_for_a_metadata_list_are_refused() {
+    let server = FakeApiServer::start_with(Options {
+        whole_metadata_lists: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let from = server.requests().len();
+    assert_eq!(
+        read(&core, HelmQuery::List).await,
+        Err(HelmError::NotMetadata)
+    );
+    assert_eq!(
+        read(&core, HelmQuery::Values(web())).await,
+        Err(HelmError::NotMetadata)
+    );
+    assert!(
+        secret_requests(&server, from)
+            .iter()
+            .all(|r| r.verb == Verb::List),
+        "no record was fetched"
+    );
 }
 
 // With no Secrets readable anywhere, the list says why rather than showing none.

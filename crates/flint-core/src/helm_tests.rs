@@ -41,9 +41,13 @@ fn meta(name: &str, namespace: &str, labels: &[(&str, &str)]) -> ItemMeta {
 }
 
 fn stored(release: &str, namespace: &str, version: u64, status: &str) -> Stored {
+    stored_in(Driver::Secrets, release, namespace, version, status)
+}
+
+fn stored_in(driver: Driver, release: &str, namespace: &str, version: u64, status: &str) -> Stored {
     let version_text = version.to_string();
     Stored::of(
-        Driver::Secrets,
+        driver,
         meta(
             &format!("sh.helm.release.v1.{release}.v{version}"),
             namespace,
@@ -357,7 +361,7 @@ fn what_values_mask_is_what_a_manifest_hides() {
     let shown = mask_values(values.clone()).unwrap();
     assert!(!shown.contains("neutral-name"), "{shown}");
 
-    let hidden = HiddenValues::from_values(&values);
+    let hidden = HiddenValues::from_values(values);
     let masked = hidden.mask_manifest(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  plain: neutral-name\n  \
          copy: postgres://me:hunter3@db:5432/app\n",
@@ -472,6 +476,7 @@ fn other_statuses_show_fixed_words() {
 #[test]
 fn a_limited_view_says_what_it_read() {
     let one = LimitedView {
+        driver: Driver::Secrets,
         read: vec!["apps".to_owned()],
         unread: 4,
     };
@@ -481,6 +486,7 @@ fn a_limited_view_says_what_it_read() {
          so releases elsewhere are not shown."
     );
     let many = LimitedView {
+        driver: Driver::Secrets,
         read: ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec(),
         unread: 1,
     };
@@ -489,6 +495,103 @@ fn a_limited_view_says_what_it_read() {
         "{}",
         many.note()
     );
+}
+
+// Each driver says what of it could not be read, none of it included.
+#[test]
+fn a_limited_view_names_its_driver() {
+    let some = LimitedView {
+        driver: Driver::ConfigMaps,
+        read: vec!["apps".to_owned()],
+        unread: 2,
+    };
+    assert_eq!(
+        some.note(),
+        "Limited view: this cluster's credentials may read ConfigMaps only in the namespace \
+         apps, so releases Helm keeps in ConfigMaps elsewhere are not shown."
+    );
+    let none = LimitedView {
+        driver: Driver::ConfigMaps,
+        read: Vec::new(),
+        unread: 3,
+    };
+    assert!(
+        none.note().contains("may not read ConfigMaps"),
+        "{}",
+        none.note()
+    );
+    let no_secrets = LimitedView {
+        driver: Driver::Secrets,
+        read: Vec::new(),
+        unread: 3,
+    };
+    assert!(
+        no_secrets
+            .note()
+            .contains("only releases kept in ConfigMaps are shown"),
+        "{}",
+        no_secrets.note()
+    );
+}
+
+// A release found in both drivers is shown from its Secrets, as its panes read it, even where a
+// ConfigMap holds a higher revision.
+#[test]
+fn the_list_takes_a_release_from_its_secrets_first() {
+    let newest = newest(vec![
+        stored_in(Driver::ConfigMaps, "web", "apps", 9, "deployed"),
+        stored("web", "apps", 2, "deployed"),
+        stored_in(Driver::ConfigMaps, "web", "apps", 8, "superseded"),
+        stored_in(Driver::ConfigMaps, "cm", "apps", 3, "deployed"),
+    ]);
+    let rows: Vec<_> = newest
+        .iter()
+        .map(|s| (s.release.as_str(), s.driver, s.version))
+        .collect();
+    assert_eq!(
+        rows,
+        [("cm", Driver::ConfigMaps, 3), ("web", Driver::Secrets, 2)]
+    );
+}
+
+// User-supplied values are parsed only within their caps: past them, nothing is parsed.
+#[test]
+fn values_past_their_caps_are_refused_unparsed() {
+    let raw = |text: String| Some(serde_json::value::RawValue::from_string(text).unwrap());
+    assert_eq!(storage::value_count(br#"{"a": [1, 2], "b": "x,y{["}"#), 5);
+    assert_eq!(
+        storage::config_values(None).unwrap(),
+        serde_json::Value::Null
+    );
+    let many = format!("[{}0]", "0,".repeat(storage::CONFIG_VALUES));
+    assert_eq!(
+        storage::config_values(raw(many)).err(),
+        Some(HelmError::OutputTooLarge)
+    );
+    let long = format!("{{\"a\": \"{}\"}}", "x".repeat(storage::CONFIG_CAP));
+    assert_eq!(
+        storage::config_values(raw(long)).err(),
+        Some(HelmError::OutputTooLarge)
+    );
+    let within = format!("[{}0]", "0,".repeat(1000));
+    assert!(storage::config_values(raw(within)).is_ok());
+
+    // As a record's values, past the cap: Values, the manifest and details all refuse.
+    let record = json!({
+        "name": "web", "version": 1,
+        "config": {"items": vec![0; storage::CONFIG_VALUES + 1]},
+        "manifest": "kind: ConfigMap",
+    });
+    for query in [
+        HelmQuery::Values(release()),
+        HelmQuery::Manifest(release()),
+        HelmQuery::Details(release()),
+    ] {
+        assert_eq!(
+            shown(&query, full(&record)).err(),
+            Some(HelmError::OutputTooLarge)
+        );
+    }
 }
 
 // No error repeats what the server said.

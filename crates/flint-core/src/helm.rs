@@ -6,16 +6,17 @@
 //! plugin reads Helm releases as it reads anything else. The core checks the view's pin before,
 //! during and after each read ([`crate::handle::CoreHandle::helm_read`]).
 //!
-//! Records are read and decoded in-process with bounded memory (`storage`). Lists ask for
-//! metadata only, so they never carry a Secret's data, and a record is fetched by name once its
-//! labels say it is one. What is shown is masked as before: values and the manifest's secrets
-//! (`mask`), and a failure reason held to the rules for a server's error text. Errors are
-//! Flint's own words and never quote the server.
+//! Records are read and decoded in-process with bounded memory (`storage`). List requests ask
+//! for metadata only, so they never carry a Secret's data; a record is then fetched by name once
+//! its labels say it is one, a few at a time. What is shown is masked as
+//! before: values and the manifest's secrets (`mask`), and a failure reason held to the rules
+//! for a server's error text. Errors are Flint's own words and never quote the server.
 //!
 //! Releases are read from Secrets, Helm's default, and from ConfigMaps where that driver is
-//! used. A cluster whose credentials may not list Secrets across the cluster is read namespace by
-//! namespace, and the list says it is a limited view ([`LimitedView`]), never that there are no
-//! releases.
+//! used; a release found in both is read from its Secrets, in the list and in its panes alike.
+//! Where credentials may not list one of them across the cluster, that one is read namespace by
+//! namespace, and the list says what it could not read ([`LimitedView`]), never that there are no
+//! releases. A list cut short says so, and a release's newest revision is never told from one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,8 @@ mod storage;
 
 use mask::HiddenValues;
 pub use mask::{MASK, mask_manifest, mask_values};
-use storage::{Driver, Full, Stored, Summary, chart_label};
+pub use storage::Driver;
+use storage::{Full, Stored, Summary, chart_label};
 
 /// How long one query may take, all of its requests together.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,8 +43,12 @@ pub(crate) const RECHECK_EVERY: Duration = Duration::from_millis(250);
 pub const MAX_ROWS: usize = 1000;
 /// Helm's longest release name.
 const MAX_RELEASE_NAME: usize = 53;
-/// Records fetched at once for a list or a history.
-const CONCURRENT_RECORDS: usize = 8;
+/// Records fetched at once for a list or a history. Each may hold up to
+/// [`storage::RESPONSE_CAP`] while it is read, so this bounds the memory a list takes.
+const CONCURRENT_RECORDS: usize = 4;
+/// Namespaces listed at once when a list is read namespace by namespace. Their answers are
+/// metadata pages, far smaller than records.
+const CONCURRENT_LISTS: usize = 8;
 
 /// Why Helm data could not be shown. The text is safe to show: none of it comes from the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,6 +70,20 @@ pub enum HelmError {
          releases can't be shown."
     )]
     Forbidden,
+    #[error(
+        "This cluster's credentials may not read ConfigMaps, where Helm may keep this release, \
+         so it can't be shown."
+    )]
+    ConfigMapsForbidden,
+    #[error(
+        "This release has more stored revisions than Flint reads, so its newest can't be told."
+    )]
+    TooManyRevisions,
+    #[error(
+        "The cluster sent whole objects where Flint asked for their metadata only, so Helm \
+         releases were not read."
+    )]
+    NotMetadata,
     #[error("The cluster did not accept this cluster's credentials.")]
     Unauthorized,
     #[error("Flint could not reach the cluster.")]
@@ -168,10 +188,13 @@ pub struct HelmDetails {
     pub app_version: String,
 }
 
-/// A list read namespace by namespace because Secrets can't be listed across the cluster.
+/// One storage driver's objects, read namespace by namespace because they can't be listed
+/// across the cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitedView {
-    /// The namespaces whose releases were read, sorted.
+    /// Where Helm keeps the releases this is about.
+    pub driver: Driver,
+    /// The namespaces whose objects were read, sorted. Empty when none could be.
     pub read: Vec<String>,
     /// Namespaces that could not be read, or were not tried.
     pub unread: usize,
@@ -181,6 +204,25 @@ impl LimitedView {
     /// One line saying what the list leaves out.
     pub fn note(&self) -> String {
         const SHOWN: usize = 3;
+        let (objects, elsewhere) = match self.driver {
+            Driver::Secrets => ("Secrets", "releases elsewhere are not shown"),
+            Driver::ConfigMaps => (
+                "ConfigMaps",
+                "releases Helm keeps in ConfigMaps elsewhere are not shown",
+            ),
+        };
+        if self.read.is_empty() {
+            return match self.driver {
+                Driver::Secrets => "Limited view: this cluster's credentials may not read \
+                                    Secrets, where Helm keeps releases by default, so only \
+                                    releases kept in ConfigMaps are shown."
+                    .to_owned(),
+                Driver::ConfigMaps => "Limited view: this cluster's credentials may not read \
+                                       ConfigMaps, so releases Helm keeps in ConfigMaps are not \
+                                       shown."
+                    .to_owned(),
+            };
+        }
         let mut names = self
             .read
             .iter()
@@ -197,8 +239,8 @@ impl LimitedView {
             "namespaces"
         };
         format!(
-            "Limited view: this cluster's credentials may read Secrets only in the {only} \
-             {names}, so releases elsewhere are not shown."
+            "Limited view: this cluster's credentials may read {objects} only in the {only} \
+             {names}, so {elsewhere}."
         )
     }
 }
@@ -208,13 +250,19 @@ impl LimitedView {
 pub enum HelmOutput {
     Releases {
         releases: Arc<[HelmRelease]>,
-        /// There may be more than [`MAX_ROWS`].
+        /// The list is incomplete: there may be more than [`MAX_ROWS`] releases, or more
+        /// storage objects than Flint reads, so a row may not be its release's newest.
         truncated: bool,
-        /// Only some namespaces could be read.
-        limited: Option<LimitedView>,
+        /// What could be read only in some namespaces, or in none, one entry per driver.
+        limited: Vec<LimitedView>,
     },
     Details(Arc<HelmDetails>),
-    History(Arc<[HelmRevision]>),
+    History {
+        revisions: Arc<[HelmRevision]>,
+        /// The history is incomplete: more revisions were stored than [`MAX_ROWS`], or than
+        /// Flint reads.
+        truncated: bool,
+    },
     /// Values or a manifest, as YAML.
     Text(Arc<str>),
 }
@@ -246,17 +294,17 @@ async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, He
 
 /// What details, values or a manifest show of one record, masked against its own values.
 fn shown(query: &HelmQuery, mut full: Full) -> Result<HelmOutput, HelmError> {
-    let config = full.config.take().unwrap_or(serde_json::Value::Null);
+    let config = storage::config_values(full.config.take())?;
     match query {
         HelmQuery::Values(_) => Ok(HelmOutput::Text(mask_values(config)?.into())),
         HelmQuery::Manifest(_) => {
-            let hidden = HiddenValues::from_values(&config);
+            let hidden = HiddenValues::from_values(config);
             Ok(HelmOutput::Text(
                 hidden.mask_manifest(&full.manifest).into(),
             ))
         }
         HelmQuery::Details(release) => {
-            let hidden = HiddenValues::from_values(&config);
+            let hidden = HiddenValues::from_values(config);
             Ok(HelmOutput::Details(Arc::new(details(
                 release, full, &hidden,
             ))))
@@ -311,11 +359,12 @@ fn row_status(stored: &Stored, summary: Option<&Summary>) -> String {
 }
 
 async fn history(client: &kube::Client, release: &ReleaseRef) -> Result<HelmOutput, HelmError> {
-    let mut stored = storage::revisions(client, release).await?;
+    let (mut stored, more) = storage::revisions(client, release).await?;
     if stored.is_empty() {
         return Err(HelmError::NotFound);
     }
     stored.sort_by_key(|s| std::cmp::Reverse(s.version));
+    let truncated = more || stored.len() > MAX_ROWS;
     stored.truncate(MAX_ROWS);
     let revisions = summaries(client, stored)
         .await
@@ -329,52 +378,84 @@ async fn history(client: &kube::Client, release: &ReleaseRef) -> Result<HelmOutp
                     .map(|s| s.info.last_deployed.clone())
                     .unwrap_or_default(),
                 chart: chart_label(summary.as_ref().and_then(|s| s.chart.as_ref())),
-                description: status_text(
-                    &status,
-                    summary.as_ref().map_or("", |s| &s.info.description),
-                    None,
-                ),
+                // A row has no values to scrub a failure reason against, so it never shows one.
+                description: status_text(&status, "", None),
                 status,
             }
         })
         .collect::<Vec<_>>();
-    Ok(HelmOutput::History(revisions.into()))
+    Ok(HelmOutput::History {
+        revisions: revisions.into(),
+        truncated,
+    })
 }
 
 /// The storage objects of every release `client` may list, and whether the list is cut short or
 /// limited to some namespaces.
+#[derive(Default)]
 struct Listing {
     stored: Vec<Stored>,
     truncated: bool,
-    limited: Option<LimitedView>,
+    limited: Vec<LimitedView>,
 }
 
-/// Secrets across the cluster, then ConfigMaps where they can be read; namespace by namespace
-/// when Secrets can't be listed across the cluster.
+/// Every release's storage objects, Secrets and ConfigMaps alike. Each driver is listed across
+/// the cluster, or namespace by namespace where that is refused, apart from the other. Fails
+/// only when no Secrets can be read anywhere and no release was found in ConfigMaps, or on a
+/// failure other than a refusal.
 async fn listing(client: &kube::Client) -> Result<Listing, HelmError> {
-    match storage::list_stored(client, Driver::Secrets, None, None).await {
-        Ok((mut stored, truncated)) => {
-            // The ConfigMap driver is chosen explicitly and rarely: where its list is refused,
-            // releases in Secrets still show.
-            if let Ok((more, _)) =
-                storage::list_stored(client, Driver::ConfigMaps, None, None).await
-            {
-                stored.extend(more);
-            }
-            Ok(Listing {
+    let mut namespaces = None;
+    let secrets = scan(client, Driver::Secrets, &mut namespaces).await?;
+    let config_maps = scan(client, Driver::ConfigMaps, &mut namespaces).await?;
+    if let Err(error) = secrets.readable
+        && config_maps.listing.stored.is_empty()
+    {
+        return Err(error);
+    }
+    let mut listing = secrets.listing;
+    listing.stored.extend(config_maps.listing.stored);
+    listing.truncated |= config_maps.listing.truncated;
+    listing.limited.extend(config_maps.listing.limited);
+    Ok(listing)
+}
+
+/// One driver's part of a [`Listing`], and whether its objects could be read anywhere: the
+/// error that kept them from every namespace when not.
+struct Scan {
+    listing: Listing,
+    readable: Result<(), HelmError>,
+}
+
+/// `driver`'s objects across the cluster, or namespace by namespace when that is refused.
+/// `namespaces` keeps the namespaces to try once listed, for the next driver.
+async fn scan(
+    client: &kube::Client,
+    driver: Driver,
+    namespaces: &mut Option<(Vec<String>, usize)>,
+) -> Result<Scan, HelmError> {
+    match storage::list_stored(client, driver, None, None).await {
+        Ok((stored, truncated)) => Ok(Scan {
+            listing: Listing {
                 stored,
                 truncated,
-                limited: None,
-            })
+                limited: Vec::new(),
+            },
+            readable: Ok(()),
+        }),
+        Err(error) if error == driver.forbidden() => {
+            if namespaces.is_none() {
+                *namespaces = Some(namespaces_to_try(client).await);
+            }
+            let (names, untried) = namespaces.as_ref().map_or((&[][..], 0), |(n, u)| (n, *u));
+            Ok(namespace_by_namespace(client, driver, names, untried).await)
         }
-        Err(HelmError::Forbidden) => namespace_by_namespace(client).await,
         Err(error) => Err(error),
     }
 }
 
-/// [`listing`] one namespace at a time: the namespaces the cluster lists, or only the context's
-/// own when it lists none.
-async fn namespace_by_namespace(client: &kube::Client) -> Result<Listing, HelmError> {
+/// The namespaces the cluster lists, or only the context's own when it lists none, to
+/// [`storage::MAX_NAMESPACES`]. Also how many were left out.
+async fn namespaces_to_try(client: &kube::Client) -> (Vec<String>, usize) {
     let mut namespaces = match storage::list_metadata(
         client,
         "/api/v1/namespaces",
@@ -391,64 +472,69 @@ async fn namespace_by_namespace(client: &kube::Client) -> Result<Listing, HelmEr
         _ => vec![client.default_namespace().to_owned()],
     };
     namespaces.sort();
-    let mut unread = namespaces.len().saturating_sub(storage::MAX_NAMESPACES);
+    let untried = namespaces.len().saturating_sub(storage::MAX_NAMESPACES);
     namespaces.truncate(storage::MAX_NAMESPACES);
-    let results = futures::stream::iter(namespaces)
+    (namespaces, untried)
+}
+
+/// `driver`'s objects in each of `namespaces`, with a [`LimitedView`] saying which could be
+/// read; `untried` namespaces were left out.
+async fn namespace_by_namespace(
+    client: &kube::Client,
+    driver: Driver,
+    namespaces: &[String],
+    untried: usize,
+) -> Scan {
+    let results = futures::stream::iter(namespaces.to_vec())
         .map(|namespace| async move {
-            let read = storage::list_stored(client, Driver::Secrets, Some(&namespace), None).await;
-            let more = match &read {
-                Ok(_) => storage::list_stored(client, Driver::ConfigMaps, Some(&namespace), None)
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
-            (namespace, read, more)
+            let read = storage::list_stored(client, driver, Some(&namespace), None).await;
+            (namespace, read)
         })
-        .buffered(CONCURRENT_RECORDS)
+        .buffered(CONCURRENT_LISTS)
         .collect::<Vec<_>>()
         .await;
-    let mut listing = Listing {
-        stored: Vec::new(),
-        truncated: false,
-        limited: None,
-    };
+    let mut listing = Listing::default();
     let mut read = Vec::new();
+    let mut unread = untried;
     let mut failure = None;
-    for (namespace, secrets, config_maps) in results {
-        match secrets {
+    for (namespace, result) in results {
+        match result {
             Ok((stored, truncated)) => {
                 listing.stored.extend(stored);
                 listing.truncated |= truncated;
-                if let Some((more, _)) = config_maps {
-                    listing.stored.extend(more);
-                }
                 read.push(namespace);
             }
             Err(error) => {
                 unread += 1;
-                if error != HelmError::Forbidden {
+                if error != driver.forbidden() {
                     failure.get_or_insert(error);
                 }
             }
         }
     }
-    if read.is_empty() {
-        return Err(failure.unwrap_or(HelmError::Forbidden));
-    }
-    listing.limited = Some(LimitedView { read, unread });
-    Ok(listing)
+    let readable = if read.is_empty() {
+        Err(failure.unwrap_or(driver.forbidden()))
+    } else {
+        Ok(())
+    };
+    listing.limited.push(LimitedView {
+        driver,
+        read,
+        unread,
+    });
+    Scan { listing, readable }
 }
 
 /// The newest revision of each release, as `helm list` shows them: one that is uninstalled (its
-/// history kept) or replaced is left out. Sorted by name, then namespace.
+/// history kept) or replaced is left out. A release found in both drivers is taken from its
+/// Secrets, as its panes read it ([`storage::revisions`]). Sorted by name, then namespace.
 fn newest(stored: Vec<Stored>) -> Vec<Stored> {
     let mut by_release: std::collections::HashMap<(String, String), Stored> =
         std::collections::HashMap::new();
     for stored in stored {
         let key = (stored.namespace.clone(), stored.release.clone());
         match by_release.get(&key) {
-            // Secrets come first, so they win a tie with a ConfigMap.
-            Some(kept) if kept.version >= stored.version => {}
+            Some(kept) if storage::prefer(kept, &stored) => {}
             _ => {
                 by_release.insert(key, stored);
             }

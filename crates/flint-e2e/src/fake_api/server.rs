@@ -103,6 +103,10 @@ pub struct Options {
     /// Stores a written `spec` as the API server encodes it: empty lists and maps left out, and
     /// a `cpu` quantity in millicores (`1.5` is `1500m`). Dry runs too. Off by default.
     pub normalizes: bool,
+    /// Answers a metadata-only list (`as=PartialObjectMetadataList`) with whole objects, as a
+    /// server that ignores the ask would. Off by default: such a list is answered with a
+    /// `PartialObjectMetadataList`, each item's metadata alone.
+    pub whole_metadata_lists: bool,
 }
 
 impl Default for Options {
@@ -125,6 +129,7 @@ impl Default for Options {
             revert_webhook: None,
             stamp_webhook: None,
             normalizes: false,
+            whole_metadata_lists: false,
         }
     }
 }
@@ -137,9 +142,8 @@ pub struct RequestRecord {
     /// The raw query string.
     pub query: String,
     pub verb: Verb,
-    /// The `Accept` header, empty when there was none. The server answers metadata-only
-    /// requests (`as=PartialObjectMetadataList`) with whole objects, as one that ignores the
-    /// header would, so a test can tell what the client asked for from what it parsed.
+    /// The `Accept` header, empty when there was none: what the client asked for, which a
+    /// server started with [`Options::whole_metadata_lists`] does not honour.
     pub accept: String,
     /// The `Authorization` header, `None` when there was none. Left out of `Debug` output.
     pub authorization: Option<String>,
@@ -1282,6 +1286,29 @@ fn serve(
     }
 }
 
+/// `list` as a metadata-only list: each item's metadata alone, as the API server answers
+/// `as=PartialObjectMetadataList`.
+fn metadata_list(mut list: Value) -> Value {
+    let items = list
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            serde_json::json!({
+                "kind": "PartialObjectMetadata",
+                "apiVersion": "meta.k8s.io/v1",
+                "metadata": item.get_mut("metadata").map(Value::take).unwrap_or_default(),
+            })
+        })
+        .collect::<Vec<_>>();
+    list["kind"] = "PartialObjectMetadataList".into();
+    list["apiVersion"] = "meta.k8s.io/v1".into();
+    list["items"] = items.into();
+    list
+}
+
 /// A JSON response in the server's time.
 fn rebased(inner: &Inner, mut body: Value) -> Response<Body> {
     inner.clock.rebase(&mut body);
@@ -1380,7 +1407,11 @@ fn respond(
                     } else {
                         state.list_objects(gvr, ns, query)
                     };
-                    body.map(|v| rebased(inner, v))
+                    let metadata_only = !table
+                        && accept.contains("as=PartialObjectMetadataList")
+                        && !inner.options.whole_metadata_lists;
+                    body.map(|v| if metadata_only { metadata_list(v) } else { v })
+                        .map(|v| rebased(inner, v))
                 }
             })
         }

@@ -1,12 +1,14 @@
 //! Helm's release storage, read straight from the cluster: the `sh.helm.release.v1.*` Secrets
 //! Helm keeps by default, and the ConfigMaps of its ConfigMap driver.
 //!
-//! Every read goes through the cluster's read client. Lists ask for metadata only, so a list
-//! never carries a Secret's data, and a record is fetched by name only once its labels say it is
-//! a release. Sizes are bounded at each step: a response is read to [`RESPONSE_CAP`] at most, a
-//! record's decompressed JSON to [`DECODED_CAP`], and that JSON is parsed as it streams, keeping
-//! only the fields asked for, so a chart's templates and files never sit in memory. No text the
-//! server sends ends up in an error.
+//! Every read goes through the cluster's read client. List requests ask for metadata only, and
+//! an answer that is not a metadata list is refused, so a list request never brings a Secret's
+//! data. A record is fetched by name only once its labels say it is a release. Sizes are bounded
+//! at each step: an error answer's body is never read, a response is read to [`RESPONSE_CAP`] at
+//! most, a record's decompressed JSON to [`DECODED_CAP`], and that JSON is parsed as it streams,
+//! keeping only the fields asked for, so a chart's templates and files never sit in memory. A
+//! release's user-supplied values stay text until shown, and are parsed only within
+//! [`CONFIG_CAP`] and [`CONFIG_VALUES`]. No text the server sends ends up in an error.
 
 // module-tests: ../helm_tests.rs
 
@@ -15,10 +17,11 @@ use std::io::{BufReader, Read};
 
 use base64::Engine as _;
 use flate2::read::GzDecoder;
-use futures::AsyncReadExt as _;
+use http_body_util::BodyExt as _;
 use kube::api::{GetParams, ListParams};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 
 use super::{HelmError, MAX_RELEASE_NAME, ReleaseRef};
 use crate::api_error::{ApiError, ApiErrorKind, classify_transport};
@@ -42,12 +45,20 @@ const PAGE: u32 = 250;
 pub(super) const MAX_RECORDS: usize = 20_000;
 /// The most namespaces tried one by one when Secrets can't be listed across the cluster.
 pub(super) const MAX_NAMESPACES: usize = 500;
+/// The most text a release's user-supplied values (`config`) are parsed from.
+pub(super) const CONFIG_CAP: usize = 4 * 1024 * 1024;
+/// The most values (scalars, objects and lists) a release's user-supplied values are parsed
+/// into. A parsed value takes many times the memory of its text, so text within [`CONFIG_CAP`]
+/// could otherwise expand to hundreds of MiB.
+pub(super) const CONFIG_VALUES: usize = 100_000;
+/// The `kind` of a metadata-only list's answer.
+const METADATA_LIST: &str = "PartialObjectMetadataList";
 /// Gzip's magic number with its deflate method, which Helm's records start with.
 const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
 
 /// Where Helm keeps a release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) enum Driver {
+pub enum Driver {
     Secrets,
     ConfigMaps,
 }
@@ -57,6 +68,22 @@ impl Driver {
         match self {
             Self::Secrets => "secrets",
             Self::ConfigMaps => "configmaps",
+        }
+    }
+
+    /// What a refusal to read this driver's objects is said as.
+    pub(super) fn forbidden(self) -> HelmError {
+        match self {
+            Self::Secrets => HelmError::Forbidden,
+            Self::ConfigMaps => HelmError::ConfigMapsForbidden,
+        }
+    }
+
+    /// `error`, from a request for this driver's objects.
+    fn error(self, error: HelmError) -> HelmError {
+        match error {
+            HelmError::Forbidden => self.forbidden(),
+            other => other,
         }
     }
 }
@@ -98,6 +125,7 @@ struct Item {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MetaList {
+    kind: String,
     metadata: ListMeta,
     items: Vec<Item>,
 }
@@ -130,39 +158,53 @@ impl Stored {
 /// What a request ran into, without the server's words.
 pub(super) fn read_error(err: &kube::Error) -> HelmError {
     match ApiError::from_kube(err) {
-        Some(api) => match api.kind() {
-            ApiErrorKind::Forbidden => HelmError::Forbidden,
-            ApiErrorKind::Unauthorized => HelmError::Unauthorized,
-            ApiErrorKind::NotFound => HelmError::NotFound,
-            _ => HelmError::Failed(api.code),
-        },
+        Some(api) => status_error(api.code),
         None if classify_transport(err).is_some() => HelmError::Unreachable,
         None => HelmError::NotRead,
     }
 }
 
-/// The body `request` answers with, to [`RESPONSE_CAP`].
+/// What an answer with the HTTP status `code` means.
+pub(super) fn status_error(code: u16) -> HelmError {
+    match ApiErrorKind::from_code(code) {
+        ApiErrorKind::Forbidden => HelmError::Forbidden,
+        ApiErrorKind::Unauthorized => HelmError::Unauthorized,
+        ApiErrorKind::NotFound => HelmError::NotFound,
+        _ => HelmError::Failed(code),
+    }
+}
+
+/// The body `request` answers with, to [`RESPONSE_CAP`]. An answer that is not a success is
+/// said by its status alone: its body, the server's words, is dropped unread, however long.
 async fn fetch(
     client: &kube::Client,
     request: http::Request<Vec<u8>>,
 ) -> Result<Vec<u8>, HelmError> {
-    let body = client
-        .request_stream(request)
+    let response = client
+        .send(request.map(kube::client::Body::from))
         .await
         .map_err(|e| read_error(&e))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(status_error(status.as_u16()));
+    }
+    let mut body = response.into_body();
     let mut bytes = Vec::new();
-    std::pin::pin!(body.take(RESPONSE_CAP as u64 + 1))
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| HelmError::Unreachable)?;
-    if bytes.len() > RESPONSE_CAP {
-        return Err(HelmError::OutputTooLarge);
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| HelmError::Unreachable)?;
+        if let Some(data) = frame.data_ref() {
+            if bytes.len() + data.len() > RESPONSE_CAP {
+                return Err(HelmError::OutputTooLarge);
+            }
+            bytes.extend_from_slice(data);
+        }
     }
     Ok(bytes)
 }
 
 /// The metadata of every object a list at `path` names, page by page, to `max` objects. Also
-/// whether there were more.
+/// whether there were more. An answer that is not a metadata list, as from a server that
+/// ignores the ask and sends whole objects, is refused ([`HelmError::NotMetadata`]).
 pub(super) async fn list_metadata(
     client: &kube::Client,
     path: &str,
@@ -184,6 +226,10 @@ pub(super) async fn list_metadata(
             .map_err(|_| HelmError::NotRead)?;
         let body = fetch(client, request).await?;
         let page: MetaList = serde_json::from_slice(&body).map_err(|_| HelmError::BadOutput)?;
+        drop(body);
+        if page.kind != METADATA_LIST {
+            return Err(HelmError::NotMetadata);
+        }
         items.extend(page.items.into_iter().map(|item| item.metadata));
         if items.len() >= max {
             let more = items.len() > max || page.metadata.next.is_some();
@@ -213,7 +259,9 @@ pub(super) async fn list_stored(
         Some(release) => format!("{}={},name={release}", OWNER.0, OWNER.1),
         None => format!("{}={}", OWNER.0, OWNER.1),
     };
-    let (items, more) = list_metadata(client, &path, Some(&selector), MAX_RECORDS).await?;
+    let (items, more) = list_metadata(client, &path, Some(&selector), MAX_RECORDS)
+        .await
+        .map_err(|e| driver.error(e))?;
     let stored = items
         .into_iter()
         .filter_map(|meta| Stored::of(driver, meta))
@@ -224,32 +272,41 @@ pub(super) async fn list_stored(
 }
 
 /// The newest revision of `release`, from Secrets, or from ConfigMaps when no Secret holds it.
+/// Never from a list cut short, which may have left the newest out.
 pub(super) async fn latest(
     client: &kube::Client,
     release: &ReleaseRef,
 ) -> Result<Stored, HelmError> {
-    revisions(client, release)
-        .await?
+    let (stored, more) = revisions(client, release).await?;
+    if more {
+        return Err(HelmError::TooManyRevisions);
+    }
+    stored
         .into_iter()
         .max_by_key(|s| s.version)
         .ok_or(HelmError::NotFound)
 }
 
 /// Every stored revision of `release`, from Secrets, or from ConfigMaps when no Secret holds
-/// one. A ConfigMap list that is refused counts as none.
+/// one: the rule the list picks a release's row by ([`prefer`]). Also whether the list was cut
+/// short at [`MAX_RECORDS`]. A list that fails is an error, never none.
 pub(super) async fn revisions(
     client: &kube::Client,
     release: &ReleaseRef,
-) -> Result<Vec<Stored>, HelmError> {
+) -> Result<(Vec<Stored>, bool), HelmError> {
     let (namespace, name) = (Some(release.namespace()), Some(release.name()));
-    let (secrets, _) = list_stored(client, Driver::Secrets, namespace, name).await?;
-    if !secrets.is_empty() {
+    let secrets = list_stored(client, Driver::Secrets, namespace, name).await?;
+    if !secrets.0.is_empty() || secrets.1 {
         return Ok(secrets);
     }
-    Ok(list_stored(client, Driver::ConfigMaps, namespace, name)
-        .await
-        .map(|(found, _)| found)
-        .unwrap_or_default())
+    list_stored(client, Driver::ConfigMaps, namespace, name).await
+}
+
+/// Whether `a` is kept over `b` as the record a release is shown from: a Secret over a
+/// ConfigMap, as Helm's default driver, then the higher version.
+pub(super) fn prefer(a: &Stored, b: &Stored) -> bool {
+    let rank = |s: &Stored| (s.driver == Driver::Secrets, s.version);
+    rank(a) >= rank(b)
 }
 
 /// A storage object as far as its record goes.
@@ -271,16 +328,21 @@ async fn record_text(client: &kube::Client, stored: &Stored) -> Result<Vec<u8>, 
     let request = kube::core::Request::new(path)
         .get(&stored.object, &GetParams::default())
         .map_err(|_| HelmError::NotRead)?;
-    let body = fetch(client, request).await?;
-    let object: StorageObject = serde_json::from_slice(&body).map_err(|_| HelmError::BadOutput)?;
-    let release = object.data.get("release").ok_or(HelmError::BadOutput)?;
+    let mut object: StorageObject = {
+        // The answer goes as soon as it is parsed: records are read several at a time.
+        let body = fetch(client, request)
+            .await
+            .map_err(|e| stored.driver.error(e))?;
+        serde_json::from_slice(&body).map_err(|_| HelmError::BadOutput)?
+    };
+    let release = object.data.remove("release").ok_or(HelmError::BadOutput)?;
     match stored.driver {
         Driver::Secrets if object.kind != SECRET_TYPE => Err(HelmError::BadOutput),
         // A Secret's data is base64 once more on the wire.
         Driver::Secrets => base64::engine::general_purpose::STANDARD
             .decode(release.trim())
             .map_err(|_| HelmError::BadOutput),
-        Driver::ConfigMaps => Ok(release.clone().into_bytes()),
+        Driver::ConfigMaps => Ok(release.into_bytes()),
     }
 }
 
@@ -375,17 +437,41 @@ pub(super) struct Chart {
     pub(super) metadata: ChartMetadata,
 }
 
-/// What a list or history row shows of a record. Notes, values, the manifest and the chart's
-/// files are skipped as they stream past.
+/// A release's state as a list or history row shows it. No description: a row shows fixed
+/// words for a status, never Helm's reason.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RowInfo {
+    pub(super) status: String,
+    pub(super) last_deployed: String,
+}
+
+/// A chart as a row names it, `name-version`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RowChartMetadata {
+    pub(super) name: String,
+    pub(super) version: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RowChart {
+    pub(super) metadata: RowChartMetadata,
+}
+
+/// What a list or history row shows of a record, and nothing more: notes, descriptions, the app
+/// version, values, the manifest and the chart's files are skipped as they stream past.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub(super) struct Summary {
-    pub(super) info: Info,
-    pub(super) chart: Option<Chart>,
+    pub(super) info: RowInfo,
+    pub(super) chart: Option<RowChart>,
 }
 
 /// What details, values and a manifest show of a record: its user-supplied values (`config`)
 /// come with it, so whatever Values hides is hidden in the others too, from the same revision.
+/// The values stay text until [`config_values`] parses them.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub(super) struct Full {
@@ -394,12 +480,49 @@ pub(super) struct Full {
     pub(super) version: u64,
     pub(super) info: Info,
     pub(super) chart: Option<Chart>,
-    pub(super) config: Option<serde_json::Value>,
+    pub(super) config: Option<Box<RawValue>>,
     pub(super) manifest: String,
 }
 
+/// A release's user-supplied values, parsed from their text: `null` when there are none.
+/// Refused before anything is parsed when the text is over [`CONFIG_CAP`] or holds over
+/// [`CONFIG_VALUES`] values.
+pub(super) fn config_values(config: Option<Box<RawValue>>) -> Result<serde_json::Value, HelmError> {
+    let Some(config) = config else {
+        return Ok(serde_json::Value::Null);
+    };
+    let text = config.get();
+    if text.len() > CONFIG_CAP || value_count(text.as_bytes()) > CONFIG_VALUES {
+        return Err(HelmError::OutputTooLarge);
+    }
+    serde_json::from_str(text).map_err(|_| HelmError::BadOutput)
+}
+
+/// How many values the JSON `text` holds, at most: one, and one more for each object or list
+/// that opens and each comma between items, outside strings.
+pub(super) fn value_count(text: &[u8]) -> usize {
+    let (mut count, mut in_string, mut escaped) = (1usize, false, false);
+    for &byte in text {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' | b',' => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
 /// `name-version`, as Helm names a chart in lists.
-pub(super) fn chart_label(chart: Option<&Chart>) -> String {
+pub(super) fn chart_label(chart: Option<&RowChart>) -> String {
     match chart.map(|c| &c.metadata) {
         Some(meta) if !meta.name.is_empty() && !meta.version.is_empty() => {
             format!("{}-{}", meta.name, meta.version)

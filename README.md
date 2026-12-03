@@ -88,9 +88,9 @@ Flint is in early development.
   Forwards listen on `127.0.0.1` only.
 - **Show Helm Releases…**: read-only Helm releases with details, history, masked values and manifest, read from
   the records Helm keeps in the cluster (Secrets, or ConfigMaps with Helm's ConfigMap driver) over the cluster's own
-  connection. No `helm` is needed. Reading them needs `list` and `get` on Secrets; where Secrets can be read only in
-  some namespaces, the list says it is a limited view. A failed release shows Helm's stored failure reason, with
-  credential-like values masked.
+  connection. No `helm` is needed. Reading them needs `list` and `get` on Secrets (and on ConfigMaps for that
+  driver); where either can be read only in some namespaces, or in none, the list says it is a limited view. A
+  failed release shows Helm's stored failure reason, with credential-like values masked.
 - Connections through an HTTP CONNECT or SOCKS5 proxy: a kubeconfig cluster's `proxy-url`, the `[proxy]` setting or
   `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
   through it, and running port forwards reconnect on the same local ports (one that can't ends and says why).
@@ -311,7 +311,7 @@ Settings live in `~/Library/Application Support/Flint/settings.toml` (or in `$FL
 Settings… (Cmd-, on macOS, Ctrl-, on Linux) opens a window over the main one with sections for the appearance, desktop
 notifications, the default watch mode, the warning thresholds and metrics history length, per-cluster overrides of
 thresholds, alerts and watch mode (Cluster overrides), the three log buffer limits, the extra kubeconfig files, the
-`path` and `helm` overrides, `protect_local_clusters` and the proxy (Network: the URL and `no_proxy`). Its edits
+`path` override, `protect_local_clusters` and the proxy (Network: the URL and `no_proxy`). Its edits
 wait for Save, which writes only what you changed, all in one save; a value out of range or a path that cannot be used
 blocks Save until it is fixed. Turning `protect_local_clusters` off asks for confirmation at Save; turning it on does
 not. Other keys are edited in the file:
@@ -320,7 +320,6 @@ not. Other keys are edited in the file:
 kubeconfig_paths = ["~/work/kubeconfig"]
 # appearance = "system"   # or "light" / "dark"; View > Appearance writes it
 # path = "/opt/homebrew/bin:/usr/bin:/bin"   # override the PATH taken from your login shell
-# helm = "/opt/homebrew/bin/helm"
 watch_mode = "all"                # or "on_view"
 # protect_local_clusters = false  # true protects known local clusters too (see trusted_clusters)
 # desktop_notifications = false   # true posts a notification for a new problem on a watched cluster (Flint.app); left out, it is on while a cluster is kept watching

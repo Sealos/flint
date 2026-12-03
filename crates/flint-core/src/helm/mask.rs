@@ -136,9 +136,9 @@ pub(super) struct HiddenValues {
 }
 
 impl HiddenValues {
-    /// What masking `values`, a release's user-supplied values, hides.
-    pub(super) fn from_values(values: &Value) -> Self {
-        let mut values = values.clone();
+    /// What masking `values`, a release's user-supplied values, hides. Takes them, as they are
+    /// masked in place: a copy could take as much memory again.
+    pub(super) fn from_values(mut values: Value) -> Self {
         let mut hidden = Self::default();
         mask_tree(&mut values, &mut hidden);
         hidden.needles.sort_by_key(|n| std::cmp::Reverse(n.len()));

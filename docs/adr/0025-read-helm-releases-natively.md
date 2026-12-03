@@ -16,11 +16,19 @@ decodes itself. The list, a release's details, history, values and manifest need
 
 ## How
 
-- Lists ask for metadata only (`as=PartialObjectMetadataList`, label `owner=helm`), so a list never carries a
-  Secret's data. A record is fetched by name only once its labels and name say it is one.
-- Sizes are bounded: a response is read to 8 MiB, a record's JSON to 32 MiB as it decompresses, and the JSON is
-  parsed as it streams, keeping only the fields shown. A chart's templates and files never sit in memory, and a
-  compression bomb stops at the cap.
+- List requests ask for metadata only (`as=PartialObjectMetadataList`, label `owner=helm`), so the list request
+  never carries a Secret's data; an answer that is not a metadata list is refused unread. A record is fetched by
+  name only once its labels and name say it is one. The list view then fetches each listed release's newest
+  record, and a history each revision's, to show its chart and time: a row keeps only its status, time and chart
+  name and version.
+- Sizes are bounded: an error answer's body is never read, a response is read to 8 MiB, a record's JSON to 32 MiB
+  as it decompresses, and the JSON is parsed as it streams, keeping only the fields shown. A chart's templates and
+  files never sit in memory, and a compression bomb stops at the cap. Records are fetched four at a time, so a list
+  holds at most about 32 MiB of answers at once. A release's user-supplied values stay text until shown, and are
+  parsed only from 4 MiB or less holding at most 100,000 values.
+- A release kept in both drivers is read from its Secrets, in the list and in its panes. Each driver that can't be
+  listed across the cluster is read namespace by namespace on its own, and the list says, per driver, what it
+  could not read. A list cut short says it is incomplete, and a release's newest revision is never told from one.
 - Masking is unchanged: values and the manifest's secrets are masked, a failure reason is held to the rules for a
   server's error text, and errors are Flint's own words.
 - Credentials that may not list Secrets across the cluster are read namespace by namespace (the namespaces the cluster
@@ -31,4 +39,4 @@ decodes itself. The list, a release's details, history, values and manifest need
 
 - **Keep running `helm`:** needs the binary, its trust checks and a private kubeconfig per run, and a plugin consent
   of its own on clusters that sign in with a command.
-- **Full lists of Secrets:** fewer requests, but every list would carry every revision's data.
+- **Full lists of Secrets:** fewer requests, but every list would carry every revision's data at once.

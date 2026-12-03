@@ -209,7 +209,6 @@ pub struct SettingsState {
     pub log_total_mib: u32,
     pub kubeconfig_paths: Vec<String>,
     pub path: Option<String>,
-    pub helm: Option<String>,
     pub protect_local_clusters: bool,
     /// Why a text field's value cannot be saved, by the field's element id. Save is disabled
     /// while any is set.

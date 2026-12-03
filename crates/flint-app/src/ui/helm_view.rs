@@ -36,6 +36,9 @@ const PANE_LOADING: &str = "Loading…";
 const PAGE: usize = 20;
 pub const EMPTY: &str = "No Helm releases on this cluster.";
 pub const NO_VALUES: &str = "This release has no user-supplied values.";
+/// Ends a history that leaves revisions out.
+pub const HISTORY_INCOMPLETE: &str =
+    "History incomplete: this release stores more revisions than Flint reads.\n";
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
@@ -173,7 +176,16 @@ fn one_line(text: &str) -> String {
 pub fn pane_lines(pane: Pane, output: HelmOutput) -> Lines {
     match output {
         HelmOutput::Details(details) => Lines::new(details_text(&details)),
-        HelmOutput::History(history) => Lines::new(history_text(&history)),
+        HelmOutput::History {
+            revisions,
+            truncated,
+        } => {
+            let mut text = history_text(&revisions);
+            if truncated {
+                text.push_str(HISTORY_INCOMPLETE);
+            }
+            Lines::new(text)
+        }
         HelmOutput::Text(text) if text.is_empty() && pane == Pane::Values => Lines::new(NO_VALUES),
         HelmOutput::Text(text) => Lines::new(text),
         HelmOutput::Releases { .. } => Lines::new(""),
@@ -430,7 +442,13 @@ impl HelmView {
                 truncated,
                 limited,
             }) => {
-                self.limited = limited.map(|limited| limited.note());
+                self.limited = (!limited.is_empty()).then(|| {
+                    limited
+                        .iter()
+                        .map(|limited| limited.note())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.selected = keep_selection(
@@ -758,7 +776,8 @@ impl Render for HelmView {
         let summary = match (&self.releases, self.truncated) {
             (Load::Loading, _) => "Loading…".to_owned(),
             (Load::Failed(_), _) => "Helm releases".to_owned(),
-            (Load::Ready(_), true) => format!("First {MAX_ROWS} releases"),
+            (Load::Ready(_), true) if count >= MAX_ROWS => format!("First {MAX_ROWS} releases"),
+            (Load::Ready(_), true) => format!("{count} releases, list incomplete"),
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
             (Load::Ready(_), false) => format!("{count} releases"),
         };
@@ -943,9 +962,10 @@ mod tests {
     use crate::ui::support_tests::{TestWorkspace, open_workspace};
 
     use super::{
-        HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text, keep_selection,
-        pane_lines, release_label,
+        HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text,
+        keep_selection, pane_lines, release_label,
     };
+    use std::sync::Arc;
 
     fn release(name: &str, namespace: &str) -> HelmRelease {
         HelmRelease {
@@ -983,7 +1003,7 @@ mod tests {
         let list = || HelmOutput::Releases {
             releases: [release("web", "demo")].into(),
             truncated: false,
-            limited: None,
+            limited: Vec::new(),
         };
         view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
         let (state, status, text) = view.read_with(cx, |view, _| {
@@ -1063,7 +1083,10 @@ mod tests {
         let history_display = history_text(&history);
         let manifest_yaml = "apiVersion: v1\n\nkind: ConfigMap\n";
         let details = HelmOutput::Details(details.into());
-        let history = HelmOutput::History(history.into());
+        let history = HelmOutput::History {
+            revisions: history.into(),
+            truncated: false,
+        };
         let values = HelmOutput::Text(masked.as_str().into());
         let manifest = HelmOutput::Text(manifest_yaml.into());
 
@@ -1269,7 +1292,7 @@ mod tests {
     // full list read after it clears the note.
     #[gpui_kit::test]
     async fn the_view_says_when_it_is_limited(cx: &mut gpui_kit::TestAppContext) {
-        use flint_core::helm::LimitedView;
+        use flint_core::helm::{Driver, LimitedView};
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
         t.dispatch(
@@ -1283,24 +1306,62 @@ mod tests {
             .workspace
             .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
             .unwrap();
-        let limited = LimitedView {
+        let secrets = LimitedView {
+            driver: Driver::Secrets,
             read: vec!["demo".to_owned()],
             unread: 3,
         };
-        let list = |limited: Option<LimitedView>| HelmOutput::Releases {
+        let config_maps = LimitedView {
+            driver: Driver::ConfigMaps,
+            read: Vec::new(),
+            unread: 4,
+        };
+        let list = |limited: Vec<LimitedView>| HelmOutput::Releases {
             releases: [release("web", "demo")].into(),
             truncated: false,
             limited,
         };
         view.update(cx, |view, cx| {
-            view.list_loaded(Ok(list(Some(limited.clone()))), cx)
+            view.list_loaded(Ok(list(vec![secrets.clone(), config_maps.clone()])), cx)
         });
         t.wait_for_element(cx, "helm-limited-view").await;
-        assert_eq!(t.label(cx, "helm-limited-view"), Some(limited.note()));
+        assert_eq!(
+            t.label(cx, "helm-limited-view"),
+            Some(format!("{} {}", secrets.note(), config_maps.note()))
+        );
         t.wait_for_element(cx, "helm-refresh").await;
-        view.update(cx, |view, cx| view.list_loaded(Ok(list(None)), cx));
+        view.update(cx, |view, cx| view.list_loaded(Ok(list(Vec::new())), cx));
         let cleared = view.read_with(cx, |view, _| view.limited.is_none());
         assert!(cleared);
+    }
+
+    // A history that leaves revisions out says so after its last row.
+    #[test]
+    fn an_incomplete_history_says_so() {
+        let revisions: Arc<[HelmRevision]> = [HelmRevision {
+            revision: 3,
+            updated: String::new(),
+            status: "deployed".to_owned(),
+            chart: "web-1.0.0".to_owned(),
+            description: "Deployed.".to_owned(),
+        }]
+        .into();
+        let lines = pane_lines(
+            Pane::History,
+            HelmOutput::History {
+                revisions: revisions.clone(),
+                truncated: true,
+            },
+        );
+        assert_eq!(lines.line(1), HISTORY_INCOMPLETE.trim_end());
+        let complete = pane_lines(
+            Pane::History,
+            HelmOutput::History {
+                revisions,
+                truncated: false,
+            },
+        );
+        assert!(complete.line(1).is_empty());
     }
 
     #[test]

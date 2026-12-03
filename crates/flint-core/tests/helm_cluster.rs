@@ -182,10 +182,11 @@ async fn details_and_history(core: &Core, context: &str, namespace: &str) {
         eprintln!("note: this helm has no `get metadata`: the chart is not checked");
     }
 
-    let HelmOutput::History(history) =
-        read(core, context, HelmQuery::History(release("web", namespace)))
-            .await
-            .unwrap()
+    let HelmOutput::History {
+        revisions: history, ..
+    } = read(core, context, HelmQuery::History(release("web", namespace)))
+        .await
+        .unwrap()
     else {
         panic!("history");
     };
