@@ -220,7 +220,7 @@ async fn an_out_of_range_threshold_blocks_save(cx: &mut TestAppContext) {
 async fn esc_drops_the_typed_text_and_revert_drops_rejected_values(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_section(cx, dir.path(), "thresholds").await;
-    t.click(cx, "settings-threshold-restarts_last_hour");
+    t.click(cx, "settings-threshold-warning_events_last_hour");
     t.type_text(cx, "7");
     t.press(cx, "escape");
     let s = state(cx, &t);
@@ -232,7 +232,7 @@ async fn esc_drops_the_typed_text_and_revert_drops_rejected_values(cx: &mut Test
         cx,
         &t,
         "settings::EditThreshold",
-        json!({ "metric": "restarts_last_hour", "value": "0" }),
+        json!({ "metric": "warning_events_last_hour", "value": "0" }),
     );
     assert!(state(cx, &t).settings.dirty);
     t.click(cx, "settings-revert");
@@ -271,7 +271,7 @@ async fn the_keyboard_alone_sets_a_threshold(cx: &mut TestAppContext) {
     t.press(cx, "tab");
     assert_eq!(
         state(cx, &t).settings.cursor.as_deref(),
-        Some("settings-threshold-restarts_last_hour")
+        Some("settings-threshold-warning_events_last_hour")
     );
 }
 
@@ -371,16 +371,16 @@ async fn the_override_table_adds_edits_and_resets_a_cluster(cx: &mut TestAppCont
         cx,
         &t,
         "settings::EditThreshold",
-        json!({ "cluster": "kind-alpha", "metric": "restarts_last_hour", "value": "20000" }),
+        json!({ "cluster": "kind-alpha", "metric": "warning_events_last_hour", "value": "20000" }),
     );
     let s = state(cx, &t).settings;
     assert!(!s.can_save);
     assert_eq!(
         s.thresholds.rejected[0].field,
-        "thresholds.clusters.kind-alpha.restarts_last_hour"
+        "thresholds.clusters.kind-alpha.warning_events_last_hour"
     );
     assert!(
-        t.find(cx, "settings-override-0-restarts_last_hour-error")
+        t.find(cx, "settings-override-0-warning_events_last_hour-error")
             .is_some()
     );
 
@@ -643,25 +643,28 @@ async fn quit_with_only_a_value_being_typed_asks(cx: &mut TestAppContext) {
 async fn save_and_revert_work_on_a_value_still_being_typed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_section(cx, dir.path(), "thresholds").await;
-    t.click(cx, "settings-threshold-restarts_last_hour");
+    t.click(cx, "settings-threshold-warning_events_last_hour");
     t.type_text(cx, "3");
     assert!(t.available(cx).contains(&"settings::RevertSettings"));
     t.click(cx, "settings-revert");
     let s = state(cx, &t).settings;
     assert!(!s.dirty && s.thresholds.typing.is_none(), "{s:?}");
 
-    t.click(cx, "settings-threshold-restarts_last_hour");
+    t.click(cx, "settings-threshold-warning_events_last_hour");
     t.type_text(cx, "3");
     assert!(t.available(cx).contains(&"settings::SaveSettings"));
     t.click(cx, "settings-save");
     wait_for_file(cx, &t, |s| {
-        s.thresholds.global.get(ThresholdMetric::RestartsLastHour) == Some(3)
+        s.thresholds
+            .global
+            .get(ThresholdMetric::WarningEventsLastHour)
+            == Some(3)
     })
     .await;
-    assert!(t.settings_toml().contains("restarts_last_hour = 3"));
+    assert!(t.settings_toml().contains("warning_events_last_hour = 3"));
 
     // Typed out of range, Save enters it and stops there.
-    t.click(cx, "settings-threshold-restarts_last_hour");
+    t.click(cx, "settings-threshold-warning_events_last_hour");
     t.press(cx, "secondary-a");
     t.type_text(cx, "0");
     t.click(cx, "settings-save");

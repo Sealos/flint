@@ -2981,7 +2981,7 @@ mod cluster_tag_tests {
 #[cfg(test)]
 mod threshold_settings_tests {
     use super::*;
-    use crate::thresholds::ThresholdMetric::{CpuPercent, MemoryPercent, RestartsLastHour};
+    use crate::thresholds::ThresholdMetric::{CpuPercent, MemoryPercent, WarningEventsLastHour};
 
     const A: &str = "https://a.example:6443";
     const B: &str = "https://b.example:6443";
@@ -3037,7 +3037,7 @@ mod threshold_settings_tests {
         let here = settings.thresholds_for("ctx", Some("https://a.example:6443/"));
         assert_eq!(here.get(MemoryPercent), 60);
         assert_eq!(here.get(CpuPercent), 80, "from the global value");
-        assert_eq!(here.get(RestartsLastHour), 5, "from the default");
+        assert_eq!(here.get(WarningEventsLastHour), 10, "from the default");
         for (context, server) in [("ctx", Some(B)), ("ctx", None), ("other", Some(A))] {
             let elsewhere = settings.thresholds_for(context, server);
             assert_eq!(elsewhere.get(MemoryPercent), 90, "{context} {server:?}");

@@ -59,8 +59,6 @@ pub enum ThresholdMetric {
     CpuPercent,
     /// Memory used, as a percentage of allocatable.
     MemoryPercent,
-    /// Container restarts in the last hour.
-    RestartsLastHour,
     /// Warning events in the last hour.
     WarningEventsLastHour,
     /// Seconds a pod may stay Pending before it counts as a problem.
@@ -87,10 +85,9 @@ struct MetricSpec {
 
 impl ThresholdMetric {
     /// Every metric, in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::CpuPercent,
         Self::MemoryPercent,
-        Self::RestartsLastHour,
         Self::WarningEventsLastHour,
         Self::PendingPodSeconds,
         Self::AtLimitSeconds,
@@ -108,11 +105,6 @@ impl ThresholdMetric {
                 key: "memory_percent",
                 default: 90,
                 range: PERCENT_RANGE,
-            },
-            Self::RestartsLastHour => MetricSpec {
-                key: "restarts_last_hour",
-                default: 5,
-                range: COUNT_RANGE,
             },
             Self::WarningEventsLastHour => MetricSpec {
                 key: "warning_events_last_hour",
@@ -784,14 +776,52 @@ pub(crate) fn write_value(
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
         .ok_or(ThresholdWriteError::SectionNotATable)?;
-    let changed = match cluster {
-        None => put(section, metric.key(), value),
-        Some(cluster) => write_cluster_value(section, cluster, metric.key(), value)?,
-    };
+    let retired = drop_retired_keys(section);
+    let changed = retired
+        | match cluster {
+            None => put(section, metric.key(), value),
+            Some(cluster) => write_cluster_value(section, cluster, metric.key(), value)?,
+        };
     if section.is_empty() {
         root.remove(SECTION_KEY);
     }
     Ok(changed)
+}
+
+/// Threshold keys no version reads any more. Loading ignores them like any unknown key; a write
+/// removes them from the section instead of carrying them along.
+const RETIRED_KEYS: [&str; 1] = ["restarts_last_hour"];
+
+/// Removes the retired keys from `table`, and says whether there were any.
+fn remove_retired(table: &mut toml::Table) -> bool {
+    let mut removed = false;
+    for key in RETIRED_KEYS {
+        removed |= table.remove(key).is_some();
+    }
+    removed
+}
+
+/// Removes the retired keys, and the cluster entries they leave with nothing but their binding.
+/// Says whether anything was removed.
+fn drop_retired_keys(section: &mut toml::Table) -> bool {
+    let mut removed = remove_retired(section);
+    if let Some(entries) = section
+        .get_mut(CLUSTERS_KEY)
+        .and_then(toml::Value::as_array_mut)
+    {
+        entries.retain_mut(|entry| {
+            let Some(entry) = entry.as_table_mut() else {
+                return true;
+            };
+            let had = remove_retired(entry);
+            removed |= had;
+            !(had && entry.keys().all(|k| k == CONTEXT_KEY || k == SERVER_KEY))
+        });
+        if entries.is_empty() {
+            section.remove(CLUSTERS_KEY);
+        }
+    }
+    removed
 }
 
 /// Writes `key` in every entry for `cluster`, so that a repeated entry cannot bring a cleared
