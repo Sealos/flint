@@ -108,6 +108,19 @@ fn path(name: &str) -> String {
     format!("/apis/external-secrets.io/v1/namespaces/shop/externalsecrets/{name}")
 }
 
+/// The requests since `from` about `ExternalSecret`s other than the core's own list and watch of
+/// all of them (its problems), which run whenever the context is connected: what a review reads
+/// and dry-runs, of any name in any namespace.
+fn asked_about_one(server: &FakeApiServer, from: usize) -> Vec<String> {
+    const ALL: &str = "/apis/external-secrets.io/v1/externalsecrets";
+    server.requests()[from..]
+        .iter()
+        .filter(|r| r.path.contains("externalsecrets"))
+        .filter(|r| !(r.path == ALL && matches!(r.verb, Verb::List | Verb::Watch)))
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect()
+}
+
 impl Core {
     /// The core's read binding for `CONTEXT`, as the screen takes it when it opens.
     async fn read_pin(&self) -> ReadBinding {
@@ -191,6 +204,13 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
             store: None
         }
     );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.verb == Verb::Get && r.path == path("api")),
+        "the review read the object"
+    );
     let reviewed = patches(&server, 0);
     assert_eq!(reviewed.len(), 1, "the review sends only its dry run");
     assert!(reviewed[0].1, "a dry run");
@@ -219,13 +239,15 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
         json!({"team": "payments", FORCE_SYNC: stamp})
     );
     assert_eq!(live(&server, "api")["spec"]["refreshInterval"], "1h");
-    assert!(
-        !server
-            .requests()
-            .iter()
-            .any(|r| r.path.contains("/secrets")),
-        "no Secret was asked for"
-    );
+    // Secrets only: the core's own watches of the operator's kinds (`secretstores` among them)
+    // run beside the refresh.
+    let secrets = Gvr::core("secrets");
+    let asked: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.is_about(&secrets))
+        .collect();
+    assert!(asked.is_empty(), "no Secret was asked for: {asked:?}");
 }
 
 // covers UP-131: a store's refresh reviews every target and lists each, one gone since the
@@ -407,11 +429,10 @@ async fn up_131_a_refresh_is_bound_to_the_read_connection() {
         .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
         .await;
     assert_eq!(store.unwrap_err(), WriteError::ConnectionChanged);
+    let read = asked_about_one(&a, asked);
     assert!(
-        !a.requests()[asked..]
-            .iter()
-            .any(|r| r.path.contains("externalsecrets")),
-        "refused before the object was read"
+        read.is_empty(),
+        "refused before the object was read: {read:?}"
     );
 
     let results = core.handle.run_refresh(reviewed).await;
@@ -480,11 +501,10 @@ async fn up_131_a_same_server_edit_refuses_the_refresh() {
         .review_refresh(CONTEXT, &pin, &vault(), vec![target("api")])
         .await;
     assert_eq!(result.unwrap_err(), WriteError::ConnectionChanged);
+    let read = asked_about_one(&server, asked);
     assert!(
-        !server.requests()[asked..]
-            .iter()
-            .any(|r| r.path.contains("externalsecrets")),
-        "refused before the object was read"
+        read.is_empty(),
+        "refused before the object was read: {read:?}"
     );
     assert!(server.writes().is_empty());
 }
