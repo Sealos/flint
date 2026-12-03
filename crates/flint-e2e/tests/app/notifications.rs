@@ -130,7 +130,7 @@ fn an_alert_for_a_crash_looping_pod_opens_that_pod() -> Result<()> {
     app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
 
     two.a.add_pod(
-        FakePod::new("demo", "crash-loop", &["app"])
+        FakePod::new("demo", "late-crash", &["app"])
             .restarted("app")
             .restarted("app")
             .restarted("app")
@@ -147,7 +147,7 @@ fn an_alert_for_a_crash_looping_pod_opens_that_pod() -> Result<()> {
     connect(&app, TwoClusters::B)?;
     app.dispatch("workspace::OpenAlert", json!({"tag": tag}))?;
     app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
-    app.wait_for("/detail/name", Equals("crash-loop".into()))?;
+    app.wait_for("/detail/name", Equals("late-crash".into()))?;
     app.wait_for("/detail/fetch", Equals("loaded".into()))?;
     anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
     Ok(())
