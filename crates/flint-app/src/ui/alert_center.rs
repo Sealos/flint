@@ -17,6 +17,8 @@
 //! - **Per cluster.** A cluster's own choice overrides the global setting. A cluster with alerts
 //!   off is followed all the same, by a separate engine, so its incidents are recorded and listed
 //!   in the inbox. Only the OS notification is left out, and what it had on the way is not sent.
+//! - **Snooze and test.** Snoozing one inbox entry hides it from the badge for an hour. Settings
+//!   can send a test notification and reports its result separately from real alerts.
 
 // module-tests: alert_center_tests.rs
 
@@ -59,6 +61,9 @@ const MAX_RECENT: usize = 20;
 /// How often a pass runs with no change, since the engine's cooldowns pass with time.
 const PASS_EVERY: Duration = Duration::from_secs(15);
 
+const SNOOZE_FOR: SignedDuration = SignedDuration::from_secs(60 * 60);
+const TEST_TAG: &str = "flint-test-notification";
+
 /// The shortest time between two passes, so a burst of feed changes is one pass.
 const PASS_GAP: Duration = Duration::from_secs(1);
 
@@ -98,6 +103,20 @@ pub struct ShowAlerts;
 pub struct AcknowledgeAlert {
     pub tag: String,
 }
+
+/// Snooze one alert in the inbox for an hour.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SnoozeAlert {
+    pub tag: String,
+}
+
+/// Check desktop notification delivery.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SendTestNotification;
 
 /// Acknowledge every alert currently in the inbox.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -449,6 +468,11 @@ impl Delivery {
     }
 }
 
+enum TestOutcome {
+    Sending,
+    Answered(Result<(), DeliveryError>),
+}
+
 /// An alert the app can still open.
 #[derive(Clone, Debug)]
 pub struct RecentAlert {
@@ -460,6 +484,7 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
+    pub snoozed_until: Option<Timestamp>,
 }
 
 /// Decides what to notify about from each pass; see the [module docs](self).
@@ -768,6 +793,7 @@ impl AlertTracker {
                 Delivery::Off
             },
             acknowledged: false,
+            snoozed_until: None,
         });
         notification
     }
@@ -788,13 +814,38 @@ impl AlertTracker {
         };
         let changed = !alert.acknowledged;
         alert.acknowledged = true;
+        alert.snoozed_until = None;
         changed
     }
 
     pub fn acknowledge_all(&mut self) {
         for alert in &mut self.recent {
             alert.acknowledged = true;
+            alert.snoozed_until = None;
         }
+    }
+
+    /// Snoozes a stored entry once, until its snooze expires or it is acknowledged.
+    pub fn snooze(&mut self, tag: &str, now: Timestamp) -> bool {
+        let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag) else {
+            return false;
+        };
+        if alert.acknowledged || alert.snoozed_until.is_some() {
+            return false;
+        }
+        alert.snoozed_until = Some(now + SNOOZE_FOR);
+        true
+    }
+
+    pub fn expire_snoozes(&mut self, now: Timestamp) -> bool {
+        let mut changed = false;
+        for alert in &mut self.recent {
+            if alert.snoozed_until.is_some_and(|until| until <= now) {
+                alert.snoozed_until = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Unacknowledged problem alerts in the inbox. Recovery events do not need attention.
@@ -803,6 +854,7 @@ impl AlertTracker {
             .iter()
             .filter(|r| {
                 !r.acknowledged
+                    && r.snoozed_until.is_none()
                     && match &r.event {
                         AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => true,
                         // A summary of recoveries alone needs no attention.
@@ -855,6 +907,7 @@ pub struct AlertRowState {
     pub body: String,
     pub delivery: &'static str,
     pub acknowledged: bool,
+    pub snoozed: bool,
 }
 
 /// The running notifications of the app.
@@ -876,8 +929,12 @@ pub struct AlertCenter {
     /// Activations asked for by a click and not answered yet: the cluster and the navigation
     /// epoch of the click.
     activating: Vec<(String, u64)>,
-    /// What the OS last answered, from turning on or from a notification.
+    /// What the OS last answered about a real alert, or about the permission it was asked for.
+    /// Turning alerts off or on again keeps it: only work still waiting for an answer is dropped.
     delivery: Option<Delivery>,
+    /// What the OS last answered when alerts were turned on, kept while they are off.
+    permission: Option<Result<(), DeliveryError>>,
+    test: Option<TestOutcome>,
     /// Changes at each toggle: work started under an older value is cancelled.
     session: Arc<AtomicU64>,
     /// The OS has not answered the permission request yet, so nothing can be sent.
@@ -1082,6 +1139,8 @@ impl AlertCenter {
             following: None,
             activating: Vec::new(),
             delivery: None,
+            permission: None,
+            test: None,
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
             held: VecDeque::new(),
@@ -1137,7 +1196,13 @@ impl AlertCenter {
         let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
         self.held.clear();
         self.awaiting_permission = enabled;
-        self.delivery = None;
+        // Only what never got an answer goes. The last real result and the permission answer stay.
+        if matches!(
+            self.delivery,
+            Some(Delivery::Sending | Delivery::AwaitingPermission)
+        ) {
+            self.delivery = None;
+        }
         cx.notify();
         if !enabled {
             return;
@@ -1161,10 +1226,16 @@ impl AlertCenter {
         // What waited is sent even if its inbox entry was evicted meanwhile: the inbox is a
         // list of what happened, not the queue of what is still to be delivered.
         let held: Vec<Notification> = self.held.drain(..).collect();
+        // A refusal shown for the permission goes once the permission is granted.
+        if let Some(Err(old)) = self.permission.take()
+            && self.delivery == Some(Delivery::Refused(old))
+            && answer.is_ok()
+        {
+            self.delivery = None;
+        }
+        self.permission = Some(answer.clone());
         match answer {
-            Ok(()) if held.is_empty() => {
-                self.delivery = None;
-            }
+            Ok(()) if held.is_empty() => {}
             Ok(()) => {
                 for notification in &held {
                     self.tracker.delivered(&notification.tag, Delivery::Sending);
@@ -1225,10 +1296,12 @@ impl AlertCenter {
             })
             .collect();
         let before = self.tracker.inbox_version();
-        let notifications = self.tracker.observe(&inputs, Timestamp::now());
+        let now = Timestamp::now();
+        let expired = self.tracker.expire_snoozes(now);
+        let notifications = self.tracker.observe(&inputs, now);
         drop(inputs);
         // The badge and the list follow the inbox, which changes even when nothing is sent.
-        if self.tracker.inbox_version() != before {
+        if expired || self.tracker.inbox_version() != before {
             cx.notify();
         }
         if notifications.is_empty() {
@@ -1248,6 +1321,32 @@ impl AlertCenter {
             return;
         }
         self.submit(notifications, cx);
+    }
+
+    fn send_test_notification(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.test, Some(TestOutcome::Sending)) {
+            return;
+        }
+        self.test = Some(TestOutcome::Sending);
+        cx.notify();
+        let notification = Notification {
+            title: "Flint test notification".to_owned(),
+            body: "This is only a test. It does not report on your clusters.".to_owned(),
+            cluster: Arc::from(""),
+            tag: TEST_TAG.to_owned(),
+        };
+        let sender = Arc::clone(&self.sender);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                // Never `prepare`: it asks the OS for permission, and only turning alerts on does.
+                .background_spawn(async move { sender.send(&notification) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.test = Some(TestOutcome::Answered(result));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Sends a batch off the UI thread. Turning alerts off stops it before its next notification,
@@ -1721,6 +1820,7 @@ impl AlertCenter {
                     body: r.notification.body.clone(),
                     delivery: r.delivery.state(),
                     acknowledged: r.acknowledged,
+                    snoozed: r.snoozed_until.is_some(),
                 })
                 .collect(),
         }
@@ -1736,6 +1836,28 @@ pub fn refusal(cx: &App) -> Option<String> {
         Some(Delivery::Refused(error)) if center.global => Some(error.message()),
         _ => None,
     }
+}
+
+/// What Settings shows about delivery of real alerts.
+pub fn delivery_status(cx: &App) -> Option<String> {
+    let center = cx.try_global::<Alerts>()?.0.read(cx);
+    Some(match (&center.delivery, &center.permission) {
+        (Some(delivery), _) => delivery.text(),
+        (None, Some(Ok(()))) => "Notifications are allowed. No alert notification has been sent yet."
+            .to_owned(),
+        (None, _) => "No alert notification has been sent yet. Send a test to check that notifications arrive."
+            .to_owned(),
+    })
+}
+
+/// What Settings shows about the most recent test notification.
+pub fn test_status(cx: &App) -> Option<String> {
+    let center = cx.try_global::<Alerts>()?.0.read(cx);
+    Some(match center.test.as_ref()? {
+        TestOutcome::Sending => "Sending a test notification…".to_owned(),
+        TestOutcome::Answered(Ok(())) => format!("Test notification: {ACCEPTED_TEXT}"),
+        TestOutcome::Answered(Err(error)) => format!("Test notification: {}", error.message()),
+    })
 }
 
 /// Starts notifications for the app and routes a click on one back to its alert.
@@ -1803,6 +1925,31 @@ pub(in crate::ui) fn install_with(
         });
     });
     let c = center.clone();
+    cx.on_action(move |action: &SnoozeAlert, cx| {
+        c.update(cx, |center, cx| {
+            if center.tracker.snooze(&action.tag, Timestamp::now()) {
+                cx.notify();
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |_: &SendTestNotification, cx| {
+        c.update(cx, AlertCenter::send_test_notification);
+        // Its answer shows in Settings > Alerts, so run from anywhere it brings that into view.
+        cx.defer(|cx| {
+            if let Some(window) = cx.windows().first().copied() {
+                let _ = window.update(cx, |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(super::settings_view::ShowSettingsSection {
+                            section: super::settings_view::Section::Alerts,
+                        }),
+                        cx,
+                    );
+                });
+            }
+        });
+    });
+    let c = center.clone();
     cx.on_action(move |_: &AcknowledgeAllAlerts, cx| {
         c.update(cx, |center, cx| {
             center.tracker.acknowledge_all();
@@ -1824,6 +1971,10 @@ pub(in crate::ui) fn install_with(
         });
     });
     cx.on_system_notification_response(move |response, cx| {
+        // A test notification only checks delivery: clicking it brings nothing forward.
+        if response.tag == TEST_TAG {
+            return;
+        }
         // Flint may be running with no window while clusters are kept watching.
         super::background::show_window(cx);
         if response.tag != super::background::NOTICE_TAG {
@@ -1920,6 +2071,8 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                     let text = menu_row(&alert.notification);
                     let text = if alert.acknowledged {
                         format!("Acknowledged: {text}")
+                    } else if alert.snoozed_until.is_some() {
+                        format!("Snoozed: {text}")
                     } else {
                         text
                     };
@@ -1935,6 +2088,12 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                             menu.item(PopupMenuItem::new("Acknowledge").on_click(
                                 registry::on_click(AcknowledgeAlert { tag: tag.clone() }),
                             ));
+                        if alert.snoozed_until.is_none() {
+                            menu = menu
+                                .item(PopupMenuItem::new("Snooze for 1 hour").on_click(
+                                    registry::on_click(SnoozeAlert { tag: tag.clone() }),
+                                ));
+                        }
                     }
                     menu = menu.item(match state.investigation(alert, cx) {
                         Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")

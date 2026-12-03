@@ -226,7 +226,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   dock's tab (a text field and a shell keep Tab for themselves). The header's namespace and watch-mode buttons are not
   Tab stops; they work by mouse and from the command palette. The namespace picker takes focus as it opens, Tab,
   Shift-Tab and the arrows go round its controls, and Esc closes it and returns focus to its button; a dialog closes
-  it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor; Cmd-Shift-F (or `/`
+  it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor (while I am choosing several clusters, Space adds or removes the cluster under the cursor and Enter does nothing); Cmd-Shift-F (or `/`
   with the terminal keymap) moves to the cluster filter; Esc clears it, and with it empty Esc returns to the rows. In the
   navigation the arrows move over sections and kinds, Enter opens a kind (its list takes focus) or opens and closes a
   section, Right opens a section and Left closes it (from a kind, its own section). In a list, Cmd-F moves to its text
@@ -727,6 +727,10 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
   reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
+- From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
+  cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. A sixth cluster
+  is refused with a notice, whether the sidebar is open or collapsed. Space on a focused sidebar button (Open
+  Together) presses that button.
 - Tests: unit (merging, union columns), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
@@ -811,6 +815,8 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
+- **Snooze for 1 hour** in the Alerts menu removes that entry from the badge for an hour. It stays in the inbox and new problems still notify.
+- **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`).
 
 ### UP-159 Keep watching with no window open
