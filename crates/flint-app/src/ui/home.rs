@@ -754,24 +754,38 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
         .test_support()
 }
 
+/// The focus scope and scroll position of the home screen.
+pub(super) struct HomeScroll<'a> {
+    pub scope: &'a FocusHandle,
+    pub scroll: &'a ScrollHandle,
+}
+
 /// Draws the home screen. A click on a card performs what `actions` names, from `focus`.
 pub(super) fn render(
     view: &HomeView<'_>,
     actions: &CardActions,
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
-    scope: &FocusHandle,
-    scroll: &ScrollHandle,
+    HomeScroll { scope, scroll }: HomeScroll<'_>,
+    alerts: Option<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
     let mut content = v_flex()
         .gap_4()
-        .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
-            div().text_sm().text_color(theme.muted_foreground).child(
-                "Clusters kept watching show their health here. Opening this \
+        .child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .justify_between()
+                .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
+                    div().text_sm().text_color(theme.muted_foreground).child(
+                        "Clusters kept watching show their health here. Opening this \
                      screen connects nothing.",
-            ),
-        ))
+                    ),
+                ))
+                // The alerts inbox, which reads only what is already held.
+                .children(alerts),
+        )
         .when(!view.watched.is_empty(), |el| {
             let coverage = Coverage::of(&view.watched);
             let line = coverage.line();
