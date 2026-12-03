@@ -389,6 +389,7 @@ impl RenderOnce for Sparkline {
         let guide = theme.muted_foreground;
         let on_move = hover.clone();
         let on_key = hover.clone();
+        let on_close = hover.clone();
         let chart = div()
             .id("sparkline")
             .relative()
@@ -449,6 +450,20 @@ impl RenderOnce for Sparkline {
                 .aria_label(label)
                 .when_some(readout_text, |el, text| el.aria_value(text))
                 .focus(|style| style.border_color(theme.ring))
+                // Esc is Close Detail in the keymap, and bindings run before key listeners: take
+                // it here while a readout is open, and let it go on when none is.
+                .on_action(move |_: &crate::ui::registry::Close, _, cx| {
+                    let open = on_close.update(cx, |hover, cx| {
+                        let open = hover.cursor.take().is_some();
+                        if open {
+                            cx.notify();
+                        }
+                        open
+                    });
+                    if !open {
+                        cx.propagate();
+                    }
+                })
                 .on_key_down(move |event, _, cx| {
                     if event.keystroke.modifiers.modified() {
                         return;
