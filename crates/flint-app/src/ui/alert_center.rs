@@ -1307,7 +1307,7 @@ impl AlertCenter {
 pub fn refusal(cx: &App) -> Option<String> {
     let center = cx.try_global::<Alerts>()?.0.read(cx);
     match &center.delivery {
-        Some(Delivery::Refused(error)) if center.enabled => Some(error.message()),
+        Some(Delivery::Refused(error)) if center.global => Some(error.message()),
         _ => None,
     }
 }
