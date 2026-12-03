@@ -1823,7 +1823,9 @@ pub(in crate::ui) fn install_with(
         });
     });
     cx.on_system_notification_response(move |response, cx| {
-        // Flint may be running with no window while clusters are kept watching.
+        // Flint may be running with no window while clusters are kept watching. The window
+        // opens first, so opening the alert asks in it before ending any port forward; with no
+        // window to ask in, the alert is not opened (#1099).
         super::background::show_window(cx);
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));

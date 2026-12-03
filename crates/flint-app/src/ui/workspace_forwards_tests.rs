@@ -1529,3 +1529,211 @@ async fn deleting_the_open_set_asks_about_forwards_before_deleting(cx: &mut Test
     .await;
     assert!(!dialog_open(cx, &t), "nothing asked again");
 }
+
+/// kind-alpha kept watching through its background sign-in, on, with `session` as the choice
+/// for this session.
+fn alpha_signed_in(cx: &mut TestAppContext, t: &TestWorkspace, session: Option<bool>) {
+    let view = KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::On,
+        command: Some("kubelogin get-token".to_owned()),
+        shown_sign_in: Some(1),
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        session,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
+        cx.notify();
+    });
+}
+
+/// kind-alpha's overview with a forward running on it, and its background sign-in toggle
+/// shown: the forward's panel and fake.
+async fn forward_and_sign_in_toggle(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> (Entity<PortForwardsView>, FakeForward) {
+    show_web(cx, t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, t).unwrap();
+    let fake = adopt(cx, t, &view, 1).remove(0);
+    t.dispatch(cx, "workspace::OpenClusterOverview", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        t.find(cx, "background-sign-in").is_some(),
+        "the sign-in toggle shows"
+    );
+    (view, fake)
+}
+
+// covers #1099: turning a cluster's background sign-in off ends the forwards kept with it. The
+// toggle asks first, naming them, and Enter cancels; confirming turns it off, and the row the
+// core then stops says what stopped it.
+#[gpui_kit::test]
+async fn turning_off_background_sign_in_asks_when_it_would_end_a_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, None);
+    let (view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+
+    t.click(cx, "background-sign-in");
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Turn off background sign-in?");
+    assert!(
+        asked.text.starts_with(
+            "Turning off background sign-in for \"kind-alpha\" stops 1 running port forward, \
+             on \"kind-alpha\": demo/pod/web"
+        ),
+        "{}",
+        asked.text
+    );
+    assert_eq!(asked.buttons, ["Turn Off", "Cancel"]);
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    assert!(!fake.is_stopped());
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(!rows[0].contains("Stopped by"), "{rows:?}");
+
+    t.click(cx, "background-sign-in");
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows[0].ends_with("Stopped by turning off background sign-in for \"kind-alpha\""),
+        "{rows:?}"
+    );
+}
+
+// A choice for the session keeps the cluster watched after its sign-in is turned off, so its
+// forwards go on (`sync_forwards` in flint-core): nothing asks.
+#[gpui_kit::test]
+async fn turning_off_background_sign_in_kept_for_the_session_asks_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, Some(true));
+    let (_view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+    t.click(cx, "background-sign-in");
+    assert!(!dialog_open(cx, &t), "the session's choice keeps it");
+    assert!(!fake.is_stopped());
+}
+
+/// Sends nothing.
+struct Silent;
+
+impl crate::notifications::NotificationSender for Silent {
+    fn prepare(&self) -> Result<(), crate::notifications::DeliveryError> {
+        Ok(())
+    }
+
+    fn send(
+        &self,
+        _: &crate::notifications::Notification,
+    ) -> Result<(), crate::notifications::DeliveryError> {
+        Ok(())
+    }
+}
+
+/// A window with no workspace in it.
+struct Blank;
+
+impl gpui_kit::Render for Blank {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        gpui_kit::Empty
+    }
+}
+
+/// A click on the OS notification tagged `tag`.
+fn click_notification(cx: &mut TestAppContext, tag: &str) {
+    cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag: tag.to_owned().into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+}
+
+// covers #1099: a click on an alert's notification goes through the same question as a click in
+// the window: it asks there before ending a forward, and Enter cancels.
+#[gpui_kit::test]
+async fn a_notification_click_asks_before_ending_forwards(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let fakes = adopt(cx, &t, &view, 1);
+    let tag = beta_alert(cx, &t);
+
+    click_notification(cx, &tag);
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Switch cluster?");
+    assert!(
+        asked.text.starts_with(
+            "Switching to \"kind-beta\" stops 1 running port forward, on \"kind-alpha\""
+        ),
+        "{}",
+        asked.text
+    );
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+    assert!(!fakes[0].is_stopped());
+}
+
+// covers #1099: a notification clicked while Flint runs with no window opens one first. When no
+// window that could ask comes up, the alert is not opened and nothing switches.
+#[gpui_kit::test]
+async fn a_notification_click_with_no_window_to_ask_in_is_refused(cx: &mut TestAppContext) {
+    use crate::ui::background;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_alpha_watched(cx, &t);
+    let tag = beta_alert(cx, &t);
+    let model = t.model.clone();
+    cx.update(|cx| {
+        background::install(
+            model,
+            Arc::new(Silent),
+            |cx| {
+                cx.open_window(gpui_kit::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| Blank)
+                })
+                .unwrap();
+            },
+            true,
+            cx,
+        );
+    });
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    let before = active(cx, &t);
+
+    click_notification(cx, &tag);
+    assert_eq!(cx.windows().len(), 1, "a window opens first");
+    assert_eq!(active(cx, &t), before, "nothing switches");
+    let error = t.model.read_with(cx, |m, _| m.last_error.clone());
+    assert_eq!(
+        error.as_deref(),
+        Some(crate::ui::workspace::forwards::NO_WINDOW)
+    );
+}

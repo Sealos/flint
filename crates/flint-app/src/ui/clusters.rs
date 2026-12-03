@@ -377,6 +377,12 @@ impl ClustersModel {
         }
     }
 
+    /// Turns `cluster`'s background sign-in off at once: its consent ends. The toggle asks
+    /// first when that ends port forwards (`Workspace::turn_off_background_sign_in`).
+    pub(in crate::ui) fn revoke_background_sign_in(&mut self, cluster: ClusterId) {
+        self.send(Command::RevokeBackgroundSignIn(cluster));
+    }
+
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
     /// definition `shown`, or off (`None`), which takes effect at once.
     pub fn turn_background_sign_in(
@@ -386,7 +392,7 @@ impl ClustersModel {
         cx: &mut Context<Self>,
     ) {
         let Some(shown) = shown else {
-            self.send(Command::RevokeBackgroundSignIn(cluster));
+            self.revoke_background_sign_in(cluster);
             return;
         };
         if let Some(why) = super::keep_watching::SIGN_IN_BLOCKED {

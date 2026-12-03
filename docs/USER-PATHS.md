@@ -147,10 +147,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
   cluster not kept watching, an open set's members too), Stop Watching (the session menu, the saved toggle, and Use
-  Saved when that turns watching off), closing, replacing or deleting a cluster set (deleting asks before anything is
-  deleted), and opening an alert or a Home problem on another cluster. Confirming checks the move again: a forward
-  started while the question was open asks again, naming it. With another question open the move does nothing and
-  says so; an alert that cannot ask first is not opened. Once confirmed, a row the move ends says what stopped it,
+  Saved when that turns watching off), turning a cluster's background sign-in off (unless a choice for the session
+  keeps it watched), closing, replacing or deleting a cluster set (deleting asks before anything is deleted), and
+  opening an alert or a Home problem on another cluster. An alert opened from its OS notification asks in the window
+  too: with no window open, Flint opens one first and asks there (forwards end with the window that ran them, so a
+  new one has none). Confirming checks the move again: a forward started while the question was open asks again,
+  naming it. With another question open the move does nothing and says so; an alert that cannot ask first, or that
+  has no window to ask in, is not opened. Once confirmed, a row the move ends says what stopped it,
   such as `Stopped by switching to "prod"`. One the core stopped with no such move says `Stopped by Flint` and the rule it follows; a forward its
   gate refuses, as for a context re-pointed in kubeconfig, which must end at once without a question, says
   `Failed` and why.

@@ -62,6 +62,13 @@ pub(in crate::ui) const STOP_WATCHING_QUESTION: ForwardQuestion = ForwardQuestio
     id: "stop-watching-description",
 };
 
+/// The question before turning a cluster's background sign-in off.
+pub(in crate::ui) const SIGN_IN_OFF_QUESTION: ForwardQuestion = ForwardQuestion {
+    title: "Turn off background sign-in?",
+    ok: "Turn Off",
+    id: "sign-in-off-description",
+};
+
 /// The question before leaving a cluster set.
 pub(in crate::ui) const LEAVE_SET_QUESTION: ForwardQuestion = ForwardQuestion {
     title: "Leave the cluster set?",
@@ -77,6 +84,11 @@ pub(in crate::ui) const ANOTHER_QUESTION_OPEN: &str =
 /// Why an alert click did nothing: the window whose forwards it might end could not be asked.
 const WINDOW_UNREACHABLE: &str =
     "The alert was not opened: Flint could not ask first about the port forwards it would end.";
+
+/// Why an alert click did nothing: no window holds a workspace to show the alert and ask
+/// first, as when a notification is clicked while Flint runs with no window and none opened.
+pub(in crate::ui) const NO_WINDOW: &str = "The alert was not opened: no Flint window was open to \
+     show it and ask first about the port forwards it would end.";
 
 /// What the person confirmed on the way to a move: the forwards a question named, and whether
 /// an unsaved set's Discard was answered before it. Going through the move again with it asks
@@ -149,32 +161,35 @@ pub(in crate::ui) enum AlertSwitch {
 /// Before an alert click selects `context` (#1086): asks in each window whose port forwards
 /// that would end, naming them, and runs `then` once confirmed. Enter cancels. Must run outside
 /// any window's update (a click or the palette holds its window: defer to get here). Fails
-/// closed: a window that cannot be reached, or one with another question open, refuses the
-/// click.
+/// closed: no window to ask in (#1099), a window that cannot be reached, or one with another
+/// question open, refuses the click.
 pub(in crate::ui) fn alert_switch(
     context: &str,
     cx: &mut App,
     then: Rc<dyn Fn(&mut App)>,
 ) -> AlertSwitch {
     let mut asked = false;
+    // Whether a window holds a workspace: with none, nothing could show the alert or ask.
+    let mut reached = false;
     for handle in cx.windows() {
         let then = then.clone();
         let answer = handle.update(cx, |_, window, cx| {
-            let Some(workspace) = super::super::closing::workspace(window, cx) else {
-                return Ok(false);
-            };
-            workspace.update(cx, |ws, cx| {
+            let workspace = super::super::closing::workspace(window, cx)?;
+            Some(workspace.update(cx, |ws, cx| {
                 ws.ask_before_alert_switch(context, &Confirmed::none(), window, cx, then)
-            })
+            }))
         });
         match answer {
-            Ok(Ok(true)) => asked = true,
-            Ok(Ok(false)) => {}
-            Ok(Err(why)) => return AlertSwitch::Refused(why),
+            Ok(None) => {}
+            Ok(Some(Ok(true))) => (reached, asked) = (true, true),
+            Ok(Some(Ok(false))) => reached = true,
+            Ok(Some(Err(why))) => return AlertSwitch::Refused(why),
             Err(_) => return AlertSwitch::Refused(WINDOW_UNREACHABLE.to_owned()),
         }
     }
-    if asked {
+    if !reached {
+        AlertSwitch::Refused(NO_WINDOW.to_owned())
+    } else if asked {
         AlertSwitch::Asked
     } else {
         AlertSwitch::Go
@@ -265,6 +280,56 @@ impl Workspace {
             members: None,
             ends: Some(cluster.to_owned()),
         }
+    }
+
+    /// Turning `cluster`'s background sign-in off: a cluster kept watching only through it no
+    /// longer is, and every forward kept with it ends, selected or not.
+    pub(in crate::ui) fn sign_in_off_move(&self, cluster: &str) -> ForwardMove {
+        ForwardMove {
+            doing: format!("turning off background sign-in for {cluster:?}"),
+            active: self.cluster.clone(),
+            members: None,
+            ends: Some(cluster.to_owned()),
+        }
+    }
+
+    /// The background sign-in toggle turned off for `cluster` (#1099): asks first when that
+    /// ends port forwards, naming them, and Enter cancels with the sign-in still on. The core
+    /// ends them unless a choice for the session keeps the cluster watched (`sync_forwards` in
+    /// flint-core), as Stop Watching decides. Confirming goes through here again. Turning it
+    /// off never lets a sign-in command run.
+    pub(in crate::ui) fn turn_off_background_sign_in(
+        &mut self,
+        cluster: &str,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_keeps = self
+            .model
+            .read(cx)
+            .keep_watching(cluster)
+            .is_some_and(|view| view.session == Some(true));
+        if !session_keeps {
+            let mv = self.sign_in_off_move(cluster);
+            let again = cluster.to_owned();
+            if self.asks_before_ending_forwards(
+                &mv,
+                &SIGN_IN_OFF_QUESTION,
+                confirmed,
+                window,
+                cx,
+                move |ws, confirmed, window, cx| {
+                    ws.turn_off_background_sign_in(&again, confirmed, window, cx);
+                },
+            ) {
+                return;
+            }
+            self.expect_forward_ends(&mv, cx);
+        }
+        let cluster = ClusterId::from(cluster);
+        self.model
+            .update(cx, |m, _| m.revoke_background_sign_in(cluster));
     }
 
     /// Whether `mv` ends the forwards on `cluster`.
