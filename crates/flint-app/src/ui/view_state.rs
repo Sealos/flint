@@ -621,10 +621,12 @@ pub struct ClusterState {
     /// The name as the sidebar shows it (shortened for cloud contexts).
     pub label: String,
     pub active: bool,
+    /// Whether this row is pinned in the sidebar.
+    pub pinned: bool,
     /// `disconnected`, `connecting`, `connected` or `failed`.
     pub connection: &'static str,
     /// What its dot shows: `not_connected`, `connecting`, `live` (connected and watched),
-    /// `reconnecting`, `idle` (connected, watches stopped) or `failed`.
+    /// `reconnecting`, `idle` (connected, watches stopped), `needs_sign_in`, `paused` or `failed`.
     pub presence: &'static str,
     /// Why the connection failed (a sanitized summary).
     pub error: Option<String>,

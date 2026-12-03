@@ -33,7 +33,7 @@ use gpui_kit::*;
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
-    ClustersModel, Presence, cluster_details, cluster_tooltip, connection_stopped, state_label,
+    ClustersModel, SidebarStatus, cluster_tooltip, connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
 use super::connection_progress;
@@ -359,6 +359,7 @@ pub struct Workspace {
     /// The sidebar's keyboard cursor, once the arrows (or a click) moved it
     /// ([`Workspace::sidebar_cursor`]).
     sidebar_cursor: Option<String>,
+    cluster_filter: Entity<InputState>,
     /// The places shown before on the active cluster, for Go Back.
     history: keys::History,
     /// Namespace names of the active cluster, for the namespace filter.
@@ -482,6 +483,16 @@ impl Workspace {
                 ui_state::save(save);
             }
         });
+        let cluster_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter clusters")
+                .clean_on_escape()
+        });
+        let on_cluster_filter = cx.subscribe(&cluster_filter, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let namespace_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a namespace by name…"));
         let on_namespace_input = cx.subscribe_in(
@@ -595,6 +606,7 @@ impl Workspace {
             home_focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
+            cluster_filter,
             sidebar_scroll: ScrollHandle::new(),
             history: keys::History::default(),
             namespaces: Vec::new(),
@@ -629,6 +641,7 @@ impl Workspace {
                 observe,
                 appearance,
                 on_namespace_input,
+                on_cluster_filter,
                 on_quit,
                 on_release,
                 on_focus_lost,
@@ -2069,8 +2082,12 @@ impl Workspace {
             .gap_px()
             .px_1p5()
             .py_1();
-        let cursor = focused.then(|| self.sidebar_cursor(cx)).flatten();
         let names = model.names();
+        let rows = self.sidebar_rows(&names, cx);
+        let cursor = focused
+            .then(|| self.cursor_in(&rows, cx))
+            .flatten()
+            .map(|at| rows[at].info.name.as_str());
         let states = self.nav.read(cx).states();
         if self.panes.clusters_collapsed {
             let picking = self.sets.picking();
@@ -2082,14 +2099,15 @@ impl Workspace {
                     list.when_some(model.settings_error.as_ref(), |list, error| {
                         list.child(settings_error_marker(error, theme))
                     })
-                    .children(model.clusters.iter().map(|cluster| {
+                    .children(rows.iter().map(|cluster| {
                         let name = &cluster.info.name;
                         let active = model.active.as_ref() == Some(name);
+
                         self.render_cluster_dot(
                             name,
                             names.with_real(name),
-                            Presence::of(&cluster.state, active, states),
-                            (active, cursor.as_ref() == Some(name)),
+                            model.sidebar_status(cluster, states),
+                            (active, cursor == Some(name.as_str())),
                             picking.then(|| self.sets.is_picked(name)),
                             theme,
                         )
@@ -2118,28 +2136,40 @@ impl Workspace {
         } else if model.clusters.is_empty() {
             list = list.child(empty_state(model, self.copied_path.as_deref(), theme));
         }
-        for cluster in &model.clusters {
+        if rows.is_empty() && !model.clusters.is_empty() {
+            list = list.child(
+                div()
+                    .id("cluster-filter-empty")
+                    .px_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .aria_label("No clusters match")
+                    .child("No clusters match")
+                    .test_support(),
+            );
+        }
+        for (index, cluster) in rows.into_iter().enumerate() {
             let is_active = model.active.as_ref() == Some(&cluster.info.name);
             let set_member = open_members
                 .as_deref()
                 .is_some_and(|members| members.contains(&cluster.info.name.as_str()));
-            let presence = Presence::of(&cluster.state, is_active, states);
+            let status = model.sidebar_status(cluster, states);
+            let pinned = status.pinned;
             let settings_ok = model.settings_error.is_none();
             let protection = (
                 model.protection(cluster),
                 model.trust(cluster),
                 model.writes_paused(cluster),
             );
-            let ring = cursor.as_deref() == Some(cluster.info.name.as_str());
+            let ring = cursor == Some(cluster.info.name.as_str());
             let keep = model.keep_watching(&cluster.info.name).cloned();
-            list = list.child(self.render_cluster_row(
+            let row = self.render_cluster_row(
                 cluster,
                 (
                     is_active,
                     ring,
                     set_member,
-                    presence,
-                    cluster_details(model, cluster, states),
+                    status,
                     self.live_badge(&cluster.info.name, cx),
                 ),
                 protection,
@@ -2152,7 +2182,22 @@ impl Workspace {
                     super::narrow_text::sidebar_subtitle_chars(widths.clusters),
                 ),
                 theme,
-            ));
+            );
+            list = if pinned && index == 0 && !self.sets.picking() {
+                list.child(
+                    v_flex()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("PINNED"),
+                        )
+                        .child(row),
+                )
+            } else {
+                list.child(row)
+            };
         }
         // With contexts listed the empty state is not drawn, so a configured file that is not
         // there is named here.
@@ -2211,6 +2256,19 @@ impl Workspace {
         sidebar
             .pr(px(HANDLE_GUTTER))
             .child(pane_title("CLUSTERS", traffic_lights, theme))
+            .when(!self.sets.picking(), |bar| {
+                bar.child(
+                    div()
+                        .key_context(registry::CLUSTER_FILTER)
+                        .px_1p5()
+                        .pb_1()
+                        .child(
+                            Input::new(&self.cluster_filter)
+                                .id("cluster-filter")
+                                .small(),
+                        ),
+                )
+            })
             .child(self.render_home_entry(theme, cx))
             .child(list)
             .children(self.render_show_navigation(false, theme, cx))
@@ -2264,7 +2322,7 @@ impl Workspace {
         &self,
         name: &str,
         label: String,
-        presence: Presence<'_>,
+        status: SidebarStatus<'_>,
         (active, ring): (bool, bool),
         picked: Option<bool>,
         theme: &Theme,
@@ -2274,6 +2332,7 @@ impl Workspace {
         div()
             .id(SharedString::from(format!("collapsed-cluster-dot-{name}")))
             .aria_label(label)
+            .aria_description(status.details)
             .tooltip(move |_, cx| cluster_tooltip(tip.0.clone(), &tip.1, &tip.2, cx))
             .tooltip_show_delay(SHOW_DELAY)
             .w_full()
@@ -2308,19 +2367,18 @@ impl Workspace {
                     }
                 }
             })
-            .child(presence.marker(theme))
+            .child(status.coverage.marker(theme))
             .test_support()
     }
 
     fn render_cluster_row(
         &self,
         cluster: &ClusterSummary,
-        (is_active, ring, set_member, presence, tooltip, live): (
+        (is_active, ring, set_member, status, live): (
             bool,
             bool,
             bool,
-            Presence<'_>,
-            String,
+            SidebarStatus<'_>,
             Option<LiveBadge>,
         ),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
@@ -2337,16 +2395,21 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let server = cluster.info.server.clone();
         let title = names.of(&name);
-        let keep = keep_view
+        let SidebarStatus {
+            coverage,
+            problems,
+            pinned,
+            details,
+        } = status;
+        let keep_badge = keep_view
             .as_ref()
-            .map_or(KeepWatching::Off, |view| view.status);
-        let keep_badge = keep_view.as_ref().and_then(keep_watching::session_badge);
+            .and_then(|view| coverage.keep_badge(view));
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         let session_items = keep_watching::session_items(keep_view.as_ref());
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
-        let dot = presence
+        let dot = coverage
             .marker(theme)
             .id(SharedString::from(format!("cluster-dot-{name}")))
             .flex_none()
@@ -2360,7 +2423,7 @@ impl Workspace {
             // Named for assistive technology (and view tests): the short title, then the
             // tooltip's full context, server and state.
             .aria_label(title.clone())
-            .aria_description(tooltip)
+            .aria_description(details)
             .gap_2()
             .px_1p5()
             .py_1()
@@ -2401,6 +2464,16 @@ impl Workspace {
             })
             .children(self.render_pick_box(&name))
             .child(dot)
+            .when(pinned, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("cluster-pin-{name}")))
+                        .aria_label("Pinned")
+                        .text_xs()
+                        .child("📌")
+                        .test_support(),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -2457,7 +2530,7 @@ impl Workspace {
                                 .aria_label(badge.clone())
                                 .pt_0p5()
                                 .flex()
-                                .child(if keep == KeepWatching::Watching {
+                                .child(if coverage.watching() {
                                     Tag::secondary().outline().xsmall().child(badge)
                                 } else {
                                     Tag::warning().outline().xsmall().child(badge)
@@ -2484,6 +2557,9 @@ impl Workspace {
                         )
                     }),
             )
+            .when_some(problems, |row, badge| {
+                row.child(badge.element(&name, theme))
+            })
             .children(render_lock_button(
                 &name,
                 &control_title,
@@ -2508,6 +2584,14 @@ impl Workspace {
                     cluster: rename.clone(),
                 },
             )));
+            let menu = menu.item(
+                PopupMenuItem::new(if pinned { "Unpin" } else { "Pin to Top" }).on_click(
+                    registry::on_click(registry::SetClusterPinned {
+                        cluster: rename.clone(),
+                        pinned: !pinned,
+                    }),
+                ),
+            );
             if !has_server {
                 return menu;
             }
@@ -4613,13 +4697,20 @@ impl Render for Workspace {
                 let height = f32::from(bottom - e.event.position.y);
                 this.resize_dock(height, f32::from(e.bounds.size.height), cx);
             }))
-            .child(self.render_sidebar(
-                &widths,
-                traffic_lights,
-                theme,
-                self.sidebar_focus.is_focused(window),
-                cx,
-            ))
+            .child(
+                self.render_sidebar(
+                    &widths,
+                    traffic_lights,
+                    theme,
+                    self.sidebar_focus.is_focused(window)
+                        || self
+                            .cluster_filter
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window),
+                    cx,
+                ),
+            )
             .when(widths.navigation > 0., |el| {
                 el.child(self.render_nav_column(widths.navigation, nav_inset, theme, cx))
             })

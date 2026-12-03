@@ -211,31 +211,55 @@ impl Workspace {
             .bind::<ActivateSelectedCluster>(Self::activate_sidebar_cursor)
     }
 
-    /// The cluster under the sidebar's cursor: where the arrows left it while that cluster is
-    /// listed, else the active cluster, else the first.
-    pub(in crate::ui) fn sidebar_cursor(&self, cx: &App) -> Option<String> {
+    pub(super) fn sidebar_rows<'a>(
+        &'a self,
+        names: &flint_core::display::ClusterNames,
+        cx: &'a App,
+    ) -> Vec<&'a flint_core::ClusterSummary> {
         let model = self.model.read(cx);
-        let listed = |name: &str| model.clusters.iter().any(|c| c.info.name == name);
-        self.sidebar_cursor
-            .clone()
-            .filter(|c| listed(c))
-            .or_else(|| model.active.clone().filter(|c| listed(c)))
-            .or_else(|| model.clusters.first().map(|c| c.info.name.clone()))
+        if self.sets.picking() {
+            return model.clusters.iter().collect();
+        }
+        let query = self.cluster_filter.read(cx).value();
+        model.sidebar_rows(
+            if self.panes.clusters_collapsed {
+                ""
+            } else {
+                &query
+            },
+            names,
+        )
     }
 
-    /// Moves the sidebar's cursor `step` clusters, stopping at the first and the last.
-    fn move_sidebar_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
-        let Some(current) = self.sidebar_cursor(cx) else {
-            return;
-        };
+    /// The cursor falls back to the active cluster or first visible row when a filter hides it.
+    pub(in crate::ui) fn sidebar_cursor(&self, cx: &App) -> Option<String> {
         let model = self.model.read(cx);
-        let Some(at) = model.clusters.iter().position(|c| c.info.name == current) else {
+        let rows = self.sidebar_rows(&model.names(), cx);
+        self.cursor_in(&rows, cx)
+            .map(|index| rows[index].info.name.clone())
+    }
+
+    pub(super) fn cursor_in(
+        &self,
+        rows: &[&flint_core::ClusterSummary],
+        cx: &App,
+    ) -> Option<usize> {
+        self.sidebar_cursor
+            .iter()
+            .chain(self.model.read(cx).active.iter())
+            .find_map(|name| rows.iter().position(|row| row.info.name == *name))
+            .or_else(|| (!rows.is_empty()).then_some(0))
+    }
+
+    fn move_sidebar_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let before = usize::from(model.settings_error.is_some());
+        let rows = self.sidebar_rows(&model.names(), cx);
+        let Some(at) = self.cursor_in(&rows, cx) else {
             return;
         };
-        let next = (at as isize + step).clamp(0, model.clusters.len() as isize - 1) as usize;
-        self.sidebar_cursor = Some(model.clusters[next].info.name.clone());
-        // Into view, on the next layout: the rows follow the settings error, collapsed or not.
-        let before = usize::from(model.settings_error.is_some());
+        let next = at.saturating_add_signed(step).min(rows.len() - 1);
+        self.sidebar_cursor = Some(rows[next].info.name.clone());
         self.sidebar_scroll.scroll_to_item(before + next);
         cx.notify();
     }

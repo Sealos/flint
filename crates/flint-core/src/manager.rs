@@ -782,6 +782,12 @@ impl ClusterManager {
                 })
                 .await
             }
+            Command::SetClusterPinned { cluster, pinned } => {
+                self.write_settings("the sidebar pin", move |dir| {
+                    settings::set_pinned_cluster(dir, &cluster, pinned)
+                })
+                .await;
+            }
             Command::SetClusterName { cluster, name } => {
                 self.write_settings("the cluster name", move |dir| {
                     settings::set_cluster_name(dir, &cluster, name.as_deref())

@@ -1,13 +1,13 @@
 //! The app's view of the cluster list, updated from core events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::handle::{ActivationRefused, ReadPin};
-use flint_core::keep_watching::{KeepWatchView, SessionKeepWatching};
+use flint_core::keep_watching::{KeepWatchView, KeepWatching, SessionKeepWatching};
 use flint_core::settings::{ClusterTag, TrustState};
 use flint_core::{
     Appearance, ClusterDiscovery, ClusterId, ClusterSummary, Command, ConnectionState, CoreHandle,
@@ -418,6 +418,95 @@ impl ClustersModel {
         )
     }
 
+    pub fn set_cluster_pinned(&mut self, cluster: ClusterId, pinned: bool) {
+        self.send(Command::SetClusterPinned { cluster, pinned });
+    }
+
+    pub fn is_pinned(&self, cluster: &str) -> bool {
+        self.settings
+            .pinned_clusters
+            .iter()
+            .any(|name| name == cluster)
+    }
+
+    /// The sidebar order is local to this view. The palette and cluster pickers use kubeconfig order.
+    pub fn sidebar_rows(
+        &self,
+        query: &str,
+        names: &flint_core::display::ClusterNames,
+    ) -> Vec<&ClusterSummary> {
+        let pins: HashSet<_> = self
+            .settings
+            .pinned_clusters
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut matcher = super::palette_model::Matcher::new(query);
+        let mut rows: Vec<_> = self
+            .clusters
+            .iter()
+            .filter_map(|row| {
+                let context = row.info.name.as_str();
+                let points = if query.is_empty() {
+                    0
+                } else {
+                    matcher
+                        .points(context)
+                        .max(matcher.points(&names.of(context)))?
+                };
+                Some((!pins.contains(context), std::cmp::Reverse(points), row))
+            })
+            .collect();
+        // Stable ties retain kubeconfig order.
+        rows.sort_by_key(|(unpinned, score, _)| (*unpinned, *score));
+        rows.into_iter().map(|(_, _, row)| row).collect()
+    }
+
+    pub fn coverage<'a>(
+        &self,
+        cluster: &ClusterSummary,
+        states: &'a HashMap<KindId, SyncState>,
+    ) -> Coverage<'a> {
+        let name = &cluster.info.name;
+        Coverage::of(
+            &cluster.state,
+            self.active.as_ref() == Some(name),
+            states,
+            self.keep_watching(name),
+            self.sign_in_waits.contains_key(name),
+        )
+    }
+
+    pub fn sidebar_status<'a>(
+        &self,
+        cluster: &ClusterSummary,
+        states: &'a HashMap<KindId, SyncState>,
+    ) -> SidebarStatus<'a> {
+        let coverage = self.coverage(cluster, states);
+        let problems = self.sidebar_problems(cluster, coverage);
+        SidebarStatus {
+            coverage,
+            problems,
+            pinned: self.is_pinned(&cluster.info.name),
+            details: cluster_details(self, cluster, coverage, problems),
+        }
+    }
+
+    fn sidebar_problems(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: Coverage<'_>,
+    ) -> Option<ProblemBadge> {
+        if !coverage.watching() {
+            return None;
+        }
+        let feed = self
+            .core
+            .telemetry(&cluster.info.name)
+            .filter(|feed| feed.generation == cluster.generation)?;
+        sidebar_problem_counts(&feed.snapshot)
+    }
+
     /// Sets the name shown for `cluster` (`None` removes it). Written to `settings.toml`; the
     /// change comes back as a settings event.
     pub fn set_cluster_name(&mut self, cluster: ClusterId, name: Option<String>) {
@@ -642,24 +731,92 @@ pub fn startup_cluster(requested: &str, clusters: &[ClusterSummary]) -> Option<C
         .map(|c| c.info.name.clone())
 }
 
-/// What a cluster's sidebar dot shows: its connection, and whether Flint is watching it. Only
-/// the active cluster is watched (UP-24): another one keeps its client and discovery but not
-/// its watches, so it is idle, not live, even though it is still connected. When warm clusters
-/// keep watching in the background (ADR-0012), this should come from the core's watch state
-/// instead of `active`.
+/// What Flint is currently watching on a cluster. Only the active cluster owns the nav watch states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presence<'a> {
-    NotConnected,
-    Connecting,
-    /// Connected and watched.
-    Live,
-    /// Connection trouble, with the error that shows it.
-    Reconnecting {
-        error: &'a str,
-    },
-    /// Connected, but its watches are stopped (cold).
-    Idle,
-    Failed,
+pub enum Coverage<'a> {
+    Watching,
+    Reconnecting { error: &'a str },
+    NeedsSignIn,
+    Paused,
+    NotWatched,
+    Unavailable,
+}
+
+pub struct SidebarStatus<'a> {
+    pub coverage: Coverage<'a>,
+    pub problems: Option<ProblemBadge>,
+    pub pinned: bool,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProblemBadge {
+    pub critical: usize,
+    pub warning: usize,
+}
+
+impl ProblemBadge {
+    pub fn element(self, name: &str, theme: &Theme) -> impl IntoElement + Styled + use<> {
+        div()
+            .id(SharedString::from(format!("cluster-problems-{name}")))
+            .aria_label(self.label())
+            .flex_none()
+            .text_xs()
+            .px_1()
+            .rounded_sm()
+            .bg(self.color(theme).opacity(0.14))
+            .text_color(self.color(theme))
+            .child(self.count().to_string())
+            .test_support()
+    }
+
+    pub fn count(self) -> usize {
+        self.critical + self.warning
+    }
+
+    pub fn label(self) -> String {
+        let count = self.count();
+        let noun = if count == 1 { "problem" } else { "problems" };
+        format!("{count} {noun}, {} critical", self.critical)
+    }
+
+    fn color(self, theme: &Theme) -> Hsla {
+        if self.critical > 0 {
+            theme.danger
+        } else {
+            theme.warning
+        }
+    }
+}
+
+pub fn sidebar_problem_counts(
+    snapshot: &flint_core::telemetry::TelemetrySnapshot,
+) -> Option<ProblemBadge> {
+    use flint_core::problems::ProblemSeverity;
+    use flint_core::telemetry::{Availability, KindCheck, WatchedKind};
+    if !matches!(
+        snapshot.availability,
+        Availability::Checked | Availability::Partial
+    ) || !snapshot
+        .kinds
+        .iter()
+        .any(|(kind, check)| *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current)
+    {
+        return None;
+    }
+    let settling: HashSet<_> = snapshot.settling.iter().collect();
+    let mut counts = ProblemBadge::default();
+    for problem in snapshot
+        .problems
+        .iter()
+        .filter(|p| !settling.contains(&p.id))
+    {
+        match problem.severity() {
+            ProblemSeverity::Critical => counts.critical += 1,
+            ProblemSeverity::Warning => counts.warning += 1,
+        }
+    }
+    (counts.count() > 0).then_some(counts)
 }
 
 /// One slow breath of the reconnecting dot. The app has no reduced-motion setting to follow, so
@@ -672,39 +829,76 @@ const PULSE_MIN_OPACITY: f32 = 0.85;
 pub enum DotShape {
     Filled,
     Ring,
-    /// A short horizontal bar.
+    Bars,
+    Square,
     Dash,
 }
 
-impl<'a> Presence<'a> {
+impl<'a> Coverage<'a> {
     pub fn of(
         state: &ConnectionState,
         active: bool,
         states: &'a HashMap<KindId, SyncState>,
+        view: Option<&KeepWatchView>,
+        sign_in_waits: bool,
     ) -> Self {
-        match state {
-            ConnectionState::Disconnected | ConnectionState::AwaitingConfirmation => {
-                Presence::NotConnected
-            }
-            ConnectionState::Connecting => Presence::Connecting,
-            ConnectionState::Connected(_) if active => reconnecting(states).unwrap_or(Self::Live),
-            ConnectionState::Connected(_) => Presence::Idle,
-            ConnectionState::Failed(_) => Presence::Failed,
+        let connected = matches!(state, ConnectionState::Connected(_));
+        if active && connected {
+            return reconnecting(states).unwrap_or(Self::Watching);
+        }
+        if view.is_some_and(|v| v.session == Some(false)) {
+            return Self::Paused;
+        }
+        match view.map(|view| view.status) {
+            Some(KeepWatching::Watching) if connected => Self::Watching,
+            _ if sign_in_waits => Self::NeedsSignIn,
+            Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming) => Self::NeedsSignIn,
+            Some(KeepWatching::Paused) => Self::Paused,
+            _ if matches!(state, ConnectionState::Failed(_)) => Self::Unavailable,
+            _ => Self::NotWatched,
         }
     }
 
-    /// The marker's colour and shape. Both are set here, so they change in one place.
+    pub fn watching(self) -> bool {
+        matches!(self, Self::Watching | Self::Reconnecting { .. })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Watching | Self::Reconnecting { .. } => "Watching",
+            Self::NeedsSignIn => "Sign-in needed",
+            Self::Paused => "Paused",
+            Self::NotWatched => "Not watched",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+
+    /// A background choice may outlive its connection or be superseded by an active watch.
+    pub fn keep_badge(self, view: &KeepWatchView) -> Option<String> {
+        let matches = match self {
+            Self::Watching | Self::Reconnecting { .. } => {
+                view.status == KeepWatching::Watching && view.session != Some(false)
+            }
+            Self::NeedsSignIn => matches!(
+                view.status,
+                KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
+            ),
+            Self::Paused => true,
+            Self::NotWatched | Self::Unavailable => false,
+        };
+        matches
+            .then(|| super::keep_watching::session_badge(view))
+            .flatten()
+    }
+
     pub fn dot(self, theme: &Theme) -> (Hsla, DotShape) {
         match self {
-            // Solid, not dimmed: faded it fell under 3:1. A dash, not a disc: in grayscale the
-            // grey disc matches the live, connecting and failed ones (UP-32).
-            Presence::NotConnected => (theme.muted_foreground, DotShape::Dash),
-            Presence::Connecting | Presence::Reconnecting { .. } => {
-                (theme.warning, DotShape::Filled)
-            }
-            Presence::Live => (theme.success, DotShape::Filled),
-            Presence::Idle => (theme.success, DotShape::Ring),
-            Presence::Failed => (theme.danger, DotShape::Filled),
+            Self::Watching => (theme.success, DotShape::Filled),
+            Self::Reconnecting { .. } => (theme.warning, DotShape::Filled),
+            Self::NeedsSignIn => (theme.warning, DotShape::Ring),
+            Self::Paused => (theme.muted_foreground, DotShape::Bars),
+            Self::NotWatched => (theme.muted_foreground, DotShape::Dash),
+            Self::Unavailable => (theme.danger, DotShape::Square),
         }
     }
 
@@ -725,6 +919,13 @@ impl<'a> Presence<'a> {
             ),
             DotShape::Filled => super::theme::status_dot(color, true).size_2(),
             DotShape::Ring => super::theme::status_dot(color, false).size_2(),
+            DotShape::Square => div().size_2().bg(color),
+            DotShape::Bars => div()
+                .size_2()
+                .flex()
+                .justify_between()
+                .child(div().w(px(2.)).h_full().bg(color))
+                .child(div().w(px(2.)).h_full().bg(color)),
             DotShape::Dash => div()
                 .size_2()
                 .flex()
@@ -736,19 +937,23 @@ impl<'a> Presence<'a> {
 
     /// Whether the marker pulses: only while reconnecting.
     fn pulses(self) -> bool {
-        matches!(self, Presence::Reconnecting { .. })
+        matches!(self, Coverage::Reconnecting { .. })
     }
 
     /// Its name in the automation state.
     #[cfg(any(test, feature = "automation"))]
-    pub fn name(self) -> &'static str {
+    pub fn name(self, state: &ConnectionState) -> &'static str {
         match self {
-            Presence::NotConnected => "not_connected",
-            Presence::Connecting => "connecting",
-            Presence::Live => "live",
-            Presence::Reconnecting { .. } => "reconnecting",
-            Presence::Idle => "idle",
-            Presence::Failed => "failed",
+            Self::Watching => "live",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::NeedsSignIn => "needs_sign_in",
+            Self::Paused => "paused",
+            Self::Unavailable => "failed",
+            Self::NotWatched => match state {
+                ConnectionState::Connected(_) => "idle",
+                ConnectionState::Connecting => "connecting",
+                _ => "not_connected",
+            },
         }
     }
 }
@@ -765,7 +970,7 @@ fn reconnecting_text(error: &str) -> String {
 /// The cluster is reconnecting when a watched kind reports a connection error and no kind is
 /// synced. A routine relist has no error and a refusal is the server answering, so neither is
 /// connection trouble. Use the first such kind by kind ID so the tooltip is stable.
-fn reconnecting(states: &HashMap<KindId, SyncState>) -> Option<Presence<'_>> {
+fn reconnecting(states: &HashMap<KindId, SyncState>) -> Option<Coverage<'_>> {
     if states.values().any(SyncState::is_current) {
         return None;
     }
@@ -776,45 +981,45 @@ fn reconnecting(states: &HashMap<KindId, SyncState>) -> Option<Presence<'_>> {
             _ => None,
         })
         .min_by_key(|(kind, _)| *kind)?;
-    Some(Presence::Reconnecting { error })
+    Some(Coverage::Reconnecting { error })
 }
 
 /// A cluster row's accessible description, including the full kubeconfig path.
-pub fn cluster_details(
+fn cluster_details(
     model: &ClustersModel,
     cluster: &ClusterSummary,
-    states: &HashMap<KindId, SyncState>,
+    coverage: Coverage<'_>,
+    problems: Option<ProblemBadge>,
 ) -> String {
-    let details = cluster_details_without_source(model, cluster, states);
+    let details = cluster_details_without_source(model, cluster, coverage, problems);
     format!("{details}\nfrom {}", cluster.info.source.display())
 }
 
 fn cluster_details_without_source(
     model: &ClustersModel,
     cluster: &ClusterSummary,
-    states: &HashMap<KindId, SyncState>,
+    coverage: Coverage<'_>,
+    problems: Option<ProblemBadge>,
 ) -> String {
     let name = &cluster.info.name;
-    let active = model.active.as_ref() == Some(name);
-    let state = match (Presence::of(&cluster.state, active, states), &cluster.state) {
-        (Presence::Reconnecting { error }, _) => reconnecting_text(error),
-        (Presence::Idle, ConnectionState::Connected(v)) => format!(
-            "Connected, Kubernetes {}. Idle: not watched while another cluster is active",
-            v.git_version
-        ),
-        // A refresh of its sign-in waiting for the sign-in slot.
-        (_, ConnectionState::Connected(v)) if let Some(wait) = model.sign_in_waits_for(name) => {
-            format!("Connected, Kubernetes {}. Sign-in {wait}", v.git_version)
-        }
+    let state = match (coverage, &cluster.state) {
+        (Coverage::Reconnecting { error }, _) => reconnecting_text(error),
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
-        // Connecting, or a Sign in click from its home card on a cluster never selected (its
-        // own slot idle or failed): what the sign-in waits for comes first.
-        (_, _) if let Some(wait) = model.sign_in_waits_for(name) => {
-            super::connection_progress::sign_in_wait_text(&wait)
-        }
         (_, ConnectionState::Failed(message)) => format!("Connection failed: {message}"),
         (_, other) => state_label(other).to_owned(),
     };
+    let wait = model
+        .sign_in_waits_for(name)
+        .map_or_else(String::new, |wait| {
+            format!("\n{}", super::connection_progress::sign_in_wait_text(&wait))
+        });
+    let problems = problems.map_or_else(String::new, |badge| format!("\n{}", badge.label()));
+    let pin = if model.is_pinned(name) {
+        "\nPinned"
+    } else {
+        ""
+    };
+    let state = format!("{state}\n{}{wait}{problems}{pin}", coverage.label());
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
@@ -870,7 +1075,13 @@ fn following_tooltip(
                 .and_then(|(model, nav)| {
                     let model = model.read(cx);
                     let row = model.clusters.iter().find(|c| c.info.name == cluster)?;
-                    let details = cluster_details_without_source(model, row, nav.read(cx).states());
+                    let coverage = model.coverage(row, nav.read(cx).states());
+                    let details = cluster_details_without_source(
+                        model,
+                        row,
+                        coverage,
+                        model.sidebar_problems(row, coverage),
+                    );
                     let source = &row.info.source;
                     Some((
                         format!("{details}\nfrom {}", source.display()),
@@ -924,7 +1135,7 @@ pub fn state_label(state: &ConnectionState) -> &'static str {
 mod tests {
     // Not `super::*`: that brings in `gpui_kit::test`, which shadows the std `#[test]`.
     use super::{
-        Discovered, Presence, forget_stale, reconnecting, reconnecting_text, replace_clusters,
+        Coverage, Discovered, forget_stale, reconnecting, reconnecting_text, replace_clusters,
         startup_cluster, state_name,
     };
     use flint_core::kubeconfig::ContextInfo;
@@ -1031,15 +1242,15 @@ mod tests {
     #[test]
     fn only_reconnecting_pulses() {
         let theme = gpui_kit::component::Theme::default();
-        let reconnecting = Presence::Reconnecting { error: "dropped" };
+        let reconnecting = Coverage::Reconnecting { error: "dropped" };
         assert!(reconnecting.pulses());
-        assert_eq!(reconnecting.dot(&theme), Presence::Connecting.dot(&theme));
+        assert_eq!(reconnecting.dot(&theme).0, theme.warning);
         for quiet in [
-            Presence::NotConnected,
-            Presence::Connecting,
-            Presence::Live,
-            Presence::Idle,
-            Presence::Failed,
+            Coverage::NotWatched,
+            Coverage::NeedsSignIn,
+            Coverage::Watching,
+            Coverage::Paused,
+            Coverage::Unavailable,
         ] {
             assert!(!quiet.pulses(), "{quiet:?}");
         }
@@ -1067,25 +1278,25 @@ mod tests {
     #[test]
     fn not_connected_has_its_own_shape() {
         let theme = gpui_kit::component::Theme::default();
-        let shape = |p: Presence| p.dot(&theme).1;
-        let not_connected = shape(Presence::NotConnected);
-        assert_ne!(not_connected, shape(Presence::Live));
-        assert_ne!(not_connected, shape(Presence::Connecting));
-        assert_ne!(not_connected, shape(Presence::Failed));
-        assert_ne!(not_connected, shape(Presence::Idle));
-        assert_ne!(shape(Presence::Live), shape(Presence::Idle));
+        let shape = |p: Coverage| p.dot(&theme).1;
+        let not_connected = shape(Coverage::NotWatched);
+        assert_ne!(not_connected, shape(Coverage::Watching));
+        assert_ne!(not_connected, shape(Coverage::NeedsSignIn));
+        assert_ne!(not_connected, shape(Coverage::Unavailable));
+        assert_ne!(not_connected, shape(Coverage::Paused));
+        assert_ne!(shape(Coverage::Watching), shape(Coverage::Paused));
     }
 
     // covers UP-24: a cluster switched away from stops its watches, so its dot must not say live.
     #[test]
-    fn only_the_active_connected_cluster_is_live() {
+    fn without_a_background_watch_only_the_active_connected_cluster_is_live() {
         let connected = ConnectionState::Connected(ServerVersion {
             git_version: "v1.31.0".into(),
             platform: "linux/arm64".into(),
         });
         assert_eq!(
-            Presence::of(&connected, true, &HashMap::new()),
-            Presence::Live
+            Coverage::of(&connected, true, &HashMap::new(), None, false),
+            Coverage::Watching
         );
         let states = HashMap::from([(
             KindId::pods(),
@@ -1094,21 +1305,26 @@ mod tests {
             },
         )]);
         assert_eq!(
-            Presence::of(&connected, true, &states),
-            Presence::Reconnecting { error: "timed out" }
+            Coverage::of(&connected, true, &states, None, false),
+            Coverage::Reconnecting { error: "timed out" }
         );
-        assert_eq!(Presence::of(&connected, false, &states), Presence::Idle);
+        assert_eq!(
+            Coverage::of(&connected, false, &states, None, false),
+            Coverage::NotWatched
+        );
         let failed = ConnectionState::Failed(flint_core::SafeErrorText::reduced("refused"));
-        assert_eq!(Presence::of(&failed, true, &states), Presence::Failed);
         assert_eq!(
-            Presence::of(&ConnectionState::Connecting, true, &states),
-            Presence::Connecting
+            Coverage::of(&failed, true, &states, None, false),
+            Coverage::Unavailable
         );
         assert_eq!(
-            Presence::of(&ConnectionState::Disconnected, true, &states),
-            Presence::NotConnected
+            Coverage::of(&ConnectionState::Connecting, true, &states, None, false),
+            Coverage::NotWatched
         );
-        assert_eq!(Presence::Idle.name(), "idle");
+        assert_eq!(
+            Coverage::of(&ConnectionState::Disconnected, true, &states, None, false),
+            Coverage::NotWatched
+        );
     }
 
     #[test]
@@ -1136,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             reconnecting(&states),
-            Some(Presence::Reconnecting { error: "timed out" })
+            Some(Coverage::Reconnecting { error: "timed out" })
         );
         states.insert(KindId::new("", "nodes"), SyncState::Synced);
         assert_eq!(reconnecting(&states), None);
@@ -1191,7 +1407,7 @@ mod tests {
         ]);
         assert_eq!(
             reconnecting(&states),
-            Some(Presence::Reconnecting {
+            Some(Coverage::Reconnecting {
                 error: "connection dropped"
             })
         );
