@@ -166,6 +166,9 @@ impl ClusterManager {
         self.stop_slot(&id);
         self.cut_off_member_views(&id);
         if stays_watched {
+            // A choice for the session on over the saved one ends; the saved one, on the same
+            // route, goes on.
+            self.forget_session_keep_watching(&id);
             // The front end judged otherwise when it sent this and ended the grant already: the
             // consent is dropped as a toggled-off one is, and the cluster asks for it again.
             if self.keep.consent_ended(&id) {

@@ -78,7 +78,8 @@ fn view(saved: bool, session: Option<bool>) -> KeepWatchView {
     }
 }
 
-// Only the saved choice, with no choice for the session over it, outlasts a disconnect.
+// Only the saved choice outlasts a disconnect: on for the session alone does not, and off for
+// the session keeps it off.
 #[test]
 fn only_the_saved_choice_stays_watched() {
     assert!(stays_watched(Some(&view(true, None))));
@@ -87,8 +88,8 @@ fn only_the_saved_choice_stays_watched() {
         "for the session alone"
     );
     assert!(
-        !stays_watched(Some(&view(true, Some(true)))),
-        "the session's choice ends"
+        stays_watched(Some(&view(true, Some(true)))),
+        "the session's choice ends, the saved one goes on"
     );
     assert!(!stays_watched(Some(&view(true, Some(false)))));
     assert!(!stays_watched(Some(&view(false, None))));

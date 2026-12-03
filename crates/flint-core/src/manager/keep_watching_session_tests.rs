@@ -315,6 +315,44 @@ async fn a_disconnect_keeps_the_saved_choice_and_its_consent() {
     assert_eq!(view.refusal, None, "nothing refuses it for the disconnect");
 }
 
+// On for the session over a saved on, on its route: a disconnect ends the session's choice, and
+// the saved choice goes on with its consent and saved background sign-in.
+#[tokio::test]
+async fn a_disconnect_ends_on_for_the_session_and_keeps_the_saved_choice() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    sync(&mut manager);
+    manager.sync_saved_sign_ins().await;
+    session_on(&mut manager, "dev");
+    assert!(manager.kept_grants().kept_by_saved_choice("dev"));
+    let sign_in = on_disk(config.path())
+        .watched_cluster("dev")
+        .unwrap()
+        .sign_in
+        .clone();
+    assert!(sign_in.is_some());
+
+    manager.disconnect_cluster("dev".to_owned()).await;
+    sync(&mut manager);
+    manager.sync_saved_sign_ins().await;
+
+    let view = &manager.keep_watching_views()["dev"];
+    assert_eq!(view.session, None, "the session's choice ends");
+    assert!(view.saved);
+    let consent = manager.keep.consents.get("dev").expect("its consent stays");
+    assert!(!consent.is_void());
+    let entry = on_disk(config.path())
+        .watched_cluster("dev")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        entry.sign_in, sign_in,
+        "its background sign-in is still saved"
+    );
+}
+
 // Off for the session over a saved on stays off after a disconnect, and the saved choice stays.
 #[tokio::test]
 async fn a_disconnect_keeps_off_for_the_session_and_the_saved_choice() {

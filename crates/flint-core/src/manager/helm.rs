@@ -72,6 +72,7 @@ impl ClusterManager {
             check: self.launch_check(id, Arc::clone(&consent)),
             consent,
             grants: self.kept_grants(),
+            held_ends: self.kept_grants().held_ends(id),
         });
         HelmTarget::new(
             &self.kubeconfig.merged,

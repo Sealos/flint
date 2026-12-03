@@ -2901,6 +2901,20 @@ mod tests {
         assert!(!disconnect(true), "kept by its saved choice");
         assert!(disconnect(false), "not kept");
 
+        // A Helm run counted before a disconnect that leaves the cluster watched holds an access
+        // that is ended at once: its plugin never starts.
+        let saved = std::iter::once("dev".to_owned()).collect();
+        core.kept
+            .set_session_choices(Default::default(), Default::default(), saved);
+        let counted = core.kept.held_ends("dev");
+        core.send(Command::DisconnectCluster("dev".into()));
+        let late = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _late = core.kept.hold_access_from("dev", &late, counted);
+        assert!(!late.grant(CredentialSource::Plugin).allowed());
+        let fresh = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
+        let _fresh = core.kept.hold_access("dev", &fresh);
+        assert!(fresh.grant(CredentialSource::Plugin).allowed());
+
         core.send(Command::SetSessionKeepWatching {
             cluster: "dev".into(),
             choice: SessionKeepWatching::Off { route: None },

@@ -130,6 +130,9 @@ struct LiveGrants {
     /// own, while their [`HeldAccess`] lives.
     held: HashMap<u64, (ClusterId, CredentialAccess)>,
     next_held: u64,
+    /// How many times each cluster's held accesses were ended, by a revoke or a disconnect: an
+    /// access made for a run counted before then is refused when it is held.
+    held_ends: HashMap<ClusterId, u64>,
     /// Clusters whose background sign-in ended at its deadline still waiting for its turn, as
     /// the manager handled it, for tests that tell that end from a run that started.
     #[cfg(any(test, feature = "test-support"))]
@@ -175,6 +178,7 @@ impl KeptGrants {
     pub(crate) fn revoke(&self, id: &str) {
         let mut live = self.live();
         *live.revocations.entry(id.to_owned()).or_default() += 1;
+        *live.held_ends.entry(id.to_owned()).or_default() += 1;
         if let Some(consent) = live.consents.get(id) {
             consent.void();
         }
@@ -195,11 +199,30 @@ impl KeptGrants {
         self.0.runs.clone()
     }
 
+    /// How many times `id`'s held accesses were ended so far ([`Self::hold_access_from`]).
+    pub(crate) fn held_ends(&self, id: &str) -> u64 {
+        self.live().held_ends.get(id).copied().unwrap_or_default()
+    }
+
     /// Holds `access`, made under `id`'s consent, until the result is dropped: ending that
     /// consent or quitting revokes it, and kills its plugin.
+    #[cfg(test)]
     pub(crate) fn hold_access(&self, id: &str, access: &CredentialAccess) -> HeldAccess {
+        let ends = self.held_ends(id);
+        self.hold_access_from(id, access, ends)
+    }
+
+    /// [`Self::hold_access`] for a run counted when `id`'s held accesses had been ended `ends`
+    /// times: one ended since, by a disconnect that leaves the cluster watched too, is revoked
+    /// at once, so its plugin never starts.
+    pub(crate) fn hold_access_from(
+        &self,
+        id: &str,
+        access: &CredentialAccess,
+        ends: u64,
+    ) -> HeldAccess {
         let mut live = self.live();
-        if live.quitting {
+        if live.quitting || live.held_ends.get(id).copied().unwrap_or_default() != ends {
             access.revoke();
         }
         let key = live.next_held;
@@ -264,7 +287,8 @@ impl KeptGrants {
     /// runs such as a Helm sign-in, now: what a disconnect ends of a cluster that stays watched.
     /// Its consent and its kept feed's access stay.
     pub(crate) fn end_foreground(&self, id: &str) {
-        let live = self.live();
+        let mut live = self.live();
+        *live.held_ends.entry(id.to_owned()).or_default() += 1;
         if let Some(access) = live.members.get(id) {
             access.revoke();
         }
@@ -2053,9 +2077,20 @@ impl ClusterManager {
     }
 
     /// Whether `id` is kept watching by its saved choice, with no choice for the session over
-    /// it: a disconnect leaves its watch running.
+    /// it or one on for the saved entry's route: a disconnect leaves its watch running, and
+    /// ends only that choice for the session.
     pub(super) fn kept_by_saved_choice(&self, id: &str) -> bool {
-        !self.keep.session.contains_key(id) && self.kept_route(id).is_some()
+        if self.keep.turned_off.contains(id) {
+            return false;
+        }
+        let Some(saved) = self.settings.watched_cluster(id) else {
+            return false;
+        };
+        match self.keep.session.get(id) {
+            None => true,
+            Some(SessionChoice::On(route)) => *route == saved.server,
+            Some(SessionChoice::Off(_)) => false,
+        }
     }
 
     /// Forgets `id`'s choice for the session to keep it watching, as a disconnect does. A choice

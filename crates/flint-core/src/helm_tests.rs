@@ -523,6 +523,7 @@ fn launch_under(
         consent,
         check,
         grants: grants.clone(),
+        held_ends: grants.held_ends("dev"),
     }
 }
 

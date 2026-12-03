@@ -16,10 +16,10 @@ use super::Workspace;
 const SHELL_ENDED: &str = "Disconnected from this cluster. Select it to connect again.";
 
 /// Whether a disconnect leaves the cluster `view` describes watched in the background: its saved
-/// Keep Watching is on and no choice for the session is over it. A choice for the session ends
-/// with the disconnect.
+/// Keep Watching is on and the session does not keep it off. A choice for the session to keep
+/// it on ends with the disconnect, and the saved one goes on.
 pub(super) fn stays_watched(view: Option<&KeepWatchView>) -> bool {
-    view.is_some_and(|view| view.saved && view.session.is_none())
+    view.is_some_and(|view| view.saved && view.session != Some(false))
 }
 
 /// What a disconnect leaves of `name`: watched in the background (`watched`), or nothing.
