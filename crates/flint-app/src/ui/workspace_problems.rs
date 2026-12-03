@@ -10,7 +10,9 @@ use flint_core::ClusterId;
 use flint_core::telemetry::TelemetrySnapshot;
 use gpui_kit::*;
 
+use super::super::alert_center::{AlertObject, AlertOverview, Alerts, Followed, Following};
 use super::super::list::problems::{ClusterProblems, nav_badges};
+use super::super::registry::OpenObject;
 use super::Workspace;
 
 type Feeds = Vec<(ClusterId, Option<Arc<TelemetrySnapshot>>)>;
@@ -160,6 +162,7 @@ impl Workspace {
     /// Reads what changed, off the UI thread, and shows the newest values. Called on the
     /// workspace's one-second tick; with nothing new it compares pointers and stops.
     pub(super) fn refresh_problems(&mut self, cx: &mut Context<Self>) {
+        self.follow_alert_object(cx);
         let identities = self.problem_identities(cx);
         self.problem_feed.follow(identities.clone());
         self.show_problems(cx);
@@ -233,6 +236,139 @@ impl Workspace {
                 .update(cx, |list, cx| list.set_problems(values, cx));
         } else if let Some(list) = &self.list {
             list.update(cx, |list, cx| list.set_problems(values, cx));
+        }
+    }
+
+    /// Opens the object an alert is about, on its cluster, as a click on its problem row does:
+    /// the list of its kind with the object selected and its detail shown, where Logs and Shell
+    /// are one click away. It waits for the cluster's discovery, and an object that is gone is
+    /// told by [`Self::follow_alert_object`]. Nothing here connects or signs in: the cluster
+    /// was activated by the alert, which refuses one that needs either.
+    pub(super) fn open_alert_object(
+        &mut self,
+        wanted: &AlertOverview,
+        object: AlertObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A prompt may have been open meanwhile: the cluster must still be the one that raised it.
+        if self.cluster.as_deref() != Some(wanted.context.as_str())
+            || self.generation != Some(wanted.generation)
+        {
+            return;
+        }
+        let Some(center) = cx.try_global::<Alerts>().map(|alerts| alerts.0.clone()) else {
+            return;
+        };
+        let target = self
+            .cluster_summary(&wanted.context, cx)
+            .and_then(|summary| {
+                let server = summary.info.server.clone()?;
+                Some((summary.read_pin(), summary.slot_binding(), server))
+            });
+        let Some((pin, slot, server)) = target else {
+            // No server to pin the object to: the overview lists the problem as well.
+            self.navigated(cx);
+            self.leave_home();
+            self.open_dashboard(window, cx);
+            return;
+        };
+        let (again, object_again) = (wanted.clone(), object.clone());
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            ws.open_alert_object(&again, object_again.clone(), window, cx);
+        }) {
+            return;
+        }
+        let (again, object_again) = (wanted.clone(), object.clone());
+        if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+            ws.open_alert_object(&again, object_again.clone(), window, cx);
+        }) {
+            return;
+        }
+        let open = OpenObject {
+            kind: object.kind.clone(),
+            namespace: object.namespace.clone(),
+            name: object.name.clone(),
+            cluster: Some(wanted.context.clone()),
+            server: Some(server),
+        };
+        self.begin_problem(open, slot, pin, window, cx);
+        center.update(cx, |center, _| center.follow(wanted, object));
+    }
+
+    /// What became of the object an alert opened. Called each second.
+    fn follow_alert_object(&mut self, cx: &mut Context<Self>) {
+        let Some(center) = cx.try_global::<Alerts>().map(|alerts| alerts.0.clone()) else {
+            return;
+        };
+        let Some(following) = center.read(cx).following().cloned() else {
+            return;
+        };
+        let seen = self.alert_object_seen(&following, cx);
+        let gave_up = center.update(cx, |center, cx| center.followed(seen, cx));
+        if gave_up {
+            // Nothing may open the object later on its own.
+            self.home.opening_problem = None;
+        }
+    }
+
+    fn alert_object_seen(&self, following: &Following, cx: &App) -> Followed {
+        let model = self.model.read(cx);
+        if self.cluster.as_deref() != Some(following.context.as_str())
+            || self.home_shown(cx)
+            || self.generation != Some(following.generation)
+            || following
+                .opened_at
+                .is_some_and(|epoch| epoch != model.navigation_epoch)
+        {
+            return Followed::Over;
+        }
+        let Some(entry) = self.nav_entry(&following.object.kind, cx) else {
+            // The discovery is not in yet, or does not serve the kind: a click that could not
+            // open it said so.
+            return if self.home.opening_problem.is_some() {
+                Followed::Waiting(None)
+            } else {
+                Followed::Over
+            };
+        };
+        let namespace = following
+            .object
+            .namespace
+            .clone()
+            .filter(|_| entry.namespaced);
+        let name = &following.object.name;
+        let shown = self.detail.as_ref().is_some_and(|detail| {
+            let object = detail.read(cx).object();
+            object.kind == entry.id
+                && object.namespace == namespace
+                && &object.name == name
+                && !detail.read(cx).is_gone()
+        });
+        if shown {
+            return Followed::Over;
+        }
+        let Some(list) = self.list.as_ref().map(|list| list.read(cx)) else {
+            return if self.home.opening_problem.is_some() {
+                Followed::Waiting(None)
+            } else {
+                Followed::Over
+            };
+        };
+        if *list.kind() != entry.id {
+            return Followed::Waiting(None);
+        }
+        let asked = (namespace, name.clone());
+        if list.pending_object() == Some(&asked) {
+            return Followed::Waiting(Some(model.navigation_epoch));
+        }
+        let expected = match &asked.0 {
+            Some(ns) => format!("{name} no longer exists in {ns}."),
+            None => format!("{name} no longer exists."),
+        };
+        match list.missing_text() {
+            Some(text) if text == expected => Followed::Gone(text),
+            _ => Followed::Waiting(Some(model.navigation_epoch)),
         }
     }
 }

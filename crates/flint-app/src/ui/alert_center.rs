@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flint_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, ClusterLimitReached, ClusterSnapshot,
+    AlertConfig, AlertEngine, AlertEvent, AlertSubject, ClusterLimitReached, ClusterSnapshot,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
@@ -736,6 +736,8 @@ pub struct AlertCenter {
     muted: Arc<Mutex<MutedClusters>>,
     /// An overview to show once the workspace is on this cluster.
     overview: Option<AlertOverview>,
+    /// The object an opened alert is about, until it shows or proves gone.
+    following: Option<Following>,
     /// Activations asked for by a click and not answered yet: the cluster and the navigation
     /// epoch of the click.
     activating: Vec<(String, u64)>,
@@ -753,16 +755,135 @@ pub struct AlertCenter {
     _observe: Subscription,
 }
 
-/// The overview an opened alert asks for.
+/// The object an alert is about, as the workspace opens it once it knows the cluster's server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertObject {
+    /// As `OpenObject` takes a kind: `pods`, or `Kind.group` for a controller.
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+/// Where an opened alert goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlertGoal {
+    /// The cluster's overview, which lists its problems.
+    Overview,
+    /// Home, which lists the problems of every cluster.
+    Fleet,
+    /// The object the alert is about, with its detail shown.
+    Object(AlertObject),
+}
+
+impl AlertGoal {
+    /// What opening an alert about `event` shows. An alert about one object shows the object;
+    /// one about many shows the list of problems.
+    pub fn of(event: &AlertEvent) -> Self {
+        match event {
+            AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => {
+                Self::Object(object_of(&alert.key.subject))
+            }
+            AlertEvent::FleetSummary(_) => Self::Fleet,
+            AlertEvent::Summary(_)
+            | AlertEvent::ClusterUnavailable { .. }
+            | AlertEvent::ClusterAvailable { .. } => Self::Overview,
+        }
+    }
+}
+
+/// The object an alert group is keyed by: the workload for a workload's pods, else the object.
+fn object_of(subject: &AlertSubject) -> AlertObject {
+    let (kind, namespace, name) = match subject {
+        AlertSubject::Workload { namespace, owner } => {
+            // The core group is `v1`, as an event names its kind.
+            let group = if owner.group.is_empty() {
+                "v1"
+            } else {
+                &owner.group
+            };
+            (
+                format!("{}.{group}", owner.kind),
+                namespace.as_str(),
+                owner.name.as_str(),
+            )
+        }
+        AlertSubject::Pod { namespace, name } => {
+            ("pods".to_owned(), namespace.as_str(), name.as_str())
+        }
+        AlertSubject::Job { namespace, name } => {
+            ("jobs".to_owned(), namespace.as_str(), name.as_str())
+        }
+        AlertSubject::Node { name } => ("nodes".to_owned(), "", name.as_str()),
+        AlertSubject::Scaler {
+            scaler,
+            namespace,
+            name,
+        } => (scaler_kind(*scaler), namespace.as_str(), name.as_str()),
+        AlertSubject::ExternalSecrets {
+            kind,
+            namespace,
+            name,
+        } => (
+            kind.qualified_plural().to_owned(),
+            namespace.as_deref().unwrap_or_default(),
+            name.as_str(),
+        ),
+    };
+    AlertObject {
+        kind,
+        namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
+        name: name.to_owned(),
+    }
+}
+
+/// An autoscaler's kind as `OpenView` takes it. Karpenter's are named with their group: another
+/// add-on, such as Crossplane's GKE provider, serves a `nodepools` too.
+fn scaler_kind(scaler: flint_core::problems::Scaler) -> String {
+    use flint_core::problems::Scaler;
+    match scaler {
+        Scaler::NodePool => "nodepools.karpenter.sh".to_owned(),
+        Scaler::NodeClaim => "nodeclaims.karpenter.sh".to_owned(),
+        other => other.resource().to_owned(),
+    }
+}
+
+/// What an opened alert asks the workspace to show, once it is on `context`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertOverview {
     pub context: String,
     pub generation: u64,
+    pub goal: AlertGoal,
+}
+
+/// An alert's object being opened, until the detail shows it or it proves gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Following {
+    pub context: String,
+    pub generation: u64,
+    pub object: AlertObject,
+    /// Checks made so far, one a second: a wait that never ends is given up.
+    pub checks: u32,
+    /// The navigation count once the object's list was open. A later one is the person's own.
+    pub opened_at: Option<u64>,
+}
+
+/// How long the object of an alert is waited for.
+const FOLLOW_CHECKS: u32 = 45;
+
+/// What the workspace saw of the object an alert opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Followed {
+    /// Still being opened. Holds the navigation count once its list is open.
+    Waiting(Option<u64>),
+    /// Its detail is on screen, or the person went elsewhere.
+    Over,
+    /// The cluster listed in full and the object is not there.
+    Gone(String),
 }
 
 /// What follows a successful activation.
 enum AfterActivation {
-    ShowOverview,
+    Show(AlertGoal),
     /// The prompt is built only then, from the settings as saved by that time.
     CopyPrompt(Box<RecentAlert>),
 }
@@ -819,6 +940,7 @@ impl AlertCenter {
             global: false,
             muted: Arc::default(),
             overview: None,
+            following: None,
             activating: Vec::new(),
             delivery: None,
             session: Arc::new(AtomicU64::new(0)),
@@ -1060,11 +1182,79 @@ impl AlertCenter {
         });
     }
 
-    /// Opens the overview of the cluster that raised the alert, by its exact context.
+    /// Opens what the alert is about: the object, or the list of problems for an alert about
+    /// many. The cluster is the one that raised it, by its exact context. A summary of several
+    /// clusters opens Home and selects none, so it connects nothing.
     pub fn open(&mut self, tag: &str, cx: &mut Context<Self>) {
-        if let Some((recent, context)) = self.checked_cluster(tag, cx) {
-            self.activate(&recent.origin, context, AfterActivation::ShowOverview, cx);
+        let goal = self
+            .tracker
+            .find(tag)
+            .map(|recent| AlertGoal::of(&recent.event));
+        if goal == Some(AlertGoal::Fleet) {
+            self.following = None;
+            self.overview = Some(AlertOverview {
+                context: String::new(),
+                generation: 0,
+                goal: AlertGoal::Fleet,
+            });
+            cx.notify();
+            return;
         }
+        if let Some((recent, context)) = self.checked_cluster(tag, cx) {
+            let goal = AlertGoal::of(&recent.event);
+            self.activate(&recent.origin, context, AfterActivation::Show(goal), cx);
+        }
+    }
+
+    /// The object being opened for an alert, if any.
+    pub fn following(&self) -> Option<&Following> {
+        self.following.as_ref()
+    }
+
+    /// Starts following `object`, which the workspace has asked to open.
+    pub(in crate::ui) fn follow(&mut self, wanted: &AlertOverview, object: AlertObject) {
+        self.following = Some(Following {
+            context: wanted.context.clone(),
+            generation: wanted.generation,
+            object,
+            checks: 0,
+            opened_at: None,
+        });
+    }
+
+    /// What the workspace saw of the followed object. A gone one is said, and the cluster's
+    /// overview shown in its place.
+    /// Returns whether it gave up waiting: the workspace then drops the open it still holds.
+    pub(in crate::ui) fn followed(&mut self, seen: Followed, cx: &mut Context<Self>) -> bool {
+        let Some(following) = self.following.as_mut() else {
+            return false;
+        };
+        following.checks += 1;
+        match seen {
+            Followed::Waiting(opened_at) if following.checks < FOLLOW_CHECKS => {
+                following.opened_at = following.opened_at.or(opened_at);
+            }
+            Followed::Waiting(_) => {
+                self.following = None;
+                self.refuse(
+                    "The alert's object did not open in time, so it was not opened.".to_owned(),
+                    cx,
+                );
+                return true;
+            }
+            Followed::Over => self.following = None,
+            Followed::Gone(text) => {
+                let following = self.following.take().expect("checked above");
+                self.refuse(format!("{text} Showing the cluster's overview."), cx);
+                self.overview = Some(AlertOverview {
+                    context: following.context,
+                    generation: following.generation,
+                    goal: AlertGoal::Overview,
+                });
+                cx.notify();
+            }
+        }
+        false
     }
 
     /// The overview waiting for the workspace, if any.
@@ -1088,9 +1278,15 @@ impl AlertCenter {
 
     #[cfg(test)]
     pub(in crate::ui) fn want_overview(&mut self, context: &str, generation: u64) {
+        self.want(context, generation, AlertGoal::Overview);
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn want(&mut self, context: &str, generation: u64, goal: AlertGoal) {
         self.overview = Some(AlertOverview {
             context: context.to_owned(),
             generation,
+            goal,
         });
     }
 
@@ -1103,6 +1299,7 @@ impl AlertCenter {
         cx: &mut Context<Self>,
     ) {
         self.overview = None;
+        self.following = None;
         let prompt = matches!(after, AfterActivation::CopyPrompt(_));
         let label = self.model.read(cx).names().exact(&context);
         // A person's navigation after this click makes it stale: its answer moves nothing.
@@ -1113,9 +1310,14 @@ impl AlertCenter {
             generation: c.generation,
             at: epoch,
         });
+        let goal = match &after {
+            AfterActivation::Show(goal) => goal.clone(),
+            AfterActivation::CopyPrompt(_) => AlertGoal::Overview,
+        };
         let overview = AlertOverview {
             context: context.clone(),
             generation: origin.generation,
+            goal,
         };
         let answer = self.model.update(cx, |model, _| {
             model.activate_pinned(&context, origin.pin.clone(), origin.generation)
@@ -1132,7 +1334,7 @@ impl AlertCenter {
                 Ok(()) => {
                     this.settle_activation(&context, epoch);
                     match after {
-                        AfterActivation::ShowOverview => {
+                        AfterActivation::Show(_) => {
                             this.overview = Some(overview);
                             cx.notify();
                         }
