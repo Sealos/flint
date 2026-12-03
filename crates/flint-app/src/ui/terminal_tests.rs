@@ -971,6 +971,8 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
     })
     .await;
     commit(cx, &shell, "rm -rf /data\n");
+    // The session answers the bracketed-paste check once pumped.
+    assert_eq!(shell.sent(cx), b"");
     cx.wait_for(shell.window, WAIT, |window, cx| {
         window.has_active_dialog(cx)
     })
