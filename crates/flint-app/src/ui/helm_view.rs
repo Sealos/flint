@@ -14,6 +14,7 @@ use flint_core::helm::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -191,6 +192,11 @@ pub fn keep_selection(releases: &[HelmRelease], previous: Option<(&str, &str)>) 
     Some(kept.unwrap_or(0))
 }
 
+/// The list's width bounds, and the most the namespace column takes of a row.
+const LIST_MIN_WIDTH: f32 = 180.;
+const LIST_MAX_WIDTH: f32 = 360.;
+const NAMESPACE_MAX_WIDTH: f32 = 110.;
+
 /// One row, in one line, for accessibility and tests.
 pub fn release_label(r: &HelmRelease) -> String {
     format!(
@@ -348,11 +354,12 @@ impl HelmView {
     fn status_text(&self) -> String {
         let at = self.read_at.map(read_clock);
         match (&self.read_error, at) {
-            (Some(error), Some(at)) => {
-                format!("Could not read: {error}. Showing the list from {at}.")
-            }
-            (Some(error), None) => format!("Could not read: {error}."),
-            (None, _) if self.refreshing => "Reading…".to_owned(),
+            (_, Some(at)) if self.refreshing => format!("Reading… (last list from {at})"),
+            (_, None) if self.refreshing => "Reading…".to_owned(),
+            // The time comes first so a narrow dock that cuts the line keeps it. Errors end
+            // in a period already.
+            (Some(error), Some(at)) => format!("List from {at}. Could not read: {error}"),
+            (Some(error), None) => format!("Could not read: {error}"),
             (None, Some(at)) => format!("Read at {at}"),
             (None, None) => "Not read yet".to_owned(),
         }
@@ -380,6 +387,15 @@ impl HelmView {
             lines,
             truncated,
         }
+    }
+
+    /// Whether this view's pin can no longer read, so only a new view can.
+    fn needs_reopen(&self) -> bool {
+        matches!(self.pin, Some(Err(_)))
+            || matches!(
+                self.read_error,
+                Some(HelmError::Changed | HelmError::CredentialFileChanged)
+            )
     }
 
     fn selected_release(&self) -> Option<&HelmRelease> {
@@ -630,6 +646,8 @@ impl HelmView {
                         .child(
                             div()
                                 .flex_none()
+                                .max_w(px(NAMESPACE_MAX_WIDTH))
+                                .truncate()
                                 .text_color(theme.muted_foreground)
                                 .child(release.namespace.clone()),
                         )
@@ -726,6 +744,9 @@ impl DockItem for HelmView {
     fn tab_status(&self) -> TabStatus {
         match self.releases {
             Load::Loading => TabStatus::Starting,
+            // The pin no longer fits: opening Helm releases again must make a new view with a
+            // new pin, not land on this one. Its rows stay readable.
+            Load::Ready(_) if self.needs_reopen() => TabStatus::Failed,
             Load::Ready(_) if self.read_error.is_some() => TabStatus::Retrying,
             Load::Ready(_) => TabStatus::Live,
             // Nothing will come and nothing failed: a neutral tab, not a red one.
@@ -785,7 +806,10 @@ impl Render for HelmView {
                 .size_full()
                 .child(
                     div()
-                        .w(px(360.))
+                        // Half the dock, so a narrow one keeps room for the details.
+                        .w(relative(0.5))
+                        .min_w(px(LIST_MIN_WIDTH))
+                        .max_w(px(LIST_MAX_WIDTH))
                         .flex_none()
                         .h_full()
                         .border_r_1()
@@ -873,7 +897,7 @@ impl Render for HelmView {
                     .child(
                         div()
                             .id("helm-count")
-                            .flex_1()
+                            .flex_none()
                             .text_color(theme.muted_foreground)
                             .aria_label(summary.clone())
                             .child(summary)
@@ -882,15 +906,22 @@ impl Render for HelmView {
                     .child(
                         div()
                             .id("helm-read-status")
-                            .flex_none()
-                            .max_w(px(480.))
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
+                            .text_right()
                             .text_color(if self.read_error.is_some() {
                                 theme.danger
                             } else {
                                 theme.muted_foreground
                             })
                             .aria_label(read_status.clone())
+                            .when(!read_status.is_empty(), |el| {
+                                let full = read_status.clone();
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(full.clone()).build(window, cx)
+                                })
+                            })
                             .child(read_status)
                             .test_support(),
                     )
@@ -988,9 +1019,8 @@ mod tests {
         view.update(cx, |view, cx| {
             view.list_loaded(Err(HelmError::NotStarted), cx)
         });
-        let (state, status, rows) = view.read_with(cx, |view, _| {
-            (view.status_state(), view.tab_status(), view.row_labels())
-        });
+        let (state, status) =
+            view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
         assert!(
             matches!(state.0, TabStatusState::Failed { .. }),
             "{state:?}"
@@ -999,8 +1029,33 @@ mod tests {
             state.1.contains(&HelmError::NotStarted.to_string()),
             "{state:?}"
         );
-        assert!(state.1.contains("Showing the list from"), "{state:?}");
+        let at = view.read_with(cx, |view, _| super::read_clock(view.read_at.unwrap()));
+        assert_eq!(
+            state.1,
+            format!("List from {at}. Could not read: {}", HelmError::NotStarted),
+        );
+        assert!(!state.1.contains(".."), "{state:?}");
         assert_eq!(status, TabStatus::Retrying);
+        assert!(crate::ui::dock_model::reopens(status, false));
+
+        // Reading again says so, with the old list's time, not the old error.
+        view.update(cx, |view, _| view.refreshing = true);
+        let text = view.read_with(cx, |view, _| view.status_text());
+        assert_eq!(text, format!("Reading… (last list from {at})"));
+        view.update(cx, |view, _| view.refreshing = false);
+
+        // A pin that no longer fits keeps the rows but is never reused for a reopen.
+        view.update(cx, |view, cx| view.list_loaded(Err(HelmError::Changed), cx));
+        let (status, rows) = view.read_with(cx, |view, _| (view.tab_status(), view.row_labels()));
+        assert_eq!(status, TabStatus::Failed);
+        assert!(!crate::ui::dock_model::reopens(status, false));
+        assert!(rows[0].contains("deployed"), "{rows:?}");
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotStarted), cx)
+        });
+        let status = view.read_with(cx, |view, _| view.tab_status());
+        assert_eq!(status, TabStatus::Retrying);
+        let rows = view.read_with(cx, |view, _| view.row_labels());
         assert_eq!(rows.len(), 1);
         assert!(rows[0].contains("deployed"), "{rows:?}");
 
