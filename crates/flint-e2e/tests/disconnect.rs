@@ -1,5 +1,6 @@
 //! Disconnecting a cluster, against fake API servers and a fake exec plugin: what ran for it
-//! stops, and nothing reaches its server again until it is selected.
+//! stops, and nothing reaches its server again until it is selected, unless its saved choice
+//! keeps it watching in the background.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use flint_core::events::Events;
 use flint_core::handle::{Command, CoreHandle, Event};
-use flint_core::keep_watching::KeepWatching;
+use flint_core::keep_watching::{KeepWatching, SessionKeepWatching};
 use flint_core::logs::{LogOptions, LogState, LogTarget};
 use flint_core::{ConnectionState, KindId, Settings};
 use flint_e2e::fake_api::{FakeApiServer, FakePod, Gvr, write_kubeconfigs};
@@ -167,14 +168,32 @@ fn config_with_plugin(a: &FakeApiServer, b: &FakeApiServer, script: &Path) -> St
     merged.to_string()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_kept_cluster_loses_its_consent_and_stays_off() {
-    let a = FakeApiServer::start().await.unwrap();
-    let b = FakeApiServer::start().await.unwrap();
+/// Waits until `cluster`'s keep-watching toggle is `status`, and returns its view.
+async fn until_status(
+    core: &CoreHandle,
+    cluster: &str,
+    status: KeepWatching,
+) -> flint_core::keep_watching::KeepWatchView {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = core.keep_watching().await[cluster].clone();
+            if view.status == status {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{cluster} should be {status:?}"))
+}
+
+/// A core on `a`, with `b` signing in through a fake plugin, kept watching by its saved choice
+/// with its background sign-in on, its feed up. Also the plugin's run log.
+async fn kept_with_consent(a: &FakeApiServer, b: &FakeApiServer) -> (Core, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let (script, runs) = plugin(dir.path());
     let path = dir.path().join("kubeconfig");
-    std::fs::write(&path, config_with_plugin(&a, &b, &script)).unwrap();
+    std::fs::write(&path, config_with_plugin(a, b, &script)).unwrap();
     let core = Core::start_on_context(dir, vec![path], Settings::default(), "a").await;
 
     let view = core.handle.keep_watching().await["b"].clone();
@@ -200,28 +219,90 @@ async fn a_kept_cluster_loses_its_consent_and_stays_off() {
     })
     .await
     .expect("a feed should have started");
+    (core, runs)
+}
 
-    core.handle.send(Command::DisconnectCluster("b".to_owned()));
-
+/// `b`'s saved entry, once its background sign-in is saved with it.
+async fn saved_with_sign_in(core: &Core) -> flint_core::keep_watching::WatchedCluster {
+    let config = core.dir.path().join("config");
     tokio::time::timeout(WAIT, async {
-        while core.handle.telemetry("b").is_some()
-            || core.handle.keep_watching().await["b"].status != KeepWatching::Off
-        {
+        loop {
+            let settings = flint_core::settings::load_settings(&config).unwrap();
+            if let Some(entry) = settings.watched_cluster("b")
+                && entry.sign_in.is_some()
+            {
+                return entry.clone();
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the feed and the toggle should stop");
-    let after = core.handle.keep_watching().await["b"].clone();
-    assert!(after.refusal.is_some(), "it can't be kept until selected");
-    assert!(
-        core.handle.offer_keep_watching("b", shown).await.is_err(),
-        "no consent can be offered"
+    .expect("the entry and its sign-in should be saved")
+}
+
+// A cluster its saved choice keeps watching stays watched after a disconnect: the saved entry and
+// its background sign-in stay as they were, and its feed goes on in the background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_cluster_stays_watched_with_its_consent() {
+    let a = FakeApiServer::start().await.unwrap();
+    let b = FakeApiServer::start().await.unwrap();
+    let (core, _runs) = kept_with_consent(&a, &b).await;
+    let saved = saved_with_sign_in(&core).await;
+    core.handle.send(Command::Activate("b".to_owned()));
+    let events = core.handle.events();
+
+    core.handle.send(Command::DisconnectCluster("b".to_owned()));
+
+    until_disconnected(&events, "b").await;
+    let after = until_status(&core.handle, "b", KeepWatching::Watching).await;
+    assert!(after.saved, "the saved choice stays");
+    assert_eq!(after.session, None);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        core.handle.keep_watching().await["b"].status,
+        KeepWatching::Watching,
+        "it stays watched"
     );
-    let ran = std::fs::read_to_string(&runs).unwrap().lines().count();
+    assert!(core.handle.telemetry("b").is_some(), "its feed goes on");
+    let settings = flint_core::settings::load_settings(&core.dir.path().join("config")).unwrap();
+    assert_eq!(
+        settings.watched_cluster("b"),
+        Some(&saved),
+        "nothing removed"
+    );
+}
+
+// A cluster kept watching for the session alone loses that choice and its consent: it is no
+// longer watched, and its plugin does not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_kept_for_the_session_alone_stays_off() {
+    let a = FakeApiServer::start().await.unwrap();
+    let b = FakeApiServer::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, runs) = plugin(dir.path());
+    let path = dir.path().join("kubeconfig");
+    std::fs::write(&path, config_with_plugin(&a, &b, &script)).unwrap();
+    let core = Core::start_on_context(dir, vec![path], Settings::default(), "a").await;
+    let view = core.handle.keep_watching().await["b"].clone();
+    core.handle.send(Command::SetSessionKeepWatching {
+        cluster: "b".to_owned(),
+        choice: SessionKeepWatching::On {
+            definition: view.definition.expect("a definition"),
+            route: view.grant_route.clone().expect("a route"),
+        },
+    });
+    until_status(&core.handle, "b", KeepWatching::NeedsConfirming).await;
+
+    core.handle.send(Command::DisconnectCluster("b".to_owned()));
+
+    let after = until_status(&core.handle, "b", KeepWatching::Off).await;
+    assert_eq!(after.session, None, "the choice for the session ends");
+    assert!(!after.saved);
+    assert!(core.handle.telemetry("b").is_none());
+    let ran = std::fs::read(&runs).map_or(0, |text| text.split(|b| *b == b'\n').count());
     stays_quiet(&core.handle, &b).await;
     assert_eq!(
-        std::fs::read_to_string(&runs).unwrap().lines().count(),
+        std::fs::read(&runs).map_or(0, |text| text.split(|b| *b == b'\n').count()),
         ran,
         "the plugin ran again"
     );

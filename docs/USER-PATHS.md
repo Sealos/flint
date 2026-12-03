@@ -772,11 +772,19 @@ Deferred until cluster sets are scheduled (#199).
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
   that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
   the wait runs nothing.
-- Tests: e2e (`flint-e2e/tests/keep_watching.rs`), core (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`,
-  `manager/keep_watching_tests.rs`, `manager/watched_sign_in_tests.rs`), ui
+- Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
+  its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
+  its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
+  Watching as the way to stop. A cluster kept watching for this session alone (UP-139) is no longer watched after a
+  disconnect and its sign-in ends; one off for this session stays off. A cluster watched in the background with
+  nothing open offers no Disconnect.
+- Tests: e2e (`flint-e2e/tests/keep_watching.rs`, `flint-e2e/tests/disconnect.rs`,
+  `flint-e2e/tests/app/cluster_sets.rs::disconnect_keeps_a_watched_cluster_watching`), core
+  (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`, `manager/keep_watching_tests.rs`,
+  `manager/watched_sign_in_tests.rs`, `manager/keep_watching_session_tests.rs`), ui
   (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`,
   `ui/workspace_sets_tests.rs::a_waiting_members_chip_names_the_sign_in_and_offers_cancel`,
-  `ui/connection_progress.rs`).
+  `ui/workspace_disconnect_tests.rs`, `ui/connection_progress.rs`).
 
 ### UP-124 Be told about a new problem
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
