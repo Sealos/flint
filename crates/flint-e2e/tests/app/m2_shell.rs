@@ -889,8 +889,28 @@ fn up_41_restart_stays_on_the_shells_server() -> Result<()> {
     )?;
 
     // Restart Shell on the ended tab is refused, saying why: no tab opens and no exec is made.
-    app.dispatch("dock::ActivateTab", json!({"tab": shell}))?;
-    app.wait_for("/dock/active", Equals(shell.into()))?;
+    app.wait_for("/nav/status", Equals("ready".into()))?;
+    // The list opens again once the app has reached the new server, which gives the window back
+    // its focus.
+    until(
+        "the pods view",
+        || app.open_view("pods").is_ok(),
+        |opened| *opened,
+    )?;
+    let state = app.wait_for("/dock/active", Equals(shell.into()))?;
+    eprintln!(
+        "focus {} dialog {} dock {}",
+        state["focus"], state["dialog"], state["dock"]["visible"]
+    );
+    if state["dock"]["visible"] != true {
+        app.dispatch("dock::ToggleDock", Value::Null)?;
+        app.wait_for("/dock/visible", Equals(true.into()))?;
+    }
+    until(
+        "Restart Shell to be offered",
+        || available(&app, "dock::RestartShell"),
+        |a| matches!(a, Ok(true)),
+    )??;
     app.dispatch("dock::RestartShell", Value::Null)?;
     let state = app.wait_for("/banners", Any(json!({"id": "action-error"})))?;
     let banner = state["banners"]
