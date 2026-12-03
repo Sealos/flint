@@ -738,6 +738,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         problems: [crit.clone(), warn.clone()].into(),
         unchecked: Vec::new(),
         unverified: Vec::new(),
+        partial: Vec::new(),
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
