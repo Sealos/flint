@@ -1070,7 +1070,9 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   detail pane, the dock's shown tab, and around. A text field keeps Tab for moving between controls, and a shell tab
   passes it to the shell.
   - In the sidebar, the arrows move a cursor over the clusters (it starts on the active one) and Enter connects to the
-    one under it (`sidebar::*`). In the navigation, the arrows move over the section headers and the listable kinds
+    one under it, except while choosing several clusters, when Enter does nothing and Space adds or removes it
+    (`sidebar::*`; the guards offer each only in its mode, and Space with a sidebar button focused is left to the
+    button). These keys are default keys, not part of the terminal keymap. In the navigation, the arrows move over the section headers and the listable kinds
     of open sections (starting on the open kind), Enter opens a kind (its list takes focus) or opens and closes a
     section, Right opens a section and Left closes it, from a kind its own (`navigation::*`). These are bound on the
     pane's own element, so they are available, and listed by the palette, only while it has focus; their keys are in

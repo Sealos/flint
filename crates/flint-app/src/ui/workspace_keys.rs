@@ -13,7 +13,8 @@ use super::super::focus::release_unfocused_input;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
     ActionError, ActivateSelectedCluster, Bind, GoBack, GoForward, OpenObject, SelectCluster,
-    SelectNextCluster, SelectPreviousCluster, ToggleResourceSwitcher,
+    SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
+    ToggleSelectedClusterInChoice,
 };
 use super::super::switcher_model::{Index, Object};
 use super::Workspace;
@@ -210,6 +211,7 @@ impl Workspace {
         bind.bind::<SelectPreviousCluster>(|this, _, _, cx| this.move_sidebar_cursor(-1, cx))
             .bind::<SelectNextCluster>(|this, _, _, cx| this.move_sidebar_cursor(1, cx))
             .bind::<ActivateSelectedCluster>(Self::activate_sidebar_cursor)
+            .bind::<ToggleSelectedClusterInChoice>(Self::toggle_sidebar_cursor_in_choice)
     }
 
     /// Moves focus into the sidebar's cluster filter, from anywhere.
@@ -283,8 +285,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // While choosing, Enter must not connect to a cluster the user is only picking.
+        if self.sets.picking() {
+            return;
+        }
         if let Some(cluster) = self.sidebar_cursor(cx) {
             self.select_cluster(&SelectCluster { cluster }, window, cx);
+        }
+    }
+
+    /// Space in the sidebar while choosing clusters: the cluster under the cursor joins the choice,
+    /// or leaves it, as a click on it does.
+    fn toggle_sidebar_cursor_in_choice(
+        &mut self,
+        _: &ToggleSelectedClusterInChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A focused button in the sidebar (Open Together) takes Space for itself.
+        if !self.sidebar_focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        if !self.sets.picking() {
+            return;
+        }
+        if let Some(cluster) = self.sidebar_cursor(cx) {
+            self.toggle_picked(&TogglePickedCluster { cluster }, window, cx);
         }
     }
 
@@ -690,10 +717,7 @@ impl Workspace {
             cluster: cluster_id.clone(),
             label: label.clone(),
             generation: summary.map(|s| s.generation),
-            kinds: entries
-                .iter()
-                .map(|e| (e.id.clone(), e.kind.clone(), e.label.clone(), e.listable))
-                .collect(),
+            kinds: entries.clone(),
             discovery_failed,
             on_view,
         };
@@ -806,8 +830,8 @@ pub(in crate::ui) struct SwitcherKey {
     /// The active context's slot: one that started over (re-pointed and put back between reads,
     /// so name, server and kinds match again) has other objects, and the index is rebuilt.
     generation: Option<u64>,
-    /// Each kind's id, Kind, label as shown, and whether it can be listed: what its rows say.
-    kinds: Vec<(KindId, String, String, bool)>,
+    /// The entries used to build the search index, including their discovery aliases.
+    kinds: Vec<NavEntry>,
     discovery_failed: bool,
     on_view: bool,
 }

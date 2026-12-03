@@ -203,6 +203,8 @@ pub struct SettingsState {
     pub alerts: &'static str,
     /// Why the OS refused the alerts, shown beside the state.
     pub alerts_refusal: Option<String>,
+    pub alerts_delivery: Option<String>,
+    pub alerts_test: Option<String>,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
     pub log_buffer_mib: u32,
@@ -563,7 +565,7 @@ impl Banner {
 /// The open command palette: what was typed, what it asks for, and the rows it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaletteState {
-    /// `actions` (Cmd-Shift-P) or `resources` (the resource switcher, Cmd-P).
+    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), or `clusters` (Cmd-K).
     pub mode: &'static str,
     pub query: String,
     /// The action whose argument it asks for, by name (`logs::OpenSelectorLogs`), or `null`

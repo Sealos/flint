@@ -595,7 +595,7 @@ pub fn resolve_kind<'a>(
 
 /// How strongly a group is preferred when a name matches kinds in several groups: the core
 /// group, then the groups Kubernetes itself serves (`apps`, `batch`, `*.k8s.io`), then the rest.
-fn group_rank(group: &str) -> u8 {
+pub fn group_rank(group: &str) -> u8 {
     if group.is_empty() {
         0
     } else if !group.contains('.') || group.ends_with(".k8s.io") {

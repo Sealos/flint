@@ -70,6 +70,12 @@ pub struct Item {
     event: bool,
     /// Where the name starts in `text`: after `namespace/`.
     name_at: u32,
+    /// A kind's Kind, plural and singular, which beat its short names when the query is one of
+    /// them, as in `resolve_kind`. Empty for objects.
+    names: Box<str>,
+    /// `flint_core::group_rank` of a kind's group: the core group first, then built-in groups,
+    /// then CRDs. Zero for objects.
+    group_rank: u8,
 }
 
 impl Item {
@@ -294,10 +300,17 @@ impl Index {
                 kind,
                 object: None,
                 text: entry.label.as_str().into(),
-                alt: format!("{} {}", entry.id, entry.kind).into(),
+                alt: format!(
+                    "{} {}",
+                    entry.id,
+                    entry.aliases().collect::<Vec<_>>().join(" ")
+                )
+                .into(),
                 ascii: entry.label.is_ascii(),
                 event: false,
                 name_at: 0,
+                names: format!("{} {} {}", entry.id.plural(), entry.kind, entry.singular).into(),
+                group_rank: flint_core::group_rank(entry.id.group()),
             });
             index.kinds.push(Kind {
                 id: entry.id.clone(),
@@ -327,6 +340,8 @@ impl Index {
                     ascii: text.is_ascii(),
                     event,
                     name_at: row.namespace.as_ref().map_or(0, |ns| ns.len() as u32 + 1),
+                    names: Box::default(),
+                    group_rank: 0,
                     text,
                 });
                 index.objects += 1;
@@ -517,10 +532,34 @@ impl Search {
             });
         }
         let total = scored.len();
-        let length = |ix: u32| index.items[ix as usize].text.len();
+        let query = query.trim();
         let rank = |points: i32, ix: u32| {
-            let event = index.items[ix as usize].event;
-            (event, std::cmp::Reverse(points), length(ix), ix)
+            let item = &index.items[ix as usize];
+            // Use this priority both at the result limit and when ordering the final hits.
+            let exact_kind = item.object.is_none()
+                && item
+                    .alt
+                    .split_ascii_whitespace()
+                    .any(|name| name.eq_ignore_ascii_case(query));
+            // Among exact matches, `resolve_kind`'s precedence: a name beats a short name, then
+            // the core group beats built-in groups, which beat CRDs. Both rows stay listed.
+            let precedence = if exact_kind {
+                let by_name = item
+                    .names
+                    .split_ascii_whitespace()
+                    .any(|name| name.eq_ignore_ascii_case(query));
+                (!by_name, item.group_rank)
+            } else {
+                (false, 0)
+            };
+            (
+                !exact_kind,
+                item.event,
+                precedence,
+                std::cmp::Reverse(points),
+                item.text.len(),
+                ix,
+            )
         };
         let order = |a: &(i32, u32, bool)| rank(a.0, a.1);
         if scored.len() > RESULTS {
@@ -568,6 +607,8 @@ mod tests {
             id: KindId::new(group, plural),
             label: label.into(),
             kind: kind.into(),
+            singular: String::new(),
+            short_names: Vec::new(),
             api_version: "v1".into(),
             namespaced: true,
             listable: true,
@@ -694,6 +735,107 @@ mod tests {
         // The matched bytes of the text, for highlighting.
         let found = search.run(&index, "coredns");
         assert_eq!(found.hits[0].ranges, vec![12..19_usize]);
+    }
+
+    #[test]
+    fn exact_discovery_aliases_rank_kinds_first() {
+        let mut entries = vec![entry("", "podtemplates", "PodTemplate", "Pod Templates")];
+        for (group, plural, kind, label, singular, short) in [
+            ("", "pods", "Pod", "Pods", "pod", "po"),
+            ("", "services", "Service", "Services", "service", "svc"),
+            (
+                "",
+                "configmaps",
+                "ConfigMap",
+                "Config Maps",
+                "configmap",
+                "cm",
+            ),
+            (
+                "apps",
+                "deployments",
+                "Deployment",
+                "Deployments",
+                "deployment",
+                "deploy",
+            ),
+            (
+                "example.com",
+                "widgets",
+                "CustomWidget",
+                "Custom Widgets",
+                "gizmo",
+                "wgt",
+            ),
+        ] {
+            let mut resource = entry(group, plural, kind, label);
+            resource.singular = singular.into();
+            resource.short_names.push(short.into());
+            entries.push(resource);
+        }
+        let index = Index::new(
+            &entries,
+            &[snapshot(KindId::pods(), &[(Some("demo"), "svc")])],
+        );
+        let mut search = Search::default();
+        for (query, expected) in [
+            ("po", "Pods"),
+            ("SvC", "Services"),
+            ("cm", "Config Maps"),
+            ("deploy", "Deployments"),
+            ("WGT", "Custom Widgets"),
+            ("gizmo", "Custom Widgets"),
+            ("widgets", "Custom Widgets"),
+        ] {
+            assert_eq!(texts(&index, &mut search, query)[0], expected, "{query}");
+        }
+    }
+
+    fn listed(index: &Index, query: &str) -> Vec<String> {
+        texts(index, &mut Search::default(), query)
+    }
+
+    // A CRD that also advertises a built-in's short name is listed but never preselected over it.
+    #[test]
+    fn a_crd_short_name_does_not_outrank_a_built_in_kind() {
+        for (crd_first, query, want) in [
+            (true, "svc", "Services"),
+            (false, "svc", "Services"),
+            (true, "SVC", "Services"),
+            (true, "po", "Pods"),
+        ] {
+            let mut crd = entry("example.com", "aliases", "Alias", "Aliases");
+            crd.short_names = vec!["svc".into(), "po".into()];
+            let mut svc = entry("", "services", "Service", "Services");
+            svc.singular = "service".into();
+            svc.short_names = vec!["svc".into()];
+            let mut pod = entry("", "pods", "Pod", "Pods");
+            pod.singular = "pod".into();
+            pod.short_names = vec!["po".into()];
+            let entries = if crd_first {
+                vec![crd, svc, pod]
+            } else {
+                vec![svc, pod, crd]
+            };
+            let hits = listed(&Index::new(&entries, &[]), query);
+            assert_eq!(hits[0], want, "{query}");
+            assert!(hits.iter().any(|h| h == "Aliases"), "{query}: still listed");
+        }
+    }
+
+    // Two CRDs sharing a short name: the built-in-group one first, as `resolve_kind` prefers it;
+    // a plural match beats a short-name match.
+    #[test]
+    fn shared_short_names_follow_resolve_kind_precedence() {
+        let mut a = entry("zeta.example.com", "things", "Thing", "Things");
+        a.short_names = vec!["thg".into()];
+        let mut b = entry("metrics.k8s.io", "gadgets", "Gadget", "Gadgets");
+        b.short_names = vec!["thg".into()];
+        let c = entry("example.org", "thg", "Thg", "Thgs");
+        let index = Index::new(&[a.clone(), b.clone(), c], &[]);
+        assert_eq!(listed(&index, "thg"), ["Thgs", "Gadgets", "Things"]);
+        let index = Index::new(&[a, b], &[]);
+        assert_eq!(listed(&index, "thg"), ["Gadgets", "Things"]);
     }
 
     // covers UP-31: the name decides before the namespace and the kind: the Deployment named
