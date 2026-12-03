@@ -178,6 +178,13 @@ impl ContextPin {
             && self.server == other.server
             && self.proxy == other.proxy
     }
+
+    /// Whether this pin is on the confirmed definition and the exact server a read-only view
+    /// was pinned to when it read what a write is about ([`crate::handle::ReadPin`]). A stale
+    /// pin is on none.
+    pub(crate) fn is_on_read(&self, read: &crate::handle::ReadPin) -> bool {
+        self.generation != 0 && self.generation == read.definition && self.server == read.server
+    }
 }
 
 /// A context's definition, as kubeconfig loads last saw it.

@@ -657,6 +657,40 @@ pub struct OpenObject {
     pub server: Option<String>,
 }
 
+/// Review a refresh of one `ExternalSecret` the External Secrets screen shows, then confirm it
+/// (UP-131).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshExternalSecret {
+    pub namespace: String,
+    pub name: String,
+    /// Only if the screen is still on this cluster, as for [`OpenView`].
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Review a refresh of every failing and stale `ExternalSecret` behind one store the External
+/// Secrets screen shows, then confirm it (UP-131).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshExternalSecretsBehindStore {
+    /// `SecretStore` or `ClusterSecretStore`.
+    pub kind: String,
+    /// The `SecretStore`'s namespace; none for a `ClusterSecretStore`.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    /// Only if the screen is still on this cluster, as for [`OpenView`].
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
 /// Open a problem drawn on Home or the set dashboard, selecting its cluster if needed.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -2552,6 +2586,28 @@ const OBJECT: &[Arg] = &[
     },
     arg("name", "object name", ArgKind::Text),
 ];
+const EXTERNAL_SECRET: &[Arg] = &[
+    arg(
+        "namespace",
+        "the ExternalSecret's namespace",
+        ArgKind::Namespace,
+    ),
+    arg("name", "the ExternalSecret's name", ArgKind::Text),
+];
+const SECRET_STORE: &[Arg] = &[
+    arg(
+        "kind",
+        "which kind of store",
+        ArgKind::Choice(&["SecretStore", "ClusterSecretStore"]),
+    ),
+    Arg {
+        name: "namespace",
+        description: "the SecretStore's namespace; leave out for a ClusterSecretStore",
+        required: false,
+        kind: ArgKind::Namespace,
+    },
+    arg("name", "the store's name", ArgKind::Text),
+];
 const ROW: &[Arg] = &[
     Arg {
         name: "namespace",
@@ -3298,6 +3354,22 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the External Secrets operator's failing resources and stores on the active cluster, when it serves them.",
         )
         .of(C::View, S::Navigation),
+        Spec::with_args::<RefreshExternalSecret>(
+            "Refresh External Secret…",
+            "Have the operator sync an ExternalSecret the External Secrets screen shows now, \
+             after a review and a confirmation.",
+            EXTERNAL_SECRET,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RefreshExternalSecretsBehindStore>(
+            "Refresh External Secrets Behind Store…",
+            "Have the operator sync every failing and stale ExternalSecret behind a store the \
+             External Secrets screen shows, after one review listing them and a confirmation.",
+            SECRET_STORE,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",

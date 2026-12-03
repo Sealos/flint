@@ -1,6 +1,6 @@
 //! The bodies of the resource actions (UP-53): delete, scale, rollout restart, cordon, uncordon,
-//! drain, an autoscaler's pause, hold and resume, and a node's protection from Karpenter
-//! disruption.
+//! drain, an autoscaler's pause, hold and resume, a node's protection from Karpenter
+//! disruption, and an `ExternalSecret`'s refresh.
 //!
 //! Every request first asks the write gate ([`ActionGate::client`]) and never keeps the client,
 //! so a drain stops at its next request once its cluster is locked. Each action names the object
@@ -9,7 +9,7 @@
 //! to open again. Before an action runs, the live object is read again: another uid or GitOps
 //! manager than the review saw is a conflict too. A fleet action also holds its write to the
 //! `resourceVersion` of that read ([`Held`]), which a single-cluster action does not, for the
-//! reason above, except an autoscaler's pause and a node's protection: a merge patch of
+//! reason above, except an autoscaler's pause, a node's protection and a refresh: a merge patch of
 //! annotations has no test of its own, so it is bound to that version, and even a status update
 //! between the read and the write is a conflict. Nothing here retries.
 
@@ -30,6 +30,7 @@ use crate::action_kinds::{self, ScalePaths};
 use crate::api_path::{self, PathError};
 use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
+use crate::external_secrets::refresh;
 use crate::gitops::{self, Identity, ManagedBy};
 use crate::karpenter_protect::{self, ProtectChange};
 use crate::protection::WriteRefusal;
@@ -191,6 +192,24 @@ pub(crate) fn review(
                 disrupting: karpenter_protect::is_disrupting(live),
             })
         }
+        WriteProposal::RefreshExternalSecret { .. } if !refresh::is_external_secret(resource) => {
+            refuse("refreshed")
+        }
+        WriteProposal::RefreshExternalSecret { store: Some(store) }
+            if !refresh::reads_from(live, &store) =>
+        {
+            Err(WriteError::Rejected(format!(
+                "it no longer reads from {} {}",
+                store.kind().kind(),
+                store.name
+            )))
+        }
+        WriteProposal::RefreshExternalSecret { store } => {
+            Ok(ResourceChange::RefreshExternalSecret {
+                from: refresh::current(live),
+                store,
+            })
+        }
         _ => refuse("changed this way"),
     }
 }
@@ -217,9 +236,9 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
-    /// For an autoscaler's pause, hold or resume, or a node's protection: the fields it binds to,
-    /// exactly as reviewed ([`autoscaler_hold::binding`], [`karpenter_protect::binding`]). Any
-    /// other value of them by the run is a conflict.
+    /// For an autoscaler's pause, hold or resume, a node's protection or a refresh: the fields it
+    /// binds to, exactly as reviewed ([`autoscaler_hold::binding`], [`karpenter_protect::binding`],
+    /// [`refresh::binding`]). Any other value of them by the run is a conflict.
     pub(crate) bound: Option<Value>,
 }
 
@@ -297,6 +316,7 @@ pub(crate) async fn reviewed(
                 autoscaler_hold::binding(&kind.id(), *change, live)
             }
             ResourceChange::Disruption { .. } => Some(karpenter_protect::binding(live)),
+            ResourceChange::RefreshExternalSecret { .. } => Some(refresh::binding(live)),
             _ => None,
         },
     })
@@ -428,6 +448,13 @@ fn binding_moved(
             reviewed.bound.as_ref() != Some(&karpenter_protect::binding(live))
                 || karpenter_protect::state(live) != *from
         }
+        ResourceChange::RefreshExternalSecret { from, store } => {
+            reviewed.bound.as_ref() != Some(&refresh::binding(live))
+                || refresh::current(live) != *from
+                || store
+                    .as_ref()
+                    .is_some_and(|store| !refresh::reads_from(live, store))
+        }
         _ => false,
     }
 }
@@ -488,6 +515,9 @@ pub(crate) async fn dry_run(
         ResourceChange::Disruption { change, .. } => {
             send_protect(gate, kind, &object, *change, &checked.live, mode).await?;
         }
+        ResourceChange::RefreshExternalSecret { .. } => {
+            send_refresh(gate, kind, &object, &checked.live, mode).await?;
+        }
         _ => {
             return Err(WriteError::Rejected(
                 "this action has no server dry run".to_owned(),
@@ -542,6 +572,17 @@ pub(crate) async fn run(
                 format!(
                     "the cluster did not keep the {} annotation sent",
                     karpenter_protect::DO_NOT_DISRUPT
+                ),
+                &answer,
+            );
+        }
+        ResourceChange::RefreshExternalSecret { .. } => {
+            let (answer, sent) = send_refresh(gate, kind, &object, &checked.live, mode).await?;
+            stored = kept_stored(
+                refresh::kept(&answer, &sent),
+                format!(
+                    "the cluster did not keep the {} annotation sent",
+                    refresh::FORCE_SYNC
                 ),
                 &answer,
             );
@@ -1110,6 +1151,29 @@ async fn send_protect(
     }
     let patch = karpenter_protect::patch(&object.uid, change);
     send_bound_merge(gate, object, patch, live, mode).await
+}
+
+/// Refreshes an `ExternalSecret`: a JSON Merge Patch of the operator's `force-sync` annotation
+/// alone, set to a value it has not had ([`refresh::stamp`]), bound to its uid and to the
+/// `resourceVersion` of `live`, the recheck's read, as a node's protection is. Returns the answer
+/// and the value sent.
+async fn send_refresh(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    object: &ActionObject,
+    live: &Value,
+    mode: PatchMode<'_>,
+) -> Result<(Value, String), ActionError> {
+    if kind.resource != object.resource || !refresh::is_external_secret(&object.resource) {
+        return Err(ActionError::Unsupported(format!(
+            "{} cannot be refreshed",
+            object.resource.plural
+        )));
+    }
+    let sent = refresh::stamp(live, jiff::Timestamp::now());
+    let patch = refresh::patch(&object.uid, &sent);
+    let answer = send_bound_merge(gate, object, patch, live, mode).await?;
+    Ok((answer, sent))
 }
 
 /// Sends `patch`, a JSON Merge Patch already bound to the object's uid, bound also to the
@@ -1934,6 +1998,58 @@ mod tests {
             singular: String::new(),
             short_names: Vec::new(),
             scale: Default::default(),
+        }
+    }
+
+    // covers UP-131: only an ExternalSecret is refreshed, at any version, from the `force-sync`
+    // annotation it has.
+    #[test]
+    fn a_review_of_a_refresh_reads_the_annotation_and_checks_the_kind() {
+        use crate::external_secrets::refresh::FORCE_SYNC;
+        let refresh = WriteProposal::RefreshExternalSecret { store: None };
+        for version in ["v1", "v1beta1"] {
+            let es = kind_info(resource(
+                "external-secrets.io",
+                version,
+                "ExternalSecret",
+                "externalsecrets",
+            ));
+            assert_eq!(
+                review(&es, &json!({"metadata": {}}), refresh.clone()),
+                Ok(ResourceChange::RefreshExternalSecret {
+                    from: None,
+                    store: None
+                })
+            );
+            assert_eq!(
+                review(
+                    &es,
+                    &json!({"metadata": {"annotations": {FORCE_SYNC: "17"}}}),
+                    refresh.clone()
+                ),
+                Ok(ResourceChange::RefreshExternalSecret {
+                    from: Some("17".into()),
+                    store: None
+                })
+            );
+        }
+        for other in [
+            resource("apps", "v1", "Deployment", "deployments"),
+            resource(
+                "external-secrets.io",
+                "v1",
+                "ClusterExternalSecret",
+                "clusterexternalsecrets",
+            ),
+            resource("other.io", "v1", "ExternalSecret", "externalsecrets"),
+        ] {
+            assert!(
+                matches!(
+                    review(&kind_info(other), &json!({}), refresh.clone()),
+                    Err(WriteError::Rejected(why)) if why.ends_with("cannot be refreshed")
+                ),
+                "only the operator's ExternalSecret"
+            );
         }
     }
 

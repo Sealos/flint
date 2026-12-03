@@ -97,7 +97,6 @@ pub(super) struct KindFeed {
 impl KindFeed {
     /// Lists and watches `K` until the task is stopped.
     pub(super) async fn run<K: Tracked>(self) {
-        let api = Api::<K>::all(self.client.clone());
         let max = self.timing.backoff_max;
         let mut backoff = Backoff::new(self.timing.backoff_min, max);
         // While set, the objects held are older than the watch that was lost.
@@ -114,6 +113,38 @@ impl KindFeed {
                     continue;
                 }
             }
+            let api_version = if let Some(kind) = K::EXTERNAL_SECRETS {
+                match self
+                    .shared
+                    .external_secrets_discovery
+                    .discover(&self.client, &self.requests, self.timing.list_timeout)
+                    .await
+                {
+                    Ok(discovery) => {
+                        match discovery.as_ref().and_then(|found| found.version_for(kind)) {
+                            Some(version) => Some(version.to_owned()),
+                            None => {
+                                self.invalidate::<K>(KindCheck::Failed(not_served()));
+                                tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                                continue;
+                            }
+                        }
+                    }
+                    Err(()) => {
+                        self.invalidate::<K>(KindCheck::Failed(CheckFailure {
+                            cause: FailureCause::Failed,
+                            detail: SafeErrorText::reduced(
+                                "External Secrets discovery could not be checked",
+                            ),
+                        }));
+                        tokio::time::sleep(backoff.next()).await;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let api = K::api(self.client.clone(), api_version.as_deref());
             let mut version = match self.list_within(&api, recover_by).await {
                 Ok((items, version)) => {
                     recover_by = None;
@@ -214,7 +245,7 @@ impl KindFeed {
             let page = tokio::time::timeout(self.timing.list_timeout, listing)
                 .await
                 .map_err(|_| ListEnd::Failed(timed_out()))?
-                .map_err(|err| self.list_end(&err))?;
+                .map_err(|err| self.list_end::<K>(&err))?;
             for mut item in page.items {
                 let extra = item.trim();
                 items.push((item, extra));
@@ -232,12 +263,28 @@ impl KindFeed {
         }
     }
 
-    fn list_end(&self, err: &kube::Error) -> ListEnd {
+    fn list_end<K: Tracked>(&self, err: &kube::Error) -> ListEnd {
         if is_expired(err) {
             ListEnd::Expired
         } else {
-            ListEnd::Failed(failure_of(err, &self.target))
+            ListEnd::Failed(self.read_failure::<K>(err))
         }
+    }
+
+    /// Only discovery can confirm the absence of an External Secrets kind.
+    fn read_failure<K: Tracked>(&self, err: &kube::Error) -> CheckFailure {
+        let mut failure = failure_of(err, &self.target);
+        if K::EXTERNAL_SECRETS.is_some() {
+            if failure.cause == FailureCause::NotServed {
+                failure.cause = FailureCause::Failed;
+            }
+            failure.detail = SafeErrorText::reduced(match failure.cause {
+                FailureCause::Forbidden => "permission denied",
+                FailureCause::LoginFailed => "sign-in failed",
+                _ => "the External Secrets resource could not be read",
+            });
+        }
+        failure
     }
 
     /// One watch from `version`, applying its events and moving `version` along.
@@ -249,7 +296,7 @@ impl KindFeed {
         let stream = match tokio::time::timeout(self.timing.list_timeout, opening).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) if is_expired(&err) => return WatchEnd::Expired,
-            Ok(Err(err)) => return WatchEnd::Failed(failure_of(&err, &self.target)),
+            Ok(Err(err)) => return WatchEnd::Failed(self.read_failure::<K>(&err)),
             Err(_) => return WatchEnd::Failed(timed_out()),
         };
         K::store(&mut self.shared.stores()).check = KindCheck::Current;
@@ -265,7 +312,7 @@ impl KindFeed {
                 Ok(Some(Err(err))) if is_expired(&err) => return WatchEnd::Expired,
                 // The server refused, or resuming would meet the same unreadable event.
                 Ok(Some(Err(err @ (kube::Error::Api(_) | kube::Error::SerdeError(_))))) => {
-                    return WatchEnd::Failed(failure_of(&err, &self.target));
+                    return WatchEnd::Failed(self.read_failure::<K>(&err));
                 }
                 // A dropped, closed or silent stream.
                 Ok(Some(Err(_)) | None) | Err(_) => {
@@ -295,7 +342,7 @@ impl KindFeed {
                 WatchEvent::Error(status) if status.code == 410 => return WatchEnd::Expired,
                 WatchEvent::Error(status) => {
                     let err = kube::Error::Api(status);
-                    return WatchEnd::Failed(failure_of(&err, &self.target));
+                    return WatchEnd::Failed(self.read_failure::<K>(&err));
                 }
             }
             self.shared.dirty.notify_one();

@@ -62,6 +62,7 @@ pub struct ProblemRow {
     /// `Pod shop/web-0 (app)`.
     pub object: String,
     pub open: OpenObject,
+    pub affected: usize,
 }
 
 impl ProblemRow {
@@ -71,7 +72,15 @@ impl ProblemRow {
             ProblemSeverity::Critical => "Critical",
             ProblemSeverity::Warning => "Warning",
         };
-        format!("{severity}: {} on {}", self.summary, self.object)
+        format!("{severity}: {} on {}", self.description(), self.object)
+    }
+
+    pub fn description(&self) -> std::borrow::Cow<'static, str> {
+        if self.affected > 0 {
+            format!("{} ({} affected)", self.summary, self.affected).into()
+        } else {
+            self.summary.into()
+        }
     }
 }
 
@@ -105,6 +114,12 @@ pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static
             name,
             ..
         } => (scaler.resource(), scaler.kind(), namespace, name),
+        ProblemSubject::ExternalSecrets(subject) => (
+            subject.kind.qualified_plural(),
+            subject.kind.kind(),
+            subject.namespace.as_deref().unwrap_or_default(),
+            &subject.name,
+        ),
     }
 }
 
@@ -145,6 +160,7 @@ fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
         summary: problem.summary(),
         object: subject_label(&problem.id.subject),
         open: scope.object(kind.to_owned(), namespace, name),
+        affected: problem.affected,
     }
 }
 
@@ -517,6 +533,7 @@ mod tests {
             },
             owner: None,
             owner_known: true,
+            affected: 0,
             reason: None,
             since: since.map(|s| Timestamp::from_second(s).unwrap()),
         }
