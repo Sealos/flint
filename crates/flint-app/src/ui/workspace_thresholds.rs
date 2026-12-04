@@ -197,9 +197,20 @@ impl Workspace {
             self.settings_page.thresholds.picking.then(|| {
                 settings_thresholds::add_candidates(&self.settings_clusters(cx), &rows).len()
             });
+        let views = self.model.read(cx).keep_watching_views();
+        let sign_in = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                keep_watching::consent_view(&self.settings_page, row, &views)
+                    .is_some_and(|view| keep_watching::consent_enabled(&self.settings_page, view))
+            })
+            .map(|(index, _)| index)
+            .collect();
         OverridesLayout {
             rows: rows.len(),
             candidates,
+            sign_in,
         }
     }
 
@@ -789,6 +800,15 @@ impl Workspace {
                     self.edit_cluster_keep_watching(&row.context, !on, cx);
                 }
             }
+            ThresholdStop::SignIn(index) => {
+                // Consent comes from the switch alone: with focus on it, the key goes on to
+                // it. Without, this key only puts focus there.
+                if self.sign_in_switch_focused(index, window, cx) {
+                    cx.propagate();
+                } else {
+                    self.focus_settings_stop(window, cx);
+                }
+            }
             ThresholdStop::Reset(index) => {
                 if let Some(row) = row(index) {
                     self.reset_cluster_overrides(&row.context, window, cx);
@@ -833,6 +853,47 @@ impl Workspace {
             .scroll_to_item(settings_thresholds::scroll_index(stop, rows.len()));
     }
 
+    /// Whether the keyboard cursor put focus on row `index`'s background sign-in switch.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_sign_in_focused(
+        &self,
+        index: usize,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.sign_in_switch_focused(index, window, cx)
+    }
+
+    /// Holds a Save open, as while the core has not answered one.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_hold_save_for_test(&mut self, cx: &mut Context<Self>) {
+        self.settings_page.saving = Some(super::super::settings_view::Saving {
+            after: Vec::new(),
+            _answer: Task::ready(()),
+            _give_up: Task::ready(()),
+        });
+        cx.notify();
+    }
+
+    /// The element id of the control under the keyboard cursor.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_cursor_for_test(&self) -> Option<String> {
+        self.settings_page.cursor.map(|stop| stop.id().to_string())
+    }
+
+    /// The focus around row `index`'s background sign-in switch.
+    pub(super) fn sign_in_switch_focus(&self, index: usize, cx: &App) -> Option<FocusHandle> {
+        let rows = self.override_rows(cx);
+        let context = &rows.get(index)?.context;
+        self.settings_page.sign_in_focus.get(context).cloned()
+    }
+
+    /// Whether row `index`'s background sign-in switch has focus.
+    fn sign_in_switch_focused(&self, index: usize, window: &Window, cx: &App) -> bool {
+        self.sign_in_switch_focus(index, cx)
+            .is_some_and(|around| !around.is_focused(window) && around.contains_focused(window, cx))
+    }
+
     /// Keeps the keyboard cursor and the open field on their cluster when rows above come or
     /// go (a Save, a reload of the file or kubeconfig), and drops the cursor when its row is
     /// gone. Retires a value rejected for an override no row is bound to any more, Settings open
@@ -855,6 +916,12 @@ impl Workspace {
             });
         if !self.settings_page.open {
             return;
+        }
+        for row in &rows {
+            self.settings_page
+                .sign_in_focus
+                .entry(row.context.clone())
+                .or_insert_with(|| cx.focus_handle());
         }
         let index_of = |context: &str| rows.iter().position(|row| row.context == context);
         if let Some(Stop::Threshold(stop)) = self.settings_page.cursor
@@ -879,6 +946,27 @@ impl Workspace {
             && let Some(i) = index_of(&pin.context)
         {
             entry.stop = entry.stop.at_row(i);
+        }
+    }
+
+    /// A sign-in switch that stopped working under the keyboard cursor (a Save under way)
+    /// leaves the cursor on its row's Keep watching, and gives its focus back to the view.
+    pub(super) fn leave_disabled_sign_in_switch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Stop::Threshold(ThresholdStop::SignIn(index))) = self.settings_page.cursor else {
+            return;
+        };
+        if !self.settings_page.open || self.overrides_layout(cx).sign_in.contains(&index) {
+            return;
+        }
+        self.settings_page.cursor = Some(Stop::Threshold(ThresholdStop::Keep(index)));
+        if self.sign_in_switch_focused(index, window, cx) {
+            let page = self.settings_page.focus.clone();
+            // After this draw: a focus change during one schedules no frame.
+            window.defer(cx, move |window, cx| window.focus(&page, cx));
         }
     }
 

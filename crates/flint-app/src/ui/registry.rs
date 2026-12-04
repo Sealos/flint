@@ -3654,13 +3654,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         // controls, and a shell tab sends them to the shell.
         Spec::unit::<FocusNextPane>(
             "Focus Next Pane",
-            "Move focus to the next pane: clusters, navigation, list, detail, dock.",
+            "Move focus to the next pane: clusters, navigation, the main view (Home, a cluster \
+             set, the sign-in switch, overview or list), detail, dock.",
         )
         .of(C::View, S::Workspace)
         .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
-            "Move focus to the previous pane: dock, detail, list, navigation, clusters.",
+            "Move focus to the previous pane: dock, detail, the main view, navigation, clusters.",
         )
         .of(C::View, S::Workspace)
         .keys(&["shift-tab"], Some(PANE_KEYS)),

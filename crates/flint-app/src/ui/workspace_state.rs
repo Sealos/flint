@@ -263,6 +263,21 @@ impl Workspace {
             return Focus::Overview;
         }
         if self
+            .set_dashboard()
+            .is_some_and(|view| view.read(cx).focus_handle(cx).contains_focused(window, cx))
+        {
+            return Focus::Overview;
+        }
+        if self.home_shown(cx) && self.home_focus.contains_focused(window, cx) {
+            return Focus::Home;
+        }
+        if self.sign_in_focus.contains_focused(window, cx) {
+            return Focus::SignInSwitch;
+        }
+        if let Some(focus) = self.set_list_focus(window, cx) {
+            return focus;
+        }
+        if self
             .palette
             .as_ref()
             .is_some_and(|(p, _)| p.read(cx).has_focus(window, cx))

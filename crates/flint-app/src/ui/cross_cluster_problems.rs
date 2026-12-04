@@ -37,6 +37,8 @@ pub(in crate::ui) struct CrossClusterProblems {
     expandable: bool,
     /// Every row is shown, with [`Self::expandable`].
     expanded: bool,
+    /// The focus of the button that shows every row, kept as the rows' are.
+    view_all_handle: Option<FocusHandle>,
     /// [`Self::workload_groups`], worked out once from `rows` when the list is built.
     groups: Arc<[WorkloadGroup]>,
 }
@@ -323,6 +325,7 @@ impl CrossClusterProblems {
             partial,
             expandable: false,
             expanded: false,
+            view_all_handle: None,
             groups: workload_groups(&rows).into(),
             rows,
             total: list.total,
@@ -352,6 +355,12 @@ impl CrossClusterProblems {
     /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
     /// keeps its focus across refreshes.
     pub fn with_focus(mut self, previous: &Self, cx: &mut App) -> Self {
+        self.view_all_handle = Some(
+            previous
+                .view_all_handle
+                .clone()
+                .unwrap_or_else(|| cx.focus_handle()),
+        );
         let old: HashMap<_, _> = previous
             .rows
             .iter()
@@ -498,6 +507,22 @@ impl CrossClusterProblems {
                 row.render(focus, theme, anchor)
             })
             .collect();
+        // The button under the rows scrolls into view as they do.
+        let view_all = self.view_all(theme).map(|button| {
+            let anchor = ScrollAnchor::for_handle(scroll.clone());
+            reveal.extend(
+                self.view_all_handle
+                    .clone()
+                    .map(|handle| (handle, anchor.clone())),
+            );
+            div()
+                .id("cross-cluster-problems-view-all-block")
+                .when_some(self.view_all_handle.as_ref(), |el, handle| {
+                    el.track_focus(handle)
+                })
+                .anchor_scroll(Some(anchor))
+                .child(button)
+        });
         let reveal: AfterMove = Rc::new(move |window, cx| {
             for (handle, anchor) in &reveal {
                 if handle.contains_focused(window, cx) {
@@ -533,7 +558,7 @@ impl CrossClusterProblems {
                 el.child(note("cross-cluster-problem-partial", partly, theme.warning))
             })
             .children(rows)
-            .children(self.view_all(theme))
+            .children(view_all)
             .test_support()
             .into_any_element();
         (list, reveal)

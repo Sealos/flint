@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ use super::super::confirm::{self, DialogText};
 use super::super::dashboard::set::{OpenSetMember, OpenSetProblem, SetDashboardView};
 use super::super::detail::{DetailEvent, DetailTab, DetailView, ObjectRef};
 use super::super::external_secrets_set::ExternalSecretsSetView;
-use super::super::focus::release_unfocused_input;
+use super::super::focus::{link_focus_then, release_unfocused_input};
 use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
 use super::super::port_forward_view;
@@ -56,10 +57,13 @@ use super::super::set_members::{
 use super::super::set_watch;
 use super::super::validated_field::ValidatedField;
 #[cfg(any(test, feature = "automation"))]
-use super::super::view_state::{ClusterSetsState, OpenSetState, SetGroupState, SetMemberState};
+use super::super::view_state::{
+    ClusterSetsState, Focus, OpenSetState, SetGroupState, SetMemberState,
+};
 #[cfg(any(test, feature = "automation"))]
 use super::WRITES_PAUSED;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed, LEAVE_SET_QUESTION};
+use super::keys::Pane;
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -94,6 +98,8 @@ pub(super) struct ClusterSets {
     /// The core's answer to whom an opening would admit, before its forwards question.
     _preview: Task<()>,
     _io: Task<()>,
+    /// The member block that stands in for the list has focus, as of this draw.
+    members_focused: bool,
 }
 
 /// The members of an open set that left it: their rows are gone and stay gone.
@@ -213,6 +219,7 @@ impl ClusterSets {
             })
             .collect();
         Self {
+            members_focused: false,
             picking: false,
             picked: Vec::new(),
             saved: Vec::new(),
@@ -2047,6 +2054,32 @@ impl Workspace {
         self.detail.is_some() && self.narrow && !self.list_in_front
     }
 
+    /// The pane the running set's view shows in its body, in Tab order: its dashboard, its
+    /// External Secrets screen, its list, or the member block that stands in for them.
+    pub(super) fn set_body_pane(&self, cx: &App) -> Option<(Pane, FocusHandle)> {
+        let run = self.sets.running.as_ref()?;
+        Some(if self.set_empty_state(run, cx).is_some() {
+            (Pane::List, self.set_members_focus.clone())
+        } else if let Some(dashboard) = &run.dashboard {
+            (Pane::Overview, dashboard.read(cx).focus_handle(cx))
+        } else if let Some(screen) = &run.external_secrets {
+            (Pane::List, screen.read(cx).focus_handle(cx))
+        } else {
+            (Pane::List, run.list.read(cx).focus_handle().clone())
+        })
+    }
+
+    /// [`Focus::List`] while the running set's combined list itself has focus.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn set_list_focus(&self, window: &Window, cx: &App) -> Option<Focus> {
+        let run = self.sets.running.as_ref()?;
+        run.list
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+            .then_some(Focus::List)
+    }
+
     /// The running set's main area: the combined list beside the selected row's detail (unless a
     /// right-click's open menu hides the detail it opened), or the detail alone in a narrow
     /// window.
@@ -2223,8 +2256,9 @@ impl Workspace {
         sign_in: &MemberSignIn,
         theme: &Theme,
     ) -> AnyElement {
-        v_flex()
+        let block = link_focus_then(v_flex(), &self.set_members_focus, Rc::new(|_, _| {}))
             .id("set-members-empty")
+            .track_focus(&self.set_members_focus)
             .flex_1()
             .min_h_0()
             .items_center()
@@ -2264,8 +2298,27 @@ impl Workspace {
                         .test_support()
                 },
             ))
-            .test_support()
+            .test_support();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(block)
+            // The pane's focus ring, for Tab.
+            .when(self.sets.members_focused, |el| {
+                el.child(
+                    super::theme::pane_focus_ring(theme)
+                        .id("set-members-focus-ring")
+                        .test_support(),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Notes whether the member block has focus, for its ring: the set view is drawn without the
+    /// window.
+    pub(super) fn follow_set_focus(&mut self, window: &Window) {
+        self.sets.members_focused = self.set_members_focus.is_focused(window);
     }
 
     /// The sidebar's choice, the saved sets and the running set, as data.

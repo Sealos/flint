@@ -27,6 +27,7 @@ use super::super::dashboard::cluster_card::{
 };
 use super::super::dashboard::cross_cluster::CrossClusterProblems;
 use super::super::dashboard::set::AGE_OUT_INTERVAL;
+use super::super::focus::RevealBlocks;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
@@ -91,6 +92,10 @@ pub(in crate::ui) struct HomePage {
     refocus: u8,
     /// Focus was inside the home screen when it was last drawn.
     focus_inside: bool,
+    /// The home screen itself had focus when the window was last drawn.
+    focused: bool,
+    /// Its cards and rows, scrolled into view as Up and Down reach them.
+    blocks: RevealBlocks,
     /// The problem row that held focus when the home screen was last drawn.
     held_row: Option<FocusHandle>,
     /// Pinned activations asked for and not answered yet. The core reads them apart from the
@@ -275,6 +280,7 @@ impl Workspace {
             }
         }
         self.home.focus_inside = inside;
+        self.home.focused = self.home_focus.is_focused(window);
         self.home.held_row = self.home.problems.focused_row(window, cx);
         if self.home_shown(cx)
             && !self.home.reading
@@ -987,7 +993,7 @@ impl Workspace {
     }
 
     /// The home screen, when the main area shows it.
-    pub(super) fn render_home(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_home(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.home_shown(cx) {
             return None;
         }
@@ -1011,9 +1017,11 @@ impl Workspace {
             home::HomeScroll {
                 scope: &self.home_focus,
                 scroll: &self.home.scroll,
+                blocks: &self.home.blocks,
+                focused: self.home.focused,
             },
             super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
-            theme,
+            cx,
         ))
     }
 
