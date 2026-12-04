@@ -557,8 +557,10 @@ fn render_watched(
     actions: &CardActions,
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
-    theme: &Theme,
-) -> impl IntoElement {
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
     let WatchedCard {
         cluster,
         shown,
@@ -579,7 +581,10 @@ fn render_watched(
         _ => theme.warning,
     };
     let body = match card {
-        Some(card) => render_card(&card.card, actions, focus, theme).into_any_element(),
+        Some(card) => render_card(&card.card, actions, focus, theme, &mut |key, part| {
+            reveals.block(key, part, cx).into_any_element()
+        })
+        .into_any_element(),
         // Not read yet: the name and state, in a card's place.
         None => v_flex()
             .w(px(CARD_WIDTH))
@@ -617,51 +622,59 @@ fn render_watched(
         .gap_1()
         .child(body)
         .child(
-            h_flex()
-                .px_1()
-                .gap_2()
-                .justify_between()
-                .text_xs()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .min_w_0()
-                        .child(super::theme::status_dot(
-                            status_color,
-                            *status == KeepWatching::Watching,
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("home-status-{cluster}")))
-                                .aria_label(status_text.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(status_text.clone())
-                                .when_some(*session_tip, |el, tip| {
-                                    el.tooltip(move |window, cx| {
-                                        Tooltip::new(tip).build(window, cx)
+            reveals.block(
+                format!("watched-{cluster}"),
+                h_flex()
+                    .px_1()
+                    .gap_2()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(super::theme::status_dot(
+                                status_color,
+                                *status == KeepWatching::Watching,
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("home-status-{cluster}")))
+                                    .aria_label(status_text.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(status_text.clone())
+                                    .when_some(*session_tip, |el, tip| {
+                                        el.tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
                                     })
-                                })
-                                .test_support(),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        // A click waiting for the sign-in slot can be withdrawn, and is never
-                        // clicked again meanwhile.
-                        .when(*cancel, |el| {
-                            el.child(cancel_sign_in_button(cluster, shown))
-                        })
-                        .when_some(
-                            sign_in.as_ref().filter(|_| waiting_for.is_none()),
-                            |el, sign_in| match sign_in {
-                                Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
-                                Err(why) => el.child(disabled_sign_in_button(cluster, shown, why)),
-                            },
-                        )
-                        .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
-                ),
+                                    .test_support(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            // A click waiting for the sign-in slot can be withdrawn, and is never
+                            // clicked again meanwhile.
+                            .when(*cancel, |el| {
+                                el.child(cancel_sign_in_button(cluster, shown))
+                            })
+                            .when_some(
+                                sign_in.as_ref().filter(|_| waiting_for.is_none()),
+                                |el, sign_in| match sign_in {
+                                    Ok(target) => {
+                                        el.child(sign_in_button(target, shown, on_sign_in))
+                                    }
+                                    Err(why) => {
+                                        el.child(disabled_sign_in_button(cluster, shown, why))
+                                    }
+                                },
+                            )
+                            .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
+                    ),
+                cx,
+            ),
         )
         .when_some(facts, |el, facts| {
             el.child(
@@ -979,10 +992,7 @@ pub(super) fn render(
                         .items_start()
                         .gap_3()
                         .children(view.watched.iter().map(|watched| {
-                            let card = render_watched(watched, actions, on_sign_in, focus, theme);
-                            reveals
-                                .block(format!("card-{}", watched.cluster), card, cx)
-                                .flex_none()
+                            render_watched(watched, actions, on_sign_in, focus, &mut reveals, cx)
                         }))
                         .test_support(),
                 ),

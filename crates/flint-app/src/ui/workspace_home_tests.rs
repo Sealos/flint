@@ -1053,8 +1053,8 @@ async fn tab_reaches_the_home_screen(cx: &mut TestAppContext) {
     assert_eq!(focus(cx, &t), Focus::Home);
 }
 
-// covers UP-33 (#1075): in a window too short for the home screen, the card or row Up and Down
-// move into scrolls into view.
+// covers UP-33 (#1075): in a window too short for the home screen, the control Up and Down move
+// to is inside the view, down to a card's bottom button.
 #[gpui_kit::test]
 async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1064,21 +1064,33 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
         &t,
         &[
             ("kind-alpha", KeepWatching::Watching),
-            ("kind-beta", KeepWatching::Off),
+            ("kind-beta", KeepWatching::Watching),
         ],
     );
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
-    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(220.)));
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(150.)));
     render(cx, &t);
-    let offset =
-        |cx: &mut TestAppContext| t.workspace.read_with(cx, |ws, _| ws.home.scroll.offset().y);
-    assert_eq!(offset(cx), px(0.));
-    // The last control, reached going back round from the screen itself.
-    t.press(cx, "up");
-    render(cx, &t);
-    assert!(offset(cx) < px(0.), "scrolled down to it");
-    // The first control again.
-    t.press(cx, "down");
-    render(cx, &t);
-    assert_eq!(offset(cx), px(0.), "scrolled back up");
+    const IDS: [&str; 3] = ["home-order", "home-open-kind-alpha", "home-open-kind-beta"];
+    for key in ["up", "down"] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            t.press(cx, key);
+            let view = t.find(cx, "home").unwrap().bounds();
+            for id in IDS {
+                let Some(control) = t.find(cx, id) else {
+                    continue;
+                };
+                if control.focused() != Some(true) {
+                    continue;
+                }
+                let at = control.bounds();
+                assert!(
+                    at.top() >= view.top() - px(1.) && at.bottom() <= view.bottom() + px(1.),
+                    "{key}: {id} at {at:?}, outside {view:?}"
+                );
+                seen.insert(id);
+            }
+        }
+        assert_eq!(seen.len(), IDS.len(), "{key} reached {seen:?}");
+    }
 }

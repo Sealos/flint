@@ -448,33 +448,35 @@ impl Render for SetDashboardView {
                             .rounded(theme.radius)
                             .border_1()
                             .border_color(theme.border)
-                            .child(count_link(
+                            .child(reveals.block(
                                 format!("set-total-{name}"),
-                                total.label.to_owned(),
-                                total.value(members),
-                                match (total.known, total.missing) {
-                                    (0, 0) => theme.foreground,
-                                    (0, _) => theme.muted_foreground,
-                                    _ => theme.warning,
-                                },
-                                action.map(|action| Box::new(action) as Box<dyn Action>),
-                                focus,
-                                theme,
+                                count_link(
+                                    format!("set-total-{name}"),
+                                    total.label.to_owned(),
+                                    total.value(members),
+                                    match (total.known, total.missing) {
+                                        (0, 0) => theme.foreground,
+                                        (0, _) => theme.muted_foreground,
+                                        _ => theme.warning,
+                                    },
+                                    action.map(|action| Box::new(action) as Box<dyn Action>),
+                                    focus,
+                                    theme,
+                                ),
+                                cx,
                             ))
                     }),
             )
             .test_support();
-        let totals = reveals.block("totals", totals, cx);
         let cards = h_flex()
             .id("set-dashboard-cards")
             .flex_wrap()
             .items_start()
             .gap_3()
             .children(self.model.cards.iter().map(|card| {
-                let drawn = render_card(card, &open, focus, theme);
-                reveals
-                    .block(format!("card-{}", card.cluster), drawn, cx)
-                    .flex_none()
+                render_card(card, &open, focus, theme, &mut |key, part| {
+                    reveals.block(key, part, cx).into_any_element()
+                })
             }))
             .test_support();
         let screen = link_focus_then(

@@ -452,13 +452,17 @@ fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElemen
         .test_support()
 }
 
+/// Wraps each control of a card, by a key of its own, so the screen can scroll to it.
+pub(in crate::ui) type CardPart<'a> = dyn FnMut(String, AnyElement) -> AnyElement + 'a;
+
 /// Draws `card`. A click on its name or a count performs what `actions` names, from `focus`.
 pub(in crate::ui) fn render_card(
     card: &ClusterCard,
     actions: &CardActions,
     focus: &FocusHandle,
     theme: &Theme,
-) -> impl IntoElement {
+    part: &mut CardPart<'_>,
+) -> impl IntoElement + use<> {
     let cluster = &card.cluster;
     let opens = card.state.counts();
     let title = h_flex()
@@ -487,6 +491,7 @@ pub(in crate::ui) fn render_card(
             .test_support()
             .into_any_element(),
     };
+    let header = part(format!("set-card-open-{cluster}"), header);
     let rows = card
         .tiles
         .iter()
@@ -544,6 +549,12 @@ pub(in crate::ui) fn render_card(
             }
             rows
         });
+    let rows: Vec<_> = rows
+        .collect::<Vec<_>>()
+        .into_iter()
+        .enumerate()
+        .map(|(at, row)| part(format!("set-card-row-{cluster}-{at}"), row))
+        .collect();
     v_flex()
         .id(SharedString::from(format!("set-card-{cluster}")))
         .aria_label(card.description())
@@ -569,7 +580,7 @@ pub(in crate::ui) fn render_card(
                     .test_support(),
             )
         })
-        .children(rows.collect::<Vec<_>>())
+        .children(rows)
         .when(card.cpu.is_some() || card.memory.is_some(), |el| {
             el.child(
                 h_flex()

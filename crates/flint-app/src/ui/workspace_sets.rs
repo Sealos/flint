@@ -98,6 +98,8 @@ pub(super) struct ClusterSets {
     /// The core's answer to whom an opening would admit, before its forwards question.
     _preview: Task<()>,
     _io: Task<()>,
+    /// The member block that stands in for the list has focus, as of this draw.
+    members_focused: bool,
 }
 
 /// The members of an open set that left it: their rows are gone and stay gone.
@@ -217,6 +219,7 @@ impl ClusterSets {
             })
             .collect();
         Self {
+            members_focused: false,
             picking: false,
             picked: Vec::new(),
             saved: Vec::new(),
@@ -2253,16 +2256,9 @@ impl Workspace {
         sign_in: &MemberSignIn,
         theme: &Theme,
     ) -> AnyElement {
-        link_focus_then(v_flex(), &self.set_members_focus, Rc::new(|_, _| {}))
+        let block = link_focus_then(v_flex(), &self.set_members_focus, Rc::new(|_, _| {}))
             .id("set-members-empty")
             .track_focus(&self.set_members_focus)
-            // The pane's focus ring, for Tab.
-            .border_1()
-            .border_color(theme.ring.opacity(0.))
-            .focus({
-                let ring = theme.ring;
-                move |style| style.border_color(ring)
-            })
             .flex_1()
             .min_h_0()
             .items_center()
@@ -2302,8 +2298,27 @@ impl Workspace {
                         .test_support()
                 },
             ))
-            .test_support()
+            .test_support();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(block)
+            // The pane's focus ring, for Tab.
+            .when(self.sets.members_focused, |el| {
+                el.child(
+                    super::theme::pane_focus_ring(theme)
+                        .id("set-members-focus-ring")
+                        .test_support(),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Notes whether the member block has focus, for its ring: the set view is drawn without the
+    /// window.
+    pub(super) fn follow_set_focus(&mut self, window: &Window) {
+        self.sets.members_focused = self.set_members_focus.is_focused(window);
     }
 
     /// The sidebar's choice, the saved sets and the running set, as data.

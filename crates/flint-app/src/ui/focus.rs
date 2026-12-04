@@ -1,13 +1,13 @@
 //! Focus housekeeping for views that close others.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    App, Div, FocusHandle, InteractiveElement, IntoElement, ParentElement as _, ScrollAnchor,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Window, div,
+    App, Bounds, Div, FocusHandle, InteractiveElement, IntoElement, ParentElement as _, Pixels,
+    Point, ScrollHandle, SharedString, Stateful, Styled as _, Window, div, point, px,
 };
 
 use super::dashboard::{FocusNextLink, FocusPreviousLink};
@@ -42,16 +42,29 @@ pub fn link_focus_then<E: InteractiveElement>(
         })
 }
 
-/// A focus handle for each block (a card, a row) of a long screen made of buttons, kept across
-/// frames, so the block Up or Down moved into can be scrolled into view.
+/// A focus handle for each block of a long screen made of buttons, kept from one frame to the
+/// next while the block is drawn, so the block Up or Down moved into can be scrolled into view.
 #[derive(Default)]
 pub struct RevealBlocks(RefCell<HashMap<SharedString, FocusHandle>>);
+
+impl RevealBlocks {
+    /// How many blocks the last frame drew, for tests.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+}
+
+/// Where a block was last drawn, and the scroll offset it was drawn at.
+type DrawnAt = Rc<Cell<Option<(Bounds<Pixels>, Point<Pixels>)>>>;
 
 /// The blocks drawn in one frame of a screen that scrolls with `scroll`.
 pub struct Reveals<'a> {
     blocks: &'a RevealBlocks,
     scroll: &'a ScrollHandle,
-    drawn: Vec<(FocusHandle, ScrollAnchor)>,
+    /// The last frame's handles; those of blocks not drawn again are dropped with this.
+    previous: HashMap<SharedString, FocusHandle>,
+    drawn: Vec<(FocusHandle, DrawnAt)>,
 }
 
 impl<'a> Reveals<'a> {
@@ -59,11 +72,14 @@ impl<'a> Reveals<'a> {
         Self {
             blocks,
             scroll,
+            previous: blocks.0.take(),
             drawn: Vec::new(),
         }
     }
 
-    /// `child` as the block `key`, which names it among the screen's blocks.
+    /// `child` as the block `key`, which names it among the screen's blocks. A block holds one
+    /// control or one line of them: what is revealed is the whole block, so a block taller than
+    /// its control could leave the control out of view.
     pub fn block(
         &mut self,
         key: impl Into<SharedString>,
@@ -72,32 +88,61 @@ impl<'a> Reveals<'a> {
     ) -> Stateful<Div> {
         let key: SharedString = key.into();
         let handle = self
-            .blocks
+            .previous
+            .remove(&key)
+            .unwrap_or_else(|| cx.focus_handle());
+        self.blocks
             .0
             .borrow_mut()
-            .entry(key.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone();
-        let anchor = ScrollAnchor::for_handle(self.scroll.clone());
-        self.drawn.push((handle.clone(), anchor.clone()));
+            .insert(key.clone(), handle.clone());
+        let drawn = DrawnAt::default();
+        self.drawn.push((handle.clone(), drawn.clone()));
+        let scroll = self.scroll.clone();
         div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .on_children_prepainted(move |bounds, _, _| {
+                drawn.set(bounds.first().map(|bounds| (*bounds, scroll.offset())));
+            })
+            .child(child)
             .id(SharedString::from(format!("block-{key}")))
             .track_focus(&handle)
-            .anchor_scroll(Some(anchor))
-            .child(child)
     }
 
     /// What to run after Up or Down: `then`, and the block that took focus scrolls into view.
     pub fn after_move(self, then: AfterMove) -> AfterMove {
-        let drawn = self.drawn;
+        let (drawn, scroll) = (self.drawn, self.scroll.clone());
         Rc::new(move |window, cx| {
             then(window, cx);
-            for (handle, anchor) in &drawn {
-                if handle.contains_focused(window, cx) {
-                    anchor.scroll_to(window, cx);
+            for (handle, at) in &drawn {
+                if handle.contains_focused(window, cx)
+                    && let Some((bounds, offset)) = at.get()
+                {
+                    reveal(&scroll, bounds, offset, window);
                 }
             }
         })
+    }
+}
+
+/// Scrolls `scroll` as little as puts `bounds`, drawn at the offset `at`, inside its view. What
+/// is taller than the view keeps its top edge in it.
+fn reveal(scroll: &ScrollHandle, bounds: Bounds<Pixels>, at: Point<Pixels>, window: &mut Window) {
+    let view = scroll.bounds();
+    let above = view.top() - bounds.top();
+    let below = bounds.bottom() - view.bottom();
+    let shift = if above > px(0.) {
+        above
+    } else if below > px(0.) {
+        -below.min(-above)
+    } else {
+        px(0.)
+    };
+    let target = point(at.x, at.y + shift);
+    if target != scroll.offset() {
+        scroll.set_offset(target);
+        window.refresh();
     }
 }
 
@@ -157,10 +202,33 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement,
-        ParentElement as _, Render, TestAppContext, Window, WindowOptions, div,
+        ParentElement as _, Render, ScrollHandle, TestAppContext, Window, WindowOptions, div,
     };
 
-    use super::release_unfocused_input;
+    use super::{RevealBlocks, Reveals, release_unfocused_input};
+
+    // A block keeps its focus handle while it is drawn frame after frame; one no longer drawn
+    // leaves nothing behind.
+    #[gpui_kit::test]
+    fn only_the_blocks_drawn_keep_a_handle(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (blocks, scroll) = (RevealBlocks::default(), ScrollHandle::new());
+            let frame = |keys: &[&'static str]| {
+                let mut reveals = Reveals::new(&blocks, &scroll);
+                for key in keys {
+                    drop(reveals.block(*key, div(), cx));
+                }
+                let handles = reveals.drawn.iter().map(|(handle, _)| handle.clone());
+                handles.collect::<Vec<_>>()
+            };
+            let first = frame(&["a", "b"]);
+            let second = frame(&["b", "c"]);
+            assert_eq!(second[0], first[1], "b keeps its handle");
+            assert_eq!(blocks.len(), 2, "a is dropped");
+            assert_ne!(frame(&["a"])[0], first[0]);
+            assert_eq!(blocks.len(), 1);
+        });
+    }
 
     /// A window that draws one text field until it is taken away.
     struct Holder {

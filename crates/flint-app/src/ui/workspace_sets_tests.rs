@@ -3149,8 +3149,10 @@ async fn tab_reaches_the_signed_out_members(cx: &mut TestAppContext) {
         tab_until(cx, &t, |cx| within(cx).0),
         "Tab reaches the block"
     );
+    assert!(t.find(cx, "set-members-focus-ring").is_some());
     t.press(cx, "down");
     assert_eq!(within(cx), (false, true), "on one of its buttons");
+    assert!(t.find(cx, "set-members-focus-ring").is_none());
     t.press(cx, "tab");
     assert!(!within(cx).1);
 }

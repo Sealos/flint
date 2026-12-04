@@ -291,6 +291,12 @@ pub fn consent_view<'a>(
     views.get(&row.context).filter(|view| needs_consent(view))
 }
 
+/// Whether the switch drawn for `view` works: not for a sign-in that cannot be shown, nor
+/// while a Save is under way.
+pub fn consent_enabled(page: &SettingsPage, view: &KeepWatchView) -> bool {
+    view.shown_sign_in.is_some() && page.saving.is_none()
+}
+
 /// Under a row the draft turns on, for a cluster whose sign-in runs a command: the background
 /// sign-in switch and the command it names. None otherwise.
 pub fn consent_row(
@@ -309,7 +315,7 @@ pub fn consent_row(
     )))
     .small()
     .checked(page.thresholds.keep_watching.consented(&row.context, view))
-    .disabled(shown.is_none() || page.saving.is_some())
+    .disabled(!consent_enabled(page, view))
     .label(keep_watching::SIGN_IN_LABEL)
     .accessibility_label(format!(
         "{} for {}",

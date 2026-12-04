@@ -202,7 +202,8 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                keep_watching::consent_view(&self.settings_page, row, &views).is_some()
+                keep_watching::consent_view(&self.settings_page, row, &views)
+                    .is_some_and(|view| keep_watching::consent_enabled(&self.settings_page, view))
             })
             .map(|(index, _)| index)
             .collect();
@@ -863,6 +864,23 @@ impl Workspace {
         self.sign_in_switch_focused(index, window, cx)
     }
 
+    /// Holds a Save open, as while the core has not answered one.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_hold_save_for_test(&mut self, cx: &mut Context<Self>) {
+        self.settings_page.saving = Some(super::super::settings_view::Saving {
+            after: Vec::new(),
+            _answer: Task::ready(()),
+            _give_up: Task::ready(()),
+        });
+        cx.notify();
+    }
+
+    /// The element id of the control under the keyboard cursor.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_cursor_for_test(&self) -> Option<String> {
+        self.settings_page.cursor.map(|stop| stop.id().to_string())
+    }
+
     /// The focus around row `index`'s background sign-in switch.
     pub(super) fn sign_in_switch_focus(&self, index: usize, cx: &App) -> Option<FocusHandle> {
         let rows = self.override_rows(cx);
@@ -928,6 +946,27 @@ impl Workspace {
             && let Some(i) = index_of(&pin.context)
         {
             entry.stop = entry.stop.at_row(i);
+        }
+    }
+
+    /// A sign-in switch that stopped working under the keyboard cursor (a Save under way)
+    /// leaves the cursor on its row's Keep watching, and gives its focus back to the view.
+    pub(super) fn leave_disabled_sign_in_switch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Stop::Threshold(ThresholdStop::SignIn(index))) = self.settings_page.cursor else {
+            return;
+        };
+        if !self.settings_page.open || self.overrides_layout(cx).sign_in.contains(&index) {
+            return;
+        }
+        self.settings_page.cursor = Some(Stop::Threshold(ThresholdStop::Keep(index)));
+        if self.sign_in_switch_focused(index, window, cx) {
+            let page = self.settings_page.focus.clone();
+            // After this draw: a focus change during one schedules no frame.
+            window.defer(cx, move |window, cx| window.focus(&page, cx));
         }
     }
 

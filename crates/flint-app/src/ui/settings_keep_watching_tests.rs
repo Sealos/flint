@@ -377,6 +377,41 @@ async fn tab_reaches_a_rows_sign_in_switch_and_space_works_it(cx: &mut TestAppCo
     assert!(!row(cx, &t, "kind-alpha").unwrap().keep_watching);
 }
 
+// covers UP-138 (#1075): a switch drawn disabled, as every one is while a Save is under way,
+// is no Tab stop, and the cursor that was on it waits on its row's Keep watching.
+#[gpui_kit::test]
+async fn tab_skips_a_disabled_sign_in_switch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_overrides(cx, dir.path(), "", plugin_clusters).await;
+    set(cx, &t, "kind-alpha", true);
+    let focused = |cx: &mut TestAppContext| {
+        let workspace = t.workspace.clone();
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            workspace.read(cx).settings_sign_in_focused(0, window, cx)
+        })
+        .unwrap()
+    };
+    assert!((0..40).any(|_| {
+        t.press(cx, "tab");
+        focused(cx)
+    }));
+    t.workspace
+        .update(cx, |ws, cx| ws.settings_hold_save_for_test(cx));
+    assert!(!focused(cx), "the view took focus back");
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.settings_cursor_for_test())
+            .as_deref(),
+        Some("settings-override-0-keep-watching")
+    );
+    for _ in 0..40 {
+        t.press(cx, "tab");
+        assert!(!focused(cx));
+    }
+}
+
 // covers UP-138: with its switch on, a Save keeps the cluster watched and the core gives the
 // consent with that write. Once given, the row asks no more, and a later Save keeps it.
 #[gpui_kit::test]

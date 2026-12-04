@@ -1898,13 +1898,6 @@ impl Render for CombinedResourceList {
             .min_w_0()
             .relative()
             .child(self.render_toolbar(theme))
-            .when(self.focus.is_focused(window), |el| {
-                el.child(
-                    super::super::theme::pane_focus_ring(theme)
-                        .id("combined-list-focus-ring")
-                        .test_support(),
-                )
-            })
             .child(self.render_members(theme))
             .children(self.render_kind_note(theme))
             .children(self.problems_note().map(|text| {
@@ -1937,6 +1930,13 @@ impl Render for CombinedResourceList {
                     .test_support()
             }))
             .child(body)
+            .when(self.focus.is_focused(window), |el| {
+                el.child(
+                    super::super::theme::pane_focus_ring(theme)
+                        .id("combined-list-focus-ring")
+                        .test_support(),
+                )
+            })
             .children(open_menu)
     }
 }
