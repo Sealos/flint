@@ -10,6 +10,7 @@ use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
 };
 use flint_core::cronjob_suspend::SuspendChange;
+use flint_core::cronjob_trigger::JobManifest;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
@@ -93,6 +94,8 @@ fn change_wording(change: &ResourceChange) -> Wording {
             SuspendChange::Suspend => ("Suspend", "Suspend", false),
             SuspendChange::Resume => ("Resume", "Resume", false),
         },
+        // A create, which stops nothing and changes no object: Enter confirms, as for Suspend.
+        ResourceChange::TriggerNow { .. } => ("Start a Job from", "Create Job", false),
         _ => return CAREFUL,
     };
     let at_replicas = match change {
@@ -173,8 +176,51 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             starting_deadline,
             active_jobs,
         } => suspend_lines(*change, *starting_deadline, *active_jobs),
+        ResourceChange::TriggerNow {
+            job,
+            suspended,
+            active_jobs,
+            concurrency_policy,
+        } => trigger_lines(job, *suspended, *active_jobs, concurrency_policy),
         _ => Vec::new(),
     }
+}
+
+/// What triggering a CronJob does, as its live object said at review: the Job it creates, shown
+/// whole as it is sent; that a suspended CronJob's Job runs all the same; the Jobs it reported
+/// running, which this one runs beside; and that its `concurrencyPolicy` does not hold back a
+/// scheduled run for it (the CronJob controller does not count a Job started by hand as active).
+fn trigger_lines(
+    job: &JobManifest,
+    suspended: bool,
+    active_jobs: usize,
+    concurrency_policy: &str,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Creates Job {} now from its jobTemplate, outside its schedule. The CronJob itself does \
+         not change.",
+        single_line(job.name())
+    )];
+    if suspended {
+        lines.push(
+            "It is suspended: this Job runs all the same, and the schedule stays suspended."
+                .to_owned(),
+        );
+    }
+    lines.push(match active_jobs {
+        0 => "No Job it started is running now.".to_owned(),
+        1 => "1 Job it started is running now: this one runs beside it.".to_owned(),
+        n => format!("{n} Jobs it started are running now: this one runs beside them."),
+    });
+    lines.push(format!(
+        "Its concurrencyPolicy ({}) covers the Jobs Kubernetes starts on its schedule, not one \
+         started by hand: a scheduled run can start while this one runs.",
+        single_line(concurrency_policy)
+    ));
+    lines.push(String::new());
+    lines.push("The Job, exactly as it is sent:".to_owned());
+    lines.extend(job.yaml().lines().map(str::to_owned));
+    lines
 }
 
 /// What suspending or resuming a CronJob does, as its live object said at review: the Jobs it
@@ -668,6 +714,9 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
             SuspendChange::Suspend => format!("Suspended {name}: no new Jobs start."),
             SuspendChange::Resume => format!("Resumed {name}: Jobs start on its schedule again."),
         },
+        ResourceChange::TriggerNow { job, .. } => {
+            format!("Created Job {} from {name}.", single_line(job.name()))
+        }
         _ => format!("Changed {name}."),
     }
 }
@@ -1417,6 +1466,76 @@ mod tests {
         let (text, warning) = stored_text(name, &altered, change_done(&suspend, name));
         assert!(warning);
         assert!(!text.contains("Suspended"), "{text}");
+    }
+
+    // covers UP-161: Trigger Now shows the exact Job it creates, says what the live CronJob said
+    // (suspended, Jobs running, its concurrencyPolicy), is confirmed by Enter, and a Job the
+    // cluster altered is not called created.
+    #[test]
+    fn a_cron_jobs_trigger_shows_the_job_and_what_it_does() {
+        use flint_core::cronjob_trigger;
+        use flint_core::write::Stored;
+        use serde_json::json;
+
+        use super::{change_done, stored_text};
+        let live = json!({
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "u"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec": {
+                "containers": [{"name": "report", "image": "busybox"}],
+            }}}}},
+        });
+        let job = cronjob_trigger::job("batch/v1", &live, "x7k2b").unwrap();
+        let change = |suspended, active_jobs| ResourceChange::TriggerNow {
+            job: job.clone(),
+            suspended,
+            active_jobs,
+            concurrency_policy: "Forbid".to_owned(),
+        };
+        let trigger = change(false, 0);
+        let wording = change_wording(&trigger);
+        assert_eq!((wording.ok, wording.deliberate), ("Create Job", false));
+        let text = dialog_text_saying(&target(), wording, &[], &change_lines(&trigger), "prod");
+        assert_eq!(text.title, "Start a Job from web on prod?");
+        assert!(!text.default_cancel, "Enter confirms a create");
+        let lines = change_lines(&trigger);
+        assert_eq!(
+            lines[..3],
+            [
+                "Creates Job nightly-manual-x7k2b now from its jobTemplate, outside its schedule. \
+                 The CronJob itself does not change.",
+                "No Job it started is running now.",
+                "Its concurrencyPolicy (Forbid) covers the Jobs Kubernetes starts on its \
+                 schedule, not one started by hand: a scheduled run can start while this one \
+                 runs.",
+            ]
+        );
+        let shown = lines.join("\n");
+        assert!(shown.ends_with(job.yaml().trim_end()), "{shown}");
+        for expected in [
+            "name: nightly-manual-x7k2b",
+            "cronjob.kubernetes.io/instantiate: manual",
+            "uid: u",
+            "image: busybox",
+        ] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        let suspended = change_lines(&change(true, 2));
+        assert_eq!(
+            suspended[1..3],
+            [
+                "It is suspended: this Job runs all the same, and the schedule stays suspended.",
+                "2 Jobs it started are running now: this one runs beside them.",
+            ]
+        );
+        let name = "demo/nightly on prod";
+        assert_eq!(
+            change_done(&trigger, name),
+            "Created Job nightly-manual-x7k2b from demo/nightly on prod."
+        );
+        let altered = Stored::Altered("the cluster altered its containers".to_owned());
+        let (text, warning) = stored_text(name, &altered, change_done(&trigger, name));
+        assert!(warning);
+        assert!(!text.contains("Created"), "{text}");
     }
 
     // covers UP-140: protecting a node Karpenter had already chosen to disrupt is allowed, but
