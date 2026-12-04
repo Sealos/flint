@@ -1398,6 +1398,7 @@ impl Workspace {
         self.tell_detail_sessions_blocked(cx);
         self.tell_shells_protected(cx);
         self.check_set_row(cx);
+        self.check_set_watch_note(cx);
         let model = self.model.read(cx);
         let active = model.active.clone();
         let core = model.core().clone();

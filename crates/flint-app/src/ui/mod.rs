@@ -76,6 +76,7 @@ mod row_menu;
 mod row_menu_cursor;
 mod set_kinds;
 mod set_members;
+mod set_watch;
 mod settings_draft;
 mod settings_field;
 mod settings_keep_watching;

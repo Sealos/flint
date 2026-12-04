@@ -368,6 +368,14 @@ pub(crate) enum Request {
         member: AdmittedMember,
         reply: oneshot::Sender<Option<String>>,
     },
+    /// Keeps the open set's `members` watched, each at the definition and route the set admitted
+    /// it on, in one settings write ([`CoreHandle::watch_set`]).
+    WatchSet {
+        members: Vec<AdmittedMember>,
+        /// How many times each member's grant was ended when asked: an Off since refuses it.
+        revoked: std::collections::HashMap<ClusterId, u64>,
+        reply: oneshot::Sender<crate::keep_watching::SetWatchOutcome>,
+    },
     /// Signs `member` in once, now, if it is still on the definitions the view showed
     /// ([`CoreHandle::sign_in_member`]).
     SignInMember {
@@ -1350,6 +1358,44 @@ impl CoreHandle {
             }
             rx.await
                 .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// For "Watch Set" on an open cluster set (#1067): saves Keep Watching on for each of
+    /// `members`, as the set admitted it. Each must still be on the exact definition (its whole
+    /// context, cluster and user entries) and route (server and proxy) it was admitted on, and
+    /// not turned off or disconnected since this call; any other is refused, with why. The rest
+    /// are checked as a Settings save is, the cap counting every saved entry and the session's
+    /// choices, and written in one settings write, or none of them is. It gives no background
+    /// sign-in consent: a member whose sign-in runs a command waits for its own toggle.
+    pub fn watch_set(
+        &self,
+        members: &[AdmittedMember],
+    ) -> impl Future<Output = crate::keep_watching::SetWatchOutcome> + Send + 'static {
+        let revoked = members
+            .iter()
+            .map(|member| {
+                let id = member.context().to_owned();
+                let count = self.kept.revocations(&id);
+                (id, count)
+            })
+            .collect();
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::WatchSet {
+            members: members.to_vec(),
+            revoked,
+            reply,
+        });
+        async move {
+            let not_sent = |why: &str| crate::keep_watching::SetWatchOutcome {
+                not_written: Some(why.to_owned()),
+                ..Default::default()
+            };
+            if sent.is_err() {
+                return not_sent("the core is not running");
+            }
+            rx.await
+                .unwrap_or_else(|_| not_sent("the core stopped before answering"))
         }
     }
 

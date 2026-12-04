@@ -328,6 +328,8 @@ pub struct OpenSetState {
     pub groups: Vec<SetGroupState>,
     /// Saved members the core left out when the set opened.
     pub left_out: Vec<String>,
+    /// What "Watch Set" last did for this view: members turned on, and each skipped with why.
+    pub watch_note: Option<String>,
     pub list: ListState,
     /// The set's dashboard, while it is open in place of the list.
     pub dashboard: Option<SetDashboardState>,
@@ -481,6 +483,9 @@ pub struct SetMemberState {
     /// What the set's bar says is wrong with it (`Changed`, `Failed`, ...).
     pub note: Option<String>,
     pub tag: Option<flint_core::settings::ClusterTag>,
+    /// Its watch, background sign-in and alert state, as the set bar shows it
+    /// ("watching · alerts on").
+    pub watch: String,
 }
 
 /// One cluster's section of a grouped combined list.

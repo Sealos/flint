@@ -42,6 +42,7 @@ mod helm;
 mod history;
 mod keep_watching;
 mod keep_watching_lists;
+mod keep_watching_set;
 mod member_sign_in;
 mod proxy_change;
 mod running_set;
@@ -370,6 +371,12 @@ enum Internal {
         writes: Vec<settings::SettingsWrite>,
         revoked: HashMap<ClusterId, u64>,
         reply: tokio::sync::oneshot::Sender<Result<Arc<Settings>, String>>,
+    },
+    /// Keep a cluster set's members watched, then say how ([`crate::CoreHandle::watch_set`]).
+    WatchSet {
+        members: Vec<crate::handle::AdmittedMember>,
+        revoked: HashMap<ClusterId, u64>,
+        reply: tokio::sync::oneshot::Sender<crate::keep_watching::SetWatchOutcome>,
     },
     Connected {
         cluster: ClusterId,
@@ -1121,6 +1128,17 @@ impl ClusterManager {
             Request::CheckMember { member, reply } => {
                 let _ = reply.send(self.member_changed(&member));
             }
+            Request::WatchSet {
+                members,
+                revoked,
+                reply,
+            } => {
+                let _ = self.internal_tx.send(Internal::WatchSet {
+                    members,
+                    revoked,
+                    reply,
+                });
+            }
             Request::SignInMember {
                 member,
                 definition,
@@ -1669,6 +1687,14 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Internal::ProxyReportDue { change } => self.proxy_report_due(change),
+            Internal::WatchSet {
+                members,
+                revoked,
+                reply,
+            } => {
+                let outcome = self.watch_set(&members, &revoked).await;
+                let _ = reply.send(outcome);
+            }
             Internal::WriteSettings {
                 writes,
                 revoked,
