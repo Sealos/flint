@@ -958,15 +958,27 @@ async fn quitting_kills_a_running_plugin_and_starts_nothing() {
 
 /// Holds the settings file's save lock until dropped, and starts a save that waits for it, so the
 /// manager's queue is stuck behind a contended write.
+///
+/// The lock is taken blocking: right after an approval the manager may still be saving the
+/// background sign-in consent with the entry (#1016), which holds the lock for that one save. The
+/// wait ends when that save lets go; a save not started yet waits for this lock instead.
 async fn stall_the_manager_on_a_save(f: &Fixture) -> std::fs::File {
     use std::os::fd::AsRawFd as _;
     let config_dir = f.core.dir.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let lock = std::fs::File::create(config_dir.join("settings.toml.lock")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let lock = tokio::time::timeout(
+        WAIT,
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: flock on a descriptor `lock` owns.
+            let taken = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+            assert_eq!(taken, 0, "{}", std::io::Error::last_os_error());
+            lock
+        }),
+    )
+    .await
+    .expect("an in-flight save lets go of the lock")
+    .unwrap();
     let definition = f.core.handle.keep_watching().await["a"].definition;
     f.core.handle.send(Command::SetKeepWatching {
         cluster: "a".to_owned(),
