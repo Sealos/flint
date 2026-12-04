@@ -24,9 +24,11 @@ use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
+use flint_core::incident_history::IncidentStore;
+
 use super::{
-    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_RECENT,
-    MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
+    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_PER_CLUSTER,
+    MAX_RECENT, MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
     out_of_scope_kinds, reading, send_batch, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
@@ -1268,8 +1270,8 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
             untracked: 0,
             highest: None,
         });
-        center.tracker.record(event.clone(), &input);
-        let tag = center.tracker.record(event, &input).tag;
+        center.tracker.record(event.clone(), &input, at(600));
+        let tag = center.tracker.record(event, &input, at(600)).tag;
         cx.notify();
         tag
     });
@@ -1336,7 +1338,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             watching: false,
             deliver: true,
         };
-        center.tracker.record(event, &input).tag
+        center.tracker.record(event, &input, at(600)).tag
     });
 
     center.update(cx, |center, cx| center.investigate(&tag, cx));
@@ -1378,21 +1380,21 @@ fn eviction_prefers_the_oldest_acknowledged_then_non_raised_then_raised_alert() 
     let recovery = AlertEvent::ClusterAvailable {
         cluster: input.cluster.clone(),
     };
-    let older_recovery = tracker.record(recovery.clone(), &input);
-    let newer_recovery = tracker.record(recovery, &input);
-    let older_ack = tracker.record(event.clone(), &input);
-    let newer_ack = tracker.record(event.clone(), &input);
+    let older_recovery = tracker.record(recovery.clone(), &input, at(600));
+    let newer_recovery = tracker.record(recovery, &input, at(600));
+    let older_ack = tracker.record(event.clone(), &input, at(600));
+    let newer_ack = tracker.record(event.clone(), &input, at(600));
     tracker.acknowledge(&newer_ack.tag);
     tracker.acknowledge(&older_ack.tag);
-    while tracker.recent.len() < MAX_RECENT {
-        tracker.record(event.clone(), &input);
+    while tracker.recent.len() < MAX_PER_CLUSTER {
+        tracker.record(event.clone(), &input, at(600));
     }
 
     for next in [older_ack, newer_ack, older_recovery, newer_recovery, first] {
         assert!(tracker.find(&next.tag).is_some());
-        tracker.record(event.clone(), &input);
+        tracker.record(event.clone(), &input, at(600));
         assert!(tracker.find(&next.tag).is_none());
-        assert_eq!(tracker.recent.len(), MAX_RECENT);
+        assert_eq!(tracker.recent.len(), MAX_PER_CLUSTER);
     }
 }
 
@@ -1540,15 +1542,16 @@ fn delivery_records_the_refusal_and_the_list_is_bounded() {
     assert!(!Delivery::Accepted.text().contains("shown"));
 
     let input = input(&prod, Reading::Lost);
-    for _ in 0..MAX_RECENT + 5 {
+    for _ in 0..MAX_PER_CLUSTER + 5 {
         tracker.record(
             AlertEvent::ClusterAvailable {
                 cluster: Arc::from(PROD),
             },
             &input,
+            at(600),
         );
     }
-    assert_eq!(tracker.recent().count(), MAX_RECENT);
+    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER);
 }
 
 #[test]
@@ -1597,7 +1600,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             watching: false,
             deliver: true,
         };
-        center.tracker.record(event, &input).tag
+        center.tracker.record(event, &input, at(600)).tag
     });
     center.update(cx, |center, cx| center.open(&tag, cx));
     // The person navigates before the answer: a pick of kind-beta.
@@ -1707,7 +1710,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             watching: false,
             deliver: true,
         };
-        center.tracker.record(event, &input).tag
+        center.tracker.record(event, &input, at(600)).tag
     });
     // The person navigates (Show Cluster Set List) before the core answers: the model moves to
     // the alert's cluster with the click already cancelled.
@@ -2169,10 +2172,10 @@ fn a_summary_of_recoveries_alone_is_not_counted_unacknowledged() {
             highest: None,
         })
     };
-    tracker.record(summary(0, 0), &input);
+    tracker.record(summary(0, 0), &input, at(600));
     assert_eq!(tracker.unacknowledged_count(), 0);
-    tracker.record(summary(1, 0), &input);
-    tracker.record(summary(0, 1), &input);
+    tracker.record(summary(1, 0), &input, at(600));
+    tracker.record(summary(0, 1), &input, at(600));
     assert_eq!(tracker.unacknowledged_count(), 2);
 }
 
@@ -2236,4 +2239,287 @@ async fn show_alerts_reaches_the_inbox_on_home(cx: &mut TestAppContext) {
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
     assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+}
+
+/// The history `tracker` would save, read back by a tracker of a new run.
+fn restarted(tracker: &AlertTracker) -> AlertTracker {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(dir.path());
+    store.save(1, tracker.incidents()).unwrap();
+    let mut next = AlertTracker::new("next".to_owned());
+    next.restore(store.load());
+    next
+}
+
+#[test]
+fn an_incident_is_listed_again_once_its_context_shows_the_same_server() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let sent = raised(&mut before, &prod, "n1");
+    before.delivered(&sent.tag, Delivery::Accepted);
+    before.acknowledge(&sent.tag);
+    let mut tracker = restarted(&before);
+
+    // Nothing shows its context yet, or only on another server: kept, not listed.
+    assert!(!tracker.resume(at(700), |_| None));
+    let mut elsewhere = connected(PROD);
+    elsewhere.info.server = Some(format!("{SERVER}/"));
+    tracker.observe(&[input(&elsewhere, Reading::NotWatched)], at(700));
+    assert_eq!(tracker.recent().count(), 0);
+    assert_eq!(tracker.incidents(), before.incidents());
+
+    // Back, in a run that numbers its slots differently.
+    let mut back = connected(PROD);
+    (back.generation, back.definition) = (7, 9);
+    tracker.observe(&[input(&back, Reading::NotWatched)], at(800));
+    let listed: Vec<_> = tracker.recent().collect();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].earlier_run && listed[0].acknowledged);
+    assert_eq!(listed[0].delivery, Delivery::Accepted);
+    assert_eq!(listed[0].at, at(600));
+    assert_eq!(listed[0].notification.title, sent.title);
+    assert_eq!(listed[0].notification.body, sent.body);
+    assert_ne!(listed[0].notification.tag, sent.tag);
+    assert!(tracker.find(&sent.tag).is_none());
+    assert_eq!(tracker.incidents(), before.incidents());
+}
+
+#[test]
+fn an_incident_recorded_while_muted_survives_a_restart_and_keeps_new_ones_apart() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut before = tracker();
+    let calm = snapshot(PROD, Vec::new(), at(0));
+    before.observe(&[quiet(&prod, feed_of(&calm, &discovery))], at(0));
+    let bad = snapshot(PROD, vec![bad_node(PROD, "n1")], at(600));
+    before.observe(&[quiet(&prod, feed_of(&bad, &discovery))], at(600));
+
+    let mut tracker = restarted(&before);
+    // What is still broken is the new run's baseline, and a new problem is listed above the old.
+    assert!(feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(900)).is_empty());
+    let both = vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")];
+    let sent = feed(&mut tracker, &prod, both, at(1000));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let listed: Vec<_> = tracker.recent().collect();
+    assert_eq!(listed.len(), 2);
+    assert!(!listed[0].earlier_run && listed[1].earlier_run);
+    assert_eq!(listed[1].delivery, Delivery::Off);
+    assert_eq!(tracker.unacknowledged_count(), 2);
+}
+
+#[test]
+fn a_snooze_and_an_unanswered_delivery_survive_a_restart() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let sent = raised(&mut before, &prod, "n1");
+    assert!(before.snooze(&sent.tag, at(600)));
+    let mut tracker = restarted(&before);
+    tracker.resume(at(600), |_| Some(AlertOrigin::of(&prod)));
+    assert_eq!(tracker.unacknowledged_count(), 0);
+    let delivery = &tracker.recent().next().unwrap().delivery;
+    assert_eq!(delivery.state(), "unknown");
+    assert!(tracker.expire_snoozes(at(600 + 60 * 60)));
+    assert_eq!(tracker.unacknowledged_count(), 1);
+}
+
+#[test]
+fn an_incident_of_an_earlier_run_acts_only_on_a_context_with_its_server() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    raised(&mut before, &prod, "n1");
+    let mut tracker = restarted(&before);
+    tracker.resume(at(600), |_| Some(AlertOrigin::of(&prod)));
+    let listed = tracker.recent().next().unwrap().clone();
+
+    let mut redefined = connected(PROD);
+    (redefined.generation, redefined.definition) = (3, 4);
+    let now = [redefined];
+    let origin = listed.origin_now(&now);
+    assert!(check_origin(PROD, &origin, &now, PROD).is_ok());
+    let mut repointed = connected(PROD);
+    repointed.info.server = Some("https://elsewhere.example".into());
+    let now = [repointed];
+    let origin = listed.origin_now(&now);
+    let refused = check_origin(PROD, &origin, &now, PROD).unwrap_err();
+    assert!(refused.contains("changed since"), "{refused}");
+    // An alert of this run holds the exact context that raised it.
+    let live = before.recent().next().unwrap();
+    let now = [connected(PROD)];
+    assert_eq!(live.origin_now(&now), AlertOrigin::of(&prod));
+    let mut redefined = connected(PROD);
+    redefined.definition = 4;
+    let now = [redefined];
+    assert!(check_origin(PROD, &live.origin_now(&now), &now, PROD).is_err());
+}
+
+#[test]
+fn a_removed_context_leaves_the_history() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    raised(&mut before, &prod, "n1");
+    let mut tracker = restarted(&before);
+    tracker.resume(at(600), |_| Some(AlertOrigin::of(&prod)));
+    tracker.observe(&[input(&connected("other"), Reading::NotWatched)], at(700));
+    assert_eq!(tracker.incidents(), Vec::new());
+}
+
+#[test]
+fn a_full_cluster_keeps_every_incident_of_the_others() {
+    let mut tracker = tracker();
+    let other = connected("other");
+    let prod = connected(PROD);
+    let recovery = |cluster: &str| AlertEvent::ClusterAvailable {
+        cluster: Arc::from(cluster),
+    };
+    tracker.record(recovery("other"), &input(&other, Reading::Lost), at(0));
+    for second in 1..=MAX_RECENT as i64 {
+        tracker.record(recovery(PROD), &input(&prod, Reading::Lost), at(second));
+    }
+    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER + 1);
+    assert_eq!(tracker.incidents().len(), MAX_PER_CLUSTER + 1);
+}
+
+#[gpui_kit::test]
+async fn the_center_saves_each_change_and_lists_it_in_the_next_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let history = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let open = |cx: &mut TestAppContext| {
+        let (model, store) = (t.model.clone(), IncidentStore::new(history.path()));
+        cx.update(|cx| {
+            cx.new(|cx| {
+                AlertCenter::with_history(model, Arc::new(FreedesktopSender), Some(store), cx)
+            })
+        })
+    };
+    let first = open(cx);
+    first.update(cx, |center, cx| {
+        let context = center.model.read(cx).clusters[0].info.name.clone();
+        let tag = center.summary_alert_for_test(&context, cx);
+        assert!(center.tracker.acknowledge(&tag));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let saved = flint_core::incident_history::load(history.path());
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].acknowledged);
+
+    let next = open(cx);
+    next.read_with(cx, |center, _| {
+        let recent = center.view_state().recent;
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].earlier_run && recent[0].acknowledged);
+    });
+}
+
+#[test]
+fn a_context_removed_while_its_incidents_wait_takes_them_from_the_history() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    raised(&mut before, &prod, "n1");
+    let other = input(&connected("other"), Reading::NotWatched);
+
+    // Never listed in this run: it may belong to another kubeconfig.
+    let mut tracker = restarted(&before);
+    tracker.observe(std::slice::from_ref(&other), at(700));
+    assert_eq!(tracker.incidents(), before.incidents());
+
+    // Listed on another server, then removed.
+    let mut repointed = connected(PROD);
+    repointed.info.server = Some("https://elsewhere.example".into());
+    tracker.observe(&[input(&repointed, Reading::NotWatched)], at(800));
+    assert_eq!(tracker.incidents(), before.incidents());
+    tracker.observe(&[other], at(900));
+    assert_eq!(tracker.incidents(), Vec::new());
+}
+
+#[test]
+fn each_server_of_a_context_keeps_its_own_incidents() {
+    let prod = connected(PROD);
+    let mut repointed = connected(PROD);
+    repointed.info.server = Some("https://elsewhere.example".into());
+    let mut tracker = tracker();
+    let recovery = || AlertEvent::ClusterAvailable {
+        cluster: Arc::from(PROD),
+    };
+    tracker.record(recovery(), &input(&prod, Reading::Lost), at(0));
+    for second in 1..=MAX_PER_CLUSTER as i64 + 3 {
+        tracker.record(recovery(), &input(&repointed, Reading::Lost), at(second));
+    }
+    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER + 1);
+    assert_eq!(tracker.incidents().len(), MAX_PER_CLUSTER + 1);
+}
+
+#[test]
+fn a_restored_incident_is_weighed_with_those_already_listed() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let event = || AlertEvent::ClusterAvailable {
+        cluster: Arc::from(PROD),
+    };
+    let old = before.record(event(), &input(&prod, Reading::Lost), at(0));
+    before.acknowledge(&old.tag);
+
+    let mut tracker = restarted(&before);
+    for second in 1..=MAX_PER_CLUSTER as i64 {
+        tracker.record(event(), &input(&prod, Reading::Lost), at(second));
+    }
+    tracker.resume(at(700), |_| Some(AlertOrigin::of(&prod)));
+    // The restored one is acknowledged, so it is the one to go, not a live one.
+    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER);
+    assert!(tracker.recent().all(|r| !r.earlier_run));
+}
+
+#[test]
+fn a_snooze_that_ran_out_while_closed_is_cleared_on_restore() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let sent = raised(&mut before, &prod, "n1");
+    assert!(before.snooze(&sent.tag, at(600)));
+    let mut tracker = restarted(&before);
+    tracker.resume(at(600 + 60 * 60), |_| Some(AlertOrigin::of(&prod)));
+    assert_eq!(tracker.recent().next().unwrap().snoozed_until, None);
+    assert_eq!(tracker.unacknowledged_count(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_notification_pushed_out_of_the_permission_queue_says_it_was_not_sent(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let model = t.model.clone();
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
+    center.update(cx, |center, cx| {
+        let context = center.model.read(cx).clusters[0].info.name.clone();
+        let tags: Vec<String> = (0..=super::MAX_HELD)
+            .map(|_| center.summary_alert_for_test(&context, cx))
+            .collect();
+        for tag in &tags {
+            let notification = center.tracker.find(tag).unwrap().notification.clone();
+            center.tracker.delivered(tag, Delivery::AwaitingPermission);
+            center.hold(notification);
+        }
+        assert_eq!(center.held.len(), super::MAX_HELD);
+        let delivery = |tag: &str| center.tracker.find(tag).unwrap().delivery.clone();
+        assert_eq!(delivery(&tags[0]), Delivery::Dropped);
+        assert_eq!(delivery(&tags[1]), Delivery::AwaitingPermission);
+    });
+}
+
+#[test]
+fn an_earlier_years_incident_says_its_year() {
+    let zone = jiff::tz::TimeZone::UTC;
+    let raised: Timestamp = "2026-12-31T23:05:00Z".parse().unwrap();
+    let later: Timestamp = "2026-12-31T23:30:00Z".parse().unwrap();
+    let next_year: Timestamp = "2027-01-01T00:30:00Z".parse().unwrap();
+    assert_eq!(
+        super::earlier_run_label(raised, later, &zone),
+        "From an earlier run, Dec 31, 23:05"
+    );
+    assert_eq!(
+        super::earlier_run_label(raised, next_year, &zone),
+        "From an earlier run, Dec 31 2026, 23:05"
+    );
 }
