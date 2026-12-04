@@ -2651,6 +2651,11 @@ enum DanglingLink {
     Replace,
 }
 
+/// [`write_atomic`] for another of Flint's own files: owner-only, replacing a dangling link.
+pub(crate) fn write_private_atomic(path: &Path, text: &str) -> Result<(), SettingsError> {
+    write_atomic(path, text, DanglingLink::Replace)
+}
+
 /// Writes through a temporary file and a rename, so a reader (another Flint, or the settings file
 /// watch) never sees a half-written file.
 fn write_atomic(path: &Path, text: &str, dangling: DanglingLink) -> Result<(), SettingsError> {
