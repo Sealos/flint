@@ -55,7 +55,7 @@ use super::list::combined::{
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
     RemoveKubeconfigPath,
 };
@@ -2517,11 +2517,6 @@ const EDIT_PATH: &[Arg] = &[arg(
     "absolute folders separated by colons; empty uses the login shell's",
     ArgKind::Text,
 )];
-const EDIT_HELM: &[Arg] = &[arg(
-    "path",
-    "the helm binary, absolute or under ~; empty finds it on PATH",
-    ArgKind::Text,
-)];
 const KUBECONFIG_PATH: &[Arg] = &[arg(
     "path",
     "a kubeconfig file, absolute or under ~",
@@ -3093,12 +3088,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit PATH…",
             "Set the PATH override in the Settings draft.",
             EDIT_PATH,
-        )
-        .of(C::Flint, S::Settings),
-        Spec::with_args::<EditHelmPath>(
-            "Edit Helm Path…",
-            "Set the helm binary in the Settings draft.",
-            EDIT_HELM,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditProtectLocalClusters>(

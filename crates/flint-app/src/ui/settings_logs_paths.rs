@@ -1,8 +1,8 @@
 //! The Logs, Paths and Write safety sections of the Settings view (#742): the three log buffer
-//! limits, the extra kubeconfig files, the `PATH` and `helm` overrides, and
+//! limits, the extra kubeconfig files, the `PATH` override, and
 //! `protect_local_clusters`.
 //!
-//! The limits and the two overrides are text fields ([`TextField`]). What is typed is checked as
+//! The limits and the `PATH` override are text fields ([`TextField`]). What is typed is checked as
 //! it is typed ([`TextField::parse`]): a valid value is an edit in the draft, an invalid one is
 //! held in the draft as rejected, with why under its field; Save then shows that field instead
 //! of writing, until it is fixed or reverted. Each field
@@ -69,14 +69,6 @@ pub struct EditPathOverride {
     pub path: String,
 }
 
-/// Set the `helm` binary in the Settings draft; empty finds it on `PATH`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = settings, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct EditHelmPath {
-    pub path: String,
-}
-
 /// Add a kubeconfig file to the list in the Settings draft.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = settings, no_json)]
@@ -129,16 +121,14 @@ pub enum TextField {
     LogBufferMib,
     LogTotalMib,
     Path,
-    Helm,
 }
 
 impl TextField {
-    pub const ALL: [TextField; 5] = [
+    pub const ALL: [TextField; 4] = [
         TextField::LogBufferLines,
         TextField::LogBufferMib,
         TextField::LogTotalMib,
         TextField::Path,
-        TextField::Helm,
     ];
 
     /// The section it is in.
@@ -147,7 +137,7 @@ impl TextField {
             TextField::LogBufferLines | TextField::LogBufferMib | TextField::LogTotalMib => {
                 Section::Logs
             }
-            TextField::Path | TextField::Helm => Section::Paths,
+            TextField::Path => Section::Paths,
         }
     }
 
@@ -157,7 +147,6 @@ impl TextField {
             TextField::LogBufferMib => Field::LogBufferMib,
             TextField::LogTotalMib => Field::LogTotalMib,
             TextField::Path => Field::Path,
-            TextField::Helm => Field::Helm,
         }
     }
 
@@ -168,7 +157,6 @@ impl TextField {
             TextField::LogBufferMib => "settings-log-buffer-mib",
             TextField::LogTotalMib => "settings-log-total-mib",
             TextField::Path => "settings-path",
-            TextField::Helm => "settings-helm",
         }
     }
 
@@ -176,7 +164,6 @@ impl TextField {
         match self {
             TextField::LogBufferLines | TextField::LogBufferMib | TextField::LogTotalMib => "",
             TextField::Path => "The login shell's PATH",
-            TextField::Helm => "helm on PATH",
         }
     }
 
@@ -187,11 +174,6 @@ impl TextField {
             TextField::LogBufferMib => settings.log_buffer_mib.to_string(),
             TextField::LogTotalMib => settings.log_total_mib.to_string(),
             TextField::Path => settings.path.clone().unwrap_or_default(),
-            TextField::Helm => settings
-                .helm
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
         }
     }
 
@@ -209,7 +191,6 @@ impl TextField {
                 bounded(text, LOG_TOTAL_MIB_RANGE, "MiB").map(Change::LogTotalMib)
             }
             TextField::Path => parse_path_override(text).map(Change::Path),
-            TextField::Helm => parse_helm(text).map(Change::Helm),
         }
     }
 }
@@ -265,20 +246,6 @@ fn parse_path_override(text: &str) -> Result<Option<String>, String> {
         )),
         None => Ok(Some(text.to_owned())),
     }
-}
-
-/// The `helm` binary: empty is the one on `PATH`; otherwise a path, absolute or under `~`. It is
-/// checked as typed without looking at the disk, which could stall the window on a slow mount;
-/// Flint checks the binary itself when it runs helm.
-fn parse_helm(text: &str) -> Result<Option<PathBuf>, String> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let path = PathBuf::from(text);
-    if !is_storable_path(&path) {
-        return Err("Use an absolute path, or one that starts with ~/.".into());
-    }
-    Ok(Some(path))
 }
 
 /// Whether `path` names a file Flint can store and read: absolute or under `~`, and there.
@@ -388,11 +355,7 @@ pub fn logs_stops() -> Vec<Stop> {
 /// The stops of the Paths section with `kubeconfigs` files listed, in Tab order.
 pub fn paths_stops(kubeconfigs: usize) -> Vec<Stop> {
     let mut stops: Vec<Stop> = (0..kubeconfigs).map(Stop::RemoveKubeconfig).collect();
-    stops.extend([
-        Stop::AddKubeconfig,
-        Stop::Text(TextField::Path),
-        Stop::Text(TextField::Helm),
-    ]);
+    stops.extend([Stop::AddKubeconfig, Stop::Text(TextField::Path)]);
     stops
 }
 
@@ -421,7 +384,6 @@ fn error_id(field: TextField) -> &'static str {
         TextField::LogBufferMib => "settings-log-buffer-mib-error",
         TextField::LogTotalMib => "settings-log-total-mib-error",
         TextField::Path => "settings-path-error",
-        TextField::Helm => "settings-helm-error",
     }
 }
 
@@ -541,22 +503,12 @@ pub fn paths_body(page: &SettingsPage, shown: &Settings, theme: &Theme) -> Vec<A
     rows.push(
         group(
             "PATH",
-            "Where Flint finds kubectl plugins, helm and credential helpers: absolute folders \
+            "Where Flint finds kubectl plugins and credential helpers: absolute folders \
              separated by colons. Empty uses the login shell's PATH. Applies after a restart.",
             draft.is_edited(&Field::Path),
             theme,
         )
         .children(text_input(page, TextField::Path, theme))
-        .into_any_element(),
-    );
-    rows.push(
-        group(
-            "helm",
-            "The helm binary for Helm releases. Empty finds helm on PATH.",
-            draft.is_edited(&Field::Helm),
-            theme,
-        )
-        .children(text_input(page, TextField::Helm, theme))
         .into_any_element(),
     );
     rows
@@ -576,7 +528,6 @@ pub fn content_row(stop: Stop, kubeconfigs: usize) -> Option<usize> {
         Stop::RemoveKubeconfig(index) => Some(1 + index),
         Stop::AddKubeconfig => Some(add),
         Stop::Text(TextField::Path) => Some(add + 1),
-        Stop::Text(TextField::Helm) => Some(add + 2),
         Stop::Network(stop) => Some(stop.row()),
         Stop::Appearance(_)
         | Stop::Keymap(_)

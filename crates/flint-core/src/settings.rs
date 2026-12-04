@@ -459,8 +459,6 @@ pub struct Settings {
     pub kubeconfig_paths: Vec<PathBuf>,
     /// Overrides the `PATH` resolved from the login shell.
     pub path: Option<String>,
-    /// Overrides the `helm` binary found on `PATH`.
-    pub helm: Option<PathBuf>,
     /// Global watch mode.
     pub watch_mode: WatchMode,
     /// Per-cluster watch mode overrides, keyed by context name.
@@ -609,7 +607,6 @@ impl Default for Settings {
             protect_local_clusters: false,
             kubeconfig_paths: Vec::new(),
             path: None,
-            helm: None,
             watch_mode: WatchMode::default(),
             cluster_watch_mode: BTreeMap::new(),
             cluster_names: BTreeMap::new(),
@@ -964,7 +961,6 @@ const SETTINGS_KEYS: &[&str] = &[
     "protect_local_clusters",
     "kubeconfig_paths",
     "path",
-    "helm",
     "watch_mode",
     "cluster_watch_mode",
     "cluster_names",
@@ -1535,7 +1531,6 @@ pub enum SettingsField {
     LogTotalMib,
     KubeconfigPaths,
     Path,
-    Helm,
 }
 
 impl SettingsField {
@@ -1577,7 +1572,6 @@ impl SettingsField {
             SettingsField::LogTotalMib => "log_total_mib".to_owned(),
             SettingsField::KubeconfigPaths => "kubeconfig_paths".to_owned(),
             SettingsField::Path => "path".to_owned(),
-            SettingsField::Helm => "helm".to_owned(),
             SettingsField::ProtectLocalClusters => "protect_local_clusters".to_owned(),
         }
     }
@@ -1628,8 +1622,6 @@ pub enum SettingsWrite {
     KubeconfigPaths(Vec<PathBuf>),
     /// The `PATH` override; `None` uses the login shell's.
     Path(Option<String>),
-    /// The `helm` binary; `None` finds it on `PATH`.
-    Helm(Option<PathBuf>),
     /// Whether known local clusters are protected too. Turning it off needs a real file lock and
     /// the settings the person confirmed it over; a save holding it is refused if the file no
     /// longer holds them ([`SettingsWrite::write_all`]).
@@ -1683,7 +1675,6 @@ impl SettingsWrite {
             SettingsWrite::LogTotalMib(_) => SettingsField::LogTotalMib,
             SettingsWrite::KubeconfigPaths(_) => SettingsField::KubeconfigPaths,
             SettingsWrite::Path(_) => SettingsField::Path,
-            SettingsWrite::Helm(_) => SettingsField::Helm,
             SettingsWrite::ProtectLocalClusters { .. } => SettingsField::ProtectLocalClusters,
         }
     }
@@ -1704,7 +1695,6 @@ impl SettingsWrite {
             SettingsWrite::LogTotalMib(_) => "the total log memory",
             SettingsWrite::KubeconfigPaths(_) => "the kubeconfig paths",
             SettingsWrite::Path(_) => "the PATH override",
-            SettingsWrite::Helm(_) => "the helm path",
             SettingsWrite::ProtectLocalClusters { .. } => "local cluster protection",
         }
     }
@@ -1742,7 +1732,6 @@ impl SettingsWrite {
             SettingsWrite::LogTotalMib(n) => settings.log_total_mib == *n,
             SettingsWrite::KubeconfigPaths(paths) => settings.kubeconfig_paths == *paths,
             SettingsWrite::Path(path) => settings.path == *path,
-            SettingsWrite::Helm(helm) => settings.helm == *helm,
             SettingsWrite::ProtectLocalClusters { on, .. } => {
                 settings.protect_local_clusters == *on
             }
@@ -1792,7 +1781,6 @@ impl SettingsWrite {
             SettingsWrite::LogTotalMib(n) => settings.log_total_mib = *n,
             SettingsWrite::KubeconfigPaths(paths) => settings.kubeconfig_paths = paths.clone(),
             SettingsWrite::Path(path) => settings.path = path.clone(),
-            SettingsWrite::Helm(helm) => settings.helm = helm.clone(),
             SettingsWrite::ProtectLocalClusters { on, .. } => settings.protect_local_clusters = *on,
         }
     }
@@ -1851,7 +1839,6 @@ impl SettingsWrite {
             }
             SettingsWrite::KubeconfigPaths(paths) => edit_kubeconfig_paths(table, path, paths)?,
             SettingsWrite::Path(value) => edit_path_override(table, path, value.as_deref())?,
-            SettingsWrite::Helm(helm) => edit_helm(table, path, helm.as_deref())?,
             SettingsWrite::ProtectLocalClusters { on, .. } => {
                 table.insert("protect_local_clusters".into(), toml::Value::Boolean(*on));
             }
@@ -1928,7 +1915,6 @@ impl SettingsWrite {
             | SettingsWrite::LogTotalMib(_)
             | SettingsWrite::KubeconfigPaths(_)
             | SettingsWrite::Path(_)
-            | SettingsWrite::Helm(_)
             | SettingsWrite::ProtectLocalClusters { .. } => {
                 Self::write_all(dir, std::slice::from_ref(self))
             }
@@ -2186,33 +2172,6 @@ fn edit_path_override(
     match path {
         Some(path) => table.insert("path".into(), toml::Value::String(path.to_owned())),
         None => table.remove("path"),
-    };
-    Ok(())
-}
-
-/// Sets the `helm` binary and writes `settings.toml`; `None` removes it, so `helm` is found on
-/// `PATH`. It must be absolute or start with `~`. Returns the settings as written.
-pub fn set_helm(dir: &Path, helm: Option<&Path>) -> Result<Settings, SettingsError> {
-    SettingsWrite::Helm(helm.map(Path::to_path_buf)).write(dir)
-}
-
-/// The table edit of [`set_helm`].
-fn edit_helm(
-    table: &mut toml::Table,
-    path: &Path,
-    helm: Option<&Path>,
-) -> Result<(), SettingsError> {
-    if let Some(helm) = helm
-        && !is_storable_path(helm)
-    {
-        return Err(SettingsError::Invalid {
-            path: path.to_owned(),
-            reason: format!("helm {} must be absolute or start with ~", helm.display()),
-        });
-    }
-    match helm {
-        Some(helm) => table.insert("helm".into(), toml::Value::try_from(helm)?),
-        None => table.remove("helm"),
     };
     Ok(())
 }
@@ -3483,7 +3442,7 @@ mod safe_reason_tests {
     #[test]
     fn a_wrong_type_quotes_no_value() {
         let dir = tempfile::tempdir().unwrap();
-        let text = reason(dir.path(), "path = 1\nhelm = [\"SECRETVALUE\"]\n");
+        let text = reason(dir.path(), "path = [\"SECRETVALUE\"]\n");
         assert!(text.starts_with("invalid TOML at line"), "{text}");
         assert!(!text.contains("SECRETVALUE"), "{text}");
     }
@@ -3528,7 +3487,6 @@ mod tests {
         assert_eq!(settings, Settings::default());
         assert!(settings.kubeconfig_paths.is_empty());
         assert_eq!(settings.path, None);
-        assert_eq!(settings.helm, None);
         assert_eq!(settings.watch_mode, WatchMode::All);
         assert_eq!(settings.appearance, Appearance::System);
         assert_eq!(load_state(dir.path()).unwrap(), State::default());
@@ -3655,10 +3613,10 @@ mod tests {
         assert!(!text.contains("kubeconfig_paths"), "{text}");
     }
 
-    // covers UP-127: PATH entries must be absolute folders; helm absolute or under `~`. `None`
-    // removes either, so the default applies.
+    // covers UP-127: PATH entries must be absolute folders. `None` removes
+    // the override, so the default applies.
     #[test]
-    fn path_and_helm_are_checked_and_cleared() {
+    fn path_is_checked_and_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let written = set_path_override(dir.path(), Some("/opt/bin:/usr/bin")).unwrap();
         assert_eq!(written.path.as_deref(), Some("/opt/bin:/usr/bin"));
@@ -3671,16 +3629,11 @@ mod tests {
                 "{bad}"
             );
         }
-        let written = set_helm(dir.path(), Some(Path::new("~/bin/helm"))).unwrap();
-        assert_eq!(written.helm.as_deref(), Some(Path::new("~/bin/helm")));
-        assert!(set_helm(dir.path(), Some(Path::new("helm"))).is_err());
 
-        set_path_override(dir.path(), None).unwrap();
-        let written = set_helm(dir.path(), None).unwrap();
+        let written = set_path_override(dir.path(), None).unwrap();
         assert_eq!(written.path, None);
-        assert_eq!(written.helm, None);
         let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(!text.contains("path") && !text.contains("helm"), "{text}");
+        assert!(!text.contains("path"), "{text}");
     }
 
     // covers UP-127: protecting local clusters is a revocation and goes through without file
@@ -3912,7 +3865,6 @@ mod tests {
             ai_exposed_clusters = [{ context = "kind-dev", server = "https://127.0.0.1:6443" }]
             kubeconfig_paths = ["~/extra/config", "/abs/config"]
             path = "/custom/bin:/usr/bin"
-            helm = "/opt/helm"
             watch_mode = "on_view"
             appearance = "dark"
             some_future_key = 3
@@ -3924,7 +3876,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.path.as_deref(), Some("/custom/bin:/usr/bin"));
-        assert_eq!(settings.helm.as_deref(), Some(Path::new("/opt/helm")));
         assert_eq!(settings.watch_mode, WatchMode::OnView);
         assert_eq!(settings.appearance, Appearance::Dark);
         assert_eq!(settings.watch_mode_for("small"), WatchMode::All);
@@ -3935,6 +3886,27 @@ mod tests {
                 PathBuf::from("/home/me/extra/config"),
                 PathBuf::from("/abs/config")
             ]
+        );
+    }
+
+    // The `helm` binary setting was retired (Helm releases are read natively): a file that still
+    // has it loads, the key is ignored and every other setting in the file applies.
+    #[test]
+    fn a_retired_helm_key_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "helm = \"/opt/helm\"\npath = \"/custom/bin\"\nwatch_mode = \"on_view\"\n",
+        )
+        .unwrap();
+        let settings = load_settings(dir.path()).unwrap();
+        assert_eq!(settings.path.as_deref(), Some("/custom/bin"));
+        assert_eq!(settings.watch_mode, WatchMode::OnView);
+        // A later write keeps the keys it does not own, the stale one included.
+        set_path_override(dir.path(), None).unwrap();
+        assert_eq!(
+            load_settings(dir.path()).unwrap().watch_mode,
+            WatchMode::OnView
         );
     }
 
@@ -5072,7 +5044,6 @@ server = "https://staging.example:6443"
                 "set_path_override",
                 set_path_override(dir, Some("/bin")).is_err(),
             ),
-            ("set_helm", set_helm(dir, Some(Path::new("/h"))).is_err()),
             (
                 "set_protect_local_clusters",
                 // Confirmed over the file as it loads now, if it does.
