@@ -212,9 +212,9 @@ fn press_in_view(window: &mut Window, element: &ElementId, button: MouseButton, 
 }
 
 /// Where to press the one drawn `element`, from its top-left corner, when its center is out of
-/// view: the center of the part its identified ancestors and the window leave visible. A row of
-/// a list that scrolls sideways is as wide as all its columns, so its center can lie past the
-/// pane's right edge, over the next pane. `None` keeps the center: it is in view, or no part of
+/// view: the center of the part the window and its observed (`test_support`) ancestors leave
+/// visible. A row of a list that scrolls sideways is as wide as all its columns, so its center
+/// can lie past the list's viewport (observed for this), over the next pane. `None` keeps the center: it is in view, or no part of
 /// the element is known to be.
 fn in_view_offset(window: &Window, element: &ElementId) -> Option<Point<Pixels>> {
     let found = window.find_all(element.clone());

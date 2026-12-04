@@ -2801,7 +2801,10 @@ impl Render for ResourceList {
                                     .flex_1()
                                     .text_sm(),
                                 ),
-                        ),
+                        )
+                        // Observed: automation presses a row wider than the pane where it is
+                        // in view, inside this viewport.
+                        .test_support(),
                 )
                 .child(list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),
