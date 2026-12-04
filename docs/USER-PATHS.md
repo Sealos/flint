@@ -749,6 +749,14 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   and the set marks it changed.
 - Tests: unit (settings, pinning), ui.
 
+- **When** I choose Edit Members on a saved set (the set bar, or its menu in the sidebar), take clusters out or add
+  them, and choose Update Set.
+- **Then** the choice starts at the saved members and keeps the limit of two to five. Update Set saves the set under
+  its name, and if it is open, opens it again on the new members (asking what leaving the view asks). A member that
+  stays keeps the server it was saved with; one gone from kubeconfig can still be removed. Cancel writes nothing, and
+  an edit of members that changed meanwhile is refused. Editing turns Keep Watching on or off for no cluster.
+- Tests: unit (limits, stale edit), ui, e2e.
+
 ### UP-84 Kinds and columns that differ between clusters
 - **When** a set's clusters run different Kubernetes versions, or a CRD exists on only some of them.
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
@@ -758,8 +766,10 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 
 ### UP-85 Compare a cluster set at a glance
 - **When** I open the dashboard of a cluster set.
-- **Then** each member has a card with its colour tag, problem counts and usage sparklines, the unhealthiest first,
-  under a totals strip. Clicking a count opens the combined list filtered to it. The set bar shows each member's
+- **Then** under a totals strip, the ranked problem list comes first, then a card per member with its colour tag,
+  problem counts and usage sparklines, ranked by worst severity and then number of problems. Home lists the saved
+  sets, ranked the same way by what its cards of the members kept watching show; a member without such a card counts
+  as not fully checked, never as healthy, and a set's name opens it. Clicking a count opens the combined list filtered to it. The set bar shows each member's
   watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
@@ -909,7 +919,8 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-128 See problems across clusters
 
-- **When** I open Home or a cluster set's dashboard, a ranked problem list appears below the cards.
+- **When** I open Home or a cluster set's dashboard, a ranked problem list appears below Home's cards, and above
+  the set dashboard's.
 - Home uses the existing feeds of kept-watching clusters. The set dashboard uses the data its cards already have.
 - I can see up to 20 rows, most severe then newest, and the total. Each row names the cluster and object, with
   Flint's summary, a known reason when available, age and the count for a group. Clusters without data are named.

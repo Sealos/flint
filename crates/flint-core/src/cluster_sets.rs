@@ -159,6 +159,53 @@ pub fn rename_cluster_set(dir: &Path, id: &str, new_name: &str) -> Result<Settin
     })
 }
 
+/// Replaces the members of the set with this `id`, which must still be `expected`: an edit made
+/// against members that changed meanwhile is refused. The limits of [`ClusterSet::new`] hold.
+/// A member kept as it was keeps its entry as written. Members already as asked write nothing.
+/// Returns the settings as written.
+pub fn set_cluster_set_members(
+    dir: &Path,
+    id: &str,
+    expected: &[ClusterPin],
+    members: &[ClusterPin],
+) -> Result<Settings, SettingsError> {
+    edit_entries(dir, |entries, path| {
+        let (index, set) = shown_entries(entries)
+            .into_iter()
+            .find(|(_, set)| set.id == id)
+            .ok_or_else(|| invalid(path, "that cluster set no longer exists".to_owned()))?;
+        if set.members == members {
+            return Ok(false);
+        }
+        if set.members != expected {
+            return Err(invalid(
+                path,
+                "that cluster set's members changed since editing began".to_owned(),
+            ));
+        }
+        checked_name(&set.name, members).map_err(|r| invalid(path, r))?;
+        let table = entries[index].as_table_mut().expect("a readable entry");
+        let written = match table.get("members") {
+            Some(toml::Value::Array(written)) => written.clone(),
+            _ => Vec::new(),
+        };
+        let mut next = Vec::with_capacity(members.len());
+        for member in members {
+            let kept = set
+                .members
+                .iter()
+                .position(|old| old == member)
+                .and_then(|at| written.get(at));
+            next.push(match kept {
+                Some(entry) => entry.clone(),
+                None => toml::Value::try_from(member)?,
+            });
+        }
+        table.insert("members".into(), toml::Value::Array(next));
+        Ok(true)
+    })
+}
+
 /// Deletes the set with this `id`, and only that entry: another that shares its name is a
 /// distinct set and takes its place. Deleting a set that is not there writes nothing. Returns the
 /// settings as written.
@@ -454,6 +501,53 @@ members = [{ context = "only-one", server = "https://e" }]
         // Its own name in another case is fine, with a hidden entry under it.
         let settings = rename_cluster_set(dir.path(), "first", "Prod").unwrap();
         assert_eq!(names(&settings), ["Prod", "keep"]);
+    }
+
+    #[test]
+    fn editing_members_keeps_the_id_name_and_untouched_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            r#"
+[[cluster_sets]]
+id = "one"
+name = "prod"
+members = [{ context = "ctx-0", server = "https://0.example:6443", note = "kept" }, { context = "ctx-1", server = "https://1.example:6443" }]
+"#,
+        );
+        let settings = set_cluster_set_members(dir.path(), "one", &pins(2), &pins(3)).unwrap();
+        assert_eq!(settings.cluster_sets[0].id, "one");
+        assert_eq!(settings.cluster_sets[0].name, "prod");
+        assert_eq!(settings.cluster_sets[0].members, pins(3));
+        assert!(read(dir.path()).contains("kept"));
+
+        let two = vec![pins(3)[0].clone(), pins(3)[2].clone()];
+        let settings = set_cluster_set_members(dir.path(), "one", &pins(3), &two).unwrap();
+        assert_eq!(settings.cluster_sets[0].members, two);
+    }
+
+    #[test]
+    fn editing_members_keeps_the_limits_and_refuses_a_stale_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        create_cluster_set(dir.path(), "set", &pins(2)).unwrap();
+        let id = settings_id(dir.path());
+        let before = read(dir.path());
+        for count in [1, 6] {
+            let error = set_cluster_set_members(dir.path(), &id, &pins(2), &pins(count));
+            assert!(
+                reason(error.unwrap_err()).contains("2 to 5"),
+                "{count} members"
+            );
+        }
+        let twice = vec![pins(2)[0].clone(), pins(2)[0].clone()];
+        assert!(set_cluster_set_members(dir.path(), &id, &pins(2), &twice).is_err());
+        let error = set_cluster_set_members(dir.path(), &id, &pins(3), &pins(4)).unwrap_err();
+        assert!(reason(error).contains("changed since"));
+        let error = set_cluster_set_members(dir.path(), "gone", &pins(2), &pins(3)).unwrap_err();
+        assert!(reason(error).contains("no longer exists"));
+        // The same edit twice: the second finds it done.
+        set_cluster_set_members(dir.path(), &id, &pins(2), &pins(2)).unwrap();
+        assert_eq!(read(dir.path()), before);
     }
 
     #[test]
