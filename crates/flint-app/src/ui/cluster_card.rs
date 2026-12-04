@@ -428,7 +428,7 @@ pub(in crate::ui) fn count_link(
 fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElement {
     v_flex()
         .id(SharedString::from(id))
-        .aria_label(metric.description())
+        .aria_label(metric.current_description())
         .flex_1()
         .min_w_0()
         .gap_0p5()

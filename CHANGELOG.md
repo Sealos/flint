@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.10.0](https://github.com/Sealos/flint/compare/v0.9.0...v0.10.0) (2026-12-03)
+
+
+### Features
+
+* **app:** an alert inbox with acknowledge ([#1095](https://github.com/Sealos/flint/issues/1095)) ([80d6b11](https://github.com/Sealos/flint/commit/80d6b1198a9ac105eb20361c9d7f8623c311144c))
+* **app:** choose clusters with Space and keep Enter from connecting while choosing ([#1100](https://github.com/Sealos/flint/issues/1100)) ([626baed](https://github.com/Sealos/flint/commit/626baed278eab00621b8b68d9df1b3a03d059baf))
+* **app:** fleet runs keep going in the background with a report you can reopen ([#1092](https://github.com/Sealos/flint/issues/1092)) ([d3e288b](https://github.com/Sealos/flint/commit/d3e288bd5d7e5e1875b95855fa321680f3c90142))
+* **app:** show the blast radius before destructive writes ([#1094](https://github.com/Sealos/flint/issues/1094)) ([2012cca](https://github.com/Sealos/flint/commit/2012cca208e8a80487c4f3f586621675a0316ee6))
+* **app:** snooze an alert and send a test notification from settings ([#1101](https://github.com/Sealos/flint/issues/1101)) ([63759be](https://github.com/Sealos/flint/commit/63759be95672ab6ab04f98d421323130045f7616))
+* **app:** start a fleet action from Home's problem list ([#1106](https://github.com/Sealos/flint/issues/1106)) ([95f9adf](https://github.com/Sealos/flint/commit/95f9adf8a80c7c22039085e3e9d5f7e5e0b63f0e))
+* **app:** suspend and resume a CronJob through the reviewed write path ([#1103](https://github.com/Sealos/flint/issues/1103)) ([d7d48e0](https://github.com/Sealos/flint/commit/d7d48e0f19559c69284349fc8fd2417d6149c9a8))
+* **app:** switch clusters fast with Cmd-K and find kinds by short name ([#1090](https://github.com/Sealos/flint/issues/1090)) ([5440ff8](https://github.com/Sealos/flint/commit/5440ff8f4d97a8384580685bc72c6cf83e6dc861))
+
+
+### Bug Fixes
+
+* **app:** ask before alert clicks, stop watching and leaving a set end port-forwards ([#1096](https://github.com/Sealos/flint/issues/1096)) ([89cfd0e](https://github.com/Sealos/flint/commit/89cfd0e7b9d86f64d1fe003cff29fc5f12a181a9))
+* **app:** ask before ending port-forwards from a notification click and on turning off background sign-in ([#1104](https://github.com/Sealos/flint/issues/1104)) ([1fc9313](https://github.com/Sealos/flint/commit/1fc93130a08b911b917bf0692e12b02ed32d7506))
+* **app:** dashboard tiles follow their thresholds and say why data is missing ([#1093](https://github.com/Sealos/flint/issues/1093)) ([6eb560e](https://github.com/Sealos/flint/commit/6eb560e53cb479dbe2d6eb5b1b4d3d498376dc5f))
+* **app:** helm releases show status and stay readable when a read fails ([#1087](https://github.com/Sealos/flint/issues/1087)) ([7f54a9f](https://github.com/Sealos/flint/commit/7f54a9f41c5445c864ea17a2944e6830e397d9ea))
+* **app:** let Esc leave the empty cluster filter and walk its Tab stop in UP-33 ([#1097](https://github.com/Sealos/flint/issues/1097)) ([fd9c2b3](https://github.com/Sealos/flint/commit/fd9c2b3cdbbe17aa8cc542149ec3f6b86e45791d))
+* **app:** sort lists by health and keep columns reachable at narrow widths ([#1091](https://github.com/Sealos/flint/issues/1091)) ([19bdf93](https://github.com/Sealos/flint/commit/19bdf93a4156e5abc7f978e439a43ba6c3afca33))
+* **app:** update alert center tests to the delivery API ([#1102](https://github.com/Sealos/flint/issues/1102)) ([ef5d3e9](https://github.com/Sealos/flint/commit/ef5d3e9550286aac7c53cc6c85920e06b7a0d66f))
+* **release:** separate the docker env flags in the clean Ubuntu smoke test ([#1098](https://github.com/Sealos/flint/issues/1098)) ([74f8c2c](https://github.com/Sealos/flint/commit/74f8c2cc3c998b0f47336bf06de7cd46f59efabf))
+
 ## [0.9.0](https://github.com/Sealos/flint/compare/v0.8.0...v0.9.0) (2026-12-03)
 
 
