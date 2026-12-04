@@ -3910,6 +3910,28 @@ async fn a_member_gone_from_kubeconfig_can_be_removed_and_cancel_writes_nothing(
     assert!(!t.workspace.read_with(cx, |ws, _| ws.sets.is_open()));
 }
 
+// Deleting the set being edited ends the choice.
+#[gpui_kit::test]
+async fn deleting_the_set_being_edited_ends_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    let name = json!({ "name": "saved" });
+    t.dispatch(cx, "cluster_sets::EditClusterSet", name.clone())
+        .unwrap();
+    t.dispatch(cx, "cluster_sets::DeleteClusterSet", name)
+        .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
+        .await;
+    t.click(cx, "ok");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.saved.is_empty() && !ws.sets.picking && ws.sets.editing.is_none()
+    })
+    .await;
+}
+
 // Home lists the saved sets; opening Home connects nothing.
 #[gpui_kit::test]
 async fn home_lists_the_saved_sets(cx: &mut TestAppContext) {

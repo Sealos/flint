@@ -937,6 +937,10 @@ impl Workspace {
             self.sets.opening = None;
         }
         // Deleting it was the answer about leaving it: it is not asked about as unsaved.
+        // Nothing is left to edit.
+        if self.sets.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.sets.stop_picking();
+        }
         let mut confirmed = confirmed.clone();
         if let Some(run) = self.sets.running.as_mut().filter(|r| is_it(&r.set_id)) {
             run.set_id = None;
