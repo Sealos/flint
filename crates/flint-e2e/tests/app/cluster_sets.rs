@@ -529,6 +529,84 @@ fn up_84_namespaces_open_in_a_set() -> Result<()> {
     Ok(())
 }
 
+/// Waits until beta's pod in `finance` is the set list's only row.
+fn wait_for_only_ledger(app: &App) -> Result<()> {
+    app.wait_for("/sets/open/list/rows/0/name", Equals("ledger".into()))?;
+    app.wait_for("/sets/open/list/rows/1", Exists(false))?;
+    Ok(())
+}
+
+// covers UP-31, UP-33, UP-84
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_84_search_and_filter_across_a_set() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_pods(&two.a, &[("api", "Running")]);
+    seed_pods(&two.b, &[("billing", "Running")]);
+    let pods = Gvr::core("pods");
+    let ledger = two
+        .b
+        .new_row(&pods, Some("finance"), "ledger", &[("Status", "Running")]);
+    two.b.set_row(&pods, ledger);
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+
+    // Cmd-P finds an object on the member that holds it, and Enter opens it there.
+    app.press_key("secondary-p")?;
+    app.wait_for("/palette/mode", Equals("resources".into()))?;
+    app.wait_for("/focus", Equals("palette".into()))?;
+    app.type_text("ledger")?;
+    app.wait_for("/palette/rows/0/label", Equals("finance/ledger".into()))?;
+    app.wait_for("/palette/rows/0/cluster", Equals(B.into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+    let state = app.wait_for(ROWS, Any(json!({"name": "ledger", "selected": true})))?;
+    ensure!(
+        shown(&state) == pairs(&[(B, "ledger")]),
+        "{:?}",
+        shown(&state)
+    );
+
+    // Choosing namespaces ends that narrowing and filters every member's rows.
+    app.dispatch(
+        "workspace::SetNamespaces",
+        json!({ "namespaces": ["finance"] }),
+    )?;
+    app.wait_for("/sets/open/namespace_button", Equals("finance".into()))?;
+    wait_for_only_ledger(&app)?;
+
+    // Open Kind… opens across the set, which keeps its filter.
+    app.press_key("secondary-shift-p")?;
+    app.wait_for("/palette/mode", Equals("actions".into()))?;
+    app.wait_for("/focus", Equals("palette".into()))?;
+    app.type_text("open kind")?;
+    app.wait_for("/palette/rows/0/label", Equals("Open Kind…".into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/palette/argument", Equals("kind".into()))?;
+    app.type_text("deployments")?;
+    app.wait_for("/palette/rows/0/label", Equals("Deployments".into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/sets/open/list/kind", Equals("deployments.apps".into()))?;
+    app.wait_for("/sets/open/namespaces", Equals(json!(["finance"])))?;
+
+    app.open_view("pods")?;
+    app.wait_for("/sets/open/list/kind", Equals("pods".into()))?;
+    wait_for_only_ledger(&app)?;
+    app.dispatch("workspace::ShowAllNamespaces", Value::Null)?;
+    app.wait_for(
+        "/sets/open/namespace_button",
+        Equals("All namespaces".into()),
+    )?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
 // covers UP-84
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]

@@ -311,7 +311,7 @@ impl Workspace {
         .bind::<ToggleNamespace>(Self::toggle_namespace)
         .bind::<AddNamespace>(Self::add_namespace)
         .bind::<ShowAllNamespaces>(|this, _, _, cx| {
-            if this.cluster.is_some() {
+            if this.shown_namespace_filter(cx).is_some() {
                 this.set_namespace_filter(Vec::new(), cx)
             }
         })
@@ -471,7 +471,7 @@ impl Workspace {
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
             .add::<SetNamespaces>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| match a.namespaces.iter().any(|n| n.trim().is_empty()) {
                     true => Err(ActionError::rejected::<SetNamespaces>(
                         "empty namespace name",
@@ -480,14 +480,14 @@ impl Workspace {
                 },
             )
             .add::<ToggleNamespace>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<ToggleNamespace>(&a.namespace),
             )
             .add::<AddNamespace>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<AddNamespace>(&a.namespace),
             )
-            .when::<ShowAllNamespaces>(|ws, _| ws.namespace_filter_applies())
+            .when::<ShowAllNamespaces>(|ws, cx| ws.namespace_filter_applies(cx))
             .when::<OpenNamespaceFilter>(|ws, cx| ws.namespace_filter_shown(cx))
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
@@ -977,9 +977,16 @@ impl Workspace {
             }),
             // Also one the user may not list (Add Namespace to Filter).
             ArgKind::Namespace => ArgInput::Choices {
-                items: self.namespaces.iter().map(Choice::plain).collect(),
+                items: self
+                    .namespace_names()
+                    .into_iter()
+                    .map(Choice::plain)
+                    .collect(),
                 free: true,
             },
+            ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
+                choices(self.set_kind_choices(cx))
+            }
             ArgKind::Kind => {
                 let sections = model
                     .active
@@ -1267,10 +1274,17 @@ impl Workspace {
         self.check_listed_on::<OpenView>(action.cluster.as_deref(), action.server.as_deref(), cx)?;
         match self.view_entry(&action.kind, cx) {
             Some(_) => Ok(()),
-            None => Err(ActionError::rejected::<OpenView>(format!(
-                "the active cluster does not serve {} (or discovery has not finished)",
-                action.kind
-            ))),
+            None => {
+                let who = if self.sets.is_open() {
+                    "no cluster of the open set serves"
+                } else {
+                    "the active cluster does not serve"
+                };
+                Err(ActionError::rejected::<OpenView>(format!(
+                    "{who} {} (or discovery has not finished)",
+                    action.kind
+                )))
+            }
         }
     }
 
@@ -2119,7 +2133,7 @@ impl Workspace {
     }
 
     fn set_namespaces(&mut self, action: &SetNamespaces, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cluster.is_none() {
+        if self.shown_namespace_filter(cx).is_none() {
             return;
         }
         let names = action
@@ -2137,14 +2151,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cluster) = self.cluster.clone() else {
+        let Some(current) = self.shown_namespace_filter(cx) else {
             return;
         };
         let namespace = action.namespace.trim();
         if namespace.is_empty() {
             return;
         }
-        let current = self.ui_state.namespace_filter(&cluster).to_vec();
         let next = ui_state::toggle_namespace(&current, namespace);
         self.set_namespace_filter(next, cx);
     }
@@ -2156,14 +2169,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cluster) = self.cluster.clone() else {
+        let Some(mut next) = self.shown_namespace_filter(cx) else {
             return;
         };
         let namespace = action.namespace.trim();
         if namespace.is_empty() {
             return;
         }
-        let mut next = self.ui_state.namespace_filter(&cluster).to_vec();
         next.push(namespace.to_owned());
         self.set_namespace_filter(ui_state::normalize(next), cx);
     }
