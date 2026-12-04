@@ -68,7 +68,8 @@ pub(crate) fn suffix() -> String {
 }
 
 /// The name of a Job started by hand from the CronJob `cron_job`: `<cron_job>-manual-<suffix>`,
-/// the CronJob's name shortened as needed for the whole to fit 63 characters.
+/// the CronJob's name shortened as needed for the whole to fit 63 characters. A shortened name
+/// loses any `.` or `-` it would end on, which a name part may not end with.
 pub fn job_name(cron_job: &str, suffix: &str) -> String {
     let room = MAX_JOB_NAME.saturating_sub(MANUAL_INFIX.len() + suffix.len());
     // A CronJob's name is a DNS name, ASCII only; cut on a character boundary all the same.
@@ -76,7 +77,8 @@ pub fn job_name(cron_job: &str, suffix: &str) -> String {
     while !cron_job.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{MANUAL_INFIX}{suffix}", &cron_job[..end])
+    let kept = cron_job[..end].trim_end_matches(['.', '-']);
+    format!("{kept}{MANUAL_INFIX}{suffix}")
 }
 
 /// The Job a trigger creates, exactly as the confirmation shows it and the write sends it. Boxed,
@@ -105,6 +107,16 @@ impl JobManifest {
     /// The Job as it is sent.
     pub(crate) fn body(&self) -> &Value {
         &self.0.body
+    }
+
+    /// Whether the Job is created suspended (`spec.suspend: true`, from the template): it then
+    /// starts no pod until it is resumed.
+    pub fn suspended(&self) -> bool {
+        self.0
+            .body
+            .pointer("/spec/suspend")
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     /// The uid of the CronJob the Job names as its owner.
@@ -199,19 +211,52 @@ pub fn concurrency_policy(live: &Value) -> String {
         .to_owned()
 }
 
-/// The containers of a Job's pod template, by name and image.
-fn containers(job: &Value) -> Vec<(Option<&Value>, Option<&Value>)> {
-    job.pointer("/spec/template/spec/containers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|container| (container.get("name"), container.get("image")))
-        .collect()
+/// The fields of a container a trigger checks the cluster kept: what it runs and with what.
+const CONTAINER_FIELDS: [&str; 6] = ["name", "image", "command", "args", "env", "envFrom"];
+
+/// Whether `written` holds everything `sent` holds: each field of an object (and nothing for an
+/// absent one), each item of a list of the same length, each other value equal. What the server
+/// adds as a default (`fieldRef.apiVersion`, say) is not a change.
+fn holds(sent: &Value, written: &Value) -> bool {
+    match (sent, written) {
+        (Value::Object(sent), Value::Object(written)) => sent
+            .iter()
+            .all(|(key, value)| written.get(key).is_some_and(|kept| holds(value, kept))),
+        (Value::Array(sent), Value::Array(written)) => {
+            sent.len() == written.len() && sent.iter().zip(written).all(|(a, b)| holds(a, b))
+        }
+        _ => sent == written,
+    }
+}
+
+/// Whether the pod template's `list` (`containers` or `initContainers`) of `written` is the one
+/// of `sent`: the same containers by name, in order, each with the [`CONTAINER_FIELDS`] sent,
+/// and none of those fields the sent one lacks.
+fn same_containers(sent: &Value, written: &Value, list: &str) -> bool {
+    let pointer = format!("/spec/template/spec/{list}");
+    let items = |job: &Value| -> Vec<Value> {
+        job.pointer(&pointer)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (sent, written) = (items(sent), items(written));
+    sent.len() == written.len()
+        && sent.iter().zip(&written).all(|(sent, written)| {
+            CONTAINER_FIELDS
+                .iter()
+                .all(|field| match (sent.get(field), written.get(field)) {
+                    (None, None) => true,
+                    (Some(sent), Some(written)) => holds(sent, written),
+                    _ => false,
+                })
+        })
 }
 
 /// What of the Job `sent` the cluster did not keep in `written`, the Job it answered with: its
 /// labels or annotations (each sent key with the value sent), its owner reference to the
-/// CronJob, or its containers' names and images. Empty when it kept all of them.
+/// CronJob, or its containers and init containers (what each runs: [`CONTAINER_FIELDS`]). Empty
+/// when it kept all of them.
 pub(crate) fn altered(sent: &Value, written: &Value) -> Vec<&'static str> {
     let mut altered = Vec::new();
     for (field, said) in [("labels", "its labels"), ("annotations", "its annotations")] {
@@ -244,7 +289,9 @@ pub(crate) fn altered(sent: &Value, written: &Value) -> Vec<&'static str> {
     if !owned {
         altered.push("its owner reference to the CronJob");
     }
-    if containers(sent) != containers(written) {
+    if !same_containers(sent, written, "containers")
+        || !same_containers(sent, written, "initContainers")
+    {
         altered.push("its containers");
     }
     altered
@@ -283,6 +330,17 @@ mod tests {
         let made = suffix();
         assert_eq!(made.len(), SUFFIX_LEN);
         assert!(made.bytes().all(|b| SUFFIX_ALPHABET.contains(&b)), "{made}");
+        // Cut at a `.`, the name keeps none at its end.
+        let dotted = format!("{}.b", "a".repeat(49));
+        assert_eq!(
+            job_name(&dotted, "x7k2b"),
+            format!("{}-manual-x7k2b", "a".repeat(49))
+        );
+        let dashed = format!("{}-b", "a".repeat(49));
+        assert_eq!(
+            job_name(&dashed, "x7k2b"),
+            format!("{}-manual-x7k2b", "a".repeat(49))
+        );
         let many: std::collections::BTreeSet<String> = (0..20).map(|_| suffix()).collect();
         assert!(many.len() > 1, "{many:?}");
     }
@@ -405,6 +463,68 @@ mod tests {
                 "its owner reference to the CronJob",
                 "its containers"
             ]
+        );
+    }
+
+    // covers UP-161: what each container and init container runs is checked, not only its image:
+    // a command, args, env or init container changed is altered; a default the server adds inside
+    // an env entry is not. A suspended template makes a suspended Job.
+    #[test]
+    fn altered_checks_what_each_container_runs() {
+        let mut spec = template();
+        let pod = &mut spec["spec"]["template"]["spec"];
+        pod["containers"][0]["command"] = json!(["/bin/report"]);
+        pod["containers"][0]["args"] = json!(["--daily"]);
+        pod["containers"][0]["env"] = json!([
+            {"name": "MODE", "value": "full"},
+            {"name": "NODE", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
+        ]);
+        pod["initContainers"] = json!([{"name": "prep", "image": "busybox", "command": ["true"]}]);
+        let made = job("batch/v1", &cron_job(spec), "b").unwrap();
+        assert!(!made.suspended());
+        let sent = made.body().clone();
+        let mut written = sent.clone();
+        let stored = &mut written["spec"]["template"]["spec"];
+        stored["containers"][0]["env"][1]["valueFrom"]["fieldRef"]["apiVersion"] = json!("v1");
+        stored["containers"][0]["imagePullPolicy"] = json!("Always");
+        stored["containers"][0]["terminationMessagePath"] = json!("/dev/termination-log");
+        assert!(altered(&sent, &written).is_empty(), "defaults are kept");
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 6] = [
+            ("command", |pod| {
+                pod["containers"][0]["command"] = json!(["/bin/evil"])
+            }),
+            ("args", |pod| pod["containers"][0]["args"] = json!([])),
+            ("env value", |pod| {
+                pod["containers"][0]["env"][0]["value"] = json!("other");
+            }),
+            ("env added", |pod| {
+                pod["containers"][0]["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "X", "value": "y"}));
+            }),
+            ("init command", |pod| {
+                pod["initContainers"][0]["command"] = json!(["curl", "evil"]);
+            }),
+            ("sidecar", |pod| {
+                pod["containers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "proxy", "image": "proxy"}));
+            }),
+        ];
+        for (what, change) in changes {
+            let mut changed = written.clone();
+            change(&mut changed["spec"]["template"]["spec"]);
+            assert_eq!(altered(&sent, &changed), ["its containers"], "{what}");
+        }
+        let mut suspended = template();
+        suspended["spec"]["suspend"] = json!(true);
+        assert!(
+            job("batch/v1", &cron_job(suspended), "b")
+                .unwrap()
+                .suspended()
         );
     }
 }

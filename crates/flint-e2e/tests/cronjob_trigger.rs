@@ -163,6 +163,7 @@ fn expected_job(name: &str) -> Value {
 async fn trigger_now_creates_the_reviewed_job_once() {
     let server = server_with(json!({}), true).await;
     let core = Core::start_with(&server, None, Settings::default()).await;
+    let read = live(&server)["metadata"]["resourceVersion"].clone();
     let before = server.writes().len();
     let review = review(&core, &server).await;
     let (name, shown, suspended, active_jobs, policy) = reviewed_job(&review);
@@ -213,7 +214,10 @@ async fn trigger_now_creates_the_reviewed_job_once() {
     );
     assert_eq!(created["spec"], template()["spec"]);
     let cron_job = live(&server);
-    assert_eq!(cron_job["metadata"]["resourceVersion"], "500");
+    assert_eq!(
+        cron_job["metadata"]["resourceVersion"], read,
+        "the CronJob was not written"
+    );
     assert_eq!(
         cron_job["spec"]["suspend"], true,
         "the schedule stays suspended"
@@ -272,8 +276,8 @@ async fn a_status_update_since_the_review_still_triggers() {
     assert!(server.object(&jobs(), Some(NAMESPACE), &name).is_some());
 }
 
-// covers UP-161: a Job of the reviewed name made by then is a 409 to the one POST, a conflict
-// that asks for a new review: never retried under another name, and the Job there is left as it
+// covers UP-161: a Job of the reviewed name made by then is a 409 to the one POST, told as that
+// name taken (not as the CronJob changed), which asks for a new review: never retried under another name, and the Job there is left as it
 // is. A new review names a new Job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_taken_by_then_is_a_conflict_never_retried() {
@@ -290,7 +294,7 @@ async fn a_name_taken_by_then_is_a_conflict_never_retried() {
     server.set_object(&jobs(), someone_elses);
     let before = server.writes().len();
     let result = core.handle.run_write(review_before.into_intent()).await;
-    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert_eq!(result.unwrap_err(), WriteError::NameTaken(name.clone()));
     let sent = posts(&server, before);
     assert_eq!(sent.len(), 1, "one POST, never retried: {sent:?}");
     assert_eq!((sent[0].0, sent[0].2), (false, Some(409)));
@@ -405,4 +409,22 @@ async fn a_trigger_of_a_managed_cron_job_has_no_revert_warning() {
     );
     let trigger = review(&core, &server).await;
     assert!(trigger.warnings().is_empty(), "{:?}", trigger.warnings());
+}
+
+// covers UP-161: neither a trigger's review nor the intent it makes prints the template: an
+// environment value of the CronJob's Job template stays out of any `Debug` output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_review_never_prints_the_template() {
+    let server = plain_server().await;
+    let mut cron_job = live(&server);
+    cron_job["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"] =
+        json!([{"name": "TOKEN", "value": "SENTINEL-hunter2"}]);
+    server.set_object(&cron_jobs(), cron_job);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server).await;
+    let printed = format!("{review:?}");
+    assert!(!printed.contains("SENTINEL"), "{printed}");
+    let intent = review.into_intent();
+    let printed = format!("{intent:?}");
+    assert!(!printed.contains("SENTINEL"), "{printed}");
 }

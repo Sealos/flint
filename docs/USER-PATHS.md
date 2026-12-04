@@ -1243,21 +1243,27 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-161 Trigger a CronJob now
 - **When** I select a CronJob and choose Trigger Now… from its row menu (or the Resource menu or command palette).
 - **Then** a confirmation names the cluster, server, namespace and CronJob and shows the exact Job it creates, as it is
-  sent: named `<cronjob>-manual-<suffix>` (the CronJob's name shortened so the whole fits 63 characters, a fresh random
-  suffix each review), with the `jobTemplate`'s `spec`, labels and annotations, `cronjob.kubernetes.io/instantiate:
-  manual`, and a controller owner reference to the CronJob, as `kubectl create job --from=cronjob/<name>` makes it.
-  It says, read from the live CronJob at review: the CronJob itself does not change; a suspended CronJob's Job runs
-  all the same and the schedule stays suspended; how many Jobs it reports running, which this one runs beside; and
-  that its `concurrencyPolicy` covers only the Jobs Kubernetes starts on its schedule, so a scheduled run can start
-  while this one runs. No GitOps "will be reverted" warning: nothing of the CronJob is written.
+  sent: named `<cronjob>-manual-<suffix>` (the CronJob's name shortened so the whole fits 63 characters, without a `.`
+  or `-` left at the cut, a fresh random suffix each review), with the `jobTemplate`'s `spec`, labels and annotations,
+  `cronjob.kubernetes.io/instantiate: manual`, and a controller owner reference to the CronJob, as `kubectl create job
+  --from=cronjob/<name>` makes it. It says, read from the live CronJob at review: the CronJob itself does not change;
+  whether the Job starts its pods once created or, from a template with `suspend: true`, is created suspended; for a
+  suspended CronJob, that the schedule stays suspended (and the Job runs all the same, unless it is created suspended);
+  how many Jobs it reports running, which this one runs beside; and that its `concurrencyPolicy` covers only the Jobs
+  Kubernetes starts on its schedule, so a scheduled run can start while this one runs. No GitOps "will be reverted"
+  warning: nothing of the CronJob is written.
 - The server dry-runs the Job's creation at review, so RBAC, a webhook or a quota refusing it shows before the
-  confirmation. The write is that one `POST`, never retried. The review binds the CronJob's uid and its raw
-  `jobTemplate`, `suspend` and `concurrencyPolicy`: another value of any by the write (a template edited, the CronJob
-  replaced) is a conflict that opens a new review, and nothing is created; a status update is not. A Job of that name
-  made by then is a conflict too, and the new review picks a new name. A cluster that stores the Job other than sent
-  (labels, annotations, owner reference or containers) shows a warning, not "Created". Enter confirms: it is a create
-  that stops nothing. A protected cluster, a kubeconfig that can't be read or a refused `create` of Jobs in the
-  namespace disables or refuses it as for UP-53 and UP-54.
+  confirmation. The review binds the CronJob's uid and its raw `jobTemplate`, `suspend` and `concurrencyPolicy`. On
+  confirm, Flint reads the CronJob once more: another uid or another value of any of those (a template edited, the
+  CronJob replaced) is a conflict that opens a new review, and nothing is created; a status update is not. Then the
+  write is one `POST` of the Job reviewed, a separate request, never retried. A change to the CronJob between that last
+  read and the `POST` is not seen: the Job created is still exactly the one shown, made from the template as it was at
+  review. A Job of that name made by then is refused by the server (409); the new review says so and picks a new name. A
+  Job whose template sets `suspend: true` is said to be created suspended, starting no pod, never to run. A cluster that
+  stores the Job other than sent (its labels, annotations, owner reference, or what any container or init container
+  runs: name, image, command, args, env, envFrom, defaults the server adds aside) shows a warning, not "Created". Enter
+  confirms: it is a create that stops nothing. A protected cluster, a kubeconfig that can't be read or a refused
+  `create` of Jobs in the namespace disables or refuses it as for UP-53 and UP-54.
 - **Offered.** Only once the CronJob has loaded, suspended or not; not over a `spec.suspend` Flint can't read.
 - For one CronJob on one cluster: it does not run across a cluster set.
 - Tests: unit (`crates/flint-core/src/cronjob_trigger.rs`, `crates/flint-core/src/write_actions.rs`,

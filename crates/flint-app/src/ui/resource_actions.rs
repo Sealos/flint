@@ -983,6 +983,12 @@ fn written(
             let note = changed_note(&request.target.name);
             start_review(ws, request, Some(note), window, cx);
         }
+        // A trigger's Job name taken by then: nothing was created, and the new review names
+        // another Job.
+        Err(WriteError::NameTaken(job)) => {
+            let note = name_taken_note(&job);
+            start_review(ws, request, Some(note), window, cx);
+        }
         Err(error) => ws.refuse(
             refused(Opening::Write(request.action), &error_text(&error)),
             cx,
@@ -1184,6 +1190,14 @@ pub(in crate::ui) fn drain_strips(
 /// What a review opened again says first.
 fn changed_note(name: &str) -> String {
     format!("{name} changed since the last review. Nothing was applied: check it again.")
+}
+
+/// What a trigger's review opened again after its Job's name was taken says first.
+fn name_taken_note(job: &str) -> String {
+    format!(
+        "A Job named {} exists already, so nothing was created. This review names a new one.",
+        single_line(job)
+    )
 }
 
 /// What a review of another object of the same name says first.
@@ -1818,6 +1832,19 @@ mod tests {
             ),
             [A::Scale, A::Delete]
         );
+    }
+
+    // covers UP-161: a trigger whose Job name was taken by then opens a new review that says so,
+    // not that the CronJob changed.
+    #[test]
+    fn a_taken_job_name_is_its_own_note() {
+        let note = super::name_taken_note("nightly-manual-x7k2b");
+        assert_eq!(
+            note,
+            "A Job named nightly-manual-x7k2b exists already, so nothing was created. This review \
+             names a new one."
+        );
+        assert!(!note.contains("changed since"), "{note}");
     }
 
     // covers UP-160, UP-161: a CronJob offers Trigger Now, then Suspend, or Resume Schedule once

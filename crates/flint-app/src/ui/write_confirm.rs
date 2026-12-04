@@ -187,9 +187,11 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
 }
 
 /// What triggering a CronJob does, as its live object said at review: the Job it creates, shown
-/// whole as it is sent; that a suspended CronJob's Job runs all the same; the Jobs it reported
-/// running, which this one runs beside; and that its `concurrencyPolicy` does not hold back a
-/// scheduled run for it (the CronJob controller does not count a Job started by hand as active).
+/// whole as it is sent. Creating it is told apart from running it: a Job its template makes
+/// suspended starts no pod until it is resumed, whatever the CronJob; otherwise it runs now, also
+/// for a suspended CronJob. Then the Jobs it reported running, and that its `concurrencyPolicy`
+/// does not hold back a scheduled run for this one (the CronJob controller does not count a Job
+/// started by hand as active).
 fn trigger_lines(
     job: &JobManifest,
     suspended: bool,
@@ -201,22 +203,43 @@ fn trigger_lines(
          not change.",
         single_line(job.name())
     )];
-    if suspended {
-        lines.push(
-            "It is suspended: this Job runs all the same, and the schedule stays suspended."
-                .to_owned(),
-        );
-    }
-    lines.push(match active_jobs {
-        0 => "No Job it started is running now.".to_owned(),
-        1 => "1 Job it started is running now: this one runs beside it.".to_owned(),
-        n => format!("{n} Jobs it started are running now: this one runs beside them."),
+    let runs = !job.suspended();
+    lines.push(if runs {
+        "The Job starts its pods once created.".to_owned()
+    } else {
+        "Its jobTemplate sets suspend: true, so the Job is created suspended: it starts no pod \
+         until it is resumed."
+            .to_owned()
     });
-    lines.push(format!(
-        "Its concurrencyPolicy ({}) covers the Jobs Kubernetes starts on its schedule, not one \
-         started by hand: a scheduled run can start while this one runs.",
-        single_line(concurrency_policy)
-    ));
+    if suspended {
+        lines.push(if runs {
+            "The CronJob is suspended: this Job runs all the same, and the schedule stays \
+             suspended."
+                .to_owned()
+        } else {
+            "The CronJob is suspended: the schedule stays suspended.".to_owned()
+        });
+    }
+    lines.push(match (active_jobs, runs) {
+        (0, _) => "No Job it started is running now.".to_owned(),
+        (1, true) => "1 Job it started is running now: this one runs beside it.".to_owned(),
+        (1, false) => "1 Job it started is running now.".to_owned(),
+        (n, true) => format!("{n} Jobs it started are running now: this one runs beside them."),
+        (n, false) => format!("{n} Jobs it started are running now."),
+    });
+    lines.push(if runs {
+        format!(
+            "Its concurrencyPolicy ({}) covers the Jobs Kubernetes starts on its schedule, not \
+             one started by hand: a scheduled run can start while this one runs.",
+            single_line(concurrency_policy)
+        )
+    } else {
+        format!(
+            "Its concurrencyPolicy ({}) covers the Jobs Kubernetes starts on its schedule, not \
+             one started by hand.",
+            single_line(concurrency_policy)
+        )
+    });
     lines.push(String::new());
     lines.push("The Job, exactly as it is sent:".to_owned());
     lines.extend(job.yaml().lines().map(str::to_owned));
@@ -1469,8 +1492,9 @@ mod tests {
     }
 
     // covers UP-161: Trigger Now shows the exact Job it creates, says what the live CronJob said
-    // (suspended, Jobs running, its concurrencyPolicy), is confirmed by Enter, and a Job the
-    // cluster altered is not called created.
+    // (suspended, Jobs running, its concurrencyPolicy), tells creating the Job apart from running
+    // it (a suspended template's Job starts no pod), is confirmed by Enter, and a Job the cluster
+    // altered is not called created.
     #[test]
     fn a_cron_jobs_trigger_shows_the_job_and_what_it_does() {
         use flint_core::cronjob_trigger;
@@ -1499,10 +1523,11 @@ mod tests {
         assert!(!text.default_cancel, "Enter confirms a create");
         let lines = change_lines(&trigger);
         assert_eq!(
-            lines[..3],
+            lines[..4],
             [
                 "Creates Job nightly-manual-x7k2b now from its jobTemplate, outside its schedule. \
                  The CronJob itself does not change.",
+                "The Job starts its pods once created.",
                 "No Job it started is running now.",
                 "Its concurrencyPolicy (Forbid) covers the Jobs Kubernetes starts on its \
                  schedule, not one started by hand: a scheduled run can start while this one \
@@ -1521,11 +1546,38 @@ mod tests {
         }
         let suspended = change_lines(&change(true, 2));
         assert_eq!(
-            suspended[1..3],
+            suspended[2..4],
             [
-                "It is suspended: this Job runs all the same, and the schedule stays suspended.",
+                "The CronJob is suspended: this Job runs all the same, and the schedule stays \
+                 suspended.",
                 "2 Jobs it started are running now: this one runs beside them.",
             ]
+        );
+        // A template that makes a suspended Job: created, never said to run.
+        let mut held = live.clone();
+        held["spec"]["jobTemplate"]["spec"]["suspend"] = json!(true);
+        let held = ResourceChange::TriggerNow {
+            job: cronjob_trigger::job("batch/v1", &held, "x7k2b").unwrap(),
+            suspended: true,
+            active_jobs: 1,
+            concurrency_policy: "Allow".to_owned(),
+        };
+        let lines = change_lines(&held);
+        assert_eq!(
+            lines[1..5],
+            [
+                "Its jobTemplate sets suspend: true, so the Job is created suspended: it starts \
+                 no pod until it is resumed.",
+                "The CronJob is suspended: the schedule stays suspended.",
+                "1 Job it started is running now.",
+                "Its concurrencyPolicy (Allow) covers the Jobs Kubernetes starts on its schedule, \
+                 not one started by hand.",
+            ]
+        );
+        let said = lines[..5].join(" ");
+        assert!(
+            !said.contains("runs all the same") && !said.contains("beside"),
+            "{said}"
         );
         let name = "demo/nightly on prod";
         assert_eq!(

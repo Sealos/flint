@@ -256,8 +256,9 @@ fn updates_on_delete(live: &Value) -> bool {
         == Some("OnDelete")
 }
 
-/// What a review saw, which the live objects must still say when the action runs.
-#[derive(Debug, Clone, Default)]
+/// What a review saw, which the live objects must still say when the action runs. Its `Debug`
+/// leaves out what it binds ([`Self::bound`]): a CronJob's template can hold environment values.
+#[derive(Clone, Default)]
 pub(crate) struct Reviewed {
     pub(crate) managed: Option<ManagedBy>,
     /// For a drain: the pods it would evict that a GitOps controller manages.
@@ -277,6 +278,21 @@ pub(crate) struct Reviewed {
     /// [`cronjob_suspend::binding`], [`cronjob_trigger::binding`]). Any other value of them by the
     /// run is a conflict.
     pub(crate) bound: Option<Value>,
+}
+
+// By hand: `bound` can hold a CronJob's raw template, environment values and all.
+impl std::fmt::Debug for Reviewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reviewed")
+            .field("managed", &self.managed)
+            .field("pods", &self.pods)
+            .field("spec", &self.spec)
+            .field("hold_spec", &self.hold_spec)
+            .field("scale", &self.scale)
+            .field("restarted_at", &self.restarted_at)
+            .field("bound", &self.bound.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 /// The `restartedAt` annotation of a workload's pod template.
@@ -843,6 +859,7 @@ impl From<ActionError> for WriteError {
             ActionError::KubeconfigUnreadable => WriteError::KubeconfigUnreadable,
             ActionError::Credential(refused) => refused,
             ActionError::Conflict(_) => WriteError::Conflict,
+            ActionError::NameTaken(name) => WriteError::NameTaken(name),
             ActionError::Gone(_) => WriteError::Gone,
             ActionError::Unsupported(message) => WriteError::Rejected(message),
             ActionError::Failed(message) => WriteError::Failed(message),
@@ -987,6 +1004,9 @@ pub(crate) enum ActionError {
     Credential(WriteError),
     /// The object changed since it was reviewed: review it again.
     Conflict(String),
+    /// The object to create has a name another object has by then: review it again for a new
+    /// one.
+    NameTaken(String),
     /// The object is gone.
     Gone(String),
     /// This kind has no such action.
@@ -1292,7 +1312,8 @@ async fn send_suspend(
 
 /// Creates the Job a CronJob's trigger was reviewed to create ([`cronjob_trigger::job`]), in the
 /// CronJob's namespace, or with `dry_run` has the server check it without storing it. One
-/// `POST`, through the gate: a Job of that name by then is a 409, a conflict, never another name.
+/// `POST`, through the gate: a Job of that name by then is a 409, [`ActionError::NameTaken`],
+/// never another name.
 /// Only an answer naming that Job is a success.
 async fn send_trigger(
     gate: &mut impl ActionGate,
@@ -1323,7 +1344,13 @@ async fn send_trigger(
     };
     let client = gate.client().await?;
     let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &jobs);
-    let created = timed(api.create(&params, &body)).await?;
+    // A create's only conflict is a Job of that name there already.
+    let created = match timed(api.create(&params, &body)).await {
+        Err(ActionError::Conflict(_)) => {
+            return Err(ActionError::NameTaken(job.name().to_owned()));
+        }
+        created => created?,
+    };
     let answer = serde_json::to_value(&created).unwrap_or(Value::Null);
     let is_it = answer.get("kind").and_then(Value::as_str) == Some("Job")
         && answer.pointer("/metadata/name").and_then(Value::as_str) == Some(job.name());
@@ -2354,6 +2381,29 @@ mod tests {
             rejected(&jobs, &running, &suspend),
             "jobs cannot be suspended or resumed"
         );
+    }
+
+    // covers UP-161: neither what a trigger's review binds (the raw template) nor the Job it
+    // reviewed is printed: a template's environment values stay out of any log.
+    #[test]
+    fn a_reviewed_trigger_never_prints_the_template() {
+        let cron_jobs = kind_info(resource("batch", "v1", "CronJob", "cronjobs"));
+        let live = json!({
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "u"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{
+                "name": "report", "image": "busybox",
+                "env": [{"name": "TOKEN", "value": "SENTINEL-hunter2"}],
+            }]}}}}},
+        });
+        let change = review(&cron_jobs, &live, WriteProposal::TriggerNow).unwrap();
+        let reviewed = Reviewed {
+            bound: Some(cronjob_trigger::binding(&live)),
+            spec: ReviewedSpec::of(&live),
+            ..Reviewed::default()
+        };
+        let printed = format!("{change:?} {reviewed:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("bound: Some(\"..\")"), "{printed}");
     }
 
     // covers UP-161: a trigger is for a CronJob only, builds the Job from the live template with

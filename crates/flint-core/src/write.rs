@@ -459,6 +459,10 @@ pub enum WriteError {
     /// The object changed since it was read: reload, and review again.
     #[error("the object changed since it was opened; reload it and review again")]
     Conflict,
+    /// The object a create was reviewed to make has a name another object has by then (a Job a
+    /// CronJob's trigger names): nothing was created; a new review names a new one.
+    #[error("an object named {0} exists already; nothing was created, review it again")]
+    NameTaken(String),
     #[error("{0}")]
     InvalidYaml(String),
     /// The edit would change which object this is.
