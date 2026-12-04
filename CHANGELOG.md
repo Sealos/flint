@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/Sealos/flint/compare/v0.10.0...v0.11.0) (2026-12-04)
+
+
+### Features
+
+* **app:** range picker, threshold line and keyboard readout on dashboard history charts ([#1105](https://github.com/Sealos/flint/issues/1105)) ([9bf8abf](https://github.com/Sealos/flint/commit/9bf8abf866f5d5b1b857dc3fc47414062ff6b90e))
+* **app:** watch a cluster set as one unit ([#1089](https://github.com/Sealos/flint/issues/1089)) ([2330015](https://github.com/Sealos/flint/commit/233001513e936ffa262dc5c47f5ff37153ecaf53))
+
 ## [0.10.0](https://github.com/Sealos/flint/compare/v0.9.0...v0.10.0) (2026-12-03)
 
 
