@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use flint_core::redact::safe_error_summary;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{ClickOptions, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -176,7 +176,7 @@ async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Er
     let element = ElementId::Name(SharedString::from(id.to_owned()));
     in_window(target, cx, |window, cx| {
         drawn_once(window, &element, "click", id)?;
-        window.click(element.clone(), cx);
+        press_in_view(window, &element, MouseButton::Left, cx);
         Ok::<_, Error>(())
     })??;
     settle(target, cx).await;
@@ -184,19 +184,61 @@ async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Er
 }
 
 /// Right-clicks the element `id` drawn in the window, as the mouse does (pointer move, button
-/// down and up at its center), then draws twice: a context menu is built a frame after the
+/// down and up at its center, see [`in_view_offset`]), then draws twice: a context menu is built a frame after the
 /// click. Refused when no element, or more than one, is drawn with that id, or it is out of view.
 async fn right_click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
     settle(target, cx).await;
     let element = ElementId::Name(SharedString::from(id.to_owned()));
     in_window(target, cx, |window, cx| {
         drawn_once(window, &element, "right_click", id)?;
-        window.right_click(element.clone(), cx);
+        press_in_view(window, &element, MouseButton::Right, cx);
         Ok::<_, Error>(())
     })??;
     settle(target, cx).await;
     settle(target, cx).await;
     Ok(json!({"right_clicked": id}))
+}
+
+/// Clicks `element` with `button` as the mouse does, at [`in_view_offset`], keeping the
+/// modifiers held now.
+fn press_in_view(window: &mut Window, element: &ElementId, button: MouseButton, cx: &mut App) {
+    let mut options = ClickOptions::new()
+        .with_button(button)
+        .with_modifiers(window.modifiers());
+    if let Some(offset) = in_view_offset(window, element) {
+        options = options.with_offset(offset);
+    }
+    window.click_with_options(element.clone(), options, cx);
+}
+
+/// Where to press the one drawn `element`, from its top-left corner, when its center is out of
+/// view: the center of the part its identified ancestors and the window leave visible. A row of
+/// a list that scrolls sideways is as wide as all its columns, so its center can lie past the
+/// pane's right edge, over the next pane. `None` keeps the center: it is in view, or no part of
+/// the element is known to be.
+fn in_view_offset(window: &Window, element: &ElementId) -> Option<Point<Pixels>> {
+    let found = window.find_all(element.clone());
+    let target = found.first()?;
+    let bounds = target.bounds();
+    let path = target.path();
+    let mut visible = bounds.intersect(&Bounds::new(Point::default(), window.viewport_size()));
+    for depth in 0..path.len().saturating_sub(1) {
+        let ancestor = &path[..=depth];
+        for drawn in window.find_all(path[depth].clone()) {
+            if drawn.path() == ancestor {
+                visible = visible.intersect(&drawn.bounds());
+            }
+        }
+    }
+    in_view_point(bounds, visible)
+}
+
+/// [`in_view_offset`] for an element at `bounds` of which `visible` is in view.
+fn in_view_point(bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<Point<Pixels>> {
+    if visible.is_empty() || visible.contains(&bounds.center()) {
+        return None;
+    }
+    Some(visible.center() - bounds.origin)
 }
 
 /// Moves the pointer to `pointer` and presses the left button there, holding its modifiers.
@@ -980,17 +1022,13 @@ mod tests {
         assert_eq!(pressed["ok"], true, "{pressed}");
     }
 
-    // open_view, select_row and dispatch_action succeed over the channel, as clicks would.
-    #[gpui_kit::test]
-    async fn view_and_row_commands_succeed(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let t = open_workspace(cx, dir.path()).await;
-        let target = target(&t, dir.path());
+    /// Selects kind-alpha over the channel, opens Pods there and lists `api` and `web` (by hand:
+    /// the test cluster never answers). Answers the state once `web` is listed.
+    async fn show_pods(cx: &mut TestAppContext, t: &TestWorkspace, target: &Target) -> Value {
         let ok = |response: &Value| response["ok"] == true;
-
         let selected = ask(
             cx,
-            &target,
+            target,
             json!({"cmd": "select_cluster", "args": {"cluster": "kind-alpha"}}),
         )
         .await;
@@ -1001,15 +1039,14 @@ mod tests {
             workspace.read(cx).view_state_cluster() == Some("kind-alpha")
         })
         .await;
-        serve_pods(cx, &t);
+        serve_pods(cx, t);
         let opened = ask(
             cx,
-            &target,
+            target,
             json!({"cmd": "open_view", "args": {"kind": "pods"}}),
         )
         .await;
         assert!(ok(&opened), "{opened}");
-        // Rows by hand: the test cluster never answers.
         let list = t
             .workspace
             .read_with(cx, |ws, _| ws.list().cloned())
@@ -1020,11 +1057,82 @@ mod tests {
         });
         let shown = ask(
             cx,
-            &target,
+            target,
             json!({"cmd": "wait_for", "args": {"pointer": "/list/rows", "any": {"name": "web", "cells_by_column": {"Restarts": "1"}}}}),
         )
         .await;
         assert!(ok(&shown), "{shown}");
+        shown
+    }
+
+    // A list scrolls sideways, so a row is as wide as all its columns and its center can lie
+    // past the pane's edge: a click lands on the part of the row in view, as a hand's would.
+    #[gpui_kit::test]
+    async fn clicks_land_on_the_part_of_a_wide_row_in_view(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let target = target(&t, dir.path());
+        show_pods(cx, &t, &target).await;
+        use gpui_kit::AppContext as _;
+        let size = cx
+            .update_window(t.window, |_, window, _| window.viewport_size())
+            .unwrap();
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(gpui_kit::size(gpui_kit::px(560.), size.height));
+        async fn span(cx: &mut TestAppContext, target: &Target, id: &str) -> (f64, f64) {
+            let answer = ask(cx, target, json!({"cmd": "bounds", "args": {"id": id}})).await;
+            let b = &answer["result"];
+            let x = b["x"].as_f64().unwrap_or_else(|| panic!("{answer}"));
+            (x, x + b["width"].as_f64().unwrap_or_default())
+        }
+        let (row_left, row_right) = span(cx, &target, "row-uid-web").await;
+        let (_, pane_right) = span(cx, &target, "list-hscroll").await;
+        assert!(
+            (row_left + row_right) / 2. > pane_right,
+            "the row's center ({row_left}..{row_right}) is in view (pane ends at {pane_right})"
+        );
+
+        let clicked = ask(
+            cx,
+            &target,
+            json!({"cmd": "right_click", "args": {"id": "row-uid-web"}}),
+        )
+        .await;
+        assert_eq!(clicked["ok"], true, "{clicked}");
+        let menu = ask(
+            cx,
+            &target,
+            json!({"cmd": "wait_for", "args": {"pointer": "/menu/owner", "equals": "row-menu-uid-web"}}),
+        )
+        .await;
+        assert_eq!(menu["ok"], true, "{menu}");
+        assert_eq!(menu["result"]["detail"]["name"], "web");
+    }
+
+    #[test]
+    fn a_press_moves_into_view_only_when_the_center_is_out_of_it() {
+        use gpui_kit::{Bounds, point, px, size};
+        let row = Bounds::new(point(px(100.), px(50.)), size(px(900.), px(24.)));
+        let pane =
+            |right: f32| Bounds::from_corners(point(px(100.), px(0.)), point(px(right), px(500.)));
+        assert_eq!(super::in_view_point(row, row.intersect(&pane(800.))), None);
+        assert_eq!(
+            super::in_view_point(row, row.intersect(&pane(400.))),
+            Some(point(px(150.), px(12.)))
+        );
+        // Nothing of it is known to be in view: the center, as before.
+        assert_eq!(super::in_view_point(row, row.intersect(&pane(100.))), None);
+    }
+
+    // open_view, select_row and dispatch_action succeed over the channel, as clicks would.
+    #[gpui_kit::test]
+    async fn view_and_row_commands_succeed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let target = target(&t, dir.path());
+        let ok = |response: &Value| response["ok"] == true;
+
+        let shown = show_pods(cx, &t, &target).await;
         assert_eq!(shown["result"]["list"]["rows"][1]["id"], "row-uid-web");
 
         // A right-click on the row opens its menu, which the state lists; ids not drawn once
