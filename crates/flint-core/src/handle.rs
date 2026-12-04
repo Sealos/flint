@@ -971,6 +971,16 @@ impl CoreHandle {
 
     /// Starts the tokio runtime on background threads and the cluster manager on it.
     pub fn start(config: CoreConfig) -> io::Result<Self> {
+        let (handle, manager) = Self::unstarted(config)?;
+        handle.runtime.spawn(manager);
+        Ok(handle)
+    }
+
+    /// The handle with its runtime started, and the cluster manager's run, not spawned yet:
+    /// until it is, commands and requests wait in their queues.
+    fn unstarted(
+        config: CoreConfig,
+    ) -> io::Result<(Self, impl Future<Output = ()> + Send + 'static)> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(CORE_WORKER_THREADS)
             .thread_name("flint-core")
@@ -991,8 +1001,7 @@ impl CoreHandle {
         let kept = manager.kept_grants();
         let disconnects = manager.disconnect_count();
         let forwards = manager.forward_signals();
-        runtime.spawn(manager.run(cmd_rx, req_rx));
-        Ok(Self {
+        let handle = Self {
             commands: cmd_tx,
             requests: req_tx,
             events: event_rx,
@@ -1010,7 +1019,8 @@ impl CoreHandle {
             runtime: runtime.handle().clone(),
             config_dir,
             _runtime: Arc::new(RuntimeGuard(Some(runtime))),
-        })
+        };
+        Ok((handle, manager.run(cmd_rx, req_rx)))
     }
 
     /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed
@@ -2870,7 +2880,18 @@ mod tests {
     use std::time::Duration;
 
     fn start(dir: &std::path::Path) -> CoreHandle {
-        CoreHandle::start(CoreConfig {
+        CoreHandle::start(config(dir)).unwrap()
+    }
+
+    /// A core whose manager never runs, held so its queues stay open: what the handle does
+    /// before a command is queued, with nothing the manager handles in between (it shares its
+    /// own session choices and ends grants on each command it takes).
+    fn stalled(dir: &std::path::Path) -> (CoreHandle, impl Future<Output = ()>) {
+        CoreHandle::unstarted(config(dir)).unwrap()
+    }
+
+    fn config(dir: &std::path::Path) -> CoreConfig {
+        CoreConfig {
             config_dir: dir.to_owned(),
             settings: Settings::default(),
             settings_error: None,
@@ -2878,8 +2899,7 @@ mod tests {
             home: None,
             watch_files: false,
             watch_timing: Default::default(),
-        })
-        .unwrap()
+        }
     }
 
     // #730: a flood of commands and requests loses nothing behind it. A settings change and a
@@ -3020,9 +3040,7 @@ mod tests {
         use crate::credential::CredentialSource;
         use crate::keep_watching::SessionKeepWatching;
         let dir = tempfile::tempdir().unwrap();
-        let core = start(dir.path());
-        // The manager idle, so it can't share its own choices meanwhile.
-        let _ = core.keep_watching().await;
+        let (core, _manager) = stalled(dir.path());
         let disconnect = |saved: bool| {
             let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
             let held = core.kept.hold_access("dev", &helm);
@@ -3082,7 +3100,7 @@ mod tests {
         use crate::credential::CredentialSource;
         use crate::keep_watching::SessionKeepWatching;
         let dir = tempfile::tempdir().unwrap();
-        let core = start(dir.path());
+        let (core, _manager) = stalled(dir.path());
         let sent = |command: Command, session_only: bool| {
             let access = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
             let held = core.kept.hold_access("dev", &access);
@@ -3100,10 +3118,7 @@ mod tests {
             cluster: "dev".into(),
             choice: SessionKeepWatching::UseSaved,
         };
-        // The manager idle, so it can't share its own choices between the two steps.
-        let _ = core.keep_watching().await;
         assert!(sent(use_saved(), true), "on for the session alone");
-        let _ = core.keep_watching().await;
         assert!(!sent(use_saved(), false), "saved on too, it stays watched");
         let off = Command::SetSessionKeepWatching {
             cluster: "dev".into(),
