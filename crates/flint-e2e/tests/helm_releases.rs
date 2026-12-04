@@ -156,29 +156,32 @@ async fn releases_are_listed_from_their_records() {
     );
     assert_eq!(releases[2].updated, "2026-11-22T10:00:00Z");
 
+    // Messages give counts only: a request's path names Secrets.
     let requests = secret_requests(&server, from);
-    for request in &requests {
-        match request.verb {
-            Verb::List => assert!(
-                request.accept.contains("PartialObjectMetadataList"),
-                "a list of data: {request:?}"
-            ),
-            Verb::Get => assert!(
-                request.path.contains("/secrets/sh.helm.release.v1."),
-                "{request:?}"
-            ),
-            _ => panic!("{request:?}"),
-        }
-    }
+    let lists_of_data = requests
+        .iter()
+        .filter(|r| r.verb == Verb::List && !r.accept.contains("PartialObjectMetadataList"))
+        .count();
+    assert_eq!(lists_of_data, 0, "Secret lists that asked for data");
+    let other_gets = requests
+        .iter()
+        .filter(|r| r.verb == Verb::Get && !r.path.contains("/secrets/sh.helm.release.v1."))
+        .count();
+    assert_eq!(other_gets, 0, "Secret reads of objects that are not records");
+    let other_verbs = requests
+        .iter()
+        .filter(|r| !matches!(r.verb, Verb::List | Verb::Get))
+        .count();
+    assert_eq!(other_verbs, 0, "Secret requests that neither list nor get");
     assert!(
         requests.iter().all(|r| !r.path.ends_with("/db-password")),
-        "{requests:?}"
+        "a Secret that is not a record was read"
     );
     assert!(
         !requests
             .iter()
             .any(|r| r.path.ends_with("/sh.helm.release.v1.web.v1")),
-        "only the newest revision is fetched: {requests:?}"
+        "only the newest revision is fetched"
     );
 }
 

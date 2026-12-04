@@ -4,7 +4,7 @@ use std::io::Write as _;
 use base64::Engine as _;
 use serde_json::json;
 
-use super::storage::{self, ItemMeta};
+use super::storage::{self, ItemMeta, MetaList};
 use super::*;
 
 /// A record as Helm stores it: gzipped JSON, in base64.
@@ -123,6 +123,28 @@ fn a_storage_object_is_a_release_only_by_its_labels_and_name() {
             "{name} {labels:?}"
         );
     }
+}
+
+#[test]
+fn an_empty_metadata_list_with_null_items_parses_as_empty() {
+    // The API server writes an empty metadata-only list's items as `null`.
+    let page: MetaList = serde_json::from_value(json!({
+        "kind": "PartialObjectMetadataList",
+        "apiVersion": "meta.k8s.io/v1",
+        "metadata": {"resourceVersion": "1"},
+        "items": null,
+    }))
+    .unwrap();
+    assert_eq!(page.kind, "PartialObjectMetadataList");
+    assert!(page.items.is_empty());
+    assert!(page.metadata.next.is_none());
+    let page: MetaList = serde_json::from_value(json!({
+        "kind": "PartialObjectMetadataList",
+        "items": [{"metadata": {"name": "x", "namespace": null, "labels": null}}],
+    }))
+    .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(Stored::of(Driver::Secrets, page.items.into_iter().next().unwrap().metadata).is_none());
 }
 
 #[test]

@@ -116,7 +116,7 @@ async fn read(core: &Core, context: &str, query: HelmQuery) -> Result<HelmOutput
 
 fn text(output: HelmOutput) -> String {
     let HelmOutput::Text(text) = output else {
-        panic!("text: {output:?}");
+        panic!("not text");
     };
     text.to_string()
 }
@@ -248,9 +248,18 @@ async fn failed_release(core: &Core, context: &str, namespace: &str) {
     };
     assert_eq!(details.status, "failed");
     // Helm's stored reason (the API server's refusal), with its quoted values hidden.
-    assert!(details.description.starts_with("Failed: "), "{details:?}");
-    assert!(details.description.contains("invalid"), "{details:?}");
-    assert!(details.description.ends_with(REASON_MASKED), "{details:?}");
+    assert!(
+        details.description.starts_with("Failed: "),
+        "the reason is not a failure"
+    );
+    assert!(
+        details.description.contains("invalid"),
+        "the reason lost the server's words"
+    );
+    assert!(
+        details.description.ends_with(REASON_MASKED),
+        "the reason is not masked"
+    );
 }
 
 async fn unknown_release(core: &Core, context: &str, namespace: &str) {

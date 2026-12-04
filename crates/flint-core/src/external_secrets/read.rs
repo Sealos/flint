@@ -295,13 +295,23 @@ pub async fn check_targets_within(
 }
 
 /// A list page. The item type decides what is parsed: a target check's items keep their name
-/// and nothing else.
+/// and nothing else. An empty metadata-only list's `items` is `null`, as the API server writes
+/// it.
 #[derive(Deserialize)]
 struct Page<T> {
     #[serde(default)]
     metadata: ListMeta,
-    #[serde(default = "Vec::new")]
+    #[serde(default = "Vec::new", deserialize_with = "null_as_empty")]
     items: Vec<T>,
+}
+
+/// An empty list when `items` is `null`.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
@@ -432,6 +442,18 @@ mod tests {
         assert_eq!(page.metadata.continue_.as_deref(), Some("next"));
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].metadata.name, "db");
+    }
+
+    #[test]
+    fn an_empty_metadata_list_with_null_items_names_nothing() {
+        let page: Page<NamedItem> = serde_json::from_value(serde_json::json!({
+            "kind": "PartialObjectMetadataList",
+            "metadata": {},
+            "items": null,
+        }))
+        .unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.metadata.continue_.is_none());
     }
 
     #[test]

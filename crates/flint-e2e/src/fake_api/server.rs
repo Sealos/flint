@@ -1287,7 +1287,8 @@ fn serve(
 }
 
 /// `list` as a metadata-only list: each item's metadata alone, as the API server answers
-/// `as=PartialObjectMetadataList`.
+/// `as=PartialObjectMetadataList`. An empty list's `items` is `null`, as the API server writes
+/// it.
 fn metadata_list(mut list: Value) -> Value {
     let items = list
         .get_mut("items")
@@ -1305,7 +1306,11 @@ fn metadata_list(mut list: Value) -> Value {
         .collect::<Vec<_>>();
     list["kind"] = "PartialObjectMetadataList".into();
     list["apiVersion"] = "meta.k8s.io/v1".into();
-    list["items"] = items.into();
+    list["items"] = if items.is_empty() {
+        Value::Null
+    } else {
+        items.into()
+    };
     list
 }
 

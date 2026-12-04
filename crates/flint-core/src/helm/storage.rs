@@ -101,33 +101,50 @@ pub(super) struct Stored {
     pub(super) status: String,
 }
 
+/// `T`'s default when the field is `null`, as the API server writes an empty list's items and
+/// other unset fields of Go structs.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ListMeta {
+pub(super) struct ListMeta {
     #[serde(rename = "continue")]
-    next: Option<String>,
+    pub(super) next: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ItemMeta {
+    #[serde(deserialize_with = "null_as_default")]
     pub(super) name: String,
+    #[serde(deserialize_with = "null_as_default")]
     namespace: String,
+    #[serde(deserialize_with = "null_as_default")]
     labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
-struct Item {
-    #[serde(default)]
-    metadata: ItemMeta,
+pub(super) struct Item {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(super) metadata: ItemMeta,
 }
 
+/// A metadata-only list. The API server sends an empty one's `items` as `null`.
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct MetaList {
-    kind: String,
-    metadata: ListMeta,
-    items: Vec<Item>,
+pub(super) struct MetaList {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(super) kind: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(super) metadata: ListMeta,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(super) items: Vec<Item>,
 }
 
 impl Stored {
