@@ -451,6 +451,8 @@ pub enum Delivery {
     Refused(DeliveryError),
     /// Recorded only: notifications are off for its cluster.
     Off,
+    /// Never sent: too many waited for the permission to notify.
+    Dropped,
 }
 
 impl Delivery {
@@ -462,6 +464,9 @@ impl Delivery {
             Self::Cancelled => "Not sent: alerts were turned off.".to_owned(),
             Self::Refused(error) => error.message(),
             Self::Off => "Not sent: alerts are off for this cluster.".to_owned(),
+            Self::Dropped => {
+                "Not sent: too many alerts were waiting for permission to notify.".to_owned()
+            }
         }
     }
 
@@ -469,6 +474,7 @@ impl Delivery {
     fn stored(&self) -> IncidentDelivery {
         match self {
             Self::Off => IncidentDelivery::Off,
+            Self::Dropped => IncidentDelivery::Dropped,
             Self::Accepted => IncidentDelivery::Accepted,
             Self::Cancelled => IncidentDelivery::Cancelled,
             Self::Refused(DeliveryError::NotPermitted) => IncidentDelivery::NotPermitted,
@@ -483,6 +489,7 @@ impl Delivery {
     fn restored(stored: IncidentDelivery) -> Self {
         match stored {
             IncidentDelivery::Off => Self::Off,
+            IncidentDelivery::Dropped => Self::Dropped,
             IncidentDelivery::Accepted => Self::Accepted,
             IncidentDelivery::Cancelled => Self::Cancelled,
             IncidentDelivery::NotPermitted => Self::Refused(DeliveryError::NotPermitted),
@@ -502,6 +509,7 @@ impl Delivery {
             Self::Accepted => "accepted",
             Self::Cancelled => "cancelled",
             Self::Off => "off",
+            Self::Dropped => "dropped",
             Self::Refused(DeliveryError::NotPermitted) => "not_permitted",
             Self::Refused(DeliveryError::NeedsAppBundle) => "needs_app_bundle",
             Self::Refused(DeliveryError::Unanswered) => "unknown",
@@ -529,6 +537,10 @@ pub struct RecentAlert {
     pub snoozed_until: Option<Timestamp>,
     /// When it was raised.
     pub at: Timestamp,
+    /// Names the incident in every run, and in the history other processes share.
+    id: String,
+    /// How many times its saved state changed.
+    revision: u32,
     /// Read back from the history: [`Self::origin`] is the context as it was when it was listed,
     /// and only its server is the raising run's.
     pub earlier_run: bool,
@@ -548,9 +560,21 @@ impl RecentAlert {
             .map_or_else(|| self.origin.clone(), AlertOrigin::of)
     }
 
+    /// Notes a change to what is saved of it.
+    fn changed(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Whether it counts against the bound of `cluster` on `server`.
+    fn belongs(&self, cluster: &str, server: Option<&str>) -> bool {
+        &*self.notification.cluster == cluster && self.origin.pin.server.as_deref() == server
+    }
+
     /// What the history saves of it. One raised with no server could never be matched again.
     fn incident(&self) -> Option<Incident> {
         Some(Incident {
+            id: self.id.clone(),
+            revision: self.revision,
             cluster: Arc::clone(&self.notification.cluster),
             server: self.origin.pin.server.clone()?,
             at: self.at,
@@ -580,6 +604,9 @@ pub struct AlertTracker {
     recent: VecDeque<RecentAlert>,
     /// Incidents of earlier runs whose context has not shown their server yet, oldest first.
     waiting: Vec<Incident>,
+    /// Contexts of waiting incidents that kubeconfig has listed in this run: one of these that
+    /// goes was removed, where one never listed may only belong to another kubeconfig.
+    listed: HashSet<Arc<str>>,
     /// Unique to this process, so a notification left from an earlier run matches nothing.
     run: String,
     next: u64,
@@ -596,6 +623,7 @@ impl AlertTracker {
             checked: BTreeSet::new(),
             recent: VecDeque::new(),
             waiting: Vec::new(),
+            listed: HashSet::new(),
             run,
             next: 0,
         }
@@ -619,12 +647,16 @@ impl AlertTracker {
         self.checked.remove(cluster);
     }
 
-    /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked.
-    /// Returns whether any went.
+    /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked,
+    /// listed or waiting. Returns whether any went.
     fn purge_removed(&mut self, present: impl Fn(&str) -> bool) -> bool {
-        let before = self.recent.len();
+        let before = self.recent.len() + self.waiting.len();
         self.recent.retain(|r| present(&r.notification.cluster));
-        self.recent.len() != before
+        let listed = &self.listed;
+        self.waiting
+            .retain(|i| present(&i.cluster) || !listed.contains(&i.cluster));
+        self.listed.retain(|cluster| present(cluster));
+        self.recent.len() + self.waiting.len() != before
     }
 
     /// Cancels what was still on its way to the OS for `cluster`. Its alerts stay listed and its
@@ -638,6 +670,7 @@ impl AlertTracker {
                 )
             {
                 recent.delivery = Delivery::Cancelled;
+                recent.changed();
             }
         }
     }
@@ -676,7 +709,7 @@ impl AlertTracker {
         self.quiet
             .retain(|known| inputs.iter().any(|input| input.cluster == *known));
         self.purge_removed(|cluster| inputs.iter().any(|i| &*i.cluster == cluster));
-        self.resume(|cluster| {
+        self.resume(now, |cluster| {
             let input = inputs.iter().find(|i| &*i.cluster == cluster)?;
             Some(input.origin.clone())
         });
@@ -857,8 +890,10 @@ impl AlertTracker {
     ) -> Notification {
         let tag = self.next_tag();
         let notification = Notification::from_event(&event, &input.label).tagged(tag);
-        self.make_room(&notification.cluster);
+        self.make_room(&notification.cluster, input.origin.pin.server.as_deref());
         self.recent.push_back(RecentAlert {
+            id: format!("{}-{}", self.run, self.next),
+            revision: 0,
             notification: notification.clone(),
             event,
             origin: input.origin.clone(),
@@ -880,15 +915,36 @@ impl AlertTracker {
         format!("flint-alert-{}-{}", self.run, self.next)
     }
 
-    /// Makes room for one more entry of `cluster`, within its own bound and the inbox's.
-    fn make_room(&mut self, cluster: &str) {
-        let of_cluster = |r: &RecentAlert| &*r.notification.cluster == cluster;
-        while self.recent.iter().filter(|r| of_cluster(r)).count() >= MAX_PER_CLUSTER {
-            self.evict(of_cluster);
+    /// Makes room for one more entry of `cluster` on `server`, within their bound and the
+    /// inbox's.
+    fn make_room(&mut self, cluster: &str, server: Option<&str>) {
+        while self.count(cluster, server) >= MAX_PER_CLUSTER {
+            self.evict(|r| r.belongs(cluster, server));
         }
         while self.recent.len() >= MAX_RECENT {
             self.evict(|_| true);
         }
+    }
+
+    /// Brings entries added together within the bounds, weighing them all alike.
+    fn trim(&mut self) {
+        while let Some((cluster, server)) = self.recent.iter().find_map(|r| {
+            let (cluster, server) = (&r.notification.cluster, r.origin.pin.server.as_deref());
+            (self.count(cluster, server) > MAX_PER_CLUSTER)
+                .then(|| (Arc::clone(cluster), server.map(str::to_owned)))
+        }) {
+            self.evict(|r| r.belongs(&cluster, server.as_deref()));
+        }
+        while self.recent.len() > MAX_RECENT {
+            self.evict(|_| true);
+        }
+    }
+
+    fn count(&self, cluster: &str, server: Option<&str>) -> usize {
+        self.recent
+            .iter()
+            .filter(|r| r.belongs(cluster, server))
+            .count()
     }
 
     /// Drops one entry `among` the matching ones. Unacknowledged raised alerts, which can be
@@ -912,44 +968,56 @@ impl AlertTracker {
     }
 
     /// Lists the waiting incidents whose context `present` shows with the server they were raised
-    /// on. Each gets a tag of this run, so a notification left from an earlier one still matches
-    /// nothing. Returns whether any was listed.
-    pub fn resume(&mut self, present: impl Fn(&str) -> Option<AlertOrigin>) -> bool {
-        if self.waiting.is_empty() {
-            return false;
-        }
-        let mut listed = false;
+    /// on, as far as the bounds keep them. Each gets a tag of this run, so a notification left
+    /// from an earlier one still matches nothing. Returns whether any waited no longer.
+    pub fn resume(
+        &mut self,
+        now: Timestamp,
+        present: impl Fn(&str) -> Option<AlertOrigin>,
+    ) -> bool {
+        let mut resumed = false;
         for incident in std::mem::take(&mut self.waiting) {
-            let origin = present(&incident.cluster)
+            let context = present(&incident.cluster);
+            if context.is_some() {
+                self.listed.insert(Arc::clone(&incident.cluster));
+            }
+            let origin = context
                 .filter(|origin| origin.pin.server.as_deref() == Some(incident.server.as_str()));
             let Some(origin) = origin else {
                 self.waiting.push(incident);
                 continue;
             };
             let tag = self.next_tag();
-            self.make_room(&incident.cluster);
             let at = self.recent.partition_point(|r| r.at <= incident.at);
-            self.recent.insert(
-                at,
-                RecentAlert {
-                    notification: Notification {
-                        title: incident.title,
-                        body: incident.body,
-                        cluster: incident.cluster,
-                        tag,
-                    },
-                    event: incident.event,
-                    origin,
-                    delivery: Delivery::restored(incident.delivery),
-                    acknowledged: incident.acknowledged,
-                    snoozed_until: incident.snoozed_until,
-                    at: incident.at,
-                    earlier_run: true,
+            let mut alert = RecentAlert {
+                notification: Notification {
+                    title: incident.title,
+                    body: incident.body,
+                    cluster: incident.cluster,
+                    tag,
                 },
-            );
-            listed = true;
+                event: incident.event,
+                origin,
+                delivery: Delivery::restored(incident.delivery),
+                acknowledged: incident.acknowledged,
+                snoozed_until: incident.snoozed_until,
+                at: incident.at,
+                id: incident.id,
+                revision: incident.revision,
+                earlier_run: true,
+            };
+            // A snooze that ran out while Flint was closed.
+            if alert.snoozed_until.is_some_and(|until| until <= now) {
+                alert.snoozed_until = None;
+                alert.changed();
+            }
+            self.recent.insert(at, alert);
+            resumed = true;
         }
-        listed
+        if resumed {
+            self.trim();
+        }
+        resumed
     }
 
     /// The history as it should be saved: the inbox and what still waits to be listed.
@@ -959,8 +1027,8 @@ impl AlertTracker {
     }
 
     /// Changes whenever an entry is added or removed.
-    fn inbox_version(&self) -> (u64, usize) {
-        (self.next, self.recent.len())
+    fn inbox_version(&self) -> (u64, usize, usize) {
+        (self.next, self.recent.len(), self.waiting.len())
     }
 
     pub fn find(&self, tag: &str) -> Option<&RecentAlert> {
@@ -973,6 +1041,9 @@ impl AlertTracker {
             return false;
         };
         let changed = !alert.acknowledged;
+        if changed {
+            alert.changed();
+        }
         alert.acknowledged = true;
         alert.snoozed_until = None;
         changed
@@ -980,6 +1051,9 @@ impl AlertTracker {
 
     pub fn acknowledge_all(&mut self) {
         for alert in &mut self.recent {
+            if !alert.acknowledged {
+                alert.changed();
+            }
             alert.acknowledged = true;
             alert.snoozed_until = None;
         }
@@ -994,6 +1068,7 @@ impl AlertTracker {
             return false;
         }
         alert.snoozed_until = Some(now + SNOOZE_FOR);
+        alert.changed();
         true
     }
 
@@ -1002,6 +1077,7 @@ impl AlertTracker {
         for alert in &mut self.recent {
             if alert.snoozed_until.is_some_and(|until| until <= now) {
                 alert.snoozed_until = None;
+                alert.changed();
                 changed = true;
             }
         }
@@ -1030,8 +1106,11 @@ impl AlertTracker {
 
     /// Records what the OS answered.
     pub fn delivered(&mut self, tag: &str, delivery: Delivery) {
-        if let Some(recent) = self.recent.iter_mut().find(|r| r.notification.tag == tag) {
+        if let Some(recent) = self.recent.iter_mut().find(|r| r.notification.tag == tag)
+            && recent.delivery != delivery
+        {
             recent.delivery = delivery;
+            recent.changed();
         }
     }
 
@@ -1049,7 +1128,7 @@ pub struct AlertsState {
     /// Clusters whose own choice or the global setting has alerts off.
     pub muted: Vec<String>,
     /// What the OS last answered: `none`, `sending`, `awaiting_permission`, `accepted`,
-    /// `cancelled`, `not_permitted`, `needs_app_bundle`, `unknown` or `failed`.
+    /// `cancelled`, `dropped`, `not_permitted`, `needs_app_bundle`, `unknown` or `failed`.
     pub delivery: &'static str,
     /// Clusters whose last pass could check every kind of problem.
     pub checked: Vec<String>,
@@ -1347,7 +1426,7 @@ impl AlertCenter {
     /// Lists what the history holds for the contexts the model shows now.
     fn resume(&mut self, cx: &mut Context<Self>) -> bool {
         let clusters = &self.model.read(cx).clusters;
-        self.tracker.resume(|id| {
+        self.tracker.resume(Timestamp::now(), |id| {
             let summary = clusters.iter().find(|c| c.info.name == id)?;
             Some(AlertOrigin::of(summary))
         })
@@ -1546,16 +1625,24 @@ impl AlertCenter {
             for notification in notifications {
                 self.tracker
                     .delivered(&notification.tag, Delivery::AwaitingPermission);
-                if self.held.len() == MAX_HELD {
-                    self.held.pop_front();
-                }
-                self.held.push_back(notification);
+                self.hold(notification);
             }
             self.delivery = Some(Delivery::AwaitingPermission);
             cx.notify();
             return;
         }
         self.submit(notifications, cx);
+    }
+
+    /// Keeps `notification` until the OS answers the permission prompt. The oldest gives way
+    /// once [`MAX_HELD`] wait, and says it was never sent.
+    fn hold(&mut self, notification: Notification) {
+        if self.held.len() == MAX_HELD
+            && let Some(oldest) = self.held.pop_front()
+        {
+            self.tracker.delivered(&oldest.tag, Delivery::Dropped);
+        }
+        self.held.push_back(notification);
     }
 
     fn send_test_notification(&mut self, cx: &mut Context<Self>) {
@@ -2251,10 +2338,15 @@ pub(in crate::ui) fn install_full(
     });
 }
 
-/// Says an entry is old news, and how old, in the system's time zone.
-fn earlier_run_label(at: Timestamp) -> String {
-    let at = at.to_zoned(jiff::tz::TimeZone::system());
-    format!("From an earlier run, {}", at.strftime("%b %-d, %H:%M"))
+/// Says an entry is old news, and how old, in `zone`. The year shows once it is not `now`'s.
+fn earlier_run_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
+    let format = if at.year() == now.year() {
+        "%b %-d, %H:%M"
+    } else {
+        "%b %-d %Y, %H:%M"
+    };
+    format!("From an earlier run, {}", at.strftime(format))
 }
 
 /// A menu row: the whole title, whose label tells clusters apart, then the shortened body.
@@ -2355,7 +2447,11 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                             .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
                     );
                     if alert.earlier_run {
-                        menu = menu.label(earlier_run_label(alert.at));
+                        menu = menu.label(earlier_run_label(
+                            alert.at,
+                            Timestamp::now(),
+                            &jiff::tz::TimeZone::system(),
+                        ));
                     }
                     if alert.delivery == Delivery::Off {
                         menu = menu.label(alert.delivery.text());

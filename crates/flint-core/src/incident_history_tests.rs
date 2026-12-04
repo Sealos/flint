@@ -23,6 +23,8 @@ fn alert(cluster: &str, kind: ProblemKind, subject: AlertSubject) -> Alert {
 
 fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
     Incident {
+        id: format!("{cluster}-{minute}"),
+        revision: 0,
         cluster: Arc::from(cluster),
         server: SERVER.to_owned(),
         at: at(minute),
@@ -252,4 +254,94 @@ fn one_bad_incident_is_left_out_alone() {
         std::fs::write(&path, good.replacen(from, to, 1)).unwrap();
         assert_eq!(load(dir.path()), vec![plain("prod", 1)], "{to}");
     }
+}
+
+fn ids_of(dir: &Path) -> Vec<String> {
+    load(dir).into_iter().map(|i| i.id).collect()
+}
+
+#[test]
+fn two_processes_saving_in_turn_lose_nothing_of_each_others() {
+    let dir = tempfile::tempdir().unwrap();
+    IncidentStore::new(dir.path())
+        .save(1, vec![plain("prod", 0)])
+        .unwrap();
+    // Both start from the same file.
+    let first = IncidentStore::new(dir.path());
+    let second = IncidentStore::new(dir.path());
+    let shared = first.load();
+    assert_eq!(second.load(), shared);
+
+    // The first acknowledges the shared incident and raises one.
+    let mut acknowledged = shared[0].clone();
+    (acknowledged.acknowledged, acknowledged.revision) = (true, 1);
+    first
+        .save(1, vec![acknowledged.clone(), plain("prod", 1)])
+        .unwrap();
+    // The second, still holding it unacknowledged, raises another.
+    second
+        .save(1, vec![shared[0].clone(), plain("other", 2)])
+        .unwrap();
+    assert_eq!(ids_of(dir.path()), ["prod-0", "prod-1", "other-2"]);
+    assert_eq!(load(dir.path())[0], acknowledged);
+
+    // And again, each knowing only its own.
+    first
+        .save(2, vec![acknowledged, plain("prod", 1), plain("prod", 3)])
+        .unwrap();
+    assert_eq!(
+        ids_of(dir.path()),
+        ["prod-0", "prod-1", "other-2", "prod-3"]
+    );
+
+    // What one removes, the other does not bring back.
+    first.save(3, vec![plain("prod", 3)]).unwrap();
+    second
+        .save(2, vec![shared[0].clone(), plain("other", 2)])
+        .unwrap();
+    assert_eq!(ids_of(dir.path()), ["other-2", "prod-3"]);
+}
+
+#[test]
+fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
+    let mut ours = plain("prod", 0);
+    ours.snoozed_until = Some(at(60));
+    ours.revision = 3;
+    let mut theirs = plain("prod", 0);
+    theirs.acknowledged = true;
+    theirs.revision = 1;
+    let kept = newer(ours.clone(), theirs.clone());
+    assert_eq!((kept.revision, kept.acknowledged), (3, true));
+    assert_eq!(kept.snoozed_until, None);
+    theirs.acknowledged = false;
+    theirs.revision = 4;
+    assert_eq!(newer(ours, theirs.clone()), theirs);
+}
+
+#[test]
+fn nothing_is_written_that_would_not_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut long_server = plain("prod", 1);
+    long_server.server = "s".repeat(MAX_SERVER_BYTES + 1);
+    let mut long_context = plain("prod", 2);
+    long_context.cluster = Arc::from("c".repeat(MAX_CONTEXT_BYTES + 1));
+    let mut lines = plain("prod", 3);
+    lines.body = "two\nlines".to_owned();
+    IncidentStore::new(dir.path())
+        .save(1, vec![plain("prod", 0), long_server, long_context, lines])
+        .unwrap();
+    assert_eq!(load(dir.path()), vec![plain("prod", 0)]);
+}
+
+#[test]
+fn the_oldest_are_left_out_of_a_file_that_would_be_too_large() {
+    let all: Vec<Incident> = (0..40)
+        .map(|minute| plain(&format!("c{minute}"), minute))
+        .collect();
+    let whole = render(all.clone(), MAX_FILE_BYTES).unwrap();
+    let limit = whole.len() as u64 / 2;
+    let text = render(all, limit).unwrap();
+    assert!(text.len() as u64 <= limit);
+    assert!(text.contains("id = \"c39-39\""), "{text}");
+    assert!(!text.contains("id = \"c0-0\""), "{text}");
 }
