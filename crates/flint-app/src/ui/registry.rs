@@ -830,7 +830,10 @@ actions!(
         /// Show a card per cluster of the running set, worst first.
         OpenClusterSetDashboard,
         /// Go back from the set's dashboard to its combined list.
-        ShowClusterSetList
+        ShowClusterSetList,
+        /// Turn Keep Watching on for every member of the running set that can be, each with its
+        /// own sign-in consent.
+        WatchClusterSet
     ]
 );
 actions!(
@@ -3856,6 +3859,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ShowClusterSetList>(
             "Show Cluster Set List",
             "Go back from the set's dashboard to its combined list.",
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::unit::<WatchClusterSet>(
+            "Watch Cluster Set",
+            "Keep watching every member of the running set in the background. A member whose \
+             sign-in runs a command without its own consent is skipped.",
         )
         .of(C::Cluster, S::ClusterSets),
         Spec::unit::<RestartAcrossSet>(

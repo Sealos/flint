@@ -767,6 +767,11 @@ async fn a_member_that_changed_loses_its_rows_and_offers_no_action(cx: &mut Test
     assert_eq!(rows, 0);
     assert!(refused.contains("changed"), "{refused}");
     assert_eq!(member_note(cx, &t, "kind-beta").as_deref(), Some("Changed"));
+    // Its watch state is not looked up by name, which may be another server's now.
+    assert_eq!(
+        t.label(cx, "set-member-watch-kind-beta").as_deref(),
+        Some(format!("kind-beta: {}", crate::ui::set_watch::MEMBER_CHANGED).as_str())
+    );
 }
 
 #[gpui_kit::test]
@@ -3393,6 +3398,97 @@ async fn a_signed_out_member_beside_a_working_one_is_only_a_chip(cx: &mut TestAp
     assert!(
         t.find(cx, "set-member-kind-beta").is_none(),
         "no header chip"
+    );
+}
+
+// "Watch Set" turns Keep Watching on for a member whose credential runs nothing, and skips one
+// whose sign-in runs a command without its own consent, saying so: watching a set grants no
+// sign-in consent (#1067). The bar shows each member's watch and alert state.
+#[gpui_kit::test]
+async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.silent.as_str()),
+        ];
+        let yaml = kubeconfig_yaml(&contexts)
+            .replace(
+                "context: {cluster: \"c1-kind-beta\", user: u}",
+                "context: {cluster: \"c1-kind-beta\", user: p}",
+            )
+            .replace(
+                "contexts:\n",
+                "- name: p\n  user:\n    exec:\n      apiVersion: \
+                 client.authentication.k8s.io/v1\n      command: /usr/bin/false\n      \
+                 interactiveMode: Never\ncontexts:\n",
+            );
+        std::fs::write(&path, yaml).unwrap();
+        vec![path]
+    })
+    .await;
+    open_both(cx, &t).await;
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let m = model.read(cx);
+        ["kind-alpha", "kind-beta"]
+            .iter()
+            .all(|c| m.keep_watching(c).is_some_and(|v| v.definition.is_some()))
+    })
+    .await;
+    t.wait_for_element(cx, "watch-cluster-set").await;
+    assert_eq!(
+        t.label(cx, "set-member-watch-kind-alpha").as_deref(),
+        Some("kind-alpha: not watched")
+    );
+
+    t.dispatch(cx, "cluster_sets::WatchClusterSet", Value::Null)
+        .unwrap();
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .keep_watching("kind-alpha")
+            .is_some_and(|v| v.saved)
+    })
+    .await;
+    // The core's answer, not the request: what it saved, and each member skipped with why.
+    let answered = format!(
+        "Keep Watching turned on for kind-alpha. kind-beta skipped: {}.",
+        crate::ui::set_watch::NEEDS_OWN_CONSENT
+    );
+    t.wait_for_label(cx, "set-watch-note", &answered).await;
+    let beta = t
+        .model
+        .read_with(cx, |m, _| m.keep_watching("kind-beta").cloned())
+        .unwrap();
+    assert!(!beta.saved && beta.session.is_none(), "{beta:?}");
+    assert_eq!(
+        beta.sign_in,
+        flint_core::keep_watching::BackgroundSignIn::Off,
+        "no consent was given"
+    );
+    // Alerts turn on once a cluster is kept watching.
+    t.wait_for_label(
+        cx,
+        "set-member-watch-kind-alpha",
+        "kind-alpha: watching · alerts on",
+    )
+    .await;
+
+    // Turned off from the cluster afterwards: the note no longer says what is so, and goes.
+    t.model.update(cx, |m, _| {
+        m.set_keep_watching("kind-alpha".to_owned(), None)
+    });
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("set-watch-note").is_none()
+    })
+    .await;
+    assert!(
+        !t.model
+            .read_with(cx, |m, _| m.keep_watching("kind-alpha").map(|v| v.saved))
+            .unwrap_or(true)
     );
 }
 
