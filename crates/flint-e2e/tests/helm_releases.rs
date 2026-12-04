@@ -167,7 +167,10 @@ async fn releases_are_listed_from_their_records() {
         .iter()
         .filter(|r| r.verb == Verb::Get && !r.path.contains("/secrets/sh.helm.release.v1."))
         .count();
-    assert_eq!(other_gets, 0, "Secret reads of objects that are not records");
+    assert_eq!(
+        other_gets, 0,
+        "Secret reads of objects that are not records"
+    );
     let other_verbs = requests
         .iter()
         .filter(|r| !matches!(r.verb, Verb::List | Verb::Get))

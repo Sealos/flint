@@ -144,7 +144,13 @@ fn an_empty_metadata_list_with_null_items_parses_as_empty() {
     }))
     .unwrap();
     assert_eq!(page.items.len(), 1);
-    assert!(Stored::of(Driver::Secrets, page.items.into_iter().next().unwrap().metadata).is_none());
+    assert!(
+        Stored::of(
+            Driver::Secrets,
+            page.items.into_iter().next().unwrap().metadata
+        )
+        .is_none()
+    );
 }
 
 #[test]
