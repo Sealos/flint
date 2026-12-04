@@ -148,6 +148,8 @@ pub(super) fn level_name(level: ThresholdLevel) -> &'static str {
 /// The open dashboard of one cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DashboardState {
+    /// Retention or collection notes read from the drawn CPU and memory tiles.
+    pub history_notes: Vec<String>,
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
@@ -571,7 +573,7 @@ impl Banner {
 /// The open command palette: what was typed, what it asks for, and the rows it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaletteState {
-    /// `actions` (Cmd-Shift-P) or `resources` (the resource switcher, Cmd-P).
+    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), or `clusters` (Cmd-K).
     pub mode: &'static str,
     pub query: String,
     /// The action whose argument it asks for, by name (`logs::OpenSelectorLogs`), or `null`

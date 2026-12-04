@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::handle::{Command, Event};
-use flint_core::keep_watching::KeepWatching;
+use flint_core::keep_watching::{KeepWatching, SessionKeepWatching};
 use flint_core::port_forward::{
     ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward, wait_for,
 };
@@ -414,6 +414,40 @@ async fn revoking_consent_ends_a_forward_without_waiting_for_a_save() {
         .handle
         .send(Command::RevokeBackgroundSignIn("a".to_owned()));
     ended_at_once(&forward, &mut stream).await;
+}
+
+// covers UP-24 (#1099): turning background sign-in off ends the cluster's forwards at once, even
+// while a choice for the session keeps it watched, so the toggle asks before it in that case too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_consent_ends_a_session_kept_forward() {
+    let f = fixture().await;
+    let handle = &f.core.handle;
+    let view = handle.keep_watching().await["a"].clone();
+    handle.send(Command::SetSessionKeepWatching {
+        cluster: "a".to_owned(),
+        choice: SessionKeepWatching::On {
+            definition: view.definition.expect("a definition"),
+            route: view.grant_route.clone().expect("a route"),
+        },
+    });
+    tokio::time::timeout(WAIT, async {
+        while keep_status(handle).await != KeepWatching::Watching {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("kept watching for the session");
+    let forward = handle.port_forward(request());
+    let mut stream = echoes(listening(&forward).await).await;
+
+    handle.send(Command::RevokeBackgroundSignIn("a".to_owned()));
+    ended(&forward, &mut stream).await;
+    assert_eq!(forward.snapshot().state, ForwardState::Stopped);
+    assert_eq!(
+        handle.keep_watching().await["a"].session,
+        Some(true),
+        "the choice for the session still keeps it"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

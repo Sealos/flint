@@ -1,6 +1,6 @@
-//! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135, UP-140): delete, scale,
-//! rollout restart, cordon, uncordon, drain, an autoscaler's pause, hold and resume, and a
-//! Karpenter node's protection from disruption.
+//! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135, UP-140, UP-160): delete,
+//! scale, rollout restart, cordon, uncordon, drain, an autoscaler's pause, hold and resume, a
+//! Karpenter node's protection from disruption, and a CronJob's suspension.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
 //! has the core review it ([`CoreHandle::review_write`](flint_core::CoreHandle::review_write)),
@@ -21,6 +21,7 @@ use flint_core::action_kinds;
 use flint_core::autoscaler_hold::{
     self, HPA_HELD, HoldAction, HoldChange, HoldState, ReplicaRange,
 };
+use flint_core::cronjob_suspend::{self, SuspendChange};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
 use flint_core::karpenter_protect::{self, ProtectChange};
 use flint_core::redact::first_line;
@@ -41,8 +42,8 @@ use super::detail::{DetailView, Opening, Subject, protected_reason, refused};
 use super::notice::{notice, notice_with};
 use super::registry::{
     self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
-    PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ScaleObject, ShowDrainReport,
-    ToggleDrainOption, UncordonNode, UnprotectNode,
+    PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
+    ShowDrainReport, SuspendCronJob, ToggleDrainOption, UncordonNode, UnprotectNode,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -86,6 +87,9 @@ pub(in crate::ui) enum ResourceAction {
     /// A Karpenter node's ([`karpenter_protect`]).
     Protect,
     Unprotect,
+    /// A CronJob's ([`cronjob_suspend`]).
+    SuspendCronJob,
+    ResumeCronJob,
 }
 
 impl ResourceAction {
@@ -112,6 +116,8 @@ impl ResourceAction {
             ResourceAction::Resume => "Resume…",
             ResourceAction::Protect => "Protect from Disruption…",
             ResourceAction::Unprotect => "Allow Disruption…",
+            ResourceAction::SuspendCronJob => "Suspend…",
+            ResourceAction::ResumeCronJob => "Resume Schedule…",
         }
     }
 
@@ -129,6 +135,8 @@ impl ResourceAction {
             ResourceAction::Resume => Box::new(ResumeAutoscaler),
             ResourceAction::Protect => Box::new(ProtectNode),
             ResourceAction::Unprotect => Box::new(UnprotectNode),
+            ResourceAction::SuspendCronJob => Box::new(SuspendCronJob),
+            ResourceAction::ResumeCronJob => Box::new(ResumeCronJob),
         }
     }
 
@@ -147,6 +155,8 @@ impl ResourceAction {
             (any.is::<ResumeAutoscaler>(), ResourceAction::Resume),
             (any.is::<ProtectNode>(), ResourceAction::Protect),
             (any.is::<UnprotectNode>(), ResourceAction::Unprotect),
+            (any.is::<SuspendCronJob>(), ResourceAction::SuspendCronJob),
+            (any.is::<ResumeCronJob>(), ResourceAction::ResumeCronJob),
         ]
         .into_iter()
         .find_map(|(is, resource)| is.then_some(resource))
@@ -166,6 +176,8 @@ impl ResourceAction {
             ResourceAction::Resume => "resumed",
             ResourceAction::Protect => "protected",
             ResourceAction::Unprotect => "unprotected",
+            ResourceAction::SuspendCronJob => "suspended",
+            ResourceAction::ResumeCronJob => "resumed",
         }
     }
 
@@ -183,6 +195,8 @@ impl ResourceAction {
             ResourceAction::Resume => "Can't resume it",
             ResourceAction::Protect => "Can't protect the node",
             ResourceAction::Unprotect => "Can't unprotect the node",
+            ResourceAction::SuspendCronJob => "Can't suspend it",
+            ResourceAction::ResumeCronJob => "Can't resume it",
         }
     }
 }
@@ -314,19 +328,22 @@ pub(in crate::ui) fn kind_has_actions(kind: &KindId, scalable: bool, deletable: 
         || scalable
         || action_kinds::restarts(kind)
         || kind.as_str() == "nodes"
+        || cronjob_suspend::is_cron_jobs(kind)
         || !autoscaler_hold::offered(kind).is_empty()
 }
 
 /// The actions a row of `kind` offers, in menu order, the destructive one last. A node offers
 /// Uncordon when `cordoned`, else Cordon (also while that is not known yet, disabled); and on a
 /// cluster serving Karpenter, a node it manages offers Allow Disruption when `protected`, else
-/// Protect from Disruption (`None`: neither, as for a node not loaded yet).
+/// Protect from Disruption (`None`: neither, as for a node not loaded yet). A CronJob offers
+/// Resume Schedule when `suspended`, else Suspend (`None`: neither, as for one not loaded yet).
 pub(in crate::ui) fn offered_for(
     kind: &KindId,
     scalable: bool,
     deletable: bool,
     cordoned: Option<bool>,
     protected: Option<bool>,
+    suspended: Option<bool>,
 ) -> Vec<ResourceAction> {
     let mut actions = Vec::new();
     if scalable {
@@ -352,6 +369,15 @@ pub(in crate::ui) fn offered_for(
             }
         }));
     }
+    if cronjob_suspend::is_cron_jobs(kind) {
+        actions.extend(suspended.map(|suspended| {
+            if suspended {
+                ResourceAction::ResumeCronJob
+            } else {
+                ResourceAction::SuspendCronJob
+            }
+        }));
+    }
     if deletable {
         actions.push(ResourceAction::Delete);
     }
@@ -372,7 +398,18 @@ pub(in crate::ui) fn offered(ws: &Workspace, detail: &DetailView, cx: &App) -> V
         .then(|| detail.node_protection().ok())
         .flatten()
         .and_then(karpenter_protect::Protection::is_protected);
-    offered_for(&object.kind, scalable, deletable, cordoned, protected)
+    // Once loaded, and only while its suspend field reads as a boolean.
+    let suspended = cronjob_suspend::is_cron_jobs(&object.kind)
+        .then(|| detail.cron_job_suspended().ok().flatten())
+        .flatten();
+    offered_for(
+        &object.kind,
+        scalable,
+        deletable,
+        cordoned,
+        protected,
+        suspended,
+    )
 }
 
 /// Whether `action` can run on the selected row now, and why not: what the menu shows, the
@@ -487,6 +524,23 @@ fn protect_not_offered(action: ResourceAction, detail: &DetailView) -> String {
     }
 }
 
+/// Why a CronJob does not offer Suspend or Resume Schedule: it is not a CronJob, it is not loaded
+/// yet, or ([`cronjob_suspend::refused`]) the change would do nothing.
+fn suspend_not_offered(action: ResourceAction, detail: &DetailView) -> String {
+    let name = &detail.object().name;
+    let change = match action {
+        ResourceAction::ResumeCronJob => SuspendChange::Resume,
+        _ => SuspendChange::Suspend,
+    };
+    match detail.cron_job_suspended() {
+        Err(why) => why,
+        Ok(state) => match cronjob_suspend::refused(change, state) {
+            Some(why) => format!("{name} {why}"),
+            None => format!("{} does not apply to this kind", action.label()),
+        },
+    }
+}
+
 /// Why the row does not offer `action`.
 fn not_offered(action: ResourceAction, detail: &DetailView) -> String {
     let name = &detail.object().name;
@@ -496,6 +550,9 @@ fn not_offered(action: ResourceAction, detail: &DetailView) -> String {
         (ResourceAction::Uncordon, Err(why)) => why,
         (ResourceAction::Protect | ResourceAction::Unprotect, _) => {
             protect_not_offered(action, detail)
+        }
+        (ResourceAction::SuspendCronJob | ResourceAction::ResumeCronJob, _) => {
+            suspend_not_offered(action, detail)
         }
         _ => format!("{} does not apply to this kind", action.label()),
     }
@@ -572,6 +629,8 @@ pub(in crate::ui) fn request(
         ResourceAction::Resume => WriteProposal::Autoscaler(HoldChange::Resume),
         ResourceAction::Protect => WriteProposal::Disruption(ProtectChange::Protect),
         ResourceAction::Unprotect => WriteProposal::Disruption(ProtectChange::Unprotect),
+        ResourceAction::SuspendCronJob => WriteProposal::Suspend(SuspendChange::Suspend),
+        ResourceAction::ResumeCronJob => WriteProposal::Suspend(SuspendChange::Resume),
         ResourceAction::Delete => WriteProposal::Delete,
         ResourceAction::RolloutRestart => WriteProposal::RolloutRestart,
         ResourceAction::Cordon => WriteProposal::Cordon,
@@ -1722,7 +1781,7 @@ mod tests {
         ] {
             let scalable = flint_core::action_kinds::scales_built_in(&kind);
             assert_eq!(
-                offered_for(&kind, scalable, deletable, cordoned, None),
+                offered_for(&kind, scalable, deletable, cordoned, None, None),
                 wanted,
                 "{kind}"
             );
@@ -1734,10 +1793,43 @@ mod tests {
                 true,
                 true,
                 None,
+                None,
                 None
             ),
             [A::Scale, A::Delete]
         );
+    }
+
+    // covers UP-160: a CronJob offers Suspend, or Resume Schedule once suspended, before Delete,
+    // and neither until it has loaded; it has row actions even where it cannot be deleted.
+    #[test]
+    fn a_cron_job_offers_suspend_or_resume() {
+        let cron_jobs = KindId::new("batch", "cronjobs");
+        assert_eq!(
+            offered_for(&cron_jobs, false, true, None, None, Some(false)),
+            [A::SuspendCronJob, A::Delete]
+        );
+        assert_eq!(
+            offered_for(&cron_jobs, false, false, None, None, Some(true)),
+            [A::ResumeCronJob]
+        );
+        assert_eq!(
+            offered_for(&cron_jobs, false, true, None, None, None),
+            [A::Delete]
+        );
+        assert!(super::kind_has_actions(&cron_jobs, false, false));
+        let jobs = KindId::new("batch", "jobs");
+        assert_eq!(
+            offered_for(&jobs, false, true, None, None, Some(false)),
+            [A::Delete]
+        );
+        assert_eq!(
+            [A::SuspendCronJob, A::ResumeCronJob].map(A::label),
+            ["Suspend…", "Resume Schedule…"]
+        );
+        for action in [A::SuspendCronJob, A::ResumeCronJob] {
+            assert_eq!(A::of(&*action.boxed()), Some(action));
+        }
     }
 
     // covers UP-140: a node Karpenter manages, on a cluster serving it, offers Protect from
@@ -1746,20 +1838,20 @@ mod tests {
     fn a_karpenter_node_offers_protect_or_allow_disruption() {
         let nodes = KindId::new("", "nodes");
         assert_eq!(
-            offered_for(&nodes, false, true, Some(false), Some(false)),
+            offered_for(&nodes, false, true, Some(false), Some(false), None),
             [A::Cordon, A::Drain, A::Protect, A::Delete]
         );
         assert_eq!(
-            offered_for(&nodes, false, false, Some(true), Some(true)),
+            offered_for(&nodes, false, false, Some(true), Some(true), None),
             [A::Uncordon, A::Drain, A::Unprotect]
         );
         assert_eq!(
-            offered_for(&nodes, false, false, Some(false), None),
+            offered_for(&nodes, false, false, Some(false), None, None),
             [A::Cordon, A::Drain]
         );
         let pods = KindId::pods();
         assert_eq!(
-            offered_for(&pods, false, true, None, Some(false)),
+            offered_for(&pods, false, true, None, Some(false), None),
             [A::Delete]
         );
         assert_eq!(
@@ -1777,7 +1869,7 @@ mod tests {
     fn a_scaled_object_offers_pause_hold_and_resume() {
         let scaled = KindId::new("keda.sh", "scaledobjects");
         assert_eq!(
-            offered_for(&scaled, false, true, None, None),
+            offered_for(&scaled, false, true, None, None, None),
             [A::Pause, A::HoldReplicas, A::Resume, A::Delete]
         );
         assert!(super::kind_has_actions(&scaled, false, false));
@@ -1786,7 +1878,10 @@ mod tests {
             ["Pause…", "Hold Replicas…", "Resume…"]
         );
         let jobs = KindId::new("keda.sh", "scaledjobs");
-        assert_eq!(offered_for(&jobs, false, true, None, None), [A::Delete]);
+        assert_eq!(
+            offered_for(&jobs, false, true, None, None, None),
+            [A::Delete]
+        );
         for action in [A::Pause, A::HoldReplicas, A::Resume] {
             assert_eq!(A::of(&*action.boxed()), Some(action));
         }
@@ -1801,7 +1896,7 @@ mod tests {
         use super::hold_state_text;
         let hpas = KindId::new("autoscaling", "horizontalpodautoscalers");
         assert_eq!(
-            offered_for(&hpas, false, true, None, None),
+            offered_for(&hpas, false, true, None, None, None),
             [A::HoldReplicas, A::Resume, A::Delete]
         );
         assert!(super::kind_has_actions(&hpas, false, false));

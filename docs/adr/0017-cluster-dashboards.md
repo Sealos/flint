@@ -23,7 +23,7 @@ that compares its members.
    clusters never have one stuck. An autoscaler turned off on purpose, or one whose minimum equals its maximum, is
    never at its maximum.
 2. **Capacity and usage** from metrics-server: CPU and memory used against allocatable, and requests and limits
-   against capacity, per node and in total, each with a **sparkline of the metrics history** (6 hours by default). Without metrics-server the
+   against capacity, per node and in total, with **CPU and memory history sparklines** (1 hour shown and 6 hours kept by default). Without metrics-server the
    tiles show a hint ([ADR-0005](./0005-metrics-server-only.md)).
 3. **Recent activity**: a live feed of Warning events and rollouts, newest first.
 

@@ -71,6 +71,9 @@ pub struct ClustersModel {
     /// Each cluster's problem counts, kept with the snapshot they were counted from: the feed
     /// publishes a new snapshot when it changes, so a redraw of the same one reads these.
     problem_counts: std::cell::RefCell<HashMap<ClusterId, CountedProblems>>,
+    /// Every command sent to the core, in order, for tests to check what a click asked for.
+    #[cfg(test)]
+    pub(in crate::ui) sent: Vec<Command>,
     _events: Task<()>,
 }
 
@@ -129,6 +132,8 @@ impl ClustersModel {
             navigation_epoch: 0,
             picked: None,
             problem_counts: Default::default(),
+            #[cfg(test)]
+            sent: Vec::new(),
             _events: task,
         }
     }
@@ -289,6 +294,8 @@ impl ClustersModel {
         {
             self.sign_in_asks.off(cluster);
         }
+        #[cfg(test)]
+        self.sent.push(command.clone());
         self.core.send(command);
     }
 
@@ -377,6 +384,25 @@ impl ClustersModel {
         }
     }
 
+    /// Turns `cluster`'s background sign-in off at once: its consent ends. The toggle asks
+    /// first when that ends port forwards (`Workspace::turn_off_background_sign_in`).
+    pub(in crate::ui) fn revoke_background_sign_in(&mut self, cluster: ClusterId) {
+        self.send(Command::RevokeBackgroundSignIn(cluster));
+    }
+
+    /// [`Self::revoke_background_sign_in`] on the way out: the consent saved for `cluster` is
+    /// removed from the settings before this returns, as a quit does not wait for the core to
+    /// write it (#1099).
+    pub(in crate::ui) fn revoke_background_sign_in_at_quit(&mut self, cluster: &str) {
+        self.last_error = None;
+        #[cfg(test)]
+        self.sent
+            .push(Command::RevokeBackgroundSignIn(cluster.to_owned()));
+        if let Err(e) = self.core.revoke_background_sign_in_now(cluster) {
+            tracing::warn!("the saved background sign-in of {cluster:?} was not removed: {e}");
+        }
+    }
+
     /// For the background sign-in toggle's click handler alone: turns it on for the exact
     /// definition `shown`, or off (`None`), which takes effect at once.
     pub fn turn_background_sign_in(
@@ -386,7 +412,7 @@ impl ClustersModel {
         cx: &mut Context<Self>,
     ) {
         let Some(shown) = shown else {
-            self.send(Command::RevokeBackgroundSignIn(cluster));
+            self.revoke_background_sign_in(cluster);
             return;
         };
         if let Some(why) = super::keep_watching::SIGN_IN_BLOCKED {
@@ -439,7 +465,7 @@ impl ClustersModel {
             .any(|name| name == cluster)
     }
 
-    /// The sidebar order is local to this view. The palette and cluster pickers use kubeconfig order.
+    /// The sidebar and Select Cluster share this order. An empty query includes all clusters.
     pub fn sidebar_rows(
         &self,
         query: &str,

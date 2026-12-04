@@ -316,6 +316,8 @@ fn deployments_entry() -> NavEntry {
         id: KindId::new("apps", "deployments"),
         label: "Deployments".into(),
         kind: "Deployment".into(),
+        singular: String::new(),
+        short_names: Vec::new(),
         api_version: "apps/v1".into(),
         namespaced: true,
         listable: true,
@@ -3403,3 +3405,410 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
 
 #[path = "workspace_set_row_menu_tests.rs"]
 mod row_menu_tests;
+
+/// Two clusters on fake APIs, connected by selecting each in turn with no set open, and Home
+/// showing `web`'s problem on both: a fleet action from Home's problem list.
+struct HomeProblem {
+    t: TestWorkspace,
+    alpha_writes: Arc<AtomicUsize>,
+    beta_writes: Arc<AtomicUsize>,
+    hold_alpha: Arc<AtomicBool>,
+    _apis: (LocalApi, LocalApi),
+}
+
+/// The card of `cluster` on `server`, its feed reading a short `demo/web` Deployment there.
+fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = cluster.into();
+    snapshot.problems = vec![Problem {
+        id: ProblemId {
+            cluster: cluster.into(),
+            kind: ProblemKind::WorkloadShort,
+            subject: ProblemSubject::Workload {
+                kind: WorkloadKind::Deployment,
+                namespace: "demo".into(),
+                name: "web".into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    }]
+    .into();
+    snapshot.unchecked.clear();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
+    let mut card = crate::ui::home::build(
+        vec![crate::ui::home::HomeRead {
+            last_read: None,
+            read: crate::ui::dashboard::cluster_card::ClusterRead {
+                cluster: cluster.into(),
+                shown: cluster.into(),
+                tag: None,
+                blocked: None,
+                telemetry: Some(telemetry),
+                server: server.into(),
+                thresholds: Default::default(),
+            },
+            status: flint_core::keep_watching::KeepWatching::Watching,
+            latest_alert: None,
+        }],
+        jiff::Timestamp::now(),
+    )
+    .remove(0);
+    // Read from no feed the core runs, so Home keeps it.
+    card.card.feed = None;
+    card
+}
+
+async fn home_with_problem(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    connected: &[&'static str],
+) -> HomeProblem {
+    let (alpha_api, beta_api) = (LocalApi::start(&[]), LocalApi::start(&[]));
+    let hold_alpha = Arc::new(AtomicBool::new(false));
+    let (alpha_url, alpha_writes) = counting_proxy_holding(&alpha_api.url, hold_alpha.clone());
+    let (beta_url, beta_writes) = counting_proxy(&beta_api.url);
+    let urls = (alpha_url.clone(), beta_url.clone());
+    let t = open_workspace_with(cx, dir, move |dir, _| {
+        let path = dir.join("kubeconfig");
+        let contexts = [("kind-alpha", &*urls.0), ("kind-beta", &*urls.1)];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    for cluster in connected {
+        t.dispatch(
+            cx,
+            "workspace::SelectCluster",
+            json!({ "cluster": cluster }),
+        )
+        .unwrap();
+        t.wait_for_state(cx, cluster, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        let model = t.model.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            model
+                .read(cx)
+                .discovered(cluster)
+                .is_some_and(|d| d.discovery.is_some())
+        })
+        .await;
+    }
+    let views = ["kind-alpha", "kind-beta"]
+        .into_iter()
+        .map(|cluster| {
+            let view = flint_core::keep_watching::KeepWatchView {
+                status: flint_core::keep_watching::KeepWatching::Watching,
+                sign_in: flint_core::keep_watching::BackgroundSignIn::NotNeeded,
+                command: None,
+                shown_sign_in: None,
+                definition: Some(1),
+                refusal: None,
+                may_need_browser: false,
+                waiting_turn: false,
+                session: None,
+                saved: true,
+                route: None,
+                grant_route: None,
+            };
+            (cluster.to_owned(), view)
+        })
+        .collect();
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(views);
+        cx.notify();
+    });
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    let cards = vec![
+        home_card("kind-alpha", &alpha_url),
+        home_card("kind-beta", &beta_url),
+    ];
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(cards, cx));
+    cx.run_until_parked();
+    HomeProblem {
+        t,
+        alpha_writes,
+        beta_writes,
+        hold_alpha,
+        _apis: (alpha_api, beta_api),
+    }
+}
+
+const HOME_RESTART: &str = "home-fleet-restart-deployments-4:demo-3:web";
+
+/// Waits for the one dialog with an OK and returns what it says.
+async fn wait_for_plan(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
+        .await;
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.update_window(t.window, |_, window, cx| confirm::shown(window, cx))
+        .unwrap()
+        .expect("the plan")
+}
+
+/// Performs Home's restart of `web`, as drawn, as a click on it does, and waits for the plan.
+/// The entry sits under the problem list, below the test window's fold.
+async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(t.find(cx, HOME_RESTART).is_some(), "Home draws it");
+    let drawn = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_fleet_for_test(false, cx))
+        .expect("offered");
+    cx.update_window(t.window, |_, window, cx| {
+        crate::ui::registry::perform(&drawn, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    wait_for_plan(cx, t).await
+}
+
+// covers UP-103: a workload whose problem Home shows on two connected clusters is restarted on
+// both from Home, after the same dry run on each and one confirmation as from a cluster set,
+// with no set opened.
+#[gpui_kit::test]
+async fn home_restarts_a_workload_on_the_clusters_its_problem_is_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    assert_eq!(
+        t.label(cx, "home-fleet-deployments-4:demo-3:web")
+            .as_deref(),
+        Some("Deployment demo/web on kind-alpha and kind-beta")
+    );
+    let plan = offer_home_restart(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
+    assert!(!set_is_open(cx, t), "no set was opened");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+}
+
+// covers UP-103: a cluster Home shows the problem on but that is not connected is left out with
+// why before any request, and the other still runs.
+#[gpui_kit::test]
+async fn home_leaves_a_cluster_that_is_not_connected_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha"]).await;
+    let t = &home.t;
+    let plan = offer_home_restart(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
+    assert!(
+        plan.text
+            .contains("kind-beta: left out: kind-beta is not connected"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    t.wait_for_label(cx, ("fleet-result", 0usize), "kind-alpha: rolled out")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0, "sent nothing");
+}
+
+/// The server `cluster` names now.
+fn home_url(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) -> String {
+    t.model.read_with(cx, |model, _| {
+        model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == cluster)
+            .and_then(|c| c.info.server.clone())
+            .unwrap()
+    })
+}
+
+// covers UP-103: a click drawn before a cluster's connection changed is refused, and so is the
+// same action dispatched once Home no longer shows the problem on those clusters; nothing is
+// reviewed or sent.
+#[gpui_kit::test]
+async fn home_refuses_a_fleet_action_once_its_row_or_connection_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    let drawn = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_fleet_for_test(false, cx))
+        .expect("offered");
+    assert_eq!(drawn.clusters, ["kind-alpha", "kind-beta"]);
+    // Beta's connection moves on, as a disconnect would move it.
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.write_epoch += 1;
+        cx.notify();
+    });
+    let (workspace, window) = (t.workspace.clone(), t.window);
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            fleet_view::home::request(ws, &drawn, window, cx);
+            let why = ws.action_error().unwrap();
+            assert!(
+                why.starts_with("Can't restart") && why.contains("Home no longer shows"),
+                "{why}"
+            );
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let alpha = home_card("kind-alpha", &home_url(cx, t, "kind-alpha"));
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![alpha], cx));
+    let args = json!({
+        "action": "restart", "kind": "deployments", "namespace": "demo", "name": "web",
+        "clusters": ["kind-alpha", "kind-beta"],
+    });
+    let refused = t
+        .dispatch(cx, "workspace::FleetFromHomeProblem", args)
+        .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("no longer shows"),
+        "{refused:?}"
+    );
+    cx.run_until_parked();
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+// covers UP-103: a run started from Home and stopped continues with the cluster it did not try,
+// reviewed and confirmed again, with no cluster set open.
+#[gpui_kit::test]
+async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    offer_home_restart(cx, t).await;
+    home.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = home.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    home.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    let plan = wait_for_plan(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
+}
+
+// covers UP-103: Continue of a run from Home holds the clusters left to the connection Home drew
+// them on, not only to their server: one whose connection the core replaced since (a credential
+// changed and put back at the same URL) is left out with why, and nothing reaches it.
+#[gpui_kit::test]
+async fn continue_from_home_refuses_a_cluster_whose_connection_was_replaced(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    offer_home_restart(cx, t).await;
+    home.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = home.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    home.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    // Beta's slot is replaced at the same server, as a credential change and back replaces it.
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.generation += 1;
+        cx.notify();
+    });
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    let plan = wait_for_plan(cx, t).await;
+    assert!(plan.title.starts_with("Nothing to run"), "{}", plan.title);
+    assert!(
+        plan.text.contains("kind-beta changed since Home showed it"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    cx.run_until_parked();
+    assert_eq!(
+        home.beta_writes.load(Ordering::SeqCst),
+        1,
+        "its first dry run only"
+    );
+}
+
+// covers UP-103: a cluster acted on from Home is held to its own checks, not to what an open
+// cluster set says of its row: a set row discarded as changed does not refuse it, while the
+// cluster's own pause still does.
+#[gpui_kit::test]
+async fn a_home_cluster_is_held_to_its_own_checks_not_a_set_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    t.workspace.update(cx, |ws, cx| {
+        ws.discard_member("kind-beta", "kind-beta changed".into(), cx);
+    });
+    let (set_row, own) = t.workspace.read_with(cx, |ws, cx| {
+        let beta = ws.sets.member("kind-beta").cloned().unwrap();
+        (
+            ws.sessions_blocked("kind-beta", cx),
+            ws.home_member_blocked(&beta, cx),
+        )
+    });
+    assert!(set_row.is_some_and(|why| why.contains("changed")));
+    assert_eq!(own, None, "the set's row is not the cluster's own check");
+
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.paused = true;
+        cx.notify();
+    });
+    let own = t.workspace.read_with(cx, |ws, cx| {
+        let beta = ws.sets.member("kind-beta").cloned().unwrap();
+        ws.home_member_blocked(&beta, cx)
+    });
+    assert!(own.is_some(), "its own pause still refuses it");
+}

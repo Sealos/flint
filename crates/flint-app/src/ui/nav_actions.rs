@@ -481,6 +481,8 @@ mod tests {
                 id: flint_core::KindId::new(group, plural),
                 label: (*plural).into(),
                 kind: (*plural).into(),
+                singular: String::new(),
+                short_names: Vec::new(),
                 api_version: "v1".into(),
                 namespaced: true,
                 listable: true,

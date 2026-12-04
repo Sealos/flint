@@ -10,6 +10,7 @@
 
 use flint_core::action_kinds::ScalePaths;
 use flint_core::autoscaler_hold::{self, HoldState};
+use flint_core::cronjob_suspend;
 use flint_core::karpenter_protect::{self, Protection};
 use flint_core::port_forward::{DeclaredPort, ForwardTarget, declared_ports};
 use flint_core::{KindId, LogSubject, LogTarget, PodSet, WorkloadPod, WorkloadTarget};
@@ -751,6 +752,19 @@ impl DetailView {
             Fetch::Loading => Err(format!("{} is still loading", self.object.name)),
             Fetch::Failed(e) => Err(format!("the node could not be fetched: {e}")),
             Fetch::Loaded { detail, .. } => Ok(karpenter_protect::state(&detail.object)),
+        }
+    }
+
+    /// Whether the CronJob shown is suspended, once fetched (`None`: its `spec.suspend` can't be
+    /// read); `Err` says why it is not known, or that the object shown is not a CronJob.
+    pub(in crate::ui) fn cron_job_suspended(&self) -> Result<Option<bool>, String> {
+        if !cronjob_suspend::is_cron_jobs(&self.object.kind) {
+            return Err(format!("{} is not a CronJob", self.object.name));
+        }
+        match &self.fetch {
+            Fetch::Loading => Err(format!("{} is still loading", self.object.name)),
+            Fetch::Failed(e) => Err(format!("the CronJob could not be fetched: {e}")),
+            Fetch::Loaded { detail, .. } => Ok(cronjob_suspend::suspended(&detail.object)),
         }
     }
 

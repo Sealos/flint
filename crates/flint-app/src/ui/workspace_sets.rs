@@ -1652,6 +1652,29 @@ impl Workspace {
         })
     }
 
+    /// Why `member`, admitted from Home rather than from a cluster set, can't be acted on now:
+    /// its own cluster's checks ([`Self::sessions_blocked`] without a set's row), then the
+    /// cluster's own causes a set row also refuses for (removed, provisional, moved off its pin,
+    /// paused, signed out), never what an open set says of its member.
+    pub(in crate::ui) fn home_member_blocked(
+        &self,
+        member: &AdmittedMember,
+        cx: &App,
+    ) -> Option<String> {
+        let cluster = member.context();
+        self.cluster_sessions_blocked(cluster, cx).or_else(|| {
+            let shown = self.cluster_names(cx).exact(cluster);
+            let summary = self.cluster_summary(cluster, cx);
+            // What the core reports of the cluster's own connection, if it runs in a set.
+            let report = self
+                .sets
+                .running
+                .as_ref()
+                .and_then(|run| run.reports.iter().find(|r| r.cluster == cluster));
+            member_refusal(member.pin(), summary, report, &shown)
+        })
+    }
+
     /// Every member of the open set, as admitted, with why a row of it cannot be acted on now, if
     /// so; `None` when no set is open. What a fleet action plans from.
     /// Which cluster set is open: what a fleet run started from it holds, to tell later whether

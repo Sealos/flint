@@ -1,6 +1,6 @@
 //! The bodies of the resource actions (UP-53): delete, scale, rollout restart, cordon, uncordon,
 //! drain, an autoscaler's pause, hold and resume, a node's protection from Karpenter
-//! disruption, and an `ExternalSecret`'s refresh.
+//! disruption, an `ExternalSecret`'s refresh, and a CronJob's suspension.
 //!
 //! Every request first asks the write gate ([`ActionGate::client`]) and never keeps the client,
 //! so a drain stops at its next request once its cluster is locked. Each action names the object
@@ -9,11 +9,12 @@
 //! to open again. Before an action runs, the live object is read again: another uid or GitOps
 //! manager than the review saw is a conflict too. A fleet action also holds its write to the
 //! `resourceVersion` of that read ([`Held`]), which a single-cluster action does not, for the
-//! reason above, except a delete, an autoscaler's pause, a node's protection and a refresh. A
-//! delete cannot be got back, so it removes only the version reviewed: any change since, a status
-//! update too, is a conflict and a new review. A merge patch of annotations has no test of its
-//! own, so it is bound to that version, and even a status update between the read and the write
-//! is a conflict. Nothing here retries.
+//! reason above, except a delete, an autoscaler's pause, a node's protection, a refresh and a
+//! CronJob's suspension. A delete cannot be got back, so it removes only the version reviewed:
+//! any change since, a status update too, is a conflict and a new review. A merge patch of
+//! annotations (or of a CronJob's `spec.suspend`) has no test of its own, so it is bound to that
+//! version, and even a status update between the read and the write is a conflict. Nothing here
+//! retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -32,6 +33,7 @@ use crate::action_kinds::{self, ScalePaths};
 use crate::api_path::{self, PathError};
 use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
+use crate::cronjob_suspend::{self, SuspendChange};
 use crate::external_secrets::refresh;
 use crate::gitops::{self, Identity, ManagedBy};
 use crate::karpenter_protect::{self, ProtectChange};
@@ -212,6 +214,19 @@ pub(crate) fn review(
                 store,
             })
         }
+        WriteProposal::Suspend(_) if !cronjob_suspend::is_cron_jobs(&kind.id()) => {
+            refuse("suspended or resumed")
+        }
+        WriteProposal::Suspend(change) => {
+            if let Some(why) = cronjob_suspend::invalid(change, live) {
+                return Err(WriteError::Rejected(why));
+            }
+            Ok(ResourceChange::Suspend {
+                change,
+                starting_deadline: cronjob_suspend::starting_deadline(live),
+                active_jobs: cronjob_suspend::active_jobs(live),
+            })
+        }
         _ => refuse("changed this way"),
     }
 }
@@ -238,9 +253,10 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
-    /// For an autoscaler's pause, hold or resume, a node's protection or a refresh: the fields it
-    /// binds to, exactly as reviewed ([`autoscaler_hold::binding`], [`karpenter_protect::binding`],
-    /// [`refresh::binding`]). Any other value of them by the run is a conflict.
+    /// For an autoscaler's pause, hold or resume, a node's protection, a refresh or a CronJob's
+    /// suspension: the fields it binds to, exactly as reviewed ([`autoscaler_hold::binding`],
+    /// [`karpenter_protect::binding`], [`refresh::binding`], [`cronjob_suspend::binding`]). Any
+    /// other value of them by the run is a conflict.
     pub(crate) bound: Option<Value>,
 }
 
@@ -336,6 +352,7 @@ pub(crate) async fn reviewed(
             ResourceChange::Autoscaler { .. } => autoscaler_hold::binding(&kind.id(), live),
             ResourceChange::Disruption { .. } => Some(karpenter_protect::binding(live)),
             ResourceChange::RefreshExternalSecret { .. } => Some(refresh::binding(live)),
+            ResourceChange::Suspend { .. } => Some(cronjob_suspend::binding(live)),
             _ => None,
         },
     })
@@ -475,6 +492,9 @@ fn binding_moved(
                     .as_ref()
                     .is_some_and(|store| !refresh::reads_from(live, store))
         }
+        ResourceChange::Suspend { .. } => {
+            reviewed.bound.as_ref() != Some(&cronjob_suspend::binding(live))
+        }
         _ => false,
     }
 }
@@ -550,6 +570,9 @@ pub(crate) async fn dry_run(
         ResourceChange::RefreshExternalSecret { .. } => {
             send_refresh(gate, kind, &object, &checked.live, mode).await?;
         }
+        ResourceChange::Suspend { change, .. } => {
+            send_suspend(gate, kind, &object, *change, &checked.live, mode).await?;
+        }
         _ => {
             return Err(WriteError::Rejected(
                 "this action has no server dry run".to_owned(),
@@ -616,6 +639,14 @@ pub(crate) async fn run(
                     "the cluster did not keep the {} annotation sent",
                     refresh::FORCE_SYNC
                 ),
+                &answer,
+            );
+        }
+        ResourceChange::Suspend { change, .. } => {
+            let answer = send_suspend(gate, kind, &object, *change, &checked.live, mode).await?;
+            stored = kept_stored(
+                cronjob_suspend::kept(*change, &answer),
+                "the cluster did not keep the spec.suspend value sent".to_owned(),
                 &answer,
             );
         }
@@ -1206,6 +1237,27 @@ async fn send_refresh(
     let patch = refresh::patch(&object.uid, &sent);
     let answer = send_bound_merge(gate, object, patch, live, mode).await?;
     Ok((answer, sent))
+}
+
+/// Suspends or resumes a CronJob: a JSON Merge Patch of `spec.suspend` alone
+/// ([`cronjob_suspend::patch`]), bound to its uid and to the `resourceVersion` of `live`, the
+/// recheck's read, as a node's protection is.
+async fn send_suspend(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    object: &ActionObject,
+    change: SuspendChange,
+    live: &Value,
+    mode: PatchMode<'_>,
+) -> Result<Value, ActionError> {
+    if kind.resource != object.resource || !cronjob_suspend::is_cron_jobs(&kind.id()) {
+        return Err(ActionError::Unsupported(format!(
+            "{} cannot be suspended or resumed",
+            object.resource.plural
+        )));
+    }
+    let patch = cronjob_suspend::patch(&object.uid, change);
+    send_bound_merge(gate, object, patch, live, mode).await
 }
 
 /// Sends `patch`, a JSON Merge Patch already bound to the object's uid, bound also to the
@@ -2152,6 +2204,55 @@ mod tests {
         assert_eq!(why, "Can't protect it: it is not managed by Karpenter.");
         let why = rejected(&deployments, &karpenters(json!({})), &protect);
         assert_eq!(why, "deployments cannot be protected from disruption");
+    }
+
+    // covers UP-160: a suspension is for a CronJob only, says what the live object says of a
+    // missed run and of the Jobs running, and one that would change nothing is refused.
+    #[test]
+    fn a_review_of_a_cron_jobs_suspension_reads_it_and_checks_the_kind() {
+        let cron_jobs = kind_info(resource("batch", "v1", "CronJob", "cronjobs"));
+        let jobs = kind_info(resource("batch", "v1", "Job", "jobs"));
+        let suspend = WriteProposal::Suspend(SuspendChange::Suspend);
+        let resume = WriteProposal::Suspend(SuspendChange::Resume);
+        let running = json!({"spec": {"schedule": "0 * * * *"},
+                             "status": {"active": [{"name": "nightly-1"}]}});
+        assert_eq!(
+            review(&cron_jobs, &running, suspend.clone()),
+            Ok(ResourceChange::Suspend {
+                change: SuspendChange::Suspend,
+                starting_deadline: None,
+                active_jobs: 1,
+            })
+        );
+        let suspended = json!({"spec": {"suspend": true, "startingDeadlineSeconds": 300}});
+        assert_eq!(
+            review(&cron_jobs, &suspended, resume.clone()),
+            Ok(ResourceChange::Suspend {
+                change: SuspendChange::Resume,
+                starting_deadline: Some(300),
+                active_jobs: 0,
+            })
+        );
+        let rejected = |kind: &KindInfo, live: &Value, proposal: &WriteProposal| match review(
+            kind,
+            live,
+            proposal.clone(),
+        ) {
+            Err(WriteError::Rejected(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            rejected(&cron_jobs, &suspended, &suspend),
+            "Nothing to change: it is suspended already."
+        );
+        assert_eq!(
+            rejected(&cron_jobs, &running, &resume),
+            "Nothing to change: it is not suspended."
+        );
+        assert_eq!(
+            rejected(&jobs, &running, &suspend),
+            "jobs cannot be suspended or resumed"
+        );
     }
 
     // covers UP-134: a pause, hold or resume is for a ScaledObject only, from the state its

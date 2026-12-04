@@ -1122,8 +1122,8 @@ impl ClusterManager {
             Request::OpenRunningSet { pins, reply } => {
                 let _ = reply.send(self.open_running_set(pins));
             }
-            Request::PreviewRunningSet { pins, reply } => {
-                let _ = reply.send(self.classify_running_set(pins));
+            Request::PreviewRunningSet { pins, drawn, reply } => {
+                let _ = reply.send(self.classify_running_set(pins, drawn));
             }
             Request::CheckMember { member, reply } => {
                 let _ = reply.send(self.member_changed(&member));
@@ -7124,7 +7124,7 @@ users:
             ClusterPin::new("third", "https://third"),
         ];
 
-        let previewed = manager.classify_running_set(pins.clone()).unwrap();
+        let previewed = manager.classify_running_set(pins.clone(), None).unwrap();
         assert_eq!(manager.members.len(), 2, "a preview changes nothing");
         let admitted = |set: &crate::handle::OpenedSet| -> Vec<String> {
             set.members.iter().map(|m| m.context().to_owned()).collect()
@@ -7132,6 +7132,28 @@ users:
         assert_eq!(admitted(&previewed), ["other", "third"]);
         let reasons: Vec<_> = previewed.left_out.iter().map(|m| m.reason).collect();
         assert_eq!(reasons, [LeftOutReason::Changed]);
+
+        // Held to drawn connections: one drawn on another, or on none, stays out as changed, and
+        // a list that does not name one per pin is refused whole.
+        let now = |id: &str| manager.connection_of(id);
+        assert!(now("other").is_some() && now("third").is_some());
+        let drawn = vec![None, now("other"), now("third")];
+        let held = manager
+            .classify_running_set(pins.clone(), Some(drawn))
+            .unwrap();
+        assert_eq!(admitted(&held), ["other", "third"]);
+        let drawn = vec![None, now("other"), None];
+        let held = manager
+            .classify_running_set(pins.clone(), Some(drawn))
+            .unwrap();
+        assert!(held.members.is_empty(), "other alone is too few");
+        let reasons: Vec<_> = held.left_out.iter().map(|m| m.reason).collect();
+        assert_eq!(reasons, [LeftOutReason::Changed, LeftOutReason::Changed]);
+        assert!(
+            manager
+                .classify_running_set(pins.clone(), Some(vec![now("other")]))
+                .is_err()
+        );
 
         let opened = manager.open_running_set(pins).unwrap();
         assert_eq!(admitted(&opened), admitted(&previewed));

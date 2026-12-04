@@ -36,7 +36,9 @@ use super::super::keep_watching;
 use super::super::list::ResourceList;
 use super::super::log_view::{LogRequest, LogView};
 use super::super::nav::NavPanel;
-use super::super::palette::{ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent};
+use super::super::palette::{
+    self, ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent,
+};
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
@@ -54,16 +56,17 @@ use super::super::registry::{
     SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
     SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
     ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleCommandPalette,
-    ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher,
-    ToggleSecretValue, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide,
-    ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
+    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
+    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 use super::super::registry::{
-    ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, RestartAcrossSet,
-    ScaleAcrossSet, ShowFleetRun, StopFleetRun,
+    ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
+    RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
     BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
@@ -79,7 +82,8 @@ use super::super::registry::{
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
-    ResumeAutoscaler, ScaleObject, ShowDrainReport, UncordonNode, UnprotectNode,
+    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, SuspendCronJob, UncordonNode,
+    UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -136,10 +140,16 @@ impl Workspace {
             this.toggle_palette_in(Mode::Actions, window, cx)
         })
         .bind::<ToggleResourceSwitcher>(Self::toggle_switcher)
+        .bind::<ToggleClusterSwitcher>(|this, _, window, cx| {
+            this.toggle_palette_in(Mode::Clusters, window, cx)
+        })
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
+        .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
+            fleet_view::home::request(this, action, window, cx)
+        })
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
         .bind::<BackToList>(Self::back_to_list)
@@ -268,6 +278,12 @@ impl Workspace {
         })
         .bind::<UnprotectNode>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::Unprotect, window, cx)
+        })
+        .bind::<SuspendCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::SuspendCronJob, window, cx)
+        })
+        .bind::<ResumeCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::ResumeCronJob, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -444,6 +460,13 @@ impl Workspace {
             .add::<OpenCrossClusterProblem>(
                 |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),
                 |ws, action, cx| ws.check_cross_cluster_problem(action, cx).map(drop),
+            )
+            .add::<FleetFromHomeProblem>(
+                |ws, cx| ws.home_shown(cx),
+                |ws, action, cx| {
+                    fleet_view::home::can_start(ws, action, cx)
+                        .map_err(ActionError::rejected::<FleetFromHomeProblem>)
+                },
             )
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
@@ -637,6 +660,12 @@ impl Workspace {
             .when::<UnprotectNode>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::Unprotect, cx).is_ok()
             })
+            .when::<SuspendCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::SuspendCronJob, cx).is_ok()
+            })
+            .when::<ResumeCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::ResumeCronJob, cx).is_ok()
+            })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
             })
@@ -802,9 +831,7 @@ impl Workspace {
             )
     }
 
-    /// Opens the command palette in `mode` (the actions available where focus is, or the
-    /// resource switcher), or closes it when it is open in that mode. Open in the other mode,
-    /// it switches, keeping where it came from.
+    /// Toggles the requested palette mode, preserving the original focus when switching modes.
     pub(super) fn toggle_palette_in(
         &mut self,
         mode: Mode,
@@ -862,7 +889,7 @@ impl Workspace {
         // closes by its open state.
         self.namespace_popover_open = false;
         let palette = match mode {
-            Mode::Actions => {
+            Mode::Actions | Mode::Clusters => {
                 // Read while `previous` still has focus: the palette takes it next.
                 let contexts = contexts.unwrap_or_else(|| window.context_stack());
                 let this = cx.weak_entity();
@@ -871,7 +898,9 @@ impl Workspace {
                     None => ArgInput::Text,
                 });
                 let fallback = self.focus.clone();
-                cx.new(|cx| CommandPalette::new(previous, fallback, contexts, choices, window, cx))
+                cx.new(|cx| {
+                    CommandPalette::new(previous, fallback, contexts, choices, mode, window, cx)
+                })
             }
             Mode::Resources => self.new_switcher(previous, window, cx),
         };
@@ -902,7 +931,7 @@ impl Workspace {
             }
         });
         self.palette = Some((palette.clone(), dismissed));
-        if mode == Mode::Actions {
+        if mode != Mode::Resources {
             // Listing reads the guards, which read this workspace: once this update is done.
             window.defer(cx, move |window, cx| {
                 palette.update(cx, |palette, cx| palette.load(window, cx))
@@ -926,14 +955,19 @@ impl Workspace {
                 let names = model.names();
                 // Clearing is offered only where there is a tag to clear.
                 let clearing = spec.name == ClearClusterTag::name_for_type();
-                model
-                    .clusters
-                    .iter()
+                let clusters = if spec.name == SelectCluster::name_for_type() {
+                    model.sidebar_rows("", &names)
+                } else {
+                    model.clusters.iter().collect()
+                };
+                clusters
+                    .into_iter()
                     .filter(|c| !clearing || model.cluster_tag(c).is_some())
                     .map(|c| {
                         let name = c.info.name.clone();
                         let short = names.of(&name);
                         Choice {
+                            aliases: Vec::new(),
                             detail: (short != name).then(|| name.clone()),
                             label: short,
                             value: name,
@@ -962,6 +996,7 @@ impl Workspace {
                         .map(|e| Choice {
                             value: e.id.to_string(),
                             label: e.label.clone(),
+                            aliases: e.aliases().map(str::to_owned).collect(),
                             detail: Some(e.id.to_string()),
                         })
                         .collect(),
@@ -989,6 +1024,7 @@ impl Workspace {
                                 .map(|c| Choice {
                                     value: c.clone(),
                                     label: c.clone(),
+                                    aliases: Vec::new(),
                                     detail: (*c == pod.default).then(|| "default".to_owned()),
                                 })
                                 .collect()
@@ -1004,6 +1040,7 @@ impl Workspace {
                     .map(|c| Choice {
                         value: c.name.clone(),
                         label: c.name.clone(),
+                        aliases: Vec::new(),
                         detail: c.init.then(|| "init".to_owned()),
                     })
                     .collect(),
@@ -1013,11 +1050,13 @@ impl Workspace {
                 Choice {
                     value: "true".into(),
                     label: "Yes".into(),
+                    aliases: Vec::new(),
                     detail: None,
                 },
                 Choice {
                     value: "false".into(),
                     label: "No".into(),
+                    aliases: Vec::new(),
                     detail: None,
                 },
             ]),
@@ -1271,7 +1310,11 @@ impl Workspace {
     }
 
     /// [`Self::sessions_blocked`] as the cluster's own connection says.
-    fn cluster_sessions_blocked(&self, cluster: &str, cx: &App) -> Option<String> {
+    pub(in crate::ui) fn cluster_sessions_blocked(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Option<String> {
         let summary = self.cluster_summary(cluster, cx);
         // Only the words depend on the cause: whether this blocks is decided around it.
         let waiting = || {
@@ -1581,6 +1624,7 @@ impl Workspace {
                 // Selecting any cluster leaves Home, also for the active one's own view.
                 self.leave_home();
                 let cluster = action.cluster.clone();
+                palette::note_cluster(&cluster, cx);
                 // The sidebar's cursor follows the cluster picked, however it was picked.
                 self.sidebar_cursor = Some(cluster.clone());
                 let already_active = self.cluster.as_deref() == Some(cluster.as_str());

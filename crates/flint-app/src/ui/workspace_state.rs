@@ -195,7 +195,7 @@ impl Workspace {
             dashboard: self
                 .dashboard
                 .as_ref()
-                .map(|(view, _)| view.read(cx).view_state()),
+                .map(|(view, _)| view.read(cx).view_state(window)),
             external_secrets: self
                 .external_secrets
                 .as_ref()

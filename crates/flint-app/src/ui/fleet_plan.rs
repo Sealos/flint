@@ -346,7 +346,7 @@ pub(in crate::ui) fn plan_dialog(
         let dialog = DialogText {
             title: format!("Nothing to run for {name}"),
             text: format!(
-                "No member of this set can be changed now.\n\n{}",
+                "None of these clusters can be changed now.\n\n{}",
                 text[2..].join("\n")
             ),
             ok: "Close".to_owned(),

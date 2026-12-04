@@ -26,8 +26,15 @@
 //! says so sooner), or once its window closes, which asks first while it goes. Continue with the
 //! remaining members is a new run, on the same cluster set only: they are reviewed and dry-run
 //! again, and confirmed again.
+//!
+//! Home's problem list starts the same flow on the clusters it shows a workload's problem on
+//! ([`home`], UP-103), with no set open; Continue of such a run plans on those clusters as they
+//! were admitted from Home.
 
 // module-tests: fleet_tests.rs
+
+#[path = "fleet_home.rs"]
+pub(in crate::ui) mod home;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -39,7 +46,7 @@ use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetResult,
     FleetSkip, FleetStatus,
 };
-use flint_core::handle::AdmittedMember;
+use flint_core::handle::{AdmittedMember, ConnectionIdentity};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -94,7 +101,7 @@ pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) ->
                 && ws.kind_deletable(&object.cluster, &object.kind, cx);
             // A set's members may define a custom resource differently: built-in kinds only.
             let scalable = action_kinds::scales_built_in(&object.kind);
-            if !offered_for(&object.kind, scalable, deletable, None, None).contains(&action) {
+            if !offered_for(&object.kind, scalable, deletable, None, None, None).contains(&action) {
                 return Err(format!("{} has no such action", object.kind_label));
             }
         }
@@ -148,12 +155,37 @@ struct Planned {
     acting: Vec<AdmittedMember>,
     guards: Vec<ConnectionGuard>,
     refused: Vec<(String, String)>,
-    /// The selected row's member and the uid it shows: that member's review is bound to it.
-    shown: Option<(String, String)>,
-    /// The cluster set it was planned from.
-    set: Option<OpenSet>,
+    /// Each member and the uid shown of the object there (the selected row's, or each Home row's
+    /// that says one): that member's review is bound to it.
+    shown: Vec<(String, String)>,
+    /// Each member and the connection it was drawn on (Home's), which the core holds its review
+    /// to: a member the core has on another connection is refused before its review.
+    drawn: Vec<(String, ConnectionIdentity)>,
+    /// Where it was started from.
+    origin: Origin,
     /// The ended run it continues, if it is a Continue.
     continues: Option<Continues>,
+}
+
+/// Where a fleet action was started, which says where Continue may plan the members left.
+#[derive(Clone)]
+enum Origin {
+    /// From a row of this cluster set.
+    Set(Option<OpenSet>),
+    /// From Home's problem list, on these clusters as they were admitted then, each with the
+    /// connection Home drew it on and the uid its row showed: Continue plans on them as they
+    /// were, refused for any whose connection is no longer that one, even at the same server.
+    Home(Vec<home::HomeMember>),
+}
+
+impl Origin {
+    /// How a dialog before the preview says where it runs.
+    fn across(&self) -> &'static str {
+        match self {
+            Origin::Set(_) => "across the set",
+            Origin::Home(_) => "on these clusters",
+        }
+    }
 }
 
 /// A Continue's hold on the ended run it continues, from its review to its run: while one is
@@ -198,16 +230,18 @@ fn plan_members(
             && shown.name == object.name;
         (same && !shown.uid.is_empty()).then(|| (shown.cluster.to_string(), shown.uid.to_string()))
     });
+    let shown: Vec<_> = shown.into_iter().collect();
     let members = ws.set_members_to_act_on(cx).unwrap_or_default();
+    let origin = Origin::Set(ws.open_set_identity());
     let Some(only) = only else {
-        return plan_from(ws, &names, members, shown, cx);
+        return plan_from(ws, &names, members, shown, origin, cx);
     };
     let chosen = only
         .iter()
         .filter_map(|cluster| members.iter().find(|(m, _)| m.context() == cluster))
         .cloned()
         .collect();
-    let mut planned = plan_from(ws, &names, chosen, shown, cx);
+    let mut planned = plan_from(ws, &names, chosen, shown, origin, cx);
     for cluster in only {
         if !planned.order.contains(cluster) {
             let why = "it is no longer in the open cluster set".to_owned();
@@ -219,11 +253,14 @@ fn plan_members(
     planned
 }
 
+/// `members` split into those that act and those left out, with why. A set's member is held to
+/// its set row too; one from Home only to its own cluster's checks, with no set row in between.
 fn plan_from(
     ws: &Workspace,
     names: &flint_core::display::ClusterNames,
     members: Vec<(AdmittedMember, Option<String>)>,
-    shown: Option<(String, String)>,
+    shown: Vec<(String, String)>,
+    origin: Origin,
     cx: &App,
 ) -> Planned {
     let mut planned = Planned {
@@ -232,14 +269,18 @@ fn plan_from(
         guards: Vec::new(),
         refused: Vec::new(),
         shown,
-        set: ws.open_set_identity(),
+        drawn: Vec::new(),
+        origin,
         continues: None,
     };
     for (member, why) in members {
         let cluster = member.context().to_owned();
         planned.order.push(cluster.clone());
         let why = why
-            .or_else(|| ws.sessions_blocked(&cluster, cx))
+            .or_else(|| match &planned.origin {
+                Origin::Set(_) => ws.sessions_blocked(&cluster, cx),
+                Origin::Home(_) => ws.home_member_blocked(&member, cx),
+            })
             .or_else(|| ws.writes_paused_why(&cluster, cx))
             .or_else(|| {
                 ws.is_protected(&cluster, cx)
@@ -320,13 +361,13 @@ fn object_lines(object: &FleetObject) -> Vec<String> {
     lines
 }
 
-fn scale_dialog(object: &FleetObject, members: usize) -> DialogText {
+fn scale_dialog(object: &FleetObject, members: usize, origin: &Origin) -> DialogText {
     let name = confirm::title_name(&flint_core::display::single_line(&object.name));
     DialogText {
-        title: format!("Scale {name} across the set"),
+        title: format!("Scale {name} {}", origin.across()),
         text: format!(
-            "The replica count for each of the {members} members it can run on. The next step \
-             shows each member's change to confirm.\n\n{}",
+            "The replica count for each of the {members} clusters it can run on. The next step \
+             shows each cluster's change to confirm.\n\n{}",
             object_lines(object).join("\n")
         ),
         ok: "Continue".into(),
@@ -344,7 +385,7 @@ fn ask_replicas(
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder("Replicas"));
     let field = scale_field(input, cx);
-    let text = scale_dialog(&object, planned.acting.len());
+    let text = scale_dialog(&object, planned.acting.len(), &planned.origin);
     let pinned = object_lines(&object).len();
     let guard = planned.guard();
     let this = cx.weak_entity();
@@ -484,14 +525,23 @@ fn start_preview(
 ) {
     let choice = FleetChoice::from(&action);
     let plan = FleetPlan::new(action, object.clone(), planned.acting.clone()).and_then(|plan| {
-        // The selected row's member is held to the object it shows, by uid. A member left out
-        // before the preview is not reviewed at all.
-        match &planned.shown {
-            Some((cluster, uid)) if planned.acting.iter().any(|m| m.context() == cluster) => {
+        // A member is held to the object shown there, by uid, and to the connection it was
+        // drawn on. A member left out before the preview is not reviewed at all.
+        let acts = |cluster: &str| planned.acting.iter().any(|m| m.context() == cluster);
+        let plan = planned
+            .shown
+            .iter()
+            .filter(|(cluster, _)| acts(cluster))
+            .try_fold(plan, |plan, (cluster, uid)| {
                 plan.with_shown_uid(cluster, uid)
-            }
-            _ => Ok(plan),
-        }
+            })?;
+        planned
+            .drawn
+            .iter()
+            .filter(|(cluster, _)| acts(cluster))
+            .try_fold(plan, |plan, (cluster, connection)| {
+                plan.with_drawn_connection(cluster, connection.clone())
+            })
     });
     let plan = match plan {
         Ok(plan) => plan,
@@ -724,7 +774,7 @@ fn confirm_plan(
     let preview = Rc::new(RefCell::new(Some(preview)));
     let started = Started {
         guards: planned.member_guards(),
-        set: planned.set.clone(),
+        origin: planned.origin.clone(),
         continues: planned.continues.clone(),
     };
     let on_ok = move |window: &mut Window, cx: &mut App| {
@@ -750,7 +800,7 @@ fn confirm_plan(
 struct Started {
     /// Each acting member's connection as reviewed: once one changes, the run stops.
     guards: Vec<(String, ConnectionGuard)>,
-    set: Option<OpenSet>,
+    origin: Origin,
     continues: Option<Continues>,
 }
 
@@ -896,7 +946,7 @@ fn start_run(
         );
         return;
     }
-    let Started { guards, set, .. } = started;
+    let Started { guards, origin, .. } = started;
     let keys: Vec<WriteKey> = lines
         .iter()
         .filter(|l| l.acts())
@@ -948,7 +998,7 @@ fn start_run(
         text,
         action,
         object: object.clone(),
-        set,
+        origin,
         open: RefCell::new(Weak::new()),
         _connections: connections,
     };
@@ -993,8 +1043,8 @@ pub(in crate::ui) struct FleetRun {
     text: DialogText,
     action: FleetAction,
     object: FleetObject,
-    /// The cluster set it was planned from: Continue plans only on that set.
-    set: Option<OpenSet>,
+    /// Where it was started from: Continue plans only there.
+    origin: Origin,
     /// Held by its results' dialog while that is open: gone once the dialog is, by whatever
     /// path, and `false` from the moment it is answered or dismissed.
     open: RefCell<Weak<Cell<bool>>>,
@@ -1118,18 +1168,25 @@ pub(in crate::ui) fn continue_run(
         return;
     }
     // Only on the set it ran on: another set opened since says nothing about these members.
-    let open = ws.open_set_identity();
-    if open.is_none() || open != run.set {
-        let why = match run.set.as_ref().and_then(OpenSet::saved_name) {
-            Some(name) => format!(
-                "open the cluster set {} again to continue",
-                single_line(name)
-            ),
-            None => "open the same clusters together again to continue".to_owned(),
-        };
-        ws.refuse(refusal(choice, &why), cx);
-        return;
-    }
+    // One started from Home plans on its clusters as they were admitted then.
+    let admitted = match &run.origin {
+        Origin::Set(set) => {
+            let open = ws.open_set_identity();
+            if open.is_none() || open != *set {
+                let why = match set.as_ref().and_then(OpenSet::saved_name) {
+                    Some(name) => format!(
+                        "open the cluster set {} again to continue",
+                        single_line(name)
+                    ),
+                    None => "open the same clusters together again to continue".to_owned(),
+                };
+                ws.refuse(refusal(choice, &why), cx);
+                return;
+            }
+            None
+        }
+        Origin::Home(admitted) => Some(admitted.clone()),
+    };
     if run.is_open() {
         confirm::close_newest(window, cx);
     }
@@ -1142,7 +1199,10 @@ pub(in crate::ui) fn continue_run(
         run: run.id,
         _held: held,
     };
-    let mut planned = plan_members(ws, &object, Some(&only), cx);
+    let mut planned = match admitted {
+        None => plan_members(ws, &object, Some(&only), cx),
+        Some(admitted) => home::plan_admitted(ws, admitted, &only, cx),
+    };
     planned.continues = Some(continues);
     cx.notify();
     if planned.acting.is_empty() {

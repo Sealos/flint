@@ -24,8 +24,8 @@ use crate::connection::policy::Role;
 use crate::connection::schedule::{AttemptId, Jitter};
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::handle::{
-    AdmittedMember, ConnectionState, Event, LeftOutMember, LeftOutReason, MemberReport,
-    MemberStatus, OpenedSet,
+    AdmittedMember, ConnectionIdentity, ConnectionState, Event, LeftOutMember, LeftOutReason,
+    MemberReport, MemberStatus, OpenedSet,
 };
 use crate::recheck::Pinned;
 use crate::settings::ClusterPin;
@@ -164,7 +164,7 @@ impl ClusterManager {
     /// change can land between the two. Fewer than a set's minimum changes nothing and admits
     /// nobody. A malformed list is refused whole.
     pub(super) fn open_running_set(&mut self, pins: Vec<ClusterPin>) -> Result<OpenedSet, String> {
-        let opened = self.classify_running_set(pins)?;
+        let opened = self.classify_running_set(pins, None)?;
         if !opened.members.is_empty() {
             let ids = opened
                 .members
@@ -180,7 +180,24 @@ impl ClusterManager {
     /// would admit (none for too few, which leaves the running set as it is) and why the others
     /// can't join, or why it refuses the list whole. The same checks, so a preview never shows a
     /// member staying that opening would drop.
-    pub(super) fn classify_running_set(&self, pins: Vec<ClusterPin>) -> Result<OpenedSet, String> {
+    ///
+    /// With `drawn`, one connection per pin, in the same order: each context must also still be on
+    /// exactly the connection its caller drew it on ([`ClusterSummary::connection_identity`]),
+    /// or it stays out as changed. A context drawn with none, or whose connection is not the one
+    /// drawn, is never admitted, so this is never less strict than without it.
+    ///
+    /// [`ClusterSummary::connection_identity`]: crate::ClusterSummary::connection_identity
+    pub(super) fn classify_running_set(
+        &self,
+        pins: Vec<ClusterPin>,
+        drawn: Option<Vec<Option<ConnectionIdentity>>>,
+    ) -> Result<OpenedSet, String> {
+        if drawn
+            .as_ref()
+            .is_some_and(|drawn| drawn.len() != pins.len())
+        {
+            return Err("Each cluster needs the connection it was shown on.".to_owned());
+        }
         let mut seen: Vec<&str> = Vec::with_capacity(pins.len());
         for pin in &pins {
             if seen.contains(&pin.context.as_str()) {
@@ -197,8 +214,10 @@ impl ClusterManager {
         }
         let mut members = Vec::with_capacity(pins.len());
         let mut left_out = Vec::new();
+        let mut drawn = drawn.map(Vec::into_iter);
         for pin in pins {
-            match self.classify_member(pin) {
+            let shown = drawn.as_mut().map(|drawn| drawn.next().flatten());
+            match self.classify_member(pin, shown) {
                 Ok(member) => members.push(member),
                 Err(member) => left_out.push(member),
             }
@@ -217,8 +236,13 @@ impl ClusterManager {
     }
 
     /// `pin` as an admitted member, or why it stays out. Anything [`Self::admit_member`] refuses
-    /// stays out, so this is never less strict than admitting the pin alone.
-    fn classify_member(&self, pin: ClusterPin) -> Result<AdmittedMember, LeftOutMember> {
+    /// stays out, so this is never less strict than admitting the pin alone. With `drawn`, the
+    /// context must also be on exactly that connection now, or it stays out as changed.
+    fn classify_member(
+        &self,
+        pin: ClusterPin,
+        drawn: Option<Option<ConnectionIdentity>>,
+    ) -> Result<AdmittedMember, LeftOutMember> {
         let id = pin.context.as_str();
         let reason = match self.cluster(id) {
             None => Some(LeftOutReason::Removed),
@@ -235,13 +259,29 @@ impl ClusterManager {
             Some(_) => None,
         };
         let context = pin.context.clone();
+        let changed = |context| LeftOutMember {
+            context,
+            reason: LeftOutReason::Changed,
+        };
         match reason {
             Some(reason) => Err(LeftOutMember { context, reason }),
-            None => self.admit_member(pin).map_err(|_| LeftOutMember {
-                context,
-                reason: LeftOutReason::Changed,
-            }),
+            None if drawn
+                .is_some_and(|drawn| drawn.is_none() || drawn != self.connection_of(id)) =>
+            {
+                Err(changed(context))
+            }
+            None => self.admit_member(pin).map_err(|_| changed(context)),
         }
+    }
+
+    /// `id`'s connection as [`ClusterSummary::connection_identity`] says it now; `None` while no
+    /// write could be asked for on it.
+    ///
+    /// [`ClusterSummary::connection_identity`]: crate::ClusterSummary::connection_identity
+    pub(super) fn connection_of(&self, id: &str) -> Option<ConnectionIdentity> {
+        self.cluster(id)?
+            .summary(&self.contexts, self.unsettled(id), self.paused(id))
+            .connection_identity()
     }
 
     /// `pin` as an admitted member, if its context shows exactly that server, confirmed.

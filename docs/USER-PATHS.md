@@ -147,14 +147,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
   cluster not kept watching, an open set's members too), Stop Watching (the session menu, the saved toggle, and Use
-  Saved when that turns watching off), closing, replacing or deleting a cluster set (deleting asks before anything is
-  deleted), and opening an alert or a Home problem on another cluster. Confirming checks the move again: a forward
-  started while the question was open asks again, naming it. With another question open the move does nothing and
-  says so; an alert that cannot ask first is not opened. Once confirmed, a row the move ends says what stopped it,
+  Saved when that turns watching off), turning a cluster's background sign-in off (which ends that cluster's forwards
+  even while a choice for the session keeps it watched), closing, replacing or deleting a cluster set (deleting asks
+  before anything is deleted), and
+  opening an alert or a Home problem on another cluster. An alert opened from its OS notification asks in the window
+  too: with no window open, Flint opens one first and asks there (forwards end with the window that ran them, so a
+  new one has none). Confirming checks the move again: a forward started while the question was open asks again,
+  naming it. With another question open the move does nothing and says so; an alert that cannot ask first, or that
+  has no window to ask in, is not opened. Turning background sign-in off is the exception, as turning a consent off
+  is the safe direction: only Cancel (or Enter, which cancels) keeps it on. With another question open, or when its
+  question closes any other way (its window closes, Flint quits), it is turned off anyway and a notice names the
+  forwards that ended. Once confirmed, a row the move ends says what stopped it,
   such as `Stopped by switching to "prod"`. One the core stopped with no such move says `Stopped by Flint` and the rule it follows; a forward its
   gate refuses, as for a context re-pointed in kubeconfig, which must end at once without a question, says
   `Failed` and why.
-- Tests: cluster, ui (`workspace_forwards_tests.rs`).
+- Tests: cluster, ui (`workspace_forwards_tests.rs`), e2e (`flint-e2e/tests/port_forward_keep.rs`).
 
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
@@ -196,11 +203,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Esc closes the palette and puts focus back. An action that needs something asks for it next: a cluster, a namespace
   (one I type is fine, and it comes after the listed matches), a kind, a column or a container from a list, or typed text such
   as a label selector; the heading shows what I picked so far, and Esc or Backspace in the empty field goes back a
-  step. If it cannot run, the palette says why and stays open. Switching to another app and back keeps it open. Every menu item is in the palette, so on Linux, where there is no menu bar, it reaches them all.
+  step. Open Kind… accepts singulars, plurals and short names from discovery. Cmd-K (Ctrl-K on Linux) opens
+  Select Cluster… directly. I can search the displayed name or full context, with recent picks first when the query
+  is empty. Esc or Backspace in the empty field closes this direct picker. If an action cannot run, the palette says why and stays open. Switching to another app and back keeps it open. Every menu item is in the palette, so on Linux, where there is no menu bar, it reaches them all.
 - Tests: unit (matching and ranking), ui.
 
 ### UP-31 Jump to a resource
 - **When** I press Cmd-P (Ctrl-P on Linux) and type part of a kind or object name, or a kind and a name ("pods web").
+  A discovered short name, singular or plural brings its kind to the top ("svc" for Services).
 - **Then** the kinds the active cluster serves and the objects Flint already holds in memory are listed, each row with
   its kind, its namespace/name and its cluster; results come from memory instantly, even with tens of thousands of
   objects, and searching never makes a request to the cluster. The arrows move the selection; Enter on a kind opens its
@@ -576,7 +586,7 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 ### UP-66 See how full the cluster is
 - **When** metrics-server is installed and I look at the dashboard's usage tiles.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
-  total, each with a sparkline of the metrics history that keeps growing while I stay connected. Without metrics-server the
+  total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
   tiles say how to install it.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline needs a
   clock control), ui.
@@ -1175,7 +1185,10 @@ Deferred until cluster sets are scheduled (#199).
   the cluster's sign-in at once, before anything queued: Stop Watching Just This Session, Use Saved Setting when the
   saved choice is off, turning the saved choice off from the button or Settings (the session's choice still decides
   whether it is watched, but its sign-in has to be turned on again, and its port-forwards go on), and the background
-  sign-in switch. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
+  sign-in switch. Turning the switch off ends the cluster's port-forwards too, a session's choice or not, so it asks
+  first when any run (UP-24); only Cancel keeps the sign-in on, and a question that cannot be shown or closes
+  unanswered turns it off anyway; a quit with it open removes the saved consent before Flint exits, so the next
+  launch asks again. A click on that switch counts the Offs when it is made: one answered after an Off, or after a newer
   click, is dropped. While keep watching is on for the session alone, the switch's consent is held for the session and
   written nowhere; otherwise it is saved with the cluster's entry, unless the saved choice changed since the click,
   which writes nothing. A consent is used only on the route it was given on, by the background watch too. The cap of
@@ -1211,6 +1224,30 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
   `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/karpenter_protect.rs`).
+
+### UP-160 Suspend or resume a CronJob
+- **When** I select a CronJob and choose Suspend… from its row menu (or the Resource menu or command palette), or
+  Resume Schedule… on a suspended one.
+- **Then** a confirmation names the cluster, server, namespace and CronJob, after any GitOps warning, and says what the
+  change does, read from the live CronJob at review. Suspend: Kubernetes starts no new Job on its schedule until it is
+  resumed, and the Jobs it reports running now (counted) keep running. Resume: Kubernetes starts Jobs on its schedule
+  again, and Kubernetes may start a Job at once for the latest run missed while suspended, with a
+  `startingDeadlineSeconds` only if it was due within that many seconds, and as its `concurrencyPolicy` allows
+  (`Forbid` skips it while a Job of it runs). Each sets `spec.suspend` (`true` or `false`) and nothing else. The
+  server dry-runs the change at review, so RBAC or a webhook refusing it shows before the confirmation. The write is
+  one merge patch bound to the CronJob's uid and to the version read just before it: a `spec.suspend` other than the
+  reviewed one (an absent field and `false` are told apart), a `startingDeadlineSeconds` other than the reviewed one
+  (changed, added or removed), or any change between that read and the write, is a conflict that opens a new review,
+  and nothing is overwritten or retried. A cluster that does not keep the value sent shows a warning, not
+  "Suspended". Enter confirms both, as for Pause: each can be undone with the other. A protected cluster, a
+  kubeconfig that can't be read or a refused permission disables or refuses each action as for UP-53 and UP-54.
+- **Offered.** Only once the CronJob has loaded: Suspend when `spec.suspend` is absent or `false`, Resume Schedule when
+  it is `true`, neither when it holds anything else.
+- The actions are for one CronJob on one cluster: none runs across a cluster set.
+- Tests: unit (`crates/flint-core/src/cronjob_suspend.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`, `crates/flint-app/src/ui/detail_access.rs`), ui
+  (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/cronjob_suspend.rs`).
 
 ### UP-158 Give the list more room
 - **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or
@@ -1284,6 +1321,25 @@ Deferred until cluster sets are scheduled (#199).
   a new run; only on the same cluster set, and only one Continue at a time. With another set open, Continue reviews
   nothing and says to open that set again.
 - Tests: unit (`fleet_tests.rs`, `closing_tests.rs`, core `fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
+
+### UP-103 Start a fleet action from Home's problem list
+- **When** Home's problem list shows a problem of the same Deployment, StatefulSet or DaemonSet on two to five
+  clusters kept watching, and I choose Restart on N Clusters… or Scale on N Clusters… under "Same workload on
+  several clusters".
+- **Then** the same review, server dry run, plan, confirmation and run as UP-100 follow, on those clusters, without
+  opening a cluster set and without connecting anything: a cluster that is not connected (selected earlier in this
+  session), is paused, protected, or no longer on the exact connection Home drew it on (the same URL under a
+  changed definition or a replaced connection included, even before the window has caught up) is left out with why
+  and sent nothing. Each cluster is judged by its own checks, never by what an open cluster set says of its row.
+  Where a cluster's row showed the workload's uid, its review is bound to it: the same name deleted and created
+  again there is refused. The click is refused, and nothing is reviewed, if Home no longer shows that problem on
+  exactly those clusters, each on the connection and uid Home showed it with. Consent covers that one run; a failed
+  write or rollout stops it, and the run stops before its next cluster once any acting cluster's connection changes
+  (UP-102). Continue with the Remaining N plans the clusters not tried as they were admitted from Home, held to the
+  same connections and uids: one whose connection changed or was replaced since, even back at the same server, is
+  left out with why. While a fleet run goes in the window, Home's fleet actions are disabled, saying why.
+- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`), ui (`workspace_sets_tests.rs`), e2e
+  (`flint-e2e/tests/fleet_actions.rs`).
 
 ## M8: Recordings (after 1.0)
 

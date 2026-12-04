@@ -92,6 +92,8 @@ pub struct NavEntry {
     /// "Cluster Trust Bundles", "Widgets").
     pub label: String,
     pub kind: String,
+    pub singular: String,
+    pub short_names: Vec<String>,
     pub api_version: String,
     pub namespaced: bool,
     pub listable: bool,
@@ -99,6 +101,14 @@ pub struct NavEntry {
 }
 
 impl NavEntry {
+    /// The resource names Kubernetes discovery gives this kind, including CRD short names.
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        [self.id.plural(), self.kind.as_str(), self.singular.as_str()]
+            .into_iter()
+            .chain(self.short_names.iter().map(String::as_str))
+            .filter(|name| !name.is_empty())
+    }
+
     /// Whether All mode starts a watch for this kind.
     pub fn watched_in_all_mode(&self) -> bool {
         self.listable && self.watchable && !crate::watch::left_out_of_all_mode(&self.id)
@@ -109,6 +119,8 @@ impl NavEntry {
             id: kind.id(),
             label: label.to_owned(),
             kind: kind.kind().to_owned(),
+            singular: kind.singular.clone(),
+            short_names: kind.short_names.clone(),
             api_version: kind.api_version().to_owned(),
             namespaced: kind.namespaced,
             listable: kind.is_listable(),

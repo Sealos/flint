@@ -2984,6 +2984,7 @@ impl Workspace {
         let enabled =
             keep_watching::sign_in_enabled(view.status, view.sign_in, view.refusal.is_some());
         let model = self.model.clone();
+        let workspace = cx.weak_entity();
         let name = cluster.to_owned();
         let shown = view.shown_sign_in;
         let toggle = Switch::new(member_id("background-sign-in", member))
@@ -2994,11 +2995,21 @@ impl Workspace {
             .tooltip(keep_watching::sign_in_tip(view.status, view.sign_in))
             // Deliberately not a registered action: consent comes from this control alone, never
             // from the command palette, a key binding or automation.
-            .on_change(move |wanted, _, cx| {
-                if *wanted && shown.is_none() {
+            .on_change(move |wanted, window, cx| {
+                if !*wanted {
+                    // Off asks first when it ends port forwards (#1099); only Cancel keeps it on.
+                    let asked = workspace.update(cx, |ws, cx| {
+                        let none = forwards::Confirmed::none();
+                        ws.turn_off_background_sign_in(&name, &none, window, cx);
+                    });
+                    if asked.is_err() {
+                        model.update(cx, |m, _| m.revoke_background_sign_in(name.clone()));
+                    }
                     return;
                 }
-                let shown = shown.filter(|_| *wanted);
+                if shown.is_none() {
+                    return;
+                }
                 model.update(cx, |m, cx| {
                     m.turn_background_sign_in(name.clone(), shown, cx);
                 });

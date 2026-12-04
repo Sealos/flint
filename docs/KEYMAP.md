@@ -10,6 +10,16 @@ The keys are layered over the registered actions: each one runs an action the co
 handler and the same checks as the menu or a click. With the keymap on, the command palette shows the extra key beside
 the action's own shortcut.
 
+## Cluster and resource pickers
+
+Cmd-K (Ctrl-K on Linux) opens Go to Cluster. Type part of a display name or full context name and press Enter to
+switch. With an empty search, recent picks come first, followed by the remaining clusters in sidebar order.
+
+Cmd-P (Ctrl-P on Linux) and the command palette's Open Kind… action accept Kubernetes plural, singular and short
+names, including short names from CRD discovery. For example, `deploy`, `svc`, `po` and `cm` select Deployments,
+Services, Pods and Config Maps. Both pickers work with the default keymap. Inside a shell tab on Linux, Ctrl-K and Ctrl-P go to the shell, not to
+the pickers.
+
 ## Where the keys work
 
 The letters work in the window, but never in a text field (the list's filter, the log search, a settings field, the
@@ -38,6 +48,14 @@ click the list, and the letters work again.
 | `Enter`, `Esc`, the arrows | As in Flint's own keys | |
 
 The keys are for a US keyboard layout.
+
+### Reading a history chart
+
+On a focused CPU or memory history chart, press `Left` or `Right` to read the newest sample.
+Press again to move one chart bucket earlier or later. `Home` jumps to the oldest bucket, `End` jumps
+to the newest, and `Esc` clears the keyboard readout; with no readout open, `Esc` goes on to its usual
+use. Moving the pointer over the chart gives the readout back to the pointer. These are Flint's own keys and work with or
+without the terminal-style keymap.
 
 ## Writes still ask
 

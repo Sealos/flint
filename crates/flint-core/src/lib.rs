@@ -21,6 +21,7 @@ pub mod compare;
 mod connection;
 mod core_queue;
 mod credential;
+pub mod cronjob_suspend;
 pub mod dashboard;
 pub mod discovery;
 pub mod display;
@@ -102,7 +103,7 @@ pub use problems::{
     ProblemSubject, ProblemWaits, ReplicaSetIndex, Scaler, ScalingIssue,
 };
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
-pub use read::{KindId, KindInfo, ObjectDetail};
+pub use read::{KindId, KindInfo, ObjectDetail, group_rank};
 pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
 pub use settings::{Appearance, GlobalAlerts, Keymap, Settings, WatchMode};

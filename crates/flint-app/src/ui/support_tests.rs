@@ -779,6 +779,8 @@ pub fn entry(group: &str, plural: &str, kind: &str, label: &str, namespaced: boo
         id: KindId::new(group, plural),
         label: label.into(),
         kind: kind.into(),
+        singular: String::new(),
+        short_names: Vec::new(),
         api_version: if group.is_empty() {
             "v1".into()
         } else {

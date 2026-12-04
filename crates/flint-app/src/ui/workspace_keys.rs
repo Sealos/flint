@@ -717,10 +717,7 @@ impl Workspace {
             cluster: cluster_id.clone(),
             label: label.clone(),
             generation: summary.map(|s| s.generation),
-            kinds: entries
-                .iter()
-                .map(|e| (e.id.clone(), e.kind.clone(), e.label.clone(), e.listable))
-                .collect(),
+            kinds: entries.clone(),
             discovery_failed,
             on_view,
         };
@@ -833,8 +830,8 @@ pub(in crate::ui) struct SwitcherKey {
     /// The active context's slot: one that started over (re-pointed and put back between reads,
     /// so name, server and kinds match again) has other objects, and the index is rebuilt.
     generation: Option<u64>,
-    /// Each kind's id, Kind, label as shown, and whether it can be listed: what its rows say.
-    kinds: Vec<(KindId, String, String, bool)>,
+    /// The entries used to build the search index, including their discovery aliases.
+    kinds: Vec<NavEntry>,
     discovery_failed: bool,
     on_view: bool,
 }
