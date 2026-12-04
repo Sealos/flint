@@ -1281,11 +1281,24 @@ mod tests {
                 .is_some_and(|e| e.label() == Some(changed.as_str()))
         })
         .await;
-        let secrets = flint_e2e::fake_api::Gvr::core("secrets");
-        assert!(
-            !server.requests().iter().any(|r| r.is_about(&secrets)),
-            "nothing was read on the new server"
-        );
+        // Every Helm read starts with a list of Helm's records (`owner=helm`) or a fetch of one
+        // by name. Other views may list Secrets once the context connects; Helm's never do.
+        let storage = [
+            flint_e2e::fake_api::Gvr::core("secrets"),
+            flint_e2e::fake_api::Gvr::core("configmaps"),
+        ];
+        let helm_reads = server
+            .requests()
+            .iter()
+            .filter(|r| storage.iter().any(|gvr| r.is_about(gvr)))
+            .filter(|r| {
+                r.path.contains("/sh.helm.release.v1.")
+                    || r.parsed_query()
+                        .label_selector
+                        .is_some_and(|s| s.contains("owner=helm"))
+            })
+            .count();
+        assert_eq!(helm_reads, 0, "Helm read on the new server");
     }
 
     // A limited view says what it leaves out, with an accessible name, and blocks nothing; a
