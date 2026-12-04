@@ -329,6 +329,10 @@ pub struct OpenSetState {
     pub groups: Vec<SetGroupState>,
     /// Saved members the core left out when the set opened.
     pub left_out: Vec<String>,
+    /// The set's namespace filter; empty for all namespaces.
+    pub namespaces: Vec<String>,
+    /// The filter button's text, when it applies (a namespaced kind's list).
+    pub namespace_button: Option<String>,
     /// What "Watch Set" last did for this view: members turned on, and each skipped with why.
     pub watch_note: Option<String>,
     pub list: ListState,

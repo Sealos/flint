@@ -535,9 +535,16 @@ impl CombinedResourceList {
         cx.notify();
     }
 
+    /// The namespaces the list is narrowed to. Empty means all.
+    pub fn namespaces(&self) -> &[String] {
+        &self.query.namespaces
+    }
+
     pub fn set_namespaces(&mut self, namespaces: Vec<String>, cx: &mut Context<Self>) {
         if self.query.namespaces != namespaces {
             self.query.namespaces = namespaces;
+            // Choosing namespaces asks for those, so a dashboard's narrowing ends.
+            self.end_objects();
             self.remeasure = true;
             self.recompute(cx);
         }
@@ -1769,8 +1776,8 @@ fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// What a limited member's rows cover, in full. The set's list has no namespace filter of its
-/// own, so namespaces left out are picked once the member's cluster is selected.
+/// What a limited member's rows cover, in full. The set's namespace filter only narrows rows
+/// already listed, so namespaces left out are picked once the member's cluster is selected.
 pub(super) fn limit_detail(label: &str, limit: &flint_core::NamespaceLimit) -> String {
     let pick = NamespacePick::SelectCluster;
     if limit.listed.is_empty() {

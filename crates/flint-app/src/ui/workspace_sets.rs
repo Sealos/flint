@@ -2304,6 +2304,10 @@ impl Workspace {
                     })
                     .collect(),
                 left_out: run.left_out.iter().map(|m| m.context.clone()).collect(),
+                namespaces: list.namespaces().to_vec(),
+                namespace_button: self
+                    .set_namespace_filter_shown(cx)
+                    .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
                 dashboard: self
@@ -2586,6 +2590,8 @@ impl Workspace {
 mod dashboard;
 #[path = "workspace_set_external_secrets.rs"]
 mod external_secrets;
+#[path = "workspace_set_find.rs"]
+mod find;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
 #[path = "workspace_set_watch.rs"]

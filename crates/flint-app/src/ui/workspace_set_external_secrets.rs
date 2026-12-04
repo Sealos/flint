@@ -269,6 +269,22 @@ impl Workspace {
         let key = namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}/{name}"));
         let mut objects = CombinedObjects::default();
         objects.extend(cluster, [], [key]);
+        let shown_here = self.detail.as_ref().is_some_and(|detail| {
+            let object = detail.read(cx).object();
+            object.cluster == cluster
+                && object.kind == entry.id
+                && object.namespace.as_deref() == namespace
+                && object.name == name
+        });
+        let again = action.clone();
+        if !shown_here
+            && self.asks_before_leaving(window, cx, move |ws, window, cx| {
+                ws.open_object(&again, window, cx)
+            })
+        {
+            return;
+        }
+        self.leave_home();
         let label = format!(
             "{} {name} on {}",
             entry.kind,
