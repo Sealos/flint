@@ -43,6 +43,7 @@ mod fleet_view;
 mod focus;
 mod helm_view;
 mod home;
+mod home_sets;
 mod icons;
 mod keep_watching;
 mod keymap;

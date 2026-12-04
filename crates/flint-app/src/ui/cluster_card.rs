@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
-use flint_core::problems::Problem;
+use flint_core::problems::{Problem, ProblemSeverity};
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
@@ -33,6 +33,12 @@ use super::sparkline::sparkline;
 use super::{
     DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, ProblemTile, category_name,
 };
+
+/// [`ClusterCard::worry`], worst highest.
+pub(in crate::ui) const WORRY_CRITICAL: u8 = 3;
+pub(in crate::ui) const WORRY_WARNING: u8 = 2;
+pub(in crate::ui) const WORRY_UNKNOWN: u8 = 1;
+pub(in crate::ui) const WORRY_NONE: u8 = 0;
 
 /// The width of a card.
 pub(in crate::ui) const CARD_WIDTH: f32 = 300.;
@@ -195,6 +201,32 @@ impl ClusterCard {
             (None, Some(metrics)) => Some(metrics.clone()),
             (state, None) => state,
         }
+    }
+
+    /// How bad its cluster looks, for ordering worst first: the worst problem's severity (a
+    /// critical one, a warning, or a count not yet listed as a problem), then a cluster whose
+    /// problems can't be told (not read in full, or not read at all), then one read in full with
+    /// none.
+    pub(in crate::ui) fn worry(&self) -> u8 {
+        let worst = self
+            .problems
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(Problem::severity)
+            .max();
+        match worst {
+            Some(ProblemSeverity::Critical) => WORRY_CRITICAL,
+            Some(ProblemSeverity::Warning) => WORRY_WARNING,
+            None if self.counts.known_total() > 0 => WORRY_WARNING,
+            None if self.state == CardState::Live => WORRY_NONE,
+            None => WORRY_UNKNOWN,
+        }
+    }
+
+    /// How many problems it lists.
+    pub(in crate::ui) fn problem_count(&self) -> usize {
+        self.problems.as_deref().map_or(0, <[_]>::len)
     }
 
     /// The card in one line, for accessibility and tests.

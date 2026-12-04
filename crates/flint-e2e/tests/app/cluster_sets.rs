@@ -1203,3 +1203,123 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     assert_no_writes(&[&two.a, &two.b])?;
     Ok(())
 }
+
+/// A saved set in `settings.toml`, its members as `(context, server)`.
+fn saved_set_toml(name: &str, members: &[(&str, String)]) -> String {
+    let mut toml = format!("[[cluster_sets]]\nid = \"{name}\"\nname = \"{name}\"\n");
+    for (context, server) in members {
+        toml.push_str(&format!(
+            "[[cluster_sets.members]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+        ));
+    }
+    toml
+}
+
+// covers UP-83: a saved set's members are changed from the set view, by choosing them again, and
+// the set opens again on what was saved.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_83_edit_a_saved_sets_members() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    let kubeconfig = two.kubeconfig();
+    write_kubeconfigs(
+        &kubeconfig,
+        &[(&two.a, A, None), (&two.b, B, None), (&c, C, None)],
+    )?;
+    let settings = saved_set_toml(
+        "regions",
+        &[(A, two.a.url().to_string()), (B, two.b.url().to_string())],
+    );
+    let app = App::launch(AppOptions::new(&kubeconfig).settings(&settings))?;
+    connect(&app, A)?;
+    app.wait_for("/sets/saved", Equals(json!(["regions"])))?;
+    app.dispatch("cluster_sets::OpenClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/open/label", Equals("regions".into()))?;
+
+    app.dispatch("cluster_sets::EditClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/editing", Equals("regions".into()))?;
+    app.wait_for("/sets/picked", Equals(json!([A, B])))?;
+    app.mark_selected(C);
+    app.dispatch("cluster_sets::TogglePickedCluster", json!({"cluster": C}))?;
+    app.dispatch("cluster_sets::TogglePickedCluster", json!({"cluster": B}))?;
+    app.wait_for("/sets/picked", Equals(json!([A, C])))?;
+    app.screenshot("up83-edit-set-members")?;
+    app.dispatch("cluster_sets::UpdateClusterSet", Value::Null)?;
+
+    app.wait_for("/sets/editing", Equals(Value::Null))?;
+    app.wait_for("/sets/open/members", Any(json!({"cluster": C})))?;
+    let state = app.state()?;
+    assert_eq!(state["sets"]["picking"], false);
+    assert_eq!(member(&state, B), &Value::Null, "{state}");
+    let written = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    ensure!(
+        written.contains(&format!("context = \"{C}\""))
+            && !written.contains(&format!("context = \"{B}\""))
+            && written.contains("id = \"regions\""),
+        "the set keeps its id with the new members: {written}"
+    );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b, &c])?;
+    Ok(())
+}
+
+// covers UP-85: Home lists the saved sets worst first by their members' problems, from the
+// clusters kept watching, and opening Home connects nothing else.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_85_home_ranks_saved_sets_worst_first() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    seed_workloads(&two.a, &["home-crash"], &[]);
+    seed_workloads(&two.b, &[], &["ok-b"]);
+    let kubeconfig = two.kubeconfig();
+    write_kubeconfigs(
+        &kubeconfig,
+        &[(&two.a, A, None), (&two.b, B, None), (&c, C, None)],
+    )?;
+    let (a, b) = (two.a.url().to_string(), two.b.url().to_string());
+    let settings = [
+        saved_set_toml("quiet", &[(B, b.clone()), (C, c.url().to_string())]),
+        saved_set_toml("broken", &[(A, a.clone()), (B, b.clone())]),
+        format!("[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{a}\"\n"),
+        format!("[[watched_clusters]]\ncontext = \"{B}\"\nserver = \"{b}\"\n"),
+    ]
+    .concat();
+    let app = App::launch(
+        AppOptions::new(&kubeconfig)
+            .settings(&settings)
+            .kept_watching(A)
+            .kept_watching(B),
+    )?;
+    let state = until(
+        "the set with the crashing member comes first",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let sets = &state["main"]["sets"];
+            sets[0]["name"] == "broken"
+                && text(&sets[0]["line"]).contains("critical")
+                && sets[1]["name"] == "quiet"
+        },
+    )?;
+    assert!(
+        text(&state["main"]["sets"][1]["line"]).contains("not fully checked"),
+        "{}",
+        state["main"]["sets"]
+    );
+    assert_eq!(state["active_cluster"], Value::Null);
+    assert!(c.arrivals().is_empty(), "{:?}", c.arrivals());
+    app.screenshot("up85-home-sets")?;
+
+    app.click("home-open-set-broken")?;
+    app.wait_for("/sets/open/label", Equals("broken".into()))?;
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b, &c])?;
+    Ok(())
+}
