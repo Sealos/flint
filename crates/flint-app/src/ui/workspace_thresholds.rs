@@ -197,9 +197,19 @@ impl Workspace {
             self.settings_page.thresholds.picking.then(|| {
                 settings_thresholds::add_candidates(&self.settings_clusters(cx), &rows).len()
             });
+        let views = self.model.read(cx).keep_watching_views();
+        let sign_in = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                keep_watching::consent_view(&self.settings_page, row, &views).is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
         OverridesLayout {
             rows: rows.len(),
             candidates,
+            sign_in,
         }
     }
 
@@ -789,6 +799,15 @@ impl Workspace {
                     self.edit_cluster_keep_watching(&row.context, !on, cx);
                 }
             }
+            ThresholdStop::SignIn(index) => {
+                // Consent comes from the switch alone: with focus on it, the key goes on to
+                // it. Without, this key only puts focus there.
+                if self.sign_in_switch_focused(index, window, cx) {
+                    cx.propagate();
+                } else {
+                    self.focus_settings_stop(window, cx);
+                }
+            }
             ThresholdStop::Reset(index) => {
                 if let Some(row) = row(index) {
                     self.reset_cluster_overrides(&row.context, window, cx);
@@ -833,6 +852,30 @@ impl Workspace {
             .scroll_to_item(settings_thresholds::scroll_index(stop, rows.len()));
     }
 
+    /// Whether the keyboard cursor put focus on row `index`'s background sign-in switch.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_sign_in_focused(
+        &self,
+        index: usize,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.sign_in_switch_focused(index, window, cx)
+    }
+
+    /// The focus around row `index`'s background sign-in switch.
+    pub(super) fn sign_in_switch_focus(&self, index: usize, cx: &App) -> Option<FocusHandle> {
+        let rows = self.override_rows(cx);
+        let context = &rows.get(index)?.context;
+        self.settings_page.sign_in_focus.get(context).cloned()
+    }
+
+    /// Whether row `index`'s background sign-in switch has focus.
+    fn sign_in_switch_focused(&self, index: usize, window: &Window, cx: &App) -> bool {
+        self.sign_in_switch_focus(index, cx)
+            .is_some_and(|around| !around.is_focused(window) && around.contains_focused(window, cx))
+    }
+
     /// Keeps the keyboard cursor and the open field on their cluster when rows above come or
     /// go (a Save, a reload of the file or kubeconfig), and drops the cursor when its row is
     /// gone. Retires a value rejected for an override no row is bound to any more, Settings open
@@ -855,6 +898,12 @@ impl Workspace {
             });
         if !self.settings_page.open {
             return;
+        }
+        for row in &rows {
+            self.settings_page
+                .sign_in_focus
+                .entry(row.context.clone())
+                .or_insert_with(|| cx.focus_handle());
         }
         let index_of = |context: &str| rows.iter().position(|row| row.context == context);
         if let Some(Stop::Threshold(stop)) = self.settings_page.cursor

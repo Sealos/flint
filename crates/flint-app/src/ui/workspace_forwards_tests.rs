@@ -23,6 +23,7 @@ use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
 };
 use crate::ui::view_state::DialogState;
+use crate::ui::view_state::Focus;
 use crate::ui::workspace::forwards::Confirmed;
 
 async fn show_web(cx: &mut TestAppContext, t: &TestWorkspace) {
@@ -1569,6 +1570,45 @@ async fn forward_and_sign_in_toggle(
         "the sign-in toggle shows"
     );
     (view, fake)
+}
+
+// covers UP-33 (#1075): Tab reaches the overview's background sign-in switch, and Space works
+// it as a click does: turning it off asks first here, and Enter cancels.
+#[gpui_kit::test]
+async fn tab_reaches_the_sign_in_switch_and_space_works_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    alpha_signed_in(cx, &t, None);
+    let (_view, fake) = forward_and_sign_in_toggle(cx, &t).await;
+    let focus = |cx: &mut TestAppContext| {
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap()
+        .focus
+    };
+    t.focus_workspace(cx);
+    for _ in 0..4 {
+        t.press(cx, "tab");
+        if focus(cx) == Focus::SignInSwitch {
+            break;
+        }
+    }
+    assert_eq!(focus(cx), Focus::SignInSwitch);
+    t.press(cx, "tab");
+    assert_eq!(focus(cx), Focus::Overview, "the overview comes after it");
+    t.press(cx, "shift-tab");
+    assert_eq!(focus(cx), Focus::SignInSwitch);
+
+    t.press(cx, "space");
+    let asked = shown_dialog(cx, &t).await;
+    assert_eq!(asked.title, "Turn off background sign-in?");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    closed(cx, &t).await;
+    assert!(!fake.is_stopped());
 }
 
 // covers #1099: turning a cluster's background sign-in off ends the forwards kept with it. The

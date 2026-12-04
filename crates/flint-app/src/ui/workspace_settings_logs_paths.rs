@@ -21,6 +21,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
+use super::super::focus::cycle_focus_within;
 use super::super::registry::{Bind, Guards};
 use super::super::settings_draft::Change;
 use super::super::settings_logs_paths::{
@@ -29,6 +30,7 @@ use super::super::settings_logs_paths::{
     RemoveKubeconfigPath, TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT,
     UNPROTECT_TITLE, content_row, with_kubeconfig,
 };
+use super::super::settings_thresholds::ThresholdStop;
 use super::super::settings_view::{self, Section, Stop, Then};
 use super::Workspace;
 
@@ -501,6 +503,14 @@ impl Workspace {
 
     /// Focus follows the keyboard cursor into a text field, and back out to the view from one.
     pub(super) fn focus_settings_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Stop::Threshold(ThresholdStop::SignIn(index))) = self.settings_page.cursor
+            && let Some(around) = self.sign_in_switch_focus(index, cx)
+        {
+            // The switch itself takes focus, so Space and Enter work it.
+            window.focus(&around, cx);
+            cycle_focus_within(&around, true, window, cx);
+            return;
+        }
         let page = &self.settings_page;
         let input = match page.cursor {
             Some(Stop::Text(field)) => page.logs_paths.input(field).cloned(),
@@ -512,6 +522,10 @@ impl Workspace {
             None => {
                 if page.logs_paths.focused(window, cx).is_some()
                     || page.network.focused(window, cx).is_some()
+                    || page
+                        .sign_in_focus
+                        .values()
+                        .any(|around| around.contains_focused(window, cx))
                 {
                     window.focus(&self.settings_page.focus, cx);
                 }

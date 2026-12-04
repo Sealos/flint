@@ -467,6 +467,9 @@ pub enum ThresholdStop {
     Alerts(usize),
     Watch(usize),
     Keep(usize),
+    /// The background sign-in switch under a row, drawn once Keep watching is turned on for a
+    /// cluster whose sign-in runs a command.
+    SignIn(usize),
     Reset(usize),
     Add,
     Pick(usize),
@@ -480,6 +483,7 @@ impl ThresholdStop {
             | Self::Alerts(row)
             | Self::Watch(row)
             | Self::Keep(row)
+            | Self::SignIn(row)
             | Self::Reset(row) => Some(row),
             Self::Global(_) | Self::Add | Self::Pick(_) => None,
         }
@@ -492,6 +496,7 @@ impl ThresholdStop {
             Self::Alerts(_) => Self::Alerts(row),
             Self::Watch(_) => Self::Watch(row),
             Self::Keep(_) => Self::Keep(row),
+            Self::SignIn(_) => Self::SignIn(row),
             Self::Reset(_) => Self::Reset(row),
             other => other,
         }
@@ -505,6 +510,7 @@ impl ThresholdStop {
             Self::Alerts(row) => format!("settings-override-{row}-alerts").into(),
             Self::Watch(row) => format!("settings-override-{row}-watch").into(),
             Self::Keep(row) => format!("settings-override-{row}-keep-watching").into(),
+            Self::SignIn(row) => format!("settings-override-{row}-sign-in").into(),
             Self::Reset(row) => format!("settings-override-{row}-reset").into(),
             Self::Add => "settings-override-add".into(),
             Self::Pick(index) => format!("settings-override-pick-{index}").into(),
@@ -518,14 +524,16 @@ pub fn global_stops() -> Vec<ThresholdStop> {
 }
 
 /// What Cluster overrides draws: its rows, and the clusters offered while Add override is open.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverridesLayout {
     pub rows: usize,
     pub candidates: Option<usize>,
+    /// The rows with a background sign-in switch under them.
+    pub sign_in: Vec<usize>,
 }
 
 /// The Cluster overrides section's controls, in Tab order.
-pub fn override_stops(layout: OverridesLayout) -> Vec<ThresholdStop> {
+pub fn override_stops(layout: &OverridesLayout) -> Vec<ThresholdStop> {
     let mut stops = Vec::new();
     for row in 0..layout.rows {
         stops.extend(ThresholdMetric::ALL.map(|m| ThresholdStop::Cell(row, m)));
@@ -533,8 +541,11 @@ pub fn override_stops(layout: OverridesLayout) -> Vec<ThresholdStop> {
             ThresholdStop::Alerts(row),
             ThresholdStop::Watch(row),
             ThresholdStop::Keep(row),
-            ThresholdStop::Reset(row),
         ]);
+        if layout.sign_in.contains(&row) {
+            stops.push(ThresholdStop::SignIn(row));
+        }
+        stops.push(ThresholdStop::Reset(row));
     }
     stops.push(ThresholdStop::Add);
     stops.extend((0..layout.candidates.unwrap_or(0)).map(ThresholdStop::Pick));
@@ -649,6 +660,7 @@ pub fn scroll_index(stop: ThresholdStop, rows: usize) -> usize {
         | ThresholdStop::Alerts(row)
         | ThresholdStop::Watch(row)
         | ThresholdStop::Keep(row)
+        | ThresholdStop::SignIn(row)
         | ThresholdStop::Reset(row) => 1 + row,
         ThresholdStop::Add => 1 + rows,
         ThresholdStop::Pick(_) => 2 + rows,
@@ -1282,9 +1294,10 @@ mod unit_tests {
 
     #[test]
     fn tab_visits_every_cell_of_each_row() {
-        let stops = override_stops(OverridesLayout {
+        let stops = override_stops(&OverridesLayout {
             rows: 2,
             candidates: Some(3),
+            sign_in: Vec::new(),
         });
         // A cell per metric, then Alerts, Watch, Keep and Reset.
         const PER_ROW: usize = ThresholdMetric::ALL.len() + 4;

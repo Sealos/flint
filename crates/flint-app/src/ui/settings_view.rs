@@ -18,6 +18,7 @@
 
 // module-tests: settings_view_tests.rs
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use flint_core::{Appearance, Keymap, Settings, WatchMode};
@@ -282,7 +283,7 @@ pub fn stops(
                 .map(Stop::Threshold),
         ),
         Section::ClusterOverrides => stops.extend(
-            settings_thresholds::override_stops(overrides)
+            settings_thresholds::override_stops(&overrides)
                 .into_iter()
                 .map(Stop::Threshold),
         ),
@@ -321,6 +322,9 @@ pub struct SettingsPage {
     pub save_note: Option<String>,
     /// The control the keyboard cursor stands on, once Tab moved it.
     pub cursor: Option<Stop>,
+    /// Around each Cluster overrides row's background sign-in switch, by context: the cursor
+    /// puts focus on the switch itself.
+    pub sign_in_focus: HashMap<String, FocusHandle>,
     /// Thresholds and Cluster overrides: rows added, the cluster list, the field being typed.
     pub thresholds: ThresholdsPage,
     /// The Logs and Paths sections' text inputs and the kubeconfig list's note.
@@ -341,6 +345,7 @@ impl SettingsPage {
             saving: None,
             save_note: None,
             cursor: None,
+            sign_in_focus: HashMap::new(),
             thresholds: ThresholdsPage::default(),
             logs_paths: LogsPathsFields::default(),
             network: NetworkFields::default(),

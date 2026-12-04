@@ -920,9 +920,14 @@ impl Render for ExternalSecretsSetView {
         let model = self.model_at(Timestamp::now(), cx);
         let theme = cx.theme();
         let reading_none = model.counted() == 0;
+        let ring = theme.ring;
         v_flex()
             .id("external-secrets-set")
             .track_focus(&self.focus)
+            // The pane's focus ring, for Tab.
+            .border_1()
+            .border_color(super::theme::cursor_ring(theme, false))
+            .focus(move |style| style.border_color(ring))
             .size_full()
             .min_w_0()
             .p_4()

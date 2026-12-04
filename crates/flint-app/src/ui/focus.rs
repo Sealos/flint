@@ -1,9 +1,14 @@
 //! Focus housekeeping for views that close others.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{App, FocusHandle, InteractiveElement, Window};
+use gpui_kit::{
+    App, Div, FocusHandle, InteractiveElement, IntoElement, ParentElement as _, ScrollAnchor,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Window, div,
+};
 
 use super::dashboard::{FocusNextLink, FocusPreviousLink};
 
@@ -35,6 +40,65 @@ pub fn link_focus_then<E: InteractiveElement>(
             cycle_focus_within(&previous, false, window, cx);
             after(window, cx);
         })
+}
+
+/// A focus handle for each block (a card, a row) of a long screen made of buttons, kept across
+/// frames, so the block Up or Down moved into can be scrolled into view.
+#[derive(Default)]
+pub struct RevealBlocks(RefCell<HashMap<SharedString, FocusHandle>>);
+
+/// The blocks drawn in one frame of a screen that scrolls with `scroll`.
+pub struct Reveals<'a> {
+    blocks: &'a RevealBlocks,
+    scroll: &'a ScrollHandle,
+    drawn: Vec<(FocusHandle, ScrollAnchor)>,
+}
+
+impl<'a> Reveals<'a> {
+    pub fn new(blocks: &'a RevealBlocks, scroll: &'a ScrollHandle) -> Self {
+        Self {
+            blocks,
+            scroll,
+            drawn: Vec::new(),
+        }
+    }
+
+    /// `child` as the block `key`, which names it among the screen's blocks.
+    pub fn block(
+        &mut self,
+        key: impl Into<SharedString>,
+        child: impl IntoElement,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let key: SharedString = key.into();
+        let handle = self
+            .blocks
+            .0
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        let anchor = ScrollAnchor::for_handle(self.scroll.clone());
+        self.drawn.push((handle.clone(), anchor.clone()));
+        div()
+            .id(SharedString::from(format!("block-{key}")))
+            .track_focus(&handle)
+            .anchor_scroll(Some(anchor))
+            .child(child)
+    }
+
+    /// What to run after Up or Down: `then`, and the block that took focus scrolls into view.
+    pub fn after_move(self, then: AfterMove) -> AfterMove {
+        let drawn = self.drawn;
+        Rc::new(move |window, cx| {
+            then(window, cx);
+            for (handle, anchor) in &drawn {
+                if handle.contains_focused(window, cx) {
+                    anchor.scroll_to(window, cx);
+                }
+            }
+        })
+    }
 }
 
 /// Moves focus to the next (or previous) tab stop inside `scope`, wrapping around: the window's
