@@ -1022,91 +1022,67 @@ mod tests {
         assert_eq!(pressed["ok"], true, "{pressed}");
     }
 
-    /// Selects kind-alpha over the channel, opens Pods there and lists `api` and `web` (by hand:
-    /// the test cluster never answers). Answers the state once `web` is listed.
-    async fn show_pods(cx: &mut TestAppContext, t: &TestWorkspace, target: &Target) -> Value {
-        let ok = |response: &Value| response["ok"] == true;
-        let selected = ask(
-            cx,
-            target,
-            json!({"cmd": "select_cluster", "args": {"cluster": "kind-alpha"}}),
-        )
-        .await;
-        assert!(ok(&selected), "{selected}");
-        // The core reports the activation asynchronously; the guards follow the workspace.
-        let workspace = t.workspace.clone();
-        cx.wait_for(t.window, WAIT, move |_, cx| {
-            workspace.read(cx).view_state_cluster() == Some("kind-alpha")
-        })
-        .await;
-        serve_pods(cx, t);
-        let opened = ask(
-            cx,
-            target,
-            json!({"cmd": "open_view", "args": {"kind": "pods"}}),
-        )
-        .await;
-        assert!(ok(&opened), "{opened}");
-        let list = t
-            .workspace
-            .read_with(cx, |ws, _| ws.list().cloned())
-            .unwrap();
-        list.update(cx, |list, cx| {
-            list.stop_watching();
-            list.set_snapshot(pods(&[("demo", "api", 0), ("demo", "web", 1)]), cx);
-        });
-        let shown = ask(
-            cx,
-            target,
-            json!({"cmd": "wait_for", "args": {"pointer": "/list/rows", "any": {"name": "web", "cells_by_column": {"Restarts": "1"}}}}),
-        )
-        .await;
-        assert!(ok(&shown), "{shown}");
-        shown
+    /// An element 1000 points wide (as a row of a list that scrolls sideways can be) in a
+    /// viewport 200 wide: its center lies outside what is drawn.
+    struct Clipped {
+        pressed: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui_kit::Render for Clipped {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::*;
+            let pressed = self.pressed.clone();
+            div().size_full().child(
+                div()
+                    .id("viewport")
+                    .w(px(200.))
+                    .h(px(40.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("wide")
+                            .w(px(1000.))
+                            .h(px(40.))
+                            .flex_none()
+                            // not-an-action: counts the presses that reach it.
+                            .on_mouse_down(gpui_kit::MouseButton::Right, move |_, _, _| {
+                                pressed.set(pressed.get() + 1)
+                            })
+                            .test_support(),
+                    )
+                    .test_support(),
+            )
+        }
     }
 
     // A list scrolls sideways, so a row is as wide as all its columns and its center can lie
-    // past the pane's edge: a click lands on the part of the row in view, as a hand's would.
+    // past the pane's edge: a press lands on the part of the row in view, as a hand's would.
     #[gpui_kit::test]
-    async fn clicks_land_on_the_part_of_a_wide_row_in_view(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let t = open_workspace(cx, dir.path()).await;
-        let target = target(&t, dir.path());
-        show_pods(cx, &t, &target).await;
+    fn a_press_lands_on_the_part_of_a_wide_element_in_view(cx: &mut TestAppContext) {
         use gpui_kit::AppContext as _;
-        let size = cx
-            .update_window(t.window, |_, window, _| window.viewport_size())
-            .unwrap();
-        gpui_kit::VisualTestContext::from_window(t.window, cx)
-            .simulate_resize(gpui_kit::size(gpui_kit::px(560.), size.height));
-        async fn span(cx: &mut TestAppContext, target: &Target, id: &str) -> (f64, f64) {
-            let answer = ask(cx, target, json!({"cmd": "bounds", "args": {"id": id}})).await;
-            let b = &answer["result"];
-            let x = b["x"].as_f64().unwrap_or_else(|| panic!("{answer}"));
-            (x, x + b["width"].as_f64().unwrap_or_default())
-        }
-        let (row_left, row_right) = span(cx, &target, "row-uid-web").await;
-        let (_, pane_right) = span(cx, &target, "list-hscroll").await;
-        assert!(
-            (row_left + row_right) / 2. > pane_right,
-            "the row's center ({row_left}..{row_right}) is in view (pane ends at {pane_right})"
-        );
-
-        let clicked = ask(
-            cx,
-            &target,
-            json!({"cmd": "right_click", "args": {"id": "row-uid-web"}}),
-        )
-        .await;
-        assert_eq!(clicked["ok"], true, "{clicked}");
-        let menu = ask(
-            cx,
-            &target,
-            json!({"cmd": "wait_for", "args": {"pointer": "/menu/owner", "equals": "row-menu-uid-web"}}),
-        )
-        .await;
-        assert_eq!(menu["ok"], true, "{menu}");
-        assert_eq!(menu["result"]["detail"]["name"], "web");
+        use gpui_kit::test::TestWindowExt as _;
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window({
+            let pressed = pressed.clone();
+            move |_, _| Clipped { pressed }
+        });
+        let element = gpui_kit::ElementId::Name("wide".into());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // At its center the press misses: nothing of it is drawn there.
+            window.right_click(element.clone(), cx);
+        })
+        .unwrap();
+        assert_eq!(pressed.get(), 0, "the center is out of view");
+        cx.update_window(window.into(), |_, window, cx| {
+            super::press_in_view(window, &element, gpui_kit::MouseButton::Right, cx);
+        })
+        .unwrap();
+        assert_eq!(pressed.get(), 1, "pressed where it is in view");
     }
 
     #[test]
@@ -1132,7 +1108,43 @@ mod tests {
         let target = target(&t, dir.path());
         let ok = |response: &Value| response["ok"] == true;
 
-        let shown = show_pods(cx, &t, &target).await;
+        let selected = ask(
+            cx,
+            &target,
+            json!({"cmd": "select_cluster", "args": {"cluster": "kind-alpha"}}),
+        )
+        .await;
+        assert!(ok(&selected), "{selected}");
+        // The core reports the activation asynchronously; the guards follow the workspace.
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).view_state_cluster() == Some("kind-alpha")
+        })
+        .await;
+        serve_pods(cx, &t);
+        let opened = ask(
+            cx,
+            &target,
+            json!({"cmd": "open_view", "args": {"kind": "pods"}}),
+        )
+        .await;
+        assert!(ok(&opened), "{opened}");
+        // Rows by hand: the test cluster never answers.
+        let list = t
+            .workspace
+            .read_with(cx, |ws, _| ws.list().cloned())
+            .unwrap();
+        list.update(cx, |list, cx| {
+            list.stop_watching();
+            list.set_snapshot(pods(&[("demo", "api", 0), ("demo", "web", 1)]), cx);
+        });
+        let shown = ask(
+            cx,
+            &target,
+            json!({"cmd": "wait_for", "args": {"pointer": "/list/rows", "any": {"name": "web", "cells_by_column": {"Restarts": "1"}}}}),
+        )
+        .await;
+        assert!(ok(&shown), "{shown}");
         assert_eq!(shown["result"]["list"]["rows"][1]["id"], "row-uid-web");
 
         // A right-click on the row opens its menu, which the state lists; ids not drawn once
