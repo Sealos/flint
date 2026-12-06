@@ -1984,6 +1984,14 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
+    // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
+    // no binding there lets the key through. Consent still comes from the switch's handler alone.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::settings_view::SIGN_IN_SWITCH_KEYS),
+    ));
     // The optional terminal-style keys come last, so they are the latest bindings of their actions.
     super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);

@@ -558,7 +558,6 @@ impl Workspace {
 
     /// Enter or Space: does what clicking the control under the cursor does.
     fn activate_settings_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        eprintln!("DEBUG activate cursor={:?}", self.settings_page.cursor.map(|s| s.id()));
         self.follow_threshold_rows(cx);
         let Some(stop) = self.settings_page.cursor else {
             return;
