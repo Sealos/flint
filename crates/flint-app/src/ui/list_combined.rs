@@ -1869,7 +1869,9 @@ impl Render for CombinedResourceList {
                                         .flex_1()
                                         .text_sm(),
                                 ),
-                        ),
+                        )
+                        // Observed: automation presses a row wider than the pane in view.
+                        .test_support(),
                 )
                 .child(super::list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),

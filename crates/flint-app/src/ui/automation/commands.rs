@@ -169,8 +169,8 @@ async fn type_text(target: &Target, cx: &mut AsyncApp, text: &str) -> Result<Val
     Ok(json!({"keystrokes": strokes.len(), "handled": handled}))
 }
 
-/// Left-clicks the element `id` drawn in the window, as the mouse does, whatever holds focus.
-/// Refused as [`right_click`] is.
+/// Left-clicks the element `id` drawn in the window, as the mouse does, whatever holds focus,
+/// where it is in view ([`in_view_offset`]). Refused as [`right_click`] is.
 async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
     settle(target, cx).await;
     let element = ElementId::Name(SharedString::from(id.to_owned()));
@@ -184,7 +184,7 @@ async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Er
 }
 
 /// Right-clicks the element `id` drawn in the window, as the mouse does (pointer move, button
-/// down and up at its center, see [`in_view_offset`]), then draws twice: a context menu is built a frame after the
+/// down and up where it is in view, see [`in_view_offset`]), then draws twice: a context menu is built a frame after the
 /// click. Refused when no element, or more than one, is drawn with that id, or it is out of view.
 async fn right_click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
     settle(target, cx).await;
@@ -200,8 +200,10 @@ async fn right_click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Val
 }
 
 /// Clicks `element` with `button` as the mouse does, at [`in_view_offset`], keeping the
-/// modifiers held now.
+/// modifiers held now. The offset is taken from a fresh frame, the one the click is checked
+/// against.
 fn press_in_view(window: &mut Window, element: &ElementId, button: MouseButton, cx: &mut App) {
+    window.render_frame(cx);
     let mut options = ClickOptions::new()
         .with_button(button)
         .with_modifiers(window.modifiers());
@@ -214,8 +216,8 @@ fn press_in_view(window: &mut Window, element: &ElementId, button: MouseButton, 
 /// Where to press the one drawn `element`, from its top-left corner, when its center is out of
 /// view: the center of the part the window and its observed (`test_support`) ancestors leave
 /// visible. A row of a list that scrolls sideways is as wide as all its columns, so its center
-/// can lie past the list's viewport (observed for this), over the next pane. `None` keeps the center: it is in view, or no part of
-/// the element is known to be.
+/// can lie past the list's viewport (observed for this), over the next pane. `None` keeps the
+/// center: it is in view, or no part of the element is known to be.
 fn in_view_offset(window: &Window, element: &ElementId) -> Option<Point<Pixels>> {
     let found = window.find_all(element.clone());
     let target = found.first()?;
