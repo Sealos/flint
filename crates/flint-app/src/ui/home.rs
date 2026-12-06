@@ -9,7 +9,6 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
-use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
@@ -29,6 +28,7 @@ use super::dashboard::cluster_card::{
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::home_sets::{self, HomeSet};
 use super::keep_watching;
 use super::registry::{self, CancelSignIn, SelectCluster, ToggleHomeOrder, ToggleKeepWatching};
 
@@ -324,38 +324,14 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
         .collect()
 }
 
-/// How bad a card's cluster looks, for ordering worst first: the worst problem's severity (a
-/// critical one, a warning), then clusters whose problems can't be told (not read in full, or
-/// not read at all), then clusters read in full with none.
-fn worry(card: Option<&HomeCard>) -> u8 {
-    let Some(card) = card else { return 1 };
-    let worst = card
-        .card
-        .problems
-        .as_deref()
-        .into_iter()
-        .flatten()
-        .map(|problem| problem.severity())
-        .max();
-    match worst {
-        Some(ProblemSeverity::Critical) => 3,
-        Some(ProblemSeverity::Warning) => 2,
-        None if card.card.state == CardState::Live => 0,
-        None => 1,
-    }
-}
-
-/// Sorts the cards worst first: by their worst problem's severity, then how many problems they
-/// have. Clusters that rank alike keep their order.
+/// Sorts the cards worst first: by [`ClusterCard::worry`], then how many problems they have. A
+/// card not read yet ranks as unknown. Clusters that rank alike keep their order.
 pub(super) fn order_worst_first(watched: &mut [WatchedCard<'_>]) {
     watched.sort_by_key(|watched| {
-        let count = watched
-            .card
-            .and_then(|card| card.card.problems.as_deref())
-            .map_or(0, <[_]>::len);
+        let card = watched.card.map(|home| &home.card);
         (
-            std::cmp::Reverse(worry(watched.card)),
-            std::cmp::Reverse(count),
+            std::cmp::Reverse(card.map_or(cluster_card::WORRY_UNKNOWN, ClusterCard::worry)),
+            std::cmp::Reverse(card.map_or(0, ClusterCard::problem_count)),
         )
     });
 }
@@ -473,6 +449,8 @@ pub(super) struct WatchedCard<'a> {
 pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
+    /// The saved cluster sets, worst first.
+    pub sets: Vec<HomeSet>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
     /// The workloads with a problem on several clusters, and the fleet actions on each.
@@ -942,6 +920,14 @@ pub(super) fn render(
                     .test_support(),
             )
         });
+    if !view.sets.is_empty() {
+        content = content.child(
+            v_flex()
+                .gap_2()
+                .child(section_title("CLUSTER SETS", theme))
+                .child(reveals.block("home-sets", home_sets::render(&view.sets, theme), cx)),
+        );
+    }
     if view.watched.is_empty() {
         content = content.child(
             div()

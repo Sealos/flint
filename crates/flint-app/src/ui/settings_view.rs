@@ -202,7 +202,7 @@ impl Section {
                 field,
                 Field::LogBufferLines | Field::LogBufferMib | Field::LogTotalMib
             ),
-            Section::Paths => matches!(field, Field::KubeconfigPaths | Field::Path | Field::Helm),
+            Section::Paths => matches!(field, Field::KubeconfigPaths | Field::Path),
             Section::Safety => *field == Field::ProtectLocalClusters,
             // The proxy is applied on its own, never through the draft.
             Section::Network => false,
@@ -397,7 +397,6 @@ impl SettingsPage {
                 .map(|p| p.display().to_string())
                 .collect(),
             path: shown.path.clone(),
-            helm: shown.helm.as_ref().map(|p| p.display().to_string()),
             protect_local_clusters: shown.protect_local_clusters,
             field_errors: TextField::ALL
                 .into_iter()

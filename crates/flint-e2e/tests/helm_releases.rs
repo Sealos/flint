@@ -1,81 +1,602 @@
-//! Helm releases through a fake `helm` on a real core and a fake API server: every run is held to
-//! the connection admitted, and `helm` never gets a plugin to run: Flint runs it, only under the
-//! cluster's background sign-in consent, and hands `helm` the token.
+//! Helm releases read from Helm's own records on a real core and a fake API server, with no
+//! `helm` program: every read goes through the cluster's read client and is held to the
+//! connection admitted, lists ask for metadata only, records are fetched by name, a cluster that
+//! can't list Secrets across the cluster gets a limited view, and what is shown is masked.
 
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::handle::Command;
-use flint_core::helm::{HelmError, HelmOutput, HelmQuery};
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer};
+use flint_core::helm::{Driver, HelmError, HelmOutput, HelmQuery, MASK, ReleaseRef};
+use flint_e2e::fake_api::{
+    CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, helm_release_config_map, helm_release_secret,
+};
+use serde_json::{Value, json};
 
 #[allow(dead_code)]
 mod core_support;
 
-use core_support::{Core, WAIT};
+use core_support::Core;
 
-const LIST: &str = "[{\"name\":\"web\",\"namespace\":\"apps\",\"revision\":\"2\",\
-                    \"status\":\"deployed\",\"chart\":\"web-1.0.0\",\"app_version\":\"1\",\
-                    \"updated\":\"2026-11-23\"}]";
+const PASSWORD: &str = "q9-hunter-value";
 
-/// A fake `helm` printing [`LIST`], which counts its runs and keeps the kubeconfig it was given.
-fn fake_helm(dir: &Path) -> PathBuf {
-    let path = dir.join("fake-helm");
-    let script = format!(
-        "#!/bin/sh\nprintf x >> '{d}/runs'\n/bin/cat \"$KUBECONFIG\" > '{d}/seen'\nprintf '%s' \
-         '{LIST}'\n",
-        d = dir.display()
+fn secrets() -> Gvr {
+    Gvr::core("secrets")
+}
+
+fn config_maps() -> Gvr {
+    Gvr::core("configmaps")
+}
+
+/// A record of `release` at `version`, whose values hold [`PASSWORD`] and whose manifest copies
+/// it into a ConfigMap.
+fn record(release: &str, namespace: &str, version: u64, status: &str, description: &str) -> Value {
+    json!({
+        "name": release,
+        "namespace": namespace,
+        "version": version,
+        "info": {
+            "status": status,
+            "description": description,
+            "first_deployed": "2026-11-20T10:00:00Z",
+            "last_deployed": format!("2026-11-2{version}T10:00:00Z"),
+            "notes": format!("The admin password is {PASSWORD}"),
+        },
+        "chart": {
+            "metadata": {"name": release, "version": format!("1.{version}.0"), "appVersion": "2"},
+            "templates": [{"name": "templates/cm.yaml", "data": "a2luZDogQ29uZmlnTWFw"}],
+        },
+        "config": {"auth": {"password": PASSWORD}, "replicas": version},
+        "manifest": format!(
+            "---\n# Source: {release}/templates/cm.yaml\napiVersion: v1\nkind: ConfigMap\n\
+             metadata:\n  name: {release}\ndata:\n  login: {PASSWORD}\n  replicas: \"{version}\"\n"
+        ),
+    })
+}
+
+/// `web` in `apps` at revision 2 over a replaced revision 1, `db` in `data` failed, `old` in
+/// `apps` uninstalled with its history kept, and a Secret that is not Helm's.
+fn seed(server: &FakeApiServer) {
+    let releases = [
+        ("apps", "web", 1, "superseded", "Install complete"),
+        ("apps", "web", 2, "deployed", "Upgrade complete"),
+        (
+            "data",
+            "db",
+            1,
+            "failed",
+            "timed out waiting for the condition",
+        ),
+        ("apps", "old", 1, "uninstalled", "Uninstallation complete"),
+    ];
+    for (namespace, release, version, status, description) in releases {
+        server.set_object(
+            &secrets(),
+            helm_release_secret(
+                namespace,
+                release,
+                version,
+                status,
+                &record(release, namespace, version, status, description),
+            ),
+        );
+    }
+    server.set_object(
+        &secrets(),
+        json!({
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+            "metadata": {"name": "db-password", "namespace": "data", "uid": "db-password",
+                         "resourceVersion": "1", "labels": {"owner": "me", "name": "db"}},
+            "data": {"password": "cTktb3RoZXI="},
+        }),
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
-fn runs(dir: &Path) -> usize {
-    std::fs::read(dir.join("runs")).map_or(0, |bytes| bytes.len())
+async fn started(server: &FakeApiServer) -> Core {
+    Core::start_with(server, Some("demo"), Settings::default()).await
 }
 
-async fn started(server: &FakeApiServer) -> (Core, tempfile::TempDir, PathBuf) {
-    let scripts = tempfile::tempdir().unwrap();
-    let helm = fake_helm(scripts.path());
-    let settings = Settings {
-        helm: Some(helm),
-        ..Settings::default()
-    };
-    let core = Core::start_with(server, Some("demo"), settings).await;
-    let file = core.dir.path().join("kubeconfig");
-    (core, scripts, file)
-}
-
-#[tokio::test]
-async fn a_run_uses_only_the_admitted_context() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, _) = started(&server).await;
+async fn read(core: &Core, query: HelmQuery) -> Result<HelmOutput, HelmError> {
     let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    let output = core
-        .handle
-        .helm_read(CONTEXT, &pin, HelmQuery::List)
-        .await
-        .unwrap();
-    let HelmOutput::Releases { releases, .. } = output else {
+    core.handle.helm_read(CONTEXT, &pin, query).await
+}
+
+fn web() -> ReleaseRef {
+    ReleaseRef::new("web", "apps").unwrap()
+}
+
+/// The requests the server saw about Secrets since `from`.
+fn secret_requests(server: &FakeApiServer, from: usize) -> Vec<flint_e2e::fake_api::RequestRecord> {
+    server.requests()[from..]
+        .iter()
+        .filter(|r| r.is_about(&secrets()))
+        .cloned()
+        .collect()
+}
+
+// covers UP-71, UP-72: the list comes from Helm's records with no `helm` installed: each
+// release's newest revision, one uninstalled left out, and a record that can't be read (the
+// fixtures' recorded `podinfo`, whose data is redacted) still listed by its labels. Lists ask for
+// metadata only, and only Helm's records are fetched, by name.
+#[tokio::test]
+async fn releases_are_listed_from_their_records() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let from = server.requests().len();
+
+    let HelmOutput::Releases {
+        releases,
+        truncated,
+        limited,
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
         panic!("a list");
     };
-    assert_eq!(releases[0].name, "web");
-    let seen: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(scripts.path().join("seen")).unwrap()).unwrap();
-    assert_eq!(seen["current-context"], CONTEXT);
-    assert_eq!(seen["contexts"].as_array().unwrap().len(), 1);
-    assert_eq!(seen["clusters"][0]["cluster"]["server"], server.url());
+    assert!(!truncated);
+    assert_eq!(limited, []);
+    let rows: Vec<_> = releases
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.namespace.as_str(),
+                r.revision,
+                r.status.as_str(),
+                r.chart.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("db", "data", 1, "failed", "db-1.1.0"),
+            ("podinfo", "demo", 2, "deployed", ""),
+            ("web", "apps", 2, "deployed", "web-1.2.0"),
+        ]
+    );
+    assert_eq!(releases[2].updated, "2026-11-22T10:00:00Z");
+
+    // Messages give counts only: a request's path names Secrets.
+    let requests = secret_requests(&server, from);
+    let lists_of_data = requests
+        .iter()
+        .filter(|r| r.verb == Verb::List && !r.accept.contains("PartialObjectMetadataList"))
+        .count();
+    assert_eq!(lists_of_data, 0, "Secret lists that asked for data");
+    let other_gets = requests
+        .iter()
+        .filter(|r| r.verb == Verb::Get && !r.path.contains("/secrets/sh.helm.release.v1."))
+        .count();
+    assert_eq!(
+        other_gets, 0,
+        "Secret reads of objects that are not records"
+    );
+    let other_verbs = requests
+        .iter()
+        .filter(|r| !matches!(r.verb, Verb::List | Verb::Get))
+        .count();
+    assert_eq!(other_verbs, 0, "Secret requests that neither list nor get");
+    assert!(
+        requests.iter().all(|r| !r.path.ends_with("/db-password")),
+        "a Secret that is not a record was read"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.ends_with("/sh.helm.release.v1.web.v1")),
+        "only the newest revision is fetched"
+    );
+}
+
+// Details, values and the manifest come from the newest record, masked against its own values;
+// history lists every revision, newest first, with no failure reason it can't scrub.
+#[tokio::test]
+async fn one_release_reads_masked_from_its_newest_record() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    let core = started(&server).await;
+
+    let HelmOutput::Details(details) = read(&core, HelmQuery::Details(web())).await.unwrap() else {
+        panic!("details");
+    };
+    assert_eq!((details.revision, details.status.as_str()), (2, "deployed"));
+    assert_eq!(
+        (details.chart.as_str(), details.chart_version.as_str()),
+        ("web", "1.2.0")
+    );
+    assert_eq!(details.description, "Deployed.");
+    assert!(!format!("{details:?}").contains(PASSWORD));
+
+    let HelmOutput::Text(values) = read(&core, HelmQuery::Values(web())).await.unwrap() else {
+        panic!("values");
+    };
+    assert!(!values.contains(PASSWORD), "{values}");
+    assert!(values.contains(MASK), "{values}");
+    assert!(values.contains("replicas: 2"), "{values}");
+
+    let HelmOutput::Text(manifest) = read(&core, HelmQuery::Manifest(web())).await.unwrap() else {
+        panic!("manifest");
+    };
+    assert!(!manifest.contains(PASSWORD), "{manifest}");
+    assert!(
+        manifest.contains("# Source: web/templates/cm.yaml"),
+        "{manifest}"
+    );
+
+    let HelmOutput::History {
+        revisions: history,
+        truncated,
+    } = read(&core, HelmQuery::History(web())).await.unwrap()
+    else {
+        panic!("history");
+    };
+    assert!(!truncated);
+    let revisions: Vec<_> = history
+        .iter()
+        .map(|r| (r.revision, r.status.as_str(), r.chart.as_str()))
+        .collect();
+    assert_eq!(
+        revisions,
+        [(2, "deployed", "web-1.2.0"), (1, "superseded", "web-1.1.0")]
+    );
+
+    let failed = ReleaseRef::new("db", "data").unwrap();
+    let HelmOutput::Details(details) = read(&core, HelmQuery::Details(failed)).await.unwrap()
+    else {
+        panic!("details");
+    };
+    assert_eq!(
+        details.description,
+        "Failed: timed out waiting for the condition"
+    );
+
+    let missing = ReleaseRef::new("nope", "apps").unwrap();
+    assert_eq!(
+        read(&core, HelmQuery::Details(missing)).await,
+        Err(HelmError::NotFound)
+    );
+}
+
+// Helm's ConfigMap driver is read too.
+#[tokio::test]
+async fn a_release_kept_in_config_maps_is_read() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.set_object(
+        &Gvr::core("configmaps"),
+        helm_release_config_map(
+            "tools",
+            "cm-app",
+            3,
+            "pending-upgrade",
+            &record("cm-app", "tools", 3, "pending-upgrade", ""),
+        ),
+    );
+    let core = started(&server).await;
+    let HelmOutput::Releases { releases, .. } = read(&core, HelmQuery::List).await.unwrap() else {
+        panic!("a list");
+    };
+    let row = releases
+        .iter()
+        .find(|r| r.name == "cm-app")
+        .expect("the ConfigMap release");
+    assert_eq!((row.revision, row.status.as_str()), (3, "pending-upgrade"));
+    let release = ReleaseRef::new("cm-app", "tools").unwrap();
+    let HelmOutput::Text(values) = read(&core, HelmQuery::Values(release)).await.unwrap() else {
+        panic!("values");
+    };
+    assert!(!values.contains(PASSWORD), "{values}");
+}
+
+// Secrets that can't be listed across the cluster are read namespace by namespace, and the list
+// says it is limited, never that there are no releases.
+#[tokio::test]
+async fn secrets_refused_across_the_cluster_give_a_limited_view() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    for namespace in ["apps", "data"] {
+        server.set_object(
+            &Gvr::core("namespaces"),
+            json!({"apiVersion": "v1", "kind": "Namespace",
+                   "metadata": {"name": namespace, "uid": namespace, "resourceVersion": "1"}}),
+        );
+    }
+    server.inject(Fault::forbidden().on(&secrets()).cluster_wide());
+    for namespace in [
+        "data",
+        "default",
+        "kube-node-lease",
+        "kube-public",
+        "kube-system",
+    ] {
+        server.inject(Fault::forbidden().on(&secrets()).in_namespace(namespace));
+    }
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert_eq!(limited.len(), 1, "ConfigMaps are listed across the cluster");
+    let limited = &limited[0];
+    assert_eq!(limited.driver, Driver::Secrets);
+    assert!(limited.read.contains(&"apps".to_owned()), "{limited:?}");
+    assert!(!limited.read.contains(&"data".to_owned()), "{limited:?}");
+    assert!(limited.unread >= 5, "{limited:?}");
+    let names: Vec<_> = releases.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"web"), "{names:?}");
+    assert!(!names.contains(&"db"), "{names:?}");
+    assert!(
+        limited.note().starts_with("Limited view"),
+        "{}",
+        limited.note()
+    );
+}
+
+// Credentials that may list neither Secrets across the cluster nor namespaces read the
+// context's own namespace.
+#[tokio::test]
+async fn without_namespaces_the_contexts_own_is_read() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.inject(Fault::forbidden().on(&secrets()).cluster_wide());
+    server.inject(Fault::forbidden().on(&Gvr::core("namespaces")));
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert_eq!(
+        limited.into_iter().map(|l| l.read).collect::<Vec<_>>(),
+        [vec!["demo".to_owned()]],
+        "the kubeconfig's namespace"
+    );
+    assert!(releases.iter().any(|r| r.name == "podinfo"), "{releases:?}");
+}
+
+// Each driver falls back to reading namespace by namespace apart from the other: ConfigMaps
+// that may be read where Secrets may not still show their releases, and ConfigMaps that may be
+// read nowhere are said as such while Secrets show.
+#[tokio::test]
+async fn each_driver_is_read_as_far_as_it_may_be() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.set_object(
+        &Gvr::core("configmaps"),
+        helm_release_config_map(
+            "tools",
+            "cm-app",
+            3,
+            "deployed",
+            &record("cm-app", "tools", 3, "deployed", ""),
+        ),
+    );
+    server.set_object(
+        &Gvr::core("namespaces"),
+        json!({"apiVersion": "v1", "kind": "Namespace",
+               "metadata": {"name": "tools", "uid": "tools", "resourceVersion": "1"}}),
+    );
+    // Secrets nowhere, ConfigMaps only namespace by namespace.
+    server.inject(Fault::forbidden().on(&secrets()));
+    server.inject(Fault::forbidden().on(&config_maps()).cluster_wide());
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    let names: Vec<_> = releases.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["cm-app"]);
+    let drivers: Vec<_> = limited
+        .iter()
+        .map(|l| (l.driver, l.read.is_empty()))
+        .collect();
+    assert_eq!(
+        drivers,
+        [(Driver::Secrets, true), (Driver::ConfigMaps, false)]
+    );
+    assert!(limited[1].read.contains(&"tools".to_owned()), "{limited:?}");
+
+    // ConfigMaps readable nowhere: Secrets' releases show, and the list says what it missed.
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(Fault::forbidden().on(&config_maps()));
+    let core = started(&server).await;
+    let HelmOutput::Releases {
+        releases, limited, ..
+    } = read(&core, HelmQuery::List).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert!(releases.iter().any(|r| r.name == "web"), "{releases:?}");
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].driver, Driver::ConfigMaps);
+    assert!(limited[0].read.is_empty());
+    assert!(
+        limited[0].note().contains("may not read ConfigMaps"),
+        "{}",
+        limited[0].note()
+    );
+}
+
+// A release not in Secrets is "not found" only when ConfigMaps were read and hold none: a
+// refused or failed ConfigMap list is said as it is.
+#[tokio::test]
+async fn a_failed_config_map_lookup_is_not_a_missing_release() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(
+        Fault::forbidden()
+            .on(&config_maps())
+            .in_namespace("apps")
+            .verb(Verb::List)
+            .times(1),
+    );
+    let core = started(&server).await;
+    let missing = || ReleaseRef::new("nope", "apps").unwrap();
+    assert_eq!(
+        read(&core, HelmQuery::Details(missing())).await,
+        Err(HelmError::ConfigMapsForbidden)
+    );
+    server.inject(
+        Fault::status(500)
+            .on(&config_maps())
+            .in_namespace("apps")
+            .verb(Verb::List)
+            .times(1),
+    );
+    assert_eq!(
+        read(&core, HelmQuery::History(missing())).await,
+        Err(HelmError::Failed(500))
+    );
+    assert_eq!(
+        read(&core, HelmQuery::Details(missing())).await,
+        Err(HelmError::NotFound)
+    );
+    // A release kept in Secrets never asks ConfigMaps.
+    server.inject(Fault::status(500).on(&config_maps()));
+    assert!(read(&core, HelmQuery::Details(web())).await.is_ok());
+}
+
+// A release found in both drivers is read from its Secrets in the list and in its panes, even
+// where a ConfigMap holds a higher revision.
+#[tokio::test]
+async fn a_release_in_both_drivers_is_read_from_its_secrets() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.set_object(
+        &Gvr::core("configmaps"),
+        helm_release_config_map(
+            "apps",
+            "web",
+            7,
+            "failed",
+            &record("web", "apps", 7, "failed", "stale"),
+        ),
+    );
+    let core = started(&server).await;
+    let HelmOutput::Releases { releases, .. } = read(&core, HelmQuery::List).await.unwrap() else {
+        panic!("a list");
+    };
+    let row = releases.iter().find(|r| r.name == "web").expect("web");
+    assert_eq!((row.revision, row.status.as_str()), (2, "deployed"));
+    let HelmOutput::Details(details) = read(&core, HelmQuery::Details(web())).await.unwrap() else {
+        panic!("details");
+    };
+    assert_eq!((details.revision, details.status.as_str()), (2, "deployed"));
+}
+
+// An error answer is said by its status alone and never read: one whose body never ends does
+// not hold the read. A 500, which the read client does not retry, so the one answer is seen.
+#[tokio::test]
+async fn an_endless_error_answer_is_not_read() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(
+        Fault::endless_error_status(500)
+            .on(&secrets())
+            .verb(Verb::Get),
+    );
+    let core = started(&server).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        read(&core, HelmQuery::Values(web())),
+    )
+    .await
+    .expect("the error ends the read");
+    assert_eq!(refused, Err(HelmError::Failed(500)));
+}
+
+// A server that answers a metadata-only list with whole objects, Secrets' data included, is
+// refused: nothing it sent is used, and no record is fetched.
+#[tokio::test]
+async fn whole_objects_for_a_metadata_list_are_refused() {
+    let server = FakeApiServer::start_with(Options {
+        whole_metadata_lists: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let from = server.requests().len();
+    assert_eq!(
+        read(&core, HelmQuery::List).await,
+        Err(HelmError::NotMetadata)
+    );
+    assert_eq!(
+        read(&core, HelmQuery::Values(web())).await,
+        Err(HelmError::NotMetadata)
+    );
+    assert!(
+        secret_requests(&server, from)
+            .iter()
+            .all(|r| r.verb == Verb::List),
+        "no record was fetched"
+    );
+}
+
+// With no Secrets readable anywhere, the list says why rather than showing none.
+#[tokio::test]
+async fn no_readable_secrets_say_so() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(Fault::forbidden().on(&secrets()));
+    let core = started(&server).await;
+    let refused = read(&core, HelmQuery::List).await;
+    assert_eq!(refused, Err(HelmError::Forbidden));
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("may not read Secrets"),
+    );
+}
+
+// A record that expands past the cap is refused without being read whole, and the list still
+// shows the release by its labels.
+#[tokio::test]
+async fn a_huge_record_is_refused() {
+    let server = FakeApiServer::start().await.unwrap();
+    let mut bomb = record("bomb", "apps", 1, "deployed", "");
+    bomb["manifest"] = Value::String("a".repeat(40 * 1024 * 1024));
+    server.set_object(
+        &secrets(),
+        helm_release_secret("apps", "bomb", 1, "deployed", &bomb),
+    );
+    let core = started(&server).await;
+    let release = ReleaseRef::new("bomb", "apps").unwrap();
+    assert_eq!(
+        read(&core, HelmQuery::Manifest(release)).await,
+        Err(HelmError::OutputTooLarge)
+    );
+    let HelmOutput::Releases { releases, .. } = read(&core, HelmQuery::List).await.unwrap() else {
+        panic!("a list");
+    };
+    let row = releases.iter().find(|r| r.name == "bomb").expect("listed");
+    assert_eq!((row.status.as_str(), row.chart.as_str()), ("deployed", ""));
+}
+
+// A server error is said in Flint's words: nothing the server sent is quoted.
+#[tokio::test]
+async fn a_server_error_is_not_quoted() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    server.inject(Fault::status(500).on(&secrets()).verb(Verb::Get));
+    let core = started(&server).await;
+    let refused = read(&core, HelmQuery::Values(web())).await;
+    assert_eq!(refused, Err(HelmError::Failed(500)));
 }
 
 #[tokio::test]
-async fn a_repointed_context_starts_no_run() {
+async fn a_repointed_context_reads_nothing() {
     let server = FakeApiServer::start().await.unwrap();
     let elsewhere = FakeApiServer::start().await.unwrap();
-    let (core, scripts, file) = started(&server).await;
+    seed(&elsewhere);
+    let core = started(&server).await;
+    let file = core.dir.path().join("kubeconfig");
     let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
 
     elsewhere.write_kubeconfig(&file, Some("demo")).unwrap();
@@ -83,347 +604,70 @@ async fn a_repointed_context_starts_no_run() {
 
     let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
     assert_eq!(refused, Err(HelmError::Changed));
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
+    assert!(
+        secret_requests(&elsewhere, 0).is_empty(),
+        "nothing was read"
+    );
 
     // Put back, the same URL is still not the definition the view was opened on.
     server.write_kubeconfig(&file, Some("demo")).unwrap();
     core.handle.reload_kubeconfig().await.unwrap();
     let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
     assert_eq!(refused, Err(HelmError::Changed));
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
+    assert!(secret_requests(&server, 0).is_empty(), "nothing was read");
 }
 
-// A query already running on the old server ends when the context moves.
+// A read already under way on the old server ends when the context moves.
 #[tokio::test]
-async fn a_repoint_ends_a_running_query() {
+async fn a_repoint_ends_a_running_read() {
     let server = FakeApiServer::start().await.unwrap();
     let elsewhere = FakeApiServer::start().await.unwrap();
-    let scripts = tempfile::tempdir().unwrap();
-    let helm = scripts.path().join("slow-helm");
-    let pid_file = scripts.path().join("pid");
-    std::fs::write(
-        &helm,
-        format!(
-            "#!/bin/sh\nprintf '%s' \"$$\" > '{}.new'\n/bin/mv '{0}.new' '{0}'\nexec /bin/sleep 25\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&helm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let settings = Settings {
-        helm: Some(helm),
-        ..Settings::default()
-    };
-    let core = Core::start_with(&server, Some("demo"), settings).await;
+    let (hold, held) = Fault::hold();
+    server.inject(hold.on(&secrets()));
+    let core = started(&server).await;
     let file = core.dir.path().join("kubeconfig");
     let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
     let read = tokio::spawn(core.handle.helm_read(CONTEXT, &pin, HelmQuery::List));
-    while !pid_file.exists() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    held.reached().await;
 
     elsewhere.write_kubeconfig(&file, Some("demo")).unwrap();
     core.handle.reload_kubeconfig().await.unwrap();
 
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), read)
-        .await
-        .expect("the run ends with the re-point")
-        .unwrap();
-    assert_eq!(ended, Err(HelmError::Changed));
-    let mut alive = true;
-    for _ in 0..200 {
-        alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        if !alive {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(!alive, "helm was stopped");
-}
-
-#[tokio::test]
-async fn another_user_on_the_same_server_starts_no_run() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, file) = started(&server).await;
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-
-    let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
-    config["users"][0]["user"]["token"] = "another-identity".into();
-    std::fs::write(&file, config.to_string()).unwrap();
-    core.handle.reload_kubeconfig().await.unwrap();
-
-    let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
-    assert_eq!(refused, Err(HelmError::Changed));
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
-}
-
-// The same server and credential again is still not the binding the view opened on.
-#[tokio::test]
-async fn a_credential_edit_put_back_starts_no_run() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, file) = started(&server).await;
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-
-    let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
-    config["users"][0]["user"]["token"] = "another-identity".into();
-    std::fs::write(&file, config.to_string()).unwrap();
-    core.handle.reload_kubeconfig().await.unwrap();
-    server.write_kubeconfig(&file, Some("demo")).unwrap();
-    core.handle.reload_kubeconfig().await.unwrap();
-
-    let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
-    assert_eq!(refused, Err(HelmError::Changed));
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
-}
-
-/// A core whose only cluster signs in with an exec plugin printing the token `t`, with a fake
-/// `helm` in the returned directory, and where the plugin counts its runs. While a `stuck` file
-/// is beside the count, the plugin writes its pid to `pid` there and never answers.
-async fn plugin_core(server: &FakeApiServer) -> (Core, tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("plugin");
-    let ran = dir.path().join("plugin-ran");
-    std::fs::write(
-        &plugin,
-        format!(
-            "#!/bin/sh\nprintf x >> '{ran}'\nif [ -e '{d}/stuck' ]; then printf '%s' \"$$\" > \
-             '{d}/pid.new'; /bin/mv '{d}/pid.new' '{d}/pid'; exec /bin/sleep 60; fi\nprintf \
-             '{{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\
-             \"status\":{{\"token\":\"t\"}}}}'\n",
-            ran = ran.display(),
-            d = dir.path().display(),
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
-    config["users"][0]["user"] = serde_json::json!({ "exec": {
-        "apiVersion": "client.authentication.k8s.io/v1",
-        "command": plugin.to_str().unwrap(),
-        "interactiveMode": "Never",
-    }});
-    let file = dir.path().join("kubeconfig");
-    std::fs::write(&file, config.to_string()).unwrap();
-    let scripts = tempfile::tempdir().unwrap();
-    let helm = fake_helm(scripts.path());
-    // Turning on keep watching saves the settings file and reads it back.
-    let config_dir = dir.path().join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("settings.toml"),
-        format!("helm = {:?}\n", helm.display().to_string()),
-    )
-    .unwrap();
-    let settings = Settings {
-        helm: Some(helm),
-        ..Settings::default()
-    };
-    let core = Core::start_on(dir, vec![file], settings).await;
-    (core, scripts, ran)
-}
-
-fn plugin_runs(ran: &Path) -> usize {
-    std::fs::read(ran).map_or(0, |b| b.len())
-}
-
-/// Waits until the plugin's runs stop changing, so connections the consent let start are done.
-async fn plugin_settled(ran: &Path) {
-    let mut seen = plugin_runs(ran);
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let now = plugin_runs(ran);
-        if now == seen {
-            return;
-        }
-        seen = now;
-    }
-}
-
-/// Turns on keep watching and its background sign-in for [`CONTEXT`], as the toggles do.
-async fn consent(core: &Core) {
-    let handle = &core.handle;
-    let definition = handle.keep_watching().await[CONTEXT].definition;
-    handle.send(Command::SetKeepWatching {
-        cluster: CONTEXT.to_owned(),
-        definition,
-    });
-    let shown = tokio::time::timeout(WAIT, async {
-        loop {
-            let view = handle.keep_watching().await[CONTEXT].clone();
-            if view.status != KeepWatching::Off
-                && let Some(shown) = view.shown_sign_in
-            {
-                return shown;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the sign-in toggle");
-    let offer = handle.offer_keep_watching(CONTEXT, shown).await.unwrap();
-    handle.send(Command::ApproveKeepWatching(offer.approve()));
-    tokio::time::timeout(WAIT, async {
-        while handle.keep_watching().await[CONTEXT].sign_in != BackgroundSignIn::On {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("background sign-in on");
-}
-
-#[tokio::test]
-async fn an_exec_plugin_without_consent_is_refused_and_never_runs() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, ran) = plugin_core(&server).await;
-    let before = plugin_runs(&ran);
-
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    assert_eq!(
-        core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await,
-        Err(HelmError::CredentialRunsCommand)
-    );
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
-    assert_eq!(plugin_runs(&ran), before, "asking started no plugin");
-}
-
-// With background sign-in consent, Flint runs the plugin and `helm` gets only its token. Turning
-// the consent off refuses the next run before anything starts.
-#[tokio::test]
-async fn a_consented_plugin_signs_in_until_revoked() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, ran) = plugin_core(&server).await;
-    consent(&core).await;
-    let before = plugin_runs(&ran);
-
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    let output = core
-        .handle
-        .helm_read(CONTEXT, &pin, HelmQuery::List)
-        .await
-        .unwrap();
-    assert!(matches!(output, HelmOutput::Releases { .. }));
-    assert_eq!(runs(scripts.path()), 1);
-    assert!(plugin_runs(&ran) > before, "Flint ran the plugin");
-    let seen: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(scripts.path().join("seen")).unwrap()).unwrap();
-    let user = &seen["users"][0]["user"];
-    assert_eq!(user["token"], "t");
-    assert!(user.get("exec").is_none(), "{user}");
-
-    core.handle
-        .send(Command::RevokeBackgroundSignIn(CONTEXT.to_owned()));
-    tokio::time::timeout(WAIT, async {
-        loop {
-            match core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await {
-                Err(HelmError::CredentialRunsCommand) => return,
-                _ => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        }
-    })
-    .await
-    .expect("refused once revoked");
-    let helm_runs = runs(scripts.path());
-    assert_eq!(
-        core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await,
-        Err(HelmError::CredentialRunsCommand)
-    );
-    assert_eq!(runs(scripts.path()), helm_runs, "helm never started");
-}
-
-// The plugin's launch check reads the files again: a definition changed on disk and not yet
-// reloaded starts no plugin, and ends the consent for good.
-#[tokio::test]
-async fn a_definition_changed_before_launch_starts_no_plugin() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, ran) = plugin_core(&server).await;
-    consent(&core).await;
-    plugin_settled(&ran).await;
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    let file = core.dir.path().join("kubeconfig");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    config["users"][0]["user"]["exec"]["args"] = serde_json::json!(["--another"]);
-    std::fs::write(&file, config.to_string()).unwrap();
-    let before = plugin_runs(&ran);
-
-    assert_eq!(
-        core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await,
-        Err(HelmError::CredentialRunsCommand)
-    );
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
-    assert_eq!(plugin_runs(&ran), before, "the plugin never started");
-    tokio::time::timeout(WAIT, async {
-        while core.handle.keep_watching().await[CONTEXT].sign_in == BackgroundSignIn::On {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the consent ended");
-}
-
-// A Helm run's plugin still signing in is killed by a quit, which ends the run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quitting_ends_a_helm_plugin_still_signing_in() {
-    let server = FakeApiServer::start().await.unwrap();
-    let (core, scripts, ran) = plugin_core(&server).await;
-    consent(&core).await;
-    plugin_settled(&ran).await;
-    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    // From now on the plugin never answers, with the same program, so the consent still holds.
-    std::fs::write(ran.with_file_name("stuck"), "").unwrap();
-    let pid_file = ran.with_file_name("pid");
-    let read = tokio::spawn(core.handle.helm_read(CONTEXT, &pin, HelmQuery::List));
-    tokio::time::timeout(WAIT, async {
-        while !pid_file.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the plugin started");
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-
-    tokio::time::timeout(Duration::from_secs(2), core.handle.stop_keep_watching())
-        .await
-        .expect("the quit wait is bounded");
     let ended = tokio::time::timeout(Duration::from_secs(5), read)
         .await
-        .expect("the run ends with the quit")
+        .expect("the read ends with the re-point")
         .unwrap();
-    assert_eq!(ended, Err(HelmError::CredentialRunsCommand));
-    assert_eq!(runs(scripts.path()), 0, "helm never started");
-    let mut alive = true;
-    for _ in 0..200 {
-        alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        if !alive {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!alive, "the plugin was killed");
+    assert_eq!(ended, Err(HelmError::Changed));
 }
 
 #[tokio::test]
-async fn a_missing_helm_is_said_plainly() {
+async fn another_user_on_the_same_server_reads_nothing() {
     let server = FakeApiServer::start().await.unwrap();
-    let settings = Settings {
-        helm: Some("/nonexistent/helm".into()),
-        ..Settings::default()
-    };
-    let core = Core::start_with(&server, Some("demo"), settings).await;
+    seed(&server);
+    let core = started(&server).await;
+    let file = core.dir.path().join("kubeconfig");
     let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
-    assert_eq!(
-        core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await,
-        Err(HelmError::BadConfiguredPath)
+    let from = server.requests().len();
+
+    let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
+    config["users"][0]["user"]["token"] = "another-identity".into();
+    std::fs::write(&file, config.to_string()).unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+
+    let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
+    assert_eq!(refused, Err(HelmError::Changed));
+    assert!(
+        secret_requests(&server, from).is_empty(),
+        "nothing was read"
+    );
+
+    // The same credential again is still not the binding the view opened on.
+    server.write_kubeconfig(&file, Some("demo")).unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let refused = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
+    assert_eq!(refused, Err(HelmError::Changed));
+    assert!(
+        secret_requests(&server, from).is_empty(),
+        "nothing was read"
     );
 }

@@ -388,6 +388,77 @@ pub fn external_secrets_object(
     object
 }
 
+/// A Helm release record as Helm stores it: `record`'s JSON, gzipped, in base64.
+pub fn helm_record_text(record: &Value) -> String {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(record.to_string().as_bytes())
+        .and_then(|()| gz.flush())
+        .expect("gzip in memory");
+    base64::engine::general_purpose::STANDARD.encode(gz.finish().expect("gzip in memory"))
+}
+
+/// The storage object of revision `version` of Helm release `release` in `namespace`, as Helm's
+/// Secret driver writes it, holding `record` ([`helm_record_text`]). Add it with
+/// `set_object(&Gvr::core("secrets"), ..)`.
+pub fn helm_release_secret(
+    namespace: &str,
+    release: &str,
+    version: u64,
+    status: &str,
+    record: &Value,
+) -> Value {
+    use base64::Engine as _;
+    let text = helm_record_text(record);
+    let mut object = helm_storage_object(namespace, release, version, status, "Secret");
+    object["type"] = "helm.sh/release.v1".into();
+    // A Secret's data is base64 on the wire, once more.
+    object["data"] =
+        serde_json::json!({"release": base64::engine::general_purpose::STANDARD.encode(text)});
+    object
+}
+
+/// [`helm_release_secret`] as Helm's ConfigMap driver writes it.
+pub fn helm_release_config_map(
+    namespace: &str,
+    release: &str,
+    version: u64,
+    status: &str,
+    record: &Value,
+) -> Value {
+    let mut object = helm_storage_object(namespace, release, version, status, "ConfigMap");
+    object["data"] = serde_json::json!({"release": helm_record_text(record)});
+    object
+}
+
+fn helm_storage_object(
+    namespace: &str,
+    release: &str,
+    version: u64,
+    status: &str,
+    kind: &str,
+) -> Value {
+    let name = format!("sh.helm.release.v1.{release}.v{version}");
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": kind,
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "uid": format!("{namespace}-{name}"),
+            "resourceVersion": "1",
+            "creationTimestamp": "2026-11-23T10:00:00Z",
+            "labels": {
+                "owner": "helm",
+                "name": release,
+                "version": version.to_string(),
+                "status": status,
+            },
+        },
+    })
+}
+
 /// Copies the fixtures and adds one group, at the group and version of `group`, serving
 /// `resources` with no objects.
 fn copy_with_add_on(

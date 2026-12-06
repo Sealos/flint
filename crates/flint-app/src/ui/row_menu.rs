@@ -1601,6 +1601,23 @@ pub(in crate::ui) mod tests {
             ])
         );
 
+        // A sidecar that restarted while the app container never did: Previous Logs picks the
+        // sidecar, and the default container's own history is not required.
+        let sidecar_restarted = RowActions {
+            previous: Some(Err("No container has restarted.".into())),
+            log_containers: vec![
+                container("app", true, false),
+                container("sidecar", false, true),
+            ],
+            ..pod_actions()
+        };
+        let entries = state(&sidecar_restarted)["entries"].clone();
+        assert_eq!(
+            entries[1],
+            json!({"label": "Previous Logs", "enabled": true, "reason": null, "checked": null,
+                   "submenu": [{"label": "sidecar", "enabled": true}]})
+        );
+
         let why = "alpha is not connected.".to_owned();
         let blocked = RowActions {
             blocked: Some(why.clone()),

@@ -1,15 +1,12 @@
-//! Whether a `helm` run may start on a cluster, and what it is held to.
+//! Whether a Helm read may go on on a cluster, and the client it reads with.
 
 // module-tests: ../../../flint-e2e/tests/helm_releases.rs
-
-use std::sync::Arc;
 
 use super::ClusterManager;
 use crate::cluster;
 use crate::handle::AdmittedMember;
-use crate::helm::{HelmError, HelmPin, HelmTarget, PluginLaunch, runs_root};
+use crate::helm::{HelmError, HelmPin};
 use crate::recheck::Pinned;
-use crate::settings::expand_tilde;
 
 impl ClusterManager {
     /// The pin of a Helm view opening on `id` now.
@@ -20,18 +17,16 @@ impl ClusterManager {
         }
     }
 
-    /// The target of a `helm` run on `id` at `pin`, in one step with every check: the set member
-    /// it is bound to, a settled and unpaused context, a live connection built from exactly the
-    /// pinned definition, and no credential that runs a program unless it is an exec plugin with
-    /// background sign-in consent for exactly this definition (ADR-0012). That consent is asked
-    /// at every check, so turning it off or a change that voids it ends a run. Protection is not
-    /// asked: these runs only read.
-    pub(super) fn helm_target(
+    /// The cluster's read client for a Helm read on `id` at `pin`, in one step with every check:
+    /// the set member it is bound to, a settled and unpaused context, and a live connection built
+    /// from exactly the pinned definition. The client is the connection's own, so a read takes
+    /// no credential or program of its own. Protection is not asked: these reads never write.
+    pub(super) fn helm_client(
         &self,
         id: &str,
         HelmPin { pin, revision }: HelmPin,
         member: Option<&AdmittedMember>,
-    ) -> Result<HelmTarget, HelmError> {
+    ) -> Result<kube::Client, HelmError> {
         if member.is_some_and(|m| m.context() != id || self.member_changed(m).is_some()) {
             return Err(HelmError::Changed);
         }
@@ -51,37 +46,9 @@ impl ClusterManager {
             return Err(HelmError::Changed);
         }
         let slot = self.cluster(id).ok_or(HelmError::NotConnected)?;
-        if slot.client.is_none() {
-            return Err(HelmError::NotConnected);
-        }
         if slot.fingerprint != definition {
             return Err(HelmError::Changed);
         }
-        let credential = slot
-            .write_credential
-            .clone()
-            .ok_or(HelmError::NotConnected)?;
-        let home = std::env::home_dir();
-        let configured = self
-            .settings
-            .helm
-            .as_deref()
-            .map(|path| expand_tilde(path, home.as_deref()));
-        // Held as a kept feed's plugin is: the same launch check and grants.
-        let plugin = self.member_consent(id).map(|consent| PluginLaunch {
-            check: self.launch_check(id, Arc::clone(&consent)),
-            consent,
-            grants: self.kept_grants(),
-            held_ends: self.kept_grants().held_ends(id),
-        });
-        HelmTarget::new(
-            &self.kubeconfig.merged,
-            id,
-            pin,
-            credential,
-            plugin,
-            configured,
-            runs_root(&self.config.config_dir),
-        )
+        self.client(id).ok_or(HelmError::NotConnected)
     }
 }
