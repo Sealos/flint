@@ -288,7 +288,8 @@ fn incidents_and_their_acknowledgement_survive_a_restart() -> Result<()> {
         );
     }
 
-    // Opening one goes to its object on the cluster that raised it.
+    // Opening one goes to its object on the cluster that raised it, from another cluster.
+    connect(&app, TwoClusters::A)?;
     connect(&app, TwoClusters::B)?;
     app.dispatch("workspace::OpenAlert", json!({"tag": recent[0]["tag"]}))?;
     app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;

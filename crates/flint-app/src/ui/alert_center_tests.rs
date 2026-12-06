@@ -2493,18 +2493,37 @@ async fn a_notification_pushed_out_of_the_permission_queue_says_it_was_not_sent(
         cx.update(|cx| cx.new(|cx| AlertCenter::new(model, Arc::new(FreedesktopSender), cx)));
     center.update(cx, |center, cx| {
         let context = center.model.read(cx).clusters[0].info.name.clone();
-        let tags: Vec<String> = (0..=super::MAX_HELD)
-            .map(|_| center.summary_alert_for_test(&context, cx))
-            .collect();
+        let tags = [
+            center.summary_alert_for_test(&context, cx),
+            center.summary_alert_for_test(&context, cx),
+        ];
+        // The first two wait, then others fill the queue until the first is pushed out.
         for tag in &tags {
             let notification = center.tracker.find(tag).unwrap().notification.clone();
             center.tracker.delivered(tag, Delivery::AwaitingPermission);
             center.hold(notification);
         }
+        let delivery =
+            |center: &AlertCenter, tag: &str| center.tracker.find(tag).unwrap().delivery.clone();
+        for _ in 2..super::MAX_HELD {
+            center.hold(Notification {
+                title: "t".into(),
+                body: "b".into(),
+                cluster: Arc::from(context.as_str()),
+                tag: "filler".into(),
+            });
+        }
         assert_eq!(center.held.len(), super::MAX_HELD);
-        let delivery = |tag: &str| center.tracker.find(tag).unwrap().delivery.clone();
-        assert_eq!(delivery(&tags[0]), Delivery::Dropped);
-        assert_eq!(delivery(&tags[1]), Delivery::AwaitingPermission);
+        assert_eq!(delivery(center, &tags[0]), Delivery::AwaitingPermission);
+        center.hold(Notification {
+            title: "t".into(),
+            body: "b".into(),
+            cluster: Arc::from(context.as_str()),
+            tag: "filler".into(),
+        });
+        assert_eq!(center.held.len(), super::MAX_HELD);
+        assert_eq!(delivery(center, &tags[0]), Delivery::Dropped);
+        assert_eq!(delivery(center, &tags[1]), Delivery::AwaitingPermission);
     });
 }
 
