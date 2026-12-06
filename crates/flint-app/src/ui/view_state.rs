@@ -153,6 +153,9 @@ pub struct DashboardState {
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
+    /// The values the CPU and memory tiles show (`1.50 cores`, `2.0 GiB`), when drawn.
+    pub cpu_reading: Option<String>,
+    pub memory_reading: Option<String>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
     /// What the feed says while one or both sources are missing.
@@ -330,6 +333,10 @@ pub struct OpenSetState {
     pub groups: Vec<SetGroupState>,
     /// Saved members the core left out when the set opened.
     pub left_out: Vec<String>,
+    /// The set's namespace filter; empty for all namespaces.
+    pub namespaces: Vec<String>,
+    /// The filter button's text, when it applies (a namespaced kind's list).
+    pub namespace_button: Option<String>,
     /// What "Watch Set" last did for this view: members turned on, and each skipped with why.
     pub watch_note: Option<String>,
     pub list: ListState,
@@ -510,8 +517,12 @@ pub enum Focus {
     Navigation,
     /// The detail pane, outside its YAML editor.
     Detail,
-    /// The cluster overview: its panel or one of its links.
+    /// The cluster or cluster set overview: its panel or one of its links.
     Overview,
+    /// The home screen: itself or one of its controls.
+    Home,
+    /// The overview's background sign-in switch.
+    SignInSwitch,
     /// The resource list's rows.
     List,
     /// The list's text filter.

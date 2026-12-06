@@ -275,6 +275,28 @@ pub fn cell(
     )
 }
 
+/// The keep-watching view of a row that draws the background sign-in switch: the draft turns it
+/// on and its sign-in runs a command.
+pub fn consent_view<'a>(
+    page: &SettingsPage,
+    row: &OverrideRow,
+    views: &'a BTreeMap<ClusterId, KeepWatchView>,
+) -> Option<&'a KeepWatchView> {
+    let turns_on = page
+        .draft
+        .edit_of(&Field::KeepWatching(row.context.clone()));
+    if !matches!(turns_on, Some(Change::KeepWatching { on: Some(_), .. })) {
+        return None;
+    }
+    views.get(&row.context).filter(|view| needs_consent(view))
+}
+
+/// Whether the switch drawn for `view` works: not for a sign-in that cannot be shown, nor
+/// while a Save is under way.
+pub fn consent_enabled(page: &SettingsPage, view: &KeepWatchView) -> bool {
+    view.shown_sign_in.is_some() && page.saving.is_none()
+}
+
 /// Under a row the draft turns on, for a cluster whose sign-in runs a command: the background
 /// sign-in switch and the command it names. None otherwise.
 pub fn consent_row(
@@ -284,16 +306,7 @@ pub fn consent_row(
     column: &KeepWatchingColumn,
     theme: &Theme,
 ) -> Option<AnyElement> {
-    let turns_on = page
-        .draft
-        .edit_of(&Field::KeepWatching(row.context.clone()));
-    if !matches!(turns_on, Some(Change::KeepWatching { on: Some(_), .. })) {
-        return None;
-    }
-    let view = column.views.get(&row.context)?;
-    if !needs_consent(view) {
-        return None;
-    }
+    let view = consent_view(page, row, &column.views)?;
     let shown = view.shown_sign_in;
     let context = row.context.clone();
     let on_consent = column.on_consent.clone();
@@ -302,8 +315,13 @@ pub fn consent_row(
     )))
     .small()
     .checked(page.thresholds.keep_watching.consented(&row.context, view))
-    .disabled(shown.is_none() || page.saving.is_some())
+    .disabled(!consent_enabled(page, view))
     .label(keep_watching::SIGN_IN_LABEL)
+    .accessibility_label(format!(
+        "{} for {}",
+        keep_watching::SIGN_IN_LABEL,
+        row.context
+    ))
     .tooltip(keep_watching::sign_in_tip(
         KeepWatching::NeedsConfirming,
         BackgroundSignIn::Off,
@@ -336,7 +354,20 @@ pub fn consent_row(
             )))
             .w_full()
             .gap_3()
-            .child(div().flex_none().child(toggle))
+            .child(
+                ring(
+                    page,
+                    Stop::Threshold(ThresholdStop::SignIn(index)),
+                    theme,
+                    div()
+                        .key_context(super::settings_view::SIGN_IN_SWITCH_KEYS)
+                        .when_some(page.sign_in_focus.get(&row.context), |el, around| {
+                            el.track_focus(around)
+                        })
+                        .child(toggle),
+                )
+                .flex_none(),
+            )
             .children(command)
             .test_support()
             .into_any_element(),

@@ -252,6 +252,13 @@ impl CombinedObjects {
         member.without_uid.extend(names);
     }
 
+    /// Whether `cluster`'s object (by uid, else by namespace and name) is one of them.
+    pub fn holds(&self, cluster: &str, namespace: Option<&str>, name: &str, uid: &str) -> bool {
+        self.clusters
+            .get(cluster)
+            .is_some_and(|member| member.matches(namespace, name, uid))
+    }
+
     /// How many objects it holds, over every cluster.
     pub fn len(&self) -> usize {
         self.clusters

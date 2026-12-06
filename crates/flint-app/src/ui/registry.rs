@@ -40,7 +40,7 @@ use serde_json::Value;
 
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
-    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications, UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -683,6 +683,10 @@ pub struct OpenView {
     /// With `cluster`: and its context still points at this API server.
     #[serde(default)]
     pub server: Option<String>,
+    /// Only if the cluster set called this is still the open one, as the resource switcher
+    /// listed it; refused otherwise.
+    #[serde(default)]
+    pub set: Option<String>,
 }
 
 /// Open the list of a kind on the active cluster with one of its objects selected, and its
@@ -1997,6 +2001,14 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
+    // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
+    // no binding there lets the key through. Consent still comes from the switch's handler alone.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::settings_view::SIGN_IN_SWITCH_KEYS),
+    ));
     // The optional terminal-style keys come last, so they are the latest bindings of their actions.
     super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
@@ -2420,6 +2432,15 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
+const SNOOZE_ALERT: &[Arg] = &[
+    arg("tag", "the alert's tag", ArgKind::Text),
+    Arg {
+        name: "hours",
+        description: "1, 4 or 24; 1 when left out",
+        required: false,
+        kind: ArgKind::Number,
+    },
+];
 const CLUSTER_ALERTS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -2967,7 +2988,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<SnoozeAlert>(
             "Snooze Alert…",
-            "Snooze one alert for an hour.",
+            "Snooze one alert for 1, 4 or 24 hours (1 when `hours` is left out).",
+            SNOOZE_ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<UnsnoozeAlert>(
+            "Unsnooze Alert…",
+            "End the snooze of one alert.",
             ALERT,
         )
         .of(C::Flint, S::App)
@@ -3203,7 +3231,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Work the control under the cursor in Settings, as a click does.",
         )
         .of(C::Flint, S::Settings)
-        .keys(&["enter", "space"], Some(super::settings_view::SETTINGS_KEYS))
+        .keys(
+            &["enter", "space"],
+            Some(super::settings_view::SETTINGS_ACTIVATE_KEYS),
+        )
         .hidden(),
         Spec::unit::<ToggleCommandPalette>(
             "Show Command Palette",
@@ -3656,13 +3687,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         // controls, and a shell tab sends them to the shell.
         Spec::unit::<FocusNextPane>(
             "Focus Next Pane",
-            "Move focus to the next pane: clusters, navigation, list, detail, dock.",
+            "Move focus to the next pane: clusters, navigation, the main view (Home, a cluster \
+             set, the sign-in switch, overview or list), detail, dock.",
         )
         .of(C::View, S::Workspace)
         .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
-            "Move focus to the previous pane: dock, detail, list, navigation, clusters.",
+            "Move focus to the previous pane: dock, detail, the main view, navigation, clusters.",
         )
         .of(C::View, S::Workspace)
         .keys(&["shift-tab"], Some(PANE_KEYS)),

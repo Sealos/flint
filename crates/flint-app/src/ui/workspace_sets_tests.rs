@@ -35,8 +35,9 @@ use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, kubeconfig_yaml, objects, open_window_over,
     open_workspace_with, standard_sections,
 };
+use crate::ui::view_state::Focus;
 
-fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
+pub(super) fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
     let mut snapshot = (*objects(flint_core::KindId::pods(), rows, SyncState::Synced, 1)).clone();
     snapshot.cluster = cluster.into();
     Arc::new(snapshot)
@@ -46,7 +47,10 @@ fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
 /// and never answers. The tests feed each member's state by hand; a server refusing connections
 /// would let the core's own attempt fail and replace a fed `Connected` at a time that depends on
 /// the machine's speed.
-async fn open_quiet_workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+pub(super) async fn open_quiet_workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> TestWorkspace {
     open_workspace_with(cx, dir, |dir, servers| {
         let path = dir.join("kubeconfig");
         let contexts = [
@@ -95,7 +99,7 @@ fn pick(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
 }
 
 /// Opens both test clusters as a set, with a pod called `web` in each, and stops the live feeds.
-async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
+pub(super) async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     pick(cx, t, "kind-alpha");
@@ -120,7 +124,7 @@ async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
     .await;
 }
 
-fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+pub(super) fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     t.feed(
         cx,
         Event::ConnectionChanged {
@@ -146,7 +150,7 @@ fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     );
 }
 
-fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+pub(super) fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     t.dispatch(
         cx,
         "combined_list::SelectCombinedRow",
@@ -873,15 +877,18 @@ async fn a_selected_row_comes_back_in_front_of_the_list(cx: &mut TestAppContext)
 // A set has a header like a cluster's: the set and its kind, and the controls in their places,
 // off because each belongs to one cluster (#763).
 #[gpui_kit::test]
-async fn a_set_has_a_header_with_its_controls_off(cx: &mut TestAppContext) {
+async fn a_set_has_a_header_with_its_watch_controls_off(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
     open_both(cx, &t).await;
     t.wait_for_element(cx, ("crumb", 1usize)).await;
     assert_eq!(t.label(cx, ("crumb", 1usize)).as_deref(), Some("Pods"));
-    for id in ["namespace-filter-button", "keep-watching", "watch-mode"] {
+    for id in ["keep-watching", "watch-mode"] {
         assert_eq!(t.find(cx, id).unwrap().disabled(), Some(true), "{id}");
     }
+    // The namespace filter is the set's own.
+    let filter = t.find(cx, "namespace-filter-button").unwrap();
+    assert_ne!(filter.disabled(), Some(true));
 }
 
 // Changing kinds in a set swaps the kind in the same list: the filter text, the grouping and the
@@ -1116,7 +1123,7 @@ async fn a_saved_set_is_renamed_and_its_open_view_follows(cx: &mut TestAppContex
 }
 
 /// Both clusters as a set with `kind-beta`'s `web` open and an edit typed.
-async fn editing_a_row(
+pub(super) async fn editing_a_row(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
 ) -> (
@@ -2918,21 +2925,38 @@ async fn saving_chosen_clusters_leaves_choosing(cx: &mut TestAppContext) {
     });
 }
 
-// #759: with a set open there is no namespace filter to change, so its actions are off.
+// #759, #1068: with a set open the namespace actions change the set's own filter and never a
+// cluster's saved one.
 #[gpui_kit::test]
-async fn an_open_set_has_no_namespace_filter_actions(cx: &mut TestAppContext) {
+async fn an_open_sets_namespace_actions_change_only_its_filter(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
     open_both(cx, &t).await;
+    let set_filter = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .namespaces()
+                .to_vec()
+        })
+    };
     for (action, args) in [
         ("workspace::SetNamespaces", json!({ "namespaces": ["a"] })),
-        ("workspace::ToggleNamespace", json!({ "namespace": "a" })),
-        ("workspace::AddNamespace", json!({ "namespace": "a" })),
+        ("workspace::ToggleNamespace", json!({ "namespace": "b" })),
+        ("workspace::AddNamespace", json!({ "namespace": "c" })),
     ] {
-        assert!(
-            t.dispatch(cx, action, args).is_err(),
-            "{action} is refused in a set"
-        );
+        t.dispatch(cx, action, args).unwrap();
+    }
+    assert_eq!(set_filter(cx), ["a", "b", "c"]);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let own = t
+            .workspace
+            .read_with(cx, |ws, _| ws.namespace_filter_of(&cluster.to_owned()));
+        assert!(own.is_empty(), "{cluster}: {own:?}");
     }
 }
 
@@ -3065,6 +3089,96 @@ fn report(cluster: &str, status: MemberStatus, paused: bool) -> MemberReport {
         status,
         paused,
     }
+}
+
+/// Where keyboard focus is, as drawn now.
+fn focus_now(cx: &mut TestAppContext, t: &TestWorkspace) -> Focus {
+    cx.run_until_parked();
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+    })
+    .unwrap()
+    .focus
+}
+
+/// Presses Tab until `done` holds, at most once round the panes.
+fn tab_until(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) -> bool {
+    (0..6).any(|_| {
+        t.press(cx, "tab");
+        done(cx)
+    })
+}
+
+// covers UP-33 (#1075): the set view is in the Tab cycle: its list, ringed while it has focus,
+// and its dashboard in the list's place.
+#[gpui_kit::test]
+async fn tab_reaches_the_set_list_and_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    t.focus_workspace(cx);
+    assert!(tab_until(cx, &t, |cx| focus_now(cx, &t) == Focus::List));
+    assert!(t.find(cx, "combined-list-focus-ring").is_some());
+    t.press(cx, "tab");
+    assert_ne!(focus_now(cx, &t), Focus::List);
+    assert!(t.find(cx, "combined-list-focus-ring").is_none());
+    t.press(cx, "shift-tab");
+    assert_eq!(focus_now(cx, &t), Focus::List);
+
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(focus_now(cx, &t), Focus::Overview);
+    assert!(t.find(cx, "set-dashboard-focus-ring").is_some());
+    t.press(cx, "tab");
+    assert_ne!(focus_now(cx, &t), Focus::Overview);
+    t.press(cx, "shift-tab");
+    assert_eq!(focus_now(cx, &t), Focus::Overview);
+}
+
+// covers UP-33 (#1075): with no member able to show rows, Tab reaches the block that stands in
+// for the list, and Down moves to its buttons.
+#[gpui_kit::test]
+async fn tab_reaches_the_signed_out_members(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_reports(
+        cx,
+        dir.path(),
+        vec![signed_out("kind-alpha"), signed_out("kind-beta")],
+    )
+    .await;
+    t.wait_for_element(cx, "set-members-empty").await;
+    let within = |cx: &mut TestAppContext| {
+        focus_now(cx, &t);
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            let around = workspace.read(cx).set_members_focus.clone();
+            (
+                around.is_focused(window),
+                around.contains_focused(window, cx),
+            )
+        })
+        .unwrap()
+    };
+    t.focus_workspace(cx);
+    assert!(
+        tab_until(cx, &t, |cx| within(cx).0),
+        "Tab reaches the block"
+    );
+    assert!(t.find(cx, "set-members-focus-ring").is_some());
+    t.press(cx, "down");
+    assert_eq!(within(cx), (false, true), "on one of its buttons");
+    assert!(t.find(cx, "set-members-focus-ring").is_none());
+    t.press(cx, "tab");
+    assert!(!within(cx).1);
 }
 
 fn signed_out(cluster: &str) -> MemberReport {

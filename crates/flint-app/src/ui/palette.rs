@@ -174,7 +174,8 @@ enum Row {
 
 /// What the resource switcher opens on, from the workspace.
 pub struct SwitcherScope {
-    /// The active cluster, as the rows name it; `None` with no cluster active.
+    /// The active cluster, or the open cluster set, as the kind rows name it (a set's object
+    /// rows name their member); `None` with neither.
     pub cluster: Option<SharedString>,
     /// The active cluster's context name and API server: an Enter passes them on, so the
     /// workspace refuses it once another cluster (or server) is active.
@@ -188,6 +189,8 @@ pub struct SwitcherScope {
     pub loading: bool,
     /// The cluster's discovery failed: no kinds are coming.
     pub discovery_failed: bool,
+    /// No member of the open set can be read now.
+    pub unreadable: bool,
     /// The cluster watches only the kinds open in a view.
     pub on_view: bool,
     /// The objects opened lately, latest first: listed first while nothing is typed.
@@ -203,9 +206,21 @@ fn same_slot(
     old == new
 }
 
-/// A switcher item by what it is, not by its row: its kind, and the object (`None` for the
-/// kind itself).
-type ItemId = (flint_core::KindId, Option<super::switcher_model::Object>);
+/// A switcher item by what it is, not by its row: its kind, the object (`None` for the kind
+/// itself), and the set member holding it.
+type ItemId = (
+    flint_core::KindId,
+    Option<super::switcher_model::Object>,
+    Option<String>,
+);
+
+fn item_id(index: &Index, item: &super::switcher_model::Item) -> ItemId {
+    (
+        index.kind_of(item).id.clone(),
+        item.object.clone(),
+        index.member_of(item).map(|m| m.cluster.clone()),
+    )
+}
 
 /// What the resource switcher searches.
 struct Resources {
@@ -217,6 +232,7 @@ struct Resources {
     /// The objects are still being read from the stores.
     loading: bool,
     discovery_failed: bool,
+    unreadable: bool,
     on_view: bool,
     search: Search,
     recent: Vec<(flint_core::KindId, super::switcher_model::Object)>,
@@ -233,6 +249,7 @@ impl Resources {
             index: Arc::new(scope.index),
             loading: scope.loading,
             discovery_failed: scope.discovery_failed,
+            unreadable: scope.unreadable,
             on_view: scope.on_view,
             search: Search::default(),
             recent: scope.recent,
@@ -375,23 +392,21 @@ impl CommandPalette {
         ) else {
             return None;
         };
-        let item = &resources.index.items[*item as usize];
-        Some((
-            resources.index.kind_of(item).id.clone(),
-            item.object.clone(),
+        Some(item_id(
+            &resources.index,
+            &resources.index.items[*item as usize],
         ))
     }
 
     /// Selects the row of `item`, as the user chose it, if it is listed; otherwise the first
     /// row stays selected. Whether it was listed.
-    fn select_item(&mut self, (kind, object): &ItemId) -> bool {
+    fn select_item(&mut self, wanted: &ItemId) -> bool {
         let Some(resources) = &self.resources else {
             return false;
         };
         let at = self.rows.iter().position(|row| match row {
             Row::Resource { item, .. } => {
-                let item = &resources.index.items[*item as usize];
-                resources.index.kind_of(item).id == *kind && item.object == *object
+                item_id(&resources.index, &resources.index.items[*item as usize]) == *wanted
             }
             _ => false,
         });
@@ -793,11 +808,24 @@ impl CommandPalette {
                 };
                 let item = &resources.index.items[item as usize];
                 let kind = resources.index.kind_of(item).id.to_string();
-                // The cluster the row was listed on: refused if another is active by now.
-                let (cluster, server) = match &resources.cluster_id {
-                    Some((cluster, server)) => (Some(cluster.as_str()), server.as_deref()),
-                    None => (None, None),
-                };
+                // The cluster the row was listed on: refused if another is active by now, or,
+                // for a set member's object, once it left the set or its server.
+                let (cluster, server) =
+                    match (resources.index.member_of(item), &resources.cluster_id) {
+                        (Some(member), _) => {
+                            (Some(member.cluster.as_str()), Some(member.server.as_str()))
+                        }
+                        (None, Some((cluster, server))) => {
+                            (Some(cluster.as_str()), server.as_deref())
+                        }
+                        (None, None) => (None, None),
+                    };
+                // A kind of a set's list names the set, so it is refused once that is closed.
+                let set = resources
+                    .cluster_id
+                    .is_none()
+                    .then(|| resources.cluster.as_ref().map(ToString::to_string))
+                    .flatten();
                 let (name, args) = match &item.object {
                     None => (
                         OpenView::name_for_type(),
@@ -805,6 +833,7 @@ impl CommandPalette {
                             "kind": kind,
                             "cluster": cluster,
                             "server": server,
+                            "set": set,
                         }),
                     ),
                     Some(object) => (
@@ -1054,7 +1083,11 @@ impl CommandPalette {
                     shortcut: None,
                     action: None,
                     kind: Some(kind.id.to_string()),
-                    cluster: resources.cluster.clone(),
+                    cluster: resources
+                        .index
+                        .member_of(item)
+                        .map(|m| SharedString::from(m.shown.clone()))
+                        .or_else(|| resources.cluster.clone()),
                 }
             }
             _ => return None,
@@ -1303,6 +1336,8 @@ fn resources_footer(resources: &Resources, rows: usize) -> SharedString {
     if rows == 0 {
         return if index.items.is_empty() && resources.loading {
             "Reading the objects in memory…".into()
+        } else if index.items.is_empty() && resources.unreadable {
+            "No member of this set can be read now".into()
         } else if index.items.is_empty() && resources.discovery_failed {
             "No kinds: discovery failed".into()
         } else if index.items.is_empty() {

@@ -30,6 +30,7 @@ use super::external_secrets::{
     AGE_EVERY, AttentionRow, ExternalSecretsView, MAX_ROWS, NO_VALUE, Reads, ScreenModel, Status,
     StoreRow, kind_label,
 };
+use super::focus::{RevealBlocks, Reveals, link_focus_then};
 use super::registry;
 
 pub const NO_MEMBER_COUNTS: &str = "No cluster in this set can show External Secrets yet.";
@@ -455,6 +456,8 @@ pub struct ExternalSecretsSetView {
     shown: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// The rows, for Up and Down to scroll to.
+    blocks: RevealBlocks,
     /// Draws again as the ages shown grow old.
     _ages: Task<()>,
 }
@@ -482,6 +485,7 @@ impl ExternalSecretsSetView {
             shown: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            blocks: RevealBlocks::default(),
             _ages: ages,
         }
     }
@@ -720,7 +724,7 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
     )
 }
 
-fn counts_section(counts: &[SetCount], theme: &Theme) -> impl IntoElement {
+fn counts_section(counts: &[SetCount], theme: &Theme) -> impl IntoElement + use<> {
     h_flex()
         .id("external-secrets-set-counts")
         .flex_wrap()
@@ -766,7 +770,12 @@ const ATTENTION_COLUMNS: [Column; 7] = [
     column("Last synced", Some(80.), 60.),
 ];
 
-fn attention_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
+fn attention_section(
+    model: &SetModel,
+    theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let body = if model.attention.is_empty() {
         note(
             "external-secrets-set-attention-empty",
@@ -781,7 +790,12 @@ fn attention_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
             .min_w_0()
             .gap_px()
             .child(heading(&ATTENTION_COLUMNS, theme))
-            .children(model.attention.iter().map(|row| attention_row(row, theme)))
+            .children(
+                model
+                    .attention
+                    .iter()
+                    .map(|row| reveals.block(row.id.clone(), attention_row(row, theme), cx)),
+            )
             .when(model.attention_more > 0, |el| {
                 el.child(note(
                     "external-secrets-set-attention-more",
@@ -842,7 +856,12 @@ const STORE_COLUMNS: [Column; 7] = [
     column("Read by", Some(100.), 60.),
 ];
 
-fn stores_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
+fn stores_section(
+    model: &SetModel,
+    theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let body = if model.stores.is_empty() {
         note(
             "external-secrets-set-stores-empty",
@@ -857,7 +876,12 @@ fn stores_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
             .min_w_0()
             .gap_px()
             .child(heading(&STORE_COLUMNS, theme))
-            .children(model.stores.iter().map(|row| store_row(row, theme)))
+            .children(
+                model
+                    .stores
+                    .iter()
+                    .map(|row| reveals.block(row.id.clone(), store_row(row, theme), cx)),
+            )
             .when(model.stores_more > 0, |el| {
                 el.child(note(
                     "external-secrets-set-stores-more",
@@ -916,45 +940,69 @@ fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
 }
 
 impl Render for ExternalSecretsSetView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model_at(Timestamp::now(), cx);
         let theme = cx.theme();
         let reading_none = model.counted() == 0;
-        v_flex()
-            .id("external-secrets-set")
-            .track_focus(&self.focus)
+        let mut reveals = Reveals::new(&self.blocks, &self.scroll);
+        let read = (!reading_none).then(|| {
+            (
+                counts_section(&model.counts, theme),
+                attention_section(&model, theme, &mut reveals, cx),
+                stores_section(&model, theme, &mut reveals, cx),
+            )
+        });
+        // Up and Down walk the rows, which are buttons.
+        let screen = link_focus_then(
+            v_flex().id("external-secrets-set"),
+            &self.focus,
+            reveals.after_move(Rc::new(|_, _| {})),
+        )
+        .track_focus(&self.focus)
+        .size_full()
+        .min_w_0()
+        .p_4()
+        .gap_4()
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .overflow_y_scroll()
+        .track_scroll(&self.scroll)
+        .child(
+            div()
+                .text_lg()
+                .child(format!("External Secrets · {}", self.label)),
+        )
+        .child(members_section(&model, theme))
+        .when(reading_none, |el| {
+            el.child(note(
+                "external-secrets-set-status",
+                NO_MEMBER_COUNTS.to_owned(),
+                theme.muted_foreground,
+            ))
+        })
+        .when_some(read, |el, (counts, attention, stores)| {
+            el.child(counts).child(attention).child(stores).children(
+                model.notes.iter().enumerate().map(|(i, text)| {
+                    note(
+                        ("external-secrets-set-note", i),
+                        text.clone(),
+                        theme.muted_foreground,
+                    )
+                }),
+            )
+        });
+        div()
             .size_full()
             .min_w_0()
-            .p_4()
-            .gap_4()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(
-                div()
-                    .text_lg()
-                    .child(format!("External Secrets · {}", self.label)),
-            )
-            .child(members_section(&model, theme))
-            .when(reading_none, |el| {
-                el.child(note(
-                    "external-secrets-set-status",
-                    NO_MEMBER_COUNTS.to_owned(),
-                    theme.muted_foreground,
-                ))
-            })
-            .when(!reading_none, |el| {
-                el.child(counts_section(&model.counts, theme))
-                    .child(attention_section(&model, theme))
-                    .child(stores_section(&model, theme))
-                    .children(model.notes.iter().enumerate().map(|(i, text)| {
-                        note(
-                            ("external-secrets-set-note", i),
-                            text.clone(),
-                            theme.muted_foreground,
-                        )
-                    }))
+            .relative()
+            .child(screen)
+            // The pane's focus ring, for Tab.
+            .when(self.focus.is_focused(window), |el| {
+                el.child(
+                    super::theme::pane_focus_ring(theme)
+                        .id("external-secrets-set-focus-ring")
+                        .test_support(),
+                )
             })
     }
 }

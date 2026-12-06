@@ -233,7 +233,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-33 Use the app from the keyboard
 - **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q. Tab and
   Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the
-  dock's tab (a text field and a shell keep Tab for themselves). The header's namespace and watch-mode buttons are not
+  dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
+  External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
+  where Space and Enter work it) take their turn there too. On the home screen, the dashboards and a set's External
+  Secrets screen Up and Down move between their controls, scrolling each into view, and Enter opens it. The header's namespace and watch-mode buttons are not
   Tab stops; they work by mouse and from the command palette. The namespace picker takes focus as it opens, Tab,
   Shift-Tab and the arrows go round its controls, and Esc closes it and returns focus to its button; a dialog closes
   it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor (while I am choosing several clusters, Space adds or removes the cluster under the cursor and Enter does nothing); Cmd-Shift-F (or `/`
@@ -776,7 +779,14 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
   columns that only some clusters return are shown with blank cells for the others. One unreachable member shows a
   note and doesn't block the others' rows.
-- Tests: unit, e2e.
+- While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
+  object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
+  the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
+  disconnected or changed adds nothing.
+- The set's header has a namespace filter of its own, over the list of a namespaced kind. It offers the namespaces
+  the members' rows of that kind are in (any other can be typed), narrows every member's rows, stays as the kind
+  changes, is not saved, and leaves each cluster's own filter and watches as they were.
+- Tests: unit, ui (`workspace_set_find_tests.rs`), e2e.
 
 ### UP-85 Compare a cluster set at a glance
 - **When** I open the dashboard of a cluster set.
@@ -849,7 +859,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
-- **Snooze for 1 hour** in the Alerts menu removes that entry from the badge for an hour. It stays in the inbox and new problems still notify.
+- **Snooze for 1, 4 or 24 hours** in the Alerts menu removes that entry from the badge for that long. It stays in the inbox and new problems still notify. **Unsnooze** on a snoozed entry brings it back at once. Both act on that entry alone, never on another cluster's alert.
 - The inbox is kept across restarts, incidents of clusters with alerts off included: up to 20 for each cluster and 100 in
   the menu. An entry from an earlier run says when it was raised, keeps its acknowledgement and snooze, and shows once
   its context points at the API server it was raised on; opening it goes to that context only while it still does. A
@@ -1189,7 +1199,8 @@ Deferred until cluster sets are scheduled (#199).
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
   entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
   (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
-  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included. Tab reaches
+  the switch as any control in Settings, and Space or Enter on it works it as a click does.
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 

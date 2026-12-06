@@ -21,8 +21,9 @@
 //!   incidents of clusters with alerts off included. One from an earlier run is listed once its
 //!   context shows the server it was raised on, and until then is only kept on disk. It opens
 //!   that context only while it still has that server.
-//! - **Snooze and test.** Snoozing one inbox entry hides it from the badge for an hour. Settings
-//!   can send a test notification and reports its result separately from real alerts.
+//! - **Snooze and test.** Snoozing one inbox entry hides it from the badge for 1, 4 or 24 hours,
+//!   and Unsnooze brings it back at once. Both act on the entry's tag, an opaque inbox-entry ID
+//!   (not a cluster name; the entry itself belongs to one cluster). Settings can send a test notification and reports its result separately from real alerts.
 
 // module-tests: alert_center_tests.rs
 
@@ -75,7 +76,17 @@ const MAX_HELD: usize = 20;
 /// How often a pass runs with no change, since the engine's cooldowns pass with time.
 const PASS_EVERY: Duration = Duration::from_secs(15);
 
-const SNOOZE_FOR: SignedDuration = SignedDuration::from_secs(60 * 60);
+/// The snooze lengths the Alerts menu offers, in hours. A request for any other length is
+/// rounded to the nearest one that is not shorter, and one past the longest takes the longest.
+const SNOOZE_HOURS: [u32; 3] = [1, 4, 24];
+
+fn snooze_for(hours: u32) -> SignedDuration {
+    let hours = SNOOZE_HOURS
+        .into_iter()
+        .find(|offered| *offered >= hours)
+        .unwrap_or(SNOOZE_HOURS[SNOOZE_HOURS.len() - 1]);
+    SignedDuration::from_secs(i64::from(hours) * 60 * 60)
+}
 const TEST_TAG: &str = "flint-test-notification";
 
 /// The shortest time between two passes, so a burst of feed changes is one pass.
@@ -118,11 +129,21 @@ pub struct AcknowledgeAlert {
     pub tag: String,
 }
 
-/// Snooze one alert in the inbox for an hour.
+/// Snooze one alert in the inbox for 1, 4 or 24 hours (1 when `hours` is left out).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct SnoozeAlert {
+    pub tag: String,
+    #[serde(default)]
+    pub hours: u32,
+}
+
+/// End the snooze of one alert in the inbox.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct UnsnoozeAlert {
     pub tag: String,
 }
 
@@ -1061,14 +1082,27 @@ impl AlertTracker {
     }
 
     /// Snoozes a stored entry once, until its snooze expires or it is acknowledged.
-    pub fn snooze(&mut self, tag: &str, now: Timestamp) -> bool {
+    pub fn snooze(&mut self, tag: &str, now: Timestamp, hours: u32) -> bool {
         let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag) else {
             return false;
         };
         if alert.acknowledged || alert.snoozed_until.is_some() {
             return false;
         }
-        alert.snoozed_until = Some(now + SNOOZE_FOR);
+        alert.snoozed_until = Some(now + snooze_for(hours));
+        alert.changed();
+        true
+    }
+
+    /// Ends a snooze at once. Returns whether the entry was snoozed.
+    pub fn unsnooze(&mut self, tag: &str) -> bool {
+        let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag) else {
+            return false;
+        };
+        if alert.snoozed_until.is_none() {
+            return false;
+        }
+        alert.snoozed_until = None;
         alert.changed();
         true
     }
@@ -2285,7 +2319,18 @@ pub(in crate::ui) fn install_full(
     let c = center.clone();
     cx.on_action(move |action: &SnoozeAlert, cx| {
         c.update(cx, |center, cx| {
-            if center.tracker.snooze(&action.tag, Timestamp::now()) {
+            if center
+                .tracker
+                .snooze(&action.tag, Timestamp::now(), action.hours)
+            {
+                cx.notify();
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |action: &UnsnoozeAlert, cx| {
+        c.update(cx, |center, cx| {
+            if center.tracker.unsnooze(&action.tag) {
                 cx.notify();
             }
         });
@@ -2468,9 +2513,23 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                                 registry::on_click(AcknowledgeAlert { tag: tag.clone() }),
                             ));
                         if alert.snoozed_until.is_none() {
-                            menu = menu
-                                .item(PopupMenuItem::new("Snooze for 1 hour").on_click(
-                                    registry::on_click(SnoozeAlert { tag: tag.clone() }),
+                            for hours in SNOOZE_HOURS {
+                                let label = if hours == 1 {
+                                    "Snooze for 1 hour".to_owned()
+                                } else {
+                                    format!("Snooze for {hours} hours")
+                                };
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    registry::on_click(SnoozeAlert {
+                                        tag: tag.clone(),
+                                        hours,
+                                    }),
+                                ));
+                            }
+                        } else {
+                            menu =
+                                menu.item(PopupMenuItem::new("Unsnooze").on_click(
+                                    registry::on_click(UnsnoozeAlert { tag: tag.clone() }),
                                 ));
                         }
                     }

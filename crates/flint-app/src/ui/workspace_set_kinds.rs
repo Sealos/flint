@@ -22,6 +22,7 @@ impl Workspace {
                 .update(cx, |nav, cx| nav.set_cluster_set(None, None, cx));
             self.load_nav_more(cx);
             self.refresh_folding(cx);
+            self.refresh_switcher_later(cx);
             return;
         };
         let members = self.member_kinds(&run.members, cx);
@@ -58,6 +59,7 @@ impl Workspace {
         });
         self.release_held(ready, &kind, cx);
         self.refresh_set_external_secrets(cx);
+        self.refresh_switcher_later(cx);
     }
 
     #[cfg(test)]
