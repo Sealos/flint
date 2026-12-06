@@ -2,12 +2,11 @@
 //! cluster's `demo` fixtures (Service and Deployment `web`, Helm release `podinfo`).
 //!
 //! These run only with `FLINT_E2E_BACKEND=kind` and `FLINT_TEST_KUBECONFIG` (docs/TESTING.md): the
-//! fake API server has no real HTTP server behind a forward and no `helm` release. Without them
-//! they print why and pass. macOS runners have no Docker, so this is a developer Mac's check.
+//! fake API server has no real HTTP server behind a forward and no readable `helm` release.
+//! Without them they print why and pass. macOS runners have no Docker, so this is a developer Mac's check.
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -29,22 +28,6 @@ fn kind_cluster() -> Result<Option<TestCluster>> {
     // Not just a local URL: a tunnel to a real cluster is one too.
     cluster.verify_local_kind()?;
     Ok(Some(cluster))
-}
-
-/// The first `helm` on this test's own `PATH`: the app's `PATH` is fixed by the harness, so it is
-/// given this one by its settings. Flint refuses a `helm` that other accounts could replace, so
-/// on a Mac where `helm` lives in a shared store, put a copy of your own first on `PATH`.
-fn helm_setting() -> Result<String> {
-    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("helm"))
-        .find(|candidate| {
-            candidate
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .ok_or_else(|| anyhow::anyhow!("no executable helm in an absolute PATH folder"))?;
-    Ok(format!("helm = \"{}\"\n", found.display()))
 }
 
 /// The panel's rows, if a port-forward panel is open.
@@ -210,12 +193,12 @@ fn first_web_pod(app: &App) -> Result<String> {
 // covers UP-71, UP-72: the Helm tab lists the fixtures' `podinfo` release as deployed with its
 // chart, and selects it.
 #[test]
-#[ignore = "app e2e on kind: needs macOS with a GUI session, the dev cluster and helm (see docs/TESTING.md)"]
+#[ignore = "app e2e on kind: needs macOS with a GUI session and the dev cluster (see docs/TESTING.md)"]
 fn up_71_72_helm_tab_on_kind() -> Result<()> {
     let Some(cluster) = kind_cluster()? else {
         return Ok(());
     };
-    let app = App::launch(AppOptions::new(&cluster.kubeconfig).settings(&helm_setting()?))?;
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
     app.dispatch(
         "workspace::ShowHelmReleases",
