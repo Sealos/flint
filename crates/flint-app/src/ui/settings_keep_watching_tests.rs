@@ -361,6 +361,7 @@ async fn tab_reaches_a_rows_sign_in_switch_and_space_works_it(cx: &mut TestAppCo
             workspace.read(cx).settings_sign_in_held("kind-alpha")
         })
         .await;
+        assert!(focused(cx), "the switch keeps focus after Space");
         t.press(cx, "enter");
         cx.run_until_parked();
         assert_eq!(
