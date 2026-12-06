@@ -1,5 +1,7 @@
 # Helm through the user's `helm` CLI, not an SDK
 
+**Status:** reads superseded by [ADR-0025](./0025-read-helm-releases-natively.md) (#1088).
+
 Helm's SDK only exists in Go, and Flint's core is Rust. For listing, history, values, upgrade, rollback, and
 uninstall, Flint runs the user's `helm` binary with `--kube-context`, JSON output where Helm supports it, and
 a kubeconfig of its own written for the run. This needs

@@ -1154,6 +1154,7 @@ async fn an_edit_typed_during_admission_is_kept(cx: &mut TestAppContext) {
             let members = ws.sets.running.as_ref().unwrap().members.clone();
             ws.sets.opening = Some(PendingOpen {
                 token: 99,
+                pins: Vec::new(),
                 set_id: None,
             });
             let opened = OpenedSet {
@@ -3834,4 +3835,177 @@ async fn a_home_cluster_is_held_to_its_own_checks_not_a_set_row(cx: &mut TestApp
         ws.home_member_blocked(&beta, cx)
     });
     assert!(own.is_some(), "its own pause still refuses it");
+}
+
+// covers UP-83: a saved set's members are changed by choosing them again, within the limits, and
+// the open view opens again on what was saved.
+#[gpui_kit::test]
+async fn editing_a_saved_sets_members_saves_them_and_opens_it_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    saved.open(cx);
+    t.wait_for_element(cx, "edit-cluster-set").await;
+
+    t.dispatch(
+        cx,
+        "cluster_sets::EditClusterSet",
+        json!({ "name": "saved" }),
+    )
+    .unwrap();
+    t.wait_for_element(cx, "editing-set").await;
+    assert!(
+        t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+            .is_err(),
+        "nothing changed yet"
+    );
+    assert!(
+        t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+            .is_err(),
+        "the choice edits the set"
+    );
+    pick(cx, t, "kind-beta");
+    assert!(
+        t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+            .is_err(),
+        "one is not a set"
+    );
+    pick(cx, t, "kind-beta");
+    pick(cx, t, "kind-gamma");
+    assert_eq!(t.settings_toml(), saved.settings, "choosing writes nothing");
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets
+            .running
+            .as_ref()
+            .is_some_and(|run| run.members.len() == 3)
+    })
+    .await;
+    assert_eq!(saved.members(cx), THREE);
+    let (picking, editing, members) = t.workspace.read_with(cx, |ws, _| {
+        let members: Vec<String> = ws.sets.saved[0]
+            .members
+            .iter()
+            .map(|pin| pin.context.clone())
+            .collect();
+        (ws.sets.picking, ws.sets.editing.is_some(), members)
+    });
+    assert!(!picking && !editing);
+    assert_eq!(members, THREE);
+    assert!(t.label(cx, "set-members-stale").is_none());
+}
+
+// Cancel leaves the saved set as it was, and a member gone from kubeconfig can still be removed.
+#[gpui_kit::test]
+async fn a_member_gone_from_kubeconfig_can_be_removed_and_cancel_writes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &THREE).await;
+    let t = &saved.t;
+    let edit = json!({ "name": "saved" });
+    t.dispatch(cx, "cluster_sets::EditClusterSet", edit.clone())
+        .unwrap();
+    pick(cx, t, "kind-gamma");
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    assert_eq!(t.settings_toml(), saved.settings, "cancelled");
+
+    std::fs::write(&saved.last, kubeconfig_yaml(&[("kind-other", SPARE.1)])).unwrap();
+    saved.reload(cx).await;
+    t.dispatch(cx, "cluster_sets::EditClusterSet", edit)
+        .unwrap();
+    t.wait_for_element(cx, "edit-member-kind-gamma").await;
+    assert_eq!(
+        t.label(cx, "edit-member-kind-gamma").as_deref(),
+        Some("kind-gamma (unavailable)")
+    );
+    pick(cx, t, "kind-gamma");
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).sets.saved[0].members.len() == 2
+    })
+    .await;
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.sets.is_open()));
+}
+
+// Deleting the set being edited ends the choice.
+#[gpui_kit::test]
+async fn deleting_the_set_being_edited_ends_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    let name = json!({ "name": "saved" });
+    t.dispatch(cx, "cluster_sets::EditClusterSet", name.clone())
+        .unwrap();
+    t.dispatch(cx, "cluster_sets::DeleteClusterSet", name)
+        .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
+        .await;
+    t.click(cx, "ok");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.saved.is_empty() && !ws.sets.picking && ws.sets.editing.is_none()
+    })
+    .await;
+}
+
+// Edit Members is refused while clusters are being chosen, and a refused write reads the saved
+// sets again and ends the choice.
+#[gpui_kit::test]
+async fn a_refused_member_edit_reads_the_saved_sets_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    let edit = json!({ "name": "saved" });
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    assert!(
+        t.dispatch(cx, "cluster_sets::EditClusterSet", edit.clone())
+            .is_err(),
+        "a choice in progress is not replaced"
+    );
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+
+    t.dispatch(cx, "cluster_sets::EditClusterSet", edit.clone())
+        .unwrap();
+    pick(cx, t, "kind-gamma");
+    // The set changes on disk meanwhile.
+    flint_core::cluster_sets::delete_cluster_set(
+        dir.path(),
+        &t.workspace
+            .read_with(cx, |ws, _| ws.sets.saved[0].id.clone()),
+    )
+    .unwrap();
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.error.is_some() && ws.sets.saved.is_empty() && ws.sets.editing.is_none()
+    })
+    .await;
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.sets.picking));
+}
+
+// Home lists the saved sets; opening Home connects nothing.
+#[gpui_kit::test]
+async fn home_lists_the_saved_sets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    t.wait_for_label(
+        cx,
+        "home-set-saved",
+        "saved: 2 clusters · 2 of 2 not fully checked",
+    )
+    .await;
 }

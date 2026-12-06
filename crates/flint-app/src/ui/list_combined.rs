@@ -1911,9 +1911,13 @@ impl Render for CombinedResourceList {
                                     uniform_list("rows", lines, processor)
                                         .track_scroll(&self.scroll)
                                         .flex_1()
-                                        .text_sm(),
+                                        .text_sm()
+                                        // Observed: the rows' own viewport, below the header.
+                                        .test_support(),
                                 ),
-                        ),
+                        )
+                        // Observed: automation presses a row wider than the pane where it is in view.
+                        .test_support(),
                 )
                 .child(super::list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),

@@ -485,6 +485,46 @@ fn up_43_spot_errors_in_a_log_stream() -> Result<()> {
 // covers UP-40
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_40_previous_logs_of_a_restarted_sidecar() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    // The app container never restarted; the sidecar did.
+    let pod = "multi";
+    fake.add_pod(
+        FakePod::new("demo", pod, &["app", "sidecar"])
+            .label("app", pod)
+            .restarted("sidecar"),
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    let state = open_live(&app, "pods", 18)?;
+    let row_id = state["list"]["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == pod))
+        .and_then(|r| r["id"].as_str())
+        .expect("the pod's row")
+        .to_owned();
+    app.right_click(&row_id)?;
+    app.wait_for("/detail/name", Equals(pod.into()))?;
+    let state = app.wait_for(
+        "/menu/entries",
+        Any(
+            json!({"label": "Previous Logs", "enabled": true, "submenu": [
+                {"label": "sidecar", "enabled": true},
+            ]}),
+        ),
+    )?;
+    let logs = state["menu"]["entries"]
+        .as_array()
+        .and_then(|e| e.iter().find(|e| e["label"] == "Logs"))
+        .expect("Logs");
+    assert_eq!(logs["submenu"].as_array().map(Vec::len), Some(2), "{logs}");
+    Ok(())
+}
+
+// covers UP-40
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_40_pick_a_container_and_read_the_previous_instance() -> Result<()> {
     let cluster = TestCluster::fake(Options::default())?;
     let fake = cluster.fake_server().expect("a fake server");

@@ -24,7 +24,7 @@ use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Guards};
 use super::super::settings_draft::Change;
 use super::super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters, Inputs,
     RemoveKubeconfigPath, TextField, UNPROTECT_ON_DISK, UNPROTECT_STALE, UNPROTECT_TEXT,
     UNPROTECT_TITLE, content_row, with_kubeconfig,
@@ -60,7 +60,6 @@ impl Workspace {
             .when::<EditLogBufferMib>(editable)
             .when::<EditLogTotalMib>(editable)
             .when::<EditPathOverride>(editable)
-            .when::<EditHelmPath>(editable)
             .when::<AddKubeconfigPath>(editable)
             .when::<RemoveKubeconfigPath>(editable)
             .when::<ChooseKubeconfigPaths>(editable)
@@ -84,9 +83,6 @@ impl Workspace {
         })
         .bind::<EditPathOverride>(|ws, action, window, cx| {
             ws.set_settings_text(TextField::Path, action.path.clone(), window, cx)
-        })
-        .bind::<EditHelmPath>(|ws, action, window, cx| {
-            ws.set_settings_text(TextField::Helm, action.path.clone(), window, cx)
         })
         .bind::<AddKubeconfigPath>(|ws, action, _, cx| {
             ws.add_kubeconfig_paths(vec![PathBuf::from(&action.path)], cx)

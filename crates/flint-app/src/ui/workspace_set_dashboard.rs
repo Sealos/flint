@@ -511,6 +511,7 @@ impl Workspace {
             disconnected: run.disconnected.clone(),
         };
         let (set_id, left_out) = (run.set_id.clone(), run.left_out.clone());
+        let opened = run.opened.clone();
         let list = run.list.clone();
         self.close_set_detail(cx);
         self.show_set(
@@ -524,6 +525,7 @@ impl Workspace {
         if let Some(run) = &mut self.sets.running {
             run.set_id = set_id;
             run.left_out = left_out;
+            run.opened = opened;
         }
         // Only now: a member that changed must not count as serving, even for a moment.
         self.refresh_set_kinds(cx);

@@ -30,6 +30,8 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 base64.workspace = true
+# Helm release records for the fake API.
+flate2.workspace = true
 tokio-tungstenite.workspace = true
 anyhow.workspace = true
 # Scratch config directories for the app.

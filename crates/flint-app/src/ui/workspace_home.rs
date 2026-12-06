@@ -30,6 +30,7 @@ use super::super::dashboard::set::AGE_OUT_INTERVAL;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
+use super::super::home_sets;
 use super::super::keep_watching;
 use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
@@ -521,9 +522,16 @@ impl Workspace {
             .expandable(self.home.problems_expanded)
         };
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
+        let sets = home_sets::rank(self.sets.saved(), |cluster| {
+            watched
+                .iter()
+                .find(|watched| watched.cluster == cluster)
+                .and_then(|watched| watched.card.map(|home| &home.card))
+        });
         HomeView {
             worst_first: !self.home.sidebar_order,
             watched,
+            sets,
             fleet,
             problems,
             error: self.home.sign_in_error.clone(),
@@ -1042,9 +1050,19 @@ impl Workspace {
 
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn home_state(&self, cx: &App) -> super::super::view_state::Main {
-        use super::super::view_state::{HomeCardState, HomeRowState, Main, level_name};
+        use super::super::view_state::{
+            HomeCardState, HomeRowState, HomeSetState, Main, level_name,
+        };
         let view = self.home_view(cx);
         Main::Home {
+            sets: view
+                .sets
+                .iter()
+                .map(|set| HomeSetState {
+                    name: set.name.clone(),
+                    line: set.line.clone(),
+                })
+                .collect(),
             coverage: home::Coverage::of(&view.watched).line(),
             worst_first: view.worst_first,
             problems: view.problems.view_state(),
