@@ -233,7 +233,7 @@ impl Workspace {
             .then(|| format!("{cluster} does not serve {}", action.kind))
     }
 
-    fn set_object_entry(
+    pub(in crate::ui) fn set_object_entry(
         &self,
         cluster: &str,
         kind: &str,

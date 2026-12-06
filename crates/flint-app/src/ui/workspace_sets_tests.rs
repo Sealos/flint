@@ -2923,21 +2923,38 @@ async fn saving_chosen_clusters_leaves_choosing(cx: &mut TestAppContext) {
     });
 }
 
-// #759: with a set open there is no namespace filter to change, so its actions are off.
+// #759, #1068: with a set open the namespace actions change the set's own filter and never a
+// cluster's saved one.
 #[gpui_kit::test]
-async fn an_open_set_has_no_namespace_filter_actions(cx: &mut TestAppContext) {
+async fn an_open_sets_namespace_actions_change_only_its_filter(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
     open_both(cx, &t).await;
+    let set_filter = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .namespaces()
+                .to_vec()
+        })
+    };
     for (action, args) in [
         ("workspace::SetNamespaces", json!({ "namespaces": ["a"] })),
-        ("workspace::ToggleNamespace", json!({ "namespace": "a" })),
-        ("workspace::AddNamespace", json!({ "namespace": "a" })),
+        ("workspace::ToggleNamespace", json!({ "namespace": "b" })),
+        ("workspace::AddNamespace", json!({ "namespace": "c" })),
     ] {
-        assert!(
-            t.dispatch(cx, action, args).is_err(),
-            "{action} is refused in a set"
-        );
+        t.dispatch(cx, action, args).unwrap();
+    }
+    assert_eq!(set_filter(cx), ["a", "b", "c"]);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let own = t
+            .workspace
+            .read_with(cx, |ws, _| ws.namespace_filter_of(&cluster.to_owned()));
+        assert!(own.is_empty(), "{cluster}: {own:?}");
     }
 }
 

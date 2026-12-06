@@ -732,6 +732,7 @@ impl Workspace {
             index: Index::new(&entries, &[]),
             loading: self.cluster.is_some() && !entries.is_empty(),
             discovery_failed,
+            unreadable: false,
             on_view,
             recent: self.history.recent(),
         };

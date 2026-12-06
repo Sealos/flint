@@ -541,12 +541,14 @@ impl CombinedResourceList {
     }
 
     pub fn set_namespaces(&mut self, namespaces: Vec<String>, cx: &mut Context<Self>) {
-        if self.query.namespaces != namespaces {
+        // Choosing namespaces asks for those, so a narrowing to chosen objects ends, even
+        // when the choice is the one already made.
+        let narrowed = self.end_objects();
+        if narrowed || self.query.namespaces != namespaces {
             self.query.namespaces = namespaces;
-            // Choosing namespaces asks for those, so a dashboard's narrowing ends.
-            self.end_objects();
             self.remeasure = true;
             self.recompute(cx);
+            cx.notify();
         }
     }
 
@@ -582,12 +584,36 @@ impl CombinedResourceList {
         }
         self.suspended_text = Some(self.query.text.clone());
         self.objects_label = Some(label);
+        // The row already shown stays selected when it is one of them: leaving it would ask
+        // about an edit of it that is not being left.
+        let keeps = self.selected_in(&objects);
         self.query.objects = Some(objects);
         self.query.clusters.clear();
-        self.hide_rows(cx);
+        if keeps {
+            self.filter_revision += 1;
+            self.view = Arc::new(CombinedView::default());
+            self.view_ready = false;
+        } else {
+            self.hide_rows(cx);
+        }
         self.remeasure = true;
         self.recompute(cx);
         cx.notify();
+    }
+
+    /// Whether the selected row is one of `objects`.
+    fn selected_in(&self, objects: &CombinedObjects) -> bool {
+        let Some(id) = &self.selected else {
+            return false;
+        };
+        let list = &self.shown.list;
+        list.members()
+            .iter()
+            .position(|m| *m.cluster() == *id.cluster)
+            .and_then(|member| list.find_row(member, &id.uid))
+            .is_some_and(|row| {
+                objects.holds(&id.cluster, row.namespace.as_deref(), &row.name, &id.uid)
+            })
     }
 
     /// Shows only `cluster`'s rows, and every object of them.
@@ -629,6 +655,11 @@ impl CombinedResourceList {
     }
 
     fn on_show_all(&mut self, _: &ShowAllCombinedRows, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_all(cx);
+    }
+
+    /// Ends a narrowing to chosen objects, if there is one.
+    pub fn show_all(&mut self, cx: &mut Context<Self>) {
         if self.end_objects() {
             self.remeasure = true;
             self.recompute(cx);
@@ -709,10 +740,7 @@ impl CombinedResourceList {
         let restart = std::mem::take(&mut self.remeasure);
         let revision = self.filter_revision;
         let job_source = source.clone();
-        let keep = self.problems.member_filter(
-            source.kind.as_ref(),
-            source.list.members().iter().map(|m| m.cluster()),
-        );
+        let keep = self.problem_keep(&source);
         let job = cx.background_spawn(async move {
             compute_view(
                 &job_source,
@@ -1061,13 +1089,22 @@ impl CombinedResourceList {
     /// source, then on the one drawn.
     fn problems_hide(&self, id: &CombinedRowId) -> bool {
         [&self.latest, &self.shown].into_iter().any(|source| {
-            self.problems
-                .member_filter(
-                    source.kind.as_ref(),
-                    source.list.members().iter().map(|m| m.cluster()),
-                )
+            self.problem_keep(source)
                 .is_some_and(|keep| problems_hide(source, &keep, id))
         })
+    }
+
+    /// What the Problems toggle keeps of `source`. Not while the list is narrowed to chosen
+    /// objects: they were asked for by name, healthy or not, and the toggle applies again
+    /// once the narrowing ends.
+    fn problem_keep(&self, source: &CombinedSource) -> Option<MemberFilter> {
+        if self.query.objects.is_some() {
+            return None;
+        }
+        self.problems.member_filter(
+            source.kind.as_ref(),
+            source.list.members().iter().map(|m| m.cluster()),
+        )
     }
 
     /// Ends a selection the filter hides, so its detail closes and it is no action's target.

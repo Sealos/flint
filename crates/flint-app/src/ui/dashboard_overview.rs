@@ -483,6 +483,7 @@ pub fn inventory_panel(
             kind: kind.to_owned(),
             cluster: Some(scope.cluster.clone()),
             server: scope.server.clone(),
+            ..Default::default()
         },
     };
     InventoryPanel {

@@ -680,6 +680,10 @@ pub struct OpenView {
     /// With `cluster`: and its context still points at this API server.
     #[serde(default)]
     pub server: Option<String>,
+    /// Only if the cluster set called this is still the open one, as the resource switcher
+    /// listed it; refused otherwise.
+    #[serde(default)]
+    pub set: Option<String>,
 }
 
 /// Open the list of a kind on the active cluster with one of its objects selected, and its

@@ -498,6 +498,8 @@ impl Workspace {
             return;
         };
         if run.kind == kind {
+            // Opening the kind again shows all of it, as a single cluster's list does.
+            run.list.update(cx, |list, cx| list.show_all(cx));
             let focus = run.list.read(cx).focus_handle().clone();
             self.close_set_dashboard(window, cx);
             window.focus(&focus, cx);

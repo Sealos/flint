@@ -189,6 +189,8 @@ pub struct SwitcherScope {
     pub loading: bool,
     /// The cluster's discovery failed: no kinds are coming.
     pub discovery_failed: bool,
+    /// No member of the open set can be read now.
+    pub unreadable: bool,
     /// The cluster watches only the kinds open in a view.
     pub on_view: bool,
     /// The objects opened lately, latest first: listed first while nothing is typed.
@@ -230,6 +232,7 @@ struct Resources {
     /// The objects are still being read from the stores.
     loading: bool,
     discovery_failed: bool,
+    unreadable: bool,
     on_view: bool,
     search: Search,
     recent: Vec<(flint_core::KindId, super::switcher_model::Object)>,
@@ -246,6 +249,7 @@ impl Resources {
             index: Arc::new(scope.index),
             loading: scope.loading,
             discovery_failed: scope.discovery_failed,
+            unreadable: scope.unreadable,
             on_view: scope.on_view,
             search: Search::default(),
             recent: scope.recent,
@@ -816,6 +820,12 @@ impl CommandPalette {
                         }
                         (None, None) => (None, None),
                     };
+                // A kind of a set's list names the set, so it is refused once that is closed.
+                let set = resources
+                    .cluster_id
+                    .is_none()
+                    .then(|| resources.cluster.as_ref().map(ToString::to_string))
+                    .flatten();
                 let (name, args) = match &item.object {
                     None => (
                         OpenView::name_for_type(),
@@ -823,6 +833,7 @@ impl CommandPalette {
                             "kind": kind,
                             "cluster": cluster,
                             "server": server,
+                            "set": set,
                         }),
                     ),
                     Some(object) => (
@@ -1325,6 +1336,8 @@ fn resources_footer(resources: &Resources, rows: usize) -> SharedString {
     if rows == 0 {
         return if index.items.is_empty() && resources.loading {
             "Reading the objects in memory…".into()
+        } else if index.items.is_empty() && resources.unreadable {
+            "No member of this set can be read now".into()
         } else if index.items.is_empty() && resources.discovery_failed {
             "No kinds: discovery failed".into()
         } else if index.items.is_empty() {

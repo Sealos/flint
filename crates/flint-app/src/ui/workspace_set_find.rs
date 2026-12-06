@@ -15,6 +15,14 @@ use super::super::keys::SwitcherKey;
 use super::{RunningSet, Workspace};
 
 impl Workspace {
+    /// Whether the open cluster set is the one called `label`.
+    pub(in super::super) fn set_is_open_as(&self, label: &str) -> bool {
+        self.sets
+            .running
+            .as_ref()
+            .is_some_and(|run| run.label == label)
+    }
+
     /// The open set, while its combined list is what the main area shows.
     pub(in super::super) fn set_list_shown(&self, cx: &App) -> Option<&RunningSet> {
         self.sets
@@ -24,11 +32,15 @@ impl Workspace {
     }
 
     /// Whether the set's header offers its namespace filter: its list is shown, of a kind that
-    /// has namespaces.
+    /// any member that serves it has in namespaces (whichever member comes first).
     pub(in super::super) fn set_namespace_filter_shown(&self, cx: &App) -> bool {
         self.set_list_shown(cx).is_some_and(|run| {
-            self.view_entry(run.kind.as_str(), cx)
-                .is_none_or(|entry| entry.namespaced)
+            let scopes: Vec<bool> = run
+                .current_members()
+                .filter_map(|m| self.set_object_entry(m.context(), run.kind.as_str(), cx))
+                .map(|entry| entry.namespaced)
+                .collect();
+            scopes.is_empty() || scopes.contains(&true)
         })
     }
 
@@ -60,6 +72,17 @@ impl Workspace {
         let Some(run) = &self.sets.running else {
             return self.namespaces.clone();
         };
+        // Read once per rows: the picker draws again with every keystroke and hover.
+        let mut cache = run.namespace_names.borrow_mut();
+        let current = cache.snapshots.len() == run.snapshots.len()
+            && cache
+                .snapshots
+                .iter()
+                .zip(&run.snapshots)
+                .all(|(a, b)| Arc::ptr_eq(a, b));
+        if current {
+            return cache.names.clone();
+        }
         let mut names = BTreeSet::new();
         for snapshot in &run.snapshots {
             // Rows are in namespace order: each namespace is looked up once per member.
@@ -71,7 +94,9 @@ impl Workspace {
                 }
             }
         }
-        names.into_iter().map(str::to_owned).collect()
+        cache.names = names.into_iter().map(str::to_owned).collect();
+        cache.snapshots = run.snapshots.clone();
+        cache.names.clone()
     }
 
     /// What Open Kind… offers in a set: every kind a member serves, saying on how many when
@@ -134,7 +159,8 @@ impl Workspace {
         let model = self.model.read(cx);
         let members = self.readable_members(cx);
         let discovery_failed = entries.is_empty()
-            && run.members.iter().all(|m| {
+            && !members.is_empty()
+            && members.iter().all(|(m, _)| {
                 model
                     .discovered(m.context())
                     .is_some_and(|d| d.discovery.is_none() && d.error.is_some())
@@ -168,6 +194,7 @@ impl Workspace {
             index: Index::new(&entries, &[]),
             loading: !entries.is_empty() && !members.is_empty(),
             discovery_failed,
+            unreadable: members.is_empty(),
             on_view,
             recent: Vec::new(),
         };
@@ -227,6 +254,13 @@ impl Workspace {
             let _ = this.update(cx, |ws, cx| ws.refresh_switcher(cx));
         });
     }
+}
+
+/// What the namespaces last offered were read from.
+#[derive(Default)]
+pub(in super::super) struct NamespaceNames {
+    snapshots: Vec<Arc<flint_core::KindSnapshot>>,
+    names: Vec<String>,
 }
 
 /// The kinds of `discovery` that can be listed, in navigation order.

@@ -313,3 +313,56 @@ async fn choosing_namespaces_ends_a_narrowing(cx: &mut TestAppContext) {
     .unwrap();
     assert!(list.read_with(cx, |list, _| list.objects_label().is_none()));
 }
+
+fn narrow_to_one_object(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> gpui_kit::Entity<crate::ui::list::combined::CombinedResourceList> {
+    let list = t
+        .workspace
+        .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().list.clone());
+    list.update(cx, |list, cx| {
+        let mut objects = flint_core::combined::CombinedObjects::default();
+        objects.extend("kind-beta", [], ["default/web".to_owned()]);
+        list.show_objects("one".into(), Arc::new(objects), cx);
+    });
+    list
+}
+
+// covers UP-84: choosing all namespaces, or the namespaces already chosen, still ends a narrowing.
+#[gpui_kit::test]
+async fn the_same_namespaces_end_a_narrowing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = connected_set(cx, dir.path()).await;
+    let list = narrow_to_one_object(cx, &t);
+    t.dispatch(cx, "workspace::ShowAllNamespaces", Value::Null)
+        .unwrap();
+    assert!(list.read_with(cx, |list, _| list.objects_label().is_none()));
+
+    t.dispatch(
+        cx,
+        "workspace::SetNamespaces",
+        json!({ "namespaces": ["default"] }),
+    )
+    .unwrap();
+    let list = narrow_to_one_object(cx, &t);
+    t.dispatch(
+        cx,
+        "workspace::SetNamespaces",
+        json!({ "namespaces": ["default"] }),
+    )
+    .unwrap();
+    assert!(list.read_with(cx, |list, _| list.objects_label().is_none()));
+}
+
+// covers UP-84: opening the kind that is already open shows all of it again.
+#[gpui_kit::test]
+async fn opening_the_open_kind_ends_a_narrowing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = connected_set(cx, dir.path()).await;
+    let list = narrow_to_one_object(cx, &t);
+    t.dispatch(cx, "workspace::OpenView", json!({ "kind": "pods" }))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(list.read_with(cx, |list, _| list.objects_label().is_none()));
+}

@@ -976,14 +976,21 @@ impl Workspace {
                     .collect()
             }),
             // Also one the user may not list (Add Namespace to Filter).
-            ArgKind::Namespace => ArgInput::Choices {
-                items: self
-                    .namespace_names()
-                    .into_iter()
-                    .map(Choice::plain)
-                    .collect(),
-                free: true,
-            },
+            ArgKind::Namespace => {
+                // The filter's own actions follow the filter shown: a set's. Any other action
+                // acts on the active cluster.
+                let filter = spec.name == ToggleNamespace::name_for_type()
+                    || spec.name == AddNamespace::name_for_type();
+                let names = if filter {
+                    self.namespace_names()
+                } else {
+                    self.namespaces.clone()
+                };
+                ArgInput::Choices {
+                    items: names.into_iter().map(Choice::plain).collect(),
+                    free: true,
+                }
+            }
             ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
                 choices(self.set_kind_choices(cx))
             }
@@ -1271,6 +1278,13 @@ impl Workspace {
     }
 
     fn check_open_view(&self, action: &OpenView, cx: &App) -> Result<(), ActionError> {
+        if let Some(set) = &action.set
+            && !self.set_is_open_as(set)
+        {
+            return Err(ActionError::rejected::<OpenView>(format!(
+                "listed in {set}, which is not the open cluster set any more"
+            )));
+        }
         self.check_listed_on::<OpenView>(action.cluster.as_deref(), action.server.as_deref(), cx)?;
         match self.view_entry(&action.kind, cx) {
             Some(_) => Ok(()),
@@ -2080,11 +2094,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = self.check_listed_on::<OpenView>(
-            action.cluster.as_deref(),
-            action.server.as_deref(),
-            cx,
-        ) {
+        if let Err(e) = self.check_open_view(action, cx) {
             tracing::warn!("{e}");
             return;
         }
