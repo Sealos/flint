@@ -329,6 +329,7 @@ pub fn consent_row(
     // Deliberately not a registered action: consent comes from this control alone, never from
     // the command palette, a key binding or automation.
     .on_change(move |wanted, _, cx| {
+        eprintln!("DEBUG switch change wanted={wanted} shown={shown:?}");
         if *wanted && shown.is_none() {
             return;
         }
