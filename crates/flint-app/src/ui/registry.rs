@@ -40,7 +40,7 @@ use serde_json::Value;
 
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
-    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications, UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -2424,6 +2424,15 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
+const SNOOZE_ALERT: &[Arg] = &[
+    arg("tag", "the alert's tag", ArgKind::Text),
+    Arg {
+        name: "hours",
+        description: "1, 4 or 24; 1 when left out",
+        required: false,
+        kind: ArgKind::Number,
+    },
+];
 const CLUSTER_ALERTS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -2971,7 +2980,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<SnoozeAlert>(
             "Snooze Alert…",
-            "Snooze one alert for an hour.",
+            "Snooze one alert for 1, 4 or 24 hours (1 when `hours` is left out).",
+            SNOOZE_ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<UnsnoozeAlert>(
+            "Unsnooze Alert…",
+            "End the snooze of one alert.",
             ALERT,
         )
         .of(C::Flint, S::App)
