@@ -261,6 +261,13 @@ fn up_82_a_set_rows_menu_opens_on_its_own_cluster() -> Result<()> {
     seed_pods(&two.a, &[("api", "Running")]);
     seed_pods(&two.b, &[("api", "Running")]);
     let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    // The list and the detail side by side, whatever the screen: in a narrow window a click
+    // brings the detail in front of the rows, where Shift-F10 has no row menu to open.
+    let applied = app.request("resize_window", json!({"width": 1500.0, "height": 800}))?;
+    ensure!(
+        applied["width"].as_f64() == Some(1500.0),
+        "the window did not become 1500 wide: {applied}"
+    );
     connect(&app, A)?;
     open_together(&app, &[A, B])?;
     let state = app.wait_for(ROWS, Test::at_least(2))?;

@@ -332,6 +332,19 @@ async fn columns_are_the_union_with_blanks(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+// A row is as wide as all its columns: automation presses the part inside this viewport, so
+// the viewport is observed and each row is drawn inside it.
+#[gpui_kit::test]
+async fn rows_are_drawn_inside_the_observed_sideways_viewport(cx: &mut TestAppContext) {
+    let (window, _list) = open(cx, fixture());
+    cx.update_window(window, |_, window, _| {
+        let viewport = window.try_find("list-hscroll").expect("observed viewport");
+        let row = window.find("row-ctx-prod/uid-api");
+        assert!(row.path().starts_with(viewport.path()), "{:?}", row.path());
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 async fn sorts_by_cluster_and_keeps_blanks_last(cx: &mut TestAppContext) {
     let (_window, list) = open(cx, fixture());

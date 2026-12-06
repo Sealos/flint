@@ -28,7 +28,8 @@ in [`docs/adr/`](./adr/). The journeys every release must keep working, with sta
 - Current CPU and memory from metrics-server ([ADR-0005](./adr/0005-metrics-server-only.md)).
 - Port-forwarding to pods and services, for the current session only, with open in browser for HTTP ports.
 - A resource diagram: the ownership tree of one namespace's workloads.
-- Helm releases: list, history, values, upgrade, rollback, uninstall ([ADR-0004](./adr/0004-helm-via-cli.md)).
+- Helm releases, read-only: list, details, history, values and manifest
+  ([ADR-0025](./adr/0025-read-helm-releases-natively.md)).
 - A dense, keyboard-first look in the style of Zed, with orange accents, light and dark themes, a command palette and
   a resource switcher.
 - Open source under Apache-2.0.
@@ -64,7 +65,7 @@ in [`docs/adr/`](./adr/). The journeys every release must keep working, with sta
 | YAML and diff | `serde-saphyr`, `tree-sitter-yaml` (syntax errors, path-to-position mapping), `similar` |
 | Schema validation | The cluster's OpenAPI v3 schema, cached per cluster, checked by a JSON Schema validator in Rust |
 | Settings | TOML in `~/Library/Application Support/Flint/` on macOS, `$XDG_CONFIG_HOME/flint/` (default `~/.config/flint/`) on Linux |
-| Helm | The user's `helm` CLI, called as a subprocess |
+| Helm | Release records read from the cluster and decoded in the core ([ADR-0025](./adr/0025-read-helm-releases-natively.md)) |
 | Packaging | macOS: `cargo-packager` (or `cargo-bundle`), universal binary via `lipo`, `codesign` with hardened runtime for both app and DMG, `notarytool` and `stapler`, GitHub Actions on macOS. Linux: an AppImage per architecture built by `scripts/package-appimage.sh` (linuxdeploy and appimagetool), GitHub Actions on Ubuntu ([ADR-0016](./adr/0016-linux-appimage.md)) |
 | Distribution | Signed, notarized DMG on GitHub Releases, plus a Homebrew cask; unsigned Linux AppImages with SHA-256 files on the same releases |
 
@@ -97,7 +98,6 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 │                      ├─ WatchManager ─▶ reflector stores (one per kind)     │
 │                      ├─ Sessions: log streams, exec, port-forwards          │
 │                      └─ Metrics poller (metrics.k8s.io)                     │
-│  HelmRunner (spawns `helm` subprocesses)                                    │
 │  LogAnalysisRunner (spawns `claude`, on a user action only)                 │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -853,17 +853,12 @@ reconnects, and new connections on a cluster signing in through a plugin wait un
 
 ### Helm
 
-`HelmRunner` calls the `helm` CLI with `--kube-context`. It sets `KUBECONFIG` on the subprocess to the same list of
-files Flint loaded, because `--kubeconfig` takes only one file.
-
-- JSON output (`-o json`) is used for `list -A`, `history`, `status`, and `get values`.
-- `get manifest` returns plain YAML.
-- `rollback` and `uninstall` return only an exit code and text.
-- **Upgrade** in v1 means editing values and running `upgrade` again with the same chart. Helm cannot upgrade from
-  release data alone, so the user picks the chart reference (a `repo/chart` known to their local Helm, or an OCI
-  reference). Flint pre-fills it from the release's chart name and version, and passes the edited values with `-f`.
-
-If `helm` is not on the resolved `PATH`, the Helm section shows an install hint ([ADR-0004](./adr/0004-helm-via-cli.md)).
+`flint_core::helm` reads releases from the records Helm keeps in the cluster, with the cluster's read client and
+no `helm` program ([ADR-0025](./adr/0025-read-helm-releases-natively.md)). List requests ask for metadata only, and
+the records the list and history show are then fetched by name, four at a time; each record is decoded with bounded
+memory, keeping only the fields shown. A release in both drivers is read from its Secrets. Every read is held to
+the definition the Helm tab opened on, checked before, during and after it. Upgrade, rollback and uninstall are not
+built (#451).
 
 ## Redaction
 
@@ -1150,9 +1145,7 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   `proxy-url` of its own is refused (`ProxyRefused::SettingsUnreadable`) until the file reads and Flint restarts, and
   the settings error says so; a missing file leaves the environment to decide. Exec credential plugins start with the
   setting's `HTTPS_PROXY` / `NO_PROXY` (both spellings, and `ALL_PROXY` for SOCKS) under the kubeconfig's own `env`,
-  with the URL's credentials removed as for any inherited proxy. `helm` gets the proxy Flint connects through, except
-  a SOCKS one: client-go sends `socks5` names to the proxy and refuses `socks5h`, so a Helm run there is refused
-  (`HelmError::SocksProxy`). The URL is shown, logged and saved in grants only
+  with the URL's credentials removed as for any inherited proxy. The URL is shown, logged and saved in grants only
   as its address, with an opaque keyed digest of its account (`connection::proxy::route_identity`), so a changed
   proxy or account voids trust, unlocks and keep watching like any other route change. `ProxySetting`'s
   `Debug` hides the credentials too.
@@ -1226,7 +1219,6 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   (`ClusterError::ExecPlugin`, which keeps the plugin's name in what the app shows); a prompting plugin then rests for five minutes (requests say until when) unless someone selects or
   retries that cluster, or opens or restarts a shell on it. A proxy is refused before the plugin runs, as kube's builder did. Connection progress shows in
   the UI.
-- **No `helm` installed.** Covered by an install hint. Bundling the binary is a possible follow-up.
 - **AI CLI flags change.** `claude` is young, and its flags can change. Keep the flags in one place, and fail
   closed when the CLI rejects them or its `system/init` check fails.
 - **Log lines leave the machine.** Redaction is pattern-based and can miss a secret. The confirmation shows exactly

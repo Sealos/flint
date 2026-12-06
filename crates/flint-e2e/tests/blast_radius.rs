@@ -6,7 +6,7 @@
 use flint_core::blast_radius::{AutoscalerKind, BlastRadius, Count, Gap};
 use flint_core::write::{WriteProposal, WriteTarget};
 use flint_core::{KindId, Settings};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb};
 use serde_json::json;
 
 #[allow(dead_code, reason = "this binary uses only the started core")]
@@ -35,7 +35,12 @@ fn target(
 // metadata lists only; a kind the server refuses is said as not read, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_namespace_deletion_counts_what_it_holds() {
-    let server = FakeApiServer::start().await.unwrap();
+    let server = FakeApiServer::start_with(Options {
+        whole_metadata_lists: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
     let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
     server.inject(
         Fault::forbidden()
@@ -57,8 +62,8 @@ async fn a_namespace_deletion_counts_what_it_holds() {
     let exactly = |n| Ok(Count { n, at_least: false });
     assert_eq!(count("Pods"), exactly(7));
     assert_eq!(count("Deployments"), exactly(2));
-    // The fake answers a metadata-only list with whole objects, as a server that ignores the
-    // ask would: Secrets are then not counted, rather than read with their data.
+    // This server answers a metadata-only list with whole objects, as one that ignores the ask
+    // would: Secrets are then not counted, rather than read with their data.
     assert!(
         matches!(count("Secrets"), Err(Gap::Failed(_))),
         "{:?}",
