@@ -1235,6 +1235,7 @@ fn up_83_edit_a_saved_sets_members() -> Result<()> {
     let app = App::launch(AppOptions::new(&kubeconfig).settings(&settings))?;
     connect(&app, A)?;
     app.wait_for("/sets/saved", Equals(json!(["regions"])))?;
+    app.mark_selected(B);
     app.dispatch("cluster_sets::OpenClusterSet", json!({"name": "regions"}))?;
     app.wait_for("/sets/open/label", Equals("regions".into()))?;
 
@@ -1315,6 +1316,7 @@ fn up_85_home_ranks_saved_sets_worst_first() -> Result<()> {
     assert!(c.arrivals().is_empty(), "{:?}", c.arrivals());
     app.screenshot("up85-home-sets")?;
 
+    app.mark_selected(B);
     app.click("home-open-set-broken")?;
     app.wait_for("/sets/open/label", Equals("broken".into()))?;
 

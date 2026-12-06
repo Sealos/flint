@@ -17,9 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{
-    CARD_WIDTH, CardState, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
-};
+use super::dashboard::cluster_card::{CARD_WIDTH, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
 use super::registry::{self, OpenClusterSet};
 
 /// One saved set as Home shows it.
@@ -77,7 +75,7 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
     let problems = listed().count();
     let unknown = cards
         .iter()
-        .filter(|card| card.is_none_or(|card| card.state != CardState::Live))
+        .filter(|card| !card.is_some_and(|card| card.checked_in_full()))
         .count();
     let members = set.members.len();
     let mut parts = vec![format!("{members} clusters")];

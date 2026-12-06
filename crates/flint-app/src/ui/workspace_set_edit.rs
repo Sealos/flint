@@ -30,6 +30,8 @@ pub(super) struct Editing {
     pub(super) id: String,
     /// Its members when editing began: the write is refused if they changed since.
     pub(super) original: Vec<ClusterPin>,
+    /// Its write is under way: the choice is fixed until it is answered.
+    pub(super) saving: bool,
 }
 
 /// Whether `chosen` and `saved` name the same members on the same servers, in any order.
@@ -45,22 +47,18 @@ fn ordered(original: &[ClusterPin], chosen: &[ClusterPin]) -> Vec<ClusterPin> {
     kept.chain(added).cloned().collect()
 }
 
-/// Whether the open view's members no longer are the saved set's: it was edited, and not opened
-/// again.
+/// Whether the open view was opened on other members than the saved ones: the set was edited
+/// and not opened again. Unknown (a view with no record of its pins) is not out of date.
 fn out_of_date(run: &RunningSet, saved: &[ClusterPin]) -> bool {
-    let shown = run.members.len() + run.left_out.len();
-    shown != saved.len()
-        || !saved.iter().all(|pin| {
-            run.members.iter().any(|member| member.pin() == pin)
-                || run.left_out.iter().any(|left| left.context == pin.context)
-        })
+    !run.opened.is_empty() && !same_members(&run.opened, saved)
 }
 
 impl Workspace {
     pub(super) fn set_edit_guards(guards: Guards<Self>) -> Guards<Self> {
         guards
             .add::<EditClusterSet>(
-                |ws, _| !ws.sets.saved.is_empty(),
+                // Not while clusters are being chosen: that choice would be lost.
+                |ws, _| !ws.sets.saved.is_empty() && !ws.sets.picking,
                 |ws, a, _| ws.check_saved::<EditClusterSet>(&a.name),
             )
             .add::<UpdateClusterSet>(
@@ -77,7 +75,9 @@ impl Workspace {
     /// Whether the choice differs from the set being edited and can be a set.
     fn can_update_set(&self) -> bool {
         self.sets.editing.as_ref().is_some_and(|editing| {
-            (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&self.sets.picked.len())
+            !editing.saving
+                && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
+                    .contains(&self.sets.picked.len())
                 && !same_members(&self.sets.picked, &editing.original)
         })
     }
@@ -92,6 +92,7 @@ impl Workspace {
         self.sets.editing = Some(Editing {
             id,
             original: members,
+            saving: false,
         });
         self.sets.error = None;
         // The choice is made in the sidebar.
@@ -127,12 +128,24 @@ impl Workspace {
         }
         let members = ordered(&editing.original, &chosen);
         let id = editing.id.clone();
-        self.write_sets(
+        if let Some(editing) = &mut self.sets.editing {
+            editing.saving = true;
+        }
+        let failed_id = id.clone();
+        self.write_sets_or(
             move |dir| set_cluster_set_members(dir, &editing.id, &editing.original, &members),
             move |ws, window, cx| ws.set_updated(&id, window, cx),
+            // Refused: the saved set was read again, and the choice, made against what was
+            // there before, ends. The next Edit Members starts from what is on disk.
+            move |ws, _| {
+                if ws.sets.editing.as_ref().is_some_and(|e| e.id == failed_id) {
+                    ws.sets.stop_picking();
+                }
+            },
             window,
             cx,
         );
+        cx.notify();
     }
 
     /// The set `id` was written with the chosen members: the choice is over, and an open view of
@@ -269,6 +282,7 @@ impl Workspace {
                         .ghost()
                         .w_full()
                         .label("Cancel")
+                        .disabled(editing.saving)
                         .on_click(registry::on_click(ToggleClusterPicking)),
                 ),
         )

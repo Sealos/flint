@@ -153,6 +153,9 @@ pub(super) struct RunningSet {
     window: AnyWindowHandle,
     /// Saved members the core did not admit when the set opened, and why.
     left_out: Vec<LeftOutMember>,
+    /// The pins the set was asked to open with: what a later edit of the saved set is compared
+    /// against. Empty when unknown.
+    opened: Vec<ClusterPin>,
     kind: KindId,
     kind_label: String,
     pub(super) list: Entity<CombinedResourceList>,
@@ -348,6 +351,7 @@ impl ClusterSets {
 /// An admission on its way to the core.
 struct PendingOpen {
     token: u64,
+    pins: Vec<ClusterPin>,
     /// The saved set it opens, if any.
     set_id: Option<String>,
 }
@@ -592,6 +596,9 @@ impl Workspace {
 
     fn check_pick(&self, action: &TogglePickedCluster, cx: &App) -> Result<(), ActionError> {
         let reject = |why: &str| Err(ActionError::rejected::<TogglePickedCluster>(why));
+        if self.sets.editing.as_ref().is_some_and(|e| e.saving) {
+            return reject("the set is being saved");
+        }
         // Taking a cluster out is always allowed, also one that left kubeconfig.
         if self.sets.is_picked(&action.cluster) {
             return Ok(());
@@ -609,6 +616,10 @@ impl Workspace {
     }
 
     fn toggle_picking(&mut self, _: &ToggleClusterPicking, _: &mut Window, cx: &mut Context<Self>) {
+        // The set being saved stays as chosen until its write is answered.
+        if self.sets.editing.as_ref().is_some_and(|e| e.saving) {
+            return;
+        }
         let start = !self.sets.picking;
         self.sets.stop_picking();
         self.sets.picking = start;
@@ -693,6 +704,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.write_sets_or(write, done, |_, _| {}, window, cx);
+    }
+
+    /// [`Self::write_sets`], running `failed` when the write is refused. The saved sets are then
+    /// read again, so what shows is what is on disk.
+    fn write_sets_or(
+        &mut self,
+        write: impl FnOnce(&std::path::Path) -> Result<Settings, SettingsError> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        failed: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dir) = cx.try_global::<SettingsDir>().map(|d| d.0.clone()) else {
             self.sets.error = Some("Can't save: no settings folder".to_owned());
             cx.notify();
@@ -701,15 +725,28 @@ impl Workspace {
         let earlier = std::mem::replace(&mut self.sets._io, Task::ready(()));
         self.sets._io = cx.spawn_in(window, async move |this, cx| {
             earlier.await;
-            let result = cx.background_spawn(async move { write(&dir) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    match write(&dir) {
+                        Ok(settings) => Ok(settings.cluster_sets),
+                        Err(e) => Err((e, load_cluster_sets(&dir).ok())),
+                    }
+                })
+                .await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 match result {
-                    Ok(settings) => {
-                        ws.sets.saved = settings.cluster_sets;
+                    Ok(saved) => {
+                        ws.sets.saved = saved;
                         ws.sets.error = None;
                         done(ws, window, cx);
                     }
-                    Err(e) => ws.sets.error = Some(e.safe_reason()),
+                    Err((e, on_disk)) => {
+                        ws.sets.error = Some(e.safe_reason());
+                        if let Some(saved) = on_disk {
+                            ws.sets.saved = saved;
+                        }
+                        failed(ws, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1075,6 +1112,8 @@ impl Workspace {
                 let _ = again.update(cx, |ws, cx| {
                     // The bar's field is shown only when not choosing: stop choosing first.
                     ws.sets.stop_picking();
+                    // Home would cover the name field.
+                    ws.leave_home();
                     let input = ws.sets.bar_name_input.clone();
                     cx.notify();
                     cx.defer_in(window, move |_, window, cx| {
@@ -1200,6 +1239,7 @@ impl Workspace {
         self.sets.next_opening += 1;
         self.sets.opening = Some(PendingOpen {
             token,
+            pins: pins.clone(),
             set_id: saved.as_ref().map(|s| s.id.clone()),
         });
         let open = self.model.read(cx).core().open_running_set(pins);
@@ -1259,13 +1299,16 @@ impl Workspace {
             }
             return;
         }
-        self.sets.opening = None;
+        let pending = self.sets.opening.take();
         let refusal = match &opened {
             Ok(set) if set.members.is_empty() => Some(self.too_few_text(&set.left_out, cx)),
             Ok(_) => None,
             Err(why) => Some(why.clone()),
         };
         if let Some(why) = refusal {
+            // The sidebar's panel shows it; the notice shows with the sidebar collapsed too, and
+            // where the open was asked for (Home, the set bar).
+            self.refuse(why.clone(), cx);
             self.sets.error = Some(why);
             self.restore_core_set(cx);
             cx.notify();
@@ -1274,6 +1317,7 @@ impl Workspace {
         let Ok(OpenedSet { members, left_out }) = opened else {
             return;
         };
+        let pins = pending.map(|p| p.pins).unwrap_or_default();
         let (label, set_id) = match saved {
             Some(saved) => (saved.name, Some(saved.id)),
             None => (format!("{} clusters", members.len()), None),
@@ -1299,6 +1343,7 @@ impl Workspace {
             run.set_id = set_id;
             run.token = token;
             run.left_out = left_out;
+            run.opened = pins;
         }
         self.refresh_set_kinds(cx);
     }
@@ -1405,6 +1450,7 @@ impl Workspace {
             held,
             window: window_handle,
             left_out: Vec::new(),
+            opened: Vec::new(),
             kind: kind.clone(),
             kind_label: shown_kind,
             list,

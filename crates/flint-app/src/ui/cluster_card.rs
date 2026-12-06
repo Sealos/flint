@@ -219,9 +219,14 @@ impl ClusterCard {
             Some(ProblemSeverity::Critical) => WORRY_CRITICAL,
             Some(ProblemSeverity::Warning) => WORRY_WARNING,
             None if self.counts.known_total() > 0 => WORRY_WARNING,
-            None if self.state == CardState::Live => WORRY_NONE,
+            None if self.checked_in_full() => WORRY_NONE,
             None => WORRY_UNKNOWN,
         }
+    }
+
+    /// Whether every kind of its cluster was read and its problems judged in full.
+    pub(in crate::ui) fn checked_in_full(&self) -> bool {
+        self.state == CardState::Live && self.complete
     }
 
     /// How many problems it lists.

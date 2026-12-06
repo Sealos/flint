@@ -1148,6 +1148,7 @@ async fn an_edit_typed_during_admission_is_kept(cx: &mut TestAppContext) {
             let members = ws.sets.running.as_ref().unwrap().members.clone();
             ws.sets.opening = Some(PendingOpen {
                 token: 99,
+                pins: Vec::new(),
                 set_id: None,
             });
             let opened = OpenedSet {
@@ -3930,6 +3931,45 @@ async fn deleting_the_set_being_edited_ends_the_choice(cx: &mut TestAppContext) 
         ws.sets.saved.is_empty() && !ws.sets.picking && ws.sets.editing.is_none()
     })
     .await;
+}
+
+// Edit Members is refused while clusters are being chosen, and a refused write reads the saved
+// sets again and ends the choice.
+#[gpui_kit::test]
+async fn a_refused_member_edit_reads_the_saved_sets_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_set(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &saved.t;
+    let edit = json!({ "name": "saved" });
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    assert!(
+        t.dispatch(cx, "cluster_sets::EditClusterSet", edit.clone())
+            .is_err(),
+        "a choice in progress is not replaced"
+    );
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+
+    t.dispatch(cx, "cluster_sets::EditClusterSet", edit.clone())
+        .unwrap();
+    pick(cx, t, "kind-gamma");
+    // The set changes on disk meanwhile.
+    flint_core::cluster_sets::delete_cluster_set(
+        dir.path(),
+        &t.workspace
+            .read_with(cx, |ws, _| ws.sets.saved[0].id.clone()),
+    )
+    .unwrap();
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.error.is_some() && ws.sets.saved.is_empty() && ws.sets.editing.is_none()
+    })
+    .await;
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.sets.picking));
 }
 
 // Home lists the saved sets; opening Home connects nothing.

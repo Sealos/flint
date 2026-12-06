@@ -53,6 +53,7 @@ fn card_of(cluster: &str, state: CardState, kinds: &[ProblemKind]) -> ClusterCar
         })
         .collect();
     card.problems = state.counts().then(|| Arc::from(problems));
+    card.complete = state == CardState::Live;
     card.state = state;
     card
 }
@@ -133,6 +134,17 @@ fn a_member_that_cannot_be_read_never_makes_its_set_healthy() {
         card_of("a", CardState::Live, &[]),
         card_of("b", CardState::Blocked("sign in".into()), &[]),
     ];
+    let sets = ranked(&[set("s", &["a", "b"])], &cards);
+    assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+// A Live card whose problems were not judged in full (an unverified kind) is not "no problems".
+#[test]
+fn a_live_member_not_judged_in_full_is_not_fully_checked() {
+    let mut partial = card_of("b", CardState::Live, &[]);
+    partial.complete = false;
+    let cards = [card_of("a", CardState::Live, &[]), partial];
     let sets = ranked(&[set("s", &["a", "b"])], &cards);
     assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
     assert_eq!(sets[0].worry, WORRY_UNKNOWN);
