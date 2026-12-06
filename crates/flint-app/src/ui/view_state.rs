@@ -153,6 +153,9 @@ pub struct DashboardState {
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
+    /// The values the CPU and memory tiles show (`1.50 cores`, `2.0 GiB`), when drawn.
+    pub cpu_reading: Option<String>,
+    pub memory_reading: Option<String>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
     /// What the feed says while one or both sources are missing.

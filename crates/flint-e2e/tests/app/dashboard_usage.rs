@@ -1,16 +1,19 @@
-//! UP-66: cluster overview CPU and memory usage tiles reflect live metrics against thresholds.
+//! UP-66: the overview's usage tiles show the cluster's readings, and say how to install
+//! metrics-server when it is missing.
 
 use std::time::Duration;
 
 use anyhow::Result;
+use flint_e2e::app::Test::NotEquals;
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
 use flint_e2e::fake_api::{MetricsTarget, Options};
 use serde_json::Value;
 
-use crate::support::{Equals, connect};
+use crate::support::{Exists, connect};
 
-// covers UP-66: usage tiles report healthy below threshold and warning once CPU crosses it.
+// covers UP-66: the CPU and memory tiles show the node's reading, follow it when it changes,
+// and CPU alone warns once the reading crosses the threshold.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_66_usage_tiles_show_a_reading_per_threshold() -> Result<()> {
@@ -21,24 +24,33 @@ fn up_66_usage_tiles_show_a_reading_per_threshold() -> Result<()> {
     fake.set_metrics(&node, "500m", "128Mi");
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
-    app.wait_for("/dashboard/cpu_level", Equals("healthy".into()))?;
-    app.wait_for("/dashboard/memory_level", Equals("healthy".into()))?;
+    app.wait_for("/dashboard/cpu_reading", Exists(true))?;
+    let state = app.wait_for("/dashboard/memory_reading", Exists(true))?;
+    let low = state["dashboard"].clone();
+    assert_eq!(low["cpu_level"], "healthy", "{low}");
+    assert_eq!(low["memory_level"], "healthy", "{low}");
+    // The tiles are drawn with their readings.
+    app.wait_for_stable_bounds("dashboard-cpu")?;
+    app.wait_for_stable_bounds("dashboard-memory")?;
 
-    fake.set_metrics(&node, "1900m", "128Mi");
+    fake.set_metrics(&node, "1900m", "1Gi");
     let state = app.wait_for_within(
-        "/dashboard/cpu_level",
-        Equals("warning".into()),
+        "/dashboard/cpu_reading",
+        NotEquals(low["cpu_reading"].clone()),
         Duration::from_secs(45),
     )?;
-    assert_eq!(state["dashboard"]["memory_level"], "healthy");
+    let high = &state["dashboard"];
+    assert_ne!(high["memory_reading"], low["memory_reading"], "{high}");
+    assert_eq!(high["cpu_level"], "warning", "{high}");
+    assert_eq!(high["memory_level"], "healthy", "{high}");
     assert!(fake.writes().is_empty());
     Ok(())
 }
 
-// covers UP-66: without a metrics server, usage tiles have no threshold level.
+// covers UP-66: without metrics-server the tiles are replaced by how to install it.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn up_66_without_metrics_server_the_tiles_have_no_level() -> Result<()> {
+fn up_66_without_metrics_server_the_tiles_say_how_to_install_it() -> Result<()> {
     let cluster = TestCluster::fake(Options {
         no_metrics: true,
         ..Options::default()
@@ -46,9 +58,20 @@ fn up_66_without_metrics_server_the_tiles_have_no_level() -> Result<()> {
     let fake = cluster.fake_server().expect("a fake server");
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
-    let state = app.wait_for("/dashboard/warnings_available", Equals(true.into()))?;
+    // The hint is drawn, with either the command to run or the note about renaming first.
+    app.wait_for_stable_bounds("dashboard-metrics-hint")?;
+    assert!(
+        app.bounds("dashboard-install-command").is_ok()
+            || app.bounds("dashboard-install-rename").is_ok(),
+        "the hint shows neither an install command nor the rename note"
+    );
+    // Not the usage tiles, and not still waiting for them.
+    assert!(app.bounds("dashboard-cpu").is_err());
+    assert!(app.bounds("dashboard-metrics-waiting").is_err());
+    let state = app.state()?;
     assert_eq!(state["dashboard"]["cpu_level"], Value::Null);
-    assert_eq!(state["dashboard"]["memory_level"], Value::Null);
+    assert_eq!(state["dashboard"]["cpu_reading"], Value::Null);
+    assert_eq!(state["dashboard"]["memory_reading"], Value::Null);
     assert!(fake.writes().is_empty());
     Ok(())
 }
