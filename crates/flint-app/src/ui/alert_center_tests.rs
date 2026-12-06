@@ -319,14 +319,46 @@ fn unsnoozing_returns_one_alert_to_the_count_and_leaves_the_others_snoozed() {
 
 #[test]
 fn a_snooze_and_an_unsnooze_act_on_the_cluster_that_raised_the_alert() {
+    let clusters = [connected(PROD), connected("staging")];
+    let discovery = complete();
+    let pass = |tracker: &mut AlertTracker, bad: bool, now: Timestamp| {
+        let snapshots: Vec<TelemetrySnapshot> = clusters
+            .iter()
+            .map(|cluster| {
+                let id = &cluster.info.name;
+                let problems = if bad {
+                    vec![bad_node(id, "n1")]
+                } else {
+                    Vec::new()
+                };
+                snapshot(id, problems, now)
+            })
+            .collect();
+        let inputs: Vec<TrackerInput<'_>> = clusters
+            .iter()
+            .zip(&snapshots)
+            .map(|(cluster, snapshot)| {
+                input(
+                    cluster,
+                    Reading::Feed {
+                        snapshot,
+                        discovery: Some(&discovery),
+                    },
+                )
+            })
+            .collect();
+        tracker.observe(&inputs, now)
+    };
     let mut tracker = tracker();
-    let prod = raised(&mut tracker, &connected(PROD), "n1").tag;
-    let other = raised(&mut tracker, &connected("staging"), "n1").tag;
-    assert_ne!(prod, other);
-    assert!(tracker.snooze(&prod, at(600), 1));
-    assert!(tracker.find(&other).unwrap().snoozed_until.is_none());
-    assert!(!tracker.unsnooze(&other));
-    assert!(tracker.find(&prod).unwrap().snoozed_until.is_some());
+    assert!(pass(&mut tracker, false, at(0)).is_empty());
+    let sent = pass(&mut tracker, true, at(600));
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let (first, second) = (sent[0].tag.clone(), sent[1].tag.clone());
+    assert_ne!(first, second);
+    assert!(tracker.snooze(&first, at(600), 1));
+    assert!(tracker.find(&second).unwrap().snoozed_until.is_none());
+    assert!(!tracker.unsnooze(&second));
+    assert!(tracker.find(&first).unwrap().snoozed_until.is_some());
 }
 
 #[test]
