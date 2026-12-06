@@ -19,7 +19,7 @@
 //! To add an action: a [`WriteProposal`] variant, a [`WriteAction`] variant, and an arm in
 //! `prepare` and in `execute`. Each request goes through `RequestGate::client`. The resource
 //! actions (delete, scale, restart, cordon, drain, an autoscaler's pause, a CronJob's
-//! suspension) are in `write_actions`.
+//! suspension or trigger) are in `write_actions`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -34,6 +34,7 @@ use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::blast_radius::{self, BlastRadius};
 use crate::credential::CredentialBinding;
 use crate::cronjob_suspend::SuspendChange;
+use crate::cronjob_trigger::JobManifest;
 use crate::gitops::{self, ManagedBy};
 use crate::handle::CoreHandle;
 use crate::handle::{ReadPin, SlotBinding};
@@ -127,6 +128,8 @@ pub enum WriteProposal {
     },
     /// Suspend a CronJob, or resume it ([`crate::cronjob_suspend`]).
     Suspend(SuspendChange),
+    /// Create a Job from a CronJob's template now ([`crate::cronjob_trigger`]).
+    TriggerNow,
 }
 
 /// A reviewed change, ready to run.
@@ -246,6 +249,16 @@ pub enum ResourceChange {
         change: SuspendChange,
         starting_deadline: Option<i64>,
         active_jobs: usize,
+    },
+    /// Create `job` from a CronJob's `jobTemplate`, as the review read it: another template by
+    /// then, or another `suspend` or `concurrencyPolicy`, is a conflict. What the confirmation
+    /// says, read from the same object: whether it is suspended, how many Jobs it reported
+    /// running, and its `concurrencyPolicy`, which then applies to its next run.
+    TriggerNow {
+        job: JobManifest,
+        suspended: bool,
+        active_jobs: usize,
+        concurrency_policy: String,
     },
 }
 
@@ -446,6 +459,10 @@ pub enum WriteError {
     /// The object changed since it was read: reload, and review again.
     #[error("the object changed since it was opened; reload it and review again")]
     Conflict,
+    /// The object a create was reviewed to make has a name another object has by then (a Job a
+    /// CronJob's trigger names): nothing was created; a new review names a new one.
+    #[error("an object named {0} exists already; nothing was created, review it again")]
+    NameTaken(String),
     #[error("{0}")]
     InvalidYaml(String),
     /// The edit would change which object this is.
@@ -658,7 +675,11 @@ impl CoreHandle {
                 live => live?,
             };
             let target = bound_to_live(target, &live)?;
-            let mut warnings = warnings_for(&live);
+            // A trigger leaves the CronJob as it is: nothing for its GitOps manager to put back.
+            let mut warnings = match proposal {
+                WriteProposal::TriggerNow => Vec::new(),
+                _ => warnings_for(&live),
+            };
             let action = prepare(&mut gate, &kind, &target, &live, proposal).await?;
             if let WriteAction::Resource(action) = &action
                 && !action.reviewed.pods.is_empty()
@@ -1051,15 +1072,16 @@ async fn prepare(
             let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
-            // The server checks a pause, a node's protection, a refresh or a CronJob's suspension
-            // before it is offered: RBAC or a webhook refusing it shows at review, and nothing is
-            // stored.
+            // The server checks a pause, a node's protection, a refresh, a CronJob's suspension or
+            // the Job its trigger creates before it is offered: RBAC, a webhook or a quota
+            // refusing it shows at review, and nothing is stored.
             if matches!(
                 change,
                 ResourceChange::Autoscaler { .. }
                     | ResourceChange::Disruption { .. }
                     | ResourceChange::RefreshExternalSecret { .. }
                     | ResourceChange::Suspend { .. }
+                    | ResourceChange::TriggerNow { .. }
             ) {
                 write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
             }

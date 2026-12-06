@@ -32,8 +32,8 @@ pub enum Effect {
     Body(String),
     /// The connection is closed without a response.
     DropConnection,
-    /// A 503 whose body never ends, as a misbehaving proxy may send.
-    EndlessError,
+    /// An error status (503 unless set) whose body never ends, as a misbehaving proxy may send.
+    EndlessError(u16),
     /// A WebSocket upgrade (an exec) is answered with a plain 200 instead of a 101, as a proxy
     /// that does not pass upgrades on answers it. Other requests pass the fault by, and do not
     /// count against [`Fault::times`].
@@ -198,7 +198,13 @@ impl Fault {
 
     /// Answers with a 503 whose body never ends ([`Effect::EndlessError`]).
     pub fn endless_error() -> Self {
-        Fault::new(Effect::EndlessError)
+        Fault::new(Effect::EndlessError(503))
+    }
+
+    /// Answers with the error status `code` and a body that never ends. A 500, which the read
+    /// client does not retry, shows what one answer does.
+    pub fn endless_error_status(code: u16) -> Self {
+        Fault::new(Effect::EndlessError(code))
     }
 
     /// Answers WebSocket upgrades with a plain 200 ([`Effect::RefuseUpgrade`]).

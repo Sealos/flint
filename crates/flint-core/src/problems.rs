@@ -189,7 +189,9 @@ pub const SCALER_CANNOT_SCALE_GRACE: SignedDuration = SignedDuration::from_secs(
 ///
 /// Every autoscaler's problems share [`ScalingIssue`] and [`ProblemSubject::Scaler`], so
 /// another autoscaler adds a variant here, its classifier and its watch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Scaler {
     /// A HorizontalPodAutoscaler.
     Hpa,
@@ -246,7 +248,9 @@ impl Scaler {
 }
 
 /// What is wrong with an autoscaler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ScalingIssue {
     /// It cannot read its metrics or change its target's scale. For a Karpenter NodeClaim, its
     /// node is stuck on the way into the cluster.
@@ -257,7 +261,9 @@ pub enum ScalingIssue {
 }
 
 /// What kind of problem an object has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ProblemKind {
     /// A container keeps failing and being restarted.
     CrashLoop,
@@ -279,7 +285,9 @@ pub enum ProblemKind {
     ExternalSecrets(crate::external_secrets::EsKind, ExternalSecretsIssue),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ExternalSecretsIssue {
     SyncFailed,
     StoreNotReady,
@@ -354,7 +362,9 @@ impl ProblemKind {
 }
 
 /// How urgent a problem is. Orders from least to most urgent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ProblemSeverity {
     /// Something failed, but the workload or cluster may still be serving.
     Warning,
@@ -452,6 +462,52 @@ pub enum ProblemReason {
 }
 
 impl ProblemReason {
+    /// Every reason.
+    pub const ALL: [Self; 42] = [
+        Self::CrashLoopBackOff,
+        Self::OomKilled,
+        Self::KubeletNotReady,
+        Self::NodeStatusUnknown,
+        Self::BackoffLimitExceeded,
+        Self::DeadlineExceeded,
+        Self::PodFailurePolicy,
+        Self::FailedIndexes,
+        Self::MaxFailedIndexesExceeded,
+        Self::ErrImagePull,
+        Self::ImagePullBackOff,
+        Self::InvalidImageName,
+        Self::ErrImageNeverPull,
+        Self::RegistryUnavailable,
+        Self::SignatureValidationFailed,
+        Self::ProgressDeadlineExceeded,
+        Self::MinimumReplicasUnavailable,
+        Self::FailedGetScale,
+        Self::FailedUpdateScale,
+        Self::InvalidSelector,
+        Self::AmbiguousSelector,
+        Self::FailedGetResourceMetric,
+        Self::FailedGetContainerResourceMetric,
+        Self::FailedGetPodsMetric,
+        Self::FailedGetObjectMetric,
+        Self::FailedGetExternalMetric,
+        Self::InvalidMetricSourceType,
+        Self::TooManyReplicas,
+        Self::ScaledObjectCheckFailed,
+        Self::ErrorGettingCurrentReplicas,
+        Self::TriggerError,
+        Self::ErrorScalingTarget,
+        Self::FallbackExists,
+        Self::NodeClassNotReady,
+        Self::NodePoolValidationFailed,
+        Self::NodeRegistrationUnhealthy,
+        Self::AtResourceLimit,
+        Self::NodeClaimNotInitialized,
+        Self::MultipleNodesFound,
+        Self::NodeClaimNotRegistered,
+        Self::SecretSyncedError,
+        Self::InvalidProviderConfig,
+    ];
+
     /// The Kubernetes spelling of this reason.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -637,7 +693,9 @@ pub enum ProblemSubject {
 }
 
 /// The controller a problem belongs to, for grouping.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ProblemOwner {
     /// The API group, empty for the core group.
     pub group: String,
@@ -860,118 +918,126 @@ impl Problem {
 
     /// Flint's description of the problem. Never contains server-supplied text.
     pub fn summary(&self) -> &'static str {
-        use ProblemReason as R;
-        match (self.id.kind, self.reason) {
-            (ProblemKind::CrashLoop, Some(R::OomKilled)) => {
-                "Container keeps restarting after running out of memory"
-            }
-            (ProblemKind::CrashLoop, _) => "Container keeps crashing and restarting",
-            (ProblemKind::OomKilled, _) => {
-                "Container was recently killed for using too much memory"
-            }
-            (ProblemKind::NodeNotReady, Some(R::NodeStatusUnknown)) => {
-                "Node has stopped reporting its status"
-            }
-            (ProblemKind::NodeNotReady, _) => "Node is not ready",
-            (ProblemKind::JobFailed, Some(R::BackoffLimitExceeded)) => {
-                "Job failed after using up its retries"
-            }
-            (ProblemKind::JobFailed, Some(R::DeadlineExceeded)) => {
-                "Job failed by running past its deadline"
-            }
-            (ProblemKind::JobFailed, Some(R::PodFailurePolicy)) => {
-                "Job failed under its pod failure policy"
-            }
-            (ProblemKind::JobFailed, Some(R::FailedIndexes | R::MaxFailedIndexesExceeded)) => {
-                "Indexed Job failed on some of its indexes"
-            }
-            (ProblemKind::JobFailed, _) => "Job failed",
-            (ProblemKind::ImagePull, Some(R::InvalidImageName)) => {
-                "Container image name is invalid"
-            }
-            (ProblemKind::ImagePull, Some(R::ErrImageNeverPull)) => {
-                "Container image is missing and its pull policy forbids pulling it"
-            }
-            (ProblemKind::ImagePull, Some(R::SignatureValidationFailed)) => {
-                "Container image failed signature validation"
-            }
-            (ProblemKind::ImagePull, _) => "Container image cannot be pulled",
-            (ProblemKind::WorkloadShort, Some(R::ProgressDeadlineExceeded)) => {
-                "Rollout stopped before reaching its desired replicas"
-            }
-            (ProblemKind::WorkloadShort, _) => "Workload has fewer ready replicas than desired",
-            (ProblemKind::PodPending, _) => "Pod has been Pending longer than its threshold",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::FailedUpdateScale | R::ErrorScalingTarget),
-            ) => "Autoscaler cannot change its target's replicas",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(
-                    R::FailedGetScale
-                    | R::InvalidSelector
-                    | R::AmbiguousSelector
-                    | R::ErrorGettingCurrentReplicas,
-                ),
-            ) => "Autoscaler cannot read its target",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::ScaledObjectCheckFailed),
-            ) => "ScaledObject is not valid or its target does not exist",
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::TriggerError)) => {
-                "Autoscaler cannot read its triggers"
-            }
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FallbackExists)) => {
-                "Autoscaler holds its fallback replicas because its triggers fail"
-            }
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(
-                    R::FailedGetResourceMetric
-                    | R::FailedGetContainerResourceMetric
-                    | R::FailedGetPodsMetric
-                    | R::FailedGetObjectMetric
-                    | R::FailedGetExternalMetric
-                    | R::InvalidMetricSourceType,
-                ),
-            ) => "Autoscaler cannot read its metrics",
-            // Not ready, or its HPA failing, for a reason Flint does not know: KEDA's conditions
-            // carry the detail.
-            (ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale), None) => {
-                "ScaledObject cannot scale: see its conditions"
-            }
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::NodeClassNotReady)) => {
-                "NodePool cannot launch nodes: its NodeClass is not ready"
-            }
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::NodePoolValidationFailed),
-            ) => "NodePool cannot launch nodes: it failed validation",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::NodeRegistrationUnhealthy),
-            ) => "NodePool's nodes keep failing to launch or join the cluster",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::NodeClaimNotInitialized),
-            ) => "NodeClaim's node joined but has not finished initializing",
-            (
-                ProblemKind::Scaling(_, ScalingIssue::CannotScale),
-                Some(R::MultipleNodesFound | R::NodeClaimNotRegistered),
-            ) => "NodeClaim's node failed to register",
-            (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale), None) => {
-                "NodePool is not ready: see its conditions"
-            }
-            (ProblemKind::Scaling(_, ScalingIssue::CannotScale), _) => "Autoscaler cannot scale",
-            (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum), _) => {
-                "NodePool has been at one of its resource limits for longer than its threshold"
-            }
-            (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
-                "Autoscaler has wanted more than its maximum for longer than its threshold"
-            }
-            (ProblemKind::ExternalSecrets(_, issue), _) => issue.summary(),
-        }
+        summary_of(self.id.kind, self.reason)
     }
+}
+
+/// [`Problem::summary`] of a problem of `kind` with `reason`.
+fn summary_of(kind: ProblemKind, reason: Option<ProblemReason>) -> &'static str {
+    use ProblemReason as R;
+    match (kind, reason) {
+        (ProblemKind::CrashLoop, Some(R::OomKilled)) => {
+            "Container keeps restarting after running out of memory"
+        }
+        (ProblemKind::CrashLoop, _) => "Container keeps crashing and restarting",
+        (ProblemKind::OomKilled, _) => "Container was recently killed for using too much memory",
+        (ProblemKind::NodeNotReady, Some(R::NodeStatusUnknown)) => {
+            "Node has stopped reporting its status"
+        }
+        (ProblemKind::NodeNotReady, _) => "Node is not ready",
+        (ProblemKind::JobFailed, Some(R::BackoffLimitExceeded)) => {
+            "Job failed after using up its retries"
+        }
+        (ProblemKind::JobFailed, Some(R::DeadlineExceeded)) => {
+            "Job failed by running past its deadline"
+        }
+        (ProblemKind::JobFailed, Some(R::PodFailurePolicy)) => {
+            "Job failed under its pod failure policy"
+        }
+        (ProblemKind::JobFailed, Some(R::FailedIndexes | R::MaxFailedIndexesExceeded)) => {
+            "Indexed Job failed on some of its indexes"
+        }
+        (ProblemKind::JobFailed, _) => "Job failed",
+        (ProblemKind::ImagePull, Some(R::InvalidImageName)) => "Container image name is invalid",
+        (ProblemKind::ImagePull, Some(R::ErrImageNeverPull)) => {
+            "Container image is missing and its pull policy forbids pulling it"
+        }
+        (ProblemKind::ImagePull, Some(R::SignatureValidationFailed)) => {
+            "Container image failed signature validation"
+        }
+        (ProblemKind::ImagePull, _) => "Container image cannot be pulled",
+        (ProblemKind::WorkloadShort, Some(R::ProgressDeadlineExceeded)) => {
+            "Rollout stopped before reaching its desired replicas"
+        }
+        (ProblemKind::WorkloadShort, _) => "Workload has fewer ready replicas than desired",
+        (ProblemKind::PodPending, _) => "Pod has been Pending longer than its threshold",
+        (
+            ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+            Some(R::FailedUpdateScale | R::ErrorScalingTarget),
+        ) => "Autoscaler cannot change its target's replicas",
+        (
+            ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+            Some(
+                R::FailedGetScale
+                | R::InvalidSelector
+                | R::AmbiguousSelector
+                | R::ErrorGettingCurrentReplicas,
+            ),
+        ) => "Autoscaler cannot read its target",
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::ScaledObjectCheckFailed)) => {
+            "ScaledObject is not valid or its target does not exist"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::TriggerError)) => {
+            "Autoscaler cannot read its triggers"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::FallbackExists)) => {
+            "Autoscaler holds its fallback replicas because its triggers fail"
+        }
+        (
+            ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+            Some(
+                R::FailedGetResourceMetric
+                | R::FailedGetContainerResourceMetric
+                | R::FailedGetPodsMetric
+                | R::FailedGetObjectMetric
+                | R::FailedGetExternalMetric
+                | R::InvalidMetricSourceType,
+            ),
+        ) => "Autoscaler cannot read its metrics",
+        // Not ready, or its HPA failing, for a reason Flint does not know: KEDA's conditions
+        // carry the detail.
+        (ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale), None) => {
+            "ScaledObject cannot scale: see its conditions"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::NodeClassNotReady)) => {
+            "NodePool cannot launch nodes: its NodeClass is not ready"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::NodePoolValidationFailed)) => {
+            "NodePool cannot launch nodes: it failed validation"
+        }
+        (
+            ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+            Some(R::NodeRegistrationUnhealthy),
+        ) => "NodePool's nodes keep failing to launch or join the cluster",
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), Some(R::NodeClaimNotInitialized)) => {
+            "NodeClaim's node joined but has not finished initializing"
+        }
+        (
+            ProblemKind::Scaling(_, ScalingIssue::CannotScale),
+            Some(R::MultipleNodesFound | R::NodeClaimNotRegistered),
+        ) => "NodeClaim's node failed to register",
+        (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale), None) => {
+            "NodePool is not ready: see its conditions"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::CannotScale), _) => "Autoscaler cannot scale",
+        (ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::AtMaximum), _) => {
+            "NodePool has been at one of its resource limits for longer than its threshold"
+        }
+        (ProblemKind::Scaling(_, ScalingIssue::AtMaximum), _) => {
+            "Autoscaler has wanted more than its maximum for longer than its threshold"
+        }
+        (ProblemKind::ExternalSecrets(_, issue), _) => issue.summary(),
+    }
+}
+
+/// `text` as one of [`Problem::summary`]'s own descriptions, if it is one.
+pub(crate) fn known_summary(text: &str) -> Option<&'static str> {
+    ProblemKind::ALL.into_iter().find_map(|kind| {
+        std::iter::once(None)
+            .chain(ProblemReason::ALL.map(Some))
+            .map(|reason| summary_of(kind, reason))
+            .find(|summary| *summary == text)
+    })
 }
 
 /// Classifies objects of one cluster at one moment.
