@@ -357,7 +357,10 @@ actions!(
         SuspendCronJob,
         /// Let the selected suspended CronJob start Jobs on its schedule again, after a review
         /// and a confirmation.
-        ResumeCronJob
+        ResumeCronJob,
+        /// Create a Job from the selected CronJob's template now, after a review of the exact Job
+        /// and a confirmation.
+        TriggerCronJob
     ]
 );
 actions!(
@@ -4163,6 +4166,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Resume Selected CronJob",
             "Let the selected suspended CronJob start Jobs on its schedule again, after a \
              confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<TriggerCronJob>(
+            "Trigger Selected CronJob Now",
+            "Create a Job from the selected CronJob's template now, outside its schedule, after a \
+             confirmation that shows the exact Job.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(

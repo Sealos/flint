@@ -1,6 +1,7 @@
 //! The bodies of the resource actions (UP-53): delete, scale, rollout restart, cordon, uncordon,
 //! drain, an autoscaler's pause, hold and resume, a node's protection from Karpenter
-//! disruption, an `ExternalSecret`'s refresh, and a CronJob's suspension.
+//! disruption, an `ExternalSecret`'s refresh, a CronJob's suspension, and a CronJob's trigger,
+//! which creates a Job from its template.
 //!
 //! Every request first asks the write gate ([`ActionGate::client`]) and never keeps the client,
 //! so a drain stops at its next request once its cluster is locked. Each action names the object
@@ -13,8 +14,9 @@
 //! CronJob's suspension. A delete cannot be got back, so it removes only the version reviewed:
 //! any change since, a status update too, is a conflict and a new review. A merge patch of
 //! annotations (or of a CronJob's `spec.suspend`) has no test of its own, so it is bound to that
-//! version, and even a status update between the read and the write is a conflict. Nothing here
-//! retries.
+//! version, and even a status update between the read and the write is a conflict. A trigger
+//! changes no object it read: it creates one Job, bound to the CronJob's template as reviewed
+//! ([`cronjob_trigger::binding`]), and a name taken by then is a conflict. Nothing here retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -22,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{
-    Api, ApiResource, DeleteParams, DynamicObject, EvictParams, ListParams, Preconditions,
+    Api, ApiResource, DeleteParams, DynamicObject, EvictParams, ListParams, PostParams,
+    Preconditions,
 };
 use kube::client::Body;
 use kube::core::Status;
@@ -34,6 +37,7 @@ use crate::api_path::{self, PathError};
 use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
 use crate::cronjob_suspend::{self, SuspendChange};
+use crate::cronjob_trigger::{self, JobManifest};
 use crate::external_secrets::refresh;
 use crate::gitops::{self, Identity, ManagedBy};
 use crate::karpenter_protect::{self, ProtectChange};
@@ -227,6 +231,20 @@ pub(crate) fn review(
                 active_jobs: cronjob_suspend::active_jobs(live),
             })
         }
+        WriteProposal::TriggerNow if !cronjob_suspend::is_cron_jobs(&kind.id()) => {
+            refuse("triggered")
+        }
+        WriteProposal::TriggerNow => {
+            let suffix = cronjob_trigger::suffix();
+            let job = cronjob_trigger::job(&kind.resource.api_version, live, &suffix)
+                .map_err(WriteError::Rejected)?;
+            Ok(ResourceChange::TriggerNow {
+                job,
+                suspended: cronjob_suspend::suspended(live) == Some(true),
+                active_jobs: cronjob_suspend::active_jobs(live),
+                concurrency_policy: cronjob_trigger::concurrency_policy(live),
+            })
+        }
         _ => refuse("changed this way"),
     }
 }
@@ -238,8 +256,9 @@ fn updates_on_delete(live: &Value) -> bool {
         == Some("OnDelete")
 }
 
-/// What a review saw, which the live objects must still say when the action runs.
-#[derive(Debug, Clone, Default)]
+/// What a review saw, which the live objects must still say when the action runs. Its `Debug`
+/// leaves out what it binds ([`Self::bound`]): a CronJob's template can hold environment values.
+#[derive(Clone, Default)]
 pub(crate) struct Reviewed {
     pub(crate) managed: Option<ManagedBy>,
     /// For a drain: the pods it would evict that a GitOps controller manages.
@@ -253,11 +272,27 @@ pub(crate) struct Reviewed {
     /// For a restart: the pod template's `restartedAt` as reviewed (`Some(None)`: none). Another
     /// one means a restart ran since, and this one would be a second.
     pub(crate) restarted_at: Option<Option<String>>,
-    /// For an autoscaler's pause, hold or resume, a node's protection, a refresh or a CronJob's
-    /// suspension: the fields it binds to, exactly as reviewed ([`autoscaler_hold::binding`],
-    /// [`karpenter_protect::binding`], [`refresh::binding`], [`cronjob_suspend::binding`]). Any
-    /// other value of them by the run is a conflict.
+    /// For an autoscaler's pause, hold or resume, a node's protection, a refresh, or a CronJob's
+    /// suspension or trigger: the fields it binds to, exactly as reviewed
+    /// ([`autoscaler_hold::binding`], [`karpenter_protect::binding`], [`refresh::binding`],
+    /// [`cronjob_suspend::binding`], [`cronjob_trigger::binding`]). Any other value of them by the
+    /// run is a conflict.
     pub(crate) bound: Option<Value>,
+}
+
+// By hand: `bound` can hold a CronJob's raw template, environment values and all.
+impl std::fmt::Debug for Reviewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reviewed")
+            .field("managed", &self.managed)
+            .field("pods", &self.pods)
+            .field("spec", &self.spec)
+            .field("hold_spec", &self.hold_spec)
+            .field("scale", &self.scale)
+            .field("restarted_at", &self.restarted_at)
+            .field("bound", &self.bound.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 /// The `restartedAt` annotation of a workload's pod template.
@@ -353,6 +388,7 @@ pub(crate) async fn reviewed(
             ResourceChange::Disruption { .. } => Some(karpenter_protect::binding(live)),
             ResourceChange::RefreshExternalSecret { .. } => Some(refresh::binding(live)),
             ResourceChange::Suspend { .. } => Some(cronjob_suspend::binding(live)),
+            ResourceChange::TriggerNow { .. } => Some(cronjob_trigger::binding(live)),
             _ => None,
         },
     })
@@ -495,6 +531,9 @@ fn binding_moved(
         ResourceChange::Suspend { .. } => {
             reviewed.bound.as_ref() != Some(&cronjob_suspend::binding(live))
         }
+        ResourceChange::TriggerNow { .. } => {
+            reviewed.bound.as_ref() != Some(&cronjob_trigger::binding(live))
+        }
         _ => false,
     }
 }
@@ -573,6 +612,9 @@ pub(crate) async fn dry_run(
         ResourceChange::Suspend { change, .. } => {
             send_suspend(gate, kind, &object, *change, &checked.live, mode).await?;
         }
+        ResourceChange::TriggerNow { job, .. } => {
+            send_trigger(gate, kind, &object, job, true).await?;
+        }
         _ => {
             return Err(WriteError::Rejected(
                 "this action has no server dry run".to_owned(),
@@ -649,6 +691,10 @@ pub(crate) async fn run(
                 "the cluster did not keep the spec.suspend value sent".to_owned(),
                 &answer,
             );
+        }
+        ResourceChange::TriggerNow { job, .. } => {
+            let answer = send_trigger(gate, kind, &object, job, false).await?;
+            return Ok(trigger_outcome(job, &answer));
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -813,6 +859,7 @@ impl From<ActionError> for WriteError {
             ActionError::KubeconfigUnreadable => WriteError::KubeconfigUnreadable,
             ActionError::Credential(refused) => refused,
             ActionError::Conflict(_) => WriteError::Conflict,
+            ActionError::NameTaken(name) => WriteError::NameTaken(name),
             ActionError::Gone(_) => WriteError::Gone,
             ActionError::Unsupported(message) => WriteError::Rejected(message),
             ActionError::Failed(message) => WriteError::Failed(message),
@@ -957,6 +1004,9 @@ pub(crate) enum ActionError {
     Credential(WriteError),
     /// The object changed since it was reviewed: review it again.
     Conflict(String),
+    /// The object to create has a name another object has by then: review it again for a new
+    /// one.
+    NameTaken(String),
     /// The object is gone.
     Gone(String),
     /// This kind has no such action.
@@ -1258,6 +1308,84 @@ async fn send_suspend(
     }
     let patch = cronjob_suspend::patch(&object.uid, change);
     send_bound_merge(gate, object, patch, live, mode).await
+}
+
+/// Creates the Job a CronJob's trigger was reviewed to create ([`cronjob_trigger::job`]), in the
+/// CronJob's namespace, or with `dry_run` has the server check it without storing it. One
+/// `POST`, through the gate: a Job of that name by then is a 409, [`ActionError::NameTaken`],
+/// never another name.
+/// Only an answer naming that Job is a success.
+async fn send_trigger(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    object: &ActionObject,
+    job: &JobManifest,
+    dry_run: bool,
+) -> Result<Value, ActionError> {
+    let unsupported =
+        || ActionError::Unsupported(format!("{} cannot be triggered", object.resource.plural));
+    if kind.resource != object.resource || !cronjob_suspend::is_cron_jobs(&kind.id()) {
+        return Err(unsupported());
+    }
+    let namespace = object.namespace.as_deref().ok_or_else(unsupported)?;
+    // The Job is the one reviewed for this CronJob, the one the recheck found by its uid.
+    if job.owner_uid() != Some(object.uid.as_str()) {
+        return Err(ActionError::Conflict(
+            "the Job reviewed is not owned by this CronJob".to_owned(),
+        ));
+    }
+    let jobs = cronjob_trigger::jobs_resource();
+    api_path::validate_resource_path(&jobs, Some(namespace), Some(job.name()))?;
+    let body: DynamicObject = serde_json::from_value(job.body().clone())
+        .map_err(|e| ActionError::Failed(format!("cannot send the Job: {e}")))?;
+    let params = PostParams {
+        dry_run,
+        field_manager: Some(FIELD_MANAGER.to_owned()),
+    };
+    let client = gate.client().await?;
+    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &jobs);
+    // A create's only conflict is a Job of that name there already.
+    let created = match timed(api.create(&params, &body)).await {
+        Err(ActionError::Conflict(_)) => {
+            return Err(ActionError::NameTaken(job.name().to_owned()));
+        }
+        created => created?,
+    };
+    let answer = serde_json::to_value(&created).unwrap_or(Value::Null);
+    let is_it = answer.get("kind").and_then(Value::as_str) == Some("Job")
+        && answer.pointer("/metadata/name").and_then(Value::as_str) == Some(job.name());
+    if !is_it {
+        return Err(ActionError::Failed(
+            "the answer was not the Job sent; it may or may not have been created".to_owned(),
+        ));
+    }
+    Ok(answer)
+}
+
+/// What a trigger whose `POST` answered `answer` did: the Job created, its uid and version, and
+/// whether the cluster kept it as sent ([`cronjob_trigger::altered`]).
+fn trigger_outcome(job: &JobManifest, answer: &Value) -> WriteOutcome {
+    let altered = cronjob_trigger::altered(job.body(), answer);
+    let text = |pointer| {
+        answer
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    WriteOutcome {
+        resource_version: text("/metadata/resourceVersion"),
+        uid: text("/metadata/uid"),
+        stored: kept_stored(
+            altered.is_empty(),
+            format!(
+                "the cluster altered {} of Job {} (an admission webhook?)",
+                altered.join(", "),
+                job.name()
+            ),
+            answer,
+        ),
+        drain: None,
+    }
 }
 
 /// Sends `patch`, a JSON Merge Patch already bound to the object's uid, bound also to the
@@ -2252,6 +2380,78 @@ mod tests {
         assert_eq!(
             rejected(&jobs, &running, &suspend),
             "jobs cannot be suspended or resumed"
+        );
+    }
+
+    // covers UP-161: neither what a trigger's review binds (the raw template) nor the Job it
+    // reviewed is printed: a template's environment values stay out of any log.
+    #[test]
+    fn a_reviewed_trigger_never_prints_the_template() {
+        let cron_jobs = kind_info(resource("batch", "v1", "CronJob", "cronjobs"));
+        let live = json!({
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "u"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{
+                "name": "report", "image": "busybox",
+                "env": [{"name": "TOKEN", "value": "SENTINEL-hunter2"}],
+            }]}}}}},
+        });
+        let change = review(&cron_jobs, &live, WriteProposal::TriggerNow).unwrap();
+        let reviewed = Reviewed {
+            bound: Some(cronjob_trigger::binding(&live)),
+            spec: ReviewedSpec::of(&live),
+            ..Reviewed::default()
+        };
+        let printed = format!("{change:?} {reviewed:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("bound: Some(\"..\")"), "{printed}");
+    }
+
+    // covers UP-161: a trigger is for a CronJob only, builds the Job from the live template with
+    // a fresh manual name, and says what the live object says of its suspension, running Jobs and
+    // concurrencyPolicy; a CronJob without a template spec is refused.
+    #[test]
+    fn a_review_of_a_cron_jobs_trigger_builds_the_job_and_checks_the_kind() {
+        let cron_jobs = kind_info(resource("batch", "v1", "CronJob", "cronjobs"));
+        let jobs = kind_info(resource("batch", "v1", "Job", "jobs"));
+        let live = json!({
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "u"},
+            "spec": {"suspend": true, "concurrencyPolicy": "Forbid",
+                     "jobTemplate": {"spec": {"template": {"spec": {"containers": []}}}}},
+            "status": {"active": [{"name": "nightly-1"}]},
+        });
+        let Ok(ResourceChange::TriggerNow {
+            job,
+            suspended,
+            active_jobs,
+            concurrency_policy,
+        }) = review(&cron_jobs, &live, WriteProposal::TriggerNow)
+        else {
+            panic!("a trigger");
+        };
+        assert!(job.name().starts_with("nightly-manual-"), "{}", job.name());
+        assert_eq!(job.owner_uid(), Some("u"));
+        assert_eq!(job.body()["spec"], live["spec"]["jobTemplate"]["spec"]);
+        assert_eq!(
+            (suspended, active_jobs, concurrency_policy.as_str()),
+            (true, 1, "Forbid")
+        );
+        let Ok(ResourceChange::TriggerNow { job: again, .. }) =
+            review(&cron_jobs, &live, WriteProposal::TriggerNow)
+        else {
+            panic!("a trigger");
+        };
+        assert_ne!(job.name(), again.name(), "each review names a new Job");
+        let rejected =
+            |kind: &KindInfo, live: &Value| match review(kind, live, WriteProposal::TriggerNow) {
+                Err(WriteError::Rejected(why)) => why,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(rejected(&jobs, &live), "jobs cannot be triggered");
+        let mut bare = live.clone();
+        bare["spec"].as_object_mut().unwrap().remove("jobTemplate");
+        assert_eq!(
+            rejected(&cron_jobs, &bare),
+            "Can't trigger it: it has no jobTemplate.spec Flint can read."
         );
     }
 
