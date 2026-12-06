@@ -1061,6 +1061,79 @@ mod tests {
         }
     }
 
+    /// A row scrolled 20 points up under a 30-point header, in an observed rows viewport: its
+    /// center is under the header.
+    struct ScrolledUnder {
+        header: std::rc::Rc<std::cell::Cell<usize>>,
+        row: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui_kit::Render for ScrolledUnder {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::*;
+            let count = |cell: &std::rc::Rc<std::cell::Cell<usize>>| {
+                let cell = cell.clone();
+                move |_: &MouseDownEvent, _: &mut Window, _: &mut App| cell.set(cell.get() + 1)
+            };
+            div()
+                .w(px(300.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("header")
+                        .h(px(30.))
+                        .flex_none()
+                        // not-an-action: counts the presses that reach it.
+                        .on_mouse_down(MouseButton::Left, count(&self.header)),
+                )
+                .child(
+                    div()
+                        .id("rows")
+                        .h(px(100.))
+                        .flex_none()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("row")
+                                .absolute()
+                                .top(px(-20.))
+                                .w_full()
+                                .h(px(24.))
+                                // not-an-action: counts the presses that reach it.
+                                .on_mouse_down(MouseButton::Left, count(&self.row))
+                                .test_support(),
+                        )
+                        .test_support(),
+                )
+        }
+    }
+
+    // The first row scrolled half under the header: a press lands on the row, not the header.
+    #[gpui_kit::test]
+    fn a_press_lands_on_a_row_scrolled_under_the_header(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        let header = std::rc::Rc::new(std::cell::Cell::new(0));
+        let row = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window({
+            let (header, row) = (header.clone(), row.clone());
+            move |_, _| ScrolledUnder { header, row }
+        });
+        let element = gpui_kit::ElementId::Name("row".into());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            super::press_in_view(window, &element, gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert_eq!((header.get(), row.get()), (0, 1));
+    }
+
     // A list scrolls sideways, so a row is as wide as all its columns and its center can lie
     // past the pane's edge: a press lands on the part of the row in view, as a hand's would.
     #[gpui_kit::test]
