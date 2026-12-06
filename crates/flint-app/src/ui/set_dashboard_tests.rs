@@ -6,6 +6,7 @@ use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
 use flint_core::metrics::{Cpu, Memory, MetricsError, MetricsList, NodeMetrics, Usage};
 use flint_core::metrics_trend::TrendStore;
+use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
 use flint_core::telemetry::{Availability, ClusterTelemetry, MetricsCheck};
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use flint_core::{KindId, KindSnapshot, SyncState};
@@ -87,6 +88,42 @@ fn cards_run_worst_first_and_missing_data_is_never_healthiest() {
         card_with("broken", CardState::Live, Some(4), "c"),
     ]);
     assert_eq!(order(&model), ["broken", "paused", "healthy"]);
+}
+
+// covers UP-85: worst severity first, then most problems, whatever the counts add up to.
+#[test]
+fn cards_rank_by_worst_severity_before_the_count() {
+    let listing = |cluster: &str, kinds: &[ProblemKind]| {
+        let mut card = card_with(cluster, CardState::Live, Some(kinds.len() as u32), cluster);
+        let problems: Vec<Problem> = kinds
+            .iter()
+            .map(|&kind| Problem {
+                id: ProblemId {
+                    cluster: cluster.into(),
+                    kind,
+                    subject: ProblemSubject::Pod {
+                        namespace: "demo".into(),
+                        name: "web".into(),
+                        uid: None,
+                    },
+                },
+                owner: None,
+                owner_known: true,
+                affected: 0,
+                reason: None,
+                since: None,
+            })
+            .collect();
+        card.problems = Some(Arc::from(problems));
+        card
+    };
+    use ProblemKind::{CrashLoop, OomKilled};
+    let model = assemble(vec![
+        listing("a-warnings", &[OomKilled, OomKilled, OomKilled]),
+        listing("b-one-warning", &[OomKilled]),
+        listing("c-critical", &[CrashLoop]),
+    ]);
+    assert_eq!(order(&model), ["c-critical", "a-warnings", "b-one-warning"]);
 }
 
 #[test]

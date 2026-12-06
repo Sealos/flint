@@ -1,5 +1,5 @@
-//! The dashboard of a running cluster set (#103, ADR-0017): a card per member, worst first, under
-//! a totals strip.
+//! The dashboard of a running cluster set (#103, ADR-0017): under a totals strip, the ranked
+//! problem list, then a card per member, worst first.
 //!
 //! It reads only the telemetry the core already holds, through
 //! [`flint_core::CoreHandle::member_telemetry`], and so adds no LIST, watch or feed. A member with
@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 use std::cell::RefCell;
+use std::cmp::Reverse;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -120,7 +121,7 @@ impl TotalTile {
 /// Everything the view draws.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetDashboardModel {
-    /// Worst first; members with the same rank by name.
+    /// Worst severity first, then most problems; members that rank alike by name.
     pub cards: Vec<SetCard>,
     pub totals: Vec<TotalTile>,
     /// Names the members a total lacks.
@@ -138,11 +139,14 @@ impl SetDashboardModel {
 /// `cards` worst first, with what they add up to.
 pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
     cards.sort_by(|a, b| {
-        (a.counts.attention_rank(), &a.shown, &a.cluster).cmp(&(
-            b.counts.attention_rank(),
-            &b.shown,
-            &b.cluster,
-        ))
+        let rank = |card: &SetCard| {
+            (
+                Reverse(card.worry()),
+                Reverse(card.problem_count()),
+                card.counts.attention_rank(),
+            )
+        };
+        (rank(a), &a.shown, &a.cluster).cmp(&(rank(b), &b.shown, &b.cluster))
     });
     let sums: ProblemTotals = cards.iter().map(|card| &card.counts).collect();
     let totals = ProblemCategory::ALL
@@ -482,6 +486,8 @@ impl Render for SetDashboardView {
                         .test_support(),
                 )
             })
+            // The worst incidents come first, the cards under them.
+            .child(problems)
             .child(
                 h_flex()
                     .id("set-dashboard-cards")
@@ -496,7 +502,6 @@ impl Render for SetDashboardView {
                     )
                     .test_support(),
             )
-            .child(problems)
             .test_support()
     }
 }
