@@ -801,11 +801,10 @@ impl Workspace {
                 }
             }
             ThresholdStop::SignIn(index) => {
-                // Consent comes from the switch alone: with focus on it, the key goes on to
-                // it. Without, this key only puts focus there.
-                if self.sign_in_switch_focused(index, window, cx) {
-                    cx.propagate();
-                } else {
+                // Consent comes from the switch alone: with focus on it, Enter and Space are not
+                // bound (see `SETTINGS_ACTIVATE_KEYS`) and reach it directly. Without, this
+                // key only puts focus there.
+                if !self.sign_in_switch_focused(index, window, cx) {
                     self.focus_settings_stop(window, cx);
                 }
             }

@@ -3201,7 +3201,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Work the control under the cursor in Settings, as a click does.",
         )
         .of(C::Flint, S::Settings)
-        .keys(&["enter", "space"], Some(super::settings_view::SETTINGS_KEYS))
+        .keys(
+            &["enter", "space"],
+            Some(super::settings_view::SETTINGS_ACTIVATE_KEYS),
+        )
         .hidden(),
         Spec::unit::<ToggleCommandPalette>(
             "Show Command Palette",

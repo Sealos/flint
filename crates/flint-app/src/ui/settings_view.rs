@@ -48,6 +48,14 @@ use super::view_state::SettingsState;
 /// The key context of the Settings view, outside any text field.
 pub const SETTINGS_KEYS: &str = "SettingsView && !Input";
 
+/// The key context of a background sign-in switch's focus. Enter and Space are not Settings
+/// actions there: a bound key would take Enter before the switch's own handler, which alone
+/// gives or withdraws consent.
+pub const SIGN_IN_SWITCH_KEYS: &str = "SignInSwitch";
+
+/// Where Enter and Space work the control under the Settings cursor: not on a focused switch.
+pub const SETTINGS_ACTIVATE_KEYS: &str = "SettingsView && !Input && !SignInSwitch";
+
 /// The key context of the open threshold field in the Settings view. Only that field has one, so
 /// the other fields keep the text field's own Escape, which leaves them for the view.
 pub const SETTINGS_INPUT_KEYS: &str = "ThresholdEntry > Input";

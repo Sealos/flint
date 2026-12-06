@@ -360,6 +360,7 @@ pub fn consent_row(
                     Stop::Threshold(ThresholdStop::SignIn(index)),
                     theme,
                     div()
+                        .key_context(super::settings_view::SIGN_IN_SWITCH_KEYS)
                         .when_some(page.sign_in_focus.get(&row.context), |el, around| {
                             el.track_focus(around)
                         })
