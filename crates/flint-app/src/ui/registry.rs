@@ -55,7 +55,7 @@ use super::list::combined::{
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
     RemoveKubeconfigPath,
 };
@@ -357,7 +357,10 @@ actions!(
         SuspendCronJob,
         /// Let the selected suspended CronJob start Jobs on its schedule again, after a review
         /// and a confirmation.
-        ResumeCronJob
+        ResumeCronJob,
+        /// Create a Job from the selected CronJob's template now, after a review of the exact Job
+        /// and a confirmation.
+        TriggerCronJob
     ]
 );
 actions!(
@@ -2527,11 +2530,6 @@ const EDIT_PATH: &[Arg] = &[arg(
     "absolute folders separated by colons; empty uses the login shell's",
     ArgKind::Text,
 )];
-const EDIT_HELM: &[Arg] = &[arg(
-    "path",
-    "the helm binary, absolute or under ~; empty finds it on PATH",
-    ArgKind::Text,
-)];
 const KUBECONFIG_PATH: &[Arg] = &[arg(
     "path",
     "a kubeconfig file, absolute or under ~",
@@ -3103,12 +3101,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Edit PATH…",
             "Set the PATH override in the Settings draft.",
             EDIT_PATH,
-        )
-        .of(C::Flint, S::Settings),
-        Spec::with_args::<EditHelmPath>(
-            "Edit Helm Path…",
-            "Set the helm binary in the Settings draft.",
-            EDIT_HELM,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditProtectLocalClusters>(
@@ -4195,6 +4187,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Resume Selected CronJob",
             "Let the selected suspended CronJob start Jobs on its schedule again, after a \
              confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<TriggerCronJob>(
+            "Trigger Selected CronJob Now",
+            "Create a Job from the selected CronJob's template now, outside its schedule, after a \
+             confirmation that shows the exact Job.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(

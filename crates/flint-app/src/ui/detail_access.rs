@@ -74,12 +74,13 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
             Gated::Write(ResourceAction::Unprotect),
         ]);
     }
-    // Likewise a CronJob's Suspend and Resume Schedule: which one it offers follows its loaded
-    // `spec.suspend` (`resource_actions::offered`).
+    // Likewise a CronJob's Suspend, Resume Schedule and Trigger Now: which it offers follows its
+    // loaded `spec.suspend` (`resource_actions::offered`).
     if cronjob_suspend::is_cron_jobs(kind) {
         gated.extend([
             Gated::Write(ResourceAction::SuspendCronJob),
             Gated::Write(ResourceAction::ResumeCronJob),
+            Gated::Write(ResourceAction::TriggerCronJob),
         ]);
     }
     gated
@@ -229,6 +230,10 @@ impl ObjectAccess {
                 | ResourceAction::SuspendCronJob
                 | ResourceAction::ResumeCronJob,
             ) => vec![object("patch")],
+            // A CronJob's trigger creates a Job in its namespace; the CronJob is only read.
+            Gated::Write(ResourceAction::TriggerCronJob) => {
+                vec![on("batch", "jobs", None, None, "create")]
+            }
         }
     }
 
@@ -520,6 +525,31 @@ mod tests {
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].verb.as_str(), "patch");
         }
+    }
+
+    // covers UP-161: every CronJob's pane checks Trigger Now as a create of Jobs in its namespace
+    // (not as a write of the CronJob), and no other kind checks it.
+    #[test]
+    fn a_cron_jobs_trigger_is_checked_as_a_create_of_jobs() {
+        let trigger = Gated::Write(ResourceAction::TriggerCronJob);
+        let cron_jobs = KindId::new("batch", "cronjobs");
+        assert!(gated_for(&cron_jobs, Subject::of(&cron_jobs), false).contains(&trigger));
+        let jobs = KindId::new("batch", "jobs");
+        assert!(!gated_for(&jobs, Subject::of(&jobs), false).contains(&trigger));
+        let access = object("batch", "cronjobs", Some("demo"), "nightly");
+        let asked = wanted(&access, trigger);
+        assert_eq!(asked.len(), 1);
+        let check = &asked[0];
+        assert_eq!(
+            (
+                check.verb.as_str(),
+                check.group.as_str(),
+                check.resource.as_str(),
+                check.namespace.as_deref(),
+                check.name.as_deref(),
+            ),
+            ("create", "batch", "jobs", Some("demo"), None)
+        );
     }
 
     // covers UP-160: every CronJob's pane checks the access of Suspend and Resume Schedule (a

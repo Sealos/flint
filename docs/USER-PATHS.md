@@ -654,8 +654,8 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 ### UP-72 Change a Helm release
 - **When** I open Helm releases.
 - **Then** the list is read-only: releases with details, history, masked values and manifest. Flint has no roll back,
-  upgrade or uninstall. If `helm` is not installed, I see an install hint instead of a failure. Works with Helm v3
-  and v4.
+  upgrade or uninstall. No `helm` needs to be installed: Flint reads Helm's own records. Works with releases
+  made by Helm v3 and v4.
 - Tests: cluster.
 
 ### UP-73 Choose the local port
@@ -836,6 +836,10 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - **Snooze for 1 hour** in the Alerts menu removes that entry from the badge for an hour. It stays in the inbox and new problems still notify.
+- The inbox is kept across restarts, incidents of clusters with alerts off included: up to 20 for each cluster and 100 in
+  the menu. An entry from an earlier run says when it was raised, keeps its acknowledgement and snooze, and shows once
+  its context points at the API server it was raised on; opening it goes to that context only while it still does. A
+  history file that cannot be read starts the inbox empty and never stops Flint from starting.
 - **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`).
 
@@ -868,8 +872,8 @@ Deferred until cluster sets are scheduled (#199).
   proxy changed is refused.
   A port forward on the same definition and server survives the change (`manager/forwards.rs`,
   `same_definition_on_any_route`).
-- A `socks5://` proxy gets the server's address, a `socks5h://` proxy its name. Helm releases are not read through a
-  SOCKS proxy.
+- A `socks5://` proxy gets the server's address, a `socks5h://` proxy its name. Helm releases are read through it
+  like anything else.
 - With a `settings.toml` that can't be read, a cluster without its own `proxy-url` is refused, and the settings error
   says the proxy setting could not be applied.
 - Tests: e2e (`flint-e2e/tests/proxy.rs`).
@@ -893,15 +897,15 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-127 Log limits, paths and local cluster protection in Settings
 - **When** I open the Logs, Paths or Write safety section of Settings and change the log buffer limits, the extra
-  kubeconfig files, the `PATH` or `helm` override, or whether local clusters are protected.
+  kubeconfig files, the `PATH` override, or whether local clusters are protected.
 - **Then** each log limit is checked as I type it (lines per tab 1,000 to 1,000,000, MiB per tab 8 to 1,024, MiB for
   all tabs 64 to 16,384); a value out of range shows an error under its field, and Save writes nothing but brings that
   field into view until I fix it or Revert; quitting or closing with such a field asks to discard it. Text I type while
   a Save is being written stays in the draft. Save writes every edit in one save, or none of them. Add… opens a file picker and adds the files I choose to the kubeconfig list (a file already listed, or one
   that is not there, is refused with a note; files already in the list stay accepted), Remove drops the row I chose,
   and after Save the clusters reload as after a hand edit.
-  `PATH` takes absolute folders separated by colons and applies after a restart; `helm` takes a path, absolute or under
-  `~`, which Flint checks when it runs helm; either left empty uses the default. Turning protection of local clusters on saves without a question.
+  `PATH` takes absolute folders separated by colons and applies after a restart; left empty it uses the login shell's.
+  An old `helm` key in `settings.toml` is ignored. Turning protection of local clusters on saves without a question.
   Turning it off asks at Save, whichever way Save is asked for (the button, Save anyway, the keyboard, the palette, or
   the quit and close question), saying that writes to local clusters will no longer be gated; Enter and Cancel keep the
   whole draft unsaved, only the button confirms. If my edits or `settings.toml` change while that question is open,
@@ -912,7 +916,7 @@ Deferred until cluster sets are scheduled (#199).
   inside one; Escape leaves a field for the view.
 - Tests: unit (range checks, path checks, the kubeconfig list, `SettingsWrite` setters, the lock needed to unprotect,
   unprotect refused over a changed file, alone and in one save with other settings, saved kubeconfig entries kept),
-  ui (typing and saving a limit, field errors and Revert, the file picker, path and helm, protection on without a
+  ui (typing and saving a limit, field errors and Revert, the file picker, path, protection on without a
   question, off with Enter, Cancel and confirm, a change on disk during the question, the quit question, Save showing
   an invalid field, text typed while saving), e2e
   (`flint-e2e/tests/app/settings.rs`).
@@ -1259,6 +1263,37 @@ Deferred until cluster sets are scheduled (#199).
   `crates/flint-app/src/ui/write_confirm.rs`, `crates/flint-app/src/ui/detail_access.rs`), ui
   (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
   (`crates/flint-e2e/tests/cronjob_suspend.rs`).
+
+### UP-161 Trigger a CronJob now
+- **When** I select a CronJob and choose Trigger Now… from its row menu (or the Resource menu or command palette).
+- **Then** a confirmation names the cluster, server, namespace and CronJob and shows the exact Job it creates, as it is
+  sent: named `<cronjob>-manual-<suffix>` (the CronJob's name shortened so the whole fits 63 characters, without a `.`
+  or `-` left at the cut, a fresh random suffix each review), with the `jobTemplate`'s `spec`, labels and annotations,
+  `cronjob.kubernetes.io/instantiate: manual`, and a controller owner reference to the CronJob, as `kubectl create job
+  --from=cronjob/<name>` makes it. It says, read from the live CronJob at review: the CronJob itself does not change;
+  whether the Job starts its pods once created or, from a template with `suspend: true`, is created suspended; for a
+  suspended CronJob, that the schedule stays suspended (and the Job runs all the same, unless it is created suspended);
+  how many Jobs it reports running, which this one runs beside; and that its `concurrencyPolicy` covers only the Jobs
+  Kubernetes starts on its schedule, so a scheduled run can start while this one runs. No GitOps "will be reverted"
+  warning: nothing of the CronJob is written.
+- The server dry-runs the Job's creation at review, so RBAC, a webhook or a quota refusing it shows before the
+  confirmation. The review binds the CronJob's uid and its raw `jobTemplate`, `suspend` and `concurrencyPolicy`. On
+  confirm, Flint reads the CronJob once more: another uid or another value of any of those (a template edited, the
+  CronJob replaced) is a conflict that opens a new review, and nothing is created; a status update is not. Then the
+  write is one `POST` of the Job reviewed, a separate request, never retried. A change to the CronJob between that last
+  read and the `POST` is not seen: the Job created is still exactly the one shown, made from the template as it was at
+  review. A Job of that name made by then is refused by the server (409); the new review says so and picks a new name. A
+  Job whose template sets `suspend: true` is said to be created suspended, starting no pod, never to run. A cluster that
+  stores the Job other than sent (its labels, annotations, owner reference, or what any container or init container
+  runs: name, image, command, args, env, envFrom, defaults the server adds aside) shows a warning, not "Created". Enter
+  confirms: it is a create that stops nothing. A protected cluster, a kubeconfig that can't be read or a refused
+  `create` of Jobs in the namespace disables or refuses it as for UP-53 and UP-54.
+- **Offered.** Only once the CronJob has loaded, suspended or not; not over a `spec.suspend` Flint can't read.
+- For one CronJob on one cluster: it does not run across a cluster set.
+- Tests: unit (`crates/flint-core/src/cronjob_trigger.rs`, `crates/flint-core/src/write_actions.rs`,
+  `crates/flint-app/src/ui/write_confirm.rs`, `crates/flint-app/src/ui/detail_access.rs`), ui
+  (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/cronjob_trigger.rs`).
 
 ### UP-158 Give the list more room
 - **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or

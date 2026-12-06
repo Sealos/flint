@@ -51,7 +51,9 @@ pub use read::{
 pub const GROUP: &str = "external-secrets.io";
 
 /// One of the four kinds this feature covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum EsKind {
     ExternalSecret,
     ClusterExternalSecret,
