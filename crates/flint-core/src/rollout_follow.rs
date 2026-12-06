@@ -23,7 +23,9 @@ use serde_json::Value;
 
 use crate::handle::{ConnectionIdentity, CoreHandle};
 use crate::rollout::{RolloutWait, Written, rollout_wait_after};
-use crate::write::{ResourceChange, Stored, WriteAction, WriteError, WriteIntent, WriteOutcome};
+use crate::write::{
+    ResourceChange, SpecChange, Stored, WriteAction, WriteError, WriteIntent, WriteOutcome,
+};
 
 /// How long a rollout is followed unless the caller says otherwise: a Deployment's default
 /// progress deadline, after which its controller reports the rollout failed.
@@ -92,21 +94,38 @@ pub enum RolloutEnd {
     RolledOut,
     /// It failed, did not finish in time, or could no longer be followed.
     Failed(RolloutFailure),
+    /// The pod template changed, but the controller holds the pods back, in these words: a
+    /// paused Deployment, or a StatefulSet or DaemonSet updated `OnDelete`. Not rolled out.
+    Held(String),
     /// Cancelled before the rollout finished.
     Stopped,
 }
 
-/// Whether `intent` changes a workload in a way its controller rolls out: a scale, a rollout
-/// restart or an applied manifest of a kind with rollouts. A delete has nothing to follow.
+/// Whether `intent` changes a workload in a way its controller rolls out, as its review found:
+/// a scale to another count, a rollout restart, or an applied manifest that changes the spec,
+/// of a kind with rollouts. A delete, a scale to the same count and an apply that changes only
+/// metadata have nothing to follow: an earlier rollout's failure is not theirs.
 pub fn rolls_out(intent: &WriteIntent) -> bool {
     let changes = match &intent.action {
-        WriteAction::Resource(action) => matches!(
-            action.change(),
-            ResourceChange::Scale { .. } | ResourceChange::RolloutRestart
-        ),
-        WriteAction::ApplyYaml(_) => true,
+        WriteAction::Resource(action) => match action.change() {
+            ResourceChange::Scale { from, to } => from != to,
+            ResourceChange::RolloutRestart => true,
+            _ => false,
+        },
+        WriteAction::ApplyYaml(edit) => edit.spec_change() != SpecChange::Nothing,
     };
     changes && crate::action_kinds::restarts(&intent.target.kind)
+}
+
+/// Whether `intent` changes the pod template, which a paused Deployment or a workload updated
+/// `OnDelete` does not roll out by itself: a restart, or an apply that changes the template.
+fn changes_template(intent: &WriteIntent) -> bool {
+    match &intent.action {
+        WriteAction::Resource(action) => {
+            matches!(action.change(), ResourceChange::RolloutRestart)
+        }
+        WriteAction::ApplyYaml(edit) => edit.spec_change() == SpecChange::Template,
+    }
 }
 
 /// The rollout of one write, stamped right before that write and followed after it.
@@ -159,6 +178,7 @@ impl RolloutFollow {
             intent: intent.clone(),
             written: Written {
                 restart,
+                template: restart || changes_template(intent),
                 at: k8s_openapi::jiff::Timestamp::now(),
             },
             connection,
@@ -241,20 +261,9 @@ impl Wait {
             if Instant::now() >= deadline {
                 return failed(RolloutFailure::TimedOut(follow.timeout));
             }
-            // The connection the write was confirmed on, still the core's.
-            if let Some(held) = &follow.connection {
-                let now = follow.core.connection_identities();
-                let now = tokio::select! {
-                    now = tokio::time::timeout_at(deadline, now) => now,
-                    () = self.cancelled() => return RolloutEnd::Stopped,
-                };
-                match now {
-                    Err(_) => return failed(RolloutFailure::TimedOut(follow.timeout)),
-                    Ok(now) if now.get(&follow.intent.target.cluster) != Some(held) => {
-                        return failed(RolloutFailure::Unread(WriteError::ConnectionChanged));
-                    }
-                    Ok(_) => {}
-                }
+            // Still the connection the write was made on, before a read goes out.
+            if let Some(end) = self.moved(deadline).await {
+                return end;
             }
             let read = follow.core.read_written(&follow.intent, follow.disconnects);
             // A cancel does not wait for a slow read: the write is done, the read only checks.
@@ -271,6 +280,11 @@ impl Wait {
                 Ok(Err(error)) => return failed(RolloutFailure::Unread(error)),
                 Ok(Ok(object)) => object,
             };
+            // And still after it: a read answered across a change of connection says nothing
+            // about the one the write was made on.
+            if let Some(end) = self.moved(deadline).await {
+                return end;
+            }
             // The object written, not one made since under its name.
             if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
                 return failed(RolloutFailure::Unread(WriteError::Replaced));
@@ -297,6 +311,7 @@ impl Wait {
                 None => return RolloutEnd::NoRollout,
                 Some(RolloutWait::Finished) => return RolloutEnd::RolledOut,
                 Some(RolloutWait::Failed(why)) => return failed(RolloutFailure::Failed(why)),
+                Some(RolloutWait::Held(why)) => return RolloutEnd::Held(why),
                 Some(RolloutWait::Waiting(now)) => {
                     if told.as_deref() != Some(now.as_str()) {
                         progress(&now);
@@ -309,6 +324,36 @@ impl Wait {
                 () = tokio::time::sleep_until(next) => {}
                 () = self.cancelled() => {}
             }
+        }
+    }
+
+    /// How the follow ends if the cluster's connection is no longer the one the write was made
+    /// on: a disconnect asked for since the write, or, with the connection it was confirmed on,
+    /// another connection held by the core now. Asks the core about this one context only.
+    async fn moved(&self, deadline: tokio::time::Instant) -> Option<RolloutEnd> {
+        let follow = &self.follow;
+        let cluster = &follow.intent.target.cluster;
+        let changed = || {
+            Some(RolloutEnd::Failed(RolloutFailure::Unread(
+                WriteError::ConnectionChanged,
+            )))
+        };
+        if follow
+            .core
+            .disconnect_ends_write(cluster, follow.disconnects)
+        {
+            return changed();
+        }
+        let held = follow.connection.as_ref()?;
+        let now = follow.core.connection_identity_of(cluster);
+        let now = tokio::select! {
+            now = tokio::time::timeout_at(deadline, now) => now,
+            () = self.cancelled() => return Some(RolloutEnd::Stopped),
+        };
+        match now {
+            Err(_) => Some(RolloutEnd::Failed(RolloutFailure::TimedOut(follow.timeout))),
+            Ok(now) if now.as_ref() != Some(held) => changed(),
+            Ok(_) => None,
         }
     }
 

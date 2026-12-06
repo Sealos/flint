@@ -5,11 +5,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use flint_core::KindId;
 use flint_core::handle::Command;
 use flint_core::rollout_follow::{RolloutEnd, RolloutFailure, RolloutFollow};
-use flint_core::write::{WriteIntent, WriteOutcome, WriteProposal};
+use flint_core::write::{WriteError, WriteIntent, WriteOutcome, WriteProposal, WriteTarget};
 use flint_core::{ConnectionIdentity, Settings};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options, Rollouts, Verb};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Rollouts, Verb};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
@@ -252,6 +253,207 @@ async fn dropping_a_follow_stops_its_reads() {
         reads_of_object(&server),
         reads,
         "no read after it was dropped"
+    );
+    assert_eq!(real_writes(&server), 1);
+}
+
+/// A manifest of the edited Deployment with `spec` as YAML lines under `spec:`.
+fn manifest(spec: &str) -> WriteProposal {
+    WriteProposal::ApplyYaml {
+        yaml: format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {EDITED}\n  \
+             namespace: demo\n  labels:\n    team: web\nspec:\n{spec}"
+        ),
+    }
+}
+
+const SAME_SPEC: &str = "  replicas: 2\n  template:\n    metadata: {}\n";
+
+// covers #1073: an apply that changes only metadata, and a scale to the count it already has,
+// start no follow: an earlier rollout's failure is not theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_rolls_nothing_out_is_not_followed() {
+    let (server, core) = start().await;
+    for proposal in [manifest(SAME_SPEC), WriteProposal::Scale { to: 2 }] {
+        // A review may refuse a scale to the same count; then there is nothing to follow either.
+        let Ok(review) = core
+            .handle
+            .review_write(write_target(&server), proposal.clone())
+            .await
+        else {
+            continue;
+        };
+        let intent = review.into_intent();
+        assert!(
+            core.handle.rollout_follow(&intent, None).is_none(),
+            "{proposal:?}"
+        );
+    }
+    // A change of the replica count alone is followed.
+    let review = core
+        .handle
+        .review_write(
+            write_target(&server),
+            manifest("  replicas: 3\n  template:\n    metadata: {}\n"),
+        )
+        .await
+        .expect("the review");
+    assert!(
+        core.handle
+            .rollout_follow(&review.into_intent(), None)
+            .is_some()
+    );
+}
+
+// covers #1073: a new pod template applied to a paused Deployment is held, never reported as
+// rolled out: its pods keep the old template until it is resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_applied_to_a_paused_deployment_is_not_rolled_out() {
+    let (server, core) = start().await;
+    let mut paused = workload();
+    paused["spec"]["paused"] = json!(true);
+    server.set_object(&deployments(), paused);
+    let changed = manifest(
+        "  paused: true\n  replicas: 2\n  template:\n    metadata:\n      labels:\n        \
+         image: two\n",
+    );
+    let (following, heard) = follow(write(&core, &server, changed).await);
+    until_heard(&heard).await;
+    // The controller sees the change and reports every replica available: on the old template.
+    server.finish_rollout(&deployments(), Some("demo"), EDITED);
+    let end = tokio::time::timeout(WAIT, following)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&end, RolloutEnd::Held(why) if why.contains("paused")),
+        "{end:?}"
+    );
+    assert_eq!(real_writes(&server), 1);
+}
+
+fn stateful_sets() -> Gvr {
+    Gvr::new("apps", "v1", "statefulsets")
+}
+
+// covers #1073: a new pod template applied to a StatefulSet updated OnDelete is held: its pods
+// change only when deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_applied_to_an_on_delete_stateful_set_is_not_rolled_out() {
+    let (server, core) = start().await;
+    server.set_object(
+        &stateful_sets(),
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "db", "namespace": "demo", "uid": "uid-db",
+                         "resourceVersion": "200", "generation": 1},
+            "spec": {"replicas": 1, "serviceName": "db", "selector": {},
+                     "updateStrategy": {"type": "OnDelete"}, "template": {"metadata": {}}},
+            "status": {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1,
+                       "availableReplicas": 1, "currentRevision": "r1", "updateRevision": "r1"},
+        }),
+    );
+    let target = WriteTarget {
+        kind: KindId::new("apps", "statefulsets"),
+        name: "db".to_owned(),
+        ..write_target(&server)
+    };
+    let yaml = "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\n  namespace: \
+                demo\nspec:\n  replicas: 1\n  serviceName: db\n  selector: {}\n  \
+                updateStrategy:\n    type: OnDelete\n  template:\n    metadata:\n      \
+                labels:\n        image: two\n";
+    let review = core
+        .handle
+        .review_write(
+            target,
+            WriteProposal::ApplyYaml {
+                yaml: yaml.to_owned(),
+            },
+        )
+        .await
+        .expect("the review");
+    let intent = review.into_intent();
+    let follow = core
+        .handle
+        .rollout_follow(&intent, Some(connection(&core).await))
+        .expect("a template change is followed");
+    let outcome = core.handle.run_write(intent).await.expect("the write");
+    let end = tokio::time::timeout(WAIT, follow.follow(&outcome, |_| {}))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&end, RolloutEnd::Held(why) if why.contains("OnDelete")),
+        "{end:?}"
+    );
+    assert_eq!(real_writes(&server), 1);
+}
+
+// covers #1073: a context whose definition changes while its rollout is followed (the core now
+// holds another connection for it, with no disconnect) stops the follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follow_stops_when_the_core_holds_another_connection() {
+    let (server, core) = start().await;
+    let (following, heard) = follow(write(&core, &server, WriteProposal::Scale { to: 3 }).await);
+    until_heard(&heard).await;
+    let before = connection(&core).await;
+    // The same server under another namespace: another definition of the context.
+    server
+        .write_kubeconfig(&core.dir.path().join("kubeconfig"), Some("other"))
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while core.handle.reload_kubeconfig().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kubeconfig reloads");
+    let after = core.handle.connection_identity_of(CONTEXT).await;
+    assert_ne!(after.as_ref(), Some(&before), "another connection");
+
+    let end = tokio::time::timeout(WAIT, following)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        end,
+        RolloutEnd::Failed(RolloutFailure::Unread(WriteError::ConnectionChanged))
+    );
+    assert_eq!(real_writes(&server), 1);
+}
+
+// covers #1073: a read sent before a disconnect and answered after it is discarded: the rollout
+// it shows finished is not reported, since the connection it was read on is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_outlives_its_connection_is_discarded() {
+    let (server, core) = start().await;
+    let (following, heard) = follow(write(&core, &server, WriteProposal::Scale { to: 3 }).await);
+    until_heard(&heard).await;
+    server.inject(
+        Fault::delay(Duration::from_secs(2))
+            .on(&deployments())
+            .verb(Verb::Get)
+            .named(EDITED)
+            .times(1),
+    );
+    // Finished once the held read is answered.
+    server.finish_rollout(&deployments(), Some("demo"), EDITED);
+    tokio::time::timeout(WAIT, async {
+        while server.requests_in_flight() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the next read is held");
+    core.handle.send(Command::DisconnectCluster(CONTEXT.into()));
+
+    let end = tokio::time::timeout(WAIT, following)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(end, RolloutEnd::Failed(RolloutFailure::Unread(_))),
+        "{end:?}"
     );
     assert_eq!(real_writes(&server), 1);
 }

@@ -527,6 +527,10 @@ impl CoreHandle {
                         RolloutEnd::NoRollout => FleetStatus::Done,
                         RolloutEnd::RolledOut => FleetStatus::RolledOut,
                         RolloutEnd::Failed(failure) => FleetStatus::RolloutFailed(failure),
+                        // Not rolled out: as before, a failure that stops the run.
+                        RolloutEnd::Held(why) => {
+                            FleetStatus::RolloutFailed(RolloutFailure::Failed(why))
+                        }
                         RolloutEnd::Stopped => FleetStatus::RolloutNotAwaited,
                     }
                 }))
