@@ -120,8 +120,15 @@ pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static
             subject.namespace.as_deref().unwrap_or_default(),
             &subject.name,
         ),
+        ProblemSubject::HelmRelease { namespace, name } => {
+            (HELM_RELEASES_KIND, "Helm release", namespace, name)
+        }
     }
 }
+
+/// The kind an `OpenObject` names to open a cluster's Helm releases, which are not a resource
+/// list: it opens the Helm releases tab.
+pub(in crate::ui) const HELM_RELEASES_KIND: &str = "helm.sh/releases";
 
 pub(super) fn object_label(shown: &str, namespace: &str, name: &str) -> String {
     let place = if namespace.is_empty() {

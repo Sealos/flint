@@ -277,6 +277,18 @@ pub enum ProblemKind {
     Scaling(Scaler, ScalingIssue),
     /// An External Secrets resource that needs attention.
     ExternalSecrets(crate::external_secrets::EsKind, ExternalSecretsIssue),
+    /// A Helm release whose latest revision failed or is stuck pending.
+    HelmRelease(HelmIssue),
+}
+
+/// What is wrong with a Helm release's latest revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HelmIssue {
+    /// Its status is `failed`.
+    Failed,
+    /// It has been `pending-install`, `pending-upgrade` or `pending-rollback` for longer than
+    /// the wait a Pending pod gets.
+    StuckPending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -290,7 +302,7 @@ pub enum ExternalSecretsIssue {
 
 impl ProblemKind {
     /// Every kind of problem.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::CrashLoop,
         Self::OomKilled,
         Self::ImagePull,
@@ -321,6 +333,8 @@ impl ProblemKind {
             EsKind::ClusterSecretStore,
             ExternalSecretsIssue::StoreNotReady,
         ),
+        Self::HelmRelease(HelmIssue::Failed),
+        Self::HelmRelease(HelmIssue::StuckPending),
     ];
 
     /// The API groups this kind is read from. A pod's owner is read through its ReplicaSet.
@@ -335,6 +349,8 @@ impl ProblemKind {
             Self::Scaling(Scaler::Keda, _) => &[keda::GROUP, "autoscaling"],
             Self::Scaling(Scaler::NodePool | Scaler::NodeClaim, _) => &[karpenter::GROUP],
             Self::ExternalSecrets(..) => &[crate::external_secrets::GROUP],
+            // Helm keeps releases in Secrets, or in ConfigMaps.
+            Self::HelmRelease(_) => &[""],
         }
     }
 
@@ -348,7 +364,8 @@ impl ProblemKind {
             | Self::WorkloadShort
             | Self::PodPending
             | Self::Scaling(..)
-            | Self::ExternalSecrets(..) => ProblemSeverity::Warning,
+            | Self::ExternalSecrets(..)
+            | Self::HelmRelease(_) => ProblemSeverity::Warning,
         }
     }
 }
@@ -634,6 +651,11 @@ pub enum ProblemSubject {
         uid: Option<String>,
     },
     ExternalSecrets(crate::external_secrets::Subject),
+    /// A Helm release, named by its namespace and name: every revision is the same release.
+    HelmRelease {
+        namespace: String,
+        name: String,
+    },
 }
 
 /// The controller a problem belongs to, for grouping.
@@ -970,6 +992,7 @@ impl Problem {
                 "Autoscaler has wanted more than its maximum for longer than its threshold"
             }
             (ProblemKind::ExternalSecrets(_, issue), _) => issue.summary(),
+            (ProblemKind::HelmRelease(issue), _) => issue.summary(),
         }
     }
 }
@@ -1857,3 +1880,6 @@ pub use keda::{ScaledObject, ScaledObjectCondition, ScaledObjectStatus};
 mod tests;
 
 mod external_secrets;
+mod helm;
+pub use helm::HelmRecord;
+pub(crate) use helm::KEPT_LABELS as HELM_KEPT_LABELS;

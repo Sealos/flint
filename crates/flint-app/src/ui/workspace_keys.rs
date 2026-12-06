@@ -9,12 +9,13 @@ use std::sync::Arc;
 use flint_core::{KindId, NavEntry, WatchMode};
 use gpui_kit::*;
 
+use super::super::dashboard::HELM_RELEASES_KIND;
 use super::super::focus::release_unfocused_input;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
     ActionError, ActivateSelectedCluster, Bind, GoBack, GoForward, OpenObject, SelectCluster,
-    SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
-    ToggleSelectedClusterInChoice,
+    SelectNextCluster, SelectPreviousCluster, ShowHelmReleases, TogglePickedCluster,
+    ToggleResourceSwitcher, ToggleSelectedClusterInChoice,
 };
 use super::super::switcher_model::{Index, Object};
 use super::Workspace;
@@ -596,6 +597,15 @@ impl Workspace {
         if action.name.trim().is_empty() {
             return Err(ActionError::rejected::<OpenObject>("empty object name"));
         }
+        if action.kind == HELM_RELEASES_KIND {
+            // A Helm release opens its cluster's Helm releases tab, which is no resource list.
+            let Some(cluster) = action.cluster.as_deref() else {
+                return Err(ActionError::rejected::<OpenObject>(
+                    "a Helm release names its cluster",
+                ));
+            };
+            return self.check_cluster::<OpenObject>(cluster, cx);
+        }
         if self.sets.is_open() && action.cluster.is_some() {
             // A row of a set's screen names its member and the server it was read on.
             return match self.check_set_object(action, cx) {
@@ -627,6 +637,12 @@ impl Workspace {
     ) {
         if let Err(e) = self.check_open_object(action, cx) {
             tracing::warn!("{e}");
+            return;
+        }
+        if action.kind == HELM_RELEASES_KIND
+            && let Some(cluster) = action.cluster.clone()
+        {
+            self.show_helm_releases(&ShowHelmReleases { cluster }, window, cx);
             return;
         }
         if self.sets.is_open() && action.cluster.is_some() {

@@ -8,6 +8,7 @@ use std::time::Duration;
 use flint_core::dashboard::ProblemCategory;
 use flint_core::metrics::MetricsError;
 use flint_core::metrics_trend::{TrendResource, TrendScope, TrendStore};
+use flint_core::problems::HelmIssue;
 use flint_core::telemetry::{
     Availability, FailureCause, KindCheck, MetricsCheck, SideReads, Telemetry, TelemetrySnapshot,
     TelemetryTiming, UsageRead, VersionCheck, WatchedKind, start_for_tests,
@@ -16,7 +17,10 @@ use flint_core::{ProblemKind, ProblemSubject, Scaler, ScalingIssue};
 use flint_e2e::fake_api::fixtures::{
     FIXTURES_DIR, copy_with_karpenter, copy_with_keda, node_claims, node_pools, scaled_objects,
 };
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb, WatchStep};
+use flint_e2e::fake_api::{
+    CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb, WatchStep, helm_release_config_map,
+    helm_release_secret,
+};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -85,7 +89,7 @@ fn checked(snapshot: &TelemetrySnapshot) -> bool {
     snapshot.availability == Availability::Checked
 }
 
-fn watched_gvrs() -> [Gvr; 8] {
+fn watched_gvrs() -> [Gvr; 10] {
     [
         Gvr::core("pods"),
         Gvr::core("nodes"),
@@ -95,6 +99,9 @@ fn watched_gvrs() -> [Gvr; 8] {
         Gvr::new("apps", "v1", "daemonsets"),
         Gvr::new("apps", "v1", "replicasets"),
         Gvr::new("autoscaling", "v2", "horizontalpodautoscalers"),
+        // Helm's release storage, as metadata only.
+        Gvr::core("secrets"),
+        Gvr::core("configmaps"),
     ]
 }
 
@@ -859,5 +866,129 @@ async fn up_141_an_unreadable_target_is_unchecked_and_a_checked_absent_target_is
     .await;
     assert!(snapshot.problems.iter().any(|p| p.kind() == missing));
     next.stop().await;
+    assert!(server.writes().is_empty());
+}
+
+/// The Helm problems of a snapshot, as `namespace/release` and issue, sorted.
+fn helm_problems(snapshot: &TelemetrySnapshot) -> Vec<(String, HelmIssue)> {
+    let mut found: Vec<_> = snapshot
+        .problems
+        .iter()
+        .filter_map(|problem| match (problem.kind(), &problem.id.subject) {
+            (ProblemKind::HelmRelease(issue), ProblemSubject::HelmRelease { namespace, name }) => {
+                Some((format!("{namespace}/{name}"), issue))
+            }
+            _ => None,
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A release record's payload, which the feed must never receive.
+fn helm_payload(release: &str) -> serde_json::Value {
+    serde_json::json!({"name": release, "info": {"status": "failed"}, "config": {"token": "q9-payload"}})
+}
+
+// covers #1088: a release whose latest revision failed, or that has been pending past the wait,
+// is a problem; an older failed revision fixed by a newer one is not. Only metadata is read, of
+// Helm's own objects alone, and nothing is fetched by name.
+#[tokio::test]
+async fn failed_and_stuck_helm_releases_are_problems_read_from_metadata_only() {
+    let server = FakeApiServer::start().await.unwrap();
+    let secrets = Gvr::core("secrets");
+    let config_maps = Gvr::core("configmaps");
+    for (namespace, release, version, status) in [
+        ("apps", "web", 1, "failed"),
+        ("apps", "web", 2, "deployed"),
+        ("data", "db", 1, "deployed"),
+        ("data", "db", 2, "failed"),
+    ] {
+        server.set_object(
+            &secrets,
+            helm_release_secret(namespace, release, version, status, &helm_payload(release)),
+        );
+    }
+    // Stored days ago and never finished.
+    server.set_object(
+        &config_maps,
+        helm_release_config_map("ops", "stuck", 1, "pending-install", &helm_payload("stuck")),
+    );
+    let mut feed = start(&server, &trends()).await;
+    let snapshot = until(&mut feed, "the Helm problems", |s| {
+        checked(s) && helm_problems(s).len() == 2
+    })
+    .await;
+    assert_eq!(
+        helm_problems(&snapshot),
+        [
+            ("data/db".to_owned(), HelmIssue::Failed),
+            ("ops/stuck".to_owned(), HelmIssue::StuckPending),
+        ]
+    );
+    assert_eq!(snapshot.counts.get(ProblemCategory::HelmReleases), Some(2));
+
+    // A fix arriving through the watch clears the problem.
+    server.set_object(
+        &secrets,
+        helm_release_secret("data", "db", 3, "deployed", &helm_payload("db")),
+    );
+    server.send_watch(&secrets, WatchStep::Expired);
+    until(&mut feed, "the fixed release", |s| {
+        helm_problems(s) == [("ops/stuck".to_owned(), HelmIssue::StuckPending)]
+    })
+    .await;
+    feed.stop().await;
+
+    let storage: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.is_about(&secrets) || r.is_about(&config_maps))
+        .collect();
+    assert!(!storage.is_empty());
+    for request in &storage {
+        assert!(
+            matches!(request.verb, Verb::List | Verb::Watch),
+            "a Helm object was read by name: {request}"
+        );
+        assert!(
+            request.accept.contains("as=PartialObjectMeta"),
+            "not a metadata-only read: {request}"
+        );
+        assert_eq!(
+            request.parsed_query().label_selector.as_deref(),
+            Some("owner=helm"),
+            "{request}"
+        );
+    }
+    assert!(server.writes().is_empty());
+}
+
+// covers #1088: Secrets it may not list make Helm releases "cannot be checked", never a healthy
+// zero, while the rest of the cluster is counted.
+#[tokio::test]
+async fn helm_releases_it_may_not_read_are_unknown_never_zero() {
+    let server = FakeApiServer::start().await.unwrap();
+    let secrets = Gvr::core("secrets");
+    server.inject(Fault::forbidden().on(&secrets).verb(Verb::List));
+    let mut feed = start(&server, &trends()).await;
+    let partial = until(&mut feed, "the partial read", |s| {
+        matches!(s.kind(WatchedKind::HelmSecrets), KindCheck::Failed(f) if f.cause == FailureCause::Forbidden)
+            && s.kinds
+                .iter()
+                .all(|(kind, check)| *kind == WatchedKind::HelmSecrets || check.known(*kind))
+    })
+    .await;
+    assert_eq!(partial.availability, Availability::Partial);
+    assert_eq!(partial.counts.get(ProblemCategory::HelmReleases), None);
+    assert_eq!(
+        partial.unchecked,
+        [
+            ProblemKind::HelmRelease(HelmIssue::Failed),
+            ProblemKind::HelmRelease(HelmIssue::StuckPending),
+        ]
+    );
+    assert!(partial.counts.get(ProblemCategory::FailingPods).is_some());
+    feed.stop().await;
     assert!(server.writes().is_empty());
 }

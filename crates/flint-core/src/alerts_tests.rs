@@ -116,6 +116,7 @@ fn render(event: &AlertEvent) -> String {
         | AlertSubject::Job { name, .. }
         | AlertSubject::Scaler { name, .. }
         | AlertSubject::Node { name }
+        | AlertSubject::HelmRelease { name, .. }
         | AlertSubject::ExternalSecrets { name, .. } => name.clone(),
     };
     match event {

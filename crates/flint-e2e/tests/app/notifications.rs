@@ -3,7 +3,7 @@
 
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
-use flint_e2e::fake_api::{FakePod, Gvr, WatchStep, write_kubeconfigs};
+use flint_e2e::fake_api::{FakePod, Gvr, WatchStep, helm_release_secret, write_kubeconfigs};
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -246,5 +246,48 @@ fn an_incident_on_a_cluster_with_alerts_off_is_still_listed() -> Result<()> {
         "/alerts/recent",
         Any(json!({"cluster": TwoClusters::A, "delivery": "off", "acknowledged": false})),
     )?;
+    Ok(())
+}
+
+// covers #1088: a Helm release whose latest revision failed alerts on a cluster kept watching,
+// with no view of it open, and nothing is written.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn a_failed_helm_release_alerts_on_a_kept_watching_cluster() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&watching_settings(&two, "desktop_notifications = true\n"))
+            .kept_watching(TwoClusters::A),
+    )?;
+    app.wait_for("/background/watching", Equals(1.into()))?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+
+    // Stored silently, then read by the list the feed makes after its watch expires.
+    let secrets = Gvr::core("secrets");
+    let record = json!({"name": "web", "info": {"status": "failed"}});
+    two.a.set_object(
+        &secrets,
+        helm_release_secret("demo", "web", 1, "deployed", &record),
+    );
+    two.a.set_object(
+        &secrets,
+        helm_release_secret("demo", "web", 2, "failed", &record),
+    );
+    two.a.send_watch(&secrets, WatchStep::Expired);
+    let state = app.wait_for(
+        "/alerts/recent",
+        Any(json!({"cluster": TwoClusters::A, "delivery": "needs_app_bundle"})),
+    )?;
+    let recent = state["alerts"]["recent"]
+        .as_array()
+        .context("the recent alerts")?;
+    anyhow::ensure!(
+        recent.iter().any(|alert| alert["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("Helm release") && body.contains("web"))),
+        "{recent:?}"
+    );
+    anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
     Ok(())
 }

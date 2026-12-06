@@ -59,11 +59,13 @@ pub enum ProblemCategory {
     Karpenter,
     /// Grouped failures across the four External Secrets kinds.
     ExternalSecrets,
+    /// Helm releases whose latest revision failed or is stuck pending.
+    HelmReleases,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
@@ -74,6 +76,7 @@ impl ProblemCategory {
         Self::Keda,
         Self::Karpenter,
         Self::ExternalSecrets,
+        Self::HelmReleases,
     ];
 
     /// The category of an autoscaler's problems. Each autoscaler has its own; Karpenter's
@@ -91,7 +94,7 @@ impl ProblemCategory {
     pub const fn hidden_when_zero(self) -> bool {
         matches!(
             self,
-            Self::Hpas | Self::Keda | Self::Karpenter | Self::ExternalSecrets
+            Self::Hpas | Self::Keda | Self::Karpenter | Self::ExternalSecrets | Self::HelmReleases
         )
     }
 
@@ -107,6 +110,7 @@ impl ProblemCategory {
             ProblemKind::WorkloadShort => Self::ShortWorkloads,
             ProblemKind::Scaling(scaler, _) => Self::of_scaler(scaler),
             ProblemKind::ExternalSecrets(..) => Self::ExternalSecrets,
+            ProblemKind::HelmRelease(_) => Self::HelmReleases,
         }
     }
 
@@ -122,7 +126,8 @@ impl ProblemCategory {
             | Self::Hpas
             | Self::Keda
             | Self::Karpenter
-            | Self::ExternalSecrets => None,
+            | Self::ExternalSecrets
+            | Self::HelmReleases => None,
         }
     }
 
@@ -388,6 +393,9 @@ impl<'a> CountedObject<'a> {
                 &subject.name,
                 &subject.uid,
             ),
+            ProblemSubject::HelmRelease { namespace, name } => {
+                (None, namespace.as_str(), name, &None)
+            }
         };
         Self {
             category,

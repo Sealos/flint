@@ -278,6 +278,7 @@ fn subject_name(subject: &ProblemSubject) -> String {
                 None => format!("{kind}/{}", subject.name),
             }
         }
+        ProblemSubject::HelmRelease { namespace, name } => format!("helm/{namespace}/{name}"),
     }
 }
 

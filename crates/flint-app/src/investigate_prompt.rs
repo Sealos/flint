@@ -97,6 +97,12 @@ impl<'a> Target<'a> {
                 kind: scaler.kind(),
                 name,
             },
+            AlertSubject::HelmRelease { namespace, name } => Self {
+                namespace: Some(namespace),
+                group: "helm.sh",
+                kind: "Release",
+                name,
+            },
         }
     }
 

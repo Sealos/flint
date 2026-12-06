@@ -272,6 +272,9 @@ impl KindFeed {
         })?;
         let mut items = Vec::new();
         let mut params = ListParams::default().limit(PAGE_SIZE);
+        if let Some(labels) = K::LABELS {
+            params = params.labels(labels);
+        }
         loop {
             let listing = self.requests.run(api.list(&params));
             let page = tokio::time::timeout(self.timing.list_timeout, listing)
@@ -322,7 +325,10 @@ impl KindFeed {
     /// One watch from `version`, applying its events and moving `version` along.
     async fn watch<K: Tracked>(&self, api: &Api<K>, version: &mut String) -> WatchEnd {
         // Asks for bookmarks by default, which keep `version` fresh on a quiet kind.
-        let params = WatchParams::default().timeout(self.timing.watch_timeout_secs);
+        let mut params = WatchParams::default().timeout(self.timing.watch_timeout_secs);
+        if let Some(labels) = K::LABELS {
+            params = params.labels(labels);
+        }
         // Only the wait for response headers: a healthy watch may then stay quiet for long.
         let opening = self.requests.run(api.watch(&params, version));
         let stream = match tokio::time::timeout(self.timing.list_timeout, opening).await {

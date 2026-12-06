@@ -47,6 +47,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
+use super::dashboard::HELM_RELEASES_KIND;
 use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
@@ -1006,6 +1007,11 @@ fn object_of(subject: &AlertSubject) -> AlertObject {
             ("jobs".to_owned(), namespace.as_str(), name.as_str())
         }
         AlertSubject::Node { name } => ("nodes".to_owned(), "", name.as_str()),
+        AlertSubject::HelmRelease { namespace, name } => (
+            HELM_RELEASES_KIND.to_owned(),
+            namespace.as_str(),
+            name.as_str(),
+        ),
         AlertSubject::Scaler {
             scaler,
             namespace,

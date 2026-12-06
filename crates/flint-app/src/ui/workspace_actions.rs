@@ -1156,7 +1156,7 @@ impl Workspace {
             .find(|c| c.info.name == name)
     }
 
-    fn check_cluster<A: Action>(&self, name: &str, cx: &App) -> Result<(), ActionError> {
+    pub(super) fn check_cluster<A: Action>(&self, name: &str, cx: &App) -> Result<(), ActionError> {
         match self.cluster_summary(name, cx) {
             Some(_) => Ok(()),
             None => Err(ActionError::rejected::<A>(format!(
@@ -1765,7 +1765,7 @@ impl Workspace {
     }
 
     /// Opens (or shows) the cluster's Helm releases tab, focused. Strictly read-only.
-    fn show_helm_releases(
+    pub(super) fn show_helm_releases(
         &mut self,
         action: &ShowHelmReleases,
         window: &mut Window,

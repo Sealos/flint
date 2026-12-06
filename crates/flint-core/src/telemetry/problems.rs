@@ -137,6 +137,9 @@ fn evaluate(
     let targets_unchecked = !unverified_targets.is_empty();
     let (found, grouped_external_secrets) = classifier.external_secrets(&external_secrets);
     problems.extend(found);
+    if let Some(records) = stores.helm_records() {
+        problems.extend(classifier.helm_releases(&records));
+    }
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
@@ -282,6 +285,11 @@ fn unchecked_categories(
             current(WatchedKind::Deployments)
                 && current(WatchedKind::StatefulSets)
                 && current(WatchedKind::DaemonSets),
+        ),
+        // A release may be kept in either driver's objects.
+        (
+            ProblemCategory::HelmReleases,
+            current(WatchedKind::HelmSecrets) && current(WatchedKind::HelmConfigMaps),
         ),
     ];
     unchecked.extend(read.into_iter().filter(|(_, ok)| !ok).map(|(c, _)| c));

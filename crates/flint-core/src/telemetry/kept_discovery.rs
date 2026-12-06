@@ -56,6 +56,8 @@ const NODE_POOLS: u16 = 1 << 9;
 const NODE_CLAIMS: u16 = 1 << 10;
 // One complete discovery answer vouches for the entire optional group.
 const EXTERNAL_SECRETS: u16 = 1 << 11;
+const SECRETS: u16 = 1 << 12;
+const CONFIG_MAPS: u16 = 1 << 13;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 ///
@@ -79,7 +81,12 @@ const GROUPS: [Group; 6] = [
     Group {
         name: "",
         version: "v1",
-        resources: &[("pods", PODS), ("nodes", NODES)],
+        resources: &[
+            ("pods", PODS),
+            ("nodes", NODES),
+            ("secrets", SECRETS),
+            ("configmaps", CONFIG_MAPS),
+        ],
         optional: false,
     },
     Group {
@@ -135,6 +142,8 @@ const fn needs(kind: ProblemKind) -> u16 {
         ProblemKind::Scaling(Scaler::NodePool, _) => NODE_POOLS,
         ProblemKind::Scaling(Scaler::NodeClaim, _) => NODE_CLAIMS,
         ProblemKind::ExternalSecrets(..) => EXTERNAL_SECRETS,
+        // Helm keeps a release in Secrets, or in ConfigMaps.
+        ProblemKind::HelmRelease(_) => SECRETS | CONFIG_MAPS,
     }
 }
 
@@ -565,7 +574,7 @@ mod tests {
     }
 
     fn core() -> Value {
-        json!({"items": [group("", &["pods", "nodes"])]})
+        json!({"items": [group("", &["pods", "nodes", "secrets", "configmaps"])]})
     }
 
     fn apis(batch: &[&str]) -> Value {
@@ -865,6 +874,10 @@ mod tests {
             {"name": "pods", "singularName": "pod", "namespaced": true, "kind": "Pod", "verbs": []},
             {"name": "nodes", "singularName": "node", "namespaced": false, "kind": "Node",
              "verbs": []},
+            {"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret",
+             "verbs": []},
+            {"name": "configmaps", "singularName": "configmap", "namespaced": true,
+             "kind": "ConfigMap", "verbs": []},
         ]}));
         fake.answer("/apis/apps/v1", 500, json!({}));
         fake.answer("/apis/batch/v1", 200, json!({"groupVersion": "batch/v1", "resources": [
@@ -912,7 +925,15 @@ mod tests {
         fake.answer(
             "/api/v1",
             200,
-            resources("v1", &[("pods", "Pod"), ("nodes", "Node")]),
+            resources(
+                "v1",
+                &[
+                    ("pods", "Pod"),
+                    ("nodes", "Node"),
+                    ("secrets", "Secret"),
+                    ("configmaps", "ConfigMap"),
+                ],
+            ),
         );
         fake.answer(
             "/apis/apps/v1",
