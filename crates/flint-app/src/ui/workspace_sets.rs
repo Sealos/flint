@@ -47,12 +47,13 @@ use super::super::registry::{
     DeleteClusterSet, FocusFilter, Forward, Guards, OpenClusterSet, OpenClusterSetDashboard,
     OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast,
     SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu, ToggleClusterPicking,
-    TogglePickedCluster, ToggleSelectedClusterInChoice,
+    TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
     paused_text, refusal_cause,
 };
+use super::super::set_watch;
 use super::super::validated_field::ValidatedField;
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::{ClusterSetsState, OpenSetState, SetGroupState, SetMemberState};
@@ -159,6 +160,11 @@ pub(super) struct RunningSet {
     external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
     reports: Vec<MemberReport>,
+    /// What "Watch Set" last did for this view, shown in the set bar until it goes stale.
+    watch_note: Option<set_watch::WatchNote>,
+    /// How many times "Watch Set" was asked for in this view: only the latest ask's answer is
+    /// shown.
+    watch_ask: u64,
     building: bool,
     rebuild: bool,
     pub(super) _feeds: Vec<Task<()>>,
@@ -482,6 +488,7 @@ impl Workspace {
                 },
             )
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
+            .when::<WatchClusterSet>(|ws, _| ws.sets.is_open())
             // The sidebar's keys: Enter connects, Space chooses, and only one of them applies.
             .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
             .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
@@ -520,7 +527,7 @@ impl Workspace {
     }
 
     pub(super) fn bind_set_actions<B: Bind<Self>>(bind: B) -> B {
-        Self::bind_set_dashboard_actions(
+        Self::bind_set_watch_actions(Self::bind_set_dashboard_actions(
             bind.bind::<ToggleClusterPicking>(Self::toggle_picking)
                 .bind::<TogglePickedCluster>(Self::toggle_picked)
                 .bind::<OpenPickedClusters>(Self::open_picked)
@@ -529,7 +536,7 @@ impl Workspace {
                 .bind::<RenameClusterSet>(Self::ask_rename_set)
                 .bind::<DeleteClusterSet>(Self::ask_delete_set)
                 .bind::<CloseClusterSet>(Self::close_set),
-        )
+        ))
     }
 
     /// Registers the set actions and forwards the open combined list's.
@@ -1379,6 +1386,8 @@ impl Workspace {
             external_secrets: None,
             snapshots,
             reports: Vec::new(),
+            watch_note: None,
+            watch_ask: 0,
             building: false,
             rebuild: false,
             _feeds: feeds,
@@ -1476,6 +1485,11 @@ impl Workspace {
         if !run.changed.insert(cluster.to_owned()) {
             return;
         }
+        // A "Watch Set" note about it no longer holds.
+        self.check_set_watch_note(cx);
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
         if let Some(at) = run.snapshots.iter().position(|s| s.cluster == cluster) {
             run.snapshots[at] = without_rows(&run.snapshots[at], SyncState::Idle);
         }
@@ -2271,6 +2285,7 @@ impl Workspace {
                         SetMemberState {
                             cluster: cluster.to_owned(),
                             note: self.set_member_note(run, cluster, cx),
+                            watch: self.set_member_watch(run, member, cx),
                             tag: shown
                                 .iter()
                                 .find(|m| m.cluster() == cluster)
@@ -2289,6 +2304,7 @@ impl Workspace {
                     })
                     .collect(),
                 left_out: run.left_out.iter().map(|m| m.context.clone()).collect(),
+                watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
                 dashboard: self
                     .set_dashboard()
@@ -2339,7 +2355,35 @@ impl Workspace {
                             .test_support()
                     }),
             )
+            .children(run.members.iter().map(|member| {
+                let context = member.context();
+                let text = format!(
+                    "{}: {}",
+                    names.exact(context),
+                    self.set_member_watch(run, member, cx)
+                );
+                div()
+                    .id(SharedString::from(format!("set-member-watch-{context}")))
+                    .aria_label(text.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(text)
+                    .test_support()
+            }))
             .child(div().flex_1())
+            .when(set_watch::offered(&self.set_watch_plan(run, cx)), |el| {
+                el.child(
+                    Button::new("watch-cluster-set")
+                        .xsmall()
+                        .outline()
+                        .label("Watch Set")
+                        .tooltip(
+                            "Keep watching every member in the background. Each keeps its own \
+                             sign-in consent: a member whose sign-in runs a command without it \
+                             is skipped.",
+                        )
+                        .on_click(registry::on_click(WatchClusterSet)),
+                )
+            })
             .when(run.set_id.is_none() && !self.sets.picking, |el| {
                 let typed = self.sets.bar_name_input.read(cx).value().trim().to_string();
                 el.child(
@@ -2375,6 +2419,19 @@ impl Workspace {
                     .ghost()
                     .label("Close Set")
                     .on_click(registry::on_click(CloseClusterSet)),
+            )
+            .when_some(
+                run.watch_note.as_ref().map(|note| note.text.clone()),
+                |el, note| {
+                    el.child(
+                        div()
+                            .id("set-watch-note")
+                            .w_full()
+                            .aria_label(note.clone())
+                            .child(note)
+                            .test_support(),
+                    )
+                },
             )
     }
 
@@ -2531,6 +2588,8 @@ mod dashboard;
 mod external_secrets;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
+#[path = "workspace_set_watch.rs"]
+mod watch;
 
 #[cfg(test)]
 #[path = "workspace_sets_tests.rs"]
