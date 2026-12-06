@@ -2610,6 +2610,17 @@ enum DanglingLink {
     Replace,
 }
 
+/// [`write_atomic`] for another of Flint's own files: owner-only, replacing a dangling link.
+pub(crate) fn write_private_atomic(path: &Path, text: &str) -> Result<(), SettingsError> {
+    write_atomic(path, text, DanglingLink::Replace)
+}
+
+/// The cross-process lock of a save of `path`, held until dropped, so that a read, change and
+/// write of one of Flint's files loses nothing another Flint saves.
+pub(crate) fn lock_file(path: &Path) -> io::Result<impl Sized + use<>> {
+    SaveLock::take_with(path, SAVE_LOCK_WAIT, try_flock)
+}
+
 /// Writes through a temporary file and a rename, so a reader (another Flint, or the settings file
 /// watch) never sees a half-written file.
 fn write_atomic(path: &Path, text: &str, dangling: DanglingLink) -> Result<(), SettingsError> {
