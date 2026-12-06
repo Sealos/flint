@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use flint_core::redact::safe_error_summary;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{ClickOptions, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -169,14 +169,14 @@ async fn type_text(target: &Target, cx: &mut AsyncApp, text: &str) -> Result<Val
     Ok(json!({"keystrokes": strokes.len(), "handled": handled}))
 }
 
-/// Left-clicks the element `id` drawn in the window, as the mouse does, whatever holds focus.
-/// Refused as [`right_click`] is.
+/// Left-clicks the element `id` drawn in the window, as the mouse does, whatever holds focus,
+/// where it is in view ([`in_view_offset`]). Refused as [`right_click`] is.
 async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
     settle(target, cx).await;
     let element = ElementId::Name(SharedString::from(id.to_owned()));
     in_window(target, cx, |window, cx| {
         drawn_once(window, &element, "click", id)?;
-        window.click(element.clone(), cx);
+        press_in_view(window, &element, MouseButton::Left, cx);
         Ok::<_, Error>(())
     })??;
     settle(target, cx).await;
@@ -184,19 +184,63 @@ async fn click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Er
 }
 
 /// Right-clicks the element `id` drawn in the window, as the mouse does (pointer move, button
-/// down and up at its center), then draws twice: a context menu is built a frame after the
+/// down and up where it is in view, see [`in_view_offset`]), then draws twice: a context menu is built a frame after the
 /// click. Refused when no element, or more than one, is drawn with that id, or it is out of view.
 async fn right_click(target: &Target, cx: &mut AsyncApp, id: &str) -> Result<Value, Error> {
     settle(target, cx).await;
     let element = ElementId::Name(SharedString::from(id.to_owned()));
     in_window(target, cx, |window, cx| {
         drawn_once(window, &element, "right_click", id)?;
-        window.right_click(element.clone(), cx);
+        press_in_view(window, &element, MouseButton::Right, cx);
         Ok::<_, Error>(())
     })??;
     settle(target, cx).await;
     settle(target, cx).await;
     Ok(json!({"right_clicked": id}))
+}
+
+/// Clicks `element` with `button` as the mouse does, at [`in_view_offset`], keeping the
+/// modifiers held now. The offset is taken from a fresh frame, the one the click is checked
+/// against.
+fn press_in_view(window: &mut Window, element: &ElementId, button: MouseButton, cx: &mut App) {
+    window.render_frame(cx);
+    let mut options = ClickOptions::new()
+        .with_button(button)
+        .with_modifiers(window.modifiers());
+    if let Some(offset) = in_view_offset(window, element) {
+        options = options.with_offset(offset);
+    }
+    window.click_with_options(element.clone(), options, cx);
+}
+
+/// Where to press the one drawn `element`, from its top-left corner, when its center is out of
+/// view: the center of the part the window and its observed (`test_support`) ancestors leave
+/// visible. A row of a list that scrolls sideways is as wide as all its columns, so its center
+/// can lie past the list's viewport (observed for this), over the next pane. `None` keeps the
+/// center: it is in view, or no part of the element is known to be.
+fn in_view_offset(window: &Window, element: &ElementId) -> Option<Point<Pixels>> {
+    let found = window.find_all(element.clone());
+    let target = found.first()?;
+    let bounds = target.bounds();
+    let path = target.path();
+    let mut visible = bounds.intersect(&Bounds::new(Point::default(), window.viewport_size()));
+    for depth in 0..path.len().saturating_sub(1) {
+        let ancestor = &path[..=depth];
+        for drawn in window.find_all(path[depth].clone()) {
+            if drawn.path() == ancestor {
+                visible = visible.intersect(&drawn.bounds());
+            }
+        }
+    }
+    in_view_point(bounds, visible)
+}
+
+/// [`in_view_offset`] for an element at `bounds` of which `visible` is in view.
+fn in_view_point(bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<Point<Pixels>> {
+    if visible.is_empty() || visible.contains(&bounds.center()) {
+        return None;
+    }
+    Some(visible.center() - bounds.origin)
 }
 
 /// Moves the pointer to `pointer` and presses the left button there, holding its modifiers.
@@ -978,6 +1022,157 @@ mod tests {
         )
         .await;
         assert_eq!(pressed["ok"], true, "{pressed}");
+    }
+
+    /// An element 1000 points wide (as a row of a list that scrolls sideways can be) in a
+    /// viewport 200 wide: its center lies outside what is drawn.
+    struct Clipped {
+        pressed: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui_kit::Render for Clipped {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::*;
+            let pressed = self.pressed.clone();
+            div().size_full().child(
+                div()
+                    .id("viewport")
+                    .w(px(200.))
+                    .h(px(40.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("wide")
+                            .w(px(1000.))
+                            .h(px(40.))
+                            .flex_none()
+                            // not-an-action: counts the presses that reach it.
+                            .on_mouse_down(gpui_kit::MouseButton::Right, move |_, _, _| {
+                                pressed.set(pressed.get() + 1)
+                            })
+                            .test_support(),
+                    )
+                    .test_support(),
+            )
+        }
+    }
+
+    /// A row scrolled 20 points up under a 30-point header, in an observed rows viewport: its
+    /// center is under the header.
+    struct ScrolledUnder {
+        header: std::rc::Rc<std::cell::Cell<usize>>,
+        row: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui_kit::Render for ScrolledUnder {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::*;
+            let count = |cell: &std::rc::Rc<std::cell::Cell<usize>>| {
+                let cell = cell.clone();
+                move |_: &MouseDownEvent, _: &mut Window, _: &mut App| cell.set(cell.get() + 1)
+            };
+            div()
+                .w(px(300.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("header")
+                        .h(px(30.))
+                        .flex_none()
+                        // not-an-action: counts the presses that reach it.
+                        .on_mouse_down(MouseButton::Left, count(&self.header)),
+                )
+                .child(
+                    div()
+                        .id("rows")
+                        .h(px(100.))
+                        .flex_none()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("row")
+                                .absolute()
+                                .top(px(-20.))
+                                .w_full()
+                                .h(px(24.))
+                                // not-an-action: counts the presses that reach it.
+                                .on_mouse_down(MouseButton::Left, count(&self.row))
+                                .test_support(),
+                        )
+                        .test_support(),
+                )
+        }
+    }
+
+    // The first row scrolled half under the header: a press lands on the row, not the header.
+    #[gpui_kit::test]
+    fn a_press_lands_on_a_row_scrolled_under_the_header(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        let header = std::rc::Rc::new(std::cell::Cell::new(0));
+        let row = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window({
+            let (header, row) = (header.clone(), row.clone());
+            move |_, _| ScrolledUnder { header, row }
+        });
+        let element = gpui_kit::ElementId::Name("row".into());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            super::press_in_view(window, &element, gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert_eq!((header.get(), row.get()), (0, 1));
+    }
+
+    // A list scrolls sideways, so a row is as wide as all its columns and its center can lie
+    // past the pane's edge: a press lands on the part of the row in view, as a hand's would.
+    #[gpui_kit::test]
+    fn a_press_lands_on_the_part_of_a_wide_element_in_view(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window({
+            let pressed = pressed.clone();
+            move |_, _| Clipped { pressed }
+        });
+        let element = gpui_kit::ElementId::Name("wide".into());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // At its center the press misses: nothing of it is drawn there.
+            window.right_click(element.clone(), cx);
+        })
+        .unwrap();
+        assert_eq!(pressed.get(), 0, "the center is out of view");
+        cx.update_window(window.into(), |_, window, cx| {
+            super::press_in_view(window, &element, gpui_kit::MouseButton::Right, cx);
+        })
+        .unwrap();
+        assert_eq!(pressed.get(), 1, "pressed where it is in view");
+    }
+
+    #[test]
+    fn a_press_moves_into_view_only_when_the_center_is_out_of_it() {
+        use gpui_kit::{Bounds, point, px, size};
+        let row = Bounds::new(point(px(100.), px(50.)), size(px(900.), px(24.)));
+        let pane =
+            |right: f32| Bounds::from_corners(point(px(100.), px(0.)), point(px(right), px(500.)));
+        assert_eq!(super::in_view_point(row, row.intersect(&pane(800.))), None);
+        assert_eq!(
+            super::in_view_point(row, row.intersect(&pane(400.))),
+            Some(point(px(150.), px(12.)))
+        );
+        // Nothing of it is known to be in view: the center, as before.
+        assert_eq!(super::in_view_point(row, row.intersect(&pane(100.))), None);
     }
 
     // open_view, select_row and dispatch_action succeed over the channel, as clicks would.
