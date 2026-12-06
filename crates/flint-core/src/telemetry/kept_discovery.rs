@@ -1074,7 +1074,9 @@ mod tests {
             | SCALED_OBJECTS
             | NODE_POOLS
             | NODE_CLAIMS
-            | EXTERNAL_SECRETS;
+            | EXTERNAL_SECRETS
+            | SECRETS
+            | CONFIG_MAPS;
         let core = served_in_core(&list(core())).unwrap();
         let mut reported = apis(&["jobs"]);
         let items = reported["items"].as_array_mut().unwrap();

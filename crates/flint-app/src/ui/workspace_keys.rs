@@ -598,13 +598,21 @@ impl Workspace {
             return Err(ActionError::rejected::<OpenObject>("empty object name"));
         }
         if action.kind == HELM_RELEASES_KIND {
-            // A Helm release opens its cluster's Helm releases tab, which is no resource list.
+            // A Helm release opens its cluster's Helm releases tab, which is no resource list:
+            // only the kind lookup is skipped, never the check of the cluster and server the
+            // row was listed on.
             let Some(cluster) = action.cluster.as_deref() else {
                 return Err(ActionError::rejected::<OpenObject>(
                     "a Helm release names its cluster",
                 ));
             };
-            return self.check_cluster::<OpenObject>(cluster, cx);
+            if self.sets.is_open() {
+                return match self.check_set_member(cluster, action.server.as_deref(), cx) {
+                    Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
+                    None => Ok(()),
+                };
+            }
+            return self.check_listed_on::<OpenObject>(Some(cluster), action.server.as_deref(), cx);
         }
         if self.sets.is_open() && action.cluster.is_some() {
             // A row of a set's screen names its member and the server it was read on.

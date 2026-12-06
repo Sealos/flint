@@ -207,11 +207,15 @@ impl Stores {
 }
 
 impl Stores {
-    /// Every Helm revision whose storage object is held, or `None` unless both Helm's Secrets
-    /// and its ConfigMaps are current: a release may be kept in either.
+    /// Every Helm revision whose storage object is held, or `None` unless Helm's Secrets are
+    /// current.
+    ///
+    /// Needs the Secrets, Helm's default driver. A Secret's revision outranks a ConfigMap's, so a
+    /// release kept in Secrets is judged right even when the ConfigMaps cannot be read; those
+    /// stored only in ConfigMaps are then left out, and the count stays unknown.
     pub(super) fn helm_records(&self) -> Option<Vec<HelmRecord>> {
         let secrets = self.helm_secrets.current()?;
-        let config_maps = self.helm_config_maps.current()?;
+        let config_maps = self.helm_config_maps.current().unwrap_or_default();
         let records = secrets
             .iter()
             .map(|object| (Driver::Secrets, &object.metadata))
@@ -244,6 +248,12 @@ fn trim_helm_meta(meta: &mut ObjectMeta) {
     meta.labels = labels.filter(|kept| !kept.is_empty());
 }
 
+/// Whether an item whose type is `types` is not the `PartialObjectMetadata` a metadata-only read
+/// asks for. The API server sends that type on every item and event.
+fn is_whole(types: Option<&kube::core::TypeMeta>) -> bool {
+    types.is_none_or(|types| types.kind != "PartialObjectMetadata")
+}
+
 impl Tracked for HelmSecret {
     type Extra = ();
     type Totals = ();
@@ -253,6 +263,11 @@ impl Tracked for HelmSecret {
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {
         &mut stores.helm_secrets
+    }
+
+    /// A server that ignores the metadata-only ask sends the whole object, data included.
+    fn whole(&self) -> bool {
+        is_whole(self.types.as_ref())
     }
 
     fn trim(&mut self) {
@@ -269,6 +284,11 @@ impl Tracked for HelmConfigMap {
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {
         &mut stores.helm_config_maps
+    }
+
+    /// A server that ignores the metadata-only ask sends the whole object, data included.
+    fn whole(&self) -> bool {
+        is_whole(self.types.as_ref())
     }
 
     fn trim(&mut self) {
@@ -297,6 +317,12 @@ pub(super) trait Tracked:
 
     /// The label selector the feed lists and watches with, if it reads only some objects.
     const LABELS: Option<&'static str> = None;
+
+    /// Whether this is more than was asked for: a whole object where only its metadata was.
+    /// The feed then refuses the read rather than keep what came.
+    fn whole(&self) -> bool {
+        false
+    }
 
     fn api(client: Client, _version: Option<&str>) -> Api<Self> {
         Api::all_with(client, &Self::DynamicType::default())

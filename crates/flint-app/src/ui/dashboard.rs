@@ -416,9 +416,10 @@ impl ProblemTile {
             .map_or_else(|| NO_VALUE.to_owned(), |count| count.to_string())
     }
 
-    /// Whether the tile opens a list. A count that could not be read has no list to trust.
+    /// Whether the tile opens a list. A count that could not be read has no list to trust, and
+    /// Helm releases are no resource list: their problem rows open the Helm releases tab.
     pub fn opens_list(&self) -> bool {
-        self.count.is_some()
+        self.count.is_some() && self.category.has_list()
     }
 
     /// Whether the tile is left out: a count shown only when it is not zero, at zero. One that

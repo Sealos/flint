@@ -635,6 +635,8 @@ async fn up_141_dashboard_groups_large_inventory_and_checks_only_eligible_target
     let secret_requests: Vec<_> = requests
         .iter()
         .filter(|r| r.is_about(&Gvr::core("secrets")))
+        // The problem feed's watch of Helm's own records, by their label.
+        .filter(|r| r.parsed_query().label_selector.as_deref() != Some("owner=helm"))
         .collect();
     assert_eq!(
         secret_requests.len(),

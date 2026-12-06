@@ -81,6 +81,9 @@ pub(crate) struct Filter {
     pub query: Query,
     /// Events carry plain objects instead of Tables.
     pub plain: bool,
+    /// Plain events carry each object's metadata alone, as the API server answers a watch
+    /// that asks for `as=PartialObjectMetadata`.
+    pub metadata_only: bool,
 }
 
 impl Filter {
@@ -121,6 +124,7 @@ impl Filter {
 pub(crate) struct Encoder {
     gvr: Gvr,
     plain: bool,
+    metadata_only: bool,
     include_object: bool,
     sent_columns: bool,
 }
@@ -130,6 +134,7 @@ impl Encoder {
         Encoder {
             gvr,
             plain,
+            metadata_only: false,
             include_object,
             sent_columns: false,
         }
@@ -153,9 +158,15 @@ impl Encoder {
     ) -> Bytes {
         let mut columns = Value::Null;
         let mut object = if self.plain {
-            object
+            let object = object
                 .cloned()
-                .unwrap_or_else(|| state.object_of(&self.gvr, row))
+                .unwrap_or_else(|| state.object_of(&self.gvr, row));
+            if self.metadata_only {
+                json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1",
+                       "metadata": object["metadata"].clone()})
+            } else {
+                object
+            }
         } else {
             let meta = json!({"resourceVersion": row.resource_version()});
             let object = if self.include_object { object } else { None };
@@ -180,8 +191,13 @@ impl Encoder {
             metadata["annotations"] = json!({"k8s.io/initial-events-end": "true"});
         }
         if self.plain {
-            let object = json!({"kind": state.kind(&self.gvr), "apiVersion": self.gvr.api_version(),
-                                "metadata": metadata});
+            let object = if self.metadata_only {
+                json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1",
+                       "metadata": metadata})
+            } else {
+                json!({"kind": state.kind(&self.gvr), "apiVersion": self.gvr.api_version(),
+                       "metadata": metadata})
+            };
             return Encoder::line("BOOKMARK", object);
         }
         let width = state
@@ -240,6 +256,7 @@ pub(crate) async fn run(mut stream: Stream) {
         stream.filter.plain,
         stream.filter.query.include_object,
     );
+    encoder.metadata_only = stream.filter.metadata_only;
     let deadline = stream
         .filter
         .query
@@ -356,6 +373,7 @@ mod tests {
             namespace: namespace.map(str::to_owned),
             query,
             plain: false,
+            metadata_only: false,
         }
     }
 

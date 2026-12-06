@@ -71,6 +71,8 @@ impl Backoff {
 enum ListEnd {
     Expired,
     TooLarge,
+    /// Whole objects came where only metadata was asked for.
+    WholeObjects,
     Failed(CheckFailure),
 }
 
@@ -83,6 +85,8 @@ enum WatchEnd {
     /// Its resource version is too old: list again.
     Expired,
     TooLarge,
+    /// Whole objects came where only metadata was asked for.
+    WholeObjects,
     Failed(CheckFailure),
 }
 
@@ -166,6 +170,12 @@ impl KindFeed {
                     tokio::time::sleep(max).await;
                     continue;
                 }
+                // A server that ignores the ask would send them again on every retry.
+                Err(ListEnd::WholeObjects) => {
+                    self.invalidate::<K>(KindCheck::Failed(whole_objects()));
+                    tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                    continue;
+                }
                 Err(ListEnd::Failed(failure)) => {
                     // A kind the cluster does not serve stays so for long: an add-on not installed.
                     let wait = match failure.cause {
@@ -190,6 +200,11 @@ impl KindFeed {
                     WatchEnd::TooLarge => {
                         self.invalidate::<K>(KindCheck::TooLarge);
                         tokio::time::sleep(max).await;
+                        break;
+                    }
+                    WatchEnd::WholeObjects => {
+                        self.invalidate::<K>(KindCheck::Failed(whole_objects()));
+                        tokio::time::sleep(NOT_SERVED_RECHECK).await;
                         break;
                     }
                     WatchEnd::Failed(failure) => {
@@ -281,6 +296,9 @@ impl KindFeed {
                 .await
                 .map_err(|_| ListEnd::Failed(timed_out()))?
                 .map_err(|err| self.list_end::<K>(&err))?;
+            if page.items.iter().any(Tracked::whole) {
+                return Err(ListEnd::WholeObjects);
+            }
             for mut item in page.items {
                 let extra = item.trim();
                 items.push((item, extra));
@@ -361,6 +379,13 @@ impl KindFeed {
             };
             progressed = true;
             match event {
+                WatchEvent::Added(item)
+                | WatchEvent::Modified(item)
+                | WatchEvent::Deleted(item)
+                    if item.whole() =>
+                {
+                    return WatchEnd::WholeObjects;
+                }
                 WatchEvent::Added(item) | WatchEvent::Modified(item) => {
                     advance(version, item.meta().resource_version.as_deref());
                     let mut item = item;
@@ -480,6 +505,15 @@ fn not_served() -> CheckFailure {
     CheckFailure {
         cause: FailureCause::NotServed,
         detail: SafeErrorText::reduced("the cluster does not serve it"),
+    }
+}
+
+fn whole_objects() -> CheckFailure {
+    CheckFailure {
+        cause: FailureCause::Failed,
+        detail: SafeErrorText::reduced(
+            "the cluster sent whole objects where only metadata was asked for",
+        ),
     }
 }
 

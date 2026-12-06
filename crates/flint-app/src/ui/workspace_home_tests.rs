@@ -964,6 +964,92 @@ async fn a_partial_discovery_with_no_successor_refuses_the_click_in_time(cx: &mu
     );
 }
 
+/// A click on the Helm release `web` of the active `kind-alpha`, as read on `server`.
+async fn click_on_a_helm_release(cx: &mut TestAppContext, t: &TestWorkspace, server: Option<&str>) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            let summary = ws.cluster_summary("kind-alpha", cx).unwrap();
+            let (pin, slot) = (summary.read_pin(), summary.slot_binding());
+            let server = server.map_or_else(|| summary.info.server.clone(), |s| Some(s.to_owned()));
+            let object = registry::OpenObject {
+                kind: crate::ui::dashboard::HELM_RELEASES_KIND.into(),
+                namespace: Some("apps".into()),
+                name: "web".into(),
+                cluster: Some("kind-alpha".to_owned()),
+                server,
+            };
+            ws.begin_problem(object, slot, pin, window, cx);
+        });
+    })
+    .unwrap();
+    settled(cx, t).await;
+}
+
+fn dock_tabs(cx: &mut TestAppContext, t: &TestWorkspace) -> usize {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_count())
+}
+
+// covers UP-162: a Helm release is no discovered kind, so a discovery that could not vouch for
+// every group does not hold its click: the cluster's Helm releases open at once.
+#[gpui_kit::test]
+async fn a_helm_release_problem_opens_through_a_partial_discovery(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    feed_discovery(cx, &t, false, &["metrics.k8s.io"]);
+    let before = dock_tabs(cx, &t);
+    click_on_a_helm_release(cx, &t, None).await;
+    assert!(!pending(cx, &t), "nothing to wait for");
+    assert_eq!(
+        dock_tabs(cx, &t),
+        before + 1,
+        "the Helm releases tab opened"
+    );
+}
+
+// covers UP-162: a Helm release problem read on another server than the cluster's now opens
+// nothing, whether it is clicked on Home or sent as an action.
+#[gpui_kit::test]
+async fn a_helm_release_problem_keeps_its_server_pin(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    cx.run_until_parked();
+    let before = dock_tabs(cx, &t);
+    click_on_a_helm_release(cx, &t, Some("https://replaced.invalid")).await;
+    assert!(!pending(cx, &t));
+    assert_eq!(
+        dock_tabs(cx, &t),
+        before,
+        "nothing opened on another server"
+    );
+
+    let helm = |server: Option<String>| {
+        json!({"kind": crate::ui::dashboard::HELM_RELEASES_KIND, "namespace": "apps",
+               "name": "web", "cluster": "kind-alpha", "server": server})
+    };
+    let refused = t.dispatch(
+        cx,
+        "workspace::OpenObject",
+        helm(Some("https://replaced.invalid".into())),
+    );
+    assert!(refused.is_err(), "another server is refused");
+    assert_eq!(dock_tabs(cx, &t), before);
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-alpha", cx)
+            .and_then(|summary| summary.info.server.clone())
+    });
+    t.dispatch(cx, "workspace::OpenObject", helm(server))
+        .unwrap();
+    assert_eq!(
+        dock_tabs(cx, &t),
+        before + 1,
+        "its own server opens the tab"
+    );
+}
+
 // covers UP-128: Home says how many watched clusters were fully checked, need sign-in or are
 // unavailable, and its order and problem list toggles flip from the registry.
 #[gpui_kit::test]

@@ -98,6 +98,12 @@ impl ProblemCategory {
         )
     }
 
+    /// Whether its count opens a list of the objects behind it. Helm releases are no resource
+    /// list: their problem rows open the cluster's Helm releases instead.
+    pub const fn has_list(self) -> bool {
+        !matches!(self, Self::HelmReleases)
+    }
+
     /// The category a classified problem counts under.
     pub const fn of_kind(kind: ProblemKind) -> Self {
         match kind {

@@ -596,13 +596,19 @@ async fn stopping_closes_every_watch_and_sends_nothing_more() {
     let store = trends();
     let mut feed = start(&server, &store).await;
     until(&mut feed, "the first read", checked).await;
-    for gvr in watched_gvrs() {
-        server.wait_for_watches(&gvr, 1, WAIT).await.unwrap();
-    }
+    // Helm's records are watched by their label, and counted apart from other watches.
+    let open = |gvr: &Gvr| server.open_watches(gvr) + server.open_helm_watches(gvr);
+    tokio::time::timeout(WAIT, async {
+        while watched_gvrs().iter().any(|g| open(g) == 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every kind is watched");
 
     feed.stop().await;
     tokio::time::timeout(WAIT, async {
-        while watched_gvrs().iter().any(|g| server.open_watches(g) > 0) {
+        while watched_gvrs().iter().any(|g| open(g) > 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -756,11 +762,15 @@ async fn up_141_external_secrets_are_never_listed_on_an_addon_free_cluster() {
         ));
     }
     feed.stop().await;
+    // Only Helm's own records are read among Secrets, by their label, for Helm problems.
+    let helm = |r: &flint_e2e::fake_api::RequestRecord| {
+        r.parsed_query().label_selector.as_deref() == Some("owner=helm")
+    };
     assert!(
         server
             .requests()
             .iter()
-            .all(|r| !r.path.contains(GROUP) && !r.is_about(&Gvr::core("secrets")))
+            .all(|r| !r.path.contains(GROUP) && (!r.is_about(&Gvr::core("secrets")) || helm(r)))
     );
     assert!(server.writes().is_empty());
 }
@@ -909,11 +919,17 @@ async fn failed_and_stuck_helm_releases_are_problems_read_from_metadata_only() {
             helm_release_secret(namespace, release, version, status, &helm_payload(release)),
         );
     }
-    // Stored days ago and never finished.
-    server.set_object(
-        &config_maps,
-        helm_release_config_map("ops", "stuck", 1, "pending-install", &helm_payload("stuck")),
-    );
+    // Stored an hour ago and never finished. The fake moves object times along with its clock,
+    // so the time comes from Helm's own label.
+    let mut stuck =
+        helm_release_config_map("ops", "stuck", 1, "pending-install", &helm_payload("stuck"));
+    let an_hour_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 3600;
+    stuck["metadata"]["labels"]["modifiedAt"] = an_hour_ago.to_string().into();
+    server.set_object(&config_maps, stuck);
     let mut feed = start(&server, &trends()).await;
     let snapshot = until(&mut feed, "the Helm problems", |s| {
         checked(s) && helm_problems(s).len() == 2
@@ -961,6 +977,75 @@ async fn failed_and_stuck_helm_releases_are_problems_read_from_metadata_only() {
             "{request}"
         );
     }
+    assert!(server.writes().is_empty());
+}
+
+/// Whether Helm's Secrets were refused for arriving whole, where only metadata was asked for.
+fn whole_secrets_refused(snapshot: &TelemetrySnapshot) -> bool {
+    matches!(snapshot.kind(WatchedKind::HelmSecrets), KindCheck::Failed(f)
+        if f.cause == FailureCause::Failed && f.detail.as_str().contains("whole objects"))
+}
+
+// covers #1088: a server that answers the metadata-only list of Helm's records with whole
+// objects, payloads included, is refused: no record from it is judged, and the count is unknown.
+#[tokio::test]
+async fn whole_helm_objects_in_a_metadata_list_are_refused() {
+    let server = FakeApiServer::start_with(Options {
+        whole_metadata_lists: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let secrets = Gvr::core("secrets");
+    server.set_object(
+        &secrets,
+        helm_release_secret("apps", "web", 1, "failed", &helm_payload("web")),
+    );
+    let mut feed = start(&server, &trends()).await;
+    let refused = until(&mut feed, "the refused list", whole_secrets_refused).await;
+    assert!(helm_problems(&refused).is_empty());
+    assert_eq!(refused.counts.get(ProblemCategory::HelmReleases), None);
+    feed.stop().await;
+    assert!(server.writes().is_empty());
+}
+
+// covers #1088: a watch that sends a whole Helm object where metadata was asked for is refused
+// too. What the metadata list showed is dropped with it, so nothing is judged from a store that
+// held a payload.
+#[tokio::test]
+async fn whole_helm_objects_in_a_metadata_watch_are_refused() {
+    let server = FakeApiServer::start_with(Options {
+        whole_metadata_watches: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let secrets = Gvr::core("secrets");
+    server.set_object(
+        &secrets,
+        helm_release_secret("apps", "web", 1, "failed", &helm_payload("web")),
+    );
+    let mut feed = start(&server, &trends()).await;
+    until(&mut feed, "the metadata list", |s| {
+        helm_problems(s) == [("apps/web".to_owned(), HelmIssue::Failed)]
+    })
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while server.open_helm_watches(&secrets) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Helm's Secrets are watched");
+
+    server.set_object(
+        &secrets,
+        helm_release_secret("apps", "db", 1, "failed", &helm_payload("db")),
+    );
+    let refused = until(&mut feed, "the refused watch", whole_secrets_refused).await;
+    assert!(helm_problems(&refused).is_empty());
+    assert_eq!(refused.counts.get(ProblemCategory::HelmReleases), None);
+    feed.stop().await;
     assert!(server.writes().is_empty());
 }
 

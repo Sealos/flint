@@ -200,12 +200,38 @@ fn objects_that_are_not_release_records_are_ignored() {
     let mut renamed = meta("web", 1, "failed", 1);
     renamed.name = Some("web-copy".into());
     assert_eq!(HelmRecord::of(Driver::Secrets, &renamed), None);
+}
 
-    let mut deleting = meta("web", 1, "failed", 1);
-    deleting.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+fn deleting(release: &str, version: u64, status: &str) -> HelmRecord {
+    let mut meta = meta(release, version, status, 1);
+    meta.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
         Timestamp::from_second(NOW).unwrap(),
     ));
-    assert_eq!(HelmRecord::of(Driver::Secrets, &deleting), None);
+    let record = HelmRecord::of(Driver::Secrets, &meta).unwrap();
+    assert!(record.deleting);
+    record
+}
+
+// An uninstall under way deletes the latest record: the release is not judged by an older one.
+#[test]
+fn a_release_whose_latest_record_is_being_deleted_has_no_problem() {
+    let records = [
+        record("web", 1, "failed", 60),
+        deleting("web", 2, "deployed"),
+    ];
+    assert_eq!(issues(&records), []);
+    let records = [deleting("web", 1, "failed")];
+    assert_eq!(issues(&records), []);
+}
+
+// Helm prunes old revisions from history: a deleted older record changes nothing.
+#[test]
+fn a_deleted_older_record_leaves_the_latest_judged() {
+    let records = [
+        deleting("web", 1, "deployed"),
+        record("web", 2, "failed", 1),
+    ];
+    assert_eq!(issues(&records), [("web".to_owned(), HelmIssue::Failed)]);
 }
 
 #[test]

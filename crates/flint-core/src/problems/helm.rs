@@ -8,7 +8,8 @@
 //! driver, then the highest version. It is a problem when it has `failed`, or when it has stayed
 //! `pending-install`, `pending-upgrade` or `pending-rollback` for longer than the wait a Pending
 //! pod gets. An older revision never counts, so a failed upgrade that a later one fixed has no
-//! problem, and nor has a release being deleted.
+//! problem. A release whose latest record is being deleted (an uninstall under way) has none
+//! either, while a deleted older record, such as one Helm prunes from history, changes nothing.
 
 // module-tests: helm_tests.rs
 
@@ -46,15 +47,13 @@ pub struct HelmRecord {
     pub status: String,
     /// When its status was last set, as far as its labels or its object say.
     pub changed: Option<Timestamp>,
+    /// Whether its storage object is being deleted.
+    pub deleting: bool,
 }
 
 impl HelmRecord {
-    /// The revision a storage object of `driver` holds, if its metadata is a Helm record's. An
-    /// object being deleted holds none.
+    /// The revision a storage object of `driver` holds, if its metadata is a Helm record's.
     pub fn of(driver: Driver, meta: &ObjectMeta) -> Option<Self> {
-        if meta.deletion_timestamp.is_some() {
-            return None;
-        }
         let labels = meta.labels.as_ref()?;
         let namespace = meta.namespace.as_deref()?;
         let found = release_labels(labels, meta.name.as_deref()?, namespace)?;
@@ -72,6 +71,7 @@ impl HelmRecord {
             version: found.version,
             status: found.status.to_owned(),
             changed,
+            deleting: meta.deletion_timestamp.is_some(),
         })
     }
 
@@ -118,6 +118,9 @@ impl Classifier {
 
     /// The problem of a release whose latest revision is `record`, if it has one.
     fn helm_release(&self, record: &HelmRecord) -> Option<Problem> {
+        if record.deleting {
+            return None;
+        }
         let issue = match record.status.as_str() {
             "failed" => HelmIssue::Failed,
             "pending-install" | "pending-upgrade" | "pending-rollback" => {

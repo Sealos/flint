@@ -185,6 +185,9 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
 
 /// Whether one list can show all a total counted: short workloads may span several kinds.
 fn total_opens(cards: &[SetCard], category: ProblemCategory) -> bool {
+    if !category.has_list() {
+        return false;
+    }
     let mut counted = cards
         .iter()
         .filter(|card| card.counts.get(category).is_some())

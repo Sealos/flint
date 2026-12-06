@@ -107,6 +107,9 @@ pub struct Options {
     /// server that ignores the ask would. Off by default: such a list is answered with a
     /// `PartialObjectMetadataList`, each item's metadata alone.
     pub whole_metadata_lists: bool,
+    /// Answers a metadata-only watch with whole objects, as a server that ignores the ask would.
+    /// Off by default: such a watch sends each object's metadata alone.
+    pub whole_metadata_watches: bool,
 }
 
 impl Default for Options {
@@ -130,6 +133,7 @@ impl Default for Options {
             stamp_webhook: None,
             normalizes: false,
             whole_metadata_lists: false,
+            whole_metadata_watches: false,
         }
     }
 }
@@ -162,6 +166,15 @@ impl RequestRecord {
     /// Whether this request was about `gvr` (in any namespace).
     pub fn is_about(&self, gvr: &Gvr) -> bool {
         Route::parse(&self.path).gvr() == Some(gvr)
+    }
+
+    /// Whether this is the problem feed's read of Helm's records: a watch or a list page of 500
+    /// selected by `owner=helm`, which the feed sends on every cluster it watches. The Helm view's
+    /// own lists take 250 to a page and never watch.
+    pub fn is_problem_feed_helm_read(&self) -> bool {
+        let query = self.parsed_query();
+        query.label_selector.as_deref() == Some(HELM_SELECTOR)
+            && (self.verb == Verb::Watch || query.limit == Some(500))
     }
 }
 
@@ -240,7 +253,13 @@ impl WriteRecord {
 
 struct Watcher {
     tx: mpsc::UnboundedSender<Outgoing>,
+    /// Whether it watches Helm's own records (`owner=helm`), as the problem feed does on every
+    /// cluster it follows. Counts of the watches views open leave these out.
+    helm: bool,
 }
+
+/// The label selector of the problem feed's watch of Helm's records.
+const HELM_SELECTOR: &str = "owner=helm";
 
 /// Scripts by resource and namespace (`None`: a watch in any scope).
 type Scripts = HashMap<(Gvr, Option<String>), VecDeque<Vec<WatchStep>>>;
@@ -720,7 +739,8 @@ impl FakeApiServer {
 
     /// Sends a step to every open watch on `gvr`: row steps change the rows once, then every
     /// watch whose namespace and selectors match gets the event (a `MODIFIED` that leaves a
-    /// selector arrives as `DELETED`). Returns how many watches were open. A `Deleted` of an
+    /// selector arrives as `DELETED`). Returns how many watches were open, as [`Self::open_watches`]
+    /// counts them. A `Deleted` of an
     /// unknown object changes nothing and returns 0.
     pub fn send_watch(&self, gvr: &Gvr, step: WatchStep) -> usize {
         self.require(gvr);
@@ -741,16 +761,26 @@ impl FakeApiServer {
         let mut watchers = lock(&self.inner.watchers);
         let list = watchers.entry(gvr.clone()).or_default();
         list.retain(|w| w.tx.send(outgoing.clone()).is_ok());
-        list.len()
+        list.iter().filter(|w| !w.helm).count()
     }
 
-    /// How many watches on `gvr` are open now.
+    /// How many watches on `gvr` are open now, other than the problem feed's watches of Helm's
+    /// records ([`Self::open_helm_watches`]).
     pub fn open_watches(&self, gvr: &Gvr) -> usize {
+        self.count_watches(gvr, false)
+    }
+
+    /// How many watches of Helm's own records (`owner=helm`) on `gvr` are open now.
+    pub fn open_helm_watches(&self, gvr: &Gvr) -> usize {
+        self.count_watches(gvr, true)
+    }
+
+    fn count_watches(&self, gvr: &Gvr, helm: bool) -> usize {
         self.require(gvr);
         let mut watchers = lock(&self.inner.watchers);
         let list = watchers.entry(gvr.clone()).or_default();
         list.retain(|w| !w.tx.is_closed());
-        list.len()
+        list.iter().filter(|w| w.helm == helm).count()
     }
 
     /// Waits until at least `count` watches on `gvr` are open.
@@ -1387,7 +1417,11 @@ fn respond(
                             ),
                         ));
                     }
-                    start_watch(inner, gvr, ns, query, !table_for(gvr))
+                    let plain = !table_for(gvr);
+                    let metadata_only = plain
+                        && accept.contains("as=PartialObjectMetadata")
+                        && !inner.options.whole_metadata_watches;
+                    start_watch(inner, gvr, ns, query, plain, metadata_only)
                 } else if !resource.supports("list") {
                     Err(ApiError::new(
                         405,
@@ -1554,6 +1588,7 @@ fn start_watch(
     namespace: Option<&str>,
     query: &Query,
     plain: bool,
+    metadata_only: bool,
 ) -> Result<Response<Body>, ApiError> {
     if query.send_initial_events {
         if !inner.options.streaming_lists {
@@ -1601,7 +1636,10 @@ fn start_watch(
         lock(&inner.watchers)
             .entry(gvr.clone())
             .or_default()
-            .push(Watcher { tx });
+            .push(Watcher {
+                tx,
+                helm: query.label_selector.as_deref() == Some(HELM_SELECTOR),
+            });
     }
     let (body_tx, body_rx) = mpsc::channel(64);
     tokio::spawn(stream::run(Stream {
@@ -1612,6 +1650,7 @@ fn start_watch(
             namespace: namespace.map(str::to_owned),
             query: query.clone(),
             plain,
+            metadata_only,
         },
         steps: rx,
         body: body_tx,
