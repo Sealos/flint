@@ -17,6 +17,7 @@ mod background;
 mod cluster_sets;
 mod compare;
 mod dashboard_thresholds;
+mod dashboard_usage;
 mod exec_plugins;
 mod glance;
 mod harness;
