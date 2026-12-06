@@ -16,7 +16,7 @@ use super::super::registry::{
     SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
     ToggleSelectedClusterInChoice,
 };
-use super::super::switcher_model::{Index, Object};
+use super::super::switcher_model::{Index, Member, Object};
 use super::Workspace;
 
 /// How many places Go Back (and Go Forward) remembers.
@@ -686,6 +686,9 @@ impl Workspace {
     /// objects come later, [`Workspace::load_switcher`]), and what it was built from, to see
     /// when that changes.
     fn switcher_scope(&self, cx: &App) -> (SwitcherScope, Vec<NavEntry>, SwitcherKey) {
+        if let Some(set) = self.set_switcher_scope(cx) {
+            return set;
+        }
         let model = self.model.read(cx);
         let discovered = self.cluster.as_ref().and_then(|c| model.discovered(c));
         let entries: Vec<NavEntry> = discovered
@@ -720,6 +723,7 @@ impl Workspace {
             kinds: entries.clone(),
             discovery_failed,
             on_view,
+            set: Vec::new(),
         };
         let scope = SwitcherScope {
             cluster: label.map(SharedString::from),
@@ -728,6 +732,7 @@ impl Workspace {
             index: Index::new(&entries, &[]),
             loading: self.cluster.is_some() && !entries.is_empty(),
             discovery_failed,
+            unreadable: false,
             on_view,
             recent: self.history.recent(),
         };
@@ -743,6 +748,10 @@ impl Workspace {
         entries: Vec<NavEntry>,
         cx: &mut Context<Self>,
     ) {
+        if self.sets.is_open() {
+            self._switcher = self.load_set_switcher(palette, entries, cx);
+            return;
+        }
         let cluster = self.cluster.clone().filter(|_| !entries.is_empty());
         self._switcher = match cluster {
             Some(cluster) => {
@@ -824,16 +833,18 @@ impl Workspace {
 /// What an open switcher was built from: when it changes, the switcher lists anew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct SwitcherKey {
-    cluster: Option<(String, Option<String>)>,
+    pub(in crate::ui) cluster: Option<(String, Option<String>)>,
     /// What the active cluster is called: a custom name can change while the switcher is open.
-    label: Option<String>,
+    pub(in crate::ui) label: Option<String>,
     /// The active context's slot: one that started over (re-pointed and put back between reads,
     /// so name, server and kinds match again) has other objects, and the index is rebuilt.
-    generation: Option<u64>,
+    pub(in crate::ui) generation: Option<u64>,
     /// The entries used to build the search index, including their discovery aliases.
-    kinds: Vec<NavEntry>,
-    discovery_failed: bool,
-    on_view: bool,
+    pub(in crate::ui) kinds: Vec<NavEntry>,
+    pub(in crate::ui) discovery_failed: bool,
+    pub(in crate::ui) on_view: bool,
+    /// The open set's members that can be read, each with its slot; empty without a set.
+    pub(in crate::ui) set: Vec<(Member, Option<u64>)>,
 }
 
 #[cfg(test)]

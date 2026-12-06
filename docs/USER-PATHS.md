@@ -762,7 +762,14 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
   columns that only some clusters return are shown with blank cells for the others. One unreachable member shows a
   note and doesn't block the others' rows.
-- Tests: unit, e2e.
+- While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
+  object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
+  the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
+  disconnected or changed adds nothing.
+- The set's header has a namespace filter of its own, over the list of a namespaced kind. It offers the namespaces
+  the members' rows of that kind are in (any other can be typed), narrows every member's rows, stays as the kind
+  changes, is not saved, and leaves each cluster's own filter and watches as they were.
+- Tests: unit, ui (`workspace_set_find_tests.rs`), e2e.
 
 ### UP-85 Compare a cluster set at a glance
 - **When** I open the dashboard of a cluster set.

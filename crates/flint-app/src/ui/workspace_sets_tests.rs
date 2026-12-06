@@ -36,7 +36,7 @@ use crate::ui::support_tests::{
     open_workspace_with, standard_sections,
 };
 
-fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
+pub(super) fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
     let mut snapshot = (*objects(flint_core::KindId::pods(), rows, SyncState::Synced, 1)).clone();
     snapshot.cluster = cluster.into();
     Arc::new(snapshot)
@@ -46,7 +46,10 @@ fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
 /// and never answers. The tests feed each member's state by hand; a server refusing connections
 /// would let the core's own attempt fail and replace a fed `Connected` at a time that depends on
 /// the machine's speed.
-async fn open_quiet_workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+pub(super) async fn open_quiet_workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> TestWorkspace {
     open_workspace_with(cx, dir, |dir, servers| {
         let path = dir.join("kubeconfig");
         let contexts = [
@@ -95,7 +98,7 @@ fn pick(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
 }
 
 /// Opens both test clusters as a set, with a pod called `web` in each, and stops the live feeds.
-async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
+pub(super) async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     pick(cx, t, "kind-alpha");
@@ -120,7 +123,7 @@ async fn open_both(cx: &mut TestAppContext, t: &TestWorkspace) {
     .await;
 }
 
-fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+pub(super) fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     t.feed(
         cx,
         Event::ConnectionChanged {
@@ -146,7 +149,7 @@ fn connect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     );
 }
 
-fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+pub(super) fn select_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     t.dispatch(
         cx,
         "combined_list::SelectCombinedRow",
@@ -873,15 +876,18 @@ async fn a_selected_row_comes_back_in_front_of_the_list(cx: &mut TestAppContext)
 // A set has a header like a cluster's: the set and its kind, and the controls in their places,
 // off because each belongs to one cluster (#763).
 #[gpui_kit::test]
-async fn a_set_has_a_header_with_its_controls_off(cx: &mut TestAppContext) {
+async fn a_set_has_a_header_with_its_watch_controls_off(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
     open_both(cx, &t).await;
     t.wait_for_element(cx, ("crumb", 1usize)).await;
     assert_eq!(t.label(cx, ("crumb", 1usize)).as_deref(), Some("Pods"));
-    for id in ["namespace-filter-button", "keep-watching", "watch-mode"] {
+    for id in ["keep-watching", "watch-mode"] {
         assert_eq!(t.find(cx, id).unwrap().disabled(), Some(true), "{id}");
     }
+    // The namespace filter is the set's own.
+    let filter = t.find(cx, "namespace-filter-button").unwrap();
+    assert_ne!(filter.disabled(), Some(true));
 }
 
 // Changing kinds in a set swaps the kind in the same list: the filter text, the grouping and the
@@ -1116,7 +1122,7 @@ async fn a_saved_set_is_renamed_and_its_open_view_follows(cx: &mut TestAppContex
 }
 
 /// Both clusters as a set with `kind-beta`'s `web` open and an edit typed.
-async fn editing_a_row(
+pub(super) async fn editing_a_row(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
 ) -> (
@@ -2918,21 +2924,38 @@ async fn saving_chosen_clusters_leaves_choosing(cx: &mut TestAppContext) {
     });
 }
 
-// #759: with a set open there is no namespace filter to change, so its actions are off.
+// #759, #1068: with a set open the namespace actions change the set's own filter and never a
+// cluster's saved one.
 #[gpui_kit::test]
-async fn an_open_set_has_no_namespace_filter_actions(cx: &mut TestAppContext) {
+async fn an_open_sets_namespace_actions_change_only_its_filter(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
     open_both(cx, &t).await;
+    let set_filter = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .namespaces()
+                .to_vec()
+        })
+    };
     for (action, args) in [
         ("workspace::SetNamespaces", json!({ "namespaces": ["a"] })),
-        ("workspace::ToggleNamespace", json!({ "namespace": "a" })),
-        ("workspace::AddNamespace", json!({ "namespace": "a" })),
+        ("workspace::ToggleNamespace", json!({ "namespace": "b" })),
+        ("workspace::AddNamespace", json!({ "namespace": "c" })),
     ] {
-        assert!(
-            t.dispatch(cx, action, args).is_err(),
-            "{action} is refused in a set"
-        );
+        t.dispatch(cx, action, args).unwrap();
+    }
+    assert_eq!(set_filter(cx), ["a", "b", "c"]);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let own = t
+            .workspace
+            .read_with(cx, |ws, _| ws.namespace_filter_of(&cluster.to_owned()));
+        assert!(own.is_empty(), "{cluster}: {own:?}");
     }
 }
 

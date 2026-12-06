@@ -164,6 +164,8 @@ pub(super) struct RunningSet {
     /// The set's External Secrets screen, shown in place of the list while open.
     external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
+    /// The namespaces of `snapshots`, read when the namespace filter asks.
+    namespace_names: std::cell::RefCell<find::NamespaceNames>,
     reports: Vec<MemberReport>,
     /// What "Watch Set" last did for this view, shown in the set bar until it goes stale.
     watch_note: Option<set_watch::WatchNote>,
@@ -1457,6 +1459,7 @@ impl Workspace {
             dashboard: None,
             external_secrets: None,
             snapshots,
+            namespace_names: Default::default(),
             reports: Vec::new(),
             watch_note: None,
             watch_ask: 0,
@@ -2376,6 +2379,10 @@ impl Workspace {
                     })
                     .collect(),
                 left_out: run.left_out.iter().map(|m| m.context.clone()).collect(),
+                namespaces: list.namespaces().to_vec(),
+                namespace_button: self
+                    .set_namespace_filter_shown(cx)
+                    .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
                 dashboard: self
@@ -2669,6 +2676,8 @@ mod dashboard;
 mod edit;
 #[path = "workspace_set_external_secrets.rs"]
 mod external_secrets;
+#[path = "workspace_set_find.rs"]
+mod find;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
 #[path = "workspace_set_watch.rs"]

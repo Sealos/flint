@@ -2068,15 +2068,35 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether a namespace filter applies to what is shown: a cluster's own list. An open set
-    /// has no filter, so these changes would silently alter the active cluster's saved one.
-    pub(super) fn namespace_filter_applies(&self) -> bool {
-        self.cluster.is_some() && !self.sets.is_open()
+    /// Whether a namespace filter applies to what is shown: an open set's combined list, or a
+    /// cluster. A set never touches a cluster's saved filter.
+    pub(super) fn namespace_filter_applies(&self, cx: &App) -> bool {
+        if self.sets.is_open() {
+            self.set_list_shown(cx).is_some()
+        } else {
+            self.cluster.is_some()
+        }
     }
 
-    /// Sets the active cluster's namespace filter, remembers it in `state.toml`, and applies it
-    /// to the open list.
+    /// The namespace filter of what is shown: the open set's, or the active cluster's saved one.
+    /// `None` with neither.
+    pub(super) fn shown_namespace_filter(&self, cx: &App) -> Option<Vec<String>> {
+        match self.open_set_filter(cx) {
+            Some(filter) => Some(filter),
+            None => self
+                .cluster
+                .as_deref()
+                .map(|c| self.ui_state.namespace_filter(c).to_vec()),
+        }
+    }
+
+    /// Sets the shown namespace filter. An open set keeps its own with its list. A cluster's
+    /// is remembered in `state.toml` and applied to the open list.
     fn set_namespace_filter(&mut self, namespaces: Vec<String>, cx: &mut Context<Self>) {
+        if self.sets.is_open() {
+            self.set_set_namespaces(namespaces, cx);
+            return;
+        }
         let Some(cluster) = self.cluster.clone() else {
             return;
         };
@@ -2777,11 +2797,7 @@ impl Workspace {
         let list = self.list.as_ref().map(|l| l.read(cx));
         let controls = header_controls(cluster, list);
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
-        // Only a namespace's own name can be long; the limited text must stay whole.
-        let ns_label = match filter.as_slice() {
-            [one] if *one == ns_summary => ellipsize(&ns_summary, NAMESPACE_LABEL_MAX_CHARS),
-            _ => ns_summary.clone(),
-        };
+        let ns_label = namespace_label(&filter, &ns_summary);
 
         let mut crumbs: Vec<(SharedString, String)> = vec![(
             self.model.read(cx).names().of(&name).into(),
@@ -2864,15 +2880,17 @@ impl Workspace {
             crumbs.push((object.name.clone().into(), object.name.clone()));
         }
         let two_rows = self.header_has_two_rows(window_width, cx);
-        let controls = set_header_controls();
+        let controls = set_header_controls(self.set_namespace_filter_shown(cx));
         let default_mode = self.model.read(cx).settings.watch_mode;
         let per_cluster = "Applies to one cluster: select a cluster to change it.";
-        let namespaces = Button::new("namespace-filter-button")
-            .xsmall()
-            .outline()
-            .label("All namespaces")
-            .disabled(!controls.namespaces)
-            .tooltip(per_cluster);
+        let filter = self.open_set_filter(cx).unwrap_or_default();
+        let summary = namespace_summary(&filter);
+        let namespaces = self.render_namespace_filter(
+            &summary,
+            namespace_label(&filter, &summary),
+            controls.namespaces,
+            cx,
+        );
         let keep_watching = Button::new("keep-watching")
             .xsmall()
             .ghost()
@@ -3120,6 +3138,11 @@ impl Workspace {
         let picker = self.namespace_picker_focus.clone();
         let button = self.namespace_button_focus.clone();
         let list_scroll = self.namespace_list_scroll.clone();
+        let kept = if self.sets.is_open() {
+            "kept while this set is open"
+        } else {
+            "remembered per cluster"
+        };
         Popover::new("namespace-filter")
             .anchor(Anchor::TopRight)
             .track_focus(&picker)
@@ -3149,9 +3172,7 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(format!(
-                        "{summary}\nFilter by namespace (remembered per cluster)"
-                    )),
+                    .tooltip(format!("{summary}\nFilter by namespace ({kept})")),
             )
             .content(move |_, window, cx| {
                 // Just opened: its controls have tab stops once this frame is drawn.
@@ -3168,17 +3189,15 @@ impl Workspace {
                     return v_flex();
                 };
                 let ws = this.read(cx);
-                let filter = ws
-                    .cluster
-                    .as_deref()
-                    .map(|c| ws.ui_state.namespace_filter(c).to_vec())
-                    .unwrap_or_default();
+                let filter = ws.shown_namespace_filter(cx).unwrap_or_default();
                 // Show filtered namespaces even before (or after) they are listed.
-                let mut names = ws.namespaces.clone();
+                let mut names = ws.namespace_names();
                 names.extend(filter.iter().cloned());
                 let names = ui_state::normalize(names);
                 let denied = matches!(ws.namespaces_state, SyncState::Failed { .. });
-                let empty_text = if denied {
+                let empty_text = if ws.sets.is_open() {
+                    "No objects listed in a namespace yet. Type the ones you use below."
+                } else if denied {
                     "You may not list namespaces on this cluster. Type the ones you use below."
                 } else {
                     "Loading namespaces…"
@@ -3242,6 +3261,9 @@ impl Workspace {
 
     /// Whether the header shows the namespace filter now.
     fn namespace_filter_shown(&self, cx: &App) -> bool {
+        if self.sets.is_open() {
+            return self.set_namespace_filter_shown(cx);
+        }
         let model = self.model.read(cx);
         model.active_cluster().is_some_and(|cluster| {
             header_controls(cluster, self.list.as_ref().map(|l| l.read(cx))).namespaces
@@ -4555,10 +4577,11 @@ fn header_controls(
     }
 }
 
-/// A set's header: each control is a cluster's own setting, so none applies to the set.
-fn set_header_controls() -> HeaderControls {
+/// A set's header: the namespace filter is the set's own, while its list of a namespaced kind
+/// is shown. The watch controls are each a cluster's own setting, so none applies to the set.
+fn set_header_controls(namespaces: bool) -> HeaderControls {
     HeaderControls {
-        namespaces: false,
+        namespaces,
         keep_watching: false,
         watch_mode: false,
     }
@@ -4615,6 +4638,15 @@ pub fn namespace_summary(filter: &[String]) -> String {
         [] => "All namespaces".to_owned(),
         [one] => one.clone(),
         many => format!("{} namespaces", many.len()),
+    }
+}
+
+/// [`namespace_button_text`] as drawn. Only a namespace's own name can be long; the limited
+/// text must stay whole.
+fn namespace_label(filter: &[String], summary: &str) -> String {
+    match filter {
+        [one] if one == summary => ellipsize(summary, NAMESPACE_LABEL_MAX_CHARS),
+        _ => summary.to_owned(),
     }
 }
 

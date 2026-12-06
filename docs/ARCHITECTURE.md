@@ -170,7 +170,9 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 - **Cluster sets (super mode):** Cmd-click clusters, or open a saved named set, to combine 2 to 5 clusters in one
   view ([ADR-0014](./adr/0014-cluster-sets-and-combined-views.md)). Lists interleave the members' rows with a
   sortable, filterable Cluster column, or group them by cluster with a toggle. Columns are the union by name (by column key, so Flint's Ready never joins the server's); the
-  resource tree lists every kind any member serves, with a `2/3` badge when only some do. Every member of an open set
+  resource tree lists every kind any member serves, with a `2/3` badge when only some do. Cmd-P and Open Kind… search
+  the same union and the objects each member's watches hold, and the set's list has a namespace filter of its own: a
+  filter over rows already listed, kept with the open set, that changes no cluster's saved filter or watches. Every member of an open set
   is connected and watched like the active cluster. Rows keep their cluster: details and actions act on the row's
   own cluster. Each cluster may have an optional colour tag, shown in the sidebar, the Cluster column and the detail
   header.
