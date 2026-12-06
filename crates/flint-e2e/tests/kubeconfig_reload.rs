@@ -200,6 +200,8 @@ fn initial_syncs(server: &FakeApiServer, gvr: &Gvr) -> usize {
         .requests()
         .iter()
         .filter(|r| r.is_about(gvr) && r.status == Some(200))
+        // The problem feed reads Helm's ConfigMaps on its own, at its own time.
+        .filter(|r| !r.is_problem_feed_helm_read())
         .filter(|r| r.verb == Verb::List || r.parsed_query().send_initial_events)
         .count()
 }
