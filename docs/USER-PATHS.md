@@ -835,7 +835,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
-- **Snooze for 1 hour** in the Alerts menu removes that entry from the badge for an hour. It stays in the inbox and new problems still notify.
+- **Snooze for 1, 4 or 24 hours** in the Alerts menu removes that entry from the badge for that long. It stays in the inbox and new problems still notify. **Unsnooze** on a snoozed entry brings it back at once. Both act on that entry alone, never on another cluster's alert.
 - The inbox is kept across restarts, incidents of clusters with alerts off included: up to 20 for each cluster and 100 in
   the menu. An entry from an earlier run says when it was raised, keeps its acknowledgement and snooze, and shows once
   its context points at the API server it was raised on; opening it goes to that context only while it still does. A

@@ -212,6 +212,14 @@ fn snoozing_an_alert_and_sending_a_test_leave_the_incident_in_the_inbox() -> Res
     let tag = only_alert_tag(&state)?;
     app.dispatch("workspace::SnoozeAlert", json!({"tag": tag}))?;
     app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
+    app.wait_for(
+        "/alerts/recent",
+        Any(json!({"tag": tag, "acknowledged": false, "snoozed": true})),
+    )?;
+    app.dispatch("workspace::UnsnoozeAlert", json!({"tag": tag}))?;
+    app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    app.dispatch("workspace::SnoozeAlert", json!({"tag": tag, "hours": 4}))?;
+    app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
     let snoozed = app.wait_for(
         "/alerts/recent",
         Any(json!({"tag": tag, "acknowledged": false, "snoozed": true})),

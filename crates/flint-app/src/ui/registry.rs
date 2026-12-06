@@ -40,7 +40,7 @@ use serde_json::Value;
 
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
-    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications, UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -2967,7 +2967,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<SnoozeAlert>(
             "Snooze Alert…",
-            "Snooze one alert for an hour.",
+            "Snooze one alert for 1, 4 or 24 hours (1 when `hours` is left out).",
+            ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<UnsnoozeAlert>(
+            "Unsnooze Alert…",
+            "End the snooze of one alert.",
             ALERT,
         )
         .of(C::Flint, S::App)

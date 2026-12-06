@@ -256,9 +256,9 @@ fn a_snoozed_alert_returns_to_the_count_after_one_hour() {
     let mut tracker = tracker();
     let tag = raised(&mut tracker, &connected(PROD), "n1").tag;
     assert_eq!(tracker.unacknowledged_count(), 1);
-    assert!(!tracker.snooze("unknown", at(600)));
-    assert!(tracker.snooze(&tag, at(600)));
-    assert!(!tracker.snooze(&tag, at(601)));
+    assert!(!tracker.snooze("unknown", at(600), 1));
+    assert!(tracker.snooze(&tag, at(600), 1));
+    assert!(!tracker.snooze(&tag, at(601), 1));
     assert!(!tracker.find(&tag).unwrap().acknowledged);
     assert!(!tracker.expire_snoozes(at(4199)));
     assert_eq!(tracker.unacknowledged_count(), 0);
@@ -268,11 +268,73 @@ fn a_snoozed_alert_returns_to_the_count_after_one_hour() {
 }
 
 #[test]
+fn a_snooze_lasts_the_offered_length_and_rounds_up_to_one() {
+    let mut tracker = tracker();
+    let tag = raised(&mut tracker, &connected(PROD), "n1").tag;
+    assert!(tracker.snooze(&tag, at(0), 4));
+    assert_eq!(
+        tracker.find(&tag).unwrap().snoozed_until,
+        Some(at(4 * 3600))
+    );
+    assert!(tracker.unsnooze(&tag));
+    // 0 (left out) is one hour, 2 rounds up to 4, and a huge request takes the longest.
+    assert!(tracker.snooze(&tag, at(0), 0));
+    assert_eq!(tracker.find(&tag).unwrap().snoozed_until, Some(at(3600)));
+    assert!(tracker.unsnooze(&tag));
+    assert!(tracker.snooze(&tag, at(0), 2));
+    assert_eq!(
+        tracker.find(&tag).unwrap().snoozed_until,
+        Some(at(4 * 3600))
+    );
+    assert!(tracker.unsnooze(&tag));
+    assert!(tracker.snooze(&tag, at(0), 1000));
+    assert_eq!(
+        tracker.find(&tag).unwrap().snoozed_until,
+        Some(at(24 * 3600))
+    );
+}
+
+#[test]
+fn unsnoozing_returns_one_alert_to_the_count_and_leaves_the_others_snoozed() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    assert!(tracker.snooze(&first.tag, at(600), 24));
+    let sent = feed(
+        &mut tracker,
+        &prod,
+        vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")],
+        at(615),
+    );
+    assert!(tracker.snooze(&sent[0].tag, at(620), 24));
+    assert_eq!(tracker.unacknowledged_count(), 0);
+
+    assert!(!tracker.unsnooze("unknown"));
+    assert!(tracker.unsnooze(&first.tag));
+    assert!(!tracker.unsnooze(&first.tag));
+    assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_none());
+    assert!(tracker.find(&sent[0].tag).unwrap().snoozed_until.is_some());
+    assert_eq!(tracker.unacknowledged_count(), 1);
+}
+
+#[test]
+fn a_snooze_and_an_unsnooze_act_on_the_cluster_that_raised_the_alert() {
+    let mut tracker = tracker();
+    let prod = raised(&mut tracker, &connected(PROD), "n1").tag;
+    let other = raised(&mut tracker, &connected("staging"), "n1").tag;
+    assert_ne!(prod, other);
+    assert!(tracker.snooze(&prod, at(600), 1));
+    assert!(tracker.find(&other).unwrap().snoozed_until.is_none());
+    assert!(!tracker.unsnooze(&other));
+    assert!(tracker.find(&prod).unwrap().snoozed_until.is_some());
+}
+
+#[test]
 fn snoozing_one_incident_still_notifies_for_another() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
-    assert!(tracker.snooze(&first.tag, at(600)));
+    assert!(tracker.snooze(&first.tag, at(600), 1));
     let sent = feed(
         &mut tracker,
         &prod,
@@ -287,7 +349,7 @@ fn snoozing_one_incident_still_notifies_for_another() {
     assert_eq!(tracker.unacknowledged_count(), 1);
 
     assert!(tracker.acknowledge(&first.tag));
-    assert!(!tracker.snooze(&first.tag, at(616)));
+    assert!(!tracker.snooze(&first.tag, at(616), 1));
     assert!(!tracker.expire_snoozes(at(4200)));
     assert!(tracker.find(&first.tag).unwrap().acknowledged);
     assert_eq!(tracker.unacknowledged_count(), 1);
@@ -2312,7 +2374,7 @@ fn a_snooze_and_an_unanswered_delivery_survive_a_restart() {
     let prod = connected(PROD);
     let mut before = tracker();
     let sent = raised(&mut before, &prod, "n1");
-    assert!(before.snooze(&sent.tag, at(600)));
+    assert!(before.snooze(&sent.tag, at(600), 1));
     let mut tracker = restarted(&before);
     tracker.resume(at(600), |_| Some(AlertOrigin::of(&prod)));
     assert_eq!(tracker.unacknowledged_count(), 0);
@@ -2475,7 +2537,7 @@ fn a_snooze_that_ran_out_while_closed_is_cleared_on_restore() {
     let prod = connected(PROD);
     let mut before = tracker();
     let sent = raised(&mut before, &prod, "n1");
-    assert!(before.snooze(&sent.tag, at(600)));
+    assert!(before.snooze(&sent.tag, at(600), 1));
     let mut tracker = restarted(&before);
     tracker.resume(at(600 + 60 * 60), |_| Some(AlertOrigin::of(&prod)));
     assert_eq!(tracker.recent().next().unwrap().snoozed_until, None);
