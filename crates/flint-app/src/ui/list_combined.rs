@@ -1978,6 +1978,13 @@ impl Render for CombinedResourceList {
                     .test_support()
             }))
             .child(body)
+            .when(self.focus.is_focused(window), |el| {
+                el.child(
+                    super::super::theme::pane_focus_ring(theme)
+                        .id("combined-list-focus-ring")
+                        .test_support(),
+                )
+            })
             .children(open_menu)
     }
 }

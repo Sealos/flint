@@ -233,7 +233,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-33 Use the app from the keyboard
 - **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q. Tab and
   Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the
-  dock's tab (a text field and a shell keep Tab for themselves). The header's namespace and watch-mode buttons are not
+  dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
+  External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
+  where Space and Enter work it) take their turn there too. On the home screen, the dashboards and a set's External
+  Secrets screen Up and Down move between their controls, scrolling each into view, and Enter opens it. The header's namespace and watch-mode buttons are not
   Tab stops; they work by mouse and from the command palette. The namespace picker takes focus as it opens, Tab,
   Shift-Tab and the arrows go round its controls, and Esc closes it and returns focus to its button; a dialog closes
   it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor (while I am choosing several clusters, Space adds or removes the cluster under the cursor and Enter does nothing); Cmd-Shift-F (or `/`
@@ -1182,7 +1185,8 @@ Deferred until cluster sets are scheduled (#199).
   definition the switch showed and the program it runs then, and given with the Save that writes the cluster's
   entry, or not at all. A program or definition changed since refuses the whole Save, and so does turning it off
   (anywhere) after the Save was asked for. Reverting drops a switch whose answer is still on its way. Saving without
-  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included.
+  it leaves the cluster off, the row says why, and Settings stays open, a Save and close or quit included. Tab reaches
+  the switch as any control in Settings, and Space or Enter on it works it as a click does.
 - Tests: unit (`settings.rs`, `handle.rs`, `manager/keep_watching_settings_tests.rs`), ui
   (`ui/settings_keep_watching.rs`, `ui/settings_keep_watching_tests.rs`).
 

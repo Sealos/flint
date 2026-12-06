@@ -35,6 +35,7 @@ use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, kubeconfig_yaml, objects, open_window_over,
     open_workspace_with, standard_sections,
 };
+use crate::ui::view_state::Focus;
 
 pub(super) fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
     let mut snapshot = (*objects(flint_core::KindId::pods(), rows, SyncState::Synced, 1)).clone();
@@ -3088,6 +3089,96 @@ fn report(cluster: &str, status: MemberStatus, paused: bool) -> MemberReport {
         status,
         paused,
     }
+}
+
+/// Where keyboard focus is, as drawn now.
+fn focus_now(cx: &mut TestAppContext, t: &TestWorkspace) -> Focus {
+    cx.run_until_parked();
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+    })
+    .unwrap()
+    .focus
+}
+
+/// Presses Tab until `done` holds, at most once round the panes.
+fn tab_until(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) -> bool {
+    (0..6).any(|_| {
+        t.press(cx, "tab");
+        done(cx)
+    })
+}
+
+// covers UP-33 (#1075): the set view is in the Tab cycle: its list, ringed while it has focus,
+// and its dashboard in the list's place.
+#[gpui_kit::test]
+async fn tab_reaches_the_set_list_and_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    t.focus_workspace(cx);
+    assert!(tab_until(cx, &t, |cx| focus_now(cx, &t) == Focus::List));
+    assert!(t.find(cx, "combined-list-focus-ring").is_some());
+    t.press(cx, "tab");
+    assert_ne!(focus_now(cx, &t), Focus::List);
+    assert!(t.find(cx, "combined-list-focus-ring").is_none());
+    t.press(cx, "shift-tab");
+    assert_eq!(focus_now(cx, &t), Focus::List);
+
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(focus_now(cx, &t), Focus::Overview);
+    assert!(t.find(cx, "set-dashboard-focus-ring").is_some());
+    t.press(cx, "tab");
+    assert_ne!(focus_now(cx, &t), Focus::Overview);
+    t.press(cx, "shift-tab");
+    assert_eq!(focus_now(cx, &t), Focus::Overview);
+}
+
+// covers UP-33 (#1075): with no member able to show rows, Tab reaches the block that stands in
+// for the list, and Down moves to its buttons.
+#[gpui_kit::test]
+async fn tab_reaches_the_signed_out_members(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_reports(
+        cx,
+        dir.path(),
+        vec![signed_out("kind-alpha"), signed_out("kind-beta")],
+    )
+    .await;
+    t.wait_for_element(cx, "set-members-empty").await;
+    let within = |cx: &mut TestAppContext| {
+        focus_now(cx, &t);
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            let around = workspace.read(cx).set_members_focus.clone();
+            (
+                around.is_focused(window),
+                around.contains_focused(window, cx),
+            )
+        })
+        .unwrap()
+    };
+    t.focus_workspace(cx);
+    assert!(
+        tab_until(cx, &t, |cx| within(cx).0),
+        "Tab reaches the block"
+    );
+    assert!(t.find(cx, "set-members-focus-ring").is_some());
+    t.press(cx, "down");
+    assert_eq!(within(cx), (false, true), "on one of its buttons");
+    assert!(t.find(cx, "set-members-focus-ring").is_none());
+    t.press(cx, "tab");
+    assert!(!within(cx).1);
 }
 
 fn signed_out(cluster: &str) -> MemberReport {

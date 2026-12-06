@@ -517,8 +517,12 @@ pub enum Focus {
     Navigation,
     /// The detail pane, outside its YAML editor.
     Detail,
-    /// The cluster overview: its panel or one of its links.
+    /// The cluster or cluster set overview: its panel or one of its links.
     Overview,
+    /// The home screen: itself or one of its controls.
+    Home,
+    /// The overview's background sign-in switch.
+    SignInSwitch,
     /// The resource list's rows.
     List,
     /// The list's text filter.

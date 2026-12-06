@@ -417,6 +417,10 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The home screen's scope, so Up and Down move between its links.
     home_focus: FocusHandle,
+    /// Around the overview's background sign-in switch, so Tab reaches it.
+    sign_in_focus: FocusHandle,
+    /// The cluster set view's block that stands in for its list when no member has rows.
+    set_members_focus: FocusHandle,
     _namespaces: Task<()>,
     _tick: Task<()>,
     _list_subscriptions: Vec<Subscription>,
@@ -607,6 +611,8 @@ impl Workspace {
             _switcher: Task::ready(()),
             switcher_key: None,
             home_focus: cx.focus_handle(),
+            sign_in_focus: cx.focus_handle(),
+            set_members_focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
             cluster_filter,
@@ -3007,6 +3013,7 @@ impl Workspace {
         let shown = view.shown_sign_in;
         let toggle = Switch::new(member_id("background-sign-in", member))
             .small()
+            .accessibility_label(format!("{} for {cluster}", keep_watching::SIGN_IN_LABEL))
             .checked(view.sign_in == BackgroundSignIn::On)
             .disabled(!enabled)
             .label(keep_watching::SIGN_IN_LABEL)
@@ -3054,7 +3061,12 @@ impl Workspace {
                 .border_b_1()
                 .border_color(theme.border)
                 .children(lead)
-                .child(div().flex_none().child(toggle))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(member.is_none(), |el| el.track_focus(&self.sign_in_focus))
+                        .child(toggle),
+                )
                 .children(command)
                 .test_support()
                 .into_any_element(),
@@ -3553,7 +3565,7 @@ impl Workspace {
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         if self.home.open
-            && let Some(home) = self.render_home(theme, cx)
+            && let Some(home) = self.render_home(cx)
         {
             return home;
         }
@@ -3606,9 +3618,7 @@ impl Workspace {
         }
         let Some(cluster) = model.active_cluster().cloned() else {
             // On launch: the fleet home screen, which connects nothing.
-            return self
-                .render_home(theme, cx)
-                .unwrap_or_else(|| centered(div()));
+            return self.render_home(cx).unwrap_or_else(|| centered(div()));
         };
         let dashboard = self
             .dashboard
@@ -4706,8 +4716,10 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        self.follow_set_focus(window);
         self.external_secrets_follow_main(cx);
         self.follow_threshold_rows(cx);
+        self.leave_disabled_sign_in_switch(window, cx);
         self.close_orphaned_threshold_entry(window, cx);
         self.sync_settings_fields(window, cx);
         self.sync_network_fields(window, cx);

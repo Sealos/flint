@@ -860,6 +860,55 @@ async fn the_screen_opens_in_a_set_and_names_the_member_without_the_operator(
     });
 }
 
+// covers UP-129 (#1075): Tab reaches the screen, ringed while it has focus itself, Up and Down
+// move through its rows and Enter opens the one that has focus.
+#[gpui_kit::test]
+async fn a_row_is_reached_and_opened_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", false);
+    cx.run_until_parked();
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).expect("the screen is open in the set");
+    feed(cx, &view, "kind-alpha", failing());
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.focus_workspace(cx);
+
+    const RING: &str = "external-secrets-set-focus-ring";
+    assert!(
+        (0..12).any(|_| {
+            t.press(cx, "tab");
+            t.find(cx, RING).is_some()
+        }),
+        "Tab reaches the screen"
+    );
+    let row = view
+        .read_with(cx, |view, cx| view.model_at(now(), cx))
+        .attention
+        .remove(0);
+    t.press(cx, "down");
+    assert_eq!(t.find(cx, row.id.clone()).unwrap().focused(), Some(true));
+    assert!(t.find(cx, RING).is_none(), "the row rings itself");
+
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert!(
+        screen(cx, &t).is_none(),
+        "the list takes the screen's place"
+    );
+    let label = t.workspace.read_with(cx, |ws, cx| {
+        ws.set_list_for_test()
+            .and_then(|list| list.read(cx).objects_label().map(str::to_owned))
+    });
+    assert!(
+        label.as_deref().is_some_and(|l| l.contains("kind-alpha")),
+        "{label:?}"
+    );
+}
+
 // covers UP-129: the screen follows each member's connection and discovery.
 #[gpui_kit::test]
 async fn a_member_connecting_or_losing_its_connection_is_shown_as_such(cx: &mut TestAppContext) {
