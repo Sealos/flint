@@ -449,8 +449,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the pod being evicted, how many were tried, evicted and blocked, then how many are still terminating. Drain reports
   what it did, naming the node and its cluster, also when it stopped early: cordoned, evicted, blocked and why (a
   PodDisruptionBudget is the reason, named when the server names it), skipped, not tried (also the listed pods when
-  the node check after listing stops it), may still be terminating.
-- Tests: cluster, ui.
+  the node check after listing stops it), may still be terminating. After a scale, a rollout restart or an applied
+  YAML edit of a Deployment, StatefulSet or DaemonSet, the done notice follows the rollout by reading the object only
+  (never writing again), through the connection the change was confirmed on: it says how far the rollout has got,
+  then that it finished, failed (in the controller's words), or is stuck after 10 minutes. It stops, saying so, if the
+  object is changed again, replaced or deleted, or the cluster's connection changes or is closed, and stops silently
+  when the window closes.
+- Tests: cluster, ui, e2e (`rollout_follow.rs`: a rollout that finishes, fails or stalls; a disconnect and a dropped
+  follow stop the reads).
 
 ---
 

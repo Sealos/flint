@@ -27,7 +27,11 @@ fn identity_of(clusters: &[ClusterSummary], cluster: &str) -> Option<ConnectionI
 
 /// Answers whether the connection a dialog was opened on is still the current one.
 #[derive(Clone)]
-pub(in crate::ui) struct ConnectionGuard(Rc<dyn Fn(&App) -> bool>);
+pub(in crate::ui) struct ConnectionGuard {
+    holds: Rc<dyn Fn(&App) -> bool>,
+    /// The one connection it was opened on, if it is about one.
+    opened: Option<ConnectionIdentity>,
+}
 
 impl ConnectionGuard {
     /// A guard on the connection of `cluster` now; `None` if it has no settled connection.
@@ -38,35 +42,54 @@ impl ConnectionGuard {
     ) -> Option<Self> {
         let opened = identity_of(&model.read(cx).clusters, cluster)?;
         let (model, cluster) = (model.downgrade(), cluster.to_owned());
-        Some(Self(Rc::new(move |cx| {
-            model.upgrade().is_some_and(|model| {
-                identity_of(&model.read(cx).clusters, &cluster).as_ref() == Some(&opened)
-            })
-        })))
+        let held = opened.clone();
+        Some(Self {
+            holds: Rc::new(move |cx| {
+                model.upgrade().is_some_and(|model| {
+                    identity_of(&model.read(cx).clusters, &cluster).as_ref() == Some(&held)
+                })
+            }),
+            opened: Some(opened),
+        })
+    }
+
+    /// The connection this guard was opened on, if it is about one: what following a write's
+    /// rollout holds the core to ([`flint_core::rollout_follow`]).
+    pub(in crate::ui) fn opened_on(&self) -> Option<ConnectionIdentity> {
+        self.opened.clone()
     }
 
     /// A guard for a dialog test with no connection behind it.
     #[cfg(test)]
     pub(in crate::ui) fn always() -> Self {
-        Self(Rc::new(|_| true))
+        Self {
+            holds: Rc::new(|_| true),
+            opened: None,
+        }
     }
 
     /// A guard that answers from `check`, for a dialog test.
     #[cfg(test)]
     pub(in crate::ui) fn from_check(check: impl Fn() -> bool + 'static) -> Self {
-        Self(Rc::new(move |_| check()))
+        Self {
+            holds: Rc::new(move |_| check()),
+            opened: None,
+        }
     }
 
     /// A guard that holds only while every one of `guards` does, for a dialog about several
     /// connections (a fleet action's). With none, it never holds.
     pub(in crate::ui) fn all(guards: Vec<ConnectionGuard>) -> Self {
-        Self(Rc::new(move |cx| {
-            !guards.is_empty() && guards.iter().all(|guard| guard.holds(cx))
-        }))
+        Self {
+            holds: Rc::new(move |cx| {
+                !guards.is_empty() && guards.iter().all(|guard| guard.holds(cx))
+            }),
+            opened: None,
+        }
     }
 
     pub(in crate::ui) fn holds(&self, cx: &App) -> bool {
-        (self.0)(cx)
+        (self.holds)(cx)
     }
 }
 

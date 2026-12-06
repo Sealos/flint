@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use flint_core::CoreHandle;
 use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
 };
@@ -13,10 +12,12 @@ use flint_core::cronjob_suspend::SuspendChange;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
+use flint_core::rollout_follow::{RolloutEnd, RolloutFailure};
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
     WriteReview, WriteTarget, WriteWarning,
 };
+use flint_core::{ConnectionIdentity, CoreHandle};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -539,7 +540,11 @@ pub(in crate::ui) fn open_noted(
         .collect();
     let text = dialog_text_saying(review.target(), worded, review.warnings(), &saying, &shown);
     let pinned = target_lines(review.target()).len();
-    let confirmed = confirmation(core, review, begin, on_progress, on_done);
+    let following = Following {
+        connection: guard.opened_on(),
+        window: Some(window.window_handle()),
+    };
+    let confirmed = confirmation(core, review, following, begin, on_progress, on_done);
     let on_ok = move |_: &mut Window, cx: &mut App| {
         confirmed(cx);
         true
@@ -552,12 +557,25 @@ pub(in crate::ui) fn open_noted(
     }
 }
 
+/// What following a confirmed write's rollout is tied to.
+#[derive(Clone, Default)]
+pub(in crate::ui) struct Following {
+    /// The connection the confirmation was opened on: following stops once the core holds
+    /// another.
+    pub(in crate::ui) connection: Option<ConnectionIdentity>,
+    /// The window the confirmation was in: following stops once it closes.
+    pub(in crate::ui) window: Option<AnyWindowHandle>,
+}
+
 /// What confirming `review` does. A confirmation runs once, whatever `begin` or the write answers:
 /// a dialog's handler can outlive the click that closed it, so this does not count on the dialog
-/// being gone. Asking again takes a new review.
+/// being gone. Asking again takes a new review. After a write that rolls out (a scale, a restart
+/// or an applied manifest of a workload), the done notice follows its rollout until it is done,
+/// stuck or failed, by reads only ([`flint_core::rollout_follow`]), as `following` allows.
 pub(in crate::ui) fn confirmation(
     core: CoreHandle,
     review: WriteReview,
+    following: Following,
     begin: impl Fn(&mut App) -> bool + 'static,
     on_progress: impl Fn(DrainProgress, &mut App) + 'static,
     on_done: impl Fn(Result<WriteOutcome, WriteError>, &mut App) + 'static,
@@ -571,27 +589,106 @@ pub(in crate::ui) fn confirmation(
         }
         let (target, action) = (review.target().clone(), review.action().clone());
         let (tell, told) = async_channel::unbounded();
-        let run = core.run_write_telling(review.clone().into_intent(), Some(tell));
+        let intent = review.clone().into_intent();
+        // Stamped right before the write: a disconnect asked for from here on ends the follow.
+        let follow = core.rollout_follow(&intent, following.connection.clone());
+        let run = core.run_write_telling(intent, Some(tell));
         let (on_progress, on_done) = (on_progress.clone(), on_done.clone());
+        let window = following.window;
         cx.spawn(async move |cx| {
             // The write holds the sender until it ends, so no progress comes after its result.
             while let Ok(progress) = told.recv().await {
                 cx.update(|cx| on_progress(progress, cx));
             }
             let result = run.await;
-            cx.update(|cx| {
-                if let Ok(outcome) = &result {
-                    say_done(&target, &action, outcome, cx);
+            // Only a change stored as reviewed: an altered one is not the change to follow.
+            let follow = match &result {
+                Ok(outcome)
+                    if outcome.drain.is_none() && !matches!(outcome.stored, Stored::Altered(_)) =>
+                {
+                    follow.map(|follow| (follow, outcome.clone()))
                 }
-                on_done(result, cx)
+                _ => None,
+            };
+            let shown = cx.update(|cx| {
+                let shown = match &result {
+                    Ok(outcome) => say_done(&target, &action, outcome, follow.is_some(), cx),
+                    Err(_) => None,
+                };
+                on_done(result, cx);
+                shown
             });
+            if let (Some((follow, outcome)), Some(shown)) = (follow, shown) {
+                follow_rollout(cx, follow, outcome, shown, window).await;
+            }
         })
         .detach();
     }
 }
 
+/// How often a followed rollout checks that its window is still open, between reads.
+const WINDOW_CHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a follow hears.
+enum Heard {
+    /// Where the rollout stands now.
+    Now(String),
+    Ended(RolloutEnd),
+    /// Time to check the window.
+    Tick,
+}
+
+/// Follows `follow`'s rollout of the write that answered `outcome`, telling the done notice
+/// `shown` where it stands, then how it ended. Closing `window` stops it: the follow's reads
+/// stop with it, and its notice is taken down.
+async fn follow_rollout(
+    cx: &mut AsyncApp,
+    follow: flint_core::rollout_follow::RolloutFollow,
+    outcome: WriteOutcome,
+    shown: Shown,
+    window: Option<AnyWindowHandle>,
+) {
+    let (tell, heard) = async_channel::unbounded();
+    let now = tell.clone();
+    let following = follow.follow(&outcome, move |at: &str| {
+        let _ = now.try_send(Heard::Now(at.to_owned()));
+    });
+    let ended = tell.clone();
+    // Dropped (which stops the follow's reads) once this returns.
+    let _follow = cx.background_spawn(async move {
+        let _ = ended.send(Heard::Ended(following.await)).await;
+    });
+    let executor = cx.background_executor().clone();
+    let _ticks = cx.background_spawn(async move {
+        loop {
+            executor.timer(WINDOW_CHECK).await;
+            if tell.send(Heard::Tick).await.is_err() {
+                return;
+            }
+        }
+    });
+    while let Ok(heard) = heard.recv().await {
+        let open = window.is_none_or(|window| cx.update_window(window, |_, _, _| ()).is_ok());
+        if !open {
+            cx.update(|cx| take_down(shown.generation, cx));
+            return;
+        }
+        match heard {
+            Heard::Now(at) => cx.update(|cx| say_rolling(&shown, &at, cx)),
+            Heard::Ended(end) => {
+                cx.update(|cx| say_followed(&shown, &end, cx));
+                return;
+            }
+            Heard::Tick => {}
+        }
+    }
+}
+
 /// How long the notice of a write that went through stays shown.
 const DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// How long a notice of a rollout that failed, got stuck or could not be followed stays shown.
+const FAILED_SHOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a write that went through says: feedback only, nothing it did depends on it. A write
 /// the cluster stored otherwise than sent ([`Stored::Altered`]) does not claim it was done: it
@@ -672,59 +769,193 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
     }
 }
 
+/// How a done notice is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum Tone {
+    /// The write, or its rollout, went through.
+    #[default]
+    Done,
+    /// Its rollout is being followed.
+    Following,
+    /// The cluster stored the write otherwise than sent, or its rollout got stuck or could not
+    /// be followed to the end.
+    Warning,
+    /// Its rollout failed.
+    Failed,
+}
+
 /// The notice of the latest write that went through, in every window, until it has been shown
-/// for [`DONE_SHOWN`] or a newer one replaces it.
+/// for [`DONE_SHOWN`] or a newer one replaces it. While its rollout is followed it stays.
 #[derive(Default)]
 struct DoneNotice {
     text: Option<String>,
-    /// The cluster stored the write otherwise than sent: shown as a warning.
-    altered: bool,
+    tone: Tone,
     /// Which notice this is: an older one's timer must not clear a newer one.
     generation: u64,
 }
 
 impl Global for DoneNotice {}
 
-/// Shows what a write that went through did. A drain's report has its own strip.
-fn say_done(target: &WriteTarget, action: &WriteAction, outcome: &WriteOutcome, cx: &mut App) {
+/// A done notice shown for a write whose rollout is followed.
+struct Shown {
+    generation: u64,
+    /// What the write did.
+    done: String,
+}
+
+/// Shows what a write that went through did. A drain's report has its own strip. With
+/// `following`, the notice stays, saying its rollout is followed, and is returned.
+fn say_done(
+    target: &WriteTarget,
+    action: &WriteAction,
+    outcome: &WriteOutcome,
+    following: bool,
+    cx: &mut App,
+) -> Option<Shown> {
     if outcome.drain.is_some() {
-        return;
+        return None;
     }
-    let (text, altered) = done_text(target, action, &outcome.stored);
+    let (done, altered) = done_text(target, action, &outcome.stored);
+    if following && !altered {
+        let text = format!("{done} {FOLLOWING}");
+        let generation = show(text, Tone::Following, None, cx);
+        return Some(Shown { generation, done });
+    }
+    let tone = if altered { Tone::Warning } else { Tone::Done };
+    show(done, tone, Some(DONE_SHOWN), cx);
+    None
+}
+
+/// What a write's notice says once the write went through, until its rollout is first read.
+const FOLLOWING: &str = "Following the rollout…";
+
+/// Tells the notice `shown` where its rollout stands, unless a newer notice replaced it.
+fn say_rolling(shown: &Shown, at: &str, cx: &mut App) {
+    let text = rolling_text(&shown.done, at);
+    let current = cx.update_default_global::<DoneNotice, _>(|notice, _| {
+        let current = notice.generation == shown.generation;
+        if current {
+            notice.text = Some(text);
+        }
+        current
+    });
+    if current {
+        cx.refresh_windows();
+    }
+}
+
+/// Shows how the rollout of the write `shown` ended, over any newer notice: an end is never
+/// lost to a later write's notice.
+fn say_followed(shown: &Shown, end: &RolloutEnd, cx: &mut App) {
+    match followed_text(&shown.done, end) {
+        Some((text, tone)) => {
+            let shown_for = match tone {
+                Tone::Done => DONE_SHOWN,
+                _ => FAILED_SHOWN,
+            };
+            show(text, tone, Some(shown_for), cx);
+        }
+        None => take_down(shown.generation, cx),
+    }
+}
+
+/// Takes down the notice `generation`, if no newer one replaced it.
+fn take_down(generation: u64, cx: &mut App) {
+    let current = cx.update_default_global::<DoneNotice, _>(|notice, _| {
+        let current = notice.generation == generation;
+        if current {
+            notice.text = None;
+        }
+        current
+    });
+    if current {
+        cx.refresh_windows();
+    }
+}
+
+/// Shows `text` as the done notice, replacing any, for `shown_for` or until replaced.
+fn show(text: String, tone: Tone, shown_for: Option<std::time::Duration>, cx: &mut App) -> u64 {
     let generation = cx.update_default_global::<DoneNotice, _>(|notice, _| {
         notice.generation += 1;
         notice.text = Some(text);
-        notice.altered = altered;
+        notice.tone = tone;
         notice.generation
     });
     cx.refresh_windows();
-    let timer = cx.background_executor().timer(DONE_SHOWN);
-    cx.spawn(async move |cx| {
-        timer.await;
-        cx.update(|cx| {
-            let current = cx.update_default_global::<DoneNotice, _>(|notice, _| {
-                let current = notice.generation == generation;
-                if current {
-                    notice.text = None;
-                }
-                current
-            });
-            if current {
-                cx.refresh_windows();
-            }
-        });
-    })
-    .detach();
+    if let Some(shown_for) = shown_for {
+        let timer = cx.background_executor().timer(shown_for);
+        cx.spawn(async move |cx| {
+            timer.await;
+            cx.update(|cx| take_down(generation, cx));
+        })
+        .detach();
+    }
+    generation
 }
 
-/// The notice for the strips over the dock: what the latest write that went through did.
+/// What a followed write's notice says while its rollout is on its way. The words are the
+/// cluster's counts.
+pub(in crate::ui) fn rolling_text(done: &str, at: &str) -> String {
+    format!("{done} Rolling out: {}…", single_line(at))
+}
+
+/// What a followed write's notice says once its rollout ended, and how it is drawn; `None` for a
+/// follow that was stopped. Words from the cluster are shown on one line.
+pub(in crate::ui) fn followed_text(done: &str, end: &RolloutEnd) -> Option<(String, Tone)> {
+    Some(match end {
+        RolloutEnd::NoRollout => (done.to_owned(), Tone::Done),
+        RolloutEnd::RolledOut => (format!("{done} Rollout finished."), Tone::Done),
+        RolloutEnd::Failed(RolloutFailure::Failed(why)) => (
+            format!("{done} Rollout failed: {}", single_line(why)),
+            Tone::Failed,
+        ),
+        RolloutEnd::Failed(stuck @ RolloutFailure::TimedOut(_)) => {
+            (format!("{done} Rollout stuck: {stuck}."), Tone::Warning)
+        }
+        RolloutEnd::Failed(RolloutFailure::Unread(error)) => (
+            format!(
+                "{done} Stopped following the rollout: {}.",
+                unread_text(error)
+            ),
+            Tone::Warning,
+        ),
+        RolloutEnd::Failed(other) => (
+            format!(
+                "{done} Stopped following the rollout: {}.",
+                single_line(&other.to_string())
+            ),
+            Tone::Warning,
+        ),
+        RolloutEnd::Stopped => return None,
+        // An end this version does not know: never reported as done.
+        _ => (
+            format!("{done} Flint can't tell how the rollout ended."),
+            Tone::Warning,
+        ),
+    })
+}
+
+/// Why a followed rollout could not be read again. The write's own wording asks to review a
+/// change again; here the change was made, so only the cause is said.
+fn unread_text(error: &WriteError) -> String {
+    match error {
+        WriteError::ConnectionChanged => "the cluster connection changed".to_owned(),
+        WriteError::Gone => "the object no longer exists".to_owned(),
+        WriteError::Replaced => "the object was deleted and created again".to_owned(),
+        other => single_line(other.to_string().trim_end_matches('.')),
+    }
+}
+
+/// The notice for the strips over the dock: what the latest write that went through did, and
+/// where its rollout stands.
 pub(in crate::ui) fn done_strip(theme: &Theme, cx: &App) -> Option<AnyElement> {
     let done = cx.try_global::<DoneNotice>()?;
     let text = done.text.clone()?;
-    let color = if done.altered {
-        theme.warning
-    } else {
-        theme.success
+    let color = match done.tone {
+        Tone::Done => theme.success,
+        Tone::Following => theme.info,
+        Tone::Warning => theme.warning,
+        Tone::Failed => theme.danger,
     };
     Some(
         notice("write-done", text.clone(), color)
@@ -1472,6 +1703,65 @@ mod tests {
                 false
             )
         );
+    }
+
+    // covers #1073: a followed write says where its rollout stands, then whether it finished,
+    // failed in the controller's words, or got stuck, each drawn as such; a stopped follow says
+    // nothing more.
+    #[test]
+    fn a_followed_rollout_says_done_stuck_or_failed() {
+        use flint_core::rollout_follow::{RolloutEnd, RolloutFailure};
+        use flint_core::write::WriteError;
+
+        use super::{Tone, followed_text, rolling_text};
+
+        let done = "Scaled demo/web on prod from 1 to 3.";
+        assert_eq!(
+            rolling_text(done, "1 of 3 updated, 0 available"),
+            "Scaled demo/web on prod from 1 to 3. Rolling out: 1 of 3 updated, 0 available…",
+        );
+        assert_eq!(
+            followed_text(done, &RolloutEnd::RolledOut),
+            Some((format!("{done} Rollout finished."), Tone::Done))
+        );
+        assert_eq!(
+            followed_text(done, &RolloutEnd::NoRollout),
+            Some((done.to_owned(), Tone::Done))
+        );
+        let failed = RolloutEnd::Failed(RolloutFailure::Failed(
+            "ReplicaSet \"web-1\" has timed out progressing.".to_owned(),
+        ));
+        assert_eq!(
+            followed_text(done, &failed),
+            Some((
+                format!("{done} Rollout failed: ReplicaSet \"web-1\" has timed out progressing."),
+                Tone::Failed
+            ))
+        );
+        let stuck = RolloutEnd::Failed(RolloutFailure::TimedOut(std::time::Duration::from_secs(
+            600,
+        )));
+        assert_eq!(
+            followed_text(done, &stuck),
+            Some((
+                format!("{done} Rollout stuck: the rollout did not finish within 10 minutes."),
+                Tone::Warning
+            ))
+        );
+        let moved = RolloutEnd::Failed(RolloutFailure::Unread(WriteError::ConnectionChanged));
+        assert_eq!(
+            followed_text(done, &moved),
+            Some((
+                format!("{done} Stopped following the rollout: the cluster connection changed."),
+                Tone::Warning
+            ))
+        );
+        let superseded = RolloutEnd::Failed(RolloutFailure::Superseded);
+        assert_eq!(
+            followed_text(done, &superseded).map(|(_, tone)| tone),
+            Some(Tone::Warning)
+        );
+        assert_eq!(followed_text(done, &RolloutEnd::Stopped), None);
     }
 
     // covers UP-134, UP-53: a write the cluster stored otherwise than sent (a webhook dropping
