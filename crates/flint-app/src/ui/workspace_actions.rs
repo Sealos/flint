@@ -83,7 +83,7 @@ use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
     ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, StopFollowingRollouts,
-    SuspendCronJob, UncordonNode, UnprotectNode,
+    SuspendCronJob, TriggerCronJob, UncordonNode, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -285,6 +285,9 @@ impl Workspace {
         .bind::<ResumeCronJob>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::ResumeCronJob, window, cx)
         })
+        .bind::<TriggerCronJob>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::TriggerCronJob, window, cx)
+        })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
             resource_actions::show_drain_report(&names, window, cx)
@@ -312,7 +315,7 @@ impl Workspace {
         .bind::<ToggleNamespace>(Self::toggle_namespace)
         .bind::<AddNamespace>(Self::add_namespace)
         .bind::<ShowAllNamespaces>(|this, _, _, cx| {
-            if this.cluster.is_some() {
+            if this.shown_namespace_filter(cx).is_some() {
                 this.set_namespace_filter(Vec::new(), cx)
             }
         })
@@ -472,7 +475,7 @@ impl Workspace {
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
             .add::<SetNamespaces>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| match a.namespaces.iter().any(|n| n.trim().is_empty()) {
                     true => Err(ActionError::rejected::<SetNamespaces>(
                         "empty namespace name",
@@ -481,14 +484,14 @@ impl Workspace {
                 },
             )
             .add::<ToggleNamespace>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<ToggleNamespace>(&a.namespace),
             )
             .add::<AddNamespace>(
-                |ws, _| ws.namespace_filter_applies(),
+                |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<AddNamespace>(&a.namespace),
             )
-            .when::<ShowAllNamespaces>(|ws, _| ws.namespace_filter_applies())
+            .when::<ShowAllNamespaces>(|ws, cx| ws.namespace_filter_applies(cx))
             .when::<OpenNamespaceFilter>(|ws, cx| ws.namespace_filter_shown(cx))
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
@@ -666,6 +669,9 @@ impl Workspace {
             })
             .when::<ResumeCronJob>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::ResumeCronJob, cx).is_ok()
+            })
+            .when::<TriggerCronJob>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::TriggerCronJob, cx).is_ok()
             })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
@@ -978,10 +984,24 @@ impl Workspace {
                     .collect()
             }),
             // Also one the user may not list (Add Namespace to Filter).
-            ArgKind::Namespace => ArgInput::Choices {
-                items: self.namespaces.iter().map(Choice::plain).collect(),
-                free: true,
-            },
+            ArgKind::Namespace => {
+                // The filter's own actions follow the filter shown: a set's. Any other action
+                // acts on the active cluster.
+                let filter = spec.name == ToggleNamespace::name_for_type()
+                    || spec.name == AddNamespace::name_for_type();
+                let names = if filter {
+                    self.namespace_names()
+                } else {
+                    self.namespaces.clone()
+                };
+                ArgInput::Choices {
+                    items: names.into_iter().map(Choice::plain).collect(),
+                    free: true,
+                }
+            }
+            ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
+                choices(self.set_kind_choices(cx))
+            }
             ArgKind::Kind => {
                 let sections = model
                     .active
@@ -1266,13 +1286,27 @@ impl Workspace {
     }
 
     fn check_open_view(&self, action: &OpenView, cx: &App) -> Result<(), ActionError> {
+        if let Some(set) = &action.set
+            && !self.set_is_open_as(set)
+        {
+            return Err(ActionError::rejected::<OpenView>(format!(
+                "listed in {set}, which is not the open cluster set any more"
+            )));
+        }
         self.check_listed_on::<OpenView>(action.cluster.as_deref(), action.server.as_deref(), cx)?;
         match self.view_entry(&action.kind, cx) {
             Some(_) => Ok(()),
-            None => Err(ActionError::rejected::<OpenView>(format!(
-                "the active cluster does not serve {} (or discovery has not finished)",
-                action.kind
-            ))),
+            None => {
+                let who = if self.sets.is_open() {
+                    "no cluster of the open set serves"
+                } else {
+                    "the active cluster does not serve"
+                };
+                Err(ActionError::rejected::<OpenView>(format!(
+                    "{who} {} (or discovery has not finished)",
+                    action.kind
+                )))
+            }
         }
     }
 
@@ -2068,11 +2102,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = self.check_listed_on::<OpenView>(
-            action.cluster.as_deref(),
-            action.server.as_deref(),
-            cx,
-        ) {
+        if let Err(e) = self.check_open_view(action, cx) {
             tracing::warn!("{e}");
             return;
         }
@@ -2121,7 +2151,7 @@ impl Workspace {
     }
 
     fn set_namespaces(&mut self, action: &SetNamespaces, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cluster.is_none() {
+        if self.shown_namespace_filter(cx).is_none() {
             return;
         }
         let names = action
@@ -2139,14 +2169,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cluster) = self.cluster.clone() else {
+        let Some(current) = self.shown_namespace_filter(cx) else {
             return;
         };
         let namespace = action.namespace.trim();
         if namespace.is_empty() {
             return;
         }
-        let current = self.ui_state.namespace_filter(&cluster).to_vec();
         let next = ui_state::toggle_namespace(&current, namespace);
         self.set_namespace_filter(next, cx);
     }
@@ -2158,14 +2187,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cluster) = self.cluster.clone() else {
+        let Some(mut next) = self.shown_namespace_filter(cx) else {
             return;
         };
         let namespace = action.namespace.trim();
         if namespace.is_empty() {
             return;
         }
-        let mut next = self.ui_state.namespace_filter(&cluster).to_vec();
         next.push(namespace.to_owned());
         self.set_namespace_filter(ui_state::normalize(next), cx);
     }

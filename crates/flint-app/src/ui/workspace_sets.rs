@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,16 +39,16 @@ use super::super::confirm::{self, DialogText};
 use super::super::dashboard::set::{OpenSetMember, OpenSetProblem, SetDashboardView};
 use super::super::detail::{DetailEvent, DetailTab, DetailView, ObjectRef};
 use super::super::external_secrets_set::ExternalSecretsSetView;
-use super::super::focus::release_unfocused_input;
+use super::super::focus::{link_focus_then, release_unfocused_input};
 use super::super::list::combined::{CombinedListEvent, CombinedResourceList};
 use super::super::list_model::combined::CombinedSource;
 use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
-    DeleteClusterSet, FocusFilter, Forward, Guards, OpenClusterSet, OpenClusterSetDashboard,
-    OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet, SelectFirst, SelectLast,
-    SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu, ToggleClusterPicking,
-    TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
+    DeleteClusterSet, EditClusterSet, FocusFilter, Forward, Guards, OpenClusterSet,
+    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet,
+    SelectFirst, SelectLast, SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu,
+    ToggleClusterPicking, TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
@@ -56,10 +57,13 @@ use super::super::set_members::{
 use super::super::set_watch;
 use super::super::validated_field::ValidatedField;
 #[cfg(any(test, feature = "automation"))]
-use super::super::view_state::{ClusterSetsState, OpenSetState, SetGroupState, SetMemberState};
+use super::super::view_state::{
+    ClusterSetsState, Focus, OpenSetState, SetGroupState, SetMemberState,
+};
 #[cfg(any(test, feature = "automation"))]
 use super::WRITES_PAUSED;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed, LEAVE_SET_QUESTION};
+use super::keys::Pane;
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -75,6 +79,8 @@ pub(super) struct ClusterSets {
     picking: bool,
     /// The chosen clusters, each on the server it showed when it was chosen.
     picked: Vec<ClusterPin>,
+    /// The saved set whose members are being chosen, while picking.
+    editing: Option<edit::Editing>,
     saved: Vec<ClusterSet>,
     name_input: Entity<InputState>,
     /// The set bar's own name field, for saving the set that is open.
@@ -94,6 +100,8 @@ pub(super) struct ClusterSets {
     /// The core's answer to whom an opening would admit, before its forwards question.
     _preview: Task<()>,
     _io: Task<()>,
+    /// The member block that stands in for the list has focus, as of this draw.
+    members_focused: bool,
 }
 
 /// The members of an open set that left it: their rows are gone and stay gone.
@@ -151,6 +159,9 @@ pub(super) struct RunningSet {
     window: AnyWindowHandle,
     /// Saved members the core did not admit when the set opened, and why.
     left_out: Vec<LeftOutMember>,
+    /// The pins the set was asked to open with: what a later edit of the saved set is compared
+    /// against. Empty when unknown.
+    opened: Vec<ClusterPin>,
     kind: KindId,
     kind_label: String,
     pub(super) list: Entity<CombinedResourceList>,
@@ -159,6 +170,8 @@ pub(super) struct RunningSet {
     /// The set's External Secrets screen, shown in place of the list while open.
     external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
+    /// The namespaces of `snapshots`, read when the namespace filter asks.
+    namespace_names: std::cell::RefCell<find::NamespaceNames>,
     reports: Vec<MemberReport>,
     /// What "Watch Set" last did for this view, shown in the set bar until it goes stale.
     watch_note: Option<set_watch::WatchNote>,
@@ -213,8 +226,10 @@ impl ClusterSets {
             })
             .collect();
         Self {
+            members_focused: false,
             picking: false,
             picked: Vec::new(),
+            editing: None,
             saved: Vec::new(),
             name_input,
             bar_name_input,
@@ -230,6 +245,10 @@ impl ClusterSets {
             _preview: Task::ready(()),
             _io: Task::ready(()),
         }
+    }
+
+    pub(super) fn saved(&self) -> &[ClusterSet] {
+        &self.saved
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -307,6 +326,13 @@ impl ClusterSets {
         self.picking
     }
 
+    /// Ends the choice of clusters, and any edit of a set's members made by it.
+    fn stop_picking(&mut self) {
+        self.picking = false;
+        self.picked.clear();
+        self.editing = None;
+    }
+
     /// Whether the open set is one that was never saved.
     pub(super) fn is_unsaved(&self) -> bool {
         self.running
@@ -317,6 +343,8 @@ impl ClusterSets {
     /// Whether a set can be saved now: the clusters being chosen, or else the open unsaved set.
     fn can_save(&self) -> bool {
         match self.picking {
+            // The choice then changes a saved set ("Update Set").
+            true if self.editing.is_some() => false,
             true => {
                 (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&self.picked.len())
             }
@@ -332,6 +360,7 @@ impl ClusterSets {
 /// An admission on its way to the core.
 struct PendingOpen {
     token: u64,
+    pins: Vec<ClusterPin>,
     /// The saved set it opens, if any.
     set_id: Option<String>,
 }
@@ -456,7 +485,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(RunningSet::covers_list)
         }
-        guards
+        Self::set_edit_guards(guards)
             .when::<OpenClusterSetDashboard>(|ws, _| ws.sets.is_open())
             .when::<ShowClusterSetList>(list_covered)
             .when::<OpenSetMember>(dashboard_open)
@@ -493,7 +522,9 @@ impl Workspace {
             .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
             .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
             .when::<OpenPickedClusters>(|ws, _| {
-                (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&ws.sets.picked.len())
+                ws.sets.editing.is_none()
+                    && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
+                        .contains(&ws.sets.picked.len())
             })
             .add::<TogglePickedCluster>(|_, _| true, |ws, a, cx| ws.check_pick(a, cx))
             .add::<SaveClusterSet>(
@@ -527,15 +558,17 @@ impl Workspace {
     }
 
     pub(super) fn bind_set_actions<B: Bind<Self>>(bind: B) -> B {
-        Self::bind_set_watch_actions(Self::bind_set_dashboard_actions(
-            bind.bind::<ToggleClusterPicking>(Self::toggle_picking)
-                .bind::<TogglePickedCluster>(Self::toggle_picked)
-                .bind::<OpenPickedClusters>(Self::open_picked)
-                .bind::<SaveClusterSet>(Self::save_set)
-                .bind::<OpenClusterSet>(Self::open_saved)
-                .bind::<RenameClusterSet>(Self::ask_rename_set)
-                .bind::<DeleteClusterSet>(Self::ask_delete_set)
-                .bind::<CloseClusterSet>(Self::close_set),
+        Self::bind_set_edit_actions(Self::bind_set_watch_actions(
+            Self::bind_set_dashboard_actions(
+                bind.bind::<ToggleClusterPicking>(Self::toggle_picking)
+                    .bind::<TogglePickedCluster>(Self::toggle_picked)
+                    .bind::<OpenPickedClusters>(Self::open_picked)
+                    .bind::<SaveClusterSet>(Self::save_set)
+                    .bind::<OpenClusterSet>(Self::open_saved)
+                    .bind::<RenameClusterSet>(Self::ask_rename_set)
+                    .bind::<DeleteClusterSet>(Self::ask_delete_set)
+                    .bind::<CloseClusterSet>(Self::close_set),
+            ),
         ))
     }
 
@@ -572,12 +605,16 @@ impl Workspace {
 
     fn check_pick(&self, action: &TogglePickedCluster, cx: &App) -> Result<(), ActionError> {
         let reject = |why: &str| Err(ActionError::rejected::<TogglePickedCluster>(why));
-        let Some(summary) = self.cluster_summary(&action.cluster, cx) else {
-            return reject("no kubeconfig context by that name");
-        };
+        if self.sets.editing.as_ref().is_some_and(|e| e.saving) {
+            return reject("the set is being saved");
+        }
+        // Taking a cluster out is always allowed, also one that left kubeconfig.
         if self.sets.is_picked(&action.cluster) {
             return Ok(());
         }
+        let Some(summary) = self.cluster_summary(&action.cluster, cx) else {
+            return reject("no kubeconfig context by that name");
+        };
         if summary.info.server.is_none() {
             return reject("the context has no API server");
         }
@@ -588,8 +625,13 @@ impl Workspace {
     }
 
     fn toggle_picking(&mut self, _: &ToggleClusterPicking, _: &mut Window, cx: &mut Context<Self>) {
-        self.sets.picking = !self.sets.picking;
-        self.sets.picked.clear();
+        // The set being saved stays as chosen until its write is answered.
+        if self.sets.editing.as_ref().is_some_and(|e| e.saving) {
+            return;
+        }
+        let start = !self.sets.picking;
+        self.sets.stop_picking();
+        self.sets.picking = start;
         self.sets.error = None;
         cx.notify();
     }
@@ -671,6 +713,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.write_sets_or(write, done, |_, _| {}, window, cx);
+    }
+
+    /// [`Self::write_sets`], running `failed` when the write is refused. The saved sets are then
+    /// read again, so what shows is what is on disk.
+    fn write_sets_or(
+        &mut self,
+        write: impl FnOnce(&std::path::Path) -> Result<Settings, SettingsError> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        failed: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dir) = cx.try_global::<SettingsDir>().map(|d| d.0.clone()) else {
             self.sets.error = Some("Can't save: no settings folder".to_owned());
             cx.notify();
@@ -679,15 +734,28 @@ impl Workspace {
         let earlier = std::mem::replace(&mut self.sets._io, Task::ready(()));
         self.sets._io = cx.spawn_in(window, async move |this, cx| {
             earlier.await;
-            let result = cx.background_spawn(async move { write(&dir) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    match write(&dir) {
+                        Ok(settings) => Ok(settings.cluster_sets),
+                        Err(e) => Err((e, load_cluster_sets(&dir).ok())),
+                    }
+                })
+                .await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 match result {
-                    Ok(settings) => {
-                        ws.sets.saved = settings.cluster_sets;
+                    Ok(saved) => {
+                        ws.sets.saved = saved;
                         ws.sets.error = None;
                         done(ws, window, cx);
                     }
-                    Err(e) => ws.sets.error = Some(e.safe_reason()),
+                    Err((e, on_disk)) => {
+                        ws.sets.error = Some(e.safe_reason());
+                        if let Some(saved) = on_disk {
+                            ws.sets.saved = saved;
+                        }
+                        failed(ws, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -915,6 +983,10 @@ impl Workspace {
             self.sets.opening = None;
         }
         // Deleting it was the answer about leaving it: it is not asked about as unsaved.
+        // Nothing is left to edit.
+        if self.sets.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.sets.stop_picking();
+        }
         let mut confirmed = confirmed.clone();
         if let Some(run) = self.sets.running.as_mut().filter(|r| is_it(&r.set_id)) {
             run.set_id = None;
@@ -976,8 +1048,7 @@ impl Workspace {
                     let same = ws.sets.picked.len() == saved_pins.len()
                         && saved_pins.iter().all(|p| ws.sets.is_picked(&p.context));
                     if same {
-                        ws.sets.picking = false;
-                        ws.sets.picked.clear();
+                        ws.sets.stop_picking();
                     }
                 } else {
                     ws.adopt_saved(&saved_as, saved_view, cx);
@@ -1049,8 +1120,9 @@ impl Workspace {
             move |window, cx| {
                 let _ = again.update(cx, |ws, cx| {
                     // The bar's field is shown only when not choosing: stop choosing first.
-                    ws.sets.picking = false;
-                    ws.sets.picked.clear();
+                    ws.sets.stop_picking();
+                    // Home would cover the name field.
+                    ws.leave_home();
                     let input = ws.sets.bar_name_input.clone();
                     cx.notify();
                     cx.defer_in(window, move |_, window, cx| {
@@ -1176,6 +1248,7 @@ impl Workspace {
         self.sets.next_opening += 1;
         self.sets.opening = Some(PendingOpen {
             token,
+            pins: pins.clone(),
             set_id: saved.as_ref().map(|s| s.id.clone()),
         });
         let open = self.model.read(cx).core().open_running_set(pins);
@@ -1235,13 +1308,16 @@ impl Workspace {
             }
             return;
         }
-        self.sets.opening = None;
+        let pending = self.sets.opening.take();
         let refusal = match &opened {
             Ok(set) if set.members.is_empty() => Some(self.too_few_text(&set.left_out, cx)),
             Ok(_) => None,
             Err(why) => Some(why.clone()),
         };
         if let Some(why) = refusal {
+            // The sidebar's panel shows it; the notice shows with the sidebar collapsed too, and
+            // where the open was asked for (Home, the set bar).
+            self.refuse(why.clone(), cx);
             self.sets.error = Some(why);
             self.restore_core_set(cx);
             cx.notify();
@@ -1250,13 +1326,16 @@ impl Workspace {
         let Ok(OpenedSet { members, left_out }) = opened else {
             return;
         };
+        let pins = pending.map(|p| p.pins).unwrap_or_default();
         let (label, set_id) = match saved {
             Some(saved) => (saved.name, Some(saved.id)),
             None => (format!("{} clusters", members.len()), None),
         };
         if set_id.is_none() {
-            self.sets.picking = false;
-            self.sets.picked.clear();
+            // A set's members being edited stay chosen.
+            if self.sets.editing.is_none() {
+                self.sets.stop_picking();
+            }
         }
         // The core already runs the new set: closing what was open must not clear it.
         self.sets.running = None;
@@ -1273,6 +1352,7 @@ impl Workspace {
             run.set_id = set_id;
             run.token = token;
             run.left_out = left_out;
+            run.opened = pins;
         }
         self.refresh_set_kinds(cx);
     }
@@ -1379,12 +1459,14 @@ impl Workspace {
             held,
             window: window_handle,
             left_out: Vec::new(),
+            opened: Vec::new(),
             kind: kind.clone(),
             kind_label: shown_kind,
             list,
             dashboard: None,
             external_secrets: None,
             snapshots,
+            namespace_names: Default::default(),
             reports: Vec::new(),
             watch_note: None,
             watch_ask: 0,
@@ -2047,6 +2129,32 @@ impl Workspace {
         self.detail.is_some() && self.narrow && !self.list_in_front
     }
 
+    /// The pane the running set's view shows in its body, in Tab order: its dashboard, its
+    /// External Secrets screen, its list, or the member block that stands in for them.
+    pub(super) fn set_body_pane(&self, cx: &App) -> Option<(Pane, FocusHandle)> {
+        let run = self.sets.running.as_ref()?;
+        Some(if self.set_empty_state(run, cx).is_some() {
+            (Pane::List, self.set_members_focus.clone())
+        } else if let Some(dashboard) = &run.dashboard {
+            (Pane::Overview, dashboard.read(cx).focus_handle(cx))
+        } else if let Some(screen) = &run.external_secrets {
+            (Pane::List, screen.read(cx).focus_handle(cx))
+        } else {
+            (Pane::List, run.list.read(cx).focus_handle().clone())
+        })
+    }
+
+    /// [`Focus::List`] while the running set's combined list itself has focus.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn set_list_focus(&self, window: &Window, cx: &App) -> Option<Focus> {
+        let run = self.sets.running.as_ref()?;
+        run.list
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+            .then_some(Focus::List)
+    }
+
     /// The running set's main area: the combined list beside the selected row's detail (unless a
     /// right-click's open menu hides the detail it opened), or the detail alone in a narrow
     /// window.
@@ -2223,8 +2331,9 @@ impl Workspace {
         sign_in: &MemberSignIn,
         theme: &Theme,
     ) -> AnyElement {
-        v_flex()
+        let block = link_focus_then(v_flex(), &self.set_members_focus, Rc::new(|_, _| {}))
             .id("set-members-empty")
+            .track_focus(&self.set_members_focus)
             .flex_1()
             .min_h_0()
             .items_center()
@@ -2264,8 +2373,27 @@ impl Workspace {
                         .test_support()
                 },
             ))
-            .test_support()
+            .test_support();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(block)
+            // The pane's focus ring, for Tab.
+            .when(self.sets.members_focused, |el| {
+                el.child(
+                    super::theme::pane_focus_ring(theme)
+                        .id("set-members-focus-ring")
+                        .test_support(),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Notes whether the member block has focus, for its ring: the set view is drawn without the
+    /// window.
+    pub(super) fn follow_set_focus(&mut self, window: &Window) {
+        self.sets.members_focused = self.set_members_focus.is_focused(window);
     }
 
     /// The sidebar's choice, the saved sets and the running set, as data.
@@ -2304,6 +2432,10 @@ impl Workspace {
                     })
                     .collect(),
                 left_out: run.left_out.iter().map(|m| m.context.clone()).collect(),
+                namespaces: list.namespaces().to_vec(),
+                namespace_button: self
+                    .set_namespace_filter_shown(cx)
+                    .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
                 dashboard: self
@@ -2318,6 +2450,10 @@ impl Workspace {
             picking: sets.picking,
             picked: sets.picked.iter().map(|p| p.context.clone()).collect(),
             saved: sets.saved.iter().map(|s| s.name.clone()).collect(),
+            editing: sets.editing.as_ref().and_then(|editing| {
+                let set = sets.saved.iter().find(|s| s.id == editing.id)?;
+                Some(set.name.clone())
+            }),
             error: sets.error.clone(),
             open,
         }
@@ -2370,6 +2506,7 @@ impl Workspace {
                     .test_support()
             }))
             .child(div().flex_1())
+            .children(self.render_set_edit(run, theme))
             .when(set_watch::offered(&self.set_watch_plan(run, cx)), |el| {
                 el.child(
                     Button::new("watch-cluster-set")
@@ -2508,7 +2645,10 @@ impl Workspace {
                             .on_click(registry::on_click(OpenClusterSet { name: name.clone() })),
                     )
                     .context_menu(move |menu, _, _| {
-                        menu.item(PopupMenuItem::new("Rename\u{2026}").on_click(
+                        menu.item(PopupMenuItem::new("Edit Members").on_click(registry::on_click(
+                            EditClusterSet { name: name.clone() },
+                        )))
+                        .item(PopupMenuItem::new("Rename\u{2026}").on_click(
                             registry::on_click(RenameClusterSet { name: name.clone() }),
                         ))
                         .item(PopupMenuItem::new("Delete\u{2026}").on_click(
@@ -2527,7 +2667,8 @@ impl Workspace {
                         .test_support(),
                 )
             })
-            .child(
+            .children(self.render_set_editor(theme, cx))
+            .when(sets.editing.is_none(), |el| el.child(
                 Button::new("toggle-cluster-picking")
                     .xsmall()
                     .ghost()
@@ -2538,8 +2679,8 @@ impl Workspace {
                         "Choose Clusters"
                     })
                     .on_click(registry::on_click(ToggleClusterPicking)),
-            )
-            .when(sets.picking, |el| {
+            ))
+            .when(sets.picking && sets.editing.is_none(), |el| {
                 el.child(
                     div()
                         .id("picked-count")
@@ -2584,8 +2725,12 @@ impl Workspace {
 
 #[path = "workspace_set_dashboard.rs"]
 mod dashboard;
+#[path = "workspace_set_edit.rs"]
+mod edit;
 #[path = "workspace_set_external_secrets.rs"]
 mod external_secrets;
+#[path = "workspace_set_find.rs"]
+mod find;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
 #[path = "workspace_set_watch.rs"]

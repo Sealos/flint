@@ -640,8 +640,8 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
     }
 }
 
-// covers UP-160: a CronJob offers Suspend, or Resume Schedule once suspended, only once it has
-// loaded, and neither over a suspend field Flint can't read.
+// covers UP-160, UP-161: a CronJob offers Suspend, or Resume Schedule once suspended, and
+// Trigger Now either way, only once it has loaded, and none over a suspend field Flint can't read.
 #[gpui_kit::test]
 async fn a_cron_jobs_suspension_follows_its_loaded_spec(cx: &mut TestAppContext) {
     use flint_core::SectionKind;
@@ -681,13 +681,17 @@ async fn a_cron_jobs_suspension_follows_its_loaded_spec(cx: &mut TestAppContext)
     t.open_kind(cx, "cronjobs.batch", cron_jobs).await;
     right_click(cx, &t, "nightly").await;
     t.press(cx, "escape");
-    const ACTIONS: [&str; 2] = ["workspace::SuspendCronJob", "workspace::ResumeCronJob"];
+    const ACTIONS: [&str; 3] = [
+        "workspace::SuspendCronJob",
+        "workspace::ResumeCronJob",
+        "workspace::TriggerCronJob",
+    ];
     let offered = |cx: &mut TestAppContext| {
         let available = t.available(cx);
         ACTIONS.map(|action| available.contains(&action))
     };
     show_loading(cx, &t);
-    assert_eq!(offered(cx), [false; 2], "nothing before the CronJob loads");
+    assert_eq!(offered(cx), [false; 3], "nothing before the CronJob loads");
     let cron_job = |spec: Value| {
         fetched(json!({
             "apiVersion": "batch/v1",
@@ -697,10 +701,10 @@ async fn a_cron_jobs_suspension_follows_its_loaded_spec(cx: &mut TestAppContext)
         }))
     };
     for (spec, expected) in [
-        (json!({"schedule": "0 3 * * *"}), [true, false]),
-        (json!({"suspend": false}), [true, false]),
-        (json!({"suspend": true}), [false, true]),
-        (json!({"suspend": "yes"}), [false, false]),
+        (json!({"schedule": "0 3 * * *"}), [true, false, true]),
+        (json!({"suspend": false}), [true, false, true]),
+        (json!({"suspend": true}), [false, true, true]),
+        (json!({"suspend": "yes"}), [false, false, false]),
     ] {
         show_fetched(cx, &t, cron_job(spec.clone()));
         assert_eq!(offered(cx), expected, "{spec}");

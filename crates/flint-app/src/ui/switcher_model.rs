@@ -43,6 +43,17 @@ pub struct Kind {
     pub in_memory: Option<usize>,
 }
 
+/// A cluster set member whose objects the switcher lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// Its context name.
+    pub cluster: String,
+    /// What it is called on screen.
+    pub shown: String,
+    /// The API server it was admitted on.
+    pub server: String,
+}
+
 /// An object of a kind, as the list finds it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Object {
@@ -57,6 +68,9 @@ pub struct Item {
     pub kind: u32,
     /// `None` for the kind itself.
     pub object: Option<Object>,
+    /// The set member holding the object, an index into [`Index::members`]; `None` for a kind,
+    /// and for every item of one cluster's index.
+    pub member: Option<u32>,
     /// What is matched and shown: the kind's label, or `namespace/name` (`name` when
     /// cluster-scoped).
     pub text: Box<str>,
@@ -276,6 +290,8 @@ fn is_separator(c: char) -> bool {
 pub struct Index {
     pub kinds: Vec<Kind>,
     pub items: Vec<Item>,
+    /// The members of a cluster set's index; empty for one cluster's.
+    pub members: Vec<Member>,
     /// How many of the items are objects.
     pub objects: usize,
 }
@@ -288,6 +304,30 @@ impl Index {
         entries: impl IntoIterator<Item = &'a NavEntry>,
         snapshots: &[Arc<KindSnapshot>],
     ) -> Self {
+        let (mut index, by_id) = Self::of_kinds(entries);
+        index.add_objects(&by_id, snapshots, None);
+        index
+    }
+
+    /// As [`Index::new`], over a cluster set: `entries` is the union of the members' kinds, and
+    /// each object keeps the member it was read from.
+    pub fn across<'a>(
+        entries: impl IntoIterator<Item = &'a NavEntry>,
+        members: Vec<(Member, Vec<Arc<KindSnapshot>>)>,
+    ) -> Self {
+        let (mut index, by_id) = Self::of_kinds(entries);
+        for (member, snapshots) in members {
+            let at = index.members.len() as u32;
+            index.members.push(member);
+            index.add_objects(&by_id, &snapshots, Some(at));
+        }
+        index
+    }
+
+    /// The listable kinds among `entries`, and where each is in [`Index::kinds`].
+    fn of_kinds<'a>(
+        entries: impl IntoIterator<Item = &'a NavEntry>,
+    ) -> (Self, HashMap<KindId, u32>) {
         let mut index = Index::default();
         let mut by_id: HashMap<KindId, u32> = HashMap::new();
         for entry in entries.into_iter().filter(|e| e.listable) {
@@ -299,6 +339,7 @@ impl Index {
             index.items.push(Item {
                 kind,
                 object: None,
+                member: None,
                 text: entry.label.as_str().into(),
                 alt: format!(
                     "{} {}",
@@ -318,11 +359,21 @@ impl Index {
                 in_memory: None,
             });
         }
+        (index, by_id)
+    }
+
+    /// Adds the rows of `snapshots` of the indexed kinds, as `member`'s.
+    fn add_objects(
+        &mut self,
+        by_id: &HashMap<KindId, u32>,
+        snapshots: &[Arc<KindSnapshot>],
+        member: Option<u32>,
+    ) {
         for snapshot in snapshots {
             let Some(&kind) = by_id.get(&snapshot.kind) else {
                 continue;
             };
-            let label = &index.kinds[kind as usize].label;
+            let label = &self.kinds[kind as usize].label;
             let event = is_event_kind(&snapshot.kind);
             for row in &snapshot.rows {
                 let text: Box<str> = match &row.namespace {
@@ -330,8 +381,9 @@ impl Index {
                     None => row.name.clone(),
                 };
                 // `Matcher::matches_rest` relies on this shape: the label, a space, the text.
-                index.items.push(Item {
+                self.items.push(Item {
                     kind,
+                    member,
                     object: Some(Object {
                         namespace: row.namespace.clone(),
                         name: row.name.clone(),
@@ -344,12 +396,16 @@ impl Index {
                     group_rank: 0,
                     text,
                 });
-                index.objects += 1;
+                self.objects += 1;
             }
-            let kind = &mut index.kinds[kind as usize];
+            let kind = &mut self.kinds[kind as usize];
             kind.in_memory = Some(kind.in_memory.unwrap_or(0) + snapshot.rows.len());
         }
-        index
+    }
+
+    /// The set member holding `item`, in a cluster set's index.
+    pub fn member_of(&self, item: &Item) -> Option<&Member> {
+        item.member.map(|at| &self.members[at as usize])
     }
 
     /// The kind of `item`.
@@ -669,6 +725,33 @@ mod tests {
                 snapshot(KindId::new("", "events"), &[(Some("demo"), "web.1")]),
             ],
         )
+    }
+
+    // covers UP-84: a set's index lists the union of kinds once, each object with the member
+    // holding it, and a kind counts every member's objects.
+    #[test]
+    fn a_sets_index_keeps_each_objects_member() {
+        let member = |name: &str| super::Member {
+            cluster: name.into(),
+            shown: name.into(),
+            server: format!("https://{name}.invalid"),
+        };
+        let pods = |name: &str| vec![snapshot(KindId::pods(), &[(Some("demo"), name)])];
+        let index = Index::across(
+            &[entry("", "pods", "Pod", "Pods")],
+            vec![
+                (member("alpha"), pods("web")),
+                (member("beta"), pods("web")),
+            ],
+        );
+        assert_eq!(index.objects, 2);
+        assert_eq!(index.kinds[0].in_memory, Some(2));
+        assert_eq!(index.member_of(&index.items[0]), None);
+        let held: Vec<&str> = index.items[1..]
+            .iter()
+            .map(|item| index.member_of(item).unwrap().cluster.as_str())
+            .collect();
+        assert_eq!(held, ["alpha", "beta"]);
     }
 
     // covers UP-31: kinds first, then every object, as namespace/name (cluster-scoped: name).

@@ -1,6 +1,7 @@
 //! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135, UP-140, UP-160): delete,
 //! scale, rollout restart, cordon, uncordon, drain, an autoscaler's pause, hold and resume, a
-//! Karpenter node's protection from disruption, and a CronJob's suspension.
+//! Karpenter node's protection from disruption, a CronJob's suspension, and a CronJob's Trigger
+//! Now (UP-161), which creates a Job from its template.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
 //! has the core review it ([`CoreHandle::review_write`](flint_core::CoreHandle::review_write)),
@@ -43,7 +44,8 @@ use super::notice::{notice, notice_with};
 use super::registry::{
     self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
     PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
-    ShowDrainReport, SuspendCronJob, ToggleDrainOption, UncordonNode, UnprotectNode,
+    ShowDrainReport, SuspendCronJob, ToggleDrainOption, TriggerCronJob, UncordonNode,
+    UnprotectNode,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -90,6 +92,8 @@ pub(in crate::ui) enum ResourceAction {
     /// A CronJob's ([`cronjob_suspend`]).
     SuspendCronJob,
     ResumeCronJob,
+    /// A CronJob's ([`flint_core::cronjob_trigger`]): creates a Job from its template now.
+    TriggerCronJob,
 }
 
 impl ResourceAction {
@@ -118,6 +122,7 @@ impl ResourceAction {
             ResourceAction::Unprotect => "Allow Disruption…",
             ResourceAction::SuspendCronJob => "Suspend…",
             ResourceAction::ResumeCronJob => "Resume Schedule…",
+            ResourceAction::TriggerCronJob => "Trigger Now…",
         }
     }
 
@@ -137,6 +142,7 @@ impl ResourceAction {
             ResourceAction::Unprotect => Box::new(UnprotectNode),
             ResourceAction::SuspendCronJob => Box::new(SuspendCronJob),
             ResourceAction::ResumeCronJob => Box::new(ResumeCronJob),
+            ResourceAction::TriggerCronJob => Box::new(TriggerCronJob),
         }
     }
 
@@ -157,6 +163,7 @@ impl ResourceAction {
             (any.is::<UnprotectNode>(), ResourceAction::Unprotect),
             (any.is::<SuspendCronJob>(), ResourceAction::SuspendCronJob),
             (any.is::<ResumeCronJob>(), ResourceAction::ResumeCronJob),
+            (any.is::<TriggerCronJob>(), ResourceAction::TriggerCronJob),
         ]
         .into_iter()
         .find_map(|(is, resource)| is.then_some(resource))
@@ -178,6 +185,7 @@ impl ResourceAction {
             ResourceAction::Unprotect => "unprotected",
             ResourceAction::SuspendCronJob => "suspended",
             ResourceAction::ResumeCronJob => "resumed",
+            ResourceAction::TriggerCronJob => "triggered",
         }
     }
 
@@ -197,6 +205,7 @@ impl ResourceAction {
             ResourceAction::Unprotect => "Can't unprotect the node",
             ResourceAction::SuspendCronJob => "Can't suspend it",
             ResourceAction::ResumeCronJob => "Can't resume it",
+            ResourceAction::TriggerCronJob => "Can't trigger it",
         }
     }
 }
@@ -336,7 +345,8 @@ pub(in crate::ui) fn kind_has_actions(kind: &KindId, scalable: bool, deletable: 
 /// Uncordon when `cordoned`, else Cordon (also while that is not known yet, disabled); and on a
 /// cluster serving Karpenter, a node it manages offers Allow Disruption when `protected`, else
 /// Protect from Disruption (`None`: neither, as for a node not loaded yet). A CronJob offers
-/// Resume Schedule when `suspended`, else Suspend (`None`: neither, as for one not loaded yet).
+/// Trigger Now, then Resume Schedule when `suspended`, else Suspend (`None`: none of them, as for
+/// one not loaded yet).
 pub(in crate::ui) fn offered_for(
     kind: &KindId,
     scalable: bool,
@@ -370,6 +380,10 @@ pub(in crate::ui) fn offered_for(
         }));
     }
     if cronjob_suspend::is_cron_jobs(kind) {
+        // A suspended CronJob can be triggered too: the Job runs, the schedule stays suspended.
+        if suspended.is_some() {
+            actions.push(ResourceAction::TriggerCronJob);
+        }
         actions.extend(suspended.map(|suspended| {
             if suspended {
                 ResourceAction::ResumeCronJob
@@ -554,6 +568,11 @@ fn not_offered(action: ResourceAction, detail: &DetailView) -> String {
         (ResourceAction::SuspendCronJob | ResourceAction::ResumeCronJob, _) => {
             suspend_not_offered(action, detail)
         }
+        (ResourceAction::TriggerCronJob, _) => match detail.cron_job_suspended() {
+            Err(why) => why,
+            Ok(None) => format!("{name} has a suspend field Flint can't read"),
+            Ok(Some(_)) => format!("{} does not apply to this kind", action.label()),
+        },
         _ => format!("{} does not apply to this kind", action.label()),
     }
 }
@@ -631,6 +650,7 @@ pub(in crate::ui) fn request(
         ResourceAction::Unprotect => WriteProposal::Disruption(ProtectChange::Unprotect),
         ResourceAction::SuspendCronJob => WriteProposal::Suspend(SuspendChange::Suspend),
         ResourceAction::ResumeCronJob => WriteProposal::Suspend(SuspendChange::Resume),
+        ResourceAction::TriggerCronJob => WriteProposal::TriggerNow,
         ResourceAction::Delete => WriteProposal::Delete,
         ResourceAction::RolloutRestart => WriteProposal::RolloutRestart,
         ResourceAction::Cordon => WriteProposal::Cordon,
@@ -963,6 +983,12 @@ fn written(
             let note = changed_note(&request.target.name);
             start_review(ws, request, Some(note), window, cx);
         }
+        // A trigger's Job name taken by then: nothing was created, and the new review names
+        // another Job.
+        Err(WriteError::NameTaken(job)) => {
+            let note = name_taken_note(&job);
+            start_review(ws, request, Some(note), window, cx);
+        }
         Err(error) => ws.refuse(
             refused(Opening::Write(request.action), &error_text(&error)),
             cx,
@@ -1167,6 +1193,14 @@ pub(in crate::ui) fn drain_strips(
 /// What a review opened again says first.
 fn changed_note(name: &str) -> String {
     format!("{name} changed since the last review. Nothing was applied: check it again.")
+}
+
+/// What a trigger's review opened again after its Job's name was taken says first.
+fn name_taken_note(job: &str) -> String {
+    format!(
+        "A Job named {} exists already, so nothing was created. This review names a new one.",
+        single_line(job)
+    )
 }
 
 /// What a review of another object of the same name says first.
@@ -1803,18 +1837,32 @@ mod tests {
         );
     }
 
-    // covers UP-160: a CronJob offers Suspend, or Resume Schedule once suspended, before Delete,
-    // and neither until it has loaded; it has row actions even where it cannot be deleted.
+    // covers UP-161: a trigger whose Job name was taken by then opens a new review that says so,
+    // not that the CronJob changed.
+    #[test]
+    fn a_taken_job_name_is_its_own_note() {
+        let note = super::name_taken_note("nightly-manual-x7k2b");
+        assert_eq!(
+            note,
+            "A Job named nightly-manual-x7k2b exists already, so nothing was created. This review \
+             names a new one."
+        );
+        assert!(!note.contains("changed since"), "{note}");
+    }
+
+    // covers UP-160, UP-161: a CronJob offers Trigger Now, then Suspend, or Resume Schedule once
+    // suspended, before Delete, and none of them until it has loaded; it has row actions even
+    // where it cannot be deleted.
     #[test]
     fn a_cron_job_offers_suspend_or_resume() {
         let cron_jobs = KindId::new("batch", "cronjobs");
         assert_eq!(
             offered_for(&cron_jobs, false, true, None, None, Some(false)),
-            [A::SuspendCronJob, A::Delete]
+            [A::TriggerCronJob, A::SuspendCronJob, A::Delete]
         );
         assert_eq!(
             offered_for(&cron_jobs, false, false, None, None, Some(true)),
-            [A::ResumeCronJob]
+            [A::TriggerCronJob, A::ResumeCronJob]
         );
         assert_eq!(
             offered_for(&cron_jobs, false, true, None, None, None),
@@ -1827,10 +1875,10 @@ mod tests {
             [A::Delete]
         );
         assert_eq!(
-            [A::SuspendCronJob, A::ResumeCronJob].map(A::label),
-            ["Suspend…", "Resume Schedule…"]
+            [A::SuspendCronJob, A::ResumeCronJob, A::TriggerCronJob].map(A::label),
+            ["Suspend…", "Resume Schedule…", "Trigger Now…"]
         );
-        for action in [A::SuspendCronJob, A::ResumeCronJob] {
+        for action in [A::SuspendCronJob, A::ResumeCronJob, A::TriggerCronJob] {
             assert_eq!(A::of(&*action.boxed()), Some(action));
         }
     }

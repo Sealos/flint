@@ -9,13 +9,14 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
-use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -26,7 +27,8 @@ use super::dashboard::cluster_card::{
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
-use super::focus::link_focus_then;
+use super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::home_sets::{self, HomeSet};
 use super::keep_watching;
 use super::registry::{self, CancelSignIn, SelectCluster, ToggleHomeOrder, ToggleKeepWatching};
 
@@ -322,38 +324,14 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
         .collect()
 }
 
-/// How bad a card's cluster looks, for ordering worst first: the worst problem's severity (a
-/// critical one, a warning), then clusters whose problems can't be told (not read in full, or
-/// not read at all), then clusters read in full with none.
-fn worry(card: Option<&HomeCard>) -> u8 {
-    let Some(card) = card else { return 1 };
-    let worst = card
-        .card
-        .problems
-        .as_deref()
-        .into_iter()
-        .flatten()
-        .map(|problem| problem.severity())
-        .max();
-    match worst {
-        Some(ProblemSeverity::Critical) => 3,
-        Some(ProblemSeverity::Warning) => 2,
-        None if card.card.state == CardState::Live => 0,
-        None => 1,
-    }
-}
-
-/// Sorts the cards worst first: by their worst problem's severity, then how many problems they
-/// have. Clusters that rank alike keep their order.
+/// Sorts the cards worst first: by [`ClusterCard::worry`], then how many problems they have. A
+/// card not read yet ranks as unknown. Clusters that rank alike keep their order.
 pub(super) fn order_worst_first(watched: &mut [WatchedCard<'_>]) {
     watched.sort_by_key(|watched| {
-        let count = watched
-            .card
-            .and_then(|card| card.card.problems.as_deref())
-            .map_or(0, <[_]>::len);
+        let card = watched.card.map(|home| &home.card);
         (
-            std::cmp::Reverse(worry(watched.card)),
-            std::cmp::Reverse(count),
+            std::cmp::Reverse(card.map_or(cluster_card::WORRY_UNKNOWN, ClusterCard::worry)),
+            std::cmp::Reverse(card.map_or(0, ClusterCard::problem_count)),
         )
     });
 }
@@ -471,6 +449,8 @@ pub(super) struct WatchedCard<'a> {
 pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
+    /// The saved cluster sets, worst first.
+    pub sets: Vec<HomeSet>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
     /// The workloads with a problem on several clusters, and the fleet actions on each.
@@ -494,6 +474,7 @@ fn open_button(id: String, cluster: &str, shown: &str) -> Button {
         .xsmall()
         .outline()
         .label("Open")
+        .accessibility_label(format!("Open {shown}"))
         .tooltip(format!(
             "Select {shown}, as a click on it in the sidebar does."
         ))
@@ -513,6 +494,7 @@ fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Bu
     .xsmall()
     .primary()
     .label("Sign in")
+    .accessibility_label(format!("Sign in to {shown}"))
     .tooltip(format!(
         "Run {shown}'s sign-in command once, now. Nothing is saved, and nothing runs it again."
     ))
@@ -524,22 +506,24 @@ fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Bu
 }
 
 /// A card's Sign in that can't be used now, saying why ([`card_sign_in`]).
-fn disabled_sign_in_button(cluster: &str, why: &'static str) -> Button {
+fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> Button {
     Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
         .xsmall()
         .outline()
         .label("Sign in")
+        .accessibility_label(format!("Sign in to {shown}, unavailable"))
         .disabled(true)
         .tooltip(why)
 }
 
 /// The Cancel of a card whose Sign in click waits for the sign-in slot: it withdraws the click,
 /// and nothing runs.
-fn cancel_sign_in_button(cluster: &str) -> Button {
+fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
     Button::new(SharedString::from(format!("home-cancel-sign-in-{cluster}")))
         .xsmall()
         .ghost()
         .label("Cancel")
+        .accessibility_label(format!("Cancel the sign-in to {shown}"))
         .tooltip("Withdraw this sign-in before it starts.")
         .on_click(registry::on_click(CancelSignIn {
             cluster: cluster.to_owned(),
@@ -551,8 +535,10 @@ fn render_watched(
     actions: &CardActions,
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
-    theme: &Theme,
-) -> impl IntoElement {
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
     let WatchedCard {
         cluster,
         shown,
@@ -573,7 +559,10 @@ fn render_watched(
         _ => theme.warning,
     };
     let body = match card {
-        Some(card) => render_card(&card.card, actions, focus, theme).into_any_element(),
+        Some(card) => render_card(&card.card, actions, focus, theme, &mut |key, part| {
+            reveals.block(key, part, cx).into_any_element()
+        })
+        .into_any_element(),
         // Not read yet: the name and state, in a card's place.
         None => v_flex()
             .w(px(CARD_WIDTH))
@@ -611,49 +600,59 @@ fn render_watched(
         .gap_1()
         .child(body)
         .child(
-            h_flex()
-                .px_1()
-                .gap_2()
-                .justify_between()
-                .text_xs()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .min_w_0()
-                        .child(super::theme::status_dot(
-                            status_color,
-                            *status == KeepWatching::Watching,
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("home-status-{cluster}")))
-                                .aria_label(status_text.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(status_text.clone())
-                                .when_some(*session_tip, |el, tip| {
-                                    el.tooltip(move |window, cx| {
-                                        Tooltip::new(tip).build(window, cx)
+            reveals.block(
+                format!("watched-{cluster}"),
+                h_flex()
+                    .px_1()
+                    .gap_2()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(super::theme::status_dot(
+                                status_color,
+                                *status == KeepWatching::Watching,
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("home-status-{cluster}")))
+                                    .aria_label(status_text.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(status_text.clone())
+                                    .when_some(*session_tip, |el, tip| {
+                                        el.tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
                                     })
-                                })
-                                .test_support(),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        // A click waiting for the sign-in slot can be withdrawn, and is never
-                        // clicked again meanwhile.
-                        .when(*cancel, |el| el.child(cancel_sign_in_button(cluster)))
-                        .when_some(
-                            sign_in.as_ref().filter(|_| waiting_for.is_none()),
-                            |el, sign_in| match sign_in {
-                                Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
-                                Err(why) => el.child(disabled_sign_in_button(cluster, why)),
-                            },
-                        )
-                        .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
-                ),
+                                    .test_support(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            // A click waiting for the sign-in slot can be withdrawn, and is never
+                            // clicked again meanwhile.
+                            .when(*cancel, |el| {
+                                el.child(cancel_sign_in_button(cluster, shown))
+                            })
+                            .when_some(
+                                sign_in.as_ref().filter(|_| waiting_for.is_none()),
+                                |el, sign_in| match sign_in {
+                                    Ok(target) => {
+                                        el.child(sign_in_button(target, shown, on_sign_in))
+                                    }
+                                    Err(why) => {
+                                        el.child(disabled_sign_in_button(cluster, shown, why))
+                                    }
+                                },
+                            )
+                            .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
+                    ),
+                cx,
+            ),
         )
         .when_some(facts, |el, facts| {
             el.child(
@@ -748,6 +747,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
                 .xsmall()
                 .ghost()
                 .label(row.keep.label)
+                .accessibility_label(format!("{}: {}", row.keep.label, row.label))
                 .disabled(!row.keep.enabled)
                 .tooltip(row.keep.tip.clone())
                 .on_click(registry::on_click(ToggleKeepWatching {
@@ -762,12 +762,14 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
 fn fleet_button(
     id: String,
     label: String,
+    on: &str,
     offer: &Result<super::registry::FleetFromHomeProblem, String>,
     focus: &FocusHandle,
 ) -> Button {
     let button = Button::new(SharedString::from(id))
         .xsmall()
         .outline()
+        .accessibility_label(format!("{label} {on}"))
         .label(label);
     match offer {
         Ok(action) => button
@@ -782,7 +784,13 @@ fn fleet_button(
 
 /// The workloads with a problem on several watched clusters, each with the fleet actions that
 /// act on it on those clusters (UP-103). A click opens the same review as a cluster set's.
-fn render_fleet(fleet: &[HomeFleet], focus: &FocusHandle, theme: &Theme) -> impl IntoElement {
+fn render_fleet(
+    fleet: &[HomeFleet],
+    focus: &FocusHandle,
+    reveals: &mut Reveals<'_>,
+    theme: &Theme,
+    cx: &App,
+) -> impl IntoElement {
     v_flex()
         .id("home-fleet")
         .gap_1()
@@ -801,17 +809,25 @@ fn render_fleet(fleet: &[HomeFleet], focus: &FocusHandle, theme: &Theme) -> impl
             );
             let count = entry.shown.len();
             let text = entry.text();
-            h_flex()
+            let row = h_flex()
                 .id(SharedString::from(format!("home-fleet-{key}")))
                 .aria_label(text.clone())
                 .w_full()
                 .gap_2()
                 .px_2()
                 .py_1()
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(text))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .truncate()
+                        .child(text.clone()),
+                )
                 .child(fleet_button(
                     format!("home-fleet-restart-{key}"),
                     format!("Restart on {count} Clusters…"),
+                    &text,
                     &entry.restart,
                     focus,
                 ))
@@ -819,11 +835,13 @@ fn render_fleet(fleet: &[HomeFleet], focus: &FocusHandle, theme: &Theme) -> impl
                     el.child(fleet_button(
                         format!("home-fleet-scale-{key}"),
                         format!("Scale on {count} Clusters…"),
+                        &text,
                         scale,
                         focus,
                     ))
                 })
-                .test_support()
+                .test_support();
+            reveals.block(format!("fleet-{key}"), row, cx)
         }))
         .test_support()
 }
@@ -832,6 +850,9 @@ fn render_fleet(fleet: &[HomeFleet], focus: &FocusHandle, theme: &Theme) -> impl
 pub(super) struct HomeScroll<'a> {
     pub scope: &'a FocusHandle,
     pub scroll: &'a ScrollHandle,
+    pub blocks: &'a RevealBlocks,
+    /// The screen itself has focus, as Tab leaves it: it shows the pane's ring.
+    pub focused: bool,
 }
 
 /// Draws the home screen. A click on a card performs what `actions` names, from `focus`.
@@ -840,25 +861,36 @@ pub(super) fn render(
     actions: &CardActions,
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
-    HomeScroll { scope, scroll }: HomeScroll<'_>,
+    HomeScroll {
+        scope,
+        scroll,
+        blocks,
+        focused,
+    }: HomeScroll<'_>,
     alerts: Option<AnyElement>,
-    theme: &Theme,
+    cx: &App,
 ) -> AnyElement {
+    let theme = cx.theme();
+    let mut reveals = Reveals::new(blocks, scroll);
     let mut content = v_flex()
         .gap_4()
         .child(
-            h_flex()
-                .gap_2()
-                .items_start()
-                .justify_between()
-                .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
-                    div().text_sm().text_color(theme.muted_foreground).child(
-                        "Clusters kept watching show their health here. Opening this \
+            reveals.block(
+                "header",
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .justify_between()
+                    .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
+                        div().text_sm().text_color(theme.muted_foreground).child(
+                            "Clusters kept watching show their health here. Opening this \
                      screen connects nothing.",
-                    ),
-                ))
-                // The alerts inbox, which reads only what is already held.
-                .children(alerts),
+                        ),
+                    ))
+                    // The alerts inbox, which reads only what is already held.
+                    .children(alerts),
+                cx,
+            ),
         )
         .when(!view.watched.is_empty(), |el| {
             let coverage = Coverage::of(&view.watched);
@@ -888,6 +920,14 @@ pub(super) fn render(
                     .test_support(),
             )
         });
+    if !view.sets.is_empty() {
+        content = content.child(
+            v_flex()
+                .gap_2()
+                .child(section_title("CLUSTER SETS", theme))
+                .child(reveals.block("home-sets", home_sets::render(&view.sets, theme), cx)),
+        );
+    }
     if view.watched.is_empty() {
         content = content.child(
             div()
@@ -905,27 +945,31 @@ pub(super) fn render(
             v_flex()
                 .gap_2()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(section_title("WATCHED", theme))
-                        .child(
-                            Button::new("home-order")
-                                .xsmall()
-                                .ghost()
-                                .label(if view.worst_first {
-                                    "Worst first"
-                                } else {
-                                    "Sidebar order"
-                                })
-                                .tooltip(if view.worst_first {
-                                    "Cards with the worst problems come first. Click for the \
+                    reveals.block(
+                        "order",
+                        h_flex()
+                            .gap_2()
+                            .child(section_title("WATCHED", theme))
+                            .child(
+                                Button::new("home-order")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if view.worst_first {
+                                        "Worst first"
+                                    } else {
+                                        "Sidebar order"
+                                    })
+                                    .tooltip(if view.worst_first {
+                                        "Cards with the worst problems come first. Click for the \
                                      sidebar's order."
-                                } else {
-                                    "Cards follow the sidebar's order. Click to put the worst \
+                                    } else {
+                                        "Cards follow the sidebar's order. Click to put the worst \
                                      problems first."
-                                })
-                                .on_click(registry::on_click(ToggleHomeOrder)),
-                        ),
+                                    })
+                                    .on_click(registry::on_click(ToggleHomeOrder)),
+                            ),
+                        cx,
+                    ),
                 )
                 .child(
                     h_flex()
@@ -934,7 +978,7 @@ pub(super) fn render(
                         .items_start()
                         .gap_3()
                         .children(view.watched.iter().map(|watched| {
-                            render_watched(watched, actions, on_sign_in, focus, theme)
+                            render_watched(watched, actions, on_sign_in, focus, &mut reveals, cx)
                         }))
                         .test_support(),
                 ),
@@ -943,7 +987,7 @@ pub(super) fn render(
     let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
     content = content.child(problems);
     if !view.fleet.is_empty() {
-        content = content.child(render_fleet(&view.fleet, focus, theme));
+        content = content.child(render_fleet(&view.fleet, focus, &mut reveals, theme, cx));
     }
     if !view.unwatched.is_empty() {
         content = content.child(
@@ -955,12 +999,15 @@ pub(super) fn render(
                     v_flex()
                         .id("home-unwatched")
                         .gap_px()
-                        .children(view.unwatched.iter().map(|row| render_row(row, theme)))
+                        .children(view.unwatched.iter().map(|row| {
+                            let key = format!("row-{}", row.cluster);
+                            reveals.block(key, render_row(row, theme), cx)
+                        }))
                         .test_support(),
                 ),
         );
     }
-    let screen = link_focus_then(v_flex().id("home"), scope, reveal)
+    let screen = link_focus_then(v_flex().id("home"), scope, reveals.after_move(reveal))
         .track_focus(scope)
         .flex_1()
         .min_h_0()
@@ -987,7 +1034,21 @@ pub(super) fn render(
         .min_w_0()
         .h_full()
         .child(div().flex_none().w_full().h(px(band)))
-        .child(screen)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .child(screen)
+                .when(focused, |el| {
+                    el.child(
+                        super::theme::pane_focus_ring(theme)
+                            .id("home-focus-ring")
+                            .test_support(),
+                    )
+                }),
+        )
         .into_any_element()
 }
 

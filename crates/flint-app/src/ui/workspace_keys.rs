@@ -6,17 +6,19 @@
 
 use std::sync::Arc;
 
+use flint_core::keep_watching::BackgroundSignIn;
 use flint_core::{KindId, NavEntry, WatchMode};
 use gpui_kit::*;
 
-use super::super::focus::release_unfocused_input;
+use super::super::focus::{cycle_focus_within, release_unfocused_input};
+use super::super::keep_watching;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
     ActionError, ActivateSelectedCluster, Bind, GoBack, GoForward, OpenObject, SelectCluster,
     SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
     ToggleSelectedClusterInChoice,
 };
-use super::super::switcher_model::{Index, Object};
+use super::super::switcher_model::{Index, Member, Object};
 use super::Workspace;
 
 /// How many places Go Back (and Go Forward) remembers.
@@ -194,10 +196,14 @@ impl History {
 
 /// A pane Tab moves focus to, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pane {
+pub(super) enum Pane {
     Sidebar,
     ClusterFilter,
     Navigation,
+    /// The home screen, which stands in place of the main area's other panes.
+    Home,
+    /// The overview's background sign-in switch, above the overview.
+    SignIn,
     Overview,
     List,
     Detail,
@@ -315,6 +321,24 @@ impl Workspace {
         }
     }
 
+    /// Whether the main area draws the active cluster's background sign-in switch, usable.
+    fn sign_in_switch_shown(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        self.dashboard.is_some()
+            && self
+                .cluster
+                .as_deref()
+                .and_then(|cluster| model.keep_watching(cluster))
+                .is_some_and(|view| {
+                    view.sign_in != BackgroundSignIn::NotNeeded
+                        && keep_watching::sign_in_enabled(
+                            view.status,
+                            view.sign_in,
+                            view.refusal.is_some(),
+                        )
+                })
+    }
+
     /// The panes shown now, in Tab order, with their focus.
     fn panes(&self, cx: &App) -> Vec<(Pane, FocusHandle)> {
         let mut panes = vec![(Pane::Sidebar, self.sidebar_focus.clone())];
@@ -328,11 +352,23 @@ impl Workspace {
         if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
         }
-        let covered = self.home.open || self.dock_maximized;
-        if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| !covered) {
+        let home = self.home_shown(cx) && !self.dock_maximized;
+        if home {
+            panes.push((Pane::Home, self.home_focus.clone()));
+        }
+        let covered = self.home.open || home || self.dock_maximized;
+        if let Some(set) = self.set_body_pane(cx).filter(|_| !covered) {
+            panes.push(set);
+        }
+        // A set's view stands in place of the active cluster's.
+        let single = !covered && !self.sets.is_open();
+        if single && self.sign_in_switch_shown(cx) {
+            panes.push((Pane::SignIn, self.sign_in_focus.clone()));
+        }
+        if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| single) {
             panes.push((Pane::Overview, overview.read(cx).focus_handle(cx)));
         }
-        if let Some(list) = self.list.as_ref().filter(|_| !covered) {
+        if let Some(list) = self.list.as_ref().filter(|_| single) {
             panes.push((Pane::List, list.read(cx).focus_handle().clone()));
         }
         if let Some(detail) = self
@@ -371,6 +407,10 @@ impl Workspace {
             _ => {}
         }
         window.focus(&panes[next].1, cx);
+        // The switch itself takes focus, so Space and Enter work it as they do any switch.
+        if panes[next].0 == Pane::SignIn {
+            cycle_focus_within(&panes[next].1, true, window, cx);
+        }
         // An edit left behind by Back to List is typed in again as soon as it returns.
         if revealed && let Some(detail) = &self.detail {
             detail.update(cx, |detail, cx| detail.focus_shown_editor(window, cx));
@@ -686,6 +726,9 @@ impl Workspace {
     /// objects come later, [`Workspace::load_switcher`]), and what it was built from, to see
     /// when that changes.
     fn switcher_scope(&self, cx: &App) -> (SwitcherScope, Vec<NavEntry>, SwitcherKey) {
+        if let Some(set) = self.set_switcher_scope(cx) {
+            return set;
+        }
         let model = self.model.read(cx);
         let discovered = self.cluster.as_ref().and_then(|c| model.discovered(c));
         let entries: Vec<NavEntry> = discovered
@@ -720,6 +763,7 @@ impl Workspace {
             kinds: entries.clone(),
             discovery_failed,
             on_view,
+            set: Vec::new(),
         };
         let scope = SwitcherScope {
             cluster: label.map(SharedString::from),
@@ -728,6 +772,7 @@ impl Workspace {
             index: Index::new(&entries, &[]),
             loading: self.cluster.is_some() && !entries.is_empty(),
             discovery_failed,
+            unreadable: false,
             on_view,
             recent: self.history.recent(),
         };
@@ -743,6 +788,10 @@ impl Workspace {
         entries: Vec<NavEntry>,
         cx: &mut Context<Self>,
     ) {
+        if self.sets.is_open() {
+            self._switcher = self.load_set_switcher(palette, entries, cx);
+            return;
+        }
         let cluster = self.cluster.clone().filter(|_| !entries.is_empty());
         self._switcher = match cluster {
             Some(cluster) => {
@@ -824,16 +873,18 @@ impl Workspace {
 /// What an open switcher was built from: when it changes, the switcher lists anew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct SwitcherKey {
-    cluster: Option<(String, Option<String>)>,
+    pub(in crate::ui) cluster: Option<(String, Option<String>)>,
     /// What the active cluster is called: a custom name can change while the switcher is open.
-    label: Option<String>,
+    pub(in crate::ui) label: Option<String>,
     /// The active context's slot: one that started over (re-pointed and put back between reads,
     /// so name, server and kinds match again) has other objects, and the index is rebuilt.
-    generation: Option<u64>,
+    pub(in crate::ui) generation: Option<u64>,
     /// The entries used to build the search index, including their discovery aliases.
-    kinds: Vec<NavEntry>,
-    discovery_failed: bool,
-    on_view: bool,
+    pub(in crate::ui) kinds: Vec<NavEntry>,
+    pub(in crate::ui) discovery_failed: bool,
+    pub(in crate::ui) on_view: bool,
+    /// The open set's members that can be read, each with its slot; empty without a set.
+    pub(in crate::ui) set: Vec<(Member, Option<u64>)>,
 }
 
 #[cfg(test)]

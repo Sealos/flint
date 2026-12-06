@@ -19,7 +19,7 @@ use crate::cluster::{ClusterId, ServerVersion};
 use crate::credential::WriteCredential;
 use crate::discovery::ClusterDiscovery;
 use crate::exec::{ContextCheck, ContextWatch, ExecRequest, ExecSession, LaunchCheck};
-use crate::helm::{HelmError, HelmOutput, HelmPin, HelmQuery, HelmTarget};
+use crate::helm::{HelmError, HelmOutput, HelmPin, HelmQuery};
 use crate::kind_use::ObjectCount;
 use crate::kubeconfig::ContextInfo;
 use crate::logs::{
@@ -603,17 +603,17 @@ pub(crate) enum Request {
         pin: ContextPin,
         reply: oneshot::Sender<Option<String>>,
     },
-    /// The pin of a Helm view opening on `cluster` now, whether or not it can run yet.
+    /// The pin of a Helm view opening on `cluster` now, whether or not it can read yet.
     HelmPin {
         cluster: ClusterId,
         reply: oneshot::Sender<HelmPin>,
     },
-    /// What a `helm` run on `cluster` at `pin` is held to, if it may run.
-    HelmTarget {
+    /// The read client a Helm read on `cluster` at `pin` uses, if it may go on.
+    HelmClient {
         cluster: ClusterId,
         pin: HelmPin,
         member: Option<AdmittedMember>,
-        reply: oneshot::Sender<Result<HelmTarget, HelmError>>,
+        reply: oneshot::Sender<Result<kube::Client, HelmError>>,
     },
 }
 
@@ -1004,9 +1004,7 @@ impl CoreHandle {
         let (event_tx, event_rx) = crate::events::queue();
         let hubs = HubRegistry::default();
         let unlocks = SessionUnlocks::default();
-        let helm_runs = crate::helm::runs_root(&config.config_dir);
         let config_dir: Arc<std::path::Path> = Arc::from(config.config_dir.as_path());
-        runtime.spawn_blocking(move || crate::helm::reap_stale(&helm_runs));
         let manager = ClusterManager::new(config, event_tx, hubs.clone(), unlocks.clone());
         let log_budget = manager.log_budget();
         let telemetry = manager.telemetry_board();
@@ -2082,14 +2080,15 @@ impl CoreHandle {
         forward
     }
 
-    /// What a `helm` run on `cluster` would be held to, in one step with checking it may run.
-    fn helm_target(
+    /// The read client a Helm read on `cluster` at `pin` uses, in one step with checking it may
+    /// go on.
+    fn helm_client(
         &self,
         cluster: &str,
         pin: HelmPin,
-    ) -> impl Future<Output = Result<HelmTarget, HelmError>> + Send + 'static {
+    ) -> impl Future<Output = Result<kube::Client, HelmError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        let sent = self.requests.push(Request::HelmTarget {
+        let sent = self.requests.push(Request::HelmClient {
             cluster: cluster.to_owned(),
             pin,
             member: self.bound.as_deref().cloned(),
@@ -2104,7 +2103,7 @@ impl CoreHandle {
     }
 
     /// Pins a Helm view to `cluster`'s definition as of this call. It holds even if the cluster
-    /// can't run `helm` yet: every read is checked against it, so a view never moves to a
+    /// can't be read yet: every read is checked against it, so a view never moves to a
     /// definition that came later.
     pub fn helm_pin(
         &self,
@@ -2123,49 +2122,37 @@ impl CoreHandle {
         }
     }
 
-    /// Runs one read-only `helm` query on `cluster`, only while it is still the definition `pin`
-    /// was taken on: checked before the run, throughout it, and before its answer is given. A
-    /// change ends the run, and so does dropping the future. Works on any executor.
+    /// Runs one read-only Helm query on `cluster` with its read client, only while it is still
+    /// the definition `pin` was taken on: checked before the read, throughout it, and before its
+    /// answer is given. A change ends the read, and so does dropping the future. Works on any
+    /// executor.
     pub fn helm_read(
         &self,
         cluster: &str,
         pin: &HelmPin,
         query: HelmQuery,
     ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
-        let target = self.helm_target(cluster, pin.clone());
+        let client = self.helm_client(cluster, pin.clone());
         let after = self.clone();
         let cluster = cluster.to_owned();
         let pin = pin.clone();
         let run = spawn_aborting(&self.runtime, async move {
-            let target = target.await?;
+            let client = client.await?;
             let output = tokio::select! {
-                output = crate::helm::run(&target, &query) => output?,
+                output = crate::helm::run(&client, &query) => output?,
                 refused = after.helm_refused(&cluster, &pin) => return Err(refused),
             };
-            after.helm_target(&cluster, pin).await?;
+            after.helm_client(&cluster, pin).await?;
             Ok(output)
         });
         async move { run.await.unwrap_or(Err(HelmError::Stopped)) }
     }
 
-    /// What a Helm view should warn of the `helm` a run at `pin` would start, if anything.
-    pub fn helm_warning(
-        &self,
-        cluster: &str,
-        pin: &HelmPin,
-    ) -> impl Future<Output = Option<String>> + Send + 'static {
-        let target = self.helm_target(cluster, pin.clone());
-        let warning = spawn_aborting(&self.runtime, async move {
-            crate::helm::warning(&target.await.ok()?).await
-        });
-        async move { warning.await.flatten() }
-    }
-
-    /// Resolves once a `helm` run on `cluster` at `pin` may no longer go on.
+    /// Resolves once a Helm read on `cluster` at `pin` may no longer go on.
     async fn helm_refused(&self, cluster: &str, pin: &HelmPin) -> HelmError {
         loop {
             tokio::time::sleep(crate::helm::RECHECK_EVERY).await;
-            if let Err(refused) = self.helm_target(cluster, pin.clone()).await {
+            if let Err(refused) = self.helm_client(cluster, pin.clone()).await {
                 return refused;
             }
         }
@@ -3072,78 +3059,49 @@ mod tests {
     }
 
     // covers UP-138: keep watching turned off in a Settings save ends the cluster's grant before
-    // the save is queued, as the overview's toggle does: a Helm run's sign-in held under it can't
-    // run on, whether or not the save is written.
+    // the save is queued, as the overview's toggle does, whether or not the save is written.
     #[tokio::test]
     async fn keep_watching_off_in_a_settings_save_ends_its_grant_at_once() {
-        use crate::connection::policy::CredentialAccess;
-        use crate::credential::CredentialSource;
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path());
-        let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-        let _held = core.kept.hold_access("dev", &helm);
-        let other = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-        let _other = core.kept.hold_access("other", &other);
-        let grant = helm.grant(CredentialSource::Plugin);
-        assert!(grant.allowed());
         let revocations = core.kept.revocations("dev");
+        let others = core.kept.revocations("other");
         let save = core.write_settings(vec![crate::settings::SettingsWrite::KeepWatching {
             context: "dev".into(),
             on: None,
         }]);
-        assert!(!grant.allowed(), "ended before the save is answered");
-        assert_eq!(core.kept.revocations("dev"), revocations + 1);
-        assert!(other.grant(CredentialSource::Plugin).allowed());
+        assert_eq!(
+            core.kept.revocations("dev"),
+            revocations + 1,
+            "ended before the save is answered"
+        );
+        assert_eq!(core.kept.revocations("other"), others);
         let _ = save.await;
     }
 
-    // A disconnect of a cluster its saved choice alone keeps watching leaves its grant: a Helm
-    // run's sign-in held under it ends, its consent does not. Any other cluster's ends at once,
-    // and so does one with a choice for the session still queued.
+    // A disconnect of a cluster its saved choice alone keeps watching leaves its grant. Any other
+    // cluster's ends at once, and so does one with a choice for the session still queued.
     #[tokio::test]
     async fn a_disconnect_ends_the_grant_unless_the_saved_choice_keeps_it_watched() {
-        use crate::connection::policy::CredentialAccess;
-        use crate::credential::CredentialSource;
         use crate::keep_watching::SessionKeepWatching;
         let dir = tempfile::tempdir().unwrap();
         let (core, _manager) = stalled(dir.path());
         let disconnect = |saved: bool| {
-            let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-            let held = core.kept.hold_access("dev", &helm);
-            let grant = helm.grant(CredentialSource::Plugin);
             let saved: std::collections::HashSet<_> =
                 saved.then(|| "dev".to_owned()).into_iter().collect();
             core.kept
                 .set_session_choices(Default::default(), Default::default(), saved);
             let revocations = core.kept.revocations("dev");
             core.send(Command::DisconnectCluster("dev".into()));
-            drop(held);
-            assert!(!grant.allowed(), "the Helm run's sign-in ends");
             core.kept.revocations("dev") != revocations
         };
         assert!(!disconnect(true), "kept by its saved choice");
         assert!(disconnect(false), "not kept");
 
-        // A Helm run counted before a disconnect that leaves the cluster watched holds an access
-        // that is ended at once: its plugin never starts.
-        let saved = std::iter::once("dev".to_owned()).collect();
-        core.kept
-            .set_session_choices(Default::default(), Default::default(), saved);
-        let counted = core.kept.held_ends("dev");
-        core.send(Command::DisconnectCluster("dev".into()));
-        let late = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-        let _late = core.kept.hold_access_from("dev", &late, counted);
-        assert!(!late.grant(CredentialSource::Plugin).allowed());
-        let fresh = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-        let _fresh = core.kept.hold_access("dev", &fresh);
-        assert!(fresh.grant(CredentialSource::Plugin).allowed());
-
         core.send(Command::SetSessionKeepWatching {
             cluster: "dev".into(),
             choice: SessionKeepWatching::Off { route: None },
         });
-        let helm = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-        let _held = core.kept.hold_access("dev", &helm);
         let saved = std::iter::once("dev".to_owned()).collect();
         core.kept
             .set_session_choices(Default::default(), Default::default(), saved);
@@ -3162,23 +3120,18 @@ mod tests {
     // a saved on ends nothing. An approval sent carries the revocations counted then.
     #[tokio::test]
     async fn every_session_off_ends_the_grant_before_it_is_queued() {
-        use crate::connection::policy::CredentialAccess;
-        use crate::credential::CredentialSource;
         use crate::keep_watching::SessionKeepWatching;
         let dir = tempfile::tempdir().unwrap();
         let (core, _manager) = stalled(dir.path());
         let sent = |command: Command, session_only: bool| {
-            let access = CredentialAccess::consented(Arc::new(|| {}), None, core.kept.runs());
-            let held = core.kept.hold_access("dev", &access);
-            let grant = access.grant(CredentialSource::Plugin);
-            assert!(grant.allowed());
             let ids: std::collections::HashSet<_> =
                 session_only.then(|| "dev".to_owned()).into_iter().collect();
             core.kept
                 .set_session_choices(ids.clone(), ids, Default::default());
+            let revocations = core.kept.revocations("dev");
+            // Ended before it is queued: counted as soon as it is sent.
             core.send(command);
-            drop(held);
-            !grant.allowed()
+            core.kept.revocations("dev") != revocations
         };
         let use_saved = || Command::SetSessionKeepWatching {
             cluster: "dev".into(),

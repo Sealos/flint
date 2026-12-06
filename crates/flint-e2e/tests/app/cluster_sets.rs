@@ -261,6 +261,13 @@ fn up_82_a_set_rows_menu_opens_on_its_own_cluster() -> Result<()> {
     seed_pods(&two.a, &[("api", "Running")]);
     seed_pods(&two.b, &[("api", "Running")]);
     let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    // The list and the detail side by side, whatever the screen: in a narrow window a click
+    // brings the detail in front of the rows, where Shift-F10 has no row menu to open.
+    let applied = app.request("resize_window", json!({"width": 1500.0, "height": 800}))?;
+    ensure!(
+        applied["width"].as_f64() == Some(1500.0),
+        "the window did not become 1500 wide: {applied}"
+    );
     connect(&app, A)?;
     open_together(&app, &[A, B])?;
     let state = app.wait_for(ROWS, Test::at_least(2))?;
@@ -522,6 +529,84 @@ fn up_84_namespaces_open_in_a_set() -> Result<()> {
             .is_some_and(|c| !c.iter().any(|n| n == "Problems" || n == "Pods")),
         "{columns}"
     );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
+/// Waits until beta's pod in `finance` is the set list's only row.
+fn wait_for_only_ledger(app: &App) -> Result<()> {
+    app.wait_for("/sets/open/list/rows/0/name", Equals("ledger".into()))?;
+    app.wait_for("/sets/open/list/rows/1", Exists(false))?;
+    Ok(())
+}
+
+// covers UP-31, UP-33, UP-84
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_84_search_and_filter_across_a_set() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_pods(&two.a, &[("api", "Running")]);
+    seed_pods(&two.b, &[("billing", "Running")]);
+    let pods = Gvr::core("pods");
+    let ledger = two
+        .b
+        .new_row(&pods, Some("finance"), "ledger", &[("Status", "Running")]);
+    two.b.set_row(&pods, ledger);
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+
+    // Cmd-P finds an object on the member that holds it, and Enter opens it there.
+    app.press_key("secondary-p")?;
+    app.wait_for("/palette/mode", Equals("resources".into()))?;
+    app.wait_for("/focus", Equals("palette".into()))?;
+    app.type_text("ledger")?;
+    app.wait_for("/palette/rows/0/label", Equals("finance/ledger".into()))?;
+    app.wait_for("/palette/rows/0/cluster", Equals(B.into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+    let state = app.wait_for(ROWS, Any(json!({"name": "ledger", "selected": true})))?;
+    ensure!(
+        shown(&state) == pairs(&[(B, "ledger")]),
+        "{:?}",
+        shown(&state)
+    );
+
+    // Choosing namespaces ends that narrowing and filters every member's rows.
+    app.dispatch(
+        "workspace::SetNamespaces",
+        json!({ "namespaces": ["finance"] }),
+    )?;
+    app.wait_for("/sets/open/namespace_button", Equals("finance".into()))?;
+    wait_for_only_ledger(&app)?;
+
+    // Open Kind… opens across the set, which keeps its filter.
+    app.press_key("secondary-shift-p")?;
+    app.wait_for("/palette/mode", Equals("actions".into()))?;
+    app.wait_for("/focus", Equals("palette".into()))?;
+    app.type_text("open kind")?;
+    app.wait_for("/palette/rows/0/label", Equals("Open Kind…".into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/palette/argument", Equals("kind".into()))?;
+    app.type_text("deployments")?;
+    app.wait_for("/palette/rows/0/label", Equals("Deployments".into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/sets/open/list/kind", Equals("deployments.apps".into()))?;
+    app.wait_for("/sets/open/namespaces", Equals(json!(["finance"])))?;
+
+    app.open_view("pods")?;
+    app.wait_for("/sets/open/list/kind", Equals("pods".into()))?;
+    wait_for_only_ledger(&app)?;
+    app.dispatch("workspace::ShowAllNamespaces", Value::Null)?;
+    app.wait_for(
+        "/sets/open/namespace_button",
+        Equals("All namespaces".into()),
+    )?;
+    app.wait_for(ROWS, Test::at_least(3))?;
 
     app.quit()?;
     drain_after_quit();
@@ -1201,5 +1286,127 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     app.quit()?;
     drain_after_quit();
     assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
+/// A saved set in `settings.toml`, its members as `(context, server)`.
+fn saved_set_toml(name: &str, members: &[(&str, String)]) -> String {
+    let mut toml = format!("[[cluster_sets]]\nid = \"{name}\"\nname = \"{name}\"\n");
+    for (context, server) in members {
+        toml.push_str(&format!(
+            "[[cluster_sets.members]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+        ));
+    }
+    toml
+}
+
+// covers UP-83: a saved set's members are changed from the set view, by choosing them again, and
+// the set opens again on what was saved.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_83_edit_a_saved_sets_members() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    let kubeconfig = two.kubeconfig();
+    write_kubeconfigs(
+        &kubeconfig,
+        &[(&two.a, A, None), (&two.b, B, None), (&c, C, None)],
+    )?;
+    let settings = saved_set_toml(
+        "regions",
+        &[(A, two.a.url().to_string()), (B, two.b.url().to_string())],
+    );
+    let app = App::launch(AppOptions::new(&kubeconfig).settings(&settings))?;
+    connect(&app, A)?;
+    app.wait_for("/sets/saved", Equals(json!(["regions"])))?;
+    app.mark_selected(B);
+    app.dispatch("cluster_sets::OpenClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/open/label", Equals("regions".into()))?;
+
+    app.dispatch("cluster_sets::EditClusterSet", json!({"name": "regions"}))?;
+    app.wait_for("/sets/editing", Equals("regions".into()))?;
+    app.wait_for("/sets/picked", Equals(json!([A, B])))?;
+    app.mark_selected(C);
+    app.dispatch("cluster_sets::TogglePickedCluster", json!({"cluster": C}))?;
+    app.dispatch("cluster_sets::TogglePickedCluster", json!({"cluster": B}))?;
+    app.wait_for("/sets/picked", Equals(json!([A, C])))?;
+    app.screenshot("up83-edit-set-members")?;
+    app.dispatch("cluster_sets::UpdateClusterSet", Value::Null)?;
+
+    app.wait_for("/sets/editing", Equals(Value::Null))?;
+    app.wait_for("/sets/open/members", Any(json!({"cluster": C})))?;
+    let state = app.state()?;
+    assert_eq!(state["sets"]["picking"], false);
+    assert_eq!(member(&state, B), &Value::Null, "{state}");
+    let written = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;
+    ensure!(
+        written.contains(&format!("context = \"{C}\""))
+            && !written.contains(&format!("context = \"{B}\""))
+            && written.contains("id = \"regions\""),
+        "the set keeps its id with the new members: {written}"
+    );
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b, &c])?;
+    Ok(())
+}
+
+// covers UP-85: Home lists the saved sets worst first by their members' problems, from the
+// clusters kept watching, and opening Home connects nothing else.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_85_home_ranks_saved_sets_worst_first() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    seed_workloads(&two.a, &["home-crash"], &[]);
+    seed_workloads(&two.b, &[], &["ok-b"]);
+    let kubeconfig = two.kubeconfig();
+    write_kubeconfigs(
+        &kubeconfig,
+        &[(&two.a, A, None), (&two.b, B, None), (&c, C, None)],
+    )?;
+    let (a, b) = (two.a.url().to_string(), two.b.url().to_string());
+    let settings = [
+        saved_set_toml("quiet", &[(B, b.clone()), (C, c.url().to_string())]),
+        saved_set_toml("broken", &[(A, a.clone()), (B, b.clone())]),
+        format!("[[watched_clusters]]\ncontext = \"{A}\"\nserver = \"{a}\"\n"),
+        format!("[[watched_clusters]]\ncontext = \"{B}\"\nserver = \"{b}\"\n"),
+    ]
+    .concat();
+    let app = App::launch(
+        AppOptions::new(&kubeconfig)
+            .settings(&settings)
+            .kept_watching(A)
+            .kept_watching(B),
+    )?;
+    let state = until(
+        "the set with the crashing member comes first",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let sets = &state["main"]["sets"];
+            sets[0]["name"] == "broken"
+                && text(&sets[0]["line"]).contains("critical")
+                && sets[1]["name"] == "quiet"
+        },
+    )?;
+    assert!(
+        text(&state["main"]["sets"][1]["line"]).contains("not fully checked"),
+        "{}",
+        state["main"]["sets"]
+    );
+    assert_eq!(state["active_cluster"], Value::Null);
+    assert!(c.arrivals().is_empty(), "{:?}", c.arrivals());
+    app.screenshot("up85-home-sets")?;
+
+    app.mark_selected(B);
+    app.click("home-open-set-broken")?;
+    app.wait_for("/sets/open/label", Equals("broken".into()))?;
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b, &c])?;
     Ok(())
 }

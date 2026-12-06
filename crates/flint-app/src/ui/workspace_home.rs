@@ -27,9 +27,11 @@ use super::super::dashboard::cluster_card::{
 };
 use super::super::dashboard::cross_cluster::CrossClusterProblems;
 use super::super::dashboard::set::AGE_OUT_INTERVAL;
+use super::super::focus::RevealBlocks;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
+use super::super::home_sets;
 use super::super::keep_watching;
 use super::super::registry::{
     self, ActionError, OpenCrossClusterProblem, OpenHome, OpenObject, SelectCluster,
@@ -91,6 +93,10 @@ pub(in crate::ui) struct HomePage {
     refocus: u8,
     /// Focus was inside the home screen when it was last drawn.
     focus_inside: bool,
+    /// The home screen itself had focus when the window was last drawn.
+    focused: bool,
+    /// Its cards and rows, scrolled into view as Up and Down reach them.
+    blocks: RevealBlocks,
     /// The problem row that held focus when the home screen was last drawn.
     held_row: Option<FocusHandle>,
     /// Pinned activations asked for and not answered yet. The core reads them apart from the
@@ -275,6 +281,7 @@ impl Workspace {
             }
         }
         self.home.focus_inside = inside;
+        self.home.focused = self.home_focus.is_focused(window);
         self.home.held_row = self.home.problems.focused_row(window, cx);
         if self.home_shown(cx)
             && !self.home.reading
@@ -521,9 +528,16 @@ impl Workspace {
             .expandable(self.home.problems_expanded)
         };
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
+        let sets = home_sets::rank(self.sets.saved(), |cluster| {
+            watched
+                .iter()
+                .find(|watched| watched.cluster == cluster)
+                .and_then(|watched| watched.card.map(|home| &home.card))
+        });
         HomeView {
             worst_first: !self.home.sidebar_order,
             watched,
+            sets,
             fleet,
             problems,
             error: self.home.sign_in_error.clone(),
@@ -987,7 +1001,7 @@ impl Workspace {
     }
 
     /// The home screen, when the main area shows it.
-    pub(super) fn render_home(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_home(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.home_shown(cx) {
             return None;
         }
@@ -1011,9 +1025,11 @@ impl Workspace {
             home::HomeScroll {
                 scope: &self.home_focus,
                 scroll: &self.home.scroll,
+                blocks: &self.home.blocks,
+                focused: self.home.focused,
             },
             super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
-            theme,
+            cx,
         ))
     }
 
@@ -1042,9 +1058,19 @@ impl Workspace {
 
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn home_state(&self, cx: &App) -> super::super::view_state::Main {
-        use super::super::view_state::{HomeCardState, HomeRowState, Main, level_name};
+        use super::super::view_state::{
+            HomeCardState, HomeRowState, HomeSetState, Main, level_name,
+        };
         let view = self.home_view(cx);
         Main::Home {
+            sets: view
+                .sets
+                .iter()
+                .map(|set| HomeSetState {
+                    name: set.name.clone(),
+                    line: set.line.clone(),
+                })
+                .collect(),
             coverage: home::Coverage::of(&view.watched).line(),
             worst_first: view.worst_first,
             problems: view.problems.view_state(),

@@ -18,6 +18,7 @@
 
 // module-tests: settings_view_tests.rs
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use flint_core::{Appearance, Keymap, Settings, WatchMode};
@@ -46,6 +47,14 @@ use super::view_state::SettingsState;
 
 /// The key context of the Settings view, outside any text field.
 pub const SETTINGS_KEYS: &str = "SettingsView && !Input";
+
+/// The key context of a background sign-in switch's focus. Enter and Space are not Settings
+/// actions there: a bound key would take Enter before the switch's own handler, which alone
+/// gives or withdraws consent.
+pub const SIGN_IN_SWITCH_KEYS: &str = "SignInSwitch";
+
+/// Where Enter and Space work the control under the Settings cursor: not on a focused switch.
+pub const SETTINGS_ACTIVATE_KEYS: &str = "SettingsView && !Input && !SignInSwitch";
 
 /// The key context of the open threshold field in the Settings view. Only that field has one, so
 /// the other fields keep the text field's own Escape, which leaves them for the view.
@@ -193,7 +202,7 @@ impl Section {
                 field,
                 Field::LogBufferLines | Field::LogBufferMib | Field::LogTotalMib
             ),
-            Section::Paths => matches!(field, Field::KubeconfigPaths | Field::Path | Field::Helm),
+            Section::Paths => matches!(field, Field::KubeconfigPaths | Field::Path),
             Section::Safety => *field == Field::ProtectLocalClusters,
             // The proxy is applied on its own, never through the draft.
             Section::Network => false,
@@ -282,7 +291,7 @@ pub fn stops(
                 .map(Stop::Threshold),
         ),
         Section::ClusterOverrides => stops.extend(
-            settings_thresholds::override_stops(overrides)
+            settings_thresholds::override_stops(&overrides)
                 .into_iter()
                 .map(Stop::Threshold),
         ),
@@ -321,6 +330,9 @@ pub struct SettingsPage {
     pub save_note: Option<String>,
     /// The control the keyboard cursor stands on, once Tab moved it.
     pub cursor: Option<Stop>,
+    /// Around each Cluster overrides row's background sign-in switch, by context: the cursor
+    /// puts focus on the switch itself.
+    pub sign_in_focus: HashMap<String, FocusHandle>,
     /// Thresholds and Cluster overrides: rows added, the cluster list, the field being typed.
     pub thresholds: ThresholdsPage,
     /// The Logs and Paths sections' text inputs and the kubeconfig list's note.
@@ -341,6 +353,7 @@ impl SettingsPage {
             saving: None,
             save_note: None,
             cursor: None,
+            sign_in_focus: HashMap::new(),
             thresholds: ThresholdsPage::default(),
             logs_paths: LogsPathsFields::default(),
             network: NetworkFields::default(),
@@ -384,7 +397,6 @@ impl SettingsPage {
                 .map(|p| p.display().to_string())
                 .collect(),
             path: shown.path.clone(),
-            helm: shown.helm.as_ref().map(|p| p.display().to_string()),
             protect_local_clusters: shown.protect_local_clusters,
             field_errors: TextField::ALL
                 .into_iter()

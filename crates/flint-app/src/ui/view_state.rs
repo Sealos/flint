@@ -153,6 +153,9 @@ pub struct DashboardState {
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
+    /// The values the CPU and memory tiles show (`1.50 cores`, `2.0 GiB`), when drawn.
+    pub cpu_reading: Option<String>,
+    pub memory_reading: Option<String>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
     /// What the feed says while one or both sources are missing.
@@ -213,7 +216,6 @@ pub struct SettingsState {
     pub log_total_mib: u32,
     pub kubeconfig_paths: Vec<String>,
     pub path: Option<String>,
-    pub helm: Option<String>,
     pub protect_local_clusters: bool,
     /// Why a text field's value cannot be saved, by the field's element id. Save is disabled
     /// while any is set.
@@ -316,6 +318,8 @@ pub struct ClusterSetsState {
     pub picked: Vec<String>,
     /// The names of the saved sets.
     pub saved: Vec<String>,
+    /// The saved set whose members are being chosen.
+    pub editing: Option<String>,
     pub error: Option<String>,
     pub open: Option<OpenSetState>,
 }
@@ -329,6 +333,10 @@ pub struct OpenSetState {
     pub groups: Vec<SetGroupState>,
     /// Saved members the core left out when the set opened.
     pub left_out: Vec<String>,
+    /// The set's namespace filter; empty for all namespaces.
+    pub namespaces: Vec<String>,
+    /// The filter button's text, when it applies (a namespaced kind's list).
+    pub namespace_button: Option<String>,
     /// What "Watch Set" last did for this view: members turned on, and each skipped with why.
     pub watch_note: Option<String>,
     pub list: ListState,
@@ -509,8 +517,12 @@ pub enum Focus {
     Navigation,
     /// The detail pane, outside its YAML editor.
     Detail,
-    /// The cluster overview: its panel or one of its links.
+    /// The cluster or cluster set overview: its panel or one of its links.
     Overview,
+    /// The home screen: itself or one of its controls.
+    Home,
+    /// The overview's background sign-in switch.
+    SignInSwitch,
     /// The resource list's rows.
     List,
     /// The list's text filter.
@@ -683,6 +695,8 @@ pub enum Main {
         coverage: String,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
+        /// The saved cluster sets, worst first.
+        sets: Vec<HomeSetState>,
         /// The clusters kept watching, in sidebar order, each with its card.
         watched: Vec<HomeCardState>,
         /// The other clusters, in sidebar order.
@@ -704,6 +718,14 @@ pub enum Main {
     AwaitingConfirmation,
     /// A resource list, and maybe the detail pane.
     List,
+}
+
+/// One saved cluster set on the home screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HomeSetState {
+    pub name: String,
+    /// What its members add up to.
+    pub line: String,
 }
 
 /// A watched cluster's card on the home screen.

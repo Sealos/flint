@@ -19,7 +19,7 @@ serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 libc.workspace = true
 memchr.workspace = true
 crossbeam-queue.workspace = true
@@ -28,6 +28,8 @@ aho-corasick.workspace = true
 unicode-normalization.workspace = true
 # `redact::text`: docker config `auth` values; already in the tree through kube.
 base64.workspace = true
+# Helm's release records are gzipped JSON (`helm::storage`); already in the tree through other crates.
+flate2.workspace = true
 http.workspace = true
 # The client stack with TCP keepalive (`cluster::build_client`); all already in the tree through kube.
 hyper = { version = "1.12.0", default-features = false, features = ["client"] }

@@ -1,5 +1,5 @@
-//! The dashboard of a running cluster set (#103, ADR-0017): a card per member, worst first, under
-//! a totals strip.
+//! The dashboard of a running cluster set (#103, ADR-0017): under a totals strip, the ranked
+//! problem list, then a card per member, worst first.
 //!
 //! It reads only the telemetry the core already holds, through
 //! [`flint_core::CoreHandle::member_telemetry`], and so adds no LIST, watch or feed. A member with
@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 use std::cell::RefCell;
+use std::cmp::Reverse;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -24,7 +25,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::super::focus::link_focus_then;
+use super::super::focus::{RevealBlocks, Reveals, link_focus_then};
 pub use super::cluster_card::CardState;
 use super::cluster_card::{CardActions, CardTarget, card, count_link, render_card};
 pub use super::cluster_card::{ClusterCard as SetCard, ClusterRead as MemberRead};
@@ -120,7 +121,7 @@ impl TotalTile {
 /// Everything the view draws.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetDashboardModel {
-    /// Worst first; members with the same rank by name.
+    /// Worst severity first, then most problems; members that rank alike by name.
     pub cards: Vec<SetCard>,
     pub totals: Vec<TotalTile>,
     /// Names the members a total lacks.
@@ -138,11 +139,14 @@ impl SetDashboardModel {
 /// `cards` worst first, with what they add up to.
 pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
     cards.sort_by(|a, b| {
-        (a.counts.attention_rank(), &a.shown, &a.cluster).cmp(&(
-            b.counts.attention_rank(),
-            &b.shown,
-            &b.cluster,
-        ))
+        let rank = |card: &SetCard| {
+            (
+                Reverse(card.worry()),
+                Reverse(card.problem_count()),
+                card.counts.attention_rank(),
+            )
+        };
+        (rank(a), &a.shown, &a.cluster).cmp(&(rank(b), &b.shown, &b.cluster))
     });
     let sums: ProblemTotals = cards.iter().map(|card| &card.counts).collect();
     let totals = ProblemCategory::ALL
@@ -294,6 +298,8 @@ pub struct SetDashboardView {
     pub(in crate::ui) drawn_feeds: u64,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Its totals and cards, scrolled into view as Up and Down reach them.
+    blocks: RevealBlocks,
     /// A problem row went with a rebuild while focus was inside: focus goes back to the
     /// dashboard if the row held it. Counts the frames left to look.
     refocus: u8,
@@ -325,6 +331,7 @@ impl SetDashboardView {
             drawn_feeds: 0,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            blocks: RevealBlocks::default(),
             refocus: 0,
             focus_inside: false,
             held_row: None,
@@ -419,85 +426,102 @@ impl Render for SetDashboardView {
             .model
             .problems
             .render_scrolling(focus, &self.scroll, theme);
-        link_focus_then(v_flex().id("set-dashboard"), focus, reveal)
-            .track_focus(focus)
-            .size_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+        let mut reveals = Reveals::new(&self.blocks, &self.scroll);
+        let totals = h_flex()
+            .id("set-dashboard-totals")
+            .flex_wrap()
+            .gap_2()
+            .children(
+                self.model
+                    .totals
+                    .iter()
+                    .filter(|t| !t.hidden())
+                    .map(|total| {
+                        let name = category_name(total.category);
+                        let action = total.opens.then(|| OpenSetProblem {
+                            category: name.to_owned(),
+                            cluster: None,
+                            kind: total_kind(&self.model.cards, total.category).map(str::to_owned),
+                            drawn: Some(drawn),
+                        });
+                        div()
+                            .id(SharedString::from(format!("set-total-tile-{name}")))
+                            .aria_label(total.description(members))
+                            .w(px(150.))
+                            .p_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(reveals.block(
+                                format!("set-total-{name}"),
+                                count_link(
+                                    format!("set-total-{name}"),
+                                    total.label.to_owned(),
+                                    total.value(members),
+                                    match (total.known, total.missing) {
+                                        (0, 0) => theme.foreground,
+                                        (0, _) => theme.muted_foreground,
+                                        _ => theme.warning,
+                                    },
+                                    action.map(|action| Box::new(action) as Box<dyn Action>),
+                                    focus,
+                                    theme,
+                                ),
+                                cx,
+                            ))
+                    }),
+            )
+            .test_support();
+        let cards = h_flex()
+            .id("set-dashboard-cards")
+            .flex_wrap()
+            .items_start()
             .gap_3()
-            .p_3()
-            .child(
-                h_flex()
-                    .id("set-dashboard-totals")
-                    .flex_wrap()
-                    .gap_2()
-                    .children(
-                        self.model
-                            .totals
-                            .iter()
-                            .filter(|t| !t.hidden())
-                            .map(|total| {
-                                let name = category_name(total.category);
-                                let action = total.opens.then(|| OpenSetProblem {
-                                    category: name.to_owned(),
-                                    cluster: None,
-                                    kind: total_kind(&self.model.cards, total.category)
-                                        .map(str::to_owned),
-                                    drawn: Some(drawn),
-                                });
-                                div()
-                                    .id(SharedString::from(format!("set-total-tile-{name}")))
-                                    .aria_label(total.description(members))
-                                    .w(px(150.))
-                                    .p_1()
-                                    .rounded(theme.radius)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .child(count_link(
-                                        format!("set-total-{name}"),
-                                        total.label.to_owned(),
-                                        total.value(members),
-                                        match (total.known, total.missing) {
-                                            (0, 0) => theme.foreground,
-                                            (0, _) => theme.muted_foreground,
-                                            _ => theme.warning,
-                                        },
-                                        action.map(|action| Box::new(action) as Box<dyn Action>),
-                                        focus,
-                                        theme,
-                                    ))
-                            }),
-                    )
+            .children(self.model.cards.iter().map(|card| {
+                render_card(card, &open, focus, theme, &mut |key, part| {
+                    reveals.block(key, part, cx).into_any_element()
+                })
+            }))
+            .test_support();
+        let screen = link_focus_then(
+            v_flex().id("set-dashboard"),
+            focus,
+            reveals.after_move(reveal),
+        )
+        .track_focus(focus)
+        .size_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&self.scroll)
+        .gap_3()
+        .p_3()
+        .child(totals)
+        .when_some(self.model.partial.clone(), |el, partial| {
+            el.child(
+                div()
+                    .id("set-dashboard-partial")
+                    .aria_label(partial.clone())
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(partial)
                     .test_support(),
             )
-            .when_some(self.model.partial.clone(), |el, partial| {
+        })
+        // The worst incidents come first, the cards under them.
+        .child(problems)
+        .child(cards)
+        .test_support();
+        div()
+            .size_full()
+            .relative()
+            .child(screen)
+            .when(focus.is_focused(window), |el| {
                 el.child(
-                    div()
-                        .id("set-dashboard-partial")
-                        .aria_label(partial.clone())
-                        .text_xs()
-                        .text_color(theme.warning)
-                        .child(partial)
+                    super::super::theme::pane_focus_ring(theme)
+                        .id("set-dashboard-focus-ring")
                         .test_support(),
                 )
             })
-            .child(
-                h_flex()
-                    .id("set-dashboard-cards")
-                    .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .children(
-                        self.model
-                            .cards
-                            .iter()
-                            .map(|card| render_card(card, &open, focus, theme)),
-                    )
-                    .test_support(),
-            )
-            .child(problems)
-            .test_support()
     }
 }
 

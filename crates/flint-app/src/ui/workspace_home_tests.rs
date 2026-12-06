@@ -7,14 +7,14 @@ use std::sync::Arc;
 use flint_core::SignInWait;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching, WatchedCluster};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
 use crate::ui::registry;
 #[cfg(feature = "automation")]
 use crate::ui::support_tests::serve_pods;
 use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
-use crate::ui::view_state::{AppState, HomeCardState, HomeRowState, Main};
+use crate::ui::view_state::{AppState, Focus, HomeCardState, HomeRowState, Main};
 
 fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
     let workspace = t.workspace.clone();
@@ -1021,4 +1021,76 @@ async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAp
     dispatch(cx, &t, "workspace::ToggleHomeProblems", json!(null));
     render(cx, &t);
     assert!(!home(cx).2.expanded);
+}
+
+fn focus(cx: &mut TestAppContext, t: &TestWorkspace) -> Focus {
+    render(cx, t);
+    state(cx, t).focus
+}
+
+// covers UP-33 (#1075): the home screen is a pane Tab stops on, ringed while it has focus
+// itself; Up and Down then move through its controls.
+#[gpui_kit::test]
+async fn tab_reaches_the_home_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(cx, &t, &[("kind-beta", KeepWatching::Watching)]);
+    t.focus_workspace(cx);
+    for wanted in [Focus::Sidebar, Focus::ClusterFilter, Focus::Home] {
+        t.press(cx, "tab");
+        assert_eq!(focus(cx, &t), wanted);
+    }
+    assert!(shown(cx, &t, "home-focus-ring"));
+    t.press(cx, "down");
+    assert_eq!(focus(cx, &t), Focus::Home);
+    assert!(
+        !shown(cx, &t, "home-focus-ring"),
+        "the control rings itself"
+    );
+    t.press(cx, "tab");
+    assert_eq!(focus(cx, &t), Focus::Sidebar);
+    t.press(cx, "shift-tab");
+    assert_eq!(focus(cx, &t), Focus::Home);
+}
+
+// covers UP-33 (#1075): in a window too short for the home screen, the control Up and Down move
+// to is inside the view, down to a card's bottom button.
+#[gpui_kit::test]
+async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(
+        cx,
+        &t,
+        &[
+            ("kind-alpha", KeepWatching::Watching),
+            ("kind-beta", KeepWatching::Watching),
+        ],
+    );
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(150.)));
+    render(cx, &t);
+    const IDS: [&str; 3] = ["home-order", "home-open-kind-alpha", "home-open-kind-beta"];
+    for key in ["up", "down"] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            t.press(cx, key);
+            let view = t.find(cx, "home").unwrap().bounds();
+            for id in IDS {
+                let Some(control) = t.find(cx, id) else {
+                    continue;
+                };
+                if control.focused() != Some(true) {
+                    continue;
+                }
+                let at = control.bounds();
+                assert!(
+                    at.top() >= view.top() - px(1.) && at.bottom() <= view.bottom() + px(1.),
+                    "{key}: {id} at {at:?}, outside {view:?}"
+                );
+                seen.insert(id);
+            }
+        }
+        assert_eq!(seen.len(), IDS.len(), "{key} reached {seen:?}");
+    }
 }

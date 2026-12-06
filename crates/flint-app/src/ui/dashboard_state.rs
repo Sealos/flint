@@ -37,16 +37,21 @@ impl DashboardModel {
                 ..
             } => (true, *total, rows.as_slice(), notice.clone()),
         };
-        let (cpu_level, memory_level) = match &self.metrics {
-            MetricsPanel::Tiles { cpu, memory, .. } => {
-                (Some(level_name(cpu.level)), Some(level_name(memory.level)))
-            }
-            MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None),
+        let (cpu_level, memory_level, cpu_reading, memory_reading) = match &self.metrics {
+            MetricsPanel::Tiles { cpu, memory, .. } => (
+                Some(level_name(cpu.level)),
+                Some(level_name(memory.level)),
+                Some(cpu.shown_value().to_owned()),
+                Some(memory.shown_value().to_owned()),
+            ),
+            MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None, None, None),
         };
         DashboardState {
             history_notes: Vec::new(),
             cpu_level,
             memory_level,
+            cpu_reading,
+            memory_reading,
             warnings_notice: notice,
             warnings_available: available,
             warnings_total: total,

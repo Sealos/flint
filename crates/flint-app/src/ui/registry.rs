@@ -40,7 +40,7 @@ use serde_json::Value;
 
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
-    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
+    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications, UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -55,7 +55,7 @@ use super::list::combined::{
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
-    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditHelmPath, EditLogBufferLines,
+    AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditLogBufferLines,
     EditLogBufferMib, EditLogTotalMib, EditPathOverride, EditProtectLocalClusters,
     RemoveKubeconfigPath,
 };
@@ -359,7 +359,10 @@ actions!(
         SuspendCronJob,
         /// Let the selected suspended CronJob start Jobs on its schedule again, after a review
         /// and a confirmation.
-        ResumeCronJob
+        ResumeCronJob,
+        /// Create a Job from the selected CronJob's template now, after a review of the exact Job
+        /// and a confirmation.
+        TriggerCronJob
     ]
 );
 actions!(
@@ -682,6 +685,10 @@ pub struct OpenView {
     /// With `cluster`: and its context still points at this API server.
     #[serde(default)]
     pub server: Option<String>,
+    /// Only if the cluster set called this is still the open one, as the resource switcher
+    /// listed it; refused otherwise.
+    #[serde(default)]
+    pub set: Option<String>,
 }
 
 /// Open the list of a kind on the active cluster with one of its objects selected, and its
@@ -827,6 +834,8 @@ actions!(
         ToggleClusterPicking,
         /// Run the clusters chosen in the sidebar as a set and open their combined list.
         OpenPickedClusters,
+        /// Save the clusters chosen in the sidebar as the members of the set being edited.
+        UpdateClusterSet,
         /// Stop the running set and close its combined list.
         CloseClusterSet,
         /// Show a card per cluster of the running set, worst first.
@@ -885,6 +894,14 @@ pub struct SaveClusterSet {
 #[action(namespace = cluster_sets, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct OpenClusterSet {
+    pub name: String,
+}
+
+/// Choose a saved set's members again in the sidebar, starting at the saved ones.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct EditClusterSet {
     pub name: String,
 }
 
@@ -1986,6 +2003,14 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
+    // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
+    // no binding there lets the key through. Consent still comes from the switch's handler alone.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::settings_view::SIGN_IN_SWITCH_KEYS),
+    ));
     // The optional terminal-style keys come last, so they are the latest bindings of their actions.
     super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
@@ -2409,6 +2434,15 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
+const SNOOZE_ALERT: &[Arg] = &[
+    arg("tag", "the alert's tag", ArgKind::Text),
+    Arg {
+        name: "hours",
+        description: "1, 4 or 24; 1 when left out",
+        required: false,
+        kind: ArgKind::Number,
+    },
+];
 const CLUSTER_ALERTS: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -2517,11 +2551,6 @@ const EDIT_LOG_TOTAL: &[Arg] = &[arg("mib", "from 64 to 16384", ArgKind::Number)
 const EDIT_PATH: &[Arg] = &[arg(
     "path",
     "absolute folders separated by colons; empty uses the login shell's",
-    ArgKind::Text,
-)];
-const EDIT_HELM: &[Arg] = &[arg(
-    "path",
-    "the helm binary, absolute or under ~; empty finds it on PATH",
     ArgKind::Text,
 )];
 const KUBECONFIG_PATH: &[Arg] = &[arg(
@@ -2961,7 +2990,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<SnoozeAlert>(
             "Snooze Alert…",
-            "Snooze one alert for an hour.",
+            "Snooze one alert for 1, 4 or 24 hours (1 when `hours` is left out).",
+            SNOOZE_ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<UnsnoozeAlert>(
+            "Unsnooze Alert…",
+            "End the snooze of one alert.",
             ALERT,
         )
         .of(C::Flint, S::App)
@@ -3097,12 +3133,6 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             EDIT_PATH,
         )
         .of(C::Flint, S::Settings),
-        Spec::with_args::<EditHelmPath>(
-            "Edit Helm Path…",
-            "Set the helm binary in the Settings draft.",
-            EDIT_HELM,
-        )
-        .of(C::Flint, S::Settings),
         Spec::with_args::<EditProtectLocalClusters>(
             "Edit Local Cluster Protection…",
             "Turn protection of local clusters on or off in the Settings draft. Turning it off \
@@ -3203,7 +3233,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Work the control under the cursor in Settings, as a click does.",
         )
         .of(C::Flint, S::Settings)
-        .keys(&["enter", "space"], Some(super::settings_view::SETTINGS_KEYS))
+        .keys(
+            &["enter", "space"],
+            Some(super::settings_view::SETTINGS_ACTIVATE_KEYS),
+        )
         .hidden(),
         Spec::unit::<ToggleCommandPalette>(
             "Show Command Palette",
@@ -3656,13 +3689,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         // controls, and a shell tab sends them to the shell.
         Spec::unit::<FocusNextPane>(
             "Focus Next Pane",
-            "Move focus to the next pane: clusters, navigation, list, detail, dock.",
+            "Move focus to the next pane: clusters, navigation, the main view (Home, a cluster \
+             set, the sign-in switch, overview or list), detail, dock.",
         )
         .of(C::View, S::Workspace)
         .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
-            "Move focus to the previous pane: dock, detail, list, navigation, clusters.",
+            "Move focus to the previous pane: dock, detail, the main view, navigation, clusters.",
         )
         .of(C::View, S::Workspace)
         .keys(&["shift-tab"], Some(PANE_KEYS)),
@@ -3833,6 +3867,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Cluster Set…",
             "Run a saved set and open its combined list.",
             SET_NAME,
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::with_args::<EditClusterSet>(
+            "Edit Cluster Set Members…",
+            "Add clusters to a saved set or take them out, choosing in the sidebar.",
+            SET_NAME,
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::unit::<UpdateClusterSet>(
+            "Update Cluster Set",
+            "Save the chosen clusters as the members of the set being edited.",
         )
         .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<RenameClusterSet>(
@@ -4181,6 +4226,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Resume Selected CronJob",
             "Let the selected suspended CronJob start Jobs on its schedule again, after a \
              confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<TriggerCronJob>(
+            "Trigger Selected CronJob Now",
+            "Create a Job from the selected CronJob's template now, outside its schedule, after a \
+             confirmation that shows the exact Job.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<OpenCompare>(

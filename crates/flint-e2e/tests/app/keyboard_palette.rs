@@ -269,6 +269,55 @@ fn up_30_palette_selection_and_steps_by_key() -> Result<()> {
     Ok(())
 }
 
+/// Presses Tab until focus is `wanted`, at most once round the panes.
+fn tab_to(app: &App, wanted: &str) -> Result<()> {
+    for _ in 0..6 {
+        let before = app.state()?["focus"].clone();
+        app.press_key("tab")?;
+        let state = app.wait_for("/focus", Test::NotEquals(before))?;
+        if state["focus"] == wanted {
+            return Ok(());
+        }
+    }
+    bail!("Tab did not reach {wanted}: {}", app.state()?["focus"])
+}
+
+// covers UP-33: Tab reaches the home screen and a cluster set's list and dashboard, and
+// Shift-Tab goes back.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_33_tab_reaches_home_and_the_set_view() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.wait_for("/main/view", Equals("home".into()))?;
+    tab_to(&app, "home")?;
+    press(&app, "down", "/focus", "home")?;
+    press(&app, "tab", "/focus", "sidebar")?;
+    press(&app, "shift-tab", "/focus", "home")?;
+
+    app.dispatch("cluster_sets::ToggleClusterPicking", Value::Null)?;
+    for cluster in [TwoClusters::A, TwoClusters::B] {
+        app.mark_selected(cluster);
+        app.dispatch(
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )?;
+    }
+    app.dispatch("cluster_sets::OpenPickedClusters", Value::Null)?;
+    app.wait_for("/sets/open", Exists(true))?;
+    tab_to(&app, "list")?;
+    app.dispatch("cluster_sets::OpenClusterSetDashboard", Value::Null)?;
+    app.wait_for("/focus", Equals("overview".into()))?;
+    app.press_key("tab")?;
+    tab_to(&app, "overview")?;
+
+    app.quit()?;
+    for fake in [&two.a, &two.b] {
+        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    }
+    Ok(())
+}
+
 // covers UP-31
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
