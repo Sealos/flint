@@ -166,6 +166,75 @@ So Flint never runs a prompting run together with any other run that could open 
    - whether each plugin opens a browser when given `interactive: false` and a null stdin
    - how each behaves when several runs happen at once
 
+## Amendment: one token per cluster for a set member (proposed, #924)
+
+**Status:** proposed. This is follow-up 4. No code changes until the write-gate invariants below are reviewed.
+
+**The extra run is the slot's.** Read from the code, not yet traced on the fake API:
+
+- Once a set opens, the member's own connection serves keep watching, so its kept feed is no longer allowed and
+  is dropped (`manager/keep_watching.rs`, `kept_feed_allowed` and `member_serves_keep`, lines 498-503 and
+  539-546; `sync_keep_watching` removes it, lines 618-624). Dropping the feed drops its client and its token.
+- The member's slot then connects under its consent (`manager.rs` `ensure_connected`, the `member_access` arm at
+  line 2801, `KeptMember`). Its attempt calls `cluster::connect_gated_and_check_with_policy` (line 2842), whose
+  `prepare` runs the plugin through `auth_plugin::resolve_with_grant` (`cluster.rs` lines 757-758). That is the
+  extra run.
+- Each connection makes its own `RefreshingToken` (`auth_plugin.rs` lines 182-195). Within one slot, the read
+  client, the write client and the `WriteCredential` already share that one token (`cluster.rs` lines 641-664), so
+  sharing a token between two clients is not new. Sharing one across two connections is.
+
+So feed and slot do not run side by side for long: the set replaces the feed with the slot, and the slot signs in
+again although the feed holds a token for the same definition that is still fresh.
+
+**Design: hand the token over, never the client.**
+
+- **Where it lives.** The manager keeps at most one held token per cluster: the token, its expiry, and a seal of
+  what it was issued for. The seal is the context's whole connection definition (`context_fingerprint`), the
+  resolved program, the server the consent was given for (`grant_server`) and the proxy generation. The held token
+  is not a client and makes no request. It holds no grant and cannot run the plugin.
+- **Who fills it.** A connection under keep-watching consent (`KeptInBackground` or `KeptMember`) stores the token
+  its plugin returned, at connect and after each refresh, overwriting the one held. A connection signed in once,
+  and a foreground connection without consent, never store one.
+- **Who takes it.** Only a running-set member's connection made under its consent (`KeptMember`), at connect,
+  in place of the plugin run in `prepare`. It takes the token only if all of these hold, and runs the plugin as
+  today otherwise:
+  - the seal matches the definition the connection is being built from, and the kubeconfig files are settled
+  - the consent still holds for that definition (`member_consent`)
+  - the connection's grant allows the plugin in its role now, as it would for a run
+  - the launch check that a run would ask (`launch_check`, which reads the files on disk) accepts the definition
+  - the token is fresh by the refresh rule (more than `REFRESH_MARGIN` before it expires)
+
+  The connection then builds its own `RefreshingToken` from it, under its own grant, and its own read and write
+  clients, exactly as after a run.
+- **Lifetime and refresh.** Refresh stays lazy and per connection: the first request that finds the token due runs
+  the plugin under that connection's grant, as today, and stores the result. The held token is never refreshed by
+  itself and there is no timer. It is dropped when its expiry passes, and at once when any of these happens:
+  consent ends or is voided, keep watching is turned off, a kubeconfig change is noticed
+  (`suspend_kept_plugins`), the proxy setting changes, a run fails or a token is refused (sign-in needed), the
+  definition's fingerprint changes, or the app quits.
+
+**Write-gate invariants and how they hold.**
+
+| Invariant | How the design keeps it | What could weaken it |
+| --- | --- | --- |
+| The gate is asked before every write | No change. `WriteSession::client` asks for a bound client per request (`write.rs` line 456). The held token is below the gate | Nothing in this design touches the gate's path |
+| No client is kept | The held token is a value, not a client. The feed's read client is dropped with the feed. Each slot connection builds its own clients | Storing a `Client`, a `RefreshingToken` or a `WriteCredential` in place of the value would share refresh state and its grant |
+| A review binds to its target and whole connection definition, including the credential | No change to pins. `WriteCredential::present` still asks the server who the token is, per request (`credential.rs` lines 426-441), so a token from another identity fails `CredentialBinding::holds` | A seal that leaves out part of the definition (the server, its CA, the proxy) would let a token reach a connection built from another definition |
+| Fail closed | Any check that cannot answer means no handover, and the plugin runs as today, under the same grant and launch check. A refused token ends the access and drops the held token | Falling back to the held token when a run fails, or treating an unreadable file as settled |
+| One-run consent for exec plugins | A connection signed in once neither stores nor takes a held token. A taken token runs nothing, so it uses no click | Letting a once-access take a held token would sign it in without its one run; letting it store one would outlive the click |
+| Consent per cluster | The held token is keyed by cluster and sealed by that cluster's definition. Clusters that share a program or cache share nothing here | A key by program or cloud session |
+| Writes are never retried | No change. A due token that cannot be refreshed refuses the request (`IdentityUnverified`) | Retrying a write after a refresh |
+| Pins compare by exact URL; warnings come from the live object | No change | Nothing in this design touches them |
+
+**What it changes.** Opening a set of watched clusters runs no plugin for a member whose feed holds a fresh token.
+Leaving the set restarts the feed, which may take the slot's token the same way only if follow-up work extends
+"who takes it" to `KeptInBackground`; that direction has no write client and is left for the review.
+
+**How to test**, on the fake API with `several_logins.rs`: opening the set runs no plugin while tokens are fresh,
+and runs it when the seal does not match, the files are not settled, consent was turned off, or the member was
+signed in once. Writes to a member still present a binding equal to a run's, and a token issued for another
+identity fails it.
+
 ## Considered options
 
 - **Refresh every kept cluster's token ahead of expiry.** Fewer failed reconnects. But plugins would run when

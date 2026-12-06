@@ -1155,6 +1155,12 @@ helps (names, YAML, logs). The keyboard is a primary way to use the app.
   direction). A column that is gone falls back to the kind's default order. The expanded "… N more" rows are saved
   per cluster in `[nav_more]`, keyed by context name, with section titles and `#empty-groups` for the empty groups
   row. The old-revisions toggle is planned.
+- `incidents.toml`: the alert inbox across restarts (`incident_history`). Typed records under a format `version`, at
+  most 20 per context and API server and 200 in all, owner-only because each keeps its server URL. Saved on each
+  change and on quit, merged with the file under a cross-process lock, since Flint processes on different
+  kubeconfigs share the directory. A file that is unreadable, too large or of another version reads as empty, and one
+  bad record is skipped alone. A record is listed once its context shows the same server, compared exactly, and gets
+  a tag of the new run.
 - `flint.log`: process diagnostics from the app, in `~/Library/Logs/Flint/` on macOS and
   `$XDG_STATE_HOME/flint/` on Linux (default `~/.local/state/flint/`). The file is owner-only and keeps three
   backups, rotating by size at 4 MiB. Its events come from Flint targets. If the file is unavailable, diagnostics

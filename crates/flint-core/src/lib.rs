@@ -34,6 +34,7 @@ pub mod fleet;
 pub mod gitops;
 pub mod handle;
 pub mod helm;
+pub mod incident_history;
 pub mod karpenter_protect;
 pub mod keep_watching;
 pub mod keyfile;

@@ -291,3 +291,65 @@ fn a_failed_helm_release_alerts_on_a_kept_watching_cluster() -> Result<()> {
     anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
     Ok(())
 }
+
+// covers #1065: incidents, muted ones included, are still in the inbox after a restart.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn incidents_and_their_acknowledgement_survive_a_restart() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app =
+        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = false\n"))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+    two.a.add_pod(crashing_pod("seen-crash"));
+    let state = app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    let seen = only_alert_tag(&state)?;
+    app.dispatch("workspace::AcknowledgeAlert", json!({"tag": seen}))?;
+    app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
+    two.a.add_pod(crashing_pod("unseen-crash"));
+    app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+
+    // Listed again with no cluster connected, under tags of the new run.
+    let app = App::launch(AppOptions::new(two.kubeconfig()).reuse(app.quit()?))?;
+    let state = app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
+    let recent = state["alerts"]["recent"]
+        .as_array()
+        .context("the recent alerts")?;
+    anyhow::ensure!(recent.len() == 2, "{recent:?}");
+    for (row, pod, acknowledged) in [
+        (&recent[0], "unseen-crash", false),
+        (&recent[1], "seen-crash", true),
+    ] {
+        anyhow::ensure!(
+            row["body"].as_str().context("alert body")?.contains(pod)
+                && row["cluster"] == TwoClusters::A
+                && row["acknowledged"] == acknowledged
+                && row["delivery"] == "off"
+                && row["earlier_run"] == true
+                && row["tag"] != seen,
+            "{row}"
+        );
+    }
+
+    // Opening one goes to its object on the cluster that raised it, from another cluster.
+    connect(&app, TwoClusters::A)?;
+    connect(&app, TwoClusters::B)?;
+    app.dispatch("workspace::OpenAlert", json!({"tag": recent[0]["tag"]}))?;
+    app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
+    app.wait_for("/detail/name", Equals("unseen-crash".into()))?;
+    anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
+
+    // A history that cannot be read does not stop the start.
+    let scratch = app.quit()?;
+    std::fs::write(
+        scratch.config_dir().join("incidents.toml"),
+        b"not = [toml \xff",
+    )?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()).reuse(scratch))?;
+    connect(&app, TwoClusters::A)?;
+    app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
+    let state = app.state()?;
+    anyhow::ensure!(state["alerts"]["recent"] == json!([]), "{state}");
+    app.quit()?;
+    Ok(())
+}

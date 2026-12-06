@@ -80,6 +80,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
 
 use crate::external_secrets::EsKind;
 use crate::problems::{
@@ -146,7 +147,7 @@ impl Default for AlertConfig {
 }
 
 /// What an alert is about.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AlertSubject {
     /// Everything under one controller.
     Workload {
@@ -175,7 +176,7 @@ pub enum AlertSubject {
 }
 
 impl AlertSubject {
-    fn is_bounded(&self) -> bool {
+    pub(crate) fn is_bounded(&self) -> bool {
         match self {
             Self::Workload { namespace, owner } => {
                 namespace.len() <= MAX_NAME_BYTES
@@ -203,7 +204,7 @@ impl AlertSubject {
 }
 
 /// The identity of an alert within a cluster.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AlertKey {
     pub kind: ProblemKind,
     pub subject: AlertSubject,
