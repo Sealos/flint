@@ -230,7 +230,13 @@ fn a_healthy_cluster_counts_zero_everywhere() {
     for tile in &model.tiles {
         assert_eq!(tile.count, Some(0), "{}", tile.label);
         assert_eq!(tile.level, ThresholdLevel::Healthy, "{}", tile.label);
-        assert!(tile.opens_list());
+        // Helm releases have no list to open: their rows open the cluster's Helm releases.
+        assert_eq!(
+            tile.opens_list(),
+            tile.category.has_list(),
+            "{}",
+            tile.label
+        );
     }
     assert_eq!(
         model.warnings,

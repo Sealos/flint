@@ -1042,6 +1042,10 @@ async fn whole_helm_objects_in_a_metadata_watch_are_refused() {
         &secrets,
         helm_release_secret("apps", "db", 1, "failed", &helm_payload("db")),
     );
+    let row = server
+        .row(&secrets, Some("apps"), "sh.helm.release.v1.db.v1")
+        .expect("the record's row");
+    server.send_watch(&secrets, WatchStep::Modified(row));
     let refused = until(&mut feed, "the refused watch", whole_secrets_refused).await;
     assert!(helm_problems(&refused).is_empty());
     assert_eq!(refused.counts.get(ProblemCategory::HelmReleases), None);

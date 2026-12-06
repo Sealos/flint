@@ -113,7 +113,8 @@ impl<'a> Target<'a> {
     fn is_quotable(&self) -> bool {
         self.namespace.is_none_or(is_identifier)
             && (self.group.is_empty() || is_identifier(self.group))
-            && is_identifier(self.kind)
+            // Flint's own label for a Helm release, never read from the cluster.
+            && (self.kind == HELM_RELEASE || is_identifier(self.kind))
             && is_identifier(self.name)
     }
 }
