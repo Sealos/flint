@@ -10,7 +10,7 @@ use flint_e2e::backend::TestCluster;
 use flint_e2e::fake_api::{MetricsTarget, Options};
 use serde_json::Value;
 
-use crate::support::{Exists, connect};
+use crate::support::{Exists, connect, until};
 
 // covers UP-66: the CPU and memory tiles show the node's reading, follow it when it changes,
 // and CPU alone warns once the reading crosses the threshold.
@@ -59,6 +59,11 @@ fn up_66_without_metrics_server_the_tiles_say_how_to_install_it() -> Result<()> 
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
     // The hint is drawn, with either the command to run or the note about renaming first.
+    until(
+        "the install hint to be drawn",
+        || app.bounds("dashboard-metrics-hint").is_ok(),
+        |drawn| *drawn,
+    )?;
     app.wait_for_stable_bounds("dashboard-metrics-hint")?;
     assert!(
         app.bounds("dashboard-install-command").is_ok()
