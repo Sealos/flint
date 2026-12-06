@@ -22,8 +22,8 @@
 //!   context shows the server it was raised on, and until then is only kept on disk. It opens
 //!   that context only while it still has that server.
 //! - **Snooze and test.** Snoozing one inbox entry hides it from the badge for 1, 4 or 24 hours,
-//!   and Unsnooze brings it back at once. Both act on the entry's own tag, which names its cluster. Settings
-//!   can send a test notification and reports its result separately from real alerts.
+//!   and Unsnooze brings it back at once. Both act on the entry's tag, an opaque inbox-entry ID
+//!   (not a cluster name; the entry itself belongs to one cluster). Settings can send a test notification and reports its result separately from real alerts.
 
 // module-tests: alert_center_tests.rs
 
