@@ -1,7 +1,8 @@
 //! A cluster's Helm releases (ADR-0004), read-only, in a dock tab: the list on the left, and the
-//! selected release's details, history, masked values or manifest on the right. Every `helm` run
-//! goes through the core, held to the definition this tab opened on. Closing the tab or moving
-//! the selection drops the run in flight, which ends it.
+//! selected release's details, history, masked values or manifest on the right. Every read goes
+//! through the core, which reads Helm's records with the cluster's read client, held to the
+//! definition this tab opened on. Closing the tab or moving the selection drops the read in
+//! flight, which ends it.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,6 +36,9 @@ const PANE_LOADING: &str = "Loading…";
 const PAGE: usize = 20;
 pub const EMPTY: &str = "No Helm releases on this cluster.";
 pub const NO_VALUES: &str = "This release has no user-supplied values.";
+/// Ends a history that leaves revisions out.
+pub const HISTORY_INCOMPLETE: &str =
+    "History incomplete: this release stores more revisions than Flint reads.\n";
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
@@ -172,7 +176,16 @@ fn one_line(text: &str) -> String {
 pub fn pane_lines(pane: Pane, output: HelmOutput) -> Lines {
     match output {
         HelmOutput::Details(details) => Lines::new(details_text(&details)),
-        HelmOutput::History(history) => Lines::new(history_text(&history)),
+        HelmOutput::History {
+            revisions,
+            truncated,
+        } => {
+            let mut text = history_text(&revisions);
+            if truncated {
+                text.push_str(HISTORY_INCOMPLETE);
+            }
+            Lines::new(text)
+        }
         HelmOutput::Text(text) if text.is_empty() && pane == Pane::Values => Lines::new(NO_VALUES),
         HelmOutput::Text(text) => Lines::new(text),
         HelmOutput::Releases { .. } => Lines::new(""),
@@ -232,8 +245,6 @@ fn read_clock(at: jiff::Timestamp) -> String {
 enum Load<T> {
     Loading,
     Ready(T),
-    /// helm is not installed: a message with the install hint, not a failure.
-    HelmMissing(HelmError),
     Failed(HelmError),
 }
 
@@ -245,9 +256,9 @@ pub struct HelmView {
     /// answers.
     pin: Option<Result<HelmPin, HelmError>>,
     _pinning: Task<()>,
-    /// Said of the `helm` in use when other administrators could replace it. Asked on every
-    /// read, and never remembered past this view.
-    binary_warning: Option<String>,
+    /// What the list leaves out when only some namespaces' Secrets could be read
+    /// ([`flint_core::helm::LimitedView::note`]), from the last list read.
+    limited: Option<String>,
     focus: FocusHandle,
     releases: Load<Arc<[HelmRelease]>>,
     /// When `releases` was last read successfully.
@@ -286,7 +297,7 @@ impl HelmView {
             cluster,
             pin: None,
             _pinning,
-            binary_warning: None,
+            limited: None,
             focus: cx.focus_handle(),
             releases: Load::Loading,
             read_at: None,
@@ -321,13 +332,6 @@ impl HelmView {
                 ),
                 None => (S::Watching, self.status_text()),
             },
-            Load::HelmMissing(error) => (
-                S::Ended {
-                    reason: Some(error.to_string()),
-                    pod_deleted: false,
-                },
-                error.to_string(),
-            ),
             Load::Failed(error) => (
                 S::Failed {
                     reason: error.to_string(),
@@ -343,7 +347,7 @@ impl HelmView {
     pub fn row_labels(&self) -> Vec<String> {
         match &self.releases {
             Load::Loading => vec!["Loading…".to_owned()],
-            Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
+            Load::Failed(error) => vec![error.to_string()],
             Load::Ready(releases) if releases.is_empty() => vec![EMPTY.to_owned()],
             Load::Ready(releases) => releases.iter().map(release_label).collect(),
         }
@@ -374,7 +378,7 @@ impl HelmView {
         let lines = match &self.content {
             _ if release.is_none() => Vec::new(),
             Load::Loading => vec![PANE_LOADING.to_owned()],
-            Load::HelmMissing(error) | Load::Failed(error) => vec![error.to_string()],
+            Load::Failed(error) => vec![error.to_string()],
             Load::Ready(lines) => (0..lines.len().min(STATE_MAX_LINES))
                 .map(|ix| lines.line(ix).to_owned())
                 .collect(),
@@ -391,11 +395,7 @@ impl HelmView {
 
     /// Whether this view's pin can no longer read, so only a new view can.
     fn needs_reopen(&self) -> bool {
-        matches!(self.pin, Some(Err(_)))
-            || matches!(
-                self.read_error,
-                Some(HelmError::Changed | HelmError::CredentialFileChanged)
-            )
+        matches!(self.pin, Some(Err(_))) || matches!(self.read_error, Some(HelmError::Changed))
     }
 
     fn selected_release(&self) -> Option<&HelmRelease> {
@@ -422,14 +422,7 @@ impl HelmView {
         let cluster = self.cluster.clone();
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let result = match pin {
-                Ok(pin) => {
-                    let warning = core.helm_warning(&cluster, &pin).await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.binary_warning = warning;
-                        cx.notify();
-                    });
-                    core.helm_read(&cluster, &pin, HelmQuery::List).await
-                }
+                Ok(pin) => core.helm_read(&cluster, &pin, HelmQuery::List).await,
                 Err(refused) => Err(refused),
             };
             let _ = this.update(cx, |view, cx| view.list_loaded(result, cx));
@@ -447,7 +440,15 @@ impl HelmView {
             Ok(HelmOutput::Releases {
                 releases,
                 truncated,
+                limited,
             }) => {
+                self.limited = (!limited.is_empty()).then(|| {
+                    limited
+                        .iter()
+                        .map(|limited| limited.note())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.selected = keep_selection(
@@ -465,7 +466,6 @@ impl HelmView {
             Ok(_) if kept => self.read_error = Some(HelmError::BadOutput),
             Ok(_) => self.releases = Load::Failed(HelmError::BadOutput),
             Err(error) if kept => self.read_error = Some(error),
-            Err(error @ HelmError::NotInstalled) => self.releases = Load::HelmMissing(error),
             Err(error) => self.releases = Load::Failed(error),
         }
         cx.notify();
@@ -715,7 +715,7 @@ impl HelmView {
             Load::Loading => self
                 .message("helm-pane-loading", PANE_LOADING.to_owned(), cx)
                 .into_any_element(),
-            Load::HelmMissing(error) | Load::Failed(error) => self
+            Load::Failed(error) => self
                 .message("helm-pane-error", error.to_string(), cx)
                 .into_any_element(),
             Load::Ready(lines) => {
@@ -749,8 +749,6 @@ impl DockItem for HelmView {
             Load::Ready(_) if self.needs_reopen() => TabStatus::Failed,
             Load::Ready(_) if self.read_error.is_some() => TabStatus::Retrying,
             Load::Ready(_) => TabStatus::Live,
-            // Nothing will come and nothing failed: a neutral tab, not a red one.
-            Load::HelmMissing(_) => TabStatus::Ended,
             Load::Failed(_) => TabStatus::Failed,
         }
     }
@@ -777,8 +775,9 @@ impl Render for HelmView {
         let count = self.release_count();
         let summary = match (&self.releases, self.truncated) {
             (Load::Loading, _) => "Loading…".to_owned(),
-            (Load::HelmMissing(_) | Load::Failed(_), _) => "Helm releases".to_owned(),
-            (Load::Ready(_), true) => format!("First {MAX_ROWS} releases"),
+            (Load::Failed(_), _) => "Helm releases".to_owned(),
+            (Load::Ready(_), true) if count >= MAX_ROWS => format!("First {MAX_ROWS} releases"),
+            (Load::Ready(_), true) => format!("{count} releases, list incomplete"),
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
             (Load::Ready(_), false) => format!("{count} releases"),
         };
@@ -789,9 +788,6 @@ impl Render for HelmView {
         let body = match &self.releases {
             Load::Loading => self
                 .message("helm-loading", "Loading…".to_owned(), cx)
-                .into_any_element(),
-            Load::HelmMissing(error) => self
-                .message("helm-missing", error.to_string(), cx)
                 .into_any_element(),
             Load::Failed(error) => self
                 .message("helm-error", error.to_string(), cx)
@@ -934,18 +930,18 @@ impl Render for HelmView {
                             .on_click(registry::on_click(RefreshHelmReleases)),
                     ),
             )
-            .when_some(self.binary_warning.clone(), |el, warning| {
+            .when_some(self.limited.clone(), |el, note| {
                 el.child(
                     div()
-                        .id("helm-binary-warning")
+                        .id("helm-limited-view")
                         .px_3()
                         .py_1()
                         .border_b_1()
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.warning)
-                        .aria_label(warning.clone())
-                        .child(warning)
+                        .aria_label(note.clone())
+                        .child(note)
                         .test_support(),
                 )
             })
@@ -966,9 +962,10 @@ mod tests {
     use crate::ui::support_tests::{TestWorkspace, open_workspace};
 
     use super::{
-        HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text, keep_selection,
-        pane_lines, release_label,
+        HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text,
+        keep_selection, pane_lines, release_label,
     };
+    use std::sync::Arc;
 
     fn release(name: &str, namespace: &str) -> HelmRelease {
         HelmRelease {
@@ -1006,6 +1003,7 @@ mod tests {
         let list = || HelmOutput::Releases {
             releases: [release("web", "demo")].into(),
             truncated: false,
+            limited: Vec::new(),
         };
         view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
         let (state, status, text) = view.read_with(cx, |view, _| {
@@ -1016,9 +1014,7 @@ mod tests {
         assert_ne!(state.1, "Live");
         assert_eq!(status, TabStatus::Live);
 
-        view.update(cx, |view, cx| {
-            view.list_loaded(Err(HelmError::NotStarted), cx)
-        });
+        view.update(cx, |view, cx| view.list_loaded(Err(HelmError::NotRead), cx));
         let (state, status) =
             view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
         assert!(
@@ -1026,13 +1022,13 @@ mod tests {
             "{state:?}"
         );
         assert!(
-            state.1.contains(&HelmError::NotStarted.to_string()),
+            state.1.contains(&HelmError::NotRead.to_string()),
             "{state:?}"
         );
         let at = view.read_with(cx, |view, _| super::read_clock(view.read_at.unwrap()));
         assert_eq!(
             state.1,
-            format!("List from {at}. Could not read: {}", HelmError::NotStarted),
+            format!("List from {at}. Could not read: {}", HelmError::NotRead),
         );
         assert!(!state.1.contains(".."), "{state:?}");
         assert_eq!(status, TabStatus::Retrying);
@@ -1050,9 +1046,7 @@ mod tests {
         assert_eq!(status, TabStatus::Failed);
         assert!(!crate::ui::dock_model::reopens(status, false));
         assert!(rows[0].contains("deployed"), "{rows:?}");
-        view.update(cx, |view, cx| {
-            view.list_loaded(Err(HelmError::NotStarted), cx)
-        });
+        view.update(cx, |view, cx| view.list_loaded(Err(HelmError::NotRead), cx));
         let status = view.read_with(cx, |view, _| view.tab_status());
         assert_eq!(status, TabStatus::Retrying);
         let rows = view.read_with(cx, |view, _| view.row_labels());
@@ -1089,7 +1083,10 @@ mod tests {
         let history_display = history_text(&history);
         let manifest_yaml = "apiVersion: v1\n\nkind: ConfigMap\n";
         let details = HelmOutput::Details(details.into());
-        let history = HelmOutput::History(history.into());
+        let history = HelmOutput::History {
+            revisions: history.into(),
+            truncated: false,
+        };
         let values = HelmOutput::Text(masked.as_str().into());
         let manifest = HelmOutput::Text(manifest_yaml.into());
 
@@ -1137,7 +1134,7 @@ mod tests {
             view.content = Load::Loading;
             assert_eq!(view.view_state().lines, ["Loading…"]);
 
-            let error = HelmError::NotStarted;
+            let error = HelmError::NotRead;
             let message = error.to_string();
             view.content = Load::Failed(error);
             assert_eq!(view.view_state().lines, [message]);
@@ -1155,7 +1152,7 @@ mod tests {
         });
     }
 
-    // The action opens one tab per cluster, and a cluster helm may not run on says why.
+    // The action opens one tab per cluster, and the tab answers with releases or says why not.
     #[gpui_kit::test]
     async fn the_action_opens_the_tab_and_says_why_it_cannot_read(
         cx: &mut gpui_kit::TestAppContext,
@@ -1182,18 +1179,20 @@ mod tests {
             .unwrap();
             t.wait_for_element(cx, "helm-releases-view").await;
         }
-        // Without `helm` on this machine's `PATH` the list says so; with one, it fails: either way
-        // the tab answers with a message.
+        // No `helm` is needed: the tab answers whether or not this machine has one.
         cx.wait_for(t.window, crate::ui::support_tests::WAIT, |window, _| {
-            window.try_find("helm-error").is_some() || window.try_find("helm-missing").is_some()
+            window.try_find("helm-error").is_some()
+                || window.try_find("helm-empty").is_some()
+                || window
+                    .try_find("helm-count")
+                    .is_some_and(|e| e.label().is_some_and(|l| l != "Loading…"))
         })
         .await;
     }
 
-    // UP-72: no helm installed is a message with the install hint on a neutral tab; any other
-    // failure keeps the red failed state.
+    // A list that could not be read at all is a red failed tab with the reason.
     #[gpui_kit::test]
-    async fn a_missing_helm_is_a_message_and_a_failure_is_not(cx: &mut gpui_kit::TestAppContext) {
+    async fn a_list_that_fails_is_a_failed_tab(cx: &mut gpui_kit::TestAppContext) {
         use crate::ui::dock::TabStatus;
         use crate::ui::support_tests::WAIT;
         use crate::ui::view_state::TabStatusState;
@@ -1209,7 +1208,11 @@ mod tests {
         .unwrap();
         t.wait_for_element(cx, "helm-releases-view").await;
         cx.wait_for(t.window, WAIT, |window, _| {
-            window.try_find("helm-error").is_some() || window.try_find("helm-missing").is_some()
+            window.try_find("helm-error").is_some()
+                || window.try_find("helm-empty").is_some()
+                || window
+                    .try_find("helm-count")
+                    .is_some_and(|e| e.label().is_some_and(|l| l != "Loading…"))
         })
         .await;
         let view = t
@@ -1218,24 +1221,14 @@ mod tests {
             .unwrap();
 
         view.update(cx, |view, cx| {
-            view.list_loaded(Err(HelmError::NotInstalled), cx)
-        });
-        t.wait_for_element(cx, "helm-missing").await;
-        assert!(
-            t.label(cx, "helm-missing")
-                .is_some_and(|text| text.contains("https://helm.sh/docs/intro/install/"))
-        );
-        assert!(t.label(cx, "helm-error").is_none());
-        let (state, status) =
-            view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
-        assert!(matches!(state.0, TabStatusState::Ended { .. }), "{state:?}");
-        assert_eq!(status, TabStatus::Ended);
-
-        view.update(cx, |view, cx| {
-            view.list_loaded(Err(HelmError::NotStarted), cx)
+            view.releases = Load::Loading;
+            view.list_loaded(Err(HelmError::NotRead), cx)
         });
         t.wait_for_element(cx, "helm-error").await;
-        assert!(t.label(cx, "helm-missing").is_none());
+        assert_eq!(
+            t.label(cx, "helm-error").as_deref(),
+            Some(HelmError::NotRead.to_string().as_str())
+        );
         let (state, status) =
             view.read_with(cx, |view, _| (view.status_state(), view.tab_status()));
         assert!(
@@ -1245,8 +1238,8 @@ mod tests {
         assert_eq!(status, TabStatus::Failed);
     }
 
-    // A tab that could not run at first stays on the definition it opened on: a refresh after
-    // the context moved to another server is refused and starts nothing.
+    // A tab that could not read at first stays on the definition it opened on: a refresh after
+    // the context moved to another server is refused and reads nothing there.
     #[gpui_kit::test]
     async fn a_refresh_does_not_adopt_a_new_server(cx: &mut gpui_kit::TestAppContext) {
         use crate::ui::support_tests::{WAIT, kubeconfig_yaml, open_workspace_with};
@@ -1254,24 +1247,9 @@ mod tests {
         use flint_core::helm::HelmError;
         use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options};
         use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-        use std::os::unix::fs::PermissionsExt as _;
 
         let server = FakeApiServer::start_blocking(Options::default()).unwrap();
-        let scripts = tempfile::tempdir().unwrap();
-        let ran = scripts.path().join("ran");
-        let helm = scripts.path().join("fake-helm");
-        std::fs::write(
-            &helm,
-            format!("#!/bin/sh\nprintf x >> '{}'\nprintf '[]'\n", ran.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helm, std::fs::Permissions::from_mode(0o755)).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("settings.toml"),
-            format!("helm = \"{}\"\n", helm.display()),
-        )
-        .unwrap();
         let file = dir.path().join("kubeconfig");
         let path = file.clone();
         let t = open_workspace_with(cx, dir.path(), move |_, servers| {
@@ -1303,12 +1281,31 @@ mod tests {
                 .is_some_and(|e| e.label() == Some(changed.as_str()))
         })
         .await;
-        assert!(!ran.exists(), "helm never started on the new server");
+        // Every Helm read starts with a list of Helm's records (`owner=helm`) or a fetch of one
+        // by name. Other views may list Secrets once the context connects; Helm's never do.
+        let storage = [
+            flint_e2e::fake_api::Gvr::core("secrets"),
+            flint_e2e::fake_api::Gvr::core("configmaps"),
+        ];
+        let helm_reads = server
+            .requests()
+            .iter()
+            .filter(|r| storage.iter().any(|gvr| r.is_about(gvr)))
+            .filter(|r| {
+                r.path.contains("/sh.helm.release.v1.")
+                    || r.parsed_query()
+                        .label_selector
+                        .is_some_and(|s| s.contains("owner=helm"))
+            })
+            .count();
+        assert_eq!(helm_reads, 0, "Helm read on the new server");
     }
 
-    // The warning about the binary is on screen with an accessible name, and blocks nothing.
+    // A limited view says what it leaves out, with an accessible name, and blocks nothing; a
+    // full list read after it clears the note.
     #[gpui_kit::test]
-    async fn the_view_shows_the_binary_warning(cx: &mut gpui_kit::TestAppContext) {
+    async fn the_view_says_when_it_is_limited(cx: &mut gpui_kit::TestAppContext) {
+        use flint_core::helm::{Driver, LimitedView};
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
         t.dispatch(
@@ -1322,16 +1319,62 @@ mod tests {
             .workspace
             .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
             .unwrap();
+        let secrets = LimitedView {
+            driver: Driver::Secrets,
+            read: vec!["demo".to_owned()],
+            unread: 3,
+        };
+        let config_maps = LimitedView {
+            driver: Driver::ConfigMaps,
+            read: Vec::new(),
+            unread: 4,
+        };
+        let list = |limited: Vec<LimitedView>| HelmOutput::Releases {
+            releases: [release("web", "demo")].into(),
+            truncated: false,
+            limited,
+        };
         view.update(cx, |view, cx| {
-            view.binary_warning = Some("Other administrators could replace /x/helm".into());
-            cx.notify();
+            view.list_loaded(Ok(list(vec![secrets.clone(), config_maps.clone()])), cx)
         });
-        t.wait_for_element(cx, "helm-binary-warning").await;
+        t.wait_for_element(cx, "helm-limited-view").await;
         assert_eq!(
-            t.label(cx, "helm-binary-warning").as_deref(),
-            Some("Other administrators could replace /x/helm")
+            t.label(cx, "helm-limited-view"),
+            Some(format!("{} {}", secrets.note(), config_maps.note()))
         );
         t.wait_for_element(cx, "helm-refresh").await;
+        view.update(cx, |view, cx| view.list_loaded(Ok(list(Vec::new())), cx));
+        let cleared = view.read_with(cx, |view, _| view.limited.is_none());
+        assert!(cleared);
+    }
+
+    // A history that leaves revisions out says so after its last row.
+    #[test]
+    fn an_incomplete_history_says_so() {
+        let revisions: Arc<[HelmRevision]> = [HelmRevision {
+            revision: 3,
+            updated: String::new(),
+            status: "deployed".to_owned(),
+            chart: "web-1.0.0".to_owned(),
+            description: "Deployed.".to_owned(),
+        }]
+        .into();
+        let lines = pane_lines(
+            Pane::History,
+            HelmOutput::History {
+                revisions: revisions.clone(),
+                truncated: true,
+            },
+        );
+        assert_eq!(lines.line(1), HISTORY_INCOMPLETE.trim_end());
+        let complete = pane_lines(
+            Pane::History,
+            HelmOutput::History {
+                revisions,
+                truncated: false,
+            },
+        );
+        assert!(complete.line(1).is_empty());
     }
 
     #[test]

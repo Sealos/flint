@@ -85,15 +85,15 @@ pub(super) fn open_forward(
         .expect("a valid response")
 }
 
-/// A 503 whose body goes on until the client hangs up.
-pub(super) fn endless_error() -> Response<Body> {
+/// An error answer with `status` whose body goes on until the client hangs up.
+pub(super) fn endless_error(status: u16) -> Response<Body> {
     let chunks = futures::stream::unfold((), |()| async {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         let chunk = hyper::body::Frame::data(bytes::Bytes::from_static(&[b'x'; 4096]));
         Some((Ok::<_, std::io::Error>(chunk), ()))
     });
     Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .status(status)
         .body(http_body_util::StreamBody::new(Box::pin(chunks)).boxed_unsync())
         .expect("a valid response")
 }

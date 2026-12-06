@@ -2799,9 +2799,14 @@ impl Render for ResourceList {
                                     )
                                     .track_scroll(&self.scroll)
                                     .flex_1()
-                                    .text_sm(),
+                                    .text_sm()
+                                    // Observed: the rows' own viewport, below the header.
+                                    .test_support(),
                                 ),
-                        ),
+                        )
+                        // Observed: automation presses a row wider than the pane where it is
+                        // in view, inside this viewport.
+                        .test_support(),
                 )
                 .child(list_scrollbars(&self.hscroll, &self.scroll))
                 .into_any_element(),
