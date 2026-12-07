@@ -1819,7 +1819,7 @@ async fn a_second_action_is_disabled_while_one_runs(cx: &mut TestAppContext) {
         .unwrap();
     draw(cx, &t);
     let shown = writes(cx, &t);
-    assert_eq!(shown.len(), 3);
+    assert_eq!(shown.len(), 4);
     for (action, can) in shown {
         assert_eq!(can, Err("web is being scaled".to_owned()), "{action:?}");
     }

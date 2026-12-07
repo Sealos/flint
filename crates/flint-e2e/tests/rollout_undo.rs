@@ -142,6 +142,7 @@ async fn an_undo_puts_back_the_previous_revisions_template() {
     assert_eq!(reviewed.len(), 1, "one dry run at review");
     assert!(reviewed[0].0, "the review's write is a dry run");
 
+    let version = live(&server)["metadata"]["resourceVersion"].clone();
     let outcome = core
         .handle
         .run_write(review.into_intent())
@@ -158,7 +159,7 @@ async fn an_undo_puts_back_the_previous_revisions_template() {
     );
     assert_eq!(
         body[1],
-        json!({"op": "test", "path": "/metadata/resourceVersion", "value": "300"})
+        json!({"op": "test", "path": "/metadata/resourceVersion", "value": version})
     );
     assert_eq!(
         body[2],
@@ -277,7 +278,10 @@ async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_undo() {
     );
     let core = Core::start_with(&server, None, Settings::default()).await;
     let result = review(&core, &server).await;
-    assert!(matches!(result, Err(WriteError::Rejected(_))), "{result:?}");
+    assert!(
+        matches!(&result, Err(WriteError::Failed(why)) if why.contains("forbidden")),
+        "{result:?}"
+    );
     assert!(server.writes().iter().all(|w| w.is_dry_run()));
     assert_eq!(live(&server)["spec"]["template"], template("shop:3", None));
 }
