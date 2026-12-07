@@ -1592,8 +1592,12 @@ fn up_82_choose_clusters_from_the_keyboard() -> Result<()> {
     // The notice goes by itself, so the next one is the collapsed sidebar's own.
     until(
         "the notice to go",
-        || app.state().unwrap_or_default()["banners"].to_string(),
-        |banners| !banners.contains("action-error"),
+        || app.state().ok().map(|state| state["banners"].to_string()),
+        |banners| {
+            banners
+                .as_ref()
+                .is_some_and(|banners| !banners.contains("action-error"))
+        },
     )?;
     app.dispatch("workspace::ToggleClusterSidebar", Value::Null)?;
     app.wait_for("/panes/clusters_collapsed", Equals(true.into()))?;
@@ -1667,18 +1671,20 @@ fn up_82_a_row_menu_closes_when_its_cluster_changes() -> Result<()> {
 }
 
 // covers UP-83: cancelling an edit writes nothing, a member gone from kubeconfig can still be
-// taken out, one that stays keeps its saved server, and editing contacts no cluster.
+// taken out, one that stays keeps its saved server (also where its context has since moved), and
+// editing contacts no cluster.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_83_cancel_an_edit_and_remove_a_member_gone_from_kubeconfig() -> Result<()> {
     const GONE: &str = "kind-fake-gone";
     let two = TwoClusters::start()?;
-    let (a, b) = (two.a.url().to_string(), two.b.url().to_string());
+    // b was saved on another server than its context names now.
+    let (a, b) = (two.a.url().to_string(), "https://b-saved.invalid");
     let settings = saved_set_toml(
         "regions",
         &[
             (A, a.clone()),
-            (B, b.clone()),
+            (B, b.to_owned()),
             (GONE, "https://gone.invalid".to_owned()),
         ],
     );
@@ -1690,10 +1696,9 @@ fn up_83_cancel_an_edit_and_remove_a_member_gone_from_kubeconfig() -> Result<()>
         app.dispatch("cluster_sets::EditClusterSet", json!({"name": "regions"}))?;
         app.wait_for("/sets/editing", Equals("regions".into()))?;
         app.wait_for("/sets/picked", Equals(json!([A, B, GONE])))?;
-        app.dispatch(
-            "cluster_sets::TogglePickedCluster",
-            json!({"cluster": GONE}),
-        )?;
+        let remove = format!("remove-member-{GONE}");
+        app.wait_for_stable_bounds(&remove)?;
+        app.click(&remove)?;
         app.wait_for("/sets/picked", Equals(json!([A, B])))?;
         Ok(())
     };
@@ -1715,10 +1720,7 @@ fn up_83_cancel_an_edit_and_remove_a_member_gone_from_kubeconfig() -> Result<()>
         .iter()
         .map(|m| (m["context"].as_str(), m["server"].as_str()))
         .collect();
-    assert_eq!(
-        members,
-        [(Some(A), Some(a.as_str())), (Some(B), Some(b.as_str()))]
-    );
+    assert_eq!(members, [(Some(A), Some(a.as_str())), (Some(B), Some(b))]);
     assert!(!written.contains_key("watched_clusters"), "{written}");
 
     app.quit()?;
