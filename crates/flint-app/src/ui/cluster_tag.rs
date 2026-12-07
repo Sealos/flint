@@ -1,14 +1,19 @@
 //! A cluster's colour tag (ADR-0014): the dot in its sidebar row, the strip over the detail
-//! pane, and the row menu's submenu that sets or clears it. A tag is cosmetic and always has a
-//! name for assistive technology, so colour is never the only signal.
+//! pane, the mark on every write confirmation, and the row menu's submenu that sets or clears
+//! it. A tag is cosmetic and always has a name for assistive technology, so colour is never the
+//! only signal.
 
+use flint_core::protection::Protection;
 use flint_core::settings::{ClusterTag, server_identity};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Root, Theme, h_flex};
+use gpui_kit::component::{Icon, Root, Sizable as _, Theme, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::clusters::ClustersModel;
+use super::icons::FlintIcon;
 use super::menu_fit::wrapped_label;
 use super::registry::{self, ClearClusterTag, SetClusterTag};
 use super::theme::cluster_tag_color;
@@ -47,6 +52,147 @@ pub fn tag_strip(tag: ClusterTag, theme: &Theme) -> impl IntoElement {
         .bg(cluster_tag_color(tag, theme))
         .role(Role::Image)
         .aria_label(tag_text(tag))
+        .test_support()
+}
+
+/// What a write confirmation shows of a cluster it would change: its colour tag and whether
+/// Flint may change it now. For display only: the core's gate decides, whatever this says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMark {
+    pub cluster: String,
+    pub tag: Option<ClusterTag>,
+    pub protection: Protection,
+    /// The core refuses writes on the cluster's definition until it can confirm it.
+    pub writes_paused: bool,
+}
+
+impl ClusterMark {
+    /// `cluster` as `model` shows it now; [`ClusterMark::unknown`] if it has no such context.
+    pub fn of(model: &ClustersModel, cluster: &str) -> Self {
+        match model.clusters.iter().find(|c| c.info.name == cluster) {
+            Some(summary) => Self {
+                cluster: cluster.to_owned(),
+                tag: model.cluster_tag(summary),
+                protection: model.protection(summary),
+                writes_paused: model.writes_paused(summary),
+            },
+            None => Self::unknown(cluster),
+        }
+    }
+
+    /// A cluster Flint no longer knows: protected, as the gate treats it.
+    pub fn unknown(cluster: &str) -> Self {
+        Self {
+            cluster: cluster.to_owned(),
+            tag: None,
+            protection: Protection::Protected,
+            writes_paused: false,
+        }
+    }
+
+    /// The access the mark shows, in words: as the cluster's header and lock say it.
+    fn access_text(&self) -> &'static str {
+        if self.writes_paused {
+            return "Writes paused";
+        }
+        match self.protection {
+            Protection::Protected => "Protected: read-only",
+            Protection::Local => "On this machine",
+            Protection::Unlocked => "Unlocked until Flint quits",
+            Protection::Trusted => "Trusted",
+        }
+    }
+
+    /// The access mark's icon: the cluster lock's, a closed lock while nothing may be written.
+    fn icon(&self) -> FlintIcon {
+        match self.protection {
+            _ if self.writes_paused => FlintIcon::Lock,
+            Protection::Protected => FlintIcon::Lock,
+            Protection::Local | Protection::Unlocked => FlintIcon::LockOpen,
+            Protection::Trusted => FlintIcon::ShieldCheck,
+        }
+    }
+
+    /// The mark's name for assistive technology: the cluster, its tag and its access.
+    pub fn label(&self) -> String {
+        let tag = self.tag.map_or("no colour tag".to_owned(), |tag| {
+            format!("colour tag {}", tag.label())
+        });
+        let access = self.access_text().to_lowercase();
+        format!(
+            "{}: {tag}, {access}",
+            flint_core::display::single_line(&self.cluster)
+        )
+    }
+}
+
+/// The marks of the clusters a write confirmation is about, one each, wrapping as they need.
+/// The cluster is named only when there are several: one cluster is named on the line under.
+pub fn marks_row(marks: &[ClusterMark], theme: &Theme) -> impl IntoElement + use<> {
+    let named = marks.len() > 1;
+    h_flex()
+        .id("confirm-cluster-marks")
+        .flex_wrap()
+        .gap_x_3()
+        .gap_y_1()
+        .mb_1()
+        .text_xs()
+        .children(
+            marks
+                .iter()
+                .enumerate()
+                .map(|(i, mark)| mark_chip(i, mark, named, theme)),
+        )
+        .test_support()
+}
+
+fn mark_chip(i: usize, mark: &ClusterMark, named: bool, theme: &Theme) -> impl IntoElement {
+    let access_color = match mark.protection {
+        _ if mark.writes_paused => theme.foreground,
+        Protection::Protected => theme.foreground,
+        Protection::Unlocked => theme.warning,
+        Protection::Local | Protection::Trusted => theme.muted_foreground,
+    };
+    h_flex()
+        .id(("confirm-cluster-mark", i))
+        .flex_none()
+        .gap_1()
+        .items_center()
+        .aria_label(mark.label())
+        .when(named, |el| {
+            el.child(
+                div()
+                    .whitespace_nowrap()
+                    .child(flint_core::display::single_line(&mark.cluster)),
+            )
+        })
+        .when_some(mark.tag, |el, tag| {
+            el.child(
+                div()
+                    .flex_none()
+                    .size_2()
+                    .rounded_full()
+                    .bg(cluster_tag_color(tag, theme)),
+            )
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(theme.muted_foreground)
+                    .child(tag.label()),
+            )
+        })
+        .child(
+            Icon::new(mark.icon())
+                .xsmall()
+                .flex_none()
+                .text_color(access_color),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_color(access_color)
+                .child(mark.access_text()),
+        )
         .test_support()
 }
 
@@ -177,6 +323,57 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), ClusterTag::ALL.len());
+    }
+
+    // #1072: a confirmation's mark names the cluster, its tag and its access in words, so neither
+    // the colour nor the lock icon is the only signal.
+    #[test]
+    fn a_cluster_mark_says_its_tag_and_protection() {
+        use flint_core::protection::Protection;
+
+        use super::ClusterMark;
+
+        let mark = |tag, protection, writes_paused| ClusterMark {
+            cluster: "prod".into(),
+            tag,
+            protection,
+            writes_paused,
+        };
+        let cases = [
+            (
+                mark(Some(ClusterTag::Red), Protection::Protected, false),
+                "prod: colour tag Red, protected: read-only",
+            ),
+            (
+                mark(Some(ClusterTag::Green), Protection::Unlocked, false),
+                "prod: colour tag Green, unlocked until Flint quits",
+            ),
+            (
+                mark(None, Protection::Trusted, false),
+                "prod: no colour tag, trusted",
+            ),
+            (
+                mark(None, Protection::Local, false),
+                "prod: no colour tag, on this machine",
+            ),
+            (
+                mark(Some(ClusterTag::Blue), Protection::Trusted, true),
+                "prod: colour tag Blue, writes paused",
+            ),
+        ];
+        for (mark, label) in cases {
+            assert_eq!(mark.label(), label);
+        }
+        // A context Flint no longer knows is shown as the gate treats it: protected.
+        assert_eq!(
+            ClusterMark::unknown("gone").label(),
+            "gone: no colour tag, protected: read-only"
+        );
+        // One name per line: a context cannot be written to read as two marks.
+        assert_eq!(
+            ClusterMark::unknown("a\nb").label(),
+            ClusterMark::unknown("a\nb").label().replace('\n', " ")
+        );
     }
 
     // covers UP-83: the dot and the strip are named nodes, not only test metadata.
