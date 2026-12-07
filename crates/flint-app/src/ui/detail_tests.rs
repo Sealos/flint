@@ -914,17 +914,18 @@ async fn measure_frame_cost_with_a_large_yaml_document(cx: &mut TestAppContext) 
     eprintln!("large YAML: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
 }
 
-/// How many characters the long annotation has: far more than the pane fits.
-const LONG_VALUE: usize = 400;
+/// How long the annotation's key is: far more than the pane fits.
+const LONG_KEY: usize = 400;
 
-/// A pod whose annotation is far wider than the pane.
+/// A pod whose annotation is far wider than the pane. In its key: a long value would be written
+/// as a folded block of short lines.
 fn long_line_pod() -> ObjectDetail {
     fetched(
         json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {
                 "name": "api", "namespace": "demo", "uid": "uid-api", "resourceVersion": "1",
-                "annotations": {"example.com/note": "x".repeat(LONG_VALUE)}
+                "annotations": {"x".repeat(LONG_KEY): "note"}
             },
             "spec": {"containers": [{"name": "app", "image": "nginx"}]}
         }),
@@ -949,7 +950,7 @@ fn yaml_layout(
         let long = editor
             .value()
             .lines()
-            .position(|line| line.contains("example.com/note") && line.len() > LONG_VALUE)
+            .position(|line| line.len() > LONG_KEY)
             .expect("the annotation is one line of the YAML");
         let height = |row| f32::from(editor.row_bounds(row).expect("laid out").size.height);
         let past = editor.input_bounds().right() - window.viewport_size().width;
