@@ -982,7 +982,16 @@ pub mod combined {
             members: Vec<CombinedMember>,
             sources: &MemberSources,
         ) -> Result<Self, CombineError> {
-            let usage = CombinedUsage::new(&members, sources);
+            Self::with_usage_after(members, sources, None)
+        }
+
+        /// [`Self::with_usage`], keeping the usage values `previous` already holds.
+        pub(in crate::ui) fn with_usage_after(
+            members: Vec<CombinedMember>,
+            sources: &MemberSources,
+            previous: Option<&CombinedUsage>,
+        ) -> Result<Self, CombineError> {
+            let usage = CombinedUsage::new(&members, sources, previous);
             let kind = members.first().map(|m| m.snapshot.kind.clone());
             let feed_of: HashMap<ClusterId, Feed> = members
                 .iter()

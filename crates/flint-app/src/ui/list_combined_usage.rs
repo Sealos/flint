@@ -7,22 +7,36 @@ use std::sync::Arc;
 
 use flint_core::combined::{CombinedCell, CombinedMember, RowRef};
 use flint_core::thresholds::Thresholds;
-use flint_core::{ClusterId, ColumnRole};
+use flint_core::{ClusterId, ColumnRole, KindSnapshot};
 
 use super::list_model::combined::CombinedSource;
 use super::list_usage::{self, UsageSource, UsageValues};
 
 pub(super) type MemberSources = BTreeMap<ClusterId, (UsageSource, Thresholds)>;
 
+/// One member's values, and the rows and readings they were worked out from.
+#[derive(Clone, Debug)]
+struct MemberUsage {
+    snapshot: Arc<KindSnapshot>,
+    source: UsageSource,
+    shown: (Arc<UsageValues>, Thresholds),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct CombinedUsage {
-    values: HashMap<ClusterId, (Arc<UsageValues>, Thresholds)>,
+    values: HashMap<ClusterId, MemberUsage>,
     pub hint: Option<String>,
     widest: [usize; 2],
 }
 
 impl CombinedUsage {
-    pub fn new(members: &[CombinedMember], sources: &MemberSources) -> Self {
+    /// Working a member's values out walks its rows, so those of `previous` are kept while
+    /// its rows and readings are the same.
+    pub fn new(
+        members: &[CombinedMember],
+        sources: &MemberSources,
+        previous: Option<&Self>,
+    ) -> Self {
         let mut usage = Self::default();
         let mut missing = Vec::new();
         let mut no_feed = Vec::new();
@@ -36,7 +50,15 @@ impl CombinedUsage {
                 _ => {}
             }
             if source.shows_columns() && !member.snapshot.columns.is_empty() {
-                let values = source.values(&member.snapshot.rows);
+                let values = previous
+                    .and_then(|p| p.values.get(&member.snapshot.cluster))
+                    .filter(|kept| {
+                        Arc::ptr_eq(&kept.snapshot, &member.snapshot) && kept.source == *source
+                    })
+                    .map_or_else(
+                        || Arc::new(source.values(&member.snapshot.rows)),
+                        |kept| kept.shown.0.clone(),
+                    );
                 for (i, role) in [ColumnRole::CpuUsage, ColumnRole::MemoryUsage]
                     .into_iter()
                     .enumerate()
@@ -45,7 +67,11 @@ impl CombinedUsage {
                 }
                 usage.values.insert(
                     member.snapshot.cluster.clone(),
-                    (Arc::new(values), *thresholds),
+                    MemberUsage {
+                        snapshot: member.snapshot.clone(),
+                        source: source.clone(),
+                        shown: (values, *thresholds),
+                    },
                 );
             }
         }
@@ -83,6 +109,7 @@ impl CombinedSource {
         self.usage
             .values
             .get(self.list.members()[at.member()].cluster())
+            .map(|member| &member.shown)
     }
 
     pub(super) fn cell(&self, at: RowRef, col: usize, now: i64) -> CombinedCell<'_> {

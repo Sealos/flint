@@ -1604,9 +1604,12 @@ impl Workspace {
             return;
         }
         let members = self.combined_members(&run.snapshots, cx);
-        let usage = run.usage.sources.clone();
-        let inputs = usage.clone();
-        let job = cx.background_spawn(async move { CombinedSource::with_usage(members, &inputs) });
+        let sources = run.usage.sources.clone();
+        let revoked = run.usage.revoked;
+        let previous = run.list.read(cx).latest_usage();
+        let job = cx.background_spawn(async move {
+            CombinedSource::with_usage_after(members, &sources, Some(&previous))
+        });
         let task = cx.spawn(async move |this, cx| {
             let built = job.await;
             let _ = this.update(cx, |ws, cx| {
@@ -1615,8 +1618,8 @@ impl Workspace {
                 };
                 run.building = false;
                 let again = std::mem::take(&mut run.rebuild);
-                // Readings revoked while it was built: build again without them.
-                let stale = !Arc::ptr_eq(&usage, &run.usage.sources);
+                // Readings taken away while it was built: build again without them.
+                let stale = revoked != run.usage.revoked;
                 if !stale && let Ok(source) = built {
                     run.list.update(cx, |list, cx| list.set_source(source, cx));
                 }

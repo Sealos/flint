@@ -343,3 +343,29 @@ async fn a_late_show_pods_answer_keeps_the_new_set_list(cx: &mut TestAppContext)
         assert!(run.list.read(cx).objects_label().is_none());
     });
 }
+
+// A member that lists workloads but not pods says so on the entry, before it is chosen.
+#[gpui_kit::test]
+async fn show_pods_is_refused_on_a_member_that_lists_no_pods(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    let blocked = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.show_pods_blocked("kind-beta", cx))
+    };
+    assert_eq!(blocked(cx), None);
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: "kind-beta".into(),
+            generation: CURRENT_GENERATION,
+            discovery: Some(Arc::new(discovery(Vec::new()))),
+            error: None,
+        },
+    );
+    cx.run_until_parked();
+    assert_eq!(blocked(cx).as_deref(), Some("kind-beta does not list pods"));
+}

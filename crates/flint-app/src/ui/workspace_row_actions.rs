@@ -139,7 +139,12 @@ impl Workspace {
             return Some(why);
         }
         if self.sets.is_open() {
-            return self.set_row_refusal(cluster, cx);
+            return self.set_row_refusal(cluster, cx).or_else(|| {
+                self.member_pods_entry(cluster, cx).is_none().then(|| {
+                    let shown = self.cluster_names(cx).exact(cluster);
+                    format!("{shown} does not list pods")
+                })
+            });
         }
         if self.cluster.as_deref() != Some(cluster) {
             return Some(format!(
@@ -175,10 +180,6 @@ impl Workspace {
         };
         // A quorum read, on the connection the row was read on: the list shown is what the
         // workload has now.
-        if self.sets.is_open() && self.member_pods_entry(&a.cluster, cx).is_none() {
-            self.no_member_pods(&a.cluster, cx);
-            return;
-        }
         let core = self.session_core(self.sets.member(&a.cluster), cx);
         let pin = a.pin();
         #[cfg(test)]
@@ -257,8 +258,8 @@ impl Workspace {
             return;
         }
         if self.sets.is_open() {
+            // `check_show_pods` above found it.
             let Some(entry) = self.member_pods_entry(&a.cluster, cx) else {
-                self.no_member_pods(&a.cluster, cx);
                 return;
             };
             let mut combined = flint_core::combined::CombinedObjects::default();
@@ -296,14 +297,6 @@ impl Workspace {
             .navigation
             .entry(&KindId::pods())
             .cloned()
-    }
-
-    fn no_member_pods(&mut self, cluster: &str, cx: &mut Context<Self>) {
-        let shown = self.cluster_names(cx).exact(cluster);
-        self.refuse(
-            show_pods_refused(&format!("{shown} does not list pods")),
-            cx,
-        );
     }
 
     fn open_narrowed_pods(

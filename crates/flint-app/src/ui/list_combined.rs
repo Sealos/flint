@@ -36,6 +36,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::cluster_tag::tag_dot;
+use super::super::list_combined_usage::CombinedUsage;
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
 };
@@ -492,6 +493,11 @@ impl CombinedResourceList {
         if let Some(line) = model::line_of(&self.shown.list, &self.view, wanted) {
             self.select_line(line, window, cx);
         }
+    }
+
+    /// What the newest source drew its usage from, for the next one to reuse.
+    pub(in crate::ui) fn latest_usage(&self) -> Arc<CombinedUsage> {
+        self.latest.usage.clone()
     }
 
     /// Revoke the readings immediately, including a view calculation still in flight.

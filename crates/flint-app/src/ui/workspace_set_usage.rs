@@ -17,6 +17,9 @@ type Gates = BTreeMap<ClusterId, (Option<ReadPin>, Thresholds)>;
 pub(super) struct SetUsage {
     pub sources: Arc<MemberSources>,
     gates: Arc<Gates>,
+    /// How many times readings were taken away: a build started before the last time still
+    /// holds them. Newer readings do not count, or a busy set would publish nothing.
+    pub revoked: u64,
     follow: Task<()>,
 }
 
@@ -25,6 +28,7 @@ impl Default for SetUsage {
         Self {
             sources: Arc::default(),
             gates: Arc::default(),
+            revoked: 0,
             follow: Task::ready(()),
         }
     }
@@ -116,6 +120,7 @@ impl Workspace {
         for (cluster, (pin, _)) in run.usage.gates.iter() {
             if pin.is_some() && gates.get(cluster).is_none_or(|(now, _)| now != pin) {
                 Arc::make_mut(&mut run.usage.sources).remove(cluster);
+                run.usage.revoked += 1;
                 run.list
                     .update(cx, |list, cx| list.forget_usage(cluster, cx));
             }
@@ -144,6 +149,7 @@ impl Workspace {
                     .get(cluster)
                     .is_some_and(|(s, _)| s.has_readings())
             {
+                run.usage.revoked += 1;
                 run.list
                     .update(cx, |list, cx| list.forget_usage(cluster, cx));
             }
@@ -206,7 +212,16 @@ mod tests {
             gates
         });
         cx.run_until_parked();
+        // Newer readings leave a build in flight publishable; taking readings away does not.
+        let newer = Arc::new((*sources).clone());
         t.workspace.update(cx, |ws, cx| {
+            let before = ws.sets.running.as_ref().unwrap().usage.revoked;
+            ws.set_usage_sources(&gates, newer, cx);
+            assert_eq!(ws.sets.running.as_ref().unwrap().usage.revoked, before);
+        });
+        cx.run_until_parked();
+        t.workspace.update(cx, |ws, cx| {
+            let revoked = ws.sets.running.as_ref().unwrap().usage.revoked;
             let list = ws.sets.running.as_ref().unwrap().list.clone();
             let cpu = |cluster: &str, cx: &App| {
                 list.read(cx)
@@ -220,6 +235,7 @@ mod tests {
             };
             assert_eq!(cpu("kind-beta", cx), "9m");
             ws.discard_member_for_test("kind-beta", cx);
+            assert!(ws.sets.running.as_ref().unwrap().usage.revoked > revoked);
             ws.set_usage_sources(&gates, sources, cx);
             assert_eq!(cpu("kind-beta", cx), "");
             assert_eq!(cpu("kind-alpha", cx), "9m");

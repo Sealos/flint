@@ -1372,3 +1372,40 @@ fn missing_metrics_name_the_members_and_hide_columns_when_none_can_show_them() {
         Some("No metrics-server on shown-b. No CPU and memory readings from shown-a.")
     );
 }
+
+#[test]
+fn unchanged_members_keep_their_usage_values() {
+    use crate::ui::list_combined_usage::MemberSources;
+    use crate::ui::list_usage::UsageSource;
+    use flint_core::thresholds::Thresholds;
+
+    let listed = |cluster: &str| {
+        member(
+            snapshot(cluster, "Status", &[("same", "ok")], SyncState::Synced),
+            cluster,
+            None,
+        )
+    };
+    let mut members = vec![listed("a"), listed("b")];
+    let sources: MemberSources = ["a", "b"]
+        .map(|c| (c.into(), (UsageSource::Unknown, Thresholds::default())))
+        .into();
+    let first = CombinedSource::with_usage(members.clone(), &sources).unwrap();
+    // Only b's rows changed: a's values are the ones already worked out.
+    members[1] = listed("b");
+    let next =
+        CombinedSource::with_usage_after(members.clone(), &sources, Some(&first.usage)).unwrap();
+    let values = |source: &CombinedSource, member: usize| {
+        let view = source.list.compute(&CombinedQuery::default(), 0);
+        source.usage_values(view.rows()[member]).unwrap().0.clone()
+    };
+    assert!(Arc::ptr_eq(&values(&first, 0), &values(&next, 0)));
+    assert!(!Arc::ptr_eq(&values(&first, 1), &values(&next, 1)));
+
+    // New readings of the same rows are worked out again.
+    let mut sources = sources;
+    sources.get_mut("a").unwrap().0 = UsageSource::Nodes(Default::default(), None);
+    let read = CombinedSource::with_usage_after(members, &sources, Some(&next.usage)).unwrap();
+    assert!(!Arc::ptr_eq(&values(&next, 0), &values(&read, 0)));
+    assert!(Arc::ptr_eq(&values(&next, 1), &values(&read, 1)));
+}
