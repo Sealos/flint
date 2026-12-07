@@ -34,6 +34,19 @@ impl ClustersModel {
 
 const EKS: &str = "arn:aws:eks:eu-west-1:123456789012:cluster/payments-prod";
 
+// covers UP-06
+#[gpui_kit::test]
+async fn set_appearance_preserves_the_pending_error(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |model, _| {
+        let notice = "The active cluster was removed";
+        model.last_error = Some(notice.to_owned());
+        model.set_appearance(flint_core::Appearance::Dark);
+        assert_eq!(model.last_error.as_deref(), Some(notice));
+    });
+}
+
 // covers UP-01: every context once, across `KUBECONFIG`-style files and a path from settings,
 // the first definition winning. An EKS ARN shows its short name, with the full context in the
 // tooltip. Nothing connects until a row is clicked.
