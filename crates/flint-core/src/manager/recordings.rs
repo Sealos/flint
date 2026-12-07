@@ -46,6 +46,8 @@ const BUFFER_LINES: usize = 10_000;
 const BUFFER_BYTES: usize = 32 * 1024 * 1024;
 /// Most containers of one pod recorded.
 const MAX_CONTAINERS: usize = 16;
+/// Most recordings running at once: each holds its feeds' buffers and its held lines.
+pub(crate) const MAX_RECORDINGS: usize = 8;
 /// Times a start waits for an ending recording of the same target before it gives up.
 const START_TRIES: usize = 3;
 /// How long quitting waits for the recordings to end and the store to close.
@@ -57,6 +59,18 @@ pub(super) struct Entry {
     pub(super) stop: Option<oneshot::Sender<()>>,
     /// Set once the capture has ended: whether the store recorded the end.
     pub(super) ended: watch::Receiver<Option<bool>>,
+}
+
+/// What [`RecordingsShared::claim`] found.
+pub(super) enum Claim {
+    /// The recording runs already.
+    Running,
+    /// It is ending: wait for it.
+    Ending(watch::Receiver<Option<bool>>),
+    /// As many recordings as may run are running.
+    Full,
+    /// It is the caller's to run: the entry waits for stop, and is told when it ended.
+    New(oneshot::Receiver<()>, watch::Sender<Option<bool>>),
 }
 
 /// The recorder, opened on first use, and the captures running. Shared with the core's handle,
@@ -107,6 +121,28 @@ impl RecordingsShared {
         let stored = capture::run(capture, logs, stop).await;
         self.running().remove(&id);
         let _ = ended.send(Some(stored));
+    }
+
+    /// Takes recording `id`'s place in the running map, if it has none and there is room.
+    pub(super) fn claim(&self, id: RecordingId) -> Claim {
+        let mut running = self.running();
+        match running.get(&id) {
+            Some(entry) if entry.stop.is_some() => Claim::Running,
+            Some(entry) => Claim::Ending(entry.ended.clone()),
+            None if running.len() >= MAX_RECORDINGS => Claim::Full,
+            None => {
+                let (stop, stopped) = oneshot::channel();
+                let (ended, ended_rx) = watch::channel(None);
+                running.insert(
+                    id,
+                    Entry {
+                        stop: Some(stop),
+                        ended: ended_rx,
+                    },
+                );
+                Claim::New(stopped, ended)
+            }
+        }
     }
 
     /// Ends every running recording, waiting for each to be stored, then closes the store. For
@@ -294,8 +330,8 @@ impl ClusterManager {
 
     /// The client a recording of `cluster`, pinned to `pin`, reads with now, and what its
     /// connection was made with. Starts nothing: a cluster with no connection is
-    /// [`Unavailable::Disconnected`], however its credential signs in. A connection whose
-    /// identity can't be told can't serve a recording: [`Unavailable::Ended`].
+    /// [`Unavailable::Disconnected`], however its credential signs in. So is one whose identity
+    /// can't be told: it serves no recording, which waits for a connection that does.
     pub(super) fn recording_client(
         &self,
         cluster: &str,
@@ -303,7 +339,8 @@ impl ClusterManager {
     ) -> Result<(Client, IdentityMaterial), Unavailable> {
         match self.recording_connection(cluster, pin)? {
             (client, Some(material)) => Ok((client, material)),
-            (_, None) => Err(Unavailable::Ended),
+            // Nothing is read through it, so the recording only waits.
+            (_, None) => Err(Unavailable::Disconnected),
         }
     }
 
@@ -417,12 +454,21 @@ pub(super) fn same_identity(
     }
 }
 
+/// Why pod `pod` could not be read, as the cluster summary says it: a server or proxy that
+/// echoes a credential in its answer never has it shown.
+pub(super) fn read_error(pod: &str, error: kube::Error) -> String {
+    format!(
+        "\"{pod}\" can't be read: {}",
+        crate::cluster::ClusterError::kube(error).summary()
+    )
+}
+
 /// The names of the containers of the pod `target` names.
 async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>, String> {
     let pod = Api::<Pod>::namespaced(client, &target.namespace)
         .get(&target.pod)
         .await
-        .map_err(|e| format!("\"{}\" can't be read: {}", target.pod, e))?;
+        .map_err(|e| read_error(&target.pod, e))?;
     let containers: Vec<String> = pod
         .spec
         .map(|spec| spec.containers.into_iter().map(|c| c.name).collect())
@@ -556,28 +602,26 @@ impl Opening {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let mut ending = {
-                let mut running = self.shared.running();
-                match running.get(&id) {
-                    Some(entry) if entry.stop.is_some() => return Ok(Started::Running(id)),
-                    Some(entry) => entry.ended.clone(),
-                    None => {
-                        let (stop, stopped) = oneshot::channel();
-                        let (ended, ended_rx) = watch::channel(None);
-                        running.insert(
-                            id,
-                            Entry {
-                                stop: Some(stop),
-                                ended: ended_rx,
-                            },
-                        );
-                        let opened = Opened {
-                            recorder,
-                            keys,
-                            identity,
-                        };
-                        return Ok(Started::New(Box::new(opened), id, stopped, ended));
-                    }
+            let mut ending = match self.shared.claim(id) {
+                Claim::Running => return Ok(Started::Running(id)),
+                Claim::Ending(ending) => ending,
+                Claim::Full => {
+                    // The start turned recording on and may have opened a recording row: it
+                    // ends at once.
+                    let stop =
+                        recorder.call(move |s| s.stop(id, Timestamp::now().as_millisecond()));
+                    let _ = stop.await;
+                    return Err(format!(
+                        "at most {MAX_RECORDINGS} recordings can run at once; stop one first"
+                    ));
+                }
+                Claim::New(stopped, ended) => {
+                    let opened = Opened {
+                        recorder,
+                        keys,
+                        identity,
+                    };
+                    return Ok(Started::New(Box::new(opened), id, stopped, ended));
                 }
             };
             let _ = ending.wait_for(Option::is_some).await;

@@ -7,7 +7,7 @@ use crate::manager::keep_watching::tests::{
 };
 use crate::recordings::capture::{Capture, Unavailable, Watched};
 use crate::recordings::{
-    ConnectionIdentity, IdentityMaterial, Recorder, RecordingTarget, Retention,
+    ConnectionIdentity, IdentityMaterial, Recorder, RecordingId, RecordingTarget, Retention,
 };
 
 // Asking for a recording's client never connects: a cluster whose credential runs a plugin
@@ -143,9 +143,9 @@ async fn a_client_of_another_identity_ends_the_recording() {
     assert!(matches!(changed, Err(Unavailable::Ended)));
 }
 
-// A connection whose identity can't be told serves no recording.
+// A connection whose identity can't be told serves no recording: it waits, reading nothing.
 #[tokio::test]
-async fn a_connection_without_an_identity_ends_the_recording() {
+async fn a_connection_without_an_identity_pauses_the_recording() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
@@ -157,7 +157,7 @@ async fn a_connection_without_an_identity_ends_the_recording() {
 
     assert!(matches!(
         manager.recording_client("dev", &pin),
-        Err(Unavailable::Ended)
+        Err(Unavailable::Disconnected)
     ));
 }
 
@@ -286,4 +286,77 @@ async fn closing_ends_running_recordings_first() {
         "the end was stored before the store closed"
     );
     assert!(recorder.call(|_| ()).await.is_err(), "the store is closed");
+}
+
+// No more than the cap of recordings run at once; one that runs already still answers.
+#[test]
+fn recordings_past_the_cap_are_refused() {
+    let shared = RecordingsShared::default();
+    let mut kept = Vec::new();
+    for n in 0..recordings::MAX_RECORDINGS {
+        match shared.claim(RecordingId(n as i64 + 1)) {
+            recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
+            _ => panic!("room for recording {n}"),
+        }
+    }
+
+    let past = shared.claim(RecordingId(100));
+    let again = shared.claim(RecordingId(1));
+
+    assert!(matches!(past, recordings::Claim::Full));
+    assert!(matches!(again, recordings::Claim::Running));
+}
+
+// A server or proxy that echoes a credential in its error never has it shown.
+#[test]
+fn a_pod_read_error_is_redacted() {
+    let status = kube::core::Status::failure(
+        "denied: Authorization: Bearer s3cr3t-t0ken-value-0123",
+        "Forbidden",
+    )
+    .with_code(403);
+    let error = kube::Error::Api(status.boxed());
+
+    let shown = recordings::read_error("p", error);
+
+    assert!(!shown.contains("s3cr3t"), "{shown}");
+    assert!(shown.contains("\"p\""), "{shown}");
+}
+
+// A read asks for at most the cap of rows, however many it asks for.
+#[tokio::test]
+async fn a_read_returns_at_most_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Recorder::open(dir.path().to_owned(), Retention::default())
+        .await
+        .unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    let at = identity.clone();
+    let id = recorder
+        .call(move |s| {
+            s.set_enabled(&at, "dev", true, 0)?;
+            s.start(&at, "demo", &RecordingTarget::Pod { name: "p".into() }, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let source = crate::recordings::LogSource::new("p", "app");
+    let now = k8s_openapi::jiff::Timestamp::now().as_millisecond();
+    let lines = (0..crate::recordings::MAX_READ_ROWS + 1)
+        .map(|i| source.row(now + i as i64, "line".into(), false))
+        .collect();
+    let batch = crate::recordings::Batch {
+        lines,
+        ..Default::default()
+    };
+    let read = recorder
+        .call(move |s| {
+            s.append(id, &identity, batch)?;
+            s.contents(id, i64::MIN, i64::MAX, usize::MAX)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(read.lines.len(), crate::recordings::MAX_READ_ROWS);
 }

@@ -44,8 +44,11 @@ pub struct Contents {
     pub gaps: Vec<Gap>,
 }
 
+/// Most rows of each kind one read returns.
+pub const MAX_READ_ROWS: usize = 5_000;
+
 impl Store {
-    /// At most `limit` rows of each kind of `id`, from `from_ms` up to but not including
+    /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from `from_ms` up to but not including
     /// `to_ms`, oldest first, and the gaps that overlap that time.
     pub fn contents(
         &self,
@@ -55,7 +58,7 @@ impl Store {
         limit: usize,
     ) -> Result<Contents, RecordingError> {
         self.info(id)?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit.min(MAX_READ_ROWS)).unwrap_or(0);
         let range = params![id.0, from_ms, to_ms, limit];
         let lines = self
             .conn

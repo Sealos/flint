@@ -39,9 +39,14 @@ const ROW_BYTES: usize = 64;
 /// and so is the rest of their streams.
 const HELD_LINES: usize = 20_000;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
+/// The most one line weighs.
+const MAX_ROW_BYTES: usize = crate::logs::MAX_LINE_BYTES + ROW_BYTES;
 /// Most events or pods read in one list request, and most pages read in one check.
 const LIST_LIMIT: u32 = 500;
 const LIST_PAGES: usize = 20;
+/// Most events remembered as recorded. A list cut short adds to what is remembered, up to this;
+/// past it only the last list is.
+const MAX_SEEN_EVENTS: usize = 2 * LIST_PAGES * LIST_LIMIT as usize;
 /// How long one check's reads may take. Past it the check is skipped: its rows come next time.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pod's uid still claims its events after the pod was last listed, so the events of
@@ -185,7 +190,31 @@ pub(crate) async fn run(
             }
             () = ready(&mut logs), if logs.iter().any(|l| !l.ended) => {
                 for log in &mut logs {
-                    log.streams.take(&log.tap.lines(), &mut held.rows, now_ms());
+                    // In steps, so what is held never passes its cap: taking a whole buffer at
+                    // once could hold several times that.
+                    loop {
+                        let room = Room {
+                            lines: HELD_LINES.saturating_sub(held.rows.len()),
+                            bytes: HELD_BYTES.saturating_sub(held.bytes),
+                        };
+                        let taken =
+                            log.streams.take(&log.tap.lines(), &mut held.rows, now_ms(), room);
+                        held.weigh();
+                        if gap.is_none() {
+                            if held.rows.len() >= FLUSH_LINES || held.bytes >= FLUSH_BYTES {
+                                capture.submit(Batch { lines: held.take(), ..Batch::default() });
+                            }
+                        } else if held.rows.len() >= HELD_LINES
+                            || held.bytes + MAX_ROW_BYTES > HELD_BYTES
+                        {
+                            // Paused too long: these rows are lost, and with them the rest of
+                            // their streams.
+                            held.lose();
+                        }
+                        if taken == 0 {
+                            break;
+                        }
+                    }
                     if let Some(pods) = log.tap.pods() {
                         log.streams.retain(pods);
                         // A workload's pods are known once its selector is: read their events
@@ -196,16 +225,6 @@ pub(crate) async fn run(
                         }
                     }
                     log.ended = log.tap.state().has_ended();
-                }
-                held.weigh();
-                if gap.is_none() {
-                    if held.rows.len() >= FLUSH_LINES || held.bytes >= FLUSH_BYTES {
-                        capture.submit(Batch { lines: held.take(), ..Batch::default() });
-                    }
-                } else if held.rows.len() > HELD_LINES || held.bytes > HELD_BYTES {
-                    // Paused too long: these rows are lost, and with them the rest of their
-                    // streams.
-                    held.lose();
                 }
             }
         }
@@ -472,6 +491,21 @@ fn signed_out(error: &kube::Error) -> Result<(), Unavailable> {
     }
 }
 
+/// How many more lines, and bytes of them, one take may add.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Room {
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+impl Room {
+    #[cfg(test)]
+    pub(super) const ANY: Room = Room {
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+}
+
 /// Each log stream's run, so every line of a stream goes through the same [`LogSource`].
 pub(super) struct Streams {
     /// The id of the next line to take.
@@ -505,14 +539,30 @@ impl Streams {
     /// before they were taken are a loss in every stream. So is a reconnect that could not find
     /// where its stream left off: lines may be missing before its next line, whether or not the
     /// view was told.
-    pub(super) fn take(&mut self, lines: &LogLines, out: &mut Vec<LogRow>, now_ms: i64) {
+    ///
+    /// Takes no more than `room` allows, and says how many lines it took: the rest wait in the
+    /// buffer for the next call.
+    pub(super) fn take(
+        &mut self,
+        lines: &LogLines,
+        out: &mut Vec<LogRow>,
+        now_ms: i64,
+        room: Room,
+    ) -> usize {
         if lines.first_id() > self.next {
             for (_, run) in self.runs.values() {
                 run.lose_next();
             }
             self.next = lines.first_id();
         }
-        for (_, line) in lines.range(self.next, lines.end_id()) {
+        let (mut taken, mut rows, mut bytes) = (0, 0, 0);
+        for (id, line) in lines.range(self.next, lines.end_id()) {
+            let size = line.text.len() + ROW_BYTES;
+            if rows >= room.lines || bytes + size > room.bytes {
+                self.next = id;
+                return taken;
+            }
+            taken += 1;
             let tag = line.source.clone().unwrap_or_else(|| self.untagged.clone());
             let run = self.run(&tag);
             if line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE {
@@ -524,8 +574,11 @@ impl Streams {
             }
             let at_ms = line.timestamp.map_or(now_ms, |t| t.as_millisecond());
             out.push(run.row(at_ms, line.text.to_string(), line.truncated));
+            rows += 1;
+            bytes += size;
         }
         self.next = self.next.max(lines.end_id());
+        taken
     }
 
     /// Forgets the runs of streams the feed dropped: they send nothing more.
@@ -609,12 +662,17 @@ impl Seen {
         }
         // An event gone from the list does not come back: only what is listed needs
         // remembering. A list cut short keeps what it did not reach.
-        if complete {
+        if complete || self.events.len() + listed.len() > MAX_SEEN_EVENTS {
             self.events = listed;
         } else {
             self.events.extend(listed);
         }
         rows
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.events.len()
     }
 
     /// Rows for the samples of `pods` newer than the last recorded for each.

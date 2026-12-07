@@ -67,8 +67,8 @@ fn each_pod_container_is_a_stream_of_its_own() {
     let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
-    streams.take(&buffer.view(), &mut rows, 0);
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
 
     assert_eq!(rows.len(), 2, "each line is taken once");
     assert_eq!(rows[0].at_ms, 1_714_564_800_000, "the server's timestamp");
@@ -86,14 +86,14 @@ fn lines_dropped_before_they_were_taken_silence_every_stream() {
     let mut rows = Vec::new();
     buffer.push(line(&a, "a1"));
     buffer.push(line(&b, "b1"));
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
     for text in ["a2", "b2", "a3", "b3"] {
         let source = if text.starts_with('a') { &a } else { &b };
         buffer.push(line(source, text));
     }
 
     // a2 and b2 were dropped before they were taken.
-    streams.take(&buffer.view().trimmed(4), &mut rows, 0);
+    streams.take(&buffer.view().trimmed(4), &mut rows, 0, Room::ANY);
 
     let lines = stored(&mut store, id, rows);
     assert!(has(&lines, "web-1/app a1") && has(&lines, "web-2/app b1"));
@@ -118,7 +118,7 @@ fn a_reconnect_that_lost_its_place_silences_only_its_stream() {
     let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
 
     let lines = stored(&mut store, id, rows);
     assert!(has(&lines, "web-1/app a1"));
@@ -145,7 +145,7 @@ fn a_replaced_pod_is_a_new_stream() {
     let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
 
     let lines = stored(&mut store, id, rows);
     assert!(has(&lines, "db-0/db new"), "{lines:?}");
@@ -159,7 +159,7 @@ fn streams_the_feed_dropped_are_forgotten() {
     buffer.push(line(&a, "a1"));
     buffer.push(line(&b, "b1"));
     let mut streams = Streams::new(LineSource::new("", ""));
-    streams.take(&buffer.view(), &mut Vec::new(), 0);
+    streams.take(&buffer.view(), &mut Vec::new(), 0, Room::ANY);
     assert_eq!(streams.runs(), 2);
 
     streams.retain(&pods_streaming(&[&a]));
@@ -476,7 +476,7 @@ fn a_lost_place_without_a_notice_silences_its_stream() {
     let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
 
     let lines = stored(&mut store, id, rows);
     assert!(has(&lines, "web-1/app a1"));
@@ -497,7 +497,7 @@ fn a_single_containers_lines_carry_its_name() {
     let mut streams = Streams::new(LineSource::new("p", "sidecar"));
     let mut rows = Vec::new();
 
-    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
 
     assert_eq!(stored(&mut store, id, rows), ["p/sidecar hello"]);
 }
@@ -633,4 +633,54 @@ fn a_pods_events_follow_its_uid() {
         later,
     );
     assert!(forgotten.is_empty(), "a pod gone long ago is forgotten");
+}
+
+// Taking stops at the room left, so a paused recording never holds more than its cap; the rest
+// waits in the buffer.
+#[test]
+fn a_take_stops_at_the_room_left() {
+    let a = tag("web-1", "app");
+    let mut buffer = LogBuffer::new(1000);
+    for text in ["one", "two", "three", "four"] {
+        buffer.push(line(&a, text));
+    }
+    let mut streams = Streams::new(LineSource::new("", ""));
+    let mut rows = Vec::new();
+    let two = Room {
+        lines: 2,
+        bytes: usize::MAX,
+    };
+
+    assert_eq!(streams.take(&buffer.view(), &mut rows, 0, two), 2);
+    let tight = Room {
+        lines: usize::MAX,
+        bytes: "three".len() + ROW_BYTES,
+    };
+    assert_eq!(streams.take(&buffer.view(), &mut rows, 0, tight), 1);
+    assert_eq!(streams.take(&buffer.view(), &mut rows, 0, Room::ANY), 1);
+    assert_eq!(streams.take(&buffer.view(), &mut rows, 0, Room::ANY), 0);
+
+    let texts: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["one", "two", "three", "four"],
+        "each once, in order"
+    );
+}
+
+// Lists cut short add to what is remembered, but never past the cap.
+#[test]
+fn remembered_events_stay_bounded() {
+    let watched = Watched::Workload {
+        kind: "Deployment".into(),
+        name: "web".into(),
+    };
+    let mut seen = Seen::default();
+    for round in 0..5 {
+        let list: Vec<Event> = (0..LIST_PAGES * LIST_LIMIT as usize)
+            .map(|i| event(&format!("{round}-{i}"), "Deployment", "web", 1))
+            .collect();
+        seen.events(&list, &watched, &Pods::default(), false, 0);
+        assert!(seen.remembered() <= MAX_SEEN_EVENTS);
+    }
 }
