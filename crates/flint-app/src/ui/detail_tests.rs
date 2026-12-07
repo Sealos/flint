@@ -1084,6 +1084,15 @@ async fn a_workload_logs_one_container_of_every_pod(cx: &mut TestAppContext) {
     pane.update(cx, |view, cx| view.mark_gone(cx));
     let gone = plan(cx, None, false).unwrap_err();
     assert!(gone.contains("was deleted"), "{gone}");
+    assert!(
+        t.dispatch(
+            cx,
+            "detail::OpenContainerLogs",
+            json!({"container": "proxy", "previous": false}),
+        )
+        .is_err(),
+        "not offered on a deleted pane"
+    );
 }
 
 // covers #1154: a workload's pane follows the use of its pods, so its Usage rings can show.

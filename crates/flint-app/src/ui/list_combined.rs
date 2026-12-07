@@ -1886,6 +1886,14 @@ impl CombinedResourceList {
                 EmptyState::NoRowsListed => base.child(format!(
                     "No {label} in the namespaces listed. Each cluster's note says which."
                 )),
+                // Every row that passed is an old revision the toggle hides.
+                EmptyState::NoMatch if self.old_revisions_hidden > 0 => {
+                    let hidden = list_model::old_revisions_text(self.old_revisions_hidden)
+                        .unwrap_or_default();
+                    base.child(format!(
+                        "Only old revisions: {hidden}. Show in the toolbar lists them."
+                    ))
+                }
                 EmptyState::NoMatch => base.child(format!("No {label} match the filters")),
                 EmptyState::Unresolved => base.child(format!(
                     "Could not list {label} on every cluster. Each cluster's note says why."
@@ -2168,6 +2176,8 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_toggle_group))
             .on_action(cx.listener(Self::on_group_by))
             .on_action(cx.listener(Self::on_wide))
+            .on_action(cx.listener(Self::on_old_revisions))
+            .on_action(cx.listener(Self::on_problems))
             .on_action(cx.listener(Self::on_show_all))
             .on_action(cx.listener(Self::show_selected_row_menu))
             .size_full()

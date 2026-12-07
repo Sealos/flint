@@ -713,8 +713,13 @@ impl DetailView {
             .when_some(c.last_ended.as_ref(), |el, ended| {
                 el.child(muted_xs(format!("Last ended: {}", ended.summary())))
             })
-            .when(!c.image.is_empty(), |el| {
-                el.child(muted_xs(c.image.clone()))
+            .map(|el| match &c.status_image {
+                // Changed in place: the container still runs the old image.
+                Some(running) => el
+                    .child(muted_xs(running.clone()))
+                    .child(muted_xs(format!("Spec: {} (on its next restart)", c.image))),
+                None if !c.image.is_empty() => el.child(muted_xs(c.image.clone())),
+                None => el,
             })
             .into_any_element()
     }

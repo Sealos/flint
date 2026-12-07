@@ -57,7 +57,12 @@ pub struct ContainerFacts {
     pub name: String,
     /// An init container that runs to completion first (not a native sidecar).
     pub init: bool,
+    /// The image the spec asks for.
     pub image: String,
+    /// The image the status says the running or terminated container has, when it is
+    /// another image than `image`: the spec was changed in place and the container has not
+    /// been restarted on it yet.
+    pub status_image: Option<String>,
     pub state: ContainerState,
     pub ready: bool,
     pub restarts: i64,
@@ -481,10 +486,24 @@ pub fn container_facts(pod: &Value) -> Vec<ContainerFacts> {
                 } else {
                     ContainerState::Unknown
                 };
+                let image = text(c, "image");
+                // A waiting container's status may still name the image it is about to pull.
+                let status_image = match state {
+                    ContainerState::Running | ContainerState::Terminated(_) => {
+                        status.map(|s| text(s, "image")).filter(|shown| {
+                            // Some runtimes report only the image id.
+                            !shown.is_empty()
+                                && !shown.starts_with("sha256:")
+                                && !same_image(&image, shown)
+                        })
+                    }
+                    ContainerState::Waiting { .. } | ContainerState::Unknown => None,
+                };
                 Some(ContainerFacts {
                     name: name.to_owned(),
                     init: init_list && c["restartPolicy"].as_str() != Some("Always"),
-                    image: text(c, "image"),
+                    image,
+                    status_image,
                     state,
                     ready: status
                         .and_then(|s| s.get("ready"))
@@ -504,6 +523,33 @@ pub fn container_facts(pod: &Value) -> Vec<ContainerFacts> {
     let mut out = read("initContainers", "initContainerStatuses", true);
     out.extend(read("containers", "containerStatuses", false));
     out
+}
+
+/// Whether two image references name the same image, as a container runtime reports one the
+/// spec gave in short form: `nginx` is `docker.io/library/nginx:latest`.
+fn same_image(spec: &str, status: &str) -> bool {
+    fn full(image: &str) -> String {
+        let (name, at) = match image.split_once('@') {
+            Some((name, digest)) => (name, format!("@{digest}")),
+            None => (image, String::new()),
+        };
+        let last = name.rsplit('/').next().unwrap_or(name);
+        let name = if at.is_empty() && !last.contains(':') {
+            format!("{name}:latest")
+        } else {
+            name.to_owned()
+        };
+        let first = name.split('/').next().unwrap_or_default();
+        let has_registry = name.contains('/')
+            && (first.contains('.') || first.contains(':') || first == "localhost");
+        let name = match (has_registry, name.contains('/')) {
+            (true, _) => name,
+            (false, true) => format!("docker.io/{name}"),
+            (false, false) => format!("docker.io/library/{name}"),
+        };
+        format!("{name}{at}")
+    }
+    spec == status || full(spec) == full(status)
 }
 
 /// The pod template of a workload: `spec.template` (Deployment, StatefulSet, DaemonSet,
@@ -1023,6 +1069,70 @@ mod tests {
         let deployment = json!({"kind": "Deployment", "spec": {"template": {"spec": {
             "containers": [{"name": "app"}]}}}});
         assert!(overview(&deployment, false).container_facts.is_empty());
+    }
+
+    #[test]
+    fn a_container_still_on_its_old_image_says_so() {
+        let pod = |state: Value, status_image: &str| {
+            json!({
+                "kind": "Pod",
+                "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]},
+                "status": {"containerStatuses": [{
+                    "name": "app", "ready": true, "image": status_image, "state": state
+                }]}
+            })
+        };
+        let running = json!({"running": {}});
+        let facts = |object: Value| overview(&object, false).container_facts.remove(0);
+
+        // Changed in place: the running container keeps the old image.
+        let changed = facts(pod(running.clone(), "docker.io/library/nginx:1.25"));
+        assert_eq!(changed.image, "nginx:1.27");
+        assert_eq!(
+            changed.status_image.as_deref(),
+            Some("docker.io/library/nginx:1.25")
+        );
+        let ended = json!({"terminated": {"reason": "Error", "exitCode": 1}});
+        assert!(facts(pod(ended, "nginx:1.25")).status_image.is_some());
+
+        // The same image in the runtime's long form, or only its id: nothing to say.
+        for same in [
+            "docker.io/library/nginx:1.27",
+            "nginx:1.27",
+            "sha256:0123abcd",
+        ] {
+            assert_eq!(
+                facts(pod(running.clone(), same)).status_image,
+                None,
+                "{same}"
+            );
+        }
+        // A waiting container's status may name the image it is about to pull.
+        let waiting = json!({"waiting": {"reason": "ContainerCreating"}});
+        assert_eq!(facts(pod(waiting, "nginx:1.25")).status_image, None);
+    }
+
+    #[test]
+    fn short_image_names_match_their_long_forms() {
+        let same = [
+            ("nginx", "docker.io/library/nginx:latest"),
+            ("nginx:1.27", "docker.io/library/nginx:1.27"),
+            ("bitnami/redis:7", "docker.io/bitnami/redis:7"),
+            ("ghcr.io/org/app:1", "ghcr.io/org/app:1"),
+            ("localhost:5000/app", "localhost:5000/app:latest"),
+            ("app@sha256:abc", "docker.io/library/app@sha256:abc"),
+        ];
+        for (spec, status) in same {
+            assert!(same_image(spec, status), "{spec} {status}");
+        }
+        let other = [
+            ("nginx:1.27", "docker.io/library/nginx:1.25"),
+            ("ghcr.io/org/app:1", "docker.io/org/app:1"),
+            ("redis", "docker.io/bitnami/redis:latest"),
+        ];
+        for (spec, status) in other {
+            assert!(!same_image(spec, status), "{spec} {status}");
+        }
     }
 
     #[test]
