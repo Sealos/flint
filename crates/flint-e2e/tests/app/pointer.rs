@@ -113,9 +113,8 @@ fn up_150_a_row_pressed_while_the_list_re_sorts_is_the_one_selected() -> Result<
     Ok(())
 }
 
-// covers UP-150: pressing a disabled control in the set view's header, or a control in the
-// header of a cluster view, does not start a window move (#755). Only presses on the bare top
-// of the window do.
+// covers UP-150: pressing a control in the header of a cluster view or a set view, enabled or
+// disabled, does not start a window move (#755). Only presses on the bare top of the window do.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
@@ -139,10 +138,22 @@ fn up_150_a_press_on_a_header_control_does_not_move_the_window() -> Result<()> {
     app.click_with(&format!("cluster-{B}"), &["secondary"])?;
     app.wait_for("/sets/picked", Equals(json!([A, B])))?;
     press_open_together(&app, "/sets/open")?;
-    // Disabled: a press does nothing, and the picker stays shut.
+    // The set's own namespace filter, shown over its list of pods (#1116).
+    app.click_with("namespace-filter-button", &[])?;
+    app.bounds("ns-all")
+        .context("the set's namespace picker did not open")?;
+    assert_eq!(window_moves(&app)?, start, "the set's namespace filter");
+    app.press_key("escape")?;
+    until(
+        "the namespace picker to close",
+        || app.bounds("ns-all").is_err(),
+        |closed| *closed,
+    )?;
+    // The watch controls are each one cluster's setting, so disabled in a set: a press does
+    // nothing, and no picker opens.
     let view = |state: &Value| json!([state["header"], state["menu"], state["dialog"]]);
     let before = view(&app.state()?);
-    for id in ["namespace-filter-button", "keep-watching", "watch-mode"] {
+    for id in ["keep-watching", "watch-mode"] {
         app.click_with(id, &[])?;
         assert_eq!(window_moves(&app)?, start, "the disabled {id}");
         assert!(app.bounds("ns-all").is_err(), "{id} opened the picker");
