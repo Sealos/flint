@@ -144,6 +144,14 @@ impl Column {
     }
 }
 
+/// Live usage columns shared by single-cluster and combined views.
+pub fn usage_columns() -> [Column; 2] {
+    [
+        Column::synthetic("CPU", ColumnType::Number, ColumnRole::CpuUsage),
+        Column::synthetic("Memory", ColumnType::Number, ColumnRole::MemoryUsage),
+    ]
+}
+
 /// The aggregate columns in the Namespaces list. The view supplies their live values.
 pub fn namespace_columns() -> [Column; 4] {
     [

@@ -79,10 +79,7 @@ async fn a_right_click_opens_a_set_rows_menu_on_its_cluster(cx: &mut TestAppCont
             .clone()
     };
     assert!(entry("Copy Name").enabled);
-    let pods = entry("Show Pods");
-    assert!(!pods.enabled, "a set's pods are not this list");
-    let why = pods.reason.unwrap();
-    assert!(why.contains("open kind-beta"), "{why}");
+    assert!(entry("Show Pods").enabled);
 
     // Bound to the member it was read on: its admitted server and that connection.
     let actions = shown(cx);
@@ -293,4 +290,56 @@ async fn a_set_rows_menu_does_not_reflow_the_list_under_it(cx: &mut TestAppConte
     .await;
     draw(cx, &t);
     assert_eq!(bounds(cx), beside, "the detail stays beside the list");
+}
+
+// A kind switch reuses the combined list entity. With neither kind showing detail, its kind
+// still distinguishes the new location when the earlier Show Pods read finishes.
+#[gpui_kit::test]
+async fn a_late_show_pods_answer_keeps_the_new_set_list(cx: &mut TestAppContext) {
+    use crate::ui::detail::TestPodLister;
+    use flint_core::{Freshness, WorkloadPod};
+
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    right_click_set_row(cx, t, "kind-beta").await;
+    let action = shown(cx).show_pods.unwrap().action;
+    t.press(cx, "escape");
+    let (send, receive) = async_channel::bounded(1);
+    cx.update(|cx| {
+        cx.set_global(TestPodLister(std::rc::Rc::new(
+            move |cluster, ns, _, freshness| {
+                if freshness != Freshness::Current {
+                    return Box::pin(async { Ok(Vec::new()) });
+                }
+                assert_eq!((cluster, ns), ("kind-beta", "demo"));
+                let receive = receive.clone();
+                Box::pin(async move { Ok(vec![receive.recv().await.unwrap()]) })
+            },
+        )))
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.close_set_detail(cx);
+            ws.show_pods(&action, window, cx);
+            let nodes = ws.set_object_entry("kind-beta", "nodes", cx).unwrap();
+            assert!(ws.show_kind_in_set(&nodes, window, cx));
+        })
+    })
+    .unwrap();
+    assert_eq!(send.receiver_count(), 2, "the current read is waiting");
+    send.try_send(WorkloadPod {
+        name: "web-0".into(),
+        uid: Some("web-uid".into()),
+        ready: true,
+        containers: vec!["app".into()],
+        default_container: Some("app".into()),
+    })
+    .unwrap();
+    draw(cx, t);
+    t.workspace.read_with(cx, |ws, cx| {
+        let run = ws.sets.running.as_ref().unwrap();
+        assert_eq!(run.kind, KindId::new("", "nodes"));
+        assert!(run.list.read(cx).objects_label().is_none());
+    });
 }

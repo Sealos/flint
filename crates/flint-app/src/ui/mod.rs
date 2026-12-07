@@ -48,6 +48,7 @@ mod icons;
 mod keep_watching;
 mod keymap;
 mod list;
+mod list_combined_usage;
 mod list_model;
 mod list_namespaces;
 #[cfg(test)]

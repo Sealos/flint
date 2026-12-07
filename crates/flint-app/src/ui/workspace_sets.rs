@@ -178,6 +178,7 @@ pub(super) struct RunningSet {
     /// How many times "Watch Set" was asked for in this view: only the latest ask's answer is
     /// shown.
     watch_ask: u64,
+    usage: usage::SetUsage,
     building: bool,
     rebuild: bool,
     pub(super) _feeds: Vec<Task<()>>,
@@ -1449,6 +1450,14 @@ impl Workspace {
         let focus = list.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         release_unfocused_input(window, cx);
+        // A kind switch keeps its members and their admission state between report polls.
+        let member_reports = self
+            .sets
+            .running
+            .as_mut()
+            .filter(|run| run.list == list)
+            .map(|run| std::mem::take(&mut run.reports))
+            .unwrap_or_default();
         self.sets.running = Some(RunningSet {
             label,
             set_id: None,
@@ -1467,9 +1476,10 @@ impl Workspace {
             external_secrets: None,
             snapshots,
             namespace_names: Default::default(),
-            reports: Vec::new(),
+            reports: member_reports,
             watch_note: None,
             watch_ask: 0,
+            usage: Default::default(),
             building: false,
             rebuild: false,
             _feeds: feeds,
@@ -1477,6 +1487,7 @@ impl Workspace {
             _reports: reports,
             _list_events: events,
         });
+        self.refresh_set_usage(cx);
         self.nav
             .update(cx, |nav, cx| nav.set_selected(Some(kind), cx));
         cx.notify();
@@ -1569,6 +1580,7 @@ impl Workspace {
         }
         // A "Watch Set" note about it no longer holds.
         self.check_set_watch_note(cx);
+        self.refresh_set_usage(cx);
         let Some(run) = &mut self.sets.running else {
             return;
         };
@@ -1592,7 +1604,9 @@ impl Workspace {
             return;
         }
         let members = self.combined_members(&run.snapshots, cx);
-        let job = cx.background_spawn(async move { CombinedSource::new(members) });
+        let usage = run.usage.sources.clone();
+        let inputs = usage.clone();
+        let job = cx.background_spawn(async move { CombinedSource::with_usage(members, &inputs) });
         let task = cx.spawn(async move |this, cx| {
             let built = job.await;
             let _ = this.update(cx, |ws, cx| {
@@ -1601,10 +1615,12 @@ impl Workspace {
                 };
                 run.building = false;
                 let again = std::mem::take(&mut run.rebuild);
-                if let Ok(source) = built {
+                // Readings revoked while it was built: build again without them.
+                let stale = !Arc::ptr_eq(&usage, &run.usage.sources);
+                if !stale && let Ok(source) = built {
                     run.list.update(cx, |list, cx| list.set_source(source, cx));
                 }
-                if again {
+                if again || stale {
                     ws.rebuild_combined(cx);
                 }
             });
@@ -1625,6 +1641,8 @@ impl Workspace {
         };
         if run.reports != reports {
             run.reports = reports;
+            // Which members may be read for usage follows from their reports.
+            self.refresh_set_usage(cx);
             self.check_set_row(cx);
             self.tell_detail_sessions_blocked(cx);
             self.refresh_set_kinds(cx);
@@ -1867,6 +1885,7 @@ impl Workspace {
             return;
         }
         self.sweep_set_members(cx);
+        self.refresh_set_usage(cx);
         self.refresh_set_dashboard(cx);
         self.refresh_set_external_secrets(cx);
         let Some(detail) = &self.detail else {
@@ -2733,6 +2752,8 @@ mod external_secrets;
 mod find;
 #[path = "workspace_set_kinds.rs"]
 mod kinds;
+#[path = "workspace_set_usage.rs"]
+mod usage;
 #[path = "workspace_set_watch.rs"]
 mod watch;
 

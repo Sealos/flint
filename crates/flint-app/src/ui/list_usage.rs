@@ -238,11 +238,11 @@ impl UsageSource {
         }
     }
 
-    fn shows_columns(&self) -> bool {
+    pub(in crate::ui) fn shows_columns(&self) -> bool {
         !matches!(self, Self::Hidden | Self::NoFeed | Self::NotInstalled)
     }
 
-    fn has_readings(&self) -> bool {
+    pub(in crate::ui) fn has_readings(&self) -> bool {
         matches!(self, Self::Pods(..) | Self::Nodes(..) | Self::Workloads(..))
     }
 
@@ -481,6 +481,10 @@ impl UsageValues {
         }
     }
 
+    pub(in crate::ui) fn amount(&self, role: ColumnRole, row: usize) -> Option<u64> {
+        self.known_value(self.of_role(role)?.0, row)
+    }
+
     /// The text of `row`'s cell, if `role` is a usage column.
     pub(in crate::ui) fn text(&self, role: ColumnRole, row: usize) -> Option<String> {
         let (values, _) = self.of_role(role)?;
@@ -527,7 +531,7 @@ impl UsageValues {
     }
 
     /// The characters the widest value of the usage column `role` needs, without the bar.
-    fn chars(&self, role: ColumnRole) -> usize {
+    pub(in crate::ui) fn chars(&self, role: ColumnRole) -> usize {
         let widest = match role {
             ColumnRole::CpuUsage => self.widest[0],
             ColumnRole::MemoryUsage => self.widest[1],
@@ -704,10 +708,7 @@ impl ListUsage {
         let with_usage: Arc<[Column]> = server
             .iter()
             .cloned()
-            .chain([
-                Column::synthetic("CPU", ColumnType::Number, ColumnRole::CpuUsage),
-                Column::synthetic("Memory", ColumnType::Number, ColumnRole::MemoryUsage),
-            ])
+            .chain(flint_core::table::usage_columns())
             .collect();
         self.columns = Some((Arc::clone(server), Arc::clone(&with_usage)));
         with_usage

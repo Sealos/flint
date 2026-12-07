@@ -1,0 +1,237 @@
+//! Follow the open kind's usage on the set's admitted connections.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use flint_core::ClusterId;
+use flint_core::handle::ReadPin;
+use flint_core::thresholds::Thresholds;
+use gpui_kit::*;
+
+use super::Workspace;
+use crate::ui::list_combined_usage::MemberSources;
+use crate::ui::list_usage::{UsageSource, UsageSubject};
+
+type Gates = BTreeMap<ClusterId, (Option<ReadPin>, Thresholds)>;
+
+pub(super) struct SetUsage {
+    pub sources: Arc<MemberSources>,
+    gates: Arc<Gates>,
+    follow: Task<()>,
+}
+
+impl Default for SetUsage {
+    fn default() -> Self {
+        Self {
+            sources: Arc::default(),
+            gates: Arc::default(),
+            follow: Task::ready(()),
+        }
+    }
+}
+
+impl Workspace {
+    /// Replace the subscription when admission or settings change. Its first notification
+    /// reads the current feeds, even if the change comes between metrics polls.
+    pub(in crate::ui::workspace) fn refresh_set_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &self.sets.running else {
+            return;
+        };
+        let Some(subject) = UsageSubject::of(&run.kind) else {
+            return;
+        };
+        let gates: Gates = run
+            .members
+            .iter()
+            .map(|member| {
+                let cluster = member.context();
+                let pin = self.row_pin(cluster, cx);
+                let thresholds = self
+                    .model
+                    .read(cx)
+                    .settings
+                    .thresholds_for(cluster, Some(member.server()));
+                (cluster.to_owned(), (pin, thresholds))
+            })
+            .collect();
+        if *run.usage.gates == gates {
+            return;
+        }
+        let gates = Arc::new(gates);
+        let mut updates = self.model.read(cx).core().telemetry_updates();
+        let followed = gates.clone();
+        let follow = cx.spawn(async move |this, cx| {
+            while updates.changed().await {
+                let Ok(Some((feeds, previous))) = this.read_with(cx, |ws, cx| {
+                    let run = ws.sets.running.as_ref()?;
+                    if !Arc::ptr_eq(&followed, &run.usage.gates) {
+                        return None;
+                    }
+                    let feeds: Vec<_> = run
+                        .members
+                        .iter()
+                        .filter_map(|member| {
+                            let cluster = member.context();
+                            let (pin, thresholds) = followed.get(cluster)?;
+                            let may_read = pin
+                                .as_ref()
+                                .is_some_and(|pin| ws.row_pin_changed(cluster, pin, cx).is_none());
+                            Some((
+                                cluster.to_owned(),
+                                ws.admitted_feed(member, may_read, cx),
+                                *thresholds,
+                            ))
+                        })
+                        .collect();
+                    Some((feeds, run.usage.sources.clone()))
+                }) else {
+                    break;
+                };
+                let sources = cx
+                    .background_spawn(async move {
+                        let sources: MemberSources = feeds
+                            .into_iter()
+                            .map(|(cluster, feed, thresholds)| {
+                                let source = UsageSource::after(
+                                    subject,
+                                    feed.as_ref(),
+                                    previous.get(&cluster).map(|(s, _)| s),
+                                );
+                                (cluster, (source, thresholds))
+                            })
+                            .collect();
+                        (sources != *previous).then(|| Arc::new(sources))
+                    })
+                    .await;
+                if let Some(sources) = sources
+                    && this
+                        .update(cx, |ws, cx| ws.set_usage_sources(&followed, sources, cx))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let run = self.sets.running.as_mut().expect("open set");
+        for (cluster, (pin, _)) in run.usage.gates.iter() {
+            if pin.is_some() && gates.get(cluster).is_none_or(|(now, _)| now != pin) {
+                Arc::make_mut(&mut run.usage.sources).remove(cluster);
+                run.list
+                    .update(cx, |list, cx| list.forget_usage(cluster, cx));
+            }
+        }
+        run.usage.gates = gates;
+        run.usage.follow = follow;
+    }
+
+    fn set_usage_sources(
+        &mut self,
+        gates: &Arc<Gates>,
+        sources: Arc<MemberSources>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
+        if !Arc::ptr_eq(gates, &run.usage.gates) {
+            return;
+        }
+        for (cluster, (source, _)) in sources.iter() {
+            if !source.has_readings()
+                && run
+                    .usage
+                    .sources
+                    .get(cluster)
+                    .is_some_and(|(s, _)| s.has_readings())
+            {
+                run.list
+                    .update(cx, |list, cx| list.forget_usage(cluster, cx));
+            }
+        }
+        run.usage.sources = sources;
+        self.rebuild_combined(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{connect, open_both, open_quiet_workspace};
+    use super::{Arc, Task, Thresholds, UsageSource};
+    use flint_core::metrics::{ContainerMetrics, PodMetrics, Usage};
+    use gpui_kit::{App, TestAppContext};
+
+    #[gpui_kit::test]
+    async fn losing_a_member_revokes_its_cells_and_drops_a_late_poll(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        let sources = Arc::new(
+            ["kind-alpha", "kind-beta"]
+                .map(|cluster| {
+                    let metrics = PodMetrics {
+                        namespace: "default".into(),
+                        name: "web".into(),
+                        timestamp: Some(jiff::Timestamp::from_second(100).unwrap()),
+                        window: Some(jiff::SignedDuration::from_secs(10)),
+                        containers: vec![ContainerMetrics {
+                            name: "app".into(),
+                            usage: Usage {
+                                cpu: "9m".parse().unwrap(),
+                                memory: "10Mi".parse().unwrap(),
+                            },
+                        }],
+                    };
+                    let samples = [(
+                        (metrics.namespace.clone(), metrics.name.clone()),
+                        metrics.sample(),
+                    )];
+                    (
+                        cluster.to_owned(),
+                        (
+                            UsageSource::Pods(Arc::new(samples.into()), None),
+                            Thresholds::default(),
+                        ),
+                    )
+                })
+                .into(),
+        );
+        let gates = t.workspace.update(cx, |ws, cx| {
+            let run = ws.sets.running.as_mut().unwrap();
+            run.usage.follow = Task::ready(());
+            let gates = run.usage.gates.clone();
+            ws.set_usage_sources(&gates, Arc::clone(&sources), cx);
+            gates
+        });
+        cx.run_until_parked();
+        t.workspace.update(cx, |ws, cx| {
+            let list = ws.sets.running.as_ref().unwrap().list.clone();
+            let cpu = |cluster: &str, cx: &App| {
+                list.read(cx)
+                    .view_state()
+                    .rows
+                    .into_iter()
+                    .find(|r| r.cells_by_column["Cluster"] == cluster)
+                    .unwrap()
+                    .cells_by_column["CPU"]
+                    .clone()
+            };
+            assert_eq!(cpu("kind-beta", cx), "9m");
+            ws.discard_member_for_test("kind-beta", cx);
+            ws.set_usage_sources(&gates, sources, cx);
+            assert_eq!(cpu("kind-beta", cx), "");
+            assert_eq!(cpu("kind-alpha", cx), "9m");
+            assert!(
+                !ws.sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .usage
+                    .sources
+                    .contains_key("kind-beta")
+            );
+        });
+    }
+}

@@ -1739,35 +1739,12 @@ impl ResourceList {
                             format!("usage-bar-{}-{:?}", row.uid, column.role),
                         ))
                     })
-                    .map(|el| {
-                        let text = div()
-                            .min_w_0()
-                            .truncate()
-                            .child(shown.clone())
-                            .test_text(shown);
-                        if !usage_column {
-                            return el.child(text);
-                        }
-                        // The values sit right-aligned in a slot as wide as the column's widest,
-                        // and the Over marker in the room before the number, so neither moves
-                        // the bar.
-                        let marker = bar.and_then(|bar| bar.level.marker()).map(|marker| {
-                            div()
-                                .flex_none()
-                                .font_semibold()
-                                .text_color(theme.danger)
-                                .child(marker)
-                        });
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .justify_end()
-                                .w(px(self.usage.slot_chars(column.role) as f32 * CHAR_WIDTH))
-                                .children(marker)
-                                .child(text),
-                        )
-                    })
+                    .child(value_slot(
+                        shown,
+                        usage_column.then(|| self.usage.slot_chars(column.role)),
+                        bar,
+                        theme,
+                    ))
                     .when(column.role == ColumnRole::Name, |el| {
                         el.children(managed::marker(row, secrets, theme))
                     })
@@ -2544,6 +2521,38 @@ pub fn find_row(snapshot: &KindSnapshot, namespace: Option<&str>, name: &str) ->
 /// The width of a usage bar, and the gap between it and its value.
 const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_GAP: f32 = 8.;
+
+/// Keep the bar aligned before the widest value, including room for the over-limit marker.
+fn value_slot(
+    shown: SharedString,
+    chars: Option<usize>,
+    bar: Option<list_usage_bar::Bar>,
+    theme: &Theme,
+) -> AnyElement {
+    let text = div()
+        .min_w_0()
+        .truncate()
+        .child(shown.clone())
+        .test_text(shown);
+    let Some(chars) = chars else {
+        return text.into_any_element();
+    };
+    let marker = bar.and_then(|bar| bar.level.marker()).map(|marker| {
+        div()
+            .flex_none()
+            .font_semibold()
+            .text_color(theme.danger)
+            .child(marker)
+    });
+    div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .w(px(chars as f32 * CHAR_WIDTH))
+        .children(marker)
+        .child(text)
+        .into_any_element()
+}
 
 /// A usage bar: the fill is the use, the tick the request, and the end the limit.
 fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
