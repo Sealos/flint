@@ -320,6 +320,7 @@ async fn closing_ends_running_recordings_first() {
         recorder: recorder.clone(),
         clients: Arc::new(|| Box::pin(async { Err(Unavailable::Disconnected) })),
         every: Duration::from_millis(20),
+        max_pods: usize::MAX,
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -406,4 +407,65 @@ async fn a_read_returns_at_most_the_cap() {
         .unwrap();
 
     assert_eq!(read.lines.len(), crate::recordings::MAX_READ_ROWS);
+}
+
+// covers UP-111: an automatic recording reads the workload from the backfill on, following, and
+// each culprit's failed instance once, pinned to the pod it crashed in: a pod replaced under the
+// same name is refused, not read.
+#[test]
+fn feeds_read_the_backfill_and_each_failed_instance_once() {
+    use crate::logs::{LogSince, LogSubject};
+    use crate::recordings::trigger::Culprit;
+    let target = RecordingTarget::Workload {
+        kind: "Deployment".into(),
+        name: "api".into(),
+    };
+    let (subject, _) = super::recordings::subject_of("shop", &target).unwrap();
+    let since = jiff::Timestamp::from_second(1_000).unwrap();
+    let reading = super::recordings::Reading {
+        since,
+        max_pods: 10,
+        previous: vec![
+            Culprit {
+                pod: "api-7d-x".into(),
+                pod_uid: Some("uid-x".into()),
+                container: "app".into(),
+            },
+            Culprit {
+                pod: "api-7d-y".into(),
+                pod_uid: None,
+                container: "app".into(),
+            },
+        ],
+    };
+    let plans = super::recordings::feed_plans(&subject, &[], &reading);
+    assert_eq!(plans.len(), 3);
+
+    let workload = &plans[0];
+    assert_eq!(workload.subject, subject);
+    let options = &workload.read.options;
+    assert!(options.follow && !options.previous);
+    assert_eq!(options.since, Some(LogSince::Time(since)));
+    assert!(workload.earlier.is_none());
+
+    let failed = &plans[1];
+    let LogSubject::Pod(pod) = &failed.subject else {
+        panic!("one pod's container");
+    };
+    assert_eq!(
+        (
+            pod.namespace.as_str(),
+            pod.pod.as_str(),
+            pod.container.as_deref()
+        ),
+        ("shop", "api-7d-x", Some("app"))
+    );
+    let options = &failed.read.options;
+    assert!(options.previous && !options.follow, "read once");
+    assert_eq!(options.since, Some(LogSince::Time(since)));
+    assert_eq!(failed.read.pod_pin.get(), Some(&Some("uid-x".to_owned())));
+    assert_eq!(failed.earlier, Some(("api-7d-x".into(), "app".into())));
+
+    // Without a uid, nothing is pinned ahead: the read pins the pod it finds first.
+    assert_eq!(plans[2].read.pod_pin.get(), None);
 }

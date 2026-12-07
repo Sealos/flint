@@ -49,6 +49,8 @@ enum Key {
     Settings,
     Discovery(ClusterId),
     KeepWatching,
+    /// Each automatic recording is announced on its own.
+    RecordingStarted(i64),
     /// Errors are not replaced: each has its own number.
     Error(u64),
 }
@@ -70,6 +72,7 @@ fn key(event: &Event, next_error: &mut u64) -> Key {
         Event::SettingsChanged { .. } => Key::Settings,
         Event::DiscoveryChanged { cluster, .. } => Key::Discovery(cluster.clone()),
         Event::KeepWatchingChanged(_) => Key::KeepWatching,
+        Event::RecordingStarted(started) => Key::RecordingStarted(started.id.0),
         Event::Error(_) => {
             *next_error += 1;
             Key::Error(*next_error)

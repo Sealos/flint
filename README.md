@@ -368,6 +368,14 @@ watch_mode = "all"                # or "on_view"
 # server = "https://staging.example.com:6443"
 # enabled = false
 
+# Clusters whose trouble starts a recording by itself (Settings > Cluster overrides > Record trouble), pinned to the
+# exact server, proxy included. Off by default. Only while the cluster is kept watching: a CrashLoopBackOff, OOMKilled
+# or failed Job records its workload (at most 10 pods, 4 such recordings at once) until it has been healthy for 30
+# minutes, with one notification when it starts. Reads only.
+# [[auto_record_clusters]]
+# context = "staging"
+# server = "https://staging.example.com:6443"
+
 # Clusters Flint may change (and open shells in) without asking, written by Trust This Cluster in
 # the sidebar's lock menu. Pinned to the server like colour tags: a re-pointed context is
 # protected again. Known local clusters are unlocked anyway: a context named exactly kind, minikube,

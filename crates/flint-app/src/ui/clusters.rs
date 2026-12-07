@@ -23,6 +23,9 @@ use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
 use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
 
+/// The most automatic recording starts the model keeps for the alert center to announce.
+pub const MAX_AUTO_RECORDINGS_KEPT: usize = 16;
+
 pub struct ClustersModel {
     core: CoreHandle,
     pub clusters: Vec<ClusterSummary>,
@@ -54,6 +57,11 @@ pub struct ClustersModel {
     ahead: HashMap<ClusterId, Discovered>,
     /// Each cluster's keep-watching toggle, as the core last reported it.
     keep_watching: Arc<std::collections::BTreeMap<ClusterId, KeepWatchView>>,
+    /// Recordings started by themselves on trouble, newest last, each with its number in this
+    /// run, for the alert center to announce once. At most [`MAX_AUTO_RECORDINGS_KEPT`].
+    pub auto_recordings: std::collections::VecDeque<(u64, Arc<flint_core::AutoRecording>)>,
+    /// The number the next one gets.
+    next_auto_recording: u64,
     /// Background sign-in clicks whose offer is awaited: only the newest one's answer counts.
     sign_in_asks: super::keep_watching::SignInAsks,
     /// The selected cluster's connection attempts, while it is not connected.
@@ -127,6 +135,8 @@ impl ClustersModel {
             connection_progress: None,
             sign_in_waits: Arc::default(),
             keep_watching: Arc::default(),
+            auto_recordings: Default::default(),
+            next_auto_recording: 0,
             sign_in_asks: Default::default(),
             startup_cluster,
             navigation_epoch: 0,
@@ -165,6 +175,14 @@ impl ClustersModel {
                 }
             }
             Event::KeepWatchingChanged(views) => self.keep_watching = views,
+            Event::RecordingStarted(started) => {
+                if self.auto_recordings.len() == MAX_AUTO_RECORDINGS_KEPT {
+                    self.auto_recordings.pop_front();
+                }
+                self.next_auto_recording += 1;
+                self.auto_recordings
+                    .push_back((self.next_auto_recording, started));
+            }
             Event::ActiveChanged(active) => self.active = active,
             Event::ConnectionChanged { cluster, state } => {
                 if let Some(c) = self.clusters.iter_mut().find(|c| c.info.name == cluster) {

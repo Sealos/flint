@@ -381,6 +381,7 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
         recorder,
         clients: clients(answer),
         every: Duration::from_millis(20),
+        max_pods: usize::MAX,
     }
 }
 
@@ -683,4 +684,105 @@ fn remembered_events_stay_bounded() {
         seen.events(&list, &watched, &Pods::default(), false, 0);
         assert!(seen.remembered() <= MAX_SEEN_EVENTS);
     }
+}
+
+// covers UP-111: an automatic recording keeps the events and usage of at most its pod cap, the
+// pods whose logs it reads first.
+#[test]
+fn events_and_usage_follow_at_most_the_pod_cap() {
+    let meta = |name: &str| k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+        name: Some(name.into()),
+        uid: Some(format!("uid-{name}")),
+        ..Default::default()
+    };
+    let listed = ["a", "b", "c", "d"].map(meta);
+    let streamed = std::collections::HashSet::from(["d".to_owned()]);
+    let pods = super::capped(listed.clone().into_iter(), &streamed, 2);
+    let mut names: Vec<_> = pods.names.into_iter().collect();
+    names.sort();
+    assert_eq!(names, ["a", "d"]);
+    assert!(pods.uids.contains("uid-d") && !pods.uids.contains("uid-b"));
+    let all = super::capped(listed.into_iter(), &streamed, usize::MAX);
+    assert_eq!(all.names.len(), 4);
+}
+
+/// A feed that ends once, as `state` says, with nothing read.
+struct EndingFeed(Option<LogState>);
+
+impl Feed for EndingFeed {
+    fn poll(&mut self, _: &mut Context<'_>, out: &mut Output) -> Poll<()> {
+        match self.0.take() {
+            Some(state) => {
+                out.set_state(&state);
+                Poll::Ready(())
+            }
+            None => Poll::Pending,
+        }
+    }
+}
+
+// covers UP-111: a failed instance whose log can't be read (gone with its pod, or its pod
+// replaced under the same name) leaves a marker on the timeline; one read whole leaves none.
+#[tokio::test]
+async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let config = SessionConfig::new(1000, 1 << 20);
+    let earlier = |state: LogState, pod: &str| {
+        Logs::earlier(
+            Box::new(EndingFeed(Some(state))),
+            &config,
+            (pod.to_owned(), "app".to_owned()),
+        )
+    };
+    let gone = LogState::Ended {
+        error: Some("the previous instance's logs are not available: not found".into()),
+        hop: Default::default(),
+        pod_deleted: false,
+    };
+    let read_whole = LogState::Ended {
+        error: None,
+        hop: Default::default(),
+        pod_deleted: false,
+    };
+    let replaced = LogState::PodReplaced {
+        pod: "api-1".into(),
+    };
+    let logs = vec![
+        Logs::new(
+            Box::new(FakeFeed::default()),
+            &config,
+            LineSource::new("p", "app"),
+        ),
+        earlier(gone, "api-0"),
+        earlier(read_whole, "api-2"),
+        earlier(replaced, "api-1"),
+    ];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(capture, logs, async {
+        let _ = stopped.await;
+    }));
+    let marked = eventually("the markers", async || {
+        let c = contents(&recorder, id).await;
+        let mut pods: Vec<String> = c
+            .events
+            .iter()
+            .filter(|e| e.reason == EARLIER_LOGS_MISSING)
+            .map(|e| e.object_name.clone())
+            .collect();
+        pods.sort();
+        (pods.len() >= 2).then_some((pods, c))
+    })
+    .await;
+    assert_eq!(
+        marked.0,
+        ["api-0", "api-1"],
+        "the one read whole is not marked"
+    );
+    let message = &marked.1.events[0].message;
+    assert!(message.contains("container app"), "{message}");
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }

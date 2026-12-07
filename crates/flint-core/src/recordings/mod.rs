@@ -19,6 +19,7 @@ mod scrub;
 mod store;
 #[cfg(test)]
 mod store_tests;
+pub(crate) mod trigger;
 mod writer;
 
 pub use identity::{ConnectionIdentity, IdentityMaterial};
