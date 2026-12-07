@@ -1,4 +1,16 @@
-//! Page sizes and limits shared by one-shot list readers.
+//! Page deserialization, sizes and limits shared by list readers.
+
+use serde::Deserialize;
+
+/// `T`'s default when the field is `null`, as the API server writes an empty metadata-only list's
+/// items and other unset fields of Go structs.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Default and maximum for a caller-supplied size.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +65,26 @@ pub fn enforce_limit<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Deserialize)]
+    struct Page {
+        #[serde(default, deserialize_with = "null_as_default")]
+        items: Vec<u32>,
+    }
+
+    #[test]
+    fn null_missing_and_empty_items_give_an_empty_vec() {
+        for json in [r#"{"items":null}"#, "{}", r#"{"items":[]}"#] {
+            let page: Page = serde_json::from_str(json).unwrap();
+            assert!(page.items.is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn non_empty_items_are_preserved() {
+        let page: Page = serde_json::from_str(r#"{"items":[3,1]}"#).unwrap();
+        assert_eq!(page.items, [3, 1]);
+    }
 
     #[test]
     fn bounds_clamp() {
