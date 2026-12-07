@@ -1898,6 +1898,26 @@ fn click_notification(cx: &mut TestAppContext, tag: &str) {
     cx.run_until_parked();
 }
 
+// covers UP-111: a click on a "Recording started" notification opens that recording, even with
+// Settings open in front, where no Recordings action is bound.
+#[gpui_kit::test]
+async fn a_recording_notification_click_opens_the_recording(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+    cx.run_until_parked();
+
+    click_notification(
+        cx,
+        &format!("{}42", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).recordings_view().is_some()
+    })
+    .await;
+}
+
 // covers #1099: a click on an alert's notification goes through the same question as a click in
 // the window: it asks there before ending a forward, and Enter cancels.
 #[gpui_kit::test]

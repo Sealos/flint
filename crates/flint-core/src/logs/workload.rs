@@ -358,6 +358,11 @@ impl WorkloadFeed {
     fn listed(&mut self) {
         let mut listed = self.listing.take().unwrap_or_default();
         listed.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.config.max_pods < usize::MAX {
+            // Under a pod cap, pods with a restarted container, such as one crash looping or
+            // killed out of memory, are read first: they are what the recording is for.
+            listed.sort_by_key(|p| !p.containers.iter().any(|c| c.has_previous));
+        }
         let names: HashSet<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         let gone: Vec<String> = self
             .known
@@ -1152,6 +1157,32 @@ mod tests {
         run.logs.close("web-b/app");
         let s = run.until(|s| pods_of(s).capped == 0).await;
         assert!(labels(&pods_of(&s)).contains(&"web-c/app"));
+    }
+
+    // covers UP-111: under a pod cap, a pod whose container restarted is read before healthy
+    // pods that sort ahead of it by name.
+    #[tokio::test(start_paused = true)]
+    async fn under_the_pod_cap_restarted_pods_are_read_first() {
+        let config = SessionConfig {
+            max_pods: 2,
+            ..config(1000, 32)
+        };
+        let mut run = start_with(target(deployment(), None), LogOptions::default(), config);
+        let mut crashing = pod("web-c", "c", &[("app", true)]);
+        crashing.containers[0].has_previous = true;
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+            crashing,
+        ]);
+        let s = run.until(|s| pods_of(s).capped == 1).await;
+        let status = pods_of(&s);
+        let read = labels(&status);
+        assert!(
+            read.contains(&"web-c/app") && read.contains(&"web-a/app"),
+            "{read:?}"
+        );
+        assert!(!read.contains(&"web-b/app"), "{read:?}");
     }
 
     // covers UP-45

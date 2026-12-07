@@ -33,7 +33,7 @@ use crate::logs::{
 use crate::recheck::{ContextPin, Pinned};
 use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
 use crate::recordings::trigger::{
-    self, AutoRecorder, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
+    self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
     Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
@@ -219,7 +219,12 @@ impl ClusterManager {
     ) {
         let (started, answer) = oneshot::channel();
         let now = Timestamp::now();
-        self.begin_recording(cluster, namespace, target, (now, usize::MAX), started);
+        let reading = Reading {
+            since: now,
+            max_pods: usize::MAX,
+            previous: Vec::new(),
+        };
+        self.begin_recording(cluster, namespace, target, reading, started);
         tokio::spawn(async move {
             let answer = answer
                 .await
@@ -228,14 +233,14 @@ impl ClusterManager {
         });
     }
 
-    /// [`Self::start_recording`], reading logs written since `since` and at most `max_pods`
-    /// pods, answering whether this start made the recording or found it running.
+    /// [`Self::start_recording`], reading as `reading` says, answering whether this start made
+    /// the recording or found it running.
     fn begin_recording(
         &mut self,
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        (since, max_pods): (Timestamp, usize),
+        reading: Reading,
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
@@ -316,7 +321,8 @@ impl ClusterManager {
             };
             let _ = reply.send(Ok((id, true)));
             let clients = asking.clients(opened.keys, opened.identity.clone());
-            let logs = feeds(&subject, &containers, &clients, &routes, (since, max_pods));
+            let max_pods = reading.max_pods;
+            let logs = feeds(&subject, &containers, &clients, &routes, &reading);
             let capture = Capture {
                 id,
                 identity: opened.identity,
@@ -446,7 +452,11 @@ impl ClusterManager {
         }
         for decision in decisions {
             match decision {
-                Decision::Start { cluster, trouble } => self.start_auto(cluster, trouble),
+                Decision::Start {
+                    cluster,
+                    trouble,
+                    culprits,
+                } => self.start_auto(cluster, trouble, culprits),
                 Decision::Stop { id, .. } => {
                     let (reply, _) = oneshot::channel();
                     self.stop_recording(id, reply);
@@ -490,15 +500,19 @@ impl ClusterManager {
         let snapshot = &feed.snapshot;
         match snapshot.availability {
             crate::telemetry::Availability::Checked | crate::telemetry::Availability::Partial => {
-                Some(troubles_of(&snapshot.problems, &snapshot.unchecked))
+                Some(troubles_of(
+                    &snapshot.problems,
+                    &snapshot.unchecked,
+                    Timestamp::now(),
+                ))
             }
             _ => None,
         }
     }
 
-    /// Starts recording `trouble` on `cluster`, at most [`MAX_AUTO_PODS`] pods, and reports
-    /// back as [`Internal::AutoRecordingStarted`].
-    fn start_auto(&mut self, cluster: String, trouble: Trouble) {
+    /// Starts recording `trouble` on `cluster`, at most [`MAX_AUTO_PODS`] pods and the failed
+    /// instances of `culprits`, and reports back as [`Internal::AutoRecordingStarted`].
+    fn start_auto(&mut self, cluster: String, trouble: Trouble, culprits: Vec<Culprit>) {
         let (reply, answer) = oneshot::channel();
         let internal = self.internal_tx.clone();
         let (namespace, target) = (trouble.namespace.clone(), trouble.target());
@@ -506,8 +520,12 @@ impl ClusterManager {
         let since = Timestamp::now()
             .checked_sub(trigger::BACKFILL)
             .unwrap_or_else(|_| Timestamp::now());
-        let limits = (since, MAX_AUTO_PODS);
-        self.begin_recording(cluster.clone(), namespace, target, limits, reply);
+        let reading = Reading {
+            since,
+            max_pods: MAX_AUTO_PODS,
+            previous: culprits,
+        };
+        self.begin_recording(cluster.clone(), namespace, target, reading, reply);
         tokio::spawn(async move {
             let result = answer
                 .await
@@ -725,15 +743,26 @@ async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>
     Ok(containers.into_iter().take(MAX_CONTAINERS).collect())
 }
 
+/// What a recording reads.
+struct Reading {
+    /// Logs written since then, as far as the cluster still keeps them.
+    since: Timestamp,
+    /// Most pods read, with their events and usage.
+    max_pods: usize,
+    /// Containers whose previous, failed instance's logs are read once as well.
+    previous: Vec<Culprit>,
+}
+
 /// The log feeds of a recording of `subject`: one for a workload or selector, one per container
-/// for a pod.
+/// for a pod, and one per previous instance `reading` asks for, read once.
 fn feeds(
     subject: &LogSubject,
     containers: &[String],
     clients: &Clients,
     routes: &watch::Receiver<u64>,
-    (since, max_pods): (Timestamp, usize),
+    reading: &Reading,
 ) -> Vec<Logs> {
+    let (since, max_pods) = (reading.since, reading.max_pods);
     let lookup: logs::ClientLookup = {
         let clients = clients.clone();
         Arc::new(move || {
@@ -753,7 +782,27 @@ fn feeds(
         since: Some(LogSince::Time(since)),
         previous: false,
     };
-    let subjects: Vec<(LogSubject, LineSource)> = match subject {
+    // The instance that crashed or was killed has usually restarted by now: what led up to it
+    // is only on the previous instance's log. Read once, never followed.
+    let earlier = LogOptions {
+        follow: false,
+        previous: true,
+        ..read.clone()
+    };
+    let namespace = match subject {
+        LogSubject::Pod(target) => target.namespace.clone(),
+        LogSubject::Workload(target) => target.namespace.clone(),
+    };
+    let previous = reading.previous.iter().map(|culprit| {
+        let target = LogTarget {
+            namespace: namespace.clone(),
+            pod: culprit.pod.clone(),
+            container: Some(culprit.container.clone()),
+        };
+        let untagged = LineSource::new(&culprit.pod, &culprit.container);
+        (target.into(), earlier.clone(), untagged)
+    });
+    let subjects: Vec<(LogSubject, LogOptions, LineSource)> = match subject {
         LogSubject::Pod(target) => containers
             .iter()
             .map(|container| {
@@ -762,10 +811,15 @@ fn feeds(
                     ..target.clone()
                 };
                 let untagged = LineSource::new(&target.pod, container);
-                (target.into(), untagged)
+                (target.into(), read.clone(), untagged)
             })
+            .chain(previous)
             .collect(),
-        LogSubject::Workload(_) => vec![(subject.clone(), LineSource::new("", ""))],
+        LogSubject::Workload(_) => {
+            std::iter::once((subject.clone(), read.clone(), LineSource::new("", "")))
+                .chain(previous)
+                .collect()
+        }
     };
     let bytes = (BUFFER_BYTES / subjects.len().max(1)).max(1024 * 1024);
     let config = SessionConfig {
@@ -774,10 +828,10 @@ fn feeds(
     };
     subjects
         .into_iter()
-        .map(|(subject, untagged)| {
+        .map(|(subject, options, untagged)| {
             let feed = logs::feed(
                 subject,
-                read.clone().into(),
+                options.into(),
                 &config,
                 Arc::new(KubeLogSource::new(lookup.clone())),
                 Arc::new(KubePodSource::new(lookup.clone())),

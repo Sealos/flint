@@ -7,20 +7,26 @@
 //! - Only a cluster that opted in and is kept watching records ([`Eligibility::Recording`]). One
 //!   that opted out, stopped being kept watching or needs confirming again ends every automatic
 //!   recording of its own ([`Eligibility::Off`]). One paused or waiting for a sign-in holds:
-//!   nothing starts, and no workload counts as healthy.
+//!   nothing starts or stops, and the time it holds counts for nothing toward the healthy wait.
 //! - A CrashLoopBackOff, OOMKilled or failed Job starts a recording of its workload: the
 //!   Deployment, StatefulSet, DaemonSet, ReplicaSet or Job that controls the pod, or the pod
 //!   alone when it has no controller Flint can follow. A pod whose controller is not known yet
 //!   waits for it, so a recording never follows a guessed owner. Each recording follows at most
-//!   [`MAX_AUTO_PODS`] pods.
-//! - At most [`MAX_AUTO_RECORDINGS`] run at once, so recordings started by hand keep room.
+//!   [`MAX_AUTO_PODS`] pods, those with a restarted container first, and also reads the logs
+//!   of the instance that failed ([`Decision::Start`]'s culprits).
+//! - At most [`MAX_AUTO_RECORDINGS`] run at once, so recordings started by hand keep room, and
+//!   at most [`MAX_AUTO_JOBS`] of them are of failed Jobs. Other trouble starts first.
 //! - A workload stays recorded until it has been healthy, in passes that could tell, for
 //!   [`HEALTHY_FOR`]. Any problem of the workload counts against it, not only those that start
 //!   recordings, and so does a pass that could not tell: a namespace where a problem's
-//!   workload is not known yet, or a kind of problem not fully checked. Trouble coming back
-//!   restarts the wait.
+//!   workload is not known yet, or a kind of pod problem not fully checked. Trouble coming back
+//!   restarts the wait. Workloads short of replicas not fully checked (a kind the cluster does
+//!   not let Flint read) leave health to the pods. Whatever the passes tell, an automatic
+//!   recording stops after [`MAX_AUTO_FOR`].
 //! - A failed Job can't run again but stays failed until it is deleted: its recording stops
-//!   [`JOB_WINDOW`] after it started, and the Job is not recorded again while it stays failed.
+//!   [`JOB_WINDOW`] after it was first seen failed, and the Job is not recorded again while it
+//!   stays failed. A Job whose pods crash while it still retries records like any workload.
+//!   One that failed longer than [`JOB_WINDOW`] ago starts nothing.
 //! - A recording started on one connection definition ends when the cluster shows another one.
 //! - A recording that ended some other way (stopped by hand, or its connection changed) is not
 //!   started again until its workload has been healthy for the wait. One that could not start
@@ -29,6 +35,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
+
+use k8s_openapi::jiff::{self, Timestamp};
 
 use crate::problems::{Problem, ProblemKind, ProblemSubject};
 
@@ -40,6 +48,10 @@ pub(crate) const MAX_AUTO_PODS: usize = 10;
 pub(crate) const HEALTHY_FOR: Duration = Duration::from_secs(30 * 60);
 /// Most automatic recordings running, or starting, at once.
 pub(crate) const MAX_AUTO_RECORDINGS: usize = 4;
+/// Most of [`MAX_AUTO_RECORDINGS`] that may be of failed Jobs.
+pub(crate) const MAX_AUTO_JOBS: usize = 2;
+/// Longest an automatic recording runs, even when no pass can tell its workload healthy.
+pub(crate) const MAX_AUTO_FOR: Duration = Duration::from_secs(4 * 60 * 60);
 /// How long a failed Job is recorded: it runs no more, so what follows is only its pods'
 /// leftovers.
 pub(crate) const JOB_WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -56,6 +68,14 @@ pub(crate) enum Followed {
     Workload { kind: String, name: String },
     /// A pod with no controller Flint can follow.
     Pod { name: String },
+}
+
+/// A container whose crash or OOM kill started a recording: the instance that failed has
+/// usually restarted already, so its logs are read from the previous instance.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Culprit {
+    pub pod: String,
+    pub container: String,
 }
 
 /// A workload in trouble, in its namespace.
@@ -87,6 +107,10 @@ impl Trouble {
 pub(crate) struct Troubles {
     /// Workloads with a problem that starts a recording.
     pub troubled: BTreeSet<Trouble>,
+    /// The containers that crashed or were killed out of memory, by workload.
+    pub culprits: BTreeMap<Trouble, BTreeSet<Culprit>>,
+    /// Jobs that failed for good, recently or not.
+    pub failed_jobs: BTreeSet<Trouble>,
     /// Workloads with another problem, such as an image that can't be pulled: not healthy, but
     /// they start nothing.
     pub unhealthy: BTreeSet<Trouble>,
@@ -134,19 +158,50 @@ fn about_workloads(kind: ProblemKind) -> bool {
         )
 }
 
-/// The workloads in trouble among `problems`, of a pass where `unchecked` kinds could not be
-/// fully read.
-pub(crate) fn troubles_of(problems: &[Problem], unchecked: &[ProblemKind]) -> Troubles {
+/// The workloads in trouble among `problems`, of a pass at `now` where `unchecked` kinds could
+/// not be fully read.
+///
+/// A workload kind that can't be read (shortfalls not checked) leaves no workload unsure: under
+/// RBAC that forbids a kind, it never will be, and health is then told by the pods.
+pub(crate) fn troubles_of(
+    problems: &[Problem],
+    unchecked: &[ProblemKind],
+    now: Timestamp,
+) -> Troubles {
     let mut troubles = Troubles {
-        unsure_pods: unchecked
-            .iter()
-            .any(|kind| about_workloads(*kind) && *kind != ProblemKind::JobFailed),
+        unsure_pods: unchecked.iter().any(|kind| {
+            about_workloads(*kind)
+                && !matches!(kind, ProblemKind::JobFailed | ProblemKind::WorkloadShort)
+        }),
         unsure_jobs: unchecked.contains(&ProblemKind::JobFailed),
         ..Troubles::default()
     };
+    let window = jiff::SignedDuration::try_from(JOB_WINDOW).unwrap_or(jiff::SignedDuration::MAX);
     for problem in problems.iter().filter(|p| about_workloads(p.kind())) {
         match followed(problem) {
+            Some(trouble) if problem.kind() == ProblemKind::JobFailed => {
+                troubles.failed_jobs.insert(trouble.clone());
+                // A Job that failed long ago, kept since, starts nothing.
+                let old = problem
+                    .since
+                    .is_some_and(|since| now.duration_since(since) > window);
+                if old {
+                    troubles.unhealthy.insert(trouble);
+                } else {
+                    troubles.troubled.insert(trouble);
+                }
+            }
             Some(trouble) if starts_recording(problem.kind()) => {
+                if let ProblemSubject::Container { pod, container, .. } = &problem.id.subject {
+                    troubles
+                        .culprits
+                        .entry(trouble.clone())
+                        .or_default()
+                        .insert(Culprit {
+                            pod: pod.clone(),
+                            container: container.clone(),
+                        });
+                }
                 troubles.troubled.insert(trouble);
             }
             Some(trouble) => {
@@ -251,8 +306,13 @@ pub(crate) enum Eligibility {
 /// What the manager is to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// Start recording `trouble`, then report with [`AutoRecorder::started`].
-    Start { cluster: String, trouble: Trouble },
+    /// Start recording `trouble`, then report with [`AutoRecorder::started`]. `culprits` are
+    /// the containers whose failed instance's logs to read as well.
+    Start {
+        cluster: String,
+        trouble: Trouble,
+        culprits: Vec<Culprit>,
+    },
     /// Stop automatic recording `id`.
     Stop {
         cluster: String,
@@ -280,6 +340,8 @@ struct Tracked {
     state: State,
     /// Since when every pass that could tell found it healthy.
     healthy_since: Option<Instant>,
+    /// Since when it is a Job that failed for good.
+    failed_since: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -301,6 +363,17 @@ impl AutoRecorder {
             .values()
             .flat_map(|c| c.tracked.values())
             .filter(|t| matches!(t.state, State::Starting | State::Recording(..)))
+            .count()
+    }
+
+    /// Recordings of Jobs this trigger runs or is starting, over every cluster.
+    fn busy_jobs(&self) -> usize {
+        self.clusters
+            .values()
+            .flat_map(|c| c.tracked.iter())
+            .filter(|(trouble, t)| {
+                trouble.is_job() && matches!(t.state, State::Starting | State::Recording(..))
+            })
             .count()
     }
 
@@ -328,7 +401,15 @@ impl AutoRecorder {
     ) -> Vec<Decision> {
         let definition = match eligibility {
             Eligibility::Off => return self.forget(cluster),
-            Eligibility::Hold => return Vec::new(),
+            Eligibility::Hold => {
+                // Time held counts for nothing, as time not seen.
+                if let Some(state) = self.clusters.get_mut(cluster) {
+                    for tracked in state.tracked.values_mut() {
+                        tracked.healthy_since = None;
+                    }
+                }
+                return Vec::new();
+            }
             Eligibility::Recording { definition } => definition,
         };
         let mut decisions = match self.clusters.get(cluster) {
@@ -336,6 +417,7 @@ impl AutoRecorder {
             _ => Vec::new(),
         };
         let mut room = MAX_AUTO_RECORDINGS.saturating_sub(self.busy());
+        let mut job_room = MAX_AUTO_JOBS.saturating_sub(self.busy_jobs());
         let state = self
             .clusters
             .entry(cluster.to_owned())
@@ -349,7 +431,7 @@ impl AutoRecorder {
             };
             if !running(id) {
                 tracked.state = State::Left;
-            } else if trouble.is_job() && now.duration_since(since) >= JOB_WINDOW {
+            } else if now.duration_since(since) >= MAX_AUTO_FOR {
                 tracked.state = State::Left;
                 decisions.push(Decision::Stop {
                     cluster: cluster.to_owned(),
@@ -365,7 +447,28 @@ impl AutoRecorder {
             }
             return decisions;
         };
-        for trouble in &troubles.troubled {
+        for (trouble, tracked) in &mut state.tracked {
+            if !troubles.failed_jobs.contains(trouble) {
+                // Not failed for good, or not seen so now: a Job still retrying records on.
+                tracked.failed_since = None;
+                continue;
+            }
+            let failed = *tracked.failed_since.get_or_insert(now);
+            if let State::Recording(id, _) = tracked.state
+                && now.duration_since(failed) >= JOB_WINDOW
+            {
+                tracked.state = State::Left;
+                decisions.push(Decision::Stop {
+                    cluster: cluster.to_owned(),
+                    trouble: trouble.clone(),
+                    id,
+                });
+            }
+        }
+        // Crashes and OOM kills first: a failed Job has stopped, and many may be kept.
+        let (jobs, others): (Vec<&Trouble>, Vec<&Trouble>) =
+            troubles.troubled.iter().partition(|t| t.is_job());
+        for trouble in others.into_iter().chain(jobs) {
             let tracked = state.tracked.get_mut(trouble);
             let start = match tracked {
                 Some(tracked) => {
@@ -374,20 +477,27 @@ impl AutoRecorder {
                 }
                 None => true,
             };
-            if !start || room == 0 {
+            if !start || room == 0 || (trouble.is_job() && job_room == 0) {
                 continue;
             }
             room -= 1;
+            if trouble.is_job() {
+                job_room -= 1;
+            }
+            let failed_since = troubles.failed_jobs.contains(trouble).then_some(now);
             state.tracked.insert(
                 trouble.clone(),
                 Tracked {
                     state: State::Starting,
                     healthy_since: None,
+                    failed_since,
                 },
             );
+            let culprits = troubles.culprits.get(trouble).into_iter().flatten();
             decisions.push(Decision::Start {
                 cluster: cluster.to_owned(),
                 trouble: trouble.clone(),
+                culprits: culprits.take(MAX_AUTO_PODS).cloned().collect(),
             });
         }
         let mut done = Vec::new();
@@ -533,6 +643,53 @@ mod tests {
         Decision::Start {
             cluster: cluster.into(),
             trouble,
+            culprits: Vec::new(),
+        }
+    }
+
+    fn job(name: &str) -> Trouble {
+        Trouble {
+            namespace: "shop".into(),
+            followed: Followed::Workload {
+                kind: "Job".into(),
+                name: name.into(),
+            },
+        }
+    }
+
+    fn failed_jobs(names: &[&str]) -> Troubles {
+        let jobs: BTreeSet<Trouble> = names.iter().map(|n| job(n)).collect();
+        Troubles {
+            troubled: jobs.clone(),
+            failed_jobs: jobs,
+            ..Troubles::healthy()
+        }
+    }
+
+    fn stop(trouble: Trouble, id: i64) -> Decision {
+        Decision::Stop {
+            cluster: "prod".into(),
+            trouble,
+            id: RecordingId(id),
+        }
+    }
+
+    fn job_failed(name: &str, since: Timestamp) -> Problem {
+        Problem {
+            id: ProblemId {
+                cluster: Arc::from("prod"),
+                kind: ProblemKind::JobFailed,
+                subject: ProblemSubject::Job {
+                    namespace: "shop".into(),
+                    name: name.into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: Some(since),
         }
     }
 
@@ -549,7 +706,7 @@ mod tests {
                 Some(("postgresql.cnpg.io", "Cluster", "db")),
             ),
         ];
-        let found = troubles_of(&problems, &[]);
+        let found = troubles_of(&problems, &[], Timestamp::now());
         assert!(found.judges(&deployment("web")));
         let pod = |name: &str| Trouble {
             namespace: "shop".into(),
@@ -564,7 +721,15 @@ mod tests {
         let now = Instant::now();
         let decisions = auto.observe("prod", ON, Some(&found), all_running, now);
         assert_eq!(decisions.len(), 3);
-        assert!(decisions.contains(&start("prod", deployment("api"))));
+        let culprit = |pod: &str| Culprit {
+            pod: pod.into(),
+            container: "app".into(),
+        };
+        assert!(decisions.contains(&Decision::Start {
+            cluster: "prod".into(),
+            trouble: deployment("api"),
+            culprits: vec![culprit("api-7d-x"), culprit("api-7d-y")],
+        }));
         // A pass with the same trouble asks for nothing more.
         assert!(
             auto.observe("prod", ON, Some(&found), all_running, now)
@@ -576,7 +741,7 @@ mod tests {
     fn an_owner_not_known_yet_waits_and_other_kinds_never_record() {
         let mut unknown = crash_loop("shop", "api-7d-x", Some(("apps", "ReplicaSet", "api-7d")));
         unknown.owner_known = false;
-        let found = troubles_of(&[unknown], &[]);
+        let found = troubles_of(&[unknown], &[], Timestamp::now());
         assert!(found.troubled.is_empty());
         // What it belongs to may be healthy or not, but only in its namespace.
         assert!(!found.judges(&deployment("api")));
@@ -589,7 +754,7 @@ mod tests {
         // Another problem starts nothing, but its workload is not healthy.
         let mut pull = crash_loop("shop", "web-1", Some(("apps", "Deployment", "web")));
         pull.id.kind = ProblemKind::ImagePull;
-        let pulling = troubles_of(&[pull], &[]);
+        let pulling = troubles_of(&[pull], &[], Timestamp::now());
         assert!(pulling.troubled.is_empty());
         assert!(pulling.sick(&deployment("web")));
 
@@ -600,11 +765,11 @@ mod tests {
                 name: "nightly".into(),
             },
         };
-        let no_jobs = troubles_of(&[], &[ProblemKind::JobFailed]);
+        let no_jobs = troubles_of(&[], &[ProblemKind::JobFailed], Timestamp::now());
         assert!(!no_jobs.judges(&job) && no_jobs.judges(&deployment("api")));
-        let no_pods = troubles_of(&[], &[ProblemKind::ImagePull]);
+        let no_pods = troubles_of(&[], &[ProblemKind::ImagePull], Timestamp::now());
         assert!(!no_pods.judges(&deployment("api")));
-        assert!(troubles_of(&[], &[ProblemKind::NodeNotReady]).judges(&job));
+        assert!(troubles_of(&[], &[ProblemKind::NodeNotReady], Timestamp::now()).judges(&job));
     }
 
     // covers UP-111: off by default, so a cluster that did not opt in never records.
@@ -784,29 +949,15 @@ mod tests {
     // while the Job is listed failed, so retained Jobs never hold every slot.
     #[test]
     fn a_failed_jobs_recording_ends_after_its_window() {
-        let job = Trouble {
-            namespace: "shop".into(),
-            followed: Followed::Workload {
-                kind: "Job".into(),
-                name: "nightly".into(),
-            },
-        };
-        let failed = Troubles {
-            troubled: BTreeSet::from([job.clone()]),
-            ..Troubles::healthy()
-        };
+        let failed = failed_jobs(&["nightly"]);
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
         auto.observe("prod", ON, Some(&failed), all_running, t0);
-        auto.started("prod", &job, Ok((RecordingId(9), true)), t0);
+        auto.started("prod", &job("nightly"), Ok((RecordingId(9), true)), t0);
         let t1 = t0 + JOB_WINDOW;
         assert_eq!(
             auto.observe("prod", ON, Some(&failed), all_running, t1),
-            [Decision::Stop {
-                cluster: "prod".into(),
-                trouble: job.clone(),
-                id: RecordingId(9),
-            }]
+            [stop(job("nightly"), 9)]
         );
         assert_eq!(auto.busy(), 0, "its slot is free again");
         let t2 = t1 + HEALTHY_FOR;
@@ -814,5 +965,106 @@ mod tests {
             auto.observe("prod", ON, Some(&failed), all_running, t2)
                 .is_empty()
         );
+    }
+
+    // A Job whose pods crash while it still retries is not cut off by the failed-Job window;
+    // the window starts once it fails for good.
+    #[test]
+    fn a_retrying_jobs_recording_outlasts_the_failed_job_window() {
+        let retrying = Troubles {
+            troubled: BTreeSet::from([job("import")]),
+            ..Troubles::healthy()
+        };
+        let mut auto = AutoRecorder::default();
+        let t0 = Instant::now();
+        auto.observe("prod", ON, Some(&retrying), all_running, t0);
+        auto.started("prod", &job("import"), Ok((RecordingId(5), true)), t0);
+        let t1 = t0 + JOB_WINDOW * 2;
+        assert!(
+            auto.observe("prod", ON, Some(&retrying), all_running, t1)
+                .is_empty()
+        );
+        let failed = failed_jobs(&["import"]);
+        assert!(
+            auto.observe("prod", ON, Some(&failed), all_running, t1)
+                .is_empty()
+        );
+        assert_eq!(
+            auto.observe("prod", ON, Some(&failed), all_running, t1 + JOB_WINDOW),
+            [stop(job("import"), 5)]
+        );
+    }
+
+    // Retained failed Jobs never take every slot, a Job that failed long ago starts nothing, and
+    // a crash starts before failed Jobs.
+    #[test]
+    fn old_and_many_failed_jobs_leave_room_for_crashes() {
+        let now = Timestamp::now();
+        let old = now - jiff::SignedDuration::from_secs(2 * 60 * 60);
+        let found = troubles_of(&[job_failed("old", old), job_failed("new", now)], &[], now);
+        assert_eq!(found.troubled, BTreeSet::from([job("new")]));
+        assert!(found.sick(&job("old")) && found.failed_jobs.contains(&job("old")));
+
+        let mut many = failed_jobs(&["a", "b", "c", "d", "e"]);
+        many.troubled.insert(deployment("api"));
+        let mut auto = AutoRecorder::default();
+        let decisions = auto.observe("prod", ON, Some(&many), all_running, Instant::now());
+        assert_eq!(decisions.len(), 1 + MAX_AUTO_JOBS);
+        assert_eq!(decisions[0], start("prod", deployment("api")));
+        assert_eq!(auto.busy(), 1 + MAX_AUTO_JOBS, "a slot stays free");
+    }
+
+    // A pause or a wait for a sign-in counts for nothing toward the healthy wait.
+    #[test]
+    fn time_held_does_not_count_as_healthy() {
+        let mut auto = AutoRecorder::default();
+        let t0 = Instant::now();
+        auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
+        auto.started("prod", &deployment("api"), Ok((RecordingId(7), true)), t0);
+        let healthy = troubles(&[]);
+        let t1 = t0 + Duration::from_secs(60);
+        auto.observe("prod", ON, Some(&healthy), all_running, t1);
+        let t2 = t1 + HEALTHY_FOR;
+        assert!(
+            auto.observe("prod", Eligibility::Hold, Some(&healthy), all_running, t2)
+                .is_empty()
+        );
+        // Resumed: the wait starts over.
+        let t3 = t2 + Duration::from_secs(1);
+        assert!(
+            auto.observe("prod", ON, Some(&healthy), all_running, t3)
+                .is_empty()
+        );
+        assert_eq!(
+            auto.observe("prod", ON, Some(&healthy), all_running, t3 + HEALTHY_FOR),
+            [stop(deployment("api"), 7)]
+        );
+    }
+
+    // A workload kind the cluster does not let Flint read leaves health to the pods, and no
+    // automatic recording runs past its longest time, even when no pass can tell.
+    #[test]
+    fn partial_reads_never_keep_a_recording_open_for_good() {
+        let short_unchecked = troubles_of(&[], &[ProblemKind::WorkloadShort], Timestamp::now());
+        assert!(short_unchecked.judges(&deployment("api")));
+
+        let mut auto = AutoRecorder::default();
+        let t0 = Instant::now();
+        auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
+        auto.started("prod", &deployment("api"), Ok((RecordingId(8), true)), t0);
+        let unsure = Troubles {
+            unsure_pods: true,
+            ..Troubles::healthy()
+        };
+        let before = t0 + MAX_AUTO_FOR - Duration::from_secs(1);
+        assert!(
+            auto.observe("prod", ON, Some(&unsure), all_running, before)
+                .is_empty()
+        );
+        assert_eq!(
+            auto.observe("prod", ON, Some(&unsure), all_running, t0 + MAX_AUTO_FOR),
+            [stop(deployment("api"), 8)]
+        );
+        assert_eq!(auto.busy(), 0);
     }
 }

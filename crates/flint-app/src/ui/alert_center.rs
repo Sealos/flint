@@ -2505,15 +2505,34 @@ pub(in crate::ui) fn install_full(
         // forward (a new window has none). Only when no window holding a workspace came up
         // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
-        // A recording started on trouble: its notification opens Recordings, not an alert.
-        if response.tag.starts_with(RECORDING_TAG_PREFIX) {
-            cx.dispatch_action(&registry::ShowRecordings);
+        // A recording started on trouble: its notification opens that recording, not an alert.
+        if let Some(id) = response.tag.strip_prefix(RECORDING_TAG_PREFIX) {
+            if let Ok(id) = id.parse::<i64>() {
+                cx.defer(move |cx| open_recording(flint_core::recordings::RecordingId(id), cx));
+            }
             return;
         }
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }
     });
+}
+
+/// Opens recording `id` on the Recordings screen of the first window holding a workspace. Sent to
+/// the workspace itself, not as an action: the window may not be active yet, having just been
+/// brought up, and focus may be in a dialog such as Settings, where no Recordings action is
+/// bound. A dialog left open stays open over it.
+fn open_recording(id: flint_core::recordings::RecordingId, cx: &mut App) {
+    for handle in cx.windows() {
+        let opened = handle.update(cx, |_, window, cx| {
+            let workspace = super::closing::workspace(window, cx)?;
+            workspace.update(cx, |ws, cx| ws.show_recordings(Some(id), window, cx));
+            Some(())
+        });
+        if matches!(opened, Ok(Some(()))) {
+            return;
+        }
+    }
 }
 
 /// Says an entry is old news, and how old, in `zone`. The year shows once it is not `now`'s.

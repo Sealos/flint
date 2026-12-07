@@ -1,6 +1,6 @@
 //! The recordings database's tables. Every value has a typed column.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::store::RecordingError;
 
@@ -92,25 +92,39 @@ CREATE INDEX gaps_by_time ON gaps (recording_id, from_ms);
 /// before owners, which no writer runs.
 const OWNERS: &str = "ALTER TABLE recordings ADD COLUMN owner TEXT NOT NULL DEFAULT '';";
 
-/// Brings a database up to the newest version, each step in a transaction of its own with its version,
-/// so a step that fails leaves the database at the version before it. A database of a newer
-/// version is refused and left as it is.
+/// Brings a database up to the newest version, each step in a savepoint of its own with its
+/// version, so a step that fails leaves the database at the version before it. A database of a
+/// newer version is refused and left as it is.
+///
+/// The version is read under the write lock, held until every step is done: two writers opening
+/// one database at once take turns, and the second finds it current.
 pub(super) fn ensure(conn: &mut Connection) -> Result<(), RecordingError> {
     migrate(conn, MIGRATIONS)
 }
 
 fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<(), RecordingError> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let Some(pending) = usize::try_from(version).ok().and_then(|v| steps.get(v..)) else {
         return Err(RecordingError::UnknownSchema(version));
     };
+    let mut failed = None;
     for (at, step) in pending.iter().enumerate() {
-        let tx = conn.transaction()?;
-        tx.execute_batch(step)?;
-        tx.pragma_update(None, "user_version", version + at as i64 + 1)?;
-        tx.commit()?;
+        let step_tx = tx.savepoint()?;
+        let done = step_tx
+            .execute_batch(step)
+            .and_then(|()| step_tx.pragma_update(None, "user_version", version + at as i64 + 1));
+        match done {
+            Ok(()) => step_tx.commit()?,
+            Err(error) => {
+                // Dropped, the savepoint rolls this step back; the steps before it are kept.
+                failed = Some(error);
+                break;
+            }
+        }
     }
-    Ok(())
+    tx.commit()?;
+    failed.map_or(Ok(()), |error| Err(error.into()))
 }
 
 #[cfg(test)]
@@ -148,6 +162,38 @@ mod tests {
         assert_eq!(version(&conn), 2);
         conn.execute("INSERT INTO a (x, y) VALUES (1, 2)", [])
             .unwrap();
+    }
+
+    // Two writers opening one older database at once: the second waits for the first and finds
+    // it current, rather than running its steps again.
+    #[test]
+    fn writers_opening_at_once_migrate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let steps = [
+            "CREATE TABLE a (x INTEGER) STRICT;",
+            "ALTER TABLE a ADD y INTEGER;",
+        ];
+        let mut first = Connection::open(&path).unwrap();
+        migrate(&mut first, &steps[..1]).unwrap();
+        drop(first);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut conn = Connection::open(&path).unwrap();
+                    conn.busy_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    barrier.wait();
+                    migrate(&mut conn, &steps)
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        assert_eq!(version(&Connection::open(&path).unwrap()), 2);
     }
 
     #[test]
