@@ -38,8 +38,8 @@ pub fn exit_code(pid: u32) -> Result<Option<i32>> {
     Ok((ended != 0).then_some(status))
 }
 
-/// What the connected cluster's feed lists on a timer, whatever view is open: the metrics behind
-/// the usage columns and trends, claims, and Warning events. Each a path, and the one field
+/// What the connected cluster's feed lists on a timer: node metrics whatever view is open, and pod
+/// metrics, claims and Warning events while a view reads them. Each a path, and the one field
 /// selector it carries, if any.
 const FEED_POLLS: [(&str, Option<&str>); 4] = [
     ("/apis/metrics.k8s.io/v1beta1/nodes", None),

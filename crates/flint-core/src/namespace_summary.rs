@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::dashboard::namespace_problems;
 use crate::metrics::{MetricsError, PodSample, Usage};
 use crate::problems::{Problem, ProblemId, ProblemKind};
-use crate::telemetry::{PodKey, TelemetryUpdates, UsageRead};
+use crate::telemetry::{PodKey, SideInterest, SideNeed, TelemetryUpdates, UsageRead};
 use crate::{ClusterId, CoreHandle, KindId, KindSnapshot, NamespaceLimit, Subscription};
 use tokio::sync::watch;
 
@@ -190,12 +190,15 @@ pub struct NamespaceWatch {
     requests: Option<watch::Receiver<Arc<NamespaceRequests>>>,
     limited_problems: Option<watch::Receiver<Arc<NamespaceProblemCounts>>>,
     metrics: TelemetryUpdates,
+    /// Keeps the cluster's pod usage polled while the summary is open.
+    _usage: SideInterest,
 }
 
 impl NamespaceWatch {
     pub async fn open(core: CoreHandle, cluster: ClusterId) -> Self {
         let pods = core.subscribe(&cluster, &KindId::pods());
         let metrics = core.telemetry_updates();
+        let usage = core.want_side_reads(&cluster, SideNeed::PodUsage);
         let (requests, limited_problems) = tokio::join!(
             core.open_namespace_requests(&cluster),
             core.open_namespace_problems(&cluster),
@@ -207,6 +210,7 @@ impl NamespaceWatch {
             requests,
             limited_problems,
             metrics,
+            _usage: usage,
         }
     }
 
