@@ -21,7 +21,7 @@ use super::{
     AcknowledgeAlert, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS, SnoozeAlert,
     UnsnoozeAlert, earlier_run_label, menu_row,
 };
-use crate::ui::registry;
+use crate::ui::{menu_fit, registry};
 
 /// How many open alerts a cluster's submenu shows before "All N alerts".
 pub(super) const SHOWN_OPEN: usize = 8;
@@ -241,7 +241,8 @@ pub(super) fn heading(new: usize, all: usize) -> String {
     format!("Alerts: {new} new of {all}")
 }
 
-/// Adds a submenu per cluster in `groups` to `menu`.
+/// Adds a submenu per cluster in `groups` to `menu`. Every submenu stays inside the window, as
+/// the menu does, and scrolls when it is taller.
 pub(super) fn add_groups(
     mut menu: PopupMenu,
     groups: Vec<Group>,
@@ -251,7 +252,7 @@ pub(super) fn add_groups(
     for group in groups {
         let group = Rc::new(group);
         menu = menu.submenu(group.title(), window, cx, move |sub, window, cx| {
-            cluster_menu(sub, &group, window, cx)
+            cluster_menu(menu_fit::fit_menu(sub, window), &group, window, cx)
         });
     }
     menu
@@ -275,7 +276,9 @@ fn cluster_menu(
             format!("All {} alerts", group.rows.len()),
             window,
             cx,
-            move |sub, window, cx| add_by_level(sub, all.rows.iter(), window, cx),
+            move |sub, window, cx| {
+                add_by_level(menu_fit::fit_menu(sub, window), all.rows.iter(), window, cx)
+            },
         );
     }
     menu
@@ -297,8 +300,8 @@ fn add_by_level<'a>(
             menu = menu.label(row.level.heading());
         }
         let row = row.clone();
-        menu = menu.submenu(row.label(), window, cx, move |sub, _, _| {
-            alert_menu(sub, &row)
+        menu = menu.submenu(row.label(), window, cx, move |sub, window, _| {
+            alert_menu(menu_fit::fit_menu(sub, window), &row)
         });
     }
     menu
