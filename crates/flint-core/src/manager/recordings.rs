@@ -33,8 +33,8 @@ use crate::logs::{
 use crate::recheck::{ContextPin, Pinned};
 use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
 use crate::recordings::{
-    ConnectionIdentity, Contents, IdentityMaterial, Recorder, RecordingId, RecordingTarget,
-    Retention,
+    Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
+    RecordingTarget, Retention,
 };
 
 /// The key a recording's connection identity is made with.
@@ -103,6 +103,25 @@ impl RecordingsShared {
             .await
             .cloned()
             .map_err(|e| e.to_string())
+    }
+
+    /// Answers `query`: through this process's store when it has opened one, else through a
+    /// read-only connection, which never ends or changes what another Flint process records
+    /// in the same file. A store never made stays unmade.
+    pub(super) async fn query(&self, config_dir: PathBuf, query: Query) -> Result<Answer, String> {
+        if let Some(recorder) = self.recorder.get() {
+            return match recorder.call(move |s| s.query(query)).await {
+                Ok(answer) => answer.map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+        tokio::task::spawn_blocking(move || match Reader::open(&config_dir)? {
+            Some(reader) => reader.query(query),
+            None => Answer::without_store(&query),
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
     }
 
     /// Runs `capture` as recording `id`, whose entry is in the running map, and removes the entry
@@ -302,7 +321,7 @@ impl ClusterManager {
     }
 
     /// What recording `id` holds from `from_ms` up to `to_ms`, at most `limit` rows of each kind.
-    /// Opens the store if no recording did yet, so recordings of an earlier run can be read.
+    /// Recordings of an earlier run can be read before any recording starts in this one.
     pub(super) fn read_recording(
         &self,
         id: RecordingId,
@@ -311,20 +330,31 @@ impl ClusterManager {
     ) {
         let shared = self.recordings.shared.clone();
         let config_dir = self.config.config_dir.clone();
-        let retention = self.settings.recording_retention();
         tokio::spawn(async move {
-            let recorder = match shared.recorder(config_dir, retention).await {
-                Ok(recorder) => recorder,
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return;
-                }
+            let query = Query::Contents {
+                id,
+                from_ms,
+                to_ms,
+                limit,
             };
-            let read = recorder.call(move |s| s.contents(id, from_ms, to_ms, limit));
-            let _ = reply.send(match read.await {
-                Ok(contents) => contents.map_err(|e| e.to_string()),
-                Err(error) => Err(error.to_string()),
+            let _ = reply.send(match shared.query(config_dir, query).await {
+                Ok(Answer::Contents(contents)) => Ok(contents),
+                Ok(_) => Err("the store answered another question".to_owned()),
+                Err(error) => Err(error),
             });
+        });
+    }
+
+    /// Answers `query` from the store, reading only ([`RecordingsShared::query`]).
+    pub(super) fn query_recordings(
+        &self,
+        query: Query,
+        reply: oneshot::Sender<Result<Answer, String>>,
+    ) {
+        let shared = self.recordings.shared.clone();
+        let config_dir = self.config.config_dir.clone();
+        tokio::spawn(async move {
+            let _ = reply.send(shared.query(config_dir, query).await);
         });
     }
 

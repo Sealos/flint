@@ -1469,9 +1469,18 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (triggers, caps, auto-stop), e2e.
 
 ### UP-112 Replay what happened
-- **When** I open a recording and click the OOMKilled event on its timeline.
-- **Then** the logs jump to that moment, with the CPU and memory tracks above showing usage leading up to it.
-- Tests: ui, e2e.
+- **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from
+  its cluster's list, and click the OOMKilled event on its timeline.
+- **Then** the logs jump to that moment, with the lines leading up to it above and the CPU and memory tracks showing
+  usage around it. The timeline starts on the whole recording; Zoom In, Zoom Out, Earlier and Later (`=`, `-`, the left
+  and right arrows) move the stretch shown, so every event, sample and line of a long recording can be reached. A
+  running recording opens on its newest lines and keeps up with its end. The list marks recordings still running, Tab
+  and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
+  Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
+  Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
+  (asking first about an unapplied edit or an unsaved set); it gives way once another view opens.
+- Tests: unit (`recordings_model`, `recordings/read.rs`, `manager/recordings_tests.rs`), ui
+  (`ui/recordings_tests.rs`, leaks too), e2e (planned: open a seeded recording and click an event).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.

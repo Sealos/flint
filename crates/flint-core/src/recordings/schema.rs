@@ -5,7 +5,6 @@ use rusqlite::Connection;
 use super::store::RecordingError;
 
 /// `PRAGMA user_version` of this schema: how many of [`MIGRATIONS`] a database has had.
-#[cfg(test)]
 pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever

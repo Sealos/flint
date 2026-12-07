@@ -54,6 +54,7 @@ use super::log_view::{LogRequest, LogView};
 use super::nav::{NavEvent, NavPanel};
 use super::notice::{ServerMove, ServerMoves, notice};
 use super::palette::CommandPalette;
+use super::recordings::RecordingsView;
 use super::registry::{
     self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
@@ -316,6 +317,10 @@ pub struct Workspace {
     dashboard: Option<(Entity<DashboardView>, Subscription)>,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
+    /// The Recordings screen, over the main area while it is open.
+    recordings: Option<Entity<RecordingsView>>,
+    /// The active cluster when the Recordings screen opened: another one closes it.
+    recordings_over: Option<ClusterId>,
     /// The sidebar's choice of clusters, saved sets and the running set's combined list.
     sets: sets::ClusterSets,
     /// The Settings view and its draft, which outlives leaving it.
@@ -571,9 +576,11 @@ impl Workspace {
         // and registered actions still reach the workspace.
         let on_focus_lost =
             cx.on_focus_lost(window, |this, window, cx| this.recover_focus(window, cx));
-        let guards = Self::settings_guards(Self::set_guards(Self::guards(cx.entity().downgrade())))
-            .when::<OpenClusterOverview>(|ws, _| ws.cluster.is_some() || ws.sets.is_open())
-            .when::<OpenExternalSecrets>(|ws, cx| ws.can_open_external_secrets(cx));
+        let guards = Self::recordings_guards(Self::settings_guards(Self::set_guards(
+            Self::guards(cx.entity().downgrade()),
+        )))
+        .when::<OpenClusterOverview>(|ws, _| ws.cluster.is_some() || ws.sets.is_open())
+        .when::<OpenExternalSecrets>(|ws, cx| ws.can_open_external_secrets(cx));
         registry::install(focus.clone(), guards, cx);
         let cluster_sets = sets::ClusterSets::new(window, cx);
         // The window's close button asks first while a session would end, as Close Window does.
@@ -593,6 +600,8 @@ impl Workspace {
             detail: None,
             dashboard: None,
             external_secrets: None,
+            recordings: None,
+            recordings_over: None,
             sets: cluster_sets,
             settings_page: super::settings_view::SettingsPage::new(cx),
             home: Default::default(),
@@ -1515,10 +1524,12 @@ impl Workspace {
             }
             return;
         };
+        // Nothing opens by itself behind the Recordings screen: it would close it.
         if self.list.is_some()
             || self.dashboard.is_some()
             || self.external_secrets.is_some()
             || self.sets.is_open()
+            || self.recordings.is_some()
         {
             return;
         }
@@ -1720,6 +1731,10 @@ impl Workspace {
     /// Opens a connected cluster on its overview when nothing else was asked for. A paused
     /// cluster stays as it is, so no feed starts, and a set being admitted is not cancelled.
     fn open_default_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not behind the Recordings screen, which it would close.
+        if self.recordings.is_some() {
+            return;
+        }
         let model = self.model.read(cx);
         let ready = model.active_cluster().is_some_and(|cluster| {
             matches!(cluster.state, ConnectionState::Connected(_))
@@ -2349,6 +2364,7 @@ impl Workspace {
                 )
             })
             .child(self.render_home_entry(theme, cx))
+            .child(self.render_recordings_entry(theme))
             .child(list)
             .children(self.render_show_navigation(false, theme, cx))
             .child(self.render_sets_panel(open_members.as_ref().map(Vec::len), theme, cx))
@@ -3563,6 +3579,9 @@ impl Workspace {
     }
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        if let Some(recordings) = self.render_recordings() {
+            return recordings;
+        }
         if self.home.open
             && let Some(home) = self.render_home(cx)
         {
@@ -4746,6 +4765,7 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        self.recordings_follow_main(cx);
         self.follow_set_focus(window);
         self.external_secrets_follow_main(cx);
         self.follow_threshold_rows(cx);
@@ -4783,6 +4803,7 @@ impl Render for Workspace {
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))
+            .map(|el| self.register_recordings_actions(el, cx))
             // Captured, as the list reports no change for the row already selected: asking for
             // a row or object shows the detail, and asking for the filter shows the list. A
             // right-click selects its row without leaving it: the row hosts the context menu.
@@ -5006,6 +5027,9 @@ mod disconnect;
 
 #[path = "workspace_external_secrets.rs"]
 mod external_secrets_entry;
+
+#[path = "recordings_workspace.rs"]
+mod recordings_entry;
 
 #[path = "workspace_es_refresh.rs"]
 mod es_refresh;

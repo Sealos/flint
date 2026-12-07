@@ -22,7 +22,10 @@ mod store_tests;
 mod writer;
 
 pub use identity::{ConnectionIdentity, IdentityMaterial};
-pub use read::{Contents, Gap, MAX_READ_ROWS, StoredEvent, StoredLine};
+pub use read::{
+    Answer, Contents, Gap, MAX_LISTED, MAX_READ_ROWS, MAX_USAGE_SLOTS, Query, Reader,
+    RecordingSummary, StoredEvent, StoredLine, UsageSlot,
+};
 pub use scrub::LogSource;
 pub use store::{
     Appended, Batch, DATABASE_FILE, EventKind, EventRow, GapReason, LogRow, RecordingError,
