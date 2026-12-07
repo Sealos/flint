@@ -641,8 +641,36 @@ impl Workspace {
         }
     }
 
-    /// [`OpenObject`]: a kind the active cluster serves, and a name.
+    /// [`OpenObject`]: a kind the active cluster serves, and a name. While a set is open, a row
+    /// that names its cluster is checked as the set's row.
     pub(super) fn check_open_object(
+        &self,
+        action: &OpenObject,
+        cx: &App,
+    ) -> Result<(), ActionError> {
+        let set_row = action
+            .cluster
+            .as_deref()
+            .filter(|_| self.sets.is_open() && !action.name.trim().is_empty());
+        let Some(cluster) = set_row else {
+            return self.check_open_object_alone(action, cx);
+        };
+        // A row of a set's screen names its member and the server it was read on. A Helm
+        // release is no discovered kind, so only its member is checked.
+        let why = if action.kind == HELM_RELEASES_KIND {
+            self.check_set_member(cluster, action.server.as_deref(), cx)
+        } else {
+            self.check_set_object(action, cx)
+        };
+        match why {
+            Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::check_open_object`] by the active cluster's own rules, whatever set is open: for
+    /// an object that opens once the set is left.
+    pub(super) fn check_open_object_alone(
         &self,
         action: &OpenObject,
         cx: &App,
@@ -659,20 +687,7 @@ impl Workspace {
                     "a Helm release names its cluster",
                 ));
             };
-            if self.sets.is_open() {
-                return match self.check_set_member(cluster, action.server.as_deref(), cx) {
-                    Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
-                    None => Ok(()),
-                };
-            }
             return self.check_listed_on::<OpenObject>(Some(cluster), action.server.as_deref(), cx);
-        }
-        if self.sets.is_open() && action.cluster.is_some() {
-            // A row of a set's screen names its member and the server it was read on.
-            return match self.check_set_object(action, cx) {
-                Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
-                None => Ok(()),
-            };
         }
         self.check_listed_on::<OpenObject>(
             action.cluster.as_deref(),

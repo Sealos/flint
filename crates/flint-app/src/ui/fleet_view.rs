@@ -57,6 +57,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_tag::mark_chip;
 use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::protected_reason;
 use super::fleet_plan::{
@@ -620,9 +621,13 @@ fn choose_targets(
         }
         _ => None,
     };
-    let targets = cx.new(|cx| FleetTargets::new(target_rows(&lines), on_edit, cx));
-    let text = targets_dialog(preview.action(), &object);
     let guard = planned.guard();
+    // Each member's mark is beside its own row, so a row's choice and a failed dry run cannot be
+    // read against another's; the dialog itself marks none.
+    let marks = guard.clone();
+    let guard = guard.marking_only(Vec::new());
+    let targets = cx.new(|cx| FleetTargets::new(target_rows(&lines), on_edit, marks, cx));
+    let text = targets_dialog(preview.action(), &object);
     let read = targets.clone();
     let state = move |cx: &App| {
         let (note, blocked) = targets_state(&read.read(cx).rows);
@@ -660,14 +665,22 @@ pub(in crate::ui) struct FleetTargets {
     focus: FocusHandle,
     pub(in crate::ui) rows: Vec<TargetRow>,
     on_edit: Option<EditAgain>,
+    /// Reads each member's colour tag and protection, for the mark beside its row. Display only.
+    marks: ConnectionGuard,
 }
 
 impl FleetTargets {
-    fn new(rows: Vec<TargetRow>, on_edit: Option<EditAgain>, cx: &mut Context<Self>) -> Self {
+    pub(in crate::ui) fn new(
+        rows: Vec<TargetRow>,
+        on_edit: Option<EditAgain>,
+        marks: ConnectionGuard,
+        cx: &mut Context<Self>,
+    ) -> Self {
         FleetTargets {
             focus: cx.focus_handle(),
             rows,
             on_edit,
+            marks,
         }
     }
 
@@ -695,6 +708,8 @@ impl FleetTargets {
 impl Render for FleetTargets {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let marks = self.marks.marks(cx);
+        let theme = cx.theme().clone();
         let element = v_flex()
             .id("fleet-targets")
             .track_focus(&self.focus)
@@ -715,14 +730,23 @@ impl Render for FleetTargets {
                             )),
                     )
                     .child(
-                        div()
-                            .id(("fleet-target-says", i))
-                            .aria_label(row.says.clone())
+                        // The member's mark leads the line under its checkbox, which names it.
+                        h_flex()
                             .pl_6()
+                            .flex_wrap()
+                            .gap_x_2()
                             .text_xs()
-                            .text_color(muted)
-                            .child(row.says.clone())
-                            .test_support(),
+                            .children(marks.iter().find(|m| m.cluster == row.cluster).map(|mark| {
+                                mark_chip(("fleet-target-mark", i).into(), mark, false, &theme)
+                            }))
+                            .child(
+                                div()
+                                    .id(("fleet-target-says", i))
+                                    .aria_label(row.says.clone())
+                                    .text_color(muted)
+                                    .child(row.says.clone())
+                                    .test_support(),
+                            ),
                     )
             }))
             .when(self.on_edit.is_some(), |el| {
@@ -766,6 +790,13 @@ fn confirm_plan(
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
+    // Marks only the members the plan writes, as its `Runs on:` line names them.
+    let acting = lines
+        .iter()
+        .filter(|line| line.acts())
+        .map(|line| line.cluster.clone())
+        .collect();
+    let guard = guard.marking_only(acting);
     // A diff the plan cuts stays reachable whole, from a button under the plan.
     let cut = cut_diffs(&lines);
     let content = (!cut.is_empty()).then(|| cx.new(|cx| FleetDiffs::new(cut, cx)).into());
