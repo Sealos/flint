@@ -42,6 +42,7 @@ pub(in crate::ui) mod cross_cluster;
 mod feed;
 #[path = "dashboard_overview.rs"]
 mod overview;
+pub(in crate::ui) use overview::HELM_RELEASES_KIND;
 #[path = "set_dashboard.rs"]
 pub(in crate::ui) mod set;
 #[cfg(any(test, feature = "automation"))]
@@ -286,6 +287,7 @@ pub const CATEGORY_NAMES: [&str; ProblemCategory::ALL.len()] = [
     category_name(ProblemCategory::ALL[7]),
     category_name(ProblemCategory::ALL[8]),
     category_name(ProblemCategory::ALL[9]),
+    category_name(ProblemCategory::ALL[10]),
 ];
 
 const fn category_name(category: ProblemCategory) -> &'static str {
@@ -300,6 +302,7 @@ const fn category_name(category: ProblemCategory) -> &'static str {
         ProblemCategory::Keda => "keda",
         ProblemCategory::Karpenter => "karpenter",
         ProblemCategory::ExternalSecrets => "external-secrets",
+        ProblemCategory::HelmReleases => "helm-releases",
     }
 }
 
@@ -413,9 +416,10 @@ impl ProblemTile {
             .map_or_else(|| NO_VALUE.to_owned(), |count| count.to_string())
     }
 
-    /// Whether the tile opens a list. A count that could not be read has no list to trust.
+    /// Whether the tile opens a list. A count that could not be read has no list to trust, and
+    /// Helm releases are no resource list: their problem rows open the Helm releases tab.
     pub fn opens_list(&self) -> bool {
-        self.count.is_some()
+        self.count.is_some() && self.category.has_list()
     }
 
     /// Whether the tile is left out: a count shown only when it is not zero, at zero. One that
@@ -706,6 +710,8 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
         WatchedKind::ClusterExternalSecrets => "ClusterExternalSecrets",
         WatchedKind::SecretStores => "SecretStores",
         WatchedKind::ClusterSecretStores => "ClusterSecretStores",
+        WatchedKind::HelmSecrets => "Helm release Secrets",
+        WatchedKind::HelmConfigMaps => "Helm release ConfigMaps",
     }
 }
 
@@ -747,6 +753,7 @@ const fn category_label(category: ProblemCategory) -> &'static str {
         ProblemCategory::Keda => "KEDA problems",
         ProblemCategory::Karpenter => "Karpenter problems",
         ProblemCategory::ExternalSecrets => "External Secrets problems",
+        ProblemCategory::HelmReleases => "Helm release problems",
     }
 }
 
@@ -842,6 +849,7 @@ fn category_kinds(category: ProblemCategory) -> &'static [WatchedKind] {
             SecretStores,
             ClusterSecretStores,
         ],
+        ProblemCategory::HelmReleases => &[HelmSecrets, HelmConfigMaps],
         ProblemCategory::WarningEvents | ProblemCategory::PendingClaims => &[],
     }
 }

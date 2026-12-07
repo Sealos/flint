@@ -1282,7 +1282,10 @@ mod tests {
         })
         .await;
         // Every Helm read starts with a list of Helm's records (`owner=helm`) or a fetch of one
-        // by name. Other views may list Secrets once the context connects; Helm's never do.
+        // by name. Other views may list Secrets once the context connects; Helm's never do. The
+        // problem feed watches Helm's records' metadata on whatever it is connected to, and its
+        // lists take 500 to a page, the Helm view's 250: those are not the view's reads.
+        const FEED_PAGE: usize = 500;
         let storage = [
             flint_e2e::fake_api::Gvr::core("secrets"),
             flint_e2e::fake_api::Gvr::core("configmaps"),
@@ -1291,6 +1294,10 @@ mod tests {
             .requests()
             .iter()
             .filter(|r| storage.iter().any(|gvr| r.is_about(gvr)))
+            .filter(|r| {
+                r.verb != flint_e2e::fake_api::Verb::Watch
+                    && r.parsed_query().limit != Some(FEED_PAGE)
+            })
             .filter(|r| {
                 r.path.contains("/sh.helm.release.v1.")
                     || r.parsed_query()

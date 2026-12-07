@@ -166,7 +166,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-25 Change the watch mode
 - **When** I set the watch mode to "On view", globally or for one cluster.
 - **Then** only open views are watched, and the setting persists. Problems are still found without an open view: the
-  problem feed's fifteen kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
+  problem feed's seventeen kinds are watched while the cluster is selected or an open set member, so a Pod Pending for
   longer than its threshold (five minutes by default) shows in the alert center and the set dashboard.
 - Tests: unit, cluster.
 
@@ -660,6 +660,20 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   upgrade or uninstall. No `helm` needs to be installed: Flint reads Helm's own records. Works with releases
   made by Helm v3 and v4.
 - Tests: cluster.
+
+### UP-162 See failed and stuck Helm releases
+- **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,
+  `pending-upgrade` or `pending-rollback` for longer than the Pending threshold (five minutes by default).
+- **Then** it shows in the problem feed and the sidebar badges, with a **Helm release problems** count on the
+  dashboard, hidden at zero, and it raises an alert like other problems. Only the latest revision counts: a failed
+  upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
+  cluster's Helm releases on the server it was read from, or nothing if the cluster now points elsewhere.
+- Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
+  that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
+  cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,
+  releases kept in Secrets (Helm's default) still raise their problems. Nothing is written.
+- Tests: unit (problem rules), e2e (fake API server), app (open on its server), app e2e (alert on a kept-watching
+  cluster).
 
 ### UP-73 Choose the local port
 - **When** I forward a pod or service port and type a local port, or leave it empty.

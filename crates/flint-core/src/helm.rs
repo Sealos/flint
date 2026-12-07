@@ -34,6 +34,7 @@ use mask::HiddenValues;
 pub use mask::{MASK, mask_manifest, mask_values};
 pub use storage::Driver;
 use storage::{Full, Stored, Summary, chart_label};
+pub(crate) use storage::{OWNER_SELECTOR, release_labels};
 
 /// How long one query may take, all of its requests together.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);

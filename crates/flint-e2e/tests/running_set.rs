@@ -229,7 +229,7 @@ async fn a_combined_view_sends_nothing_to_the_server_its_active_member_moved_to(
     let reached: Vec<_> = elsewhere
         .requests()
         .into_iter()
-        .filter(|r| r.is_about(&configmaps()))
+        .filter(|r| r.is_about(&configmaps()) && !r.is_problem_feed_helm_read())
         .map(|r| r.path)
         .collect();
     assert!(reached.is_empty(), "{reached:?}");

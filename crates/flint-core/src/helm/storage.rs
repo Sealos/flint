@@ -151,26 +151,53 @@ impl Stored {
     /// The revision `meta` holds, if its labels and name are those of a Helm record that can be
     /// named safely.
     pub(super) fn of(driver: Driver, meta: ItemMeta) -> Option<Self> {
-        let label = |key: &str| meta.labels.get(key).map(String::as_str);
-        if label(OWNER.0) != Some(OWNER.1) {
-            return None;
-        }
-        let release = label("name")?;
-        let version: u64 = label("version")?.parse().ok().filter(|v| *v > 0)?;
-        let valid = release.len() <= MAX_RELEASE_NAME
-            && is_dns1123_subdomain(release)
-            && is_dns1123_label(&meta.namespace)
-            && meta.name == format!("{OBJECT_PREFIX}{release}.v{version}");
-        valid.then(|| Self {
+        let labels = release_labels(&meta.labels, &meta.name, &meta.namespace)?;
+        Some(Self {
             driver,
-            release: release.to_owned(),
-            version,
-            status: label("status").unwrap_or_default().to_owned(),
+            release: labels.release.to_owned(),
+            version: labels.version,
+            status: labels.status.to_owned(),
             namespace: meta.namespace,
             object: meta.name,
         })
     }
 }
+
+/// What the labels of one storage object say of the revision it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseLabels<'a> {
+    pub(crate) release: &'a str,
+    pub(crate) version: u64,
+    /// The `status` label, which Helm keeps equal to the record's. Empty if it is missing.
+    pub(crate) status: &'a str,
+}
+
+/// The revision an object named `name` in `namespace` holds, read from its `labels` alone, if
+/// they are those of a Helm record that can be named safely.
+pub(crate) fn release_labels<'a>(
+    labels: &'a BTreeMap<String, String>,
+    name: &str,
+    namespace: &str,
+) -> Option<ReleaseLabels<'a>> {
+    let label = |key: &str| labels.get(key).map(String::as_str);
+    if label(OWNER.0) != Some(OWNER.1) {
+        return None;
+    }
+    let release = label("name")?;
+    let version: u64 = label("version")?.parse().ok().filter(|v| *v > 0)?;
+    let valid = release.len() <= MAX_RELEASE_NAME
+        && is_dns1123_subdomain(release)
+        && is_dns1123_label(namespace)
+        && name == format!("{OBJECT_PREFIX}{release}.v{version}");
+    valid.then(|| ReleaseLabels {
+        release,
+        version,
+        status: label("status").unwrap_or_default(),
+    })
+}
+
+/// The label selector of Helm's storage objects, which a metadata watch asks for.
+pub(crate) const OWNER_SELECTOR: &str = "owner=helm";
 
 /// What a request ran into, without the server's words.
 pub(super) fn read_error(err: &kube::Error) -> HelmError {

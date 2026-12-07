@@ -21,12 +21,12 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::super::clusters::PickedCluster;
-use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
     CardActions, CardTarget, ClusterRead, unreadable_state,
 };
 use super::super::dashboard::cross_cluster::CrossClusterProblems;
 use super::super::dashboard::set::AGE_OUT_INTERVAL;
+use super::super::dashboard::{FeedId, HELM_RELEASES_KIND};
 use super::super::focus::RevealBlocks;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
@@ -894,7 +894,9 @@ impl Workspace {
         }
         // A discovery that could not vouch for every API group proves nothing about a kind it
         // lacks: the click waits for the next one, and is refused if that lacks it too.
-        if self.nav_entry(&object.kind, cx).is_none()
+        // A Helm release is no discovered kind: its tab opens whatever discovery holds.
+        if object.kind != HELM_RELEASES_KIND
+            && self.nav_entry(&object.kind, cx).is_none()
             && let Some(found) = self
                 .model
                 .read(cx)

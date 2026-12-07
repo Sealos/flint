@@ -217,20 +217,30 @@ impl Workspace {
         let Some(cluster) = action.cluster.as_deref() else {
             return Some("a set's row names its cluster".to_owned());
         };
+        if let Some(why) = self.check_set_member(cluster, action.server.as_deref(), cx) {
+            return Some(why);
+        }
+        self.set_object_entry(cluster, &action.kind, cx)
+            .is_none()
+            .then(|| format!("{cluster} does not serve {}", action.kind))
+    }
+
+    /// Why a row of the set's screen, listed on `cluster` at `server`, can no longer be
+    /// followed: the cluster left the set, cannot be used now, or moved to another server.
+    pub(in crate::ui) fn check_set_member(
+        &self,
+        cluster: &str,
+        server: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
         let Some(member) = self.sets.member(cluster) else {
             return Some(format!("{cluster} is not in this set"));
         };
         if let Some(why) = self.set_row_refusal(cluster, cx) {
             return Some(why);
         }
-        if action.server.as_deref() != Some(member.server()) {
-            return Some(format!(
-                "{cluster} is not on the server this row was listed on any more"
-            ));
-        }
-        self.set_object_entry(cluster, &action.kind, cx)
-            .is_none()
-            .then(|| format!("{cluster} does not serve {}", action.kind))
+        (server != Some(member.server()))
+            .then(|| format!("{cluster} is not on the server this row was listed on any more"))
     }
 
     pub(in crate::ui) fn set_object_entry(
