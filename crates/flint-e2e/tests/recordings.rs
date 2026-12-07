@@ -114,7 +114,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
         lines.contains(&format!("{A}/nginx hello from a"))
             && lines.contains(&format!("{B}/nginx hello from b"))
             && lines.len() >= 3
-            && c.events.len() >= 2
+            && c.events.iter().any(|e| e.object_name == "web")
             && !c.samples.is_empty()
     })
     .await;
@@ -124,18 +124,29 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
         !lines.iter().any(|l| l.contains("s3cr3t")),
         "credentials are stored redacted: {lines:?}"
     );
-    let mut objects: Vec<_> = contents
+    // The fixtures hold events of their own for both pods: ours are among them, once each.
+    let ours = |reason: &str, name: &str| {
+        contents
+            .events
+            .iter()
+            .filter(|e| e.reason == reason && e.object_name == name)
+            .count()
+    };
+    assert_eq!(ours("BackOff", A), 1);
+    assert_eq!(ours("ScalingReplicaSet", "web"), 1);
+    assert!(
+        contents
+            .events
+            .iter()
+            .all(|e| [("Deployment", "web"), ("Pod", A), ("Pod", B)]
+                .contains(&(e.object_kind.as_str(), e.object_name.as_str()))),
+        "only the workload's and its pods' events"
+    );
+    let warning = contents
         .events
         .iter()
-        .map(|e| (e.object_kind.as_str(), e.object_name.as_str()))
-        .collect();
-    objects.sort();
-    assert_eq!(
-        objects,
-        [("Deployment", "web"), ("Pod", A)],
-        "only the workload's events"
-    );
-    assert!(contents.events.iter().all(|e| e.kind == EventKind::Warning));
+        .find(|e| e.reason == "ScalingReplicaSet");
+    assert_eq!(warning.map(|e| e.kind), Some(EventKind::Warning));
     let sample = &contents.samples[0];
     assert_eq!((sample.pod.as_str(), sample.cpu_millicores), (A, 250));
     assert_eq!(sample.memory_bytes, 64 << 20);
