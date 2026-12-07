@@ -407,6 +407,7 @@ pub(crate) enum Request {
     /// The read client of `member`, checked in the same step.
     MemberClient {
         member: AdmittedMember,
+        pin: Option<ReadPin>,
         reply: oneshot::Sender<Result<kube::Client, String>>,
     },
     /// Reload the kubeconfig files, and say when that is done.
@@ -2467,16 +2468,9 @@ impl CoreHandle {
             const NOT_RUNNING: &str = "the core is not running";
             match (binding?, pin) {
                 (Some(member), pin) => {
-                    // The member's own pin, and the view's when it names one: a set's row was
-                    // drawn at the server it was admitted on.
-                    if let Some(pin) = pin
-                        && pin.server.as_deref() != Some(member.server())
-                    {
-                        return Err(format!("\"{cluster}\" changed since this view opened."));
-                    }
                     let (reply, rx) = oneshot::channel();
                     requests
-                        .push(Request::MemberClient { member, reply })
+                        .push(Request::MemberClient { member, pin, reply })
                         .map_err(|_| NOT_RUNNING.to_owned())?;
                     rx.await.unwrap_or_else(|_| Err(STOPPED.to_owned()))
                 }

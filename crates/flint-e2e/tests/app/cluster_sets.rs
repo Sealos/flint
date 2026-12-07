@@ -1410,3 +1410,113 @@ fn up_85_home_ranks_saved_sets_worst_first() -> Result<()> {
     assert_no_writes(&[&two.a, &two.b, &c])?;
     Ok(())
 }
+
+// covers UP-82, UP-61, UP-40: read actions on a set row keep its member, even when both
+// clusters serve exactly the same workload and pod UID.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn set_row_pods_metrics_and_logs_stay_on_the_rows_member() -> Result<()> {
+    use flint_e2e::fake_api::{ContainerLog, MetricsTarget};
+
+    const POD: &str = "fixture-db-0";
+    const WORKLOAD: &str = "fixture-db";
+    let two = TwoClusters::with_options(
+        Options {
+            no_metrics: true,
+            ..Default::default()
+        },
+        Options::default(),
+    )?;
+    for fake in [&two.a, &two.b] {
+        let gvr = Gvr::core("pods");
+        for row in fake.rows(&gvr) {
+            if row.name() != POD {
+                fake.remove_row(&gvr, row.namespace(), row.name());
+            }
+        }
+        fake.add_pod(FakePod::new("demo", "unrelated", &["app"]));
+    }
+    two.b.add_pod(
+        two.b
+            .pod("demo", POD)
+            .context("fixture db pod")?
+            .sibling("second-db"),
+    );
+    two.b.restart_container("demo", POD, "db");
+    let log = ContainerLog::new("demo", POD).container("db");
+    two.b.set_container_log(&log, "current on b");
+    two.b.set_container_log(&log.previous(), "previous on b");
+    two.b
+        .set_metrics(&MetricsTarget::pod("demo", POD), "250m", "64Mi");
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.request("resize_window", json!({"width": 1500.0, "height": 850}))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.wait_for(
+        "/sets/open/list/banners",
+        Any(json!({
+            "id": "list-usage-hint", "text": format!("No metrics-server on {A}.")
+        })),
+    )?;
+    app.wait_for(ROWS, Any(json!({"name": POD, "cells_by_column": {"Cluster": B, "CPU": "250m", "Memory": "64Mi"}})))?;
+    app.wait_for(
+        ROWS,
+        Any(json!({"name": POD, "cells_by_column": {"Cluster": A, "CPU": "", "Memory": ""}})),
+    )?;
+
+    app.open_view("statefulsets.apps")?;
+    let state = app.wait_for(
+        ROWS,
+        Any(json!({"name": WORKLOAD, "cells_by_column": {"Cluster": B}})),
+    )?;
+    app.right_click(&row_id_of(&state, B, WORKLOAD).context("b's workload")?)?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    choose_menu_entry(&app, "Show Pods")?;
+    app.wait_for("/sets/open/list/kind", Equals("pods".into()))?;
+    app.wait_for("/sets/open/list/banners", Any(json!({"id": "combined-objects-note", "text": format!("Showing only pods of demo/{WORKLOAD} on {B}")})))?;
+    app.wait_for("/sets/open/list/total", Equals(5.into()))?;
+    let state = app.wait_for(ROWS, Any(json!({"name": "second-db"})))?;
+    assert_eq!(shown(&state), pairs(&[(B, POD), (B, "second-db")]));
+    let quorum_list = |fake: &FakeApiServer| {
+        fake.requests().iter().any(|r| {
+            let q = r.parsed_query();
+            r.path == "/api/v1/namespaces/demo/pods"
+                && q.label_selector.as_deref() == Some("app=fixture-db")
+                && q.resource_version.is_none()
+                && r.status == Some(200)
+        })
+    };
+    assert!(quorum_list(&two.b));
+    assert!(!quorum_list(&two.a));
+    // A replacement under the same name is outside the original UID selection.
+    let replacement = two
+        .b
+        .pod("demo", "second-db")
+        .context("second pod")?
+        .sibling("second-db");
+    two.b.replace_pod("demo", "second-db", replacement);
+    app.wait_for("/sets/open/list/shown", Equals(1.into()))?;
+    app.click("combined-show-all")?;
+    let state = app.wait_for(ROWS, Test::at_least(5))?;
+    let row = row_id_of(&state, B, POD).context("b's pod")?;
+    for (index, label, line) in [
+        (0, "Logs", "current on b"),
+        (1, "Previous Logs", "previous on b"),
+    ] {
+        app.right_click(&row)?;
+        choose_menu_entry(&app, label)?;
+        app.wait_for(
+            &format!("/dock/tabs/{index}/logs/last_lines"),
+            Any(json!({"text": line})),
+        )?;
+    }
+    app.quit()?;
+    drain_after_quit();
+    for previous in [false, true] {
+        assert!(two.b.log_requests().iter().any(|r| r.path
+            == format!("/api/v1/namespaces/demo/pods/{POD}/log")
+            && r.parsed_query().previous == previous));
+    }
+    assert!(two.a.log_requests().is_empty());
+    assert_no_writes(&[&two.a, &two.b])
+}

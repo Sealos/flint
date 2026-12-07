@@ -915,6 +915,9 @@ pub mod combined {
     use flint_core::redact::{is_masked_column, is_secret_list};
     use flint_core::{ClusterId, Column, ColumnRole, Feed, KindId, NamespaceLimit, SyncState};
 
+    use crate::ui::list_combined_usage::{CombinedUsage, MemberSources};
+    use crate::ui::list_usage;
+
     use super::{listing_proves_gone, next_sort_direction, visible_columns};
 
     /// What one member's rows cover, which the core keeps private to it.
@@ -955,6 +958,7 @@ pub mod combined {
     /// it and the shared cell code needs. Replaced as a whole, so its parts always agree.
     #[derive(Debug, Clone)]
     pub struct CombinedSource {
+        pub(in crate::ui) usage: Arc<CombinedUsage>,
         pub list: Arc<CombinedList>,
         /// One per combined column, for the code single-cluster lists draw cells with.
         pub columns: Arc<[Column]>,
@@ -971,6 +975,23 @@ pub mod combined {
     impl CombinedSource {
         /// Merges `members`. What a later caller hands the list to open or update it.
         pub fn new(members: Vec<CombinedMember>) -> Result<Self, CombineError> {
+            Self::with_usage(members, &MemberSources::default())
+        }
+
+        pub(in crate::ui) fn with_usage(
+            members: Vec<CombinedMember>,
+            sources: &MemberSources,
+        ) -> Result<Self, CombineError> {
+            Self::with_usage_after(members, sources, None)
+        }
+
+        /// [`Self::with_usage`], keeping the usage values `previous` already holds.
+        pub(in crate::ui) fn with_usage_after(
+            members: Vec<CombinedMember>,
+            sources: &MemberSources,
+            previous: Option<&CombinedUsage>,
+        ) -> Result<Self, CombineError> {
+            let usage = CombinedUsage::new(&members, sources, previous);
             let kind = members.first().map(|m| m.snapshot.kind.clone());
             let feed_of: HashMap<ClusterId, Feed> = members
                 .iter()
@@ -987,7 +1008,7 @@ pub mod combined {
                 })
                 .collect();
             let masked_keys: HashSet<ColumnKey> = members.iter().flat_map(masked_keys).collect();
-            let list = CombinedList::new(members)?;
+            let list = CombinedList::with_usage(members, usage.visible())?;
             let columns: Arc<[Column]> = list.columns().iter().map(as_column).collect();
             let masked = list
                 .columns()
@@ -1005,6 +1026,7 @@ pub mod combined {
                 .map(|m| coverage_of.get(m.cluster()).cloned().unwrap_or_default())
                 .collect();
             Ok(Self {
+                usage: Arc::new(usage),
                 list: Arc::new(list),
                 columns,
                 masked,
@@ -1098,6 +1120,9 @@ pub mod combined {
             .iter()
             .enumerate()
             .map(|(col, column)| {
+                if list_usage::is_usage(column.role) {
+                    return source.usage.chars(column.role) + list_usage::BAR_ROOM_CHARS;
+                }
                 let cells = rows
                     .iter()
                     .step_by(step)

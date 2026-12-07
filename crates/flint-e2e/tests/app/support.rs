@@ -107,6 +107,29 @@ pub fn cluster_names(state: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Chooses the entry `label` of the open menu with the keyboard, as a user does (Down skips
+/// disabled entries), and waits for the menu to close.
+pub fn choose_menu_entry(app: &App, label: &str) -> Result<()> {
+    let state = app.wait_for(
+        "/menu/entries",
+        Any(json!({"label": label, "enabled": true})),
+    )?;
+    let entries = state["menu"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let index = entries
+        .iter()
+        .position(|e| e["label"] == label)
+        .context("the entry")?;
+    for _ in entries[..=index].iter().filter(|e| e["enabled"] != false) {
+        app.press_key("down")?;
+    }
+    app.press_key("enter")?;
+    app.wait_for("/menu", Equals(Value::Null))?;
+    Ok(())
+}
+
 /// One cluster's entry in the sidebar.
 pub fn sidebar<'a>(state: &'a Value, name: &str) -> &'a Value {
     state["clusters"]
@@ -127,8 +150,12 @@ impl TwoClusters {
     pub const B: &str = "kind-fake-b";
 
     pub fn start() -> Result<TwoClusters> {
-        let a = FakeApiServer::start_blocking(Options::default())?;
-        let b = FakeApiServer::start_blocking(Options::default())?;
+        Self::with_options(Options::default(), Options::default())
+    }
+
+    pub fn with_options(a: Options, b: Options) -> Result<TwoClusters> {
+        let a = FakeApiServer::start_blocking(a)?;
+        let b = FakeApiServer::start_blocking(b)?;
         let scratch = Scratch::new()?;
         write_kubeconfigs(
             &scratch.path().join("kubeconfig"),

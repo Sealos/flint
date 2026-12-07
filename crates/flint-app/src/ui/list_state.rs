@@ -68,7 +68,7 @@ impl CombinedResourceList {
                 let health = ready.map(ReplicaFacts::health);
                 let cells: Vec<String> = columns
                     .iter()
-                    .map(|&col| match list.cell(at, col, now) {
+                    .map(|&col| match self.shown.cell(at, col, now) {
                         CombinedCell::Cluster { name, .. } => name.to_owned(),
                         CombinedCell::Value(text) => text.into_owned(),
                         CombinedCell::Blank => String::new(),
@@ -127,6 +127,20 @@ impl CombinedResourceList {
                 self.problems_note()
                     .map(|text| Banner::new(problems::UNCHECKED_BANNER, Level::Warning, text)),
             )
+            .chain(
+                self.shown
+                    .usage
+                    .hint
+                    .as_ref()
+                    .map(|hint| Banner::new("list-usage-hint", Level::Muted, hint.clone())),
+            )
+            .chain(self.objects_label().map(|label| {
+                Banner::new(
+                    "combined-objects-note",
+                    Level::Info,
+                    format!("Showing only {label}"),
+                )
+            }))
             .chain(members.iter().enumerate().filter_map(|(i, m)| {
                 let limit = self.shown.coverage[i].limit.as_ref()?;
                 Some(Banner::new(

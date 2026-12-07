@@ -36,10 +36,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::cluster_tag::tag_dot;
+use super::super::list_combined_usage::CombinedUsage;
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
 };
 use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths};
+use super::super::list_usage;
 use super::super::registry::{
     self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
     SelectFromFilter, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
@@ -493,6 +495,19 @@ impl CombinedResourceList {
         }
     }
 
+    /// What the newest source drew its usage from, for the next one to reuse.
+    pub(in crate::ui) fn latest_usage(&self) -> Arc<CombinedUsage> {
+        self.latest.usage.clone()
+    }
+
+    /// Revoke the readings immediately, including a view calculation still in flight.
+    pub(in crate::ui) fn forget_usage(&mut self, cluster: &str, cx: &mut Context<Self>) {
+        Arc::make_mut(&mut self.latest.usage).forget(cluster);
+        Arc::make_mut(&mut self.shown.usage).forget(cluster);
+        self.filter_revision += 1;
+        cx.notify();
+    }
+
     /// Replaces what the list shows. Filters on clusters that left the list are dropped.
     pub fn set_source(&mut self, source: CombinedSource, cx: &mut Context<Self>) {
         let known = |id: &String| source.list.members().iter().any(|m| m.cluster() == id);
@@ -804,7 +819,14 @@ impl CombinedResourceList {
         if measured.rows == 0 {
             return;
         }
-        let now = ColumnWidths::to_saved(&source.columns, &measured.widths);
+        let mut now = ColumnWidths::to_saved(&source.columns, &measured.widths);
+        // Keep the measurements from the last poll across an opening without a feed.
+        for column in flint_core::table::usage_columns() {
+            let key = column.key();
+            if let Some(&saved) = self.saved_widths.get(&key) {
+                now.entry(key).or_insert(saved);
+            }
+        }
         if now != self.saved_widths {
             self.saved_widths = now.clone();
             let set = set_key(source.list.members().iter().map(|m| m.cluster()));
@@ -1322,12 +1344,22 @@ impl CombinedResourceList {
             });
         }
         for &(col, width) in &self.drawn {
-            let cell = list.cell(at, col, now);
+            let cell = self.shown.cell(at, col, now);
             let ready = ready.filter(|_| ready_col == Some(col));
             let health_dot = ready.and(ready_health);
             let dot = match &cell {
                 CombinedCell::Cluster { tag, .. } => *tag,
                 _ => None,
+            };
+            let role = columns[col].role;
+            let usage_column = list_usage::is_usage(role);
+            let values = usage_column.then(|| self.shown.usage_values(at)).flatten();
+            let bar = values.and_then(|(v, t)| v.bar(role, at.row(), t));
+            let hover = values.and_then(|(v, _)| v.hover(role, at.row()));
+            let bar_room = if usage_column {
+                list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
+            } else {
+                0.
             };
             let masked = matches!(cell, CombinedCell::Masked);
             let raw = move || match cell {
@@ -1344,7 +1376,7 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width - ready_room(health_dot),
+                width - ready_room(health_dot) - bar_room,
                 list_model::RowFlags {
                     stale: muted,
                     health: health && col != CLUSTER_COLUMN,
@@ -1352,7 +1384,9 @@ impl CombinedResourceList {
                     masked,
                 },
             );
-            let tooltip = ready_tooltip(ready, &shown, tooltip);
+            let tooltip = hover
+                .map(SharedString::from)
+                .or_else(|| ready_tooltip(ready, &shown, tooltip));
             el = el.child(
                 div()
                     .id(("cell", ix * ncols + col))
@@ -1378,13 +1412,20 @@ impl CombinedResourceList {
                         el.child(tag_dot(member.cluster(), tag, theme))
                     })
                     .when_some(health_dot, |el, health| el.child(ready_dot(health, theme)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(shown.clone())
-                            .test_text(shown),
-                    )
+                    .when_some(bar, |el, bar| {
+                        el.gap(px(super::USAGE_BAR_GAP)).child(super::usage_bar(
+                            bar,
+                            theme,
+                            format!("usage-bar-{}-{}-{role:?}", member.cluster(), info.uid),
+                        ))
+                    })
+                    .child(super::value_slot(
+                        shown,
+                        usage_column
+                            .then(|| self.shown.usage.chars(role) + list_usage::MARKER_CHARS),
+                        bar,
+                        theme,
+                    ))
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
             );
         }
@@ -1746,14 +1787,23 @@ fn compute_view(
     now: i64,
 ) -> Computed {
     let awaiting = AtomicUsize::new(0);
-    let view = source.list.compute_where(query, now, |member, row| {
-        keep.is_none_or(|keep| {
-            if keep.awaits_check(member, row) {
-                awaiting.fetch_add(1, Ordering::Relaxed);
-            }
-            keep.keeps(member, row)
-        })
-    });
+    let view = source.list.compute_with_usage(
+        query,
+        now,
+        |member, row| {
+            keep.is_none_or(|keep| {
+                if keep.awaits_check(member, row) {
+                    awaiting.fetch_add(1, Ordering::Relaxed);
+                }
+                keep.keeps(member, row)
+            })
+        },
+        |at, role| {
+            source
+                .usage_values(at)
+                .and_then(|(v, _)| v.amount(role, at.row()))
+        },
+    );
     // Widths follow the namespaces only, so typing or sorting moves no column.
     let measured = model::measure_scope(source, query, &view, cached, now);
     let tracked = selected
@@ -1948,6 +1998,11 @@ impl Render for CombinedResourceList {
             .child(self.render_toolbar(theme))
             .child(self.render_members(theme))
             .children(self.render_kind_note(theme))
+            .children(self.shown.usage.hint.clone().map(|text| {
+                notice("list-usage-hint", text.clone(), theme.muted_foreground)
+                    .aria_label(text)
+                    .test_support()
+            }))
             .children(self.problems_note().map(|text| {
                 notice(problems::UNCHECKED_BANNER, text.clone(), theme.warning)
                     .aria_label(text)

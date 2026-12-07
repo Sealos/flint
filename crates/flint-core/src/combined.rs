@@ -168,6 +168,11 @@ pub struct RowRef {
 }
 
 impl RowRef {
+    /// Index in this member's snapshot.
+    pub fn row(self) -> usize {
+        self.row as usize
+    }
+
     /// The index into [`CombinedList::members`].
     pub fn member(self) -> usize {
         self.member as usize
@@ -361,7 +366,15 @@ pub struct CombinedList {
 impl CombinedList {
     /// Merges `members`. The result does not depend on their order: members are held by display
     /// name, then id.
-    pub fn new(mut members: Vec<CombinedMember>) -> Result<Self, CombineError> {
+    pub fn new(members: Vec<CombinedMember>) -> Result<Self, CombineError> {
+        Self::with_usage(members, false)
+    }
+
+    /// Appends the two live metrics columns when a member can supply them.
+    pub fn with_usage(
+        mut members: Vec<CombinedMember>,
+        show_usage: bool,
+    ) -> Result<Self, CombineError> {
         if let Some((first, rest)) = members.split_first()
             && let Some(other) = rest.iter().find(|m| m.snapshot.kind != first.snapshot.kind)
         {
@@ -384,7 +397,21 @@ impl CombinedList {
                 .then_with(|| a.snapshot.cluster.cmp(&b.snapshot.cluster))
         });
 
-        let columns = union_columns(&members);
+        let mut columns = union_columns(&members);
+        if show_usage {
+            columns.extend(crate::table::usage_columns().map(|column| CombinedColumn {
+                key: ColumnKey {
+                    key: column.key(),
+                    occurrence: 0,
+                },
+                name: column.name,
+                ty: column.ty,
+                format: column.format,
+                description: column.description,
+                priority: column.priority,
+                role: Some(column.role),
+            }));
+        }
         let index: HashMap<&ColumnKey, usize> = columns
             .iter()
             .enumerate()
@@ -525,6 +552,17 @@ impl CombinedList {
         now: i64,
         keep: impl Fn(usize, &Row) -> bool,
     ) -> CombinedView {
+        self.compute_with_usage(query, now, keep, |_, _| None)
+    }
+
+    /// Computes the same view with raw numeric sort keys for live usage columns.
+    pub fn compute_with_usage(
+        &self,
+        query: &CombinedQuery,
+        now: i64,
+        keep: impl Fn(usize, &Row) -> bool,
+        usage: impl Fn(RowRef, ColumnRole) -> Option<u64>,
+    ) -> CombinedView {
         let sort = self.resolve_sort(query);
         let mut picked: Vec<(usize, Vec<u32>)> = (0..self.members.len())
             .filter(|&m| {
@@ -551,7 +589,7 @@ impl CombinedList {
                     row,
                 }));
             }
-            self.order(&mut rows, sort, now);
+            self.order(&mut rows, sort, now, &usage);
             return CombinedView {
                 rows,
                 groups: Vec::new(),
@@ -586,7 +624,7 @@ impl CombinedList {
                         row,
                     })
                     .collect();
-                self.order(&mut rows, sort, now);
+                self.order(&mut rows, sort, now, &usage);
                 view.rows.append(&mut rows);
             }
         }
@@ -637,13 +675,31 @@ impl CombinedList {
             .collect()
     }
 
-    fn order(&self, rows: &mut Vec<RowRef>, sort: Option<ResolvedSort>, now: i64) {
+    fn order(
+        &self,
+        rows: &mut Vec<RowRef>,
+        sort: Option<ResolvedSort>,
+        now: i64,
+        usage: &impl Fn(RowRef, ColumnRole) -> Option<u64>,
+    ) {
         // The rows are one sorted run per member, which a stable sort merges in O(n log members).
         rows.sort_by(|&a, &b| {
             let (a, b) = (self.row_at(a), self.row_at(b));
             (a.namespace.as_deref(), &*a.name).cmp(&(b.namespace.as_deref(), &*b.name))
         });
         let Some(sort) = sort else { return };
+        if let Some(role @ (ColumnRole::CpuUsage | ColumnRole::MemoryUsage)) =
+            self.columns[sort.column].role
+        {
+            rows.sort_by_cached_key(|&at| {
+                let value = usage(at, role);
+                (
+                    value.is_none(),
+                    value.map(|n| if sort.descending { u64::MAX - n } else { n }),
+                )
+            });
+            return;
+        }
         let mut keyed: Vec<(SortKey<'_>, RowRef)> = rows
             .iter()
             .map(|&at| (self.sort_key(at, sort.column, now), at))

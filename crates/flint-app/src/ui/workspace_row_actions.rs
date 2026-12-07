@@ -36,6 +36,7 @@ fn workload_kind(kind: &str) -> Option<WorkloadKind> {
 struct ShownAt {
     navigation: u64,
     list: Option<EntityId>,
+    set_kind: Option<KindId>,
     row: Option<ObjectRef>,
 }
 
@@ -110,7 +111,7 @@ impl Workspace {
     }
 
     /// The workload kind of `a`, if its pods can be shown now: the row's cluster is the one
-    /// open (a set's rows are of its members, whose pods are not this list), connected, and
+    /// open or an admitted member of the open set, connected, and
     /// still on the connection the row was read on.
     fn check_show_pods(&self, a: &ShowPods, cx: &App) -> Result<WorkloadKind, ActionError> {
         let Some(kind) = workload_kind(&a.kind) else {
@@ -137,7 +138,15 @@ impl Workspace {
         if let Some(why) = self.sessions_blocked(cluster, cx) {
             return Some(why);
         }
-        if self.sets.is_open() || self.cluster.as_deref() != Some(cluster) {
+        if self.sets.is_open() {
+            return self.set_row_refusal(cluster, cx).or_else(|| {
+                self.member_pods_entry(cluster, cx).is_none().then(|| {
+                    let shown = self.cluster_names(cx).exact(cluster);
+                    format!("{shown} does not list pods")
+                })
+            });
+        }
+        if self.cluster.as_deref() != Some(cluster) {
             return Some(format!(
                 "its pods are listed with {cluster}'s own views: open {cluster} to see them"
             ));
@@ -146,9 +155,13 @@ impl Workspace {
     }
 
     fn shown_at(&self, cx: &App) -> ShownAt {
+        let run = self.set_list_shown(cx);
         ShownAt {
             navigation: self.model.read(cx).navigation_epoch,
-            list: self.list.as_ref().map(|l| l.entity_id()),
+            list: run
+                .map(|r| r.list.entity_id())
+                .or_else(|| self.list.as_ref().map(|l| l.entity_id())),
+            set_kind: self.sets.running_kind().cloned(),
             row: self.detail.as_ref().map(|d| d.read(cx).object().clone()),
         }
     }
@@ -167,7 +180,7 @@ impl Workspace {
         };
         // A quorum read, on the connection the row was read on: the list shown is what the
         // workload has now.
-        let core = self.model.read(cx).core().clone();
+        let core = self.session_core(self.sets.member(&a.cluster), cx);
         let pin = a.pin();
         #[cfg(test)]
         let listed = match cx.try_global::<super::super::detail::TestPodLister>() {
@@ -244,12 +257,46 @@ impl Workspace {
         }) {
             return;
         }
+        if self.sets.is_open() {
+            // `check_show_pods` above found it.
+            let Some(entry) = self.member_pods_entry(&a.cluster, cx) else {
+                return;
+            };
+            let mut combined = flint_core::combined::CombinedObjects::default();
+            objects.add_to(&a.cluster, &mut combined);
+            let label = format!(
+                "pods of {}/{} on {}",
+                a.namespace,
+                a.name,
+                self.cluster_names(cx).exact(&a.cluster)
+            );
+            self.navigated(cx);
+            self.show_kind_in_set(&entry, window, cx);
+            if let Some(run) = &self.sets.running {
+                run.list.update(cx, |list, cx| {
+                    list.show_objects(label, Arc::new(combined), cx)
+                });
+            }
+            return;
+        }
         let filter = ObjectFilter {
             label: "pods".to_owned(),
             found_by: FoundBy::Workload(a.name.clone()),
             objects: Arc::new(objects),
         };
         self.open_narrowed_pods(filter, window, cx);
+    }
+
+    /// The native Pods list of this member, even if an extension also uses the plural 'pods'.
+    fn member_pods_entry(&self, cluster: &str, cx: &App) -> Option<flint_core::NavEntry> {
+        self.model
+            .read(cx)
+            .discovered(cluster)?
+            .discovery
+            .as_ref()?
+            .navigation
+            .entry(&KindId::pods())
+            .cloned()
     }
 
     fn open_narrowed_pods(
