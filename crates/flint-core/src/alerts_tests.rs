@@ -2120,8 +2120,11 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
     }));
 
     let mut engine = AlertEngine::new(config());
+    // A first check with nothing wrong, so every kind is baselined: the crash loops are grouped
+    // and the unknown owners fill their index instead of leaving the kind unchecked.
+    observe_unverified(&mut engine, 0, &[], &unverified);
     let started = std::time::Instant::now();
-    for minute in 0..PASSES {
+    for minute in 1..=PASSES {
         observe_unverified(&mut engine, minute, &problems, &unverified);
     }
     let elapsed = started.elapsed();
@@ -2130,5 +2133,9 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
         problems.len()
     );
     assert!(elapsed < LIMIT, "took {elapsed:?}");
-    assert!(!engine.open(&cluster()).is_empty());
+    let open = engine.open(&cluster());
+    assert!(
+        open.iter()
+            .any(|alert| alert.key.kind == ProblemKind::CrashLoop)
+    );
 }
