@@ -4,8 +4,8 @@
 
 use std::sync::atomic::Ordering;
 
-use gpui_kit::SharedString;
-use gpui_kit::TestAppContext;
+use gpui_kit::test::ClickOptions;
+use gpui_kit::{MouseButton, SharedString, TestAppContext, point, px};
 
 use super::*;
 use crate::ui::row_menu::{RowActions, shown_row_actions};
@@ -14,8 +14,15 @@ use crate::ui::view_state::MenuState;
 /// Right-clicks the set's row of `cluster` and waits for its menu.
 async fn right_click_set_row(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
     let row = SharedString::from(row_id(cluster, "uid-web"));
-    cx.update_window(t.window, |_, window, cx| window.right_click(row, cx))
-        .unwrap();
+    // Near the row's left edge: with usage columns the row is wider than the list shows, and
+    // its centre can be under the detail.
+    let near_name = ClickOptions::new()
+        .with_button(MouseButton::Right)
+        .with_offset(point(px(40.), px(8.)));
+    cx.update_window(t.window, |_, window, cx| {
+        window.click_with_options(row, near_name, cx)
+    })
+    .unwrap();
     cx.wait_for(t.window, WAIT, |window, _| {
         window.try_find("popup-menu").is_some()
     })
