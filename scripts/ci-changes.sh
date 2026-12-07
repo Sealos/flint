@@ -175,7 +175,7 @@ while IFS= read -r -d '' path; do
   esac
   case "$path" in
     Cargo.toml | Cargo.lock | crates/*/Cargo.toml | deny.toml | packaging/notices/* | \
-      scripts/notices.py | scripts/generate-notices.sh)
+      packaging/release-assets.txt | scripts/notices.py | scripts/generate-notices.sh)
       turn_on notices
       ;;
   esac

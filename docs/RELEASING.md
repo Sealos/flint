@@ -40,6 +40,9 @@ Open the release on [GitHub Releases](https://github.com/Sealos/flint/releases),
     binary in the DMG and tarball, each with `.cdx.json.sha256`
   - `flint-vX.Y.Z-linux-x86_64.cdx.json` and `flint-vX.Y.Z-linux-aarch64.cdx.json`, each with `.cdx.json.sha256`
 
+  `packaging/release-assets.txt` is the list the release workflow and the SBOM and notices scripts read: change it
+  there, and here.
+
   v0.2.0 and earlier have no DMG. v0.3.1 and earlier have no SBOMs. Older releases from v0.2.2 on also carry two
   static Linux server archives and their SBOMs, 24 files in all.
 - [ ] The notes list the changes from `CHANGELOG.md`.

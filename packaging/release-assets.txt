@@ -1,0 +1,14 @@
+# The files of a release, one per line, named flint-<tag>-<name>. Each also gets <file>.sha256.
+# release-please.yml's `attest` job turns this into the list that `upload` and `publish` use.
+# A .cdx.json line also names the package and target it describes: scripts/generate-sbom.sh writes
+# that SBOM, and scripts/generate-notices.sh covers the crates linked for each of those pairs.
+#
+# name                 [package  target]
+macos-universal.tar.gz
+macos-universal.dmg
+linux-x86_64.AppImage
+linux-aarch64.AppImage
+macos-aarch64.cdx.json flint-app aarch64-apple-darwin
+macos-x86_64.cdx.json  flint-app x86_64-apple-darwin
+linux-x86_64.cdx.json  flint-app x86_64-unknown-linux-gnu
+linux-aarch64.cdx.json flint-app aarch64-unknown-linux-gnu
