@@ -118,7 +118,13 @@ impl ClusterMark {
         let tag = self.tag.map_or("no colour tag".to_owned(), |tag| {
             format!("colour tag {}", tag.label())
         });
-        let access = self.access_text().to_lowercase();
+        let access = match self.protection {
+            _ if self.writes_paused => "writes paused",
+            Protection::Protected => "protected: read-only",
+            Protection::Local => "on this machine",
+            Protection::Unlocked => "unlocked until Flint quits",
+            Protection::Trusted => "trusted",
+        };
         format!(
             "{}: {tag}, {access}",
             flint_core::display::single_line(&self.cluster)
