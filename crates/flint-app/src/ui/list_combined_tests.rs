@@ -961,7 +961,10 @@ async fn a_selection_survives_until_its_namespace_is_listed_anew(cx: &mut TestAp
     let rows = [("api", "Running")];
     let (window, list) = open(cx, one(limited(prod(&rows), &["default"], 5)));
     click(cx, window, "row-ctx-prod/uid-api");
-    let selected = |cx: &mut TestAppContext| list.read_with(cx, |l, _| l.selected().is_some());
+    // Selected and not judged gone; a gone one stays selected, its pane marked gone.
+    let selected = |cx: &mut TestAppContext| {
+        list.read_with(cx, |l, _| l.selected().is_some() && !l.selected_gone)
+    };
     assert!(selected(cx));
 
     // Its namespace left the watch: the object may still exist.
@@ -978,12 +981,13 @@ async fn a_selection_survives_until_its_namespace_is_listed_anew(cx: &mut TestAp
     cx.run_until_parked();
     assert!(selected(cx), "rows no newer than it was seen in");
 
-    // Its own namespace was listed anew without it.
+    // Its own namespace was listed anew without it: gone.
     list.update(cx, |list, cx| {
         list.set_source(one(limited(prod(&[]), &["default"], 7)), cx)
     });
     cx.run_until_parked();
     assert!(!selected(cx));
+    assert!(list.read_with(cx, |l, _| l.selected().is_some() && l.selected_gone));
 }
 
 #[gpui_kit::test]
@@ -1623,4 +1627,26 @@ async fn the_old_revision_toggle_is_only_on_replica_sets(cx: &mut TestAppContext
         assert!(window.try_find("toggle-old-revisions").is_none());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_set_list_of_only_old_revisions_says_they_are_hidden(cx: &mut TestAppContext) {
+    let source = CombinedSource::new(vec![member(
+        replica_sets("ctx-prod", &[("web-a", 0, true), ("web-b", 0, true)]),
+        "prod",
+        None,
+    )])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    let shown = state(cx, &list);
+    assert!(shown.rows.is_empty());
+    assert_eq!(list.read_with(cx, |list, _| list.old_revisions_hidden), 2);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("list-placeholder").is_some());
+        assert!(window.try_find("toggle-old-revisions").is_some());
+    })
+    .unwrap();
+    click(cx, window, "toggle-old-revisions");
+    assert_eq!(state(cx, &list).rows.len(), 2);
 }
