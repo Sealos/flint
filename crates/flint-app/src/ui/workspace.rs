@@ -2271,26 +2271,25 @@ impl Workspace {
                 list.child(row)
             };
         }
-        // With contexts listed the empty state is not drawn, so a configured file that is not
-        // there is named here.
+        // With contexts listed the empty state is not drawn, so any configured file that is not
+        // there is shown here with the same path row and settings button.
         if !model.clusters.is_empty() {
-            for (i, (path, _)) in model
+            let mut missing = model
                 .kubeconfig_paths
                 .iter()
                 .filter(|(_, exists)| !exists)
-                .enumerate()
-            {
-                let text = format!("Not found: {}", path.display());
+                .peekable();
+            if missing.peek().is_some() {
+                let copied = self.copied_path.as_deref();
                 list = list.child(
-                    div()
-                        .id(SharedString::from(format!("kubeconfig-missing-{i}")))
-                        .aria_label(text.clone())
+                    v_flex()
                         .px_2()
                         .pt_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(text)
-                        .test_support(),
+                        .gap_1()
+                        .children(missing.enumerate().map(|(i, (path, _))| {
+                            searched_path_row(i, path, false, copied == Some(path.as_path()), theme)
+                        }))
+                        .child(open_paths_settings_button()),
                 );
             }
         }
@@ -4228,11 +4227,12 @@ fn sidebar_error(
     theme: &Theme,
 ) -> AnyElement {
     let summary = safe_error_summary(error);
+    let shown = without_settings_path(&summary).to_owned();
     let tip = summary.clone();
     div()
         .id(id)
         .aria_label(message)
-        .aria_description(summary.clone())
+        .aria_description(summary)
         .mx_1()
         .mb_2()
         .px_2()
@@ -4248,11 +4248,31 @@ fn sidebar_error(
             div()
                 .text_color(theme.muted_foreground)
                 .line_clamp(2)
-                .child(summary),
+                .child(shown),
         )
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .test_support()
         .into_any_element()
+}
+
+/// What the settings error card shows of a parse error: its cause, line and column, without
+/// the path after them, which the card has no room for (its heading names the file, and its
+/// tooltip keeps the whole text). Other errors are shown as they are.
+fn without_settings_path(summary: &str) -> &str {
+    // The path starts at the first " in " after the cause; an unknown field's name comes before
+    // that, and may itself be "in".
+    let after_cause = if let Some(rest) = summary.strip_prefix("unknown field ") {
+        rest.find(' ').map(|end| &rest[end..])
+    } else {
+        summary.strip_prefix("invalid TOML")
+    };
+    let Some(after_cause) = after_cause else {
+        return summary;
+    };
+    match after_cause.find(" in ") {
+        Some(at) => &summary[..summary.len() - after_cause.len() + at],
+        None => summary,
+    }
 }
 
 /// The width of a resize handle's band (gpui's 1 px line and 4 px of padding). A pane keeps this
@@ -4312,7 +4332,7 @@ fn empty_state(
                 .aria_label(line.clone())
                 .text_xs()
                 .pt_1()
-                .truncate()
+                .min_w_0()
                 .child(line)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .test_support()
@@ -4330,17 +4350,20 @@ fn empty_state(
         .when(model.kubeconfig_paths.is_empty(), |el| {
             el.child(div().text_xs().pl_2().child("(no paths: HOME is not set)"))
         })
-        .child(
-            Button::new("kubeconfig-open-settings")
-                .xsmall()
-                .ghost()
-                .label("Open Settings")
-                .tooltip("Add or change the kubeconfig files Flint reads")
-                .on_click(registry::on_click(ShowSettingsSection {
-                    section: super::settings_view::Section::Paths,
-                })),
-        )
+        .child(open_paths_settings_button())
         .into_any_element()
+}
+
+/// Opens Settings on the kubeconfig paths section.
+fn open_paths_settings_button() -> Button {
+    Button::new("kubeconfig-open-settings")
+        .xsmall()
+        .ghost()
+        .label("Open Settings")
+        .tooltip("Add or change the kubeconfig files Flint reads")
+        .on_click(registry::on_click(ShowSettingsSection {
+            section: super::settings_view::Section::Paths,
+        }))
 }
 
 /// One searched kubeconfig file: its whole path, broken at `/` and wrapped rather than cut, a
@@ -4358,13 +4381,10 @@ fn searched_path_row(
     // A path that is not UTF-8 cannot be put on the clipboard as it is: no other path is copied
     // in its place.
     let copyable = path.to_str().map(str::to_owned);
-    let button = Button::new(SharedString::from(format!(
-        "copy-searched-path-{}",
-        path.display()
-    )))
-    .xsmall()
-    .ghost()
-    .label(if copied { "Copied" } else { "Copy Path" });
+    let button = Button::new(copy_path_button_id(path))
+        .xsmall()
+        .ghost()
+        .label(if copied { "Copied" } else { "Copy Path" });
     v_flex()
         .pl_2()
         .gap_0p5()
@@ -4393,6 +4413,16 @@ fn searched_path_row(
                 .into_any_element(),
         })
         .into_any_element()
+}
+
+/// The id of a searched file's Copy Path button. Two paths that are not UTF-8 can read the same
+/// when displayed, so theirs is built from the escaped bytes.
+fn copy_path_button_id(path: &std::path::Path) -> SharedString {
+    match path.to_str() {
+        Some(path) => format!("copy-searched-path-{path}"),
+        None => format!("copy-searched-bytes-{:?}", path.as_os_str()),
+    }
+    .into()
 }
 
 /// How the sidebar names a searched file: the path, and "(not found)" when it does not exist.
@@ -5049,11 +5079,49 @@ mod view_tests;
 mod tests {
     use super::{
         HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, ServerMove, access_mode_short_text,
-        control_name, layout, lock_label, lock_menu, mode_name, namespace_summary,
-        no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
+        control_name, copy_path_button_id, layout, lock_label, lock_menu, mode_name,
+        namespace_summary, no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
+        without_settings_path,
     };
     use flint_core::settings::{PaneWidths, TrustState};
     use flint_core::{Protection, WatchMode};
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_display_alike_have_their_own_copy_buttons() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = |bytes| std::path::Path::new(std::ffi::OsStr::from_bytes(bytes));
+        let (first, second) = (path(b"/tmp/\xff"), path(b"/tmp/\xfe"));
+        assert_eq!(first.display().to_string(), second.display().to_string());
+        assert_ne!(copy_path_button_id(first), copy_path_button_id(second));
+    }
+
+    // covers UP-12: the card keeps the cause, line and column and leaves the path out.
+    #[test]
+    fn the_settings_error_card_leaves_out_the_path_of_a_parse_error() {
+        for (full, shown) in [
+            (
+                "invalid TOML at line 2, column 15 in /tmp/a in b/settings.toml",
+                "invalid TOML at line 2, column 15",
+            ),
+            (
+                "unknown field namespace at line 1, column 1 in /tmp/settings.toml",
+                "unknown field namespace at line 1, column 1",
+            ),
+            (
+                "unknown field in at line 2, column 1 in /tmp/settings.toml",
+                "unknown field in at line 2, column 1",
+            ),
+            ("unknown field in in /tmp/settings.toml", "unknown field in"),
+            ("invalid TOML in /tmp/settings.toml", "invalid TOML"),
+            (
+                "could not read /tmp/settings.toml: stored in a bad place",
+                "could not read /tmp/settings.toml: stored in a bad place",
+            ),
+        ] {
+            assert_eq!(without_settings_path(full), shown);
+        }
+    }
 
     #[test]
     fn the_short_access_modes_stay_distinct() {

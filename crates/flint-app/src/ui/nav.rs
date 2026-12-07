@@ -945,10 +945,7 @@ impl NavPanel {
 
     fn render_more(&self, key: &str, count: usize, theme: &Theme, cursor: bool) -> AnyElement {
         let (id, label) = if key == EMPTY_GROUPS_KEY {
-            (
-                "nav-empty-groups".to_owned(),
-                format!("{count} empty groups"),
-            )
+            ("nav-empty-groups".to_owned(), empty_groups_label(count))
         } else {
             (format!("nav-more-{key}"), format!("{count} more"))
         };
@@ -1136,6 +1133,12 @@ fn shown_tree<'a>(
     Some((cluster.as_ref()?, discovery.as_deref()?))
 }
 
+/// The label of the row that stands for the folded empty groups.
+fn empty_groups_label(count: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} empty group{plural}")
+}
+
 fn same_discovery(a: &Option<Arc<ClusterDiscovery>>, b: &Option<Arc<ClusterDiscovery>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1321,6 +1324,12 @@ mod state;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_empty_group_is_not_plural() {
+        assert_eq!(super::empty_groups_label(1), "1 empty group");
+        assert_eq!(super::empty_groups_label(2), "2 empty groups");
+    }
+
     use super::{Collapsed, Marker, collapsed_by_default, marker, state_text};
     use flint_core::{KindId, NavEntry, NavSection, RefusalCause, SectionKind, SyncState};
 

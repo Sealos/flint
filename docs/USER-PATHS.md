@@ -65,7 +65,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   empty `KUBECONFIG` falls back to `~/.kube/config`, as with kubectl.)
 - **When** I open Flint.
 - **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. Broken files show their file
-  name and the first line of the error, with details in a tooltip. Valid files still load. Nothing crashes.
+  name and the first line of the error, with details in a tooltip. Valid files still load. Missing configured files are
+  shown with their path, Copy Path, and Open Settings alongside loaded clusters as well. Nothing crashes.
 - Tests: unit, ui.
 
 ### UP-03 Connect to a cluster
