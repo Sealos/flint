@@ -25,6 +25,11 @@ pub struct Overview {
     pub secret: Option<SecretData>,
     /// For Pods: the containers whose logs can be read, init containers first.
     pub containers: Vec<PodContainer>,
+    /// For Pods: each container's image and state, for the Containers section.
+    pub container_facts: Vec<ContainerFacts>,
+    /// For workloads: the containers of the pod template, init containers first, for the Logs
+    /// picker. None of them is the default: Logs without one reads every container.
+    pub template_containers: Vec<PodContainer>,
     /// The Argo CD or Flux object that manages this one, from its labels and shown annotations.
     pub managed_by: Option<ManagedBy>,
 }
@@ -46,6 +51,112 @@ pub struct PodContainer {
     pub default: bool,
 }
 
+/// What the Containers section shows of one container of a Pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerFacts {
+    pub name: String,
+    /// An init container that runs to completion first (not a native sidecar).
+    pub init: bool,
+    pub image: String,
+    pub state: ContainerState,
+    pub ready: bool,
+    pub restarts: i64,
+    /// How its previous instance ended, when it ran before.
+    pub last_ended: Option<Ended>,
+}
+
+/// A container's current state, from the Pod's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerState {
+    Running,
+    Waiting {
+        reason: String,
+        message: String,
+    },
+    Terminated(Ended),
+    /// The status says nothing of it yet.
+    Unknown,
+}
+
+impl ContainerFacts {
+    /// What its state says, for its dot: running and ready, starting or done, or failing.
+    pub fn health(&self) -> ContainerHealth {
+        match &self.state {
+            ContainerState::Running if self.ready || self.init => ContainerHealth::Good,
+            ContainerState::Running => ContainerHealth::Warning,
+            ContainerState::Waiting { reason, .. } => match reason.as_str() {
+                "" | "ContainerCreating" | "PodInitializing" => ContainerHealth::Warning,
+                _ => ContainerHealth::Bad,
+            },
+            ContainerState::Terminated(ended) if ended.exit_code == Some(0) => {
+                ContainerHealth::Neutral
+            }
+            ContainerState::Terminated(_) => ContainerHealth::Bad,
+            ContainerState::Unknown => ContainerHealth::Neutral,
+        }
+    }
+
+    /// The state in a few words: "Running", "Waiting: CrashLoopBackOff", "Terminated: Error,
+    /// exit 1".
+    pub fn state_text(&self) -> String {
+        match &self.state {
+            ContainerState::Running if self.ready || self.init => "Running".to_owned(),
+            ContainerState::Running => "Running, not ready".to_owned(),
+            ContainerState::Waiting { reason, .. } if reason.is_empty() => "Waiting".to_owned(),
+            ContainerState::Waiting { reason, .. } => format!("Waiting: {reason}"),
+            ContainerState::Terminated(ended) => format!("Terminated: {}", ended.summary()),
+            ContainerState::Unknown => "Unknown".to_owned(),
+        }
+    }
+
+    /// The message of the current state, if it has one.
+    pub fn message(&self) -> Option<&str> {
+        let message = match &self.state {
+            ContainerState::Waiting { message, .. } => message,
+            ContainerState::Terminated(ended) => &ended.message,
+            ContainerState::Running | ContainerState::Unknown => return None,
+        };
+        (!message.is_empty()).then_some(message.as_str())
+    }
+}
+
+/// The colour a container's state is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerHealth {
+    Good,
+    Warning,
+    Bad,
+    Neutral,
+}
+
+/// How a container instance ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub reason: String,
+    pub exit_code: Option<i64>,
+    pub message: String,
+}
+
+impl Ended {
+    fn read(terminated: &Value) -> Self {
+        Self {
+            reason: text(terminated, "reason"),
+            exit_code: terminated.get("exitCode").and_then(Value::as_i64),
+            message: text(terminated, "message"),
+        }
+    }
+
+    /// "Error, exit 1", "Completed, exit 0", "exit 137".
+    pub fn summary(&self) -> String {
+        match (self.reason.is_empty(), self.exit_code) {
+            (false, Some(code)) => format!("{}, exit {code}", self.reason),
+            (false, None) => self.reason.clone(),
+            (true, Some(code)) => format!("exit {code}"),
+            (true, None) => "ended".to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     pub kind: String,
@@ -60,6 +171,39 @@ pub struct Condition {
     pub reason: String,
     pub message: String,
     pub last_transition: String,
+}
+
+/// Whether a condition's status is good, bad or unknown to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionHealth {
+    Good,
+    Bad,
+    Unknown,
+}
+
+impl Condition {
+    /// Whether the condition, as it stands, is good. Most conditions are good when `True`
+    /// (Ready, Available); those named for a fault (MemoryPressure, NetworkUnavailable,
+    /// ReplicaFailure, Failed) are good when `False`. Any other status is unknown.
+    pub fn health(&self) -> ConditionHealth {
+        let holds = match self.status.as_str() {
+            "True" => true,
+            "False" => false,
+            _ => return ConditionHealth::Unknown,
+        };
+        if holds == !names_a_fault(&self.type_) {
+            ConditionHealth::Good
+        } else {
+            ConditionHealth::Bad
+        }
+    }
+}
+
+/// A condition type that, when `True`, reports a fault rather than a healthy state.
+fn names_a_fault(type_: &str) -> bool {
+    const SUFFIXES: [&str; 4] = ["Pressure", "Unavailable", "Failure", "Failed"];
+    const NAMES: [&str; 3] = ["Stalled", "Degraded", "DisruptionTarget"];
+    SUFFIXES.iter().any(|suffix| type_.ends_with(suffix)) || NAMES.contains(&type_)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +355,12 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
         } else {
             Vec::new()
         },
+        container_facts: if text(object, "kind") == "Pod" {
+            container_facts(object)
+        } else {
+            Vec::new()
+        },
+        template_containers: template_containers(object),
         managed_by,
     }
 }
@@ -295,6 +445,93 @@ pub fn pod_containers(pod: &Value) -> Vec<PodContainer> {
         init: false,
     }));
     out
+}
+
+/// Each init and app container of a Pod, in spec order, with its image and its state from the
+/// status. Ephemeral (debug) containers are left out.
+pub fn container_facts(pod: &Value) -> Vec<ContainerFacts> {
+    let statuses = |path: &str| -> &[Value] {
+        pod.get("status")
+            .and_then(|s| s.get(path))
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    };
+    let read = |spec_path: &str, status_path: &str, init_list: bool| -> Vec<ContainerFacts> {
+        let statuses = statuses(status_path);
+        pod.get("spec")
+            .and_then(|s| s.get(spec_path))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|c| {
+                let name = c.get("name").and_then(Value::as_str)?;
+                let status = statuses
+                    .iter()
+                    .find(|s| s.get("name").and_then(Value::as_str) == Some(name));
+                let state = status.and_then(|s| s.get("state"));
+                let state = if let Some(waiting) = state.and_then(|s| s.get("waiting")) {
+                    ContainerState::Waiting {
+                        reason: text(waiting, "reason"),
+                        message: text(waiting, "message"),
+                    }
+                } else if let Some(terminated) = state.and_then(|s| s.get("terminated")) {
+                    ContainerState::Terminated(Ended::read(terminated))
+                } else if state.and_then(|s| s.get("running")).is_some() {
+                    ContainerState::Running
+                } else {
+                    ContainerState::Unknown
+                };
+                Some(ContainerFacts {
+                    name: name.to_owned(),
+                    init: init_list && c["restartPolicy"].as_str() != Some("Always"),
+                    image: text(c, "image"),
+                    state,
+                    ready: status
+                        .and_then(|s| s.get("ready"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    restarts: status
+                        .and_then(|s| s.get("restartCount"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    last_ended: status
+                        .and_then(|s| s.pointer("/lastState/terminated"))
+                        .map(Ended::read),
+                })
+            })
+            .collect()
+    };
+    let mut out = read("initContainers", "initContainerStatuses", true);
+    out.extend(read("containers", "containerStatuses", false));
+    out
+}
+
+/// The pod template of a workload: `spec.template` (Deployment, StatefulSet, DaemonSet,
+/// ReplicaSet, Job) or `spec.jobTemplate.spec.template` (CronJob).
+fn pod_template(object: &Value) -> Option<&Value> {
+    match text(object, "kind").as_str() {
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+            object.pointer("/spec/template")
+        }
+        "CronJob" => object.pointer("/spec/jobTemplate/spec/template"),
+        _ => None,
+    }
+}
+
+/// A workload's template containers, as [`pod_containers`] reads a pod's, with no default and
+/// nothing known of their instances.
+pub fn template_containers(object: &Value) -> Vec<PodContainer> {
+    let Some(template) = pod_template(object) else {
+        return Vec::new();
+    };
+    let pod = serde_json::json!({ "spec": template.get("spec").cloned().unwrap_or(Value::Null) });
+    pod_containers(&pod)
+        .into_iter()
+        .map(|c| PodContainer {
+            default: false,
+            ..c
+        })
+        .collect()
 }
 
 fn secret_data(object: &Value) -> SecretData {
@@ -679,5 +916,149 @@ mod tests {
         assert!(decode_base64("Y").is_none());
         assert!(decode_base64("YQ===").is_none());
         assert!(decode_base64("a b").is_none());
+    }
+
+    fn condition(type_: &str, status: &str) -> Condition {
+        Condition {
+            type_: type_.to_owned(),
+            status: status.to_owned(),
+            reason: String::new(),
+            message: String::new(),
+            last_transition: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_condition_named_for_a_fault_is_good_when_false() {
+        use ConditionHealth::{Bad, Good, Unknown};
+        let cases = [
+            ("Ready", "True", Good),
+            ("Ready", "False", Bad),
+            ("MemoryPressure", "False", Good),
+            ("MemoryPressure", "True", Bad),
+            ("DiskPressure", "True", Bad),
+            ("PIDPressure", "False", Good),
+            ("NetworkUnavailable", "False", Good),
+            ("NetworkUnavailable", "True", Bad),
+            ("Available", "True", Good),
+            ("Progressing", "True", Good),
+            ("ReplicaFailure", "True", Bad),
+            ("Failed", "True", Bad),
+            ("Complete", "True", Good),
+            ("DisruptionTarget", "True", Bad),
+            ("Ready", "Unknown", Unknown),
+            ("MemoryPressure", "Unknown", Unknown),
+        ];
+        for (type_, status, health) in cases {
+            assert_eq!(
+                condition(type_, status).health(),
+                health,
+                "{type_}={status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_looping_pod_shows_each_container_state_exit_code_and_image() {
+        let pod = json!({
+            "kind": "Pod",
+            "metadata": {"name": "api"},
+            "spec": {
+                "initContainers": [
+                    {"name": "migrate", "image": "migrate:1"},
+                    {"name": "mesh", "image": "mesh:2", "restartPolicy": "Always"}
+                ],
+                "containers": [
+                    {"name": "app", "image": "app:3"},
+                    {"name": "sidecar", "image": "side:4"},
+                    {"name": "new", "image": "new:5"}
+                ]
+            },
+            "status": {
+                "initContainerStatuses": [
+                    {"name": "migrate", "ready": false, "restartCount": 0,
+                     "state": {"terminated": {"reason": "Completed", "exitCode": 0}}},
+                    {"name": "mesh", "ready": true, "restartCount": 0,
+                     "state": {"running": {}}}
+                ],
+                "containerStatuses": [
+                    {"name": "app", "ready": false, "restartCount": 7,
+                     "state": {"waiting": {"reason": "CrashLoopBackOff",
+                                           "message": "back-off 5m0s restarting"}},
+                     "lastState": {"terminated": {"reason": "Error", "exitCode": 1}}},
+                    {"name": "sidecar", "ready": true, "restartCount": 0,
+                     "state": {"running": {}}}
+                ]
+            }
+        });
+        let facts = overview(&pod, false).container_facts;
+        let names: Vec<_> = facts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["migrate", "mesh", "app", "sidecar", "new"]);
+        let [migrate, mesh, app, sidecar, new] = &facts[..] else {
+            unreachable!()
+        };
+        assert!(
+            migrate.init && !mesh.init,
+            "a native sidecar is not an init container"
+        );
+        assert_eq!(migrate.state_text(), "Terminated: Completed, exit 0");
+        assert_eq!(migrate.health(), ContainerHealth::Neutral);
+        assert_eq!(mesh.health(), ContainerHealth::Good);
+
+        assert_eq!(app.image, "app:3");
+        assert_eq!(app.restarts, 7);
+        assert_eq!(app.state_text(), "Waiting: CrashLoopBackOff");
+        assert_eq!(app.message(), Some("back-off 5m0s restarting"));
+        assert_eq!(app.health(), ContainerHealth::Bad);
+        assert_eq!(
+            app.last_ended.as_ref().map(Ended::summary).as_deref(),
+            Some("Error, exit 1")
+        );
+
+        assert_eq!(sidecar.state_text(), "Running");
+        assert_eq!(sidecar.health(), ContainerHealth::Good);
+        assert!(sidecar.last_ended.is_none());
+        assert_eq!(new.state, ContainerState::Unknown);
+
+        let deployment = json!({"kind": "Deployment", "spec": {"template": {"spec": {
+            "containers": [{"name": "app"}]}}}});
+        assert!(overview(&deployment, false).container_facts.is_empty());
+    }
+
+    #[test]
+    fn a_workload_lists_its_template_containers_for_logs() {
+        let names = |object: &Value| -> Vec<(String, bool)> {
+            overview(object, false)
+                .template_containers
+                .into_iter()
+                .inspect(|c| assert!(!c.default && !c.has_previous && !c.not_running))
+                .map(|c| (c.name, c.init))
+                .collect()
+        };
+        let spec = json!({
+            "initContainers": [{"name": "migrate"}, {"name": "mesh", "restartPolicy": "Always"}],
+            "containers": [{"name": "app"}, {"name": "proxy"}]
+        });
+        let expected = [
+            ("migrate".to_owned(), true),
+            ("mesh".to_owned(), false),
+            ("app".to_owned(), false),
+            ("proxy".to_owned(), false),
+        ];
+        for kind in [
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "ReplicaSet",
+            "Job",
+        ] {
+            let object = json!({"kind": kind, "spec": {"template": {"spec": spec}}});
+            assert_eq!(names(&object), expected, "{kind}");
+        }
+        let cron = json!({"kind": "CronJob", "spec": {"jobTemplate": {"spec": {"template": {
+            "spec": spec}}}}});
+        assert_eq!(names(&cron), expected);
+        let pod = json!({"kind": "Pod", "spec": spec});
+        assert!(names(&pod).is_empty(), "a pod's containers are its own");
     }
 }

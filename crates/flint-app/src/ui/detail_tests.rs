@@ -989,3 +989,125 @@ async fn long_yaml_lines_wrap_when_read_and_scroll_when_edited(cx: &mut TestAppC
     );
     assert!(past <= 0.5, "inside the window: {past}");
 }
+
+fn deployment(name: &str, containers: &[&str]) -> ObjectDetail {
+    let containers: Vec<Value> = containers
+        .iter()
+        .map(|c| json!({"name": c, "image": format!("{c}:1")}))
+        .collect();
+    fetched(
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": name, "namespace": "demo", "uid": format!("uid-{name}"),
+                "resourceVersion": "1", "creationTimestamp": "2026-01-01T00:00:00Z"
+            },
+            "spec": {"template": {"spec": {
+                "initContainers": [{"name": "migrate", "image": "migrate:1"}],
+                "containers": containers
+            }}}
+        }),
+        Vec::new(),
+    )
+}
+
+// covers #1168: a workload's Logs reads one container of every pod when one is named from its
+// pod template; a name the template lacks, or a previous instance, is refused.
+#[gpui_kit::test]
+async fn a_workload_logs_one_container_of_every_pod(cx: &mut TestAppContext) {
+    use crate::ui::log_view::LogRequest;
+    use crate::ui::registry::OpenContainerLogs;
+    use flint_core::{LogSubject, PodSet, WorkloadKind, WorkloadTarget};
+
+    use super::Plan;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let kind = KindId::new("apps", "deployments");
+    open_and_select(cx, &t, kind, &[("demo", "web", 0)], "web").await;
+    wait_for_failed_fetch(cx, &t).await;
+    let pane = view(cx, &t);
+    let plan = |cx: &mut TestAppContext, container: Option<&str>, previous: bool| {
+        pane.read_with(cx, |view, _| {
+            view.log_plan::<OpenContainerLogs>(container, previous)
+                .map(|plan| match plan {
+                    Plan::Open(request) => Some(request),
+                    Plan::Wait => None,
+                })
+                .map_err(|e| e.to_string())
+        })
+    };
+    assert!(
+        plan(cx, Some("app"), false).is_err(),
+        "the containers are not known before the fetch"
+    );
+    show_fetched(cx, &t, deployment("web", &["app", "proxy"]));
+    let request = |container: Option<&str>| LogRequest {
+        cluster: "kind-alpha".into(),
+        subject: LogSubject::Workload(WorkloadTarget {
+            namespace: "demo".into(),
+            pods: PodSet::Workload {
+                kind: WorkloadKind::Deployment,
+                name: "web".into(),
+            },
+            container: container.map(str::to_owned),
+        }),
+        previous: false,
+    };
+    assert_eq!(plan(cx, None, false), Ok(Some(request(None))));
+    assert_eq!(
+        plan(cx, Some("proxy"), false),
+        Ok(Some(request(Some("proxy"))))
+    );
+    assert_eq!(
+        plan(cx, Some("migrate"), false),
+        Ok(Some(request(Some("migrate"))))
+    );
+    let unknown = plan(cx, Some("other"), false).unwrap_err();
+    assert!(unknown.contains("no container other"), "{unknown}");
+    let previous = plan(cx, Some("app"), true).unwrap_err();
+    assert!(previous.contains("previous instance"), "{previous}");
+    assert_eq!(
+        pane.read_with(cx, |view, _| view.workload_log_containers().len()),
+        3
+    );
+}
+
+// covers #1154: a workload's pane follows the use of its pods, so its Usage rings can show.
+#[gpui_kit::test]
+async fn a_workload_pane_follows_its_pods_usage(cx: &mut TestAppContext) {
+    use crate::ui::list_usage::UsageSubject;
+    use crate::ui::list_usage_workloads::OwnerChain;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let kind = KindId::new("apps", "deployments");
+    open_and_select(cx, &t, kind, &[("demo", "web", 0)], "web").await;
+    let pane = view(cx, &t);
+    assert_eq!(
+        pane.read_with(cx, |view, _| view.usage_subject),
+        Some(UsageSubject::Workloads(OwnerChain::ViaReplicaSets))
+    );
+}
+
+// covers #1154: a Pod's overview has a Containers section with each container's state, so a
+// crash-looping container is seen without the YAML.
+#[gpui_kit::test]
+async fn a_pod_overview_shows_its_containers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_and_select(cx, &t, KindId::pods(), &[("demo", "api", 0)], "api").await;
+    wait_for_failed_fetch(cx, &t).await;
+    let mut detail = pod("api");
+    detail.object["status"]["containerStatuses"] = json!([{
+        "name": "app", "ready": false, "restartCount": 4,
+        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+        "lastState": {"terminated": {"reason": "Error", "exitCode": 2}}
+    }]);
+    show_fetched(cx, &t, detail);
+    let state = t
+        .find(cx, "container-state-app")
+        .expect("a Containers section");
+    assert_eq!(state.label(), Some("Waiting: CrashLoopBackOff"));
+}

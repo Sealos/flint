@@ -50,7 +50,7 @@ pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
-    ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
+    ToggleCombinedOldRevisions, ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_keep_watching::EditClusterKeepWatching;
@@ -4141,6 +4141,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleCombinedWide>(
             "Toggle Wide Combined Columns",
             "Show or hide the combined list's extra columns.",
+        )
+        .of(C::List, S::CombinedList),
+        Spec::unit::<ToggleCombinedOldRevisions>(
+            "Toggle Combined Old ReplicaSet Revisions",
+            "Show or hide old ReplicaSet revisions in the combined list.",
         )
         .of(C::List, S::CombinedList),
         Spec::unit::<ToggleCombinedProblems>(

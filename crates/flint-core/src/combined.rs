@@ -134,6 +134,11 @@ impl MemberView {
     pub fn row_count(&self) -> usize {
         self.snapshot.rows.len()
     }
+
+    /// The member's own rows and columns, as its cluster served them.
+    pub fn snapshot(&self) -> &KindSnapshot {
+        &self.snapshot
+    }
 }
 
 impl fmt::Debug for MemberView {

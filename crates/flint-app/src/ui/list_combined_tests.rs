@@ -664,16 +664,169 @@ async fn a_selection_ends_only_when_its_own_cluster_drops_the_row(cx: &mut TestA
     cx.run_until_parked();
     assert!(list.read_with(cx, |list, _| list.selected().is_some()));
 
-    // Current and without it: gone.
-    let current = CombinedSource::new(vec![member(
-        snapshot("ctx-prod", "Status", &[], SyncState::Synced),
-        "prod",
+    // Current and without it: gone. The selection stays, so its pane stays open marked gone,
+    // and the list says so once.
+    let gone = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = gone.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&list, move |_, event: &CombinedListEvent, _| match event {
+            CombinedListEvent::SelectedGone(id) => seen.lock().unwrap().push(Some(id.clone())),
+            CombinedListEvent::Selected(None) => seen.lock().unwrap().push(None),
+            _ => {}
+        })
+    });
+    let current = || {
+        CombinedSource::new(vec![member(
+            snapshot("ctx-prod", "Status", &[], SyncState::Synced),
+            "prod",
+            None,
+        )])
+        .unwrap()
+    };
+    list.update(cx, |list, cx| list.set_source(current(), cx));
+    cx.run_until_parked();
+    list.update(cx, |list, cx| list.set_source(current(), cx));
+    cx.run_until_parked();
+    let prod_api = CombinedRowId {
+        cluster: "ctx-prod".into(),
+        uid: "uid-api".into(),
+    };
+    assert_eq!(
+        list.read_with(cx, |list, _| list.selected().cloned()),
+        Some(prod_api.clone())
+    );
+    assert_eq!(*gone.lock().unwrap(), [Some(prod_api)]);
+
+    // Its cluster leaves the set: nothing of it is shown, so the selection ends.
+    let without_prod = CombinedSource::new(vec![member(
+        snapshot("ctx-staging", "Node", &[("db", "n")], SyncState::Synced),
+        "staging",
         None,
     )])
     .unwrap();
-    list.update(cx, |list, cx| list.set_source(current, cx));
+    list.update(cx, |list, cx| list.set_source(without_prod, cx));
     cx.run_until_parked();
     assert!(list.read_with(cx, |list, _| list.selected().is_none()));
+    assert_eq!(gone.lock().unwrap().last(), Some(&None));
+}
+
+/// A ReplicaSets snapshot of `cluster`: rows are (name, desired and current replicas, owned by
+/// a Deployment).
+fn replica_sets(cluster: &str, rows: &[(&str, i64, bool)]) -> Arc<KindSnapshot> {
+    use flint_core::table::ControllerOwner;
+    let int = |name: &str| Column {
+        ty: ColumnType::Integer,
+        ..column(name, ColumnRole::Value)
+    };
+    let columns: Arc<[Column]> = vec![
+        column("Name", ColumnRole::Name),
+        column("Namespace", ColumnRole::Namespace),
+        int("Desired"),
+        int("Current"),
+    ]
+    .into();
+    let rows: Vec<Arc<Row>> = rows
+        .iter()
+        .map(|&(name, replicas, owned)| {
+            Arc::new(Row {
+                uid: format!("uid-{name}").into(),
+                name: name.into(),
+                namespace: Some("default".into()),
+                resource_version: "1".into(),
+                generation: None,
+                controller_owner: owned.then(|| ControllerOwner {
+                    group: "apps".into(),
+                    kind: "Deployment".into(),
+                    uid: "uid-deploy".into(),
+                }),
+                created: Some(0),
+                labels: Box::new([]),
+                cells: Box::new([
+                    Cell::Name,
+                    Cell::Namespace,
+                    Cell::Int(replicas),
+                    Cell::Int(replicas),
+                ]),
+            })
+        })
+        .collect();
+    Arc::new(KindSnapshot {
+        cluster: cluster.into(),
+        kind: KindId::new("apps", "replicasets"),
+        namespaced: true,
+        columns,
+        rows,
+        state: SyncState::Synced,
+        version: 1,
+        ..Default::default()
+    })
+}
+
+#[gpui_kit::test]
+async fn a_set_list_hides_old_replica_set_revisions_like_a_single_cluster(cx: &mut TestAppContext) {
+    let rows = [
+        ("web-new", 2, true),
+        ("web-old", 0, true),
+        // Scaled to zero but owned by no Deployment: not an old revision.
+        ("lone", 0, false),
+    ];
+    let source = CombinedSource::new(vec![
+        member(replica_sets("ctx-prod", &rows), "prod", None),
+        member(replica_sets("ctx-staging", &rows), "staging", None),
+    ])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    let names = |state: &ListState| {
+        let mut names: Vec<String> = state.rows.iter().map(|r| r.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let shown = state(cx, &list);
+    assert_eq!(names(&shown), ["lone", "lone", "web-new", "web-new"]);
+    assert_eq!(list.read_with(cx, |list, _| list.old_revisions_hidden), 2);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("old-revisions-hidden").is_some());
+    })
+    .unwrap();
+
+    // Show brings them back, as a search does.
+    click(cx, window, "toggle-old-revisions");
+    let shown = state(cx, &list);
+    assert_eq!(shown.rows.len(), 6);
+    click(cx, window, "toggle-old-revisions");
+    assert_eq!(state(cx, &list).rows.len(), 4);
+    list.update(cx, |list, cx| {
+        list.query.text = "web".to_owned();
+        list.recompute(cx);
+    });
+    assert_eq!(
+        names(&state(cx, &list)),
+        ["web-new", "web-new", "web-old", "web-old"]
+    );
+}
+
+#[gpui_kit::test]
+async fn a_selected_revision_that_becomes_old_stays_listed(cx: &mut TestAppContext) {
+    let source = |replicas| {
+        CombinedSource::new(vec![member(
+            replica_sets("ctx-prod", &[("web-a", replicas, true), ("web-b", 1, true)]),
+            "prod",
+            None,
+        )])
+        .unwrap()
+    };
+    let (window, list) = open(cx, source(1));
+    state(cx, &list);
+    click(cx, window, "row-ctx-prod/uid-web-a");
+
+    // A rollout scales it to zero: it stays shown and selected, its pane open.
+    list.update(cx, |list, cx| list.set_source(source(0), cx));
+    let shown = state(cx, &list);
+    assert_eq!(shown.rows.len(), 2);
+    assert_eq!(
+        list.read_with(cx, |list, _| list.selected().map(|id| id.uid.to_string())),
+        Some("uid-web-a".to_owned())
+    );
 }
 
 #[gpui_kit::test]
@@ -846,7 +999,7 @@ async fn a_key_steps_from_the_selection_in_the_new_view(cx: &mut TestAppContext)
     ])
     .unwrap();
     let query = list.read_with(cx, |list, _| list.query.clone());
-    let computed = super::compute_view(&reordered, &query, None, None, None, None, 0);
+    let computed = super::compute_view(&reordered, &query, None, false, None, None, None, 0);
     click(cx, window, "row-ctx-prod/uid-web");
 
     let expected = CombinedRowId {
@@ -1054,7 +1207,7 @@ async fn a_result_for_an_earlier_filter_or_membership_is_discarded(cx: &mut Test
         let source = list.latest.clone();
         let query = CombinedQuery::default();
         (
-            compute_view(&source, &query, None, None, None, None, 0),
+            compute_view(&source, &query, None, false, None, None, None, 0),
             source,
             list.filter_revision,
         )
@@ -1255,7 +1408,7 @@ fn usage_sorts_the_members_raw_values_and_keeps_unknown_last_within_groups() {
             group_by_cluster: grouped,
             ..Default::default()
         };
-        let computed = compute_view(&source, &query, None, None, None, None, 100);
+        let computed = compute_view(&source, &query, None, false, None, None, None, 100);
         computed
             .view
             .rows()
