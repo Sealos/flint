@@ -2516,16 +2516,14 @@ pub(in crate::ui) fn install_full(
         // A recording started on trouble: its notification opens that recording, not an alert.
         // Never silently: what keeps it from opening is said as an alert that can't open is.
         if let Some(id) = response.tag.strip_prefix(RECORDING_TAG_PREFIX) {
-            let id = id.parse::<i64>().map(flint_core::recordings::RecordingId);
-            let center = center.clone();
-            cx.defer(move |cx| {
-                let opened = id
-                    .map_err(|_| RECORDING_NOT_NAMED)
-                    .and_then(|id| open_recording(id, cx));
-                if let Err(why) = opened {
-                    center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
-                }
-            });
+            // Straight to the workspace, so no wait for the window to become active.
+            let opened = id
+                .parse::<i64>()
+                .map_err(|_| RECORDING_NOT_NAMED)
+                .and_then(|id| open_recording(flint_core::recordings::RecordingId(id), cx));
+            if let Err(why) = opened {
+                center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
+            }
             return;
         }
         if response.tag != super::background::NOTICE_TAG {
