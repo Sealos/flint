@@ -2,9 +2,8 @@
 //! they offer, what pods request and limit, per node and in total, and the tiles without
 //! metrics-server. The feed is the one the overview reads.
 //!
-//! Not here: the sparkline growing over the hour. A step is 15 s and the trend store reads the
-//! real clock, so a test of it would have to wait for real steps (a clock control is missing,
-//! #129); `metrics_trend.rs` covers the ring buffer and `ui/dashboard_tests.rs` the tiles.
+//! Not here: the sparklines growing as samples arrive, which is `app/dashboard_usage.rs`;
+//! `metrics_trend.rs` covers the ring buffer and `ui/dashboard_tests.rs` the tiles.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
