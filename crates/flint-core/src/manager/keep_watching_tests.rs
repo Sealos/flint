@@ -779,9 +779,8 @@ pub(in crate::manager) async fn land_kept(manager: &mut ClusterManager, id: &str
     let client = cluster::connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
         .await
         .expect("building a client contacts nothing")
-        .clients
-        .read;
-    manager.kept_connected(id, attempt, Ok(client));
+        .clients;
+    manager.kept_connected(id, attempt, Ok((client.read, client.identity)));
     assert!(manager.keep.feeds[id].feed.is_some(), "the kept feed runs");
     attempt
 }

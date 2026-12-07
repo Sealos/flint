@@ -45,6 +45,9 @@ mod keep_watching_lists;
 mod keep_watching_set;
 mod member_sign_in;
 mod proxy_change;
+mod recordings;
+#[cfg(test)]
+mod recordings_tests;
 mod running_set;
 mod selected_retry;
 mod telemetry;
@@ -54,6 +57,7 @@ pub(crate) use forwards::ForwardSignals;
 pub(crate) use keep_watching::KeptGrants;
 #[cfg(test)]
 pub(crate) use keep_watching::QUIT_WAIT;
+pub(crate) use recordings::{CLOSE_WAIT as RECORDINGS_CLOSE_WAIT, RecordingsShared};
 
 use crate::connection::member::{AttemptOutcome, MemberEvent};
 use crate::connection::policy::{CredentialAccess, CredentialLease, ForegroundOnly, Role};
@@ -404,7 +408,7 @@ enum Internal {
     KeepWatchConnected {
         cluster: ClusterId,
         attempt: u64,
-        result: Result<Client, bool>,
+        result: Result<(Client, Option<crate::recordings::IdentityMaterial>), bool>,
     },
     /// A kept cluster's background connection had its turn and started connecting.
     KeepWatchStarted {
@@ -505,6 +509,18 @@ enum Internal {
         pin: ContextPin,
         reply: oneshot::Sender<Result<Client, LogError>>,
     },
+    /// A recording's client ([`ClusterManager::recording_client`]).
+    RecordingClient {
+        cluster: ClusterId,
+        /// The context as it was when the recording started.
+        pin: ContextPin,
+        reply: oneshot::Sender<
+            Result<
+                (Client, crate::recordings::IdentityMaterial),
+                crate::recordings::capture::Unavailable,
+            >,
+        >,
+    },
 }
 
 /// Which watched files changed.
@@ -595,6 +611,8 @@ pub(crate) struct ClusterManager {
     /// Running log sessions by id. They belong to no cluster slot, so they outlive cluster
     /// switches and kubeconfig reloads (UP-42).
     log_sessions: HashMap<u64, JoinHandle<()>>,
+    /// Recordings running, and their store ([`recordings`]).
+    recordings: recordings::Recordings,
     /// The memory budget all log sessions share (`log_total_mib`).
     log_budget: Arc<logs::LogBudget>,
     /// The running telemetry feeds, as the front end reads them.
@@ -679,6 +697,7 @@ impl ClusterManager {
             member_feeds: HashMap::new(),
             overviews: HashMap::new(),
             log_sessions: HashMap::new(),
+            recordings: Default::default(),
             log_budget,
             telemetry: Default::default(),
             telemetry_timing: Default::default(),
@@ -1070,6 +1089,14 @@ impl ClusterManager {
                 self.log_sessions.retain(|_, t| !t.is_finished());
                 self.log_sessions.insert(id, task);
             }
+            Request::StartRecording {
+                cluster,
+                namespace,
+                target,
+                reply,
+            } => self.start_recording(cluster, namespace, target, reply),
+            Request::StopRecording { id, reply } => self.stop_recording(id, reply),
+            Request::ReadRecording { id, range, reply } => self.read_recording(id, range, reply),
             Request::CloseLogs { id } => {
                 self.disconnects.forget_logs(id);
                 if let Some(task) = self.log_sessions.remove(&id) {
@@ -2185,6 +2212,13 @@ impl ClusterManager {
                 reply,
             } => {
                 let _ = reply.send(self.log_client(&cluster, &pin));
+            }
+            Internal::RecordingClient {
+                cluster,
+                pin,
+                reply,
+            } => {
+                let _ = reply.send(self.recording_client(&cluster, &pin));
             }
             Internal::CrdsChanged {
                 cluster,
@@ -5723,6 +5757,7 @@ mod tests {
             manager.cluster_mut("dev").unwrap().client = Some(ClusterClients {
                 read: client.clone(),
                 writes: crate::protection::WriteAccess::new(client.clone()),
+                identity: None,
             });
         };
         connect(&mut manager);

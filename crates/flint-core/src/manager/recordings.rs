@@ -1,0 +1,690 @@
+//! Recordings (ADR-0018): starting and stopping capture, and the client a recording reads with.
+//!
+//! A recording reads through a connection that already exists, never one of its own: the
+//! selected cluster's, its keep-watching connection, or its slot's while it stays connected. Each
+//! keeps the credential rules it was made under, so an exec plugin runs in the background only
+//! where the keep-watching consent allows it (ADR-0012). Asking for a recording's client never
+//! starts a connection: with none, the recording pauses and marks the gap.
+//!
+//! A recording belongs to the identity of the connection it started on, made from what that
+//! connection was built with. Every client it is handed later must be of the same identity, or
+//! the recording ends.
+// module-tests: recordings_tests.rs
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::jiff::Timestamp;
+use kube::{Api, Client};
+use tokio::sync::{OnceCell, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use super::{ClusterManager, Internal};
+use crate::keep_watching::KeepWatching;
+use crate::keyfile::{DigestKey, load_or_make_key};
+use crate::logs::{
+    self, KubeLogSource, KubePodSource, LineSource, LogError, LogOptions, LogSince, LogSubject,
+    LogTarget, PodSet, SessionConfig, WorkloadKind, WorkloadTarget,
+};
+use crate::recheck::{ContextPin, Pinned};
+use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
+use crate::recordings::{
+    ConnectionIdentity, Contents, IdentityMaterial, Recorder, RecordingId, RecordingTarget,
+    Retention,
+};
+
+/// The key a recording's connection identity is made with.
+const IDENTITY_KEY_FILE: &str = "recording-identity.key";
+/// Lines a recording's feed may hold before they are taken: more than one reconnect releases at
+/// once.
+const BUFFER_LINES: usize = 10_000;
+/// Bytes those lines may take, shared by a recording's feeds.
+const BUFFER_BYTES: usize = 32 * 1024 * 1024;
+/// Most containers of one pod recorded.
+const MAX_CONTAINERS: usize = 16;
+/// Most recordings running at once: each holds its feeds' buffers and its held lines.
+pub(crate) const MAX_RECORDINGS: usize = 8;
+/// Times a start waits for an ending recording of the same target before it gives up.
+const START_TRIES: usize = 3;
+/// How long quitting waits for the recordings to end and the store to close.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// A running capture, or one ending.
+pub(super) struct Entry {
+    /// Asks the capture to end; taken once asked.
+    pub(super) stop: Option<oneshot::Sender<()>>,
+    /// Set once the capture has ended: whether the store recorded the end.
+    pub(super) ended: watch::Receiver<Option<bool>>,
+}
+
+/// What [`RecordingsShared::claim`] found.
+pub(super) enum Claim {
+    /// The recording runs already.
+    Running,
+    /// It is ending: wait for it.
+    Ending(watch::Receiver<Option<bool>>),
+    /// As many recordings as may run are running.
+    Full,
+    /// It is the caller's to run: the entry waits for stop, and is told when it ended.
+    New(oneshot::Receiver<()>, watch::Sender<Option<bool>>),
+}
+
+/// The recorder, opened on first use, and the captures running. Shared with the core's handle,
+/// which closes them on quit ([`Self::close`]).
+#[derive(Clone, Default)]
+pub(crate) struct RecordingsShared {
+    recorder: Arc<OnceCell<Arc<Recorder>>>,
+    running: Arc<Mutex<HashMap<RecordingId, Entry>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Recordings {
+    shared: RecordingsShared,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl RecordingsShared {
+    pub(super) fn running(&self) -> std::sync::MutexGuard<'_, HashMap<RecordingId, Entry>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The recorder, opening the store in `config_dir` if it is not open.
+    pub(super) async fn recorder(
+        &self,
+        config_dir: PathBuf,
+        retention: Retention,
+    ) -> Result<Arc<Recorder>, String> {
+        self.recorder
+            .get_or_try_init(|| Recorder::open(config_dir, retention).map(|r| r.map(Arc::new)))
+            .await
+            .cloned()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Runs `capture` as recording `id`, whose entry is in the running map, and removes the entry
+    /// once it ended.
+    pub(super) async fn run(
+        &self,
+        id: RecordingId,
+        capture: Capture,
+        logs: Vec<Logs>,
+        stopped: oneshot::Receiver<()>,
+        ended: watch::Sender<Option<bool>>,
+    ) {
+        let stop = async move {
+            let _ = stopped.await;
+        };
+        let stored = capture::run(capture, logs, stop).await;
+        self.running().remove(&id);
+        let _ = ended.send(Some(stored));
+    }
+
+    /// Takes recording `id`'s place in the running map, if it has none and there is room.
+    pub(super) fn claim(&self, id: RecordingId) -> Claim {
+        let mut running = self.running();
+        match running.get(&id) {
+            Some(entry) if entry.stop.is_some() => Claim::Running,
+            Some(entry) => Claim::Ending(entry.ended.clone()),
+            None if running.len() >= MAX_RECORDINGS => Claim::Full,
+            None => {
+                let (stop, stopped) = oneshot::channel();
+                let (ended, ended_rx) = watch::channel(None);
+                running.insert(
+                    id,
+                    Entry {
+                        stop: Some(stop),
+                        ended: ended_rx,
+                    },
+                );
+                Claim::New(stopped, ended)
+            }
+        }
+    }
+
+    /// Ends every running recording, waiting for each to be stored, then closes the store. For
+    /// quitting: nothing starts after.
+    pub(crate) async fn close(&self) {
+        let waits: Vec<_> = self
+            .running()
+            .values_mut()
+            .map(|entry| {
+                if let Some(stop) = entry.stop.take() {
+                    let _ = stop.send(());
+                }
+                entry.ended.clone()
+            })
+            .collect();
+        for mut ended in waits {
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+        if let Some(recorder) = self.recorder.get()
+            && let Err(error) = recorder.shutdown().await
+        {
+            tracing::warn!(%error, "the recordings could not all be saved");
+        }
+    }
+}
+
+impl ClusterManager {
+    /// The recordings, for the core's handle to close on quit.
+    pub(crate) fn recordings_shared(&self) -> RecordingsShared {
+        self.recordings.shared.clone()
+    }
+
+    /// Starts recording `target` in `namespace` on `cluster`, from now on, and turns recording
+    /// on for the identity of the cluster's current connection. Answers with the recording,
+    /// which is the running one if `target` is recorded already. Needs a connection: starting
+    /// one is not a recording's to do.
+    pub(super) fn start_recording(
+        &mut self,
+        cluster: String,
+        namespace: String,
+        target: RecordingTarget,
+        reply: oneshot::Sender<Result<RecordingId, String>>,
+    ) {
+        if let Err(error) = check_target(&namespace, &target) {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let Some((subject, watched)) = subject_of(&namespace, &target) else {
+            let _ = reply.send(Err(
+                "only workloads, pods and label selectors can be recorded".into(),
+            ));
+            return;
+        };
+        let confirmed = self.cluster(&cluster).is_some_and(|slot| {
+            self.contexts
+                .shown(&cluster, slot.info.server.as_deref())
+                .confirmed
+        });
+        if !confirmed {
+            let _ = reply.send(Err(format!(
+                "\"{cluster}\" can't be recorded until its kubeconfig entry is confirmed"
+            )));
+            return;
+        }
+        let pin = self.session_pin(&cluster);
+        let (client, material) = match self.recording_connection(&cluster, &pin) {
+            Ok((client, Some(material))) => (client, material),
+            Ok((_, None)) => {
+                let _ = reply.send(Err(format!(
+                    "\"{cluster}\" can't be recorded: its connection can't be told apart"
+                )));
+                return;
+            }
+            Err(_) => {
+                let _ = reply.send(Err(format!(
+                    "\"{cluster}\" can't be recorded while it is not connected"
+                )));
+                return;
+            }
+        };
+        let opening = Opening {
+            shared: self.recordings.shared.clone(),
+            config_dir: self.config.config_dir.clone(),
+            retention: self.settings.recording_retention(),
+            material,
+            context: cluster.clone(),
+            namespace: namespace.clone(),
+            target,
+        };
+        let asking = Asking {
+            internal: self.internal_tx.clone(),
+            cluster,
+            pin,
+        };
+        let routes = self.route_changes.subscribe();
+        let shared = self.recordings.shared.clone();
+        let task = tokio::spawn(async move {
+            // A pod's containers are read first: each is a stream of its own.
+            let containers = match &subject {
+                LogSubject::Pod(target) => match containers_of(client, target).await {
+                    Ok(containers) => containers,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                },
+                LogSubject::Workload(_) => Vec::new(),
+            };
+            let (opened, id, stopped, ended) = match opening.start().await {
+                Ok(Started::New(opened, id, stopped, ended)) => (opened, id, stopped, ended),
+                Ok(Started::Running(id)) => {
+                    let _ = reply.send(Ok(id));
+                    return;
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let _ = reply.send(Ok(id));
+            let clients = asking.clients(opened.keys, opened.identity.clone());
+            let logs = feeds(&subject, &containers, &clients, &routes);
+            let capture = Capture {
+                id,
+                identity: opened.identity,
+                namespace,
+                watched,
+                recorder: opened.recorder,
+                clients,
+                every: capture::SAMPLE_EVERY,
+            };
+            shared.run(id, capture, logs, stopped, ended).await;
+        });
+        self.recordings.tasks.retain(|t| !t.is_finished());
+        self.recordings.tasks.push(task);
+    }
+
+    /// Ends a running recording: answered once it has ended, with whether the store recorded
+    /// the end; `false` if it was not running.
+    pub(super) fn stop_recording(&mut self, id: RecordingId, reply: oneshot::Sender<bool>) {
+        let ended = {
+            let mut running = self.recordings.shared.running();
+            let Some(entry) = running.get_mut(&id) else {
+                let _ = reply.send(false);
+                return;
+            };
+            if let Some(stop) = entry.stop.take() {
+                let _ = stop.send(());
+            }
+            entry.ended.clone()
+        };
+        tokio::spawn(async move {
+            let mut ended = ended;
+            let stored = ended.wait_for(Option::is_some).await.ok().and_then(|v| *v);
+            let _ = reply.send(stored.unwrap_or(false));
+        });
+    }
+
+    /// What recording `id` holds from `from_ms` up to `to_ms`, at most `limit` rows of each kind.
+    /// Opens the store if no recording did yet, so recordings of an earlier run can be read.
+    pub(super) fn read_recording(
+        &self,
+        id: RecordingId,
+        (from_ms, to_ms, limit): (i64, i64, usize),
+        reply: oneshot::Sender<Result<Contents, String>>,
+    ) {
+        let shared = self.recordings.shared.clone();
+        let config_dir = self.config.config_dir.clone();
+        let retention = self.settings.recording_retention();
+        tokio::spawn(async move {
+            let recorder = match shared.recorder(config_dir, retention).await {
+                Ok(recorder) => recorder,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let read = recorder.call(move |s| s.contents(id, from_ms, to_ms, limit));
+            let _ = reply.send(match read.await {
+                Ok(contents) => contents.map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            });
+        });
+    }
+
+    /// The client a recording of `cluster`, pinned to `pin`, reads with now, and what its
+    /// connection was made with. Starts nothing: a cluster with no connection is
+    /// [`Unavailable::Disconnected`], however its credential signs in. So is one whose identity
+    /// can't be told: it serves no recording, which waits for a connection that does.
+    pub(super) fn recording_client(
+        &self,
+        cluster: &str,
+        pin: &ContextPin,
+    ) -> Result<(Client, IdentityMaterial), Unavailable> {
+        match self.recording_connection(cluster, pin)? {
+            (client, Some(material)) => Ok((client, material)),
+            // Nothing is read through it, so the recording only waits.
+            (_, None) => Err(Unavailable::Disconnected),
+        }
+    }
+
+    fn recording_connection(
+        &self,
+        cluster: &str,
+        pin: &ContextPin,
+    ) -> Result<(Client, Option<IdentityMaterial>), Unavailable> {
+        if self.contexts.check(Pinned::Logs, cluster, pin).is_some() {
+            return Err(Unavailable::Ended);
+        }
+        let Some(slot) = self.cluster(cluster) else {
+            return Err(if self.contexts.removed(cluster) {
+                Unavailable::Ended
+            } else {
+                Unavailable::Disconnected
+            });
+        };
+        // As for a log session: only on the endpoints it was pinned to, and never while what
+        // the context is can't be told.
+        if self.paused(cluster)
+            || slot.info.proxy_url.as_deref() != pin.proxy()
+            || slot.info.server.as_deref() != pin.server()
+        {
+            return Err(Unavailable::Disconnected);
+        }
+        // Unlike a log session, only on the whole definition it was pinned to: a changed user
+        // or TLS setting on the same server is another connection.
+        if pin.definition().is_none() || slot.fingerprint != pin.definition() {
+            return Err(Unavailable::Ended);
+        }
+        let slot_client = slot
+            .client
+            .as_ref()
+            .map(|clients| (clients.read.clone(), clients.identity));
+        if self.active.as_deref() == Some(cluster)
+            && let Some(client) = slot_client.clone()
+        {
+            return Ok(client);
+        }
+        if let Some(client) = self.kept_recording_client(cluster) {
+            return Ok(client);
+        }
+        // A slot still connected in the background: its credential runs no program there.
+        if let Some(client) = slot_client {
+            return Ok(client);
+        }
+        Err(match self.keep_status(cluster) {
+            KeepWatching::SignInNeeded => Unavailable::SignInNeeded,
+            _ => Unavailable::Disconnected,
+        })
+    }
+}
+
+/// Refuses what can't be recorded before anything is read: a namespace or name that is not one,
+/// and a blank selector, which would match the whole namespace.
+pub(super) fn check_target(namespace: &str, target: &RecordingTarget) -> Result<(), String> {
+    let name = match target {
+        RecordingTarget::Workload { name, .. } | RecordingTarget::Pod { name } => Some(name),
+        RecordingTarget::Selector { selector } => {
+            if selector.trim().is_empty() {
+                return Err("a recording's label selector can't be empty".into());
+            }
+            None
+        }
+    };
+    crate::api_path::validate_names(Some(namespace), name.map(String::as_str))
+        .map_err(|_| format!("\"{namespace}\" or the recorded name is not a valid name"))
+}
+
+/// How a recording asks the manager for its client.
+struct Asking {
+    internal: tokio::sync::mpsc::UnboundedSender<Internal>,
+    cluster: String,
+    pin: ContextPin,
+}
+
+impl Asking {
+    /// Asks the manager for the recording's client at every check, as
+    /// [`Internal::RecordingClient`]. A client of another identity than `identity` ends the
+    /// recording.
+    fn clients(self, keys: DigestKey, identity: ConnectionIdentity) -> Clients {
+        Arc::new(move || {
+            let (reply, answer) = oneshot::channel();
+            let _ = self.internal.send(Internal::RecordingClient {
+                cluster: self.cluster.clone(),
+                pin: self.pin.clone(),
+                reply,
+            });
+            let (keys, identity) = (keys.clone(), identity.clone());
+            async move {
+                let answer = answer.await.unwrap_or(Err(Unavailable::Ended));
+                same_identity(answer, &keys, &identity)
+            }
+            .boxed()
+        })
+    }
+}
+
+/// The client in `answer` if its connection is of `identity`; otherwise the recording ends.
+pub(super) fn same_identity(
+    answer: Result<(Client, IdentityMaterial), Unavailable>,
+    keys: &DigestKey,
+    identity: &ConnectionIdentity,
+) -> Result<Client, Unavailable> {
+    let (client, material) = answer?;
+    if ConnectionIdentity::from_material(keys, &material).as_ref() == Some(identity) {
+        Ok(client)
+    } else {
+        Err(Unavailable::Ended)
+    }
+}
+
+/// Why pod `pod` could not be read, as the cluster summary says it: a server or proxy that
+/// echoes a credential in its answer never has it shown.
+pub(super) fn read_error(pod: &str, error: kube::Error) -> String {
+    format!(
+        "\"{pod}\" can't be read: {}",
+        crate::cluster::ClusterError::kube(error).summary()
+    )
+}
+
+/// The names of the containers of the pod `target` names.
+async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>, String> {
+    let pod = Api::<Pod>::namespaced(client, &target.namespace)
+        .get(&target.pod)
+        .await
+        .map_err(|e| read_error(&target.pod, e))?;
+    let containers: Vec<String> = pod
+        .spec
+        .map(|spec| spec.containers.into_iter().map(|c| c.name).collect())
+        .unwrap_or_default();
+    if containers.is_empty() {
+        return Err(format!("\"{}\" has no containers", target.pod));
+    }
+    Ok(containers.into_iter().take(MAX_CONTAINERS).collect())
+}
+
+/// The log feeds of a recording of `subject`: one for a workload or selector, one per container
+/// for a pod.
+fn feeds(
+    subject: &LogSubject,
+    containers: &[String],
+    clients: &Clients,
+    routes: &watch::Receiver<u64>,
+) -> Vec<Logs> {
+    let lookup: logs::ClientLookup = {
+        let clients = clients.clone();
+        Arc::new(move || {
+            clients()
+                .map(|client| {
+                    client.map_err(|reason| match reason {
+                        Unavailable::Ended => LogError::cluster("the recorded cluster changed"),
+                        _ => LogError::retry("the recorded cluster is not connected"),
+                    })
+                })
+                .boxed()
+        })
+    };
+    let read = LogOptions {
+        follow: true,
+        tail_lines: None,
+        since: Some(LogSince::Time(Timestamp::now())),
+        previous: false,
+    };
+    let subjects: Vec<(LogSubject, LineSource)> = match subject {
+        LogSubject::Pod(target) => containers
+            .iter()
+            .map(|container| {
+                let target = LogTarget {
+                    container: Some(container.clone()),
+                    ..target.clone()
+                };
+                let untagged = LineSource::new(&target.pod, container);
+                (target.into(), untagged)
+            })
+            .collect(),
+        LogSubject::Workload(_) => vec![(subject.clone(), LineSource::new("", ""))],
+    };
+    let bytes = (BUFFER_BYTES / subjects.len().max(1)).max(1024 * 1024);
+    let config = SessionConfig::new(BUFFER_LINES, bytes);
+    subjects
+        .into_iter()
+        .map(|(subject, untagged)| {
+            let feed = logs::feed(
+                subject,
+                read.clone().into(),
+                &config,
+                Arc::new(KubeLogSource::new(lookup.clone())),
+                Arc::new(KubePodSource::new(lookup.clone())),
+                routes.clone(),
+                tokio::sync::mpsc::unbounded_channel().1,
+            );
+            Logs::new(feed, &config, untagged)
+        })
+        .collect()
+}
+
+/// What starting a recording needs off the manager's loop.
+struct Opening {
+    shared: RecordingsShared,
+    config_dir: PathBuf,
+    retention: Retention,
+    material: IdentityMaterial,
+    context: String,
+    namespace: String,
+    target: RecordingTarget,
+}
+
+/// The store and identity a recording was started with.
+struct Opened {
+    recorder: Arc<Recorder>,
+    keys: DigestKey,
+    identity: ConnectionIdentity,
+}
+
+enum Started {
+    /// Recording `id`, newly running: its entry waits for stop, and is told when it ended.
+    New(
+        Box<Opened>,
+        RecordingId,
+        oneshot::Receiver<()>,
+        watch::Sender<Option<bool>>,
+    ),
+    /// Already recorded by a capture that is running.
+    Running(RecordingId),
+}
+
+impl Opening {
+    /// Opens the store if it is not open, works out the connection's identity, turns recording on
+    /// for it and starts the recording. A recording of the same target that is ending is waited
+    /// for, so its end never ends the new one.
+    async fn start(self) -> Result<Started, String> {
+        let recorder = self
+            .shared
+            .recorder(self.config_dir.clone(), self.retention)
+            .await?;
+        let config_dir = self.config_dir.clone();
+        let keys = tokio::task::spawn_blocking(move || digest_key(&config_dir))
+            .await
+            .ok()
+            .flatten()
+            .ok_or("the recording identity key could not be read")?;
+        let identity = ConnectionIdentity::from_material(&keys, &self.material)
+            .ok_or("the recording identity key could not be read")?;
+        for _ in 0..START_TRIES {
+            let (at, context, namespace, target) = (
+                identity.clone(),
+                self.context.clone(),
+                self.namespace.clone(),
+                self.target.clone(),
+            );
+            let id = recorder
+                .call(move |s| {
+                    let now = Timestamp::now().as_millisecond();
+                    s.set_enabled(&at, &context, true, now)?;
+                    s.start(&at, &namespace, &target, now)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let mut ending = match self.shared.claim(id) {
+                Claim::Running => return Ok(Started::Running(id)),
+                Claim::Ending(ending) => ending,
+                Claim::Full => {
+                    // The start turned recording on and may have opened a recording row: it
+                    // ends at once.
+                    let stop =
+                        recorder.call(move |s| s.stop(id, Timestamp::now().as_millisecond()));
+                    let _ = stop.await;
+                    return Err(format!(
+                        "at most {MAX_RECORDINGS} recordings can run at once; stop one first"
+                    ));
+                }
+                Claim::New(stopped, ended) => {
+                    let opened = Opened {
+                        recorder,
+                        keys,
+                        identity,
+                    };
+                    return Ok(Started::New(Box::new(opened), id, stopped, ended));
+                }
+            };
+            let _ = ending.wait_for(Option::is_some).await;
+        }
+        Err("the recording is still ending; try again".into())
+    }
+}
+
+fn digest_key(config_dir: &Path) -> Option<DigestKey> {
+    match load_or_make_key(config_dir, IDENTITY_KEY_FILE) {
+        Ok(secret) => Some(DigestKey::with_secret(&secret)),
+        Err(error) => {
+            tracing::warn!(%error, "the recording identity key could not be read");
+            None
+        }
+    }
+}
+
+/// The log subject and the objects whose events a recording of `target` keeps.
+pub(super) fn subject_of(
+    namespace: &str,
+    target: &RecordingTarget,
+) -> Option<(LogSubject, Watched)> {
+    Some(match target {
+        RecordingTarget::Workload { kind, name } => {
+            let kind = [
+                WorkloadKind::Deployment,
+                WorkloadKind::StatefulSet,
+                WorkloadKind::DaemonSet,
+                WorkloadKind::ReplicaSet,
+                WorkloadKind::Job,
+            ]
+            .into_iter()
+            .find(|k| k.name() == kind)?;
+            let subject = WorkloadTarget {
+                namespace: namespace.to_owned(),
+                pods: PodSet::Workload {
+                    kind,
+                    name: name.clone(),
+                },
+                container: None,
+            };
+            let watched = Watched::Workload {
+                kind: kind.name().to_owned(),
+                name: name.clone(),
+            };
+            (subject.into(), watched)
+        }
+        RecordingTarget::Pod { name } => {
+            let subject = LogTarget {
+                namespace: namespace.to_owned(),
+                pod: name.clone(),
+                container: None,
+            };
+            (subject.into(), Watched::Pod(name.clone()))
+        }
+        RecordingTarget::Selector { selector } => {
+            let subject = WorkloadTarget {
+                namespace: namespace.to_owned(),
+                pods: PodSet::Selector(selector.clone()),
+                container: None,
+            };
+            (subject.into(), Watched::Selector(selector.clone()))
+        }
+    })
+}

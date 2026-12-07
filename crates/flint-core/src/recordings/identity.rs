@@ -15,31 +15,25 @@ fn push_part(message: &mut Vec<u8>, part: &[u8]) {
     message.extend_from_slice(part);
 }
 
-/// One exact connection: the context, its cluster and user entries, and the TLS material the
-/// prepared client uses. Any change to them is another identity. It is a keyed digest, so the
-/// database holds no server URL, certificate or credential, and nothing can be learned from it
-/// without the key file.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ConnectionIdentity([u8; 32]);
+/// What a connection was made with, hashed: the context, its cluster and user entries, and the
+/// TLS material the prepared client uses, as SHA-256. It holds no credential, so a connection
+/// keeps it for as long as it lives, and a recording asks for it with every client it uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IdentityMaterial([u8; 32]);
 
-impl std::fmt::Debug for ConnectionIdentity {
+impl std::fmt::Debug for IdentityMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ConnectionIdentity(..)")
+        f.write_str("IdentityMaterial(..)")
     }
 }
 
-impl ConnectionIdentity {
-    /// The identity of `context` in `kubeconfig` as connected through `prepared`, the config its
-    /// client is built from after any exec plugin ran, so a rotated certificate is another
-    /// identity. `None` when the context, its cluster entry or its server is missing, `prepared`
-    /// still names a file instead of the bytes in use, or there is no key: such a cluster cannot
-    /// be recorded. Pass only a confirmed definition, never a provisional one.
-    pub fn of(
-        keys: &DigestKey,
-        kubeconfig: &Kubeconfig,
-        context: &str,
-        prepared: &kube::Config,
-    ) -> Option<Self> {
+impl IdentityMaterial {
+    /// The material of `context` in `kubeconfig` as connected through `prepared`, the config its
+    /// client is built from after any exec plugin ran, so a rotated certificate is other
+    /// material. `None` when the context, its cluster entry or its server is missing, or
+    /// `prepared` still names a file instead of the bytes in use: such a connection cannot be
+    /// recorded. Pass the kubeconfig the client was built from, never a provisional one.
+    pub fn of(kubeconfig: &Kubeconfig, context: &str, prepared: &kube::Config) -> Option<Self> {
         let definition = ContextDefinition::find(kubeconfig, context)?;
         let auth = &prepared.auth_info;
         if !definition.has_server()
@@ -63,7 +57,47 @@ impl ConnectionIdentity {
             &mut message,
             key.map_or("", |key| key.expose_secret()).as_bytes(),
         );
+        let digest = ring::digest::digest(&ring::digest::SHA256, &message);
+        message.fill(0);
+        <[u8; 32]>::try_from(digest.as_ref())
+            .ok()
+            .map(IdentityMaterial)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(byte: u8) -> Self {
+        IdentityMaterial([byte; 32])
+    }
+}
+
+/// One exact connection, as a keyed digest of its [`IdentityMaterial`]: any change to what it was
+/// made with is another identity. The database holds no server URL, certificate or credential,
+/// and nothing can be learned from it without the key file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionIdentity([u8; 32]);
+
+impl std::fmt::Debug for ConnectionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionIdentity(..)")
+    }
+}
+
+impl ConnectionIdentity {
+    /// The identity of a connection made with `material`. `None` without a key.
+    pub fn from_material(keys: &DigestKey, material: &IdentityMaterial) -> Option<Self> {
+        let mut message = LABEL.to_vec();
+        message.extend_from_slice(&material.0);
         keys.digest(&message).map(ConnectionIdentity)
+    }
+
+    /// [`IdentityMaterial::of`], keyed.
+    pub fn of(
+        keys: &DigestKey,
+        kubeconfig: &Kubeconfig,
+        context: &str,
+        prepared: &kube::Config,
+    ) -> Option<Self> {
+        Self::from_material(keys, &IdentityMaterial::of(kubeconfig, context, prepared)?)
     }
 
     pub(super) fn as_bytes(&self) -> &[u8] {
@@ -71,7 +105,7 @@ impl ConnectionIdentity {
     }
 
     #[cfg(test)]
-    pub(super) fn for_tests(byte: u8) -> Self {
+    pub(crate) fn for_tests(byte: u8) -> Self {
         ConnectionIdentity([byte; 32])
     }
 }
@@ -118,16 +152,27 @@ mod tests {
     }
 
     #[test]
-    fn existing_recording_identity_keeps_its_digest() {
-        let id = identity(&kubeconfig("https://a:6443", "t"), &plain());
+    fn an_identity_keeps_its_digest() {
+        let id = ConnectionIdentity::from_material(&keys(), &IdentityMaterial::for_tests(1));
         assert_eq!(
-            id.0,
+            id.unwrap().0,
             [
-                0x21, 0xce, 0x4b, 0xda, 0xfd, 0x61, 0x91, 0x78, 0xbf, 0x30, 0xa8, 0x0e, 0x5d, 0xf4,
-                0x3b, 0x4c, 0x3b, 0x70, 0xa7, 0x69, 0xb6, 0x47, 0x3d, 0x42, 0xef, 0x69, 0xc4, 0x31,
-                0xc4, 0x49, 0x3b, 0x91,
+                0x9f, 0xa0, 0xb3, 0x75, 0x78, 0xff, 0xfe, 0x05, 0x21, 0x67, 0x9e, 0xf4, 0xb1, 0x95,
+                0xfa, 0x91, 0xbb, 0xe0, 0x19, 0xdc, 0x64, 0xb2, 0x91, 0x19, 0x94, 0x50, 0x46, 0x76,
+                0x9f, 0x39, 0x60, 0xa2,
             ]
         );
+    }
+
+    #[test]
+    fn the_identity_is_the_keyed_material() {
+        let config = kubeconfig("https://a:6443", "t");
+        let material = IdentityMaterial::of(&config, "dev", &plain()).unwrap();
+        assert_eq!(
+            Some(identity(&config, &plain())),
+            ConnectionIdentity::from_material(&keys(), &material)
+        );
+        assert!(ConnectionIdentity::from_material(&DigestKey::default(), &material).is_none());
     }
 
     #[test]

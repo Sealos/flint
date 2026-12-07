@@ -182,6 +182,12 @@ impl LogSource {
         self.0.lost_from.fetch_min(seq, Ordering::AcqRel);
     }
 
+    /// Something of this run was lost before it became a row: from its next row on, it stores
+    /// no text.
+    pub(super) fn lose_next(&self) {
+        self.close_at(self.0.next.load(Ordering::Acquire));
+    }
+
     /// Adds to the count the gap marker will show.
     pub(super) fn count_lost(&self, rows: u64) {
         self.0.lost.fetch_add(rows, Ordering::AcqRel);

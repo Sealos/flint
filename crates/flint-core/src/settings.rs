@@ -267,6 +267,42 @@ pub const DEFAULT_LOG_TOTAL_MIB: u32 = 512;
 /// The range [`Settings::log_total_bytes`] keeps the setting in, in MiB.
 pub const LOG_TOTAL_MIB_RANGE: std::ops::RangeInclusive<u32> = 64..=16_384;
 
+/// The range [`Settings::recording_retention`] keeps [`RecordingSettings::days`] in.
+pub const RECORDING_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=90;
+/// The range [`Settings::recording_retention`] keeps [`RecordingSettings::recording_mb`] in.
+pub const RECORDING_MB_RANGE: std::ops::RangeInclusive<u32> = 10..=10_000;
+/// The range [`Settings::recording_retention`] keeps [`RecordingSettings::total_mb`] in.
+pub const RECORDINGS_TOTAL_MB_RANGE: std::ops::RangeInclusive<u32> = 100..=100_000;
+
+/// How long and how much recorded data is kept (`[recordings]`, ADR-0018). The oldest data goes
+/// first; starred recordings are kept until deleted. Read at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingSettings {
+    /// Days recorded data is kept.
+    pub days: u32,
+    /// Megabytes (10^6 bytes) one recording may take.
+    pub recording_mb: u32,
+    /// Megabytes all recordings together may take.
+    pub total_mb: u32,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        RecordingSettings {
+            days: 7,
+            recording_mb: 500,
+            total_mb: 2000,
+        }
+    }
+}
+
+impl RecordingSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The proxy for cluster connections (`[proxy]`), for an app started from Finder or the Dock,
 /// which does not get `HTTPS_PROXY` and `NO_PROXY` from a shell profile. A cluster entry's own
 /// `proxy-url` still wins. Read at startup; a change made by hand applies after a restart, and one
@@ -504,6 +540,10 @@ pub struct Settings {
     /// their oldest lines first (never the tab shown, beyond its own `log_buffer_mib`), and say
     /// so. Applies at once. Read it through [`Settings::log_total_bytes`].
     pub log_total_mib: u32,
+    /// How long and how much recorded data is kept (`[recordings]`, ADR-0018). Read it through
+    /// [`Settings::recording_retention`].
+    #[serde(skip_serializing_if = "RecordingSettings::is_default")]
+    pub recordings: RecordingSettings,
     /// Post a desktop notification when a watched cluster has a new problem (#210). Never
     /// chosen (the key is missing) follows whether a cluster is kept watching; an explicit
     /// `true` or `false` is always respected. Read it through [`Settings::global_alerts`].
@@ -617,6 +657,7 @@ impl Default for Settings {
             log_buffer_lines: DEFAULT_LOG_BUFFER_LINES,
             log_buffer_mib: DEFAULT_LOG_BUFFER_MIB,
             log_total_mib: DEFAULT_LOG_TOTAL_MIB,
+            recordings: RecordingSettings::default(),
             desktop_notifications: None,
             watched_clusters: Vec::new(),
             cluster_alerts: Vec::new(),
@@ -633,6 +674,20 @@ impl Settings {
             .iter()
             .take(crate::keep_watching::MAX_WATCHED_CLUSTERS)
             .find(|entry| entry.context == context)
+    }
+
+    /// [`Settings::recordings`] as the store applies it, each value kept within its range.
+    pub fn recording_retention(&self) -> crate::recordings::Retention {
+        let r = &self.recordings;
+        let within = |value: u32, range: &std::ops::RangeInclusive<u32>| {
+            u64::from(value.clamp(*range.start(), *range.end()))
+        };
+        let days = within(r.days, &RECORDING_DAYS_RANGE);
+        crate::recordings::Retention {
+            max_age: std::time::Duration::from_secs(days * 24 * 60 * 60),
+            max_recording_bytes: within(r.recording_mb, &RECORDING_MB_RANGE) * 1000 * 1000,
+            max_total_bytes: within(r.total_mb, &RECORDINGS_TOTAL_MB_RANGE) * 1000 * 1000,
+        }
     }
 
     /// [`Settings::log_buffer_lines`], kept within [`LOG_BUFFER_LINES_RANGE`].
@@ -971,6 +1026,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "log_buffer_lines",
     "log_buffer_mib",
     "log_total_mib",
+    "recordings",
     "desktop_notifications",
     "cluster_alerts",
     "proxy",
@@ -3501,6 +3557,29 @@ mod tests {
         assert_eq!(settings.watch_mode, WatchMode::All);
         assert_eq!(settings.appearance, Appearance::System);
         assert_eq!(load_state(dir.path()).unwrap(), State::default());
+    }
+
+    #[test]
+    fn recording_retention_defaults_to_a_week_500_mb_and_2_gb() {
+        let settings: Settings = toml::from_str("").unwrap();
+        assert_eq!(
+            settings.recording_retention(),
+            crate::recordings::Retention::default()
+        );
+        let text = "[recordings]\ndays = 3\nrecording_mb = 0\ntotal_mb = 999999999\n";
+        let set: Settings = toml::from_str(text).unwrap();
+        let retention = set.recording_retention();
+        assert_eq!(retention.max_age, Duration::from_secs(3 * 24 * 60 * 60));
+        assert_eq!(
+            retention.max_recording_bytes,
+            10 * 1000 * 1000,
+            "kept within range"
+        );
+        assert_eq!(retention.max_total_bytes, 100_000 * 1000 * 1000);
+        assert!(
+            !toml::to_string(&settings).unwrap().contains("recordings"),
+            "defaults are not written"
+        );
     }
 
     #[test]

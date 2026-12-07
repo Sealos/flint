@@ -11,7 +11,9 @@
 //! Credentials are replaced before a row is written, in [`Store::append`], the one way in. After
 //! any loss in a log stream, that [`LogSource`] stores only a gap marker until the stream restarts.
 
+pub(crate) mod capture;
 mod identity;
+mod read;
 mod schema;
 mod scrub;
 mod store;
@@ -19,7 +21,8 @@ mod store;
 mod store_tests;
 mod writer;
 
-pub use identity::ConnectionIdentity;
+pub use identity::{ConnectionIdentity, IdentityMaterial};
+pub use read::{Contents, Gap, MAX_READ_ROWS, StoredEvent, StoredLine};
 pub use scrub::LogSource;
 pub use store::{
     Appended, Batch, DATABASE_FILE, EventKind, EventRow, GapReason, LogRow, RecordingError,

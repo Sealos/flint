@@ -180,7 +180,7 @@ const RESUME_HELD_IDLE: Duration = Duration::from_secs(5);
 
 /// Shown before lines released without their overlap found: some of them may repeat lines shown
 /// before the reconnect, since only the newest [`RESUME_GROUP`] are remembered.
-const RESUME_GAP_NOTICE: &str =
+pub(crate) const RESUME_GAP_NOTICE: &str =
     "[flint] Reconnected without finding where the log left off: lines below may repeat";
 
 /// `text` cut to [`MAX_LINE_BYTES`] on a character boundary, and whether it was cut. The source
@@ -255,6 +255,9 @@ pub(crate) struct Stream {
     last_ts: Option<Timestamp>,
     last_group: Vec<u64>,
     resume: Option<Resume>,
+    /// A reconnect gave up looking for where the stream left off: the next line passed on is
+    /// marked [`LogLine::after_gap`].
+    gap_next: bool,
     /// The container finished: one last request without following picks up anything it wrote
     /// after the followed stream ended (it may have restarted and finished again meanwhile).
     draining: bool,
@@ -318,6 +321,7 @@ impl Stream {
             changed: false,
             last_ts: None,
             last_group: Vec::new(),
+            gap_next: false,
             resume: None,
             draining: false,
             gone: false,
@@ -710,6 +714,7 @@ impl Stream {
                     if resume.completes_overlap(&line) {
                         // The shown lines are replayed: the rest is new.
                         self.resume = None;
+                        self.gap_next = false;
                         return;
                     }
                     match resume.hold(line) {
@@ -742,6 +747,9 @@ impl Stream {
         let Some(resume) = self.resume.take() else {
             return;
         };
+        // Whether or not lines were held, what came between the shown lines and the next one
+        // is not known.
+        self.gap_next = true;
         if resume.held.is_empty() {
             return;
         }
@@ -773,6 +781,7 @@ impl Stream {
             self.last_group.push(fingerprint(&line.text));
         }
         line.source = self.tag().cloned();
+        line.after_gap = std::mem::take(&mut self.gap_next);
         out(line);
     }
 
@@ -1154,6 +1163,31 @@ mod tests {
             s.push(raw(&format!("{REPLAY_TS} {text}")), &mut |l| out.push(l));
         }
         assert_eq!(texts(&out), ["new"]);
+    }
+
+    // Log rotation took the shown lines: the replay starts later, nothing is held, and no notice
+    // is shown, but the first new line still says lines may be missing before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_overlap_marks_the_next_line_even_without_held_lines() {
+        let mut s = resuming("shown").await;
+        let mut out = Vec::new();
+        for text in ["2026-01-01T00:00:09Z newer", "2026-01-01T00:00:10Z newest"] {
+            s.push(raw(text), &mut |l| out.push(l));
+        }
+        assert_eq!(texts(&out), ["newer", "newest"]);
+        assert!(out[0].after_gap);
+        assert!(!out[1].after_gap);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_found_overlap_marks_nothing() {
+        let mut s = resuming_all(&["a", "b"]).await;
+        let mut out = Vec::new();
+        for text in ["a", "b", "new"] {
+            s.push(raw(&format!("{REPLAY_TS} {text}")), &mut |l| out.push(l));
+        }
+        assert_eq!(texts(&out), ["new"]);
+        assert!(!out[0].after_gap);
     }
 
     #[tokio::test(start_paused = true)]

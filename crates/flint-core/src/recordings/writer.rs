@@ -287,7 +287,7 @@ impl Recorder {
     }
 
     /// Finishes the queue and closes the database. Reports rows it accepted but could not save.
-    pub fn shutdown(self) -> impl Future<Output = Result<(), FlushError>> + Send + 'static {
+    pub fn shutdown(&self) -> impl Future<Output = Result<(), FlushError>> + Send + 'static {
         let (stopped, done) = oneshot::channel();
         let sent = self.push(Message::Stop(Some(stopped))).map_err(drop);
         async move {

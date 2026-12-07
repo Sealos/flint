@@ -97,6 +97,10 @@ pub struct LogLine {
     /// What the line's keys in the display orders are made of, set when it enters the buffer.
     /// Not part of what the line says: two lines are equal without it.
     pub(crate) place: Place,
+    /// Lines of its stream may be missing just before it: a reconnect gave up looking for where
+    /// the stream left off. A view shows a notice when it has lines to show for it; a recording
+    /// needs to know either way. Not part of what the line says.
+    pub(crate) after_gap: bool,
 }
 
 impl PartialEq for LogLine {
@@ -136,6 +140,7 @@ impl LogLine {
             truncated,
             source: None,
             place: Place::default(),
+            after_gap: false,
         }
     }
 
