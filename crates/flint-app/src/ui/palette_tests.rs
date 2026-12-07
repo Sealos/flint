@@ -771,6 +771,7 @@ async fn the_menus_hold_the_standard_items(cx: &mut TestAppContext) {
             "Go to Cluster",
             "Go Back",
             "Go Forward",
+            "Show Alerts",
             "Appearance",
             "Hide Cluster Sidebar",
             "Hide Navigation Pane",
