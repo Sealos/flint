@@ -3,9 +3,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flint_core::settings::EMPTY_GROUPS_KEY;
-use flint_core::{ConnectionState, Event, KindId, ObjectCount, RefusalCause, SyncState};
+use flint_core::{
+    ClusterDiscovery, ConnectionState, Event, KindId, ObjectCount, RefusalCause, SyncState,
+};
 use gpui_kit::accesskit::{Node, Role};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -14,7 +17,9 @@ use serde_json::{Value, json};
 
 use super::{NavEvent, NavPanel, NavRow};
 use crate::ui::registry::ActionError;
-use crate::ui::support_tests::{TestWorkspace, objects, open_workspace, pods, standard_sections};
+use crate::ui::support_tests::{
+    CURRENT_GENERATION, TestWorkspace, discovery, objects, open_workspace, pods, standard_sections,
+};
 
 fn nav(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<NavPanel> {
     t.workspace.read_with(cx, |ws, _| ws.nav_view())
@@ -463,6 +468,107 @@ async fn stale_nav_prefs_go_with_their_context(cx: &mut TestAppContext) {
     );
 }
 
+fn discover(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+    found: Option<ClusterDiscovery>,
+    error: Option<&str>,
+) {
+    t.feed(
+        cx,
+        Event::DiscoveryChanged {
+            cluster: cluster.into(),
+            generation: CURRENT_GENERATION,
+            discovery: found.map(Arc::new),
+            error: error.map(str::to_owned),
+        },
+    );
+}
+
+/// [`standard_sections`] after the `example.com` CRDs were uninstalled.
+fn without_widgets() -> ClusterDiscovery {
+    let mut sections = standard_sections();
+    sections.retain(|s| s.title != "example.com");
+    discovery(sections)
+}
+
+/// Connects `kind-alpha` and toggles its Network and `example.com` sections.
+async fn toggled_sections(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.connect_alpha(cx, standard_sections()).await;
+    for section in ["Network", "example.com"] {
+        t.dispatch(
+            cx,
+            "workspace::ToggleNavSection",
+            json!({"section": section}),
+        )
+        .unwrap();
+    }
+    assert_eq!(sections_of_alpha(cx, t), ["Network", "example.com"]);
+}
+
+fn sections_of_alpha(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    nav(cx, t).read_with(cx, |n, _| {
+        let titles = n.remembered_sections("kind-alpha");
+        titles.into_iter().map(str::to_owned).collect()
+    })
+}
+
+// A section discovery no longer reports takes its remembered toggle with it, but only once the
+// discovery is whole: not while it is failed, lost or partial (#143).
+#[gpui_kit::test]
+async fn stale_section_prefs_go_with_their_api_group(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    toggled_sections(cx, &t).await;
+    let both = ["Network", "example.com"];
+
+    discover(cx, &t, "kind-alpha", None, Some("discovery failed"));
+    assert_eq!(sections_of_alpha(cx, &t), both, "failed");
+    discover(cx, &t, "kind-alpha", Some(without_widgets()), Some("stale"));
+    assert_eq!(sections_of_alpha(cx, &t), both, "with an error");
+    let mut partial = without_widgets();
+    partial.incomplete_groups = vec!["example.com".into()];
+    discover(cx, &t, "kind-alpha", Some(partial), None);
+    assert_eq!(sections_of_alpha(cx, &t), both, "partial");
+
+    discover(cx, &t, "kind-alpha", Some(without_widgets()), None);
+    assert_eq!(sections_of_alpha(cx, &t), ["Network"]);
+    discover(
+        cx,
+        &t,
+        "kind-alpha",
+        Some(discovery(standard_sections())),
+        None,
+    );
+    assert_eq!(
+        collapsed(cx, &t, "example.com"),
+        Some(true),
+        "back at its default"
+    );
+    assert_eq!(collapsed(cx, &t, "Network"), Some(false));
+}
+
+// A set keeps its members' sections under one name, so a section another cluster serves stays.
+#[gpui_kit::test]
+async fn a_section_another_cluster_serves_is_remembered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    toggled_sections(cx, &t).await;
+    discover(
+        cx,
+        &t,
+        "kind-beta",
+        Some(discovery(standard_sections())),
+        None,
+    );
+
+    discover(cx, &t, "kind-alpha", Some(without_widgets()), None);
+    assert_eq!(sections_of_alpha(cx, &t), ["Network", "example.com"]);
+    discover(cx, &t, "kind-beta", Some(without_widgets()), None);
+    assert_eq!(sections_of_alpha(cx, &t), ["Network"]);
+}
+
 fn synced(kinds: &[&KindId]) -> Vec<(KindId, SyncState)> {
     kinds
         .iter()
@@ -485,7 +591,7 @@ fn shown(nav: &Entity<NavPanel>, cx: &mut TestAppContext) -> crate::ui::view_sta
 // losing the discovery with the connection, or another cluster, starts over.
 #[gpui_kit::test]
 fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut TestAppContext) {
-    use crate::ui::support_tests::{discovery, entry, section};
+    use crate::ui::support_tests::{entry, section};
     let nav = cx.new(NavPanel::new);
     let first = std::sync::Arc::new(discovery(standard_sections()));
     nav.update(cx, |nav, cx| {

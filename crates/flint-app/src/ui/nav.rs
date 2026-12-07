@@ -28,6 +28,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::clusters::Discovered;
 use super::list::problems::ProblemBadge;
 use super::registry::{
     self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
@@ -336,6 +337,50 @@ impl NavPanel {
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
         self.expanded_more
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+    }
+
+    /// Forgets the toggles of sections that are gone (a CRD group uninstalled), going by what
+    /// is `known` of every listed cluster. A cluster's toggles are pruned only once its own
+    /// discovery arrived whole: nothing goes while it is loading, failed or partial. A section
+    /// another cluster still serves stays, since a set keeps every member's sections under one
+    /// name; for the same reason nothing goes while a set is open.
+    pub(in crate::ui) fn retain_sections(&mut self, known: &HashMap<&str, &Discovered>) {
+        if self.set.is_some() {
+            return;
+        }
+        let serves = |found: &Discovered, title: &str| {
+            found
+                .discovery
+                .as_ref()
+                .is_some_and(|d| d.navigation.sections.iter().any(|s| s.title == title))
+        };
+        for (cluster, collapsed) in &mut self.collapsed {
+            let Some(own) = known.get(cluster.as_str()) else {
+                continue;
+            };
+            let whole = own.error.is_none()
+                && own
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|d| d.incomplete_groups.is_empty());
+            if whole {
+                collapsed.0.retain(|title, _| {
+                    serves(own, title) || known.values().any(|other| serves(other, title))
+                });
+            }
+        }
+    }
+
+    /// The sections of `cluster` whose open or closed state is remembered, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn remembered_sections(&self, cluster: &str) -> Vec<&str> {
+        let mut titles: Vec<&str> = self
+            .collapsed
+            .get(cluster)
+            .map(|c| c.0.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        titles.sort_unstable();
+        titles
     }
 
     /// The watch state text of `id`'s row, for tests.
