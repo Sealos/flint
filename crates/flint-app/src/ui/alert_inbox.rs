@@ -1,7 +1,9 @@
 //! The inbox at the bottom of the header's Alerts menu: one submenu per cluster, named with what
 //! is new on it, then its alerts by severity, each a submenu of labelled actions.
 //!
-//! - **Short.** The menu itself lists one entry per cluster, never one per alert.
+//! - **Short.** The menu itself lists one entry per cluster, never one per alert. A summary of
+//!   several clusters, and a context's alerts from before it was re-pointed, get entries of their
+//!   own, so they count against no cluster as it is now.
 //! - **Readable.** An action names only what it does ("Open", "Snooze 1 h"): the alert it acts
 //!   on names the submenu it is in, which is what a screen reader announces on entering it.
 //! - **Nothing hidden.** A cluster's submenu shows its newest open alerts. When it holds more, or
@@ -11,7 +13,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::alerts::AlertEvent;
-use flint_core::display::ClusterNames;
 use flint_core::problems::ProblemSeverity;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
@@ -208,20 +209,36 @@ impl Group {
     }
 }
 
-/// Groups `alerts`, newest first, by cluster: the clusters with the most urgent new alerts
-/// first, then the one with the newest alert. `names` is built once for all of them.
+/// Where an alert came from, which decides the entry it is listed under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// One context, on the API server it had when the alert was raised. A context re-pointed
+    /// since keeps the old server's alerts under an entry of their own.
+    Cluster {
+        context: Arc<str>,
+        server: Option<String>,
+    },
+    /// A summary of several clusters: counted once, under none of them.
+    Fleet,
+}
+
+/// The entry for alerts of several clusters.
+pub(super) const FLEET_LABEL: &str = "Several clusters";
+
+/// Groups `alerts`, newest first, by [`Source`]: the entries with the most urgent new alerts
+/// first, then the one with the newest alert. `label` names an entry, once per entry.
 pub(super) fn group(
-    alerts: impl IntoIterator<Item = (Arc<str>, Row)>,
-    names: &ClusterNames,
+    alerts: impl IntoIterator<Item = (Source, Row)>,
+    label: impl Fn(&Source) -> String,
 ) -> Vec<Group> {
-    let mut groups: Vec<(Arc<str>, Group)> = Vec::new();
-    for (cluster, row) in alerts {
-        match groups.iter_mut().find(|(c, _)| *c == cluster) {
+    let mut groups: Vec<(Source, Group)> = Vec::new();
+    for (source, row) in alerts {
+        match groups.iter_mut().find(|(s, _)| *s == source) {
             Some((_, group)) => group.rows.push(row),
             None => {
-                let label = names.exact(&cluster);
+                let label = label(&source);
                 groups.push((
-                    cluster,
+                    source,
                     Group {
                         label,
                         rows: vec![row],

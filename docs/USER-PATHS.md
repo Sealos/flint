@@ -871,7 +871,9 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - The Alerts menu's inbox says how many alerts are new of how many, then lists one entry per cluster, named with
-  what is new on it (`prod: 2 critical, 1 warning (7 alerts)`), the clusters with critical alerts first. A
+  what is new on it (`prod: 2 critical, 1 warning (7 alerts)`), the clusters with critical alerts first. A summary
+  of several clusters is listed under **Several clusters**, and alerts raised before a context was re-pointed under
+  `<cluster> (previous server)`, so neither counts against the cluster as it is now. A
   cluster's submenu shows its newest open alerts under Critical, Warning and "Resolved and other", and **All N
   alerts** lists every one, acknowledged ones included. Each alert is a submenu of labelled actions: **Open**,
   **Acknowledge**, **Snooze 1 h**, **Snooze 4 h**, **Snooze 24 h** (or **Unsnooze**) and **Investigate with agent**.

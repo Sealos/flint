@@ -1,13 +1,9 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
 use flint_core::alerts::{Alert, AlertEvent, AlertKey, AlertSubject, AlertSummary};
-use flint_core::display::ClusterNames;
 use flint_core::problems::{ProblemKind, ProblemSeverity};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::{Group, Level, Row, SHOWN_OPEN, group, heading, raised_label};
+use super::{Group, Level, Row, SHOWN_OPEN, Source, group, heading, raised_label};
 
 fn raised(kind: ProblemKind) -> AlertEvent {
     AlertEvent::Raised(Alert {
@@ -34,8 +30,20 @@ fn row(tag: &str, level: Level) -> Row {
     }
 }
 
-fn names(contexts: &[&str]) -> ClusterNames {
-    ClusterNames::new(contexts.iter().copied(), &BTreeMap::new())
+fn on(context: &str, server: &str) -> Source {
+    Source::Cluster {
+        context: context.into(),
+        server: Some(server.to_owned()),
+    }
+}
+
+fn label(source: &Source) -> String {
+    match source {
+        Source::Fleet => "fleet".to_owned(),
+        Source::Cluster { context, server } => {
+            format!("{context}@{}", server.as_deref().unwrap_or("-"))
+        }
+    }
 }
 
 fn tags(group: &Group) -> Vec<&str> {
@@ -79,21 +87,42 @@ fn levels_follow_the_problem_severity_and_recoveries_need_nothing() {
 
 #[test]
 fn alerts_group_by_cluster_most_urgent_first_then_newest() {
-    let a: Arc<str> = "kind-a".into();
-    let b: Arc<str> = "kind-b".into();
-    let c: Arc<str> = "kind-c".into();
     // Newest first: c's warning, a's recovery, b's critical, a's warning.
     let groups = group(
         [
-            (Arc::clone(&c), row("c1", Level::Warning)),
-            (Arc::clone(&a), row("a1", Level::Other)),
-            (Arc::clone(&b), row("b1", Level::Critical)),
-            (Arc::clone(&a), row("a2", Level::Warning)),
+            (on("c", "s1"), row("c1", Level::Warning)),
+            (on("a", "s1"), row("a1", Level::Other)),
+            (on("b", "s1"), row("b1", Level::Critical)),
+            (on("a", "s1"), row("a2", Level::Warning)),
         ],
-        &names(&["kind-a", "kind-b", "kind-c"]),
+        label,
     );
     let order: Vec<Vec<&str>> = groups.iter().map(tags).collect();
     assert_eq!(order, [vec!["b1"], vec!["c1"], vec!["a1", "a2"]]);
+    assert_eq!(groups[0].label, "b@s1");
+}
+
+#[test]
+fn another_server_and_several_clusters_get_entries_of_their_own() {
+    let groups = group(
+        [
+            (on("a", "new"), row("now", Level::Warning)),
+            (Source::Fleet, row("fleet", Level::Critical)),
+            (on("a", "old"), row("before", Level::Critical)),
+        ],
+        label,
+    );
+    let entries: Vec<(&str, Vec<&str>)> =
+        groups.iter().map(|g| (g.label.as_str(), tags(g))).collect();
+    assert_eq!(
+        entries,
+        [
+            ("fleet", vec!["fleet"]),
+            ("a@old", vec!["before"]),
+            ("a@new", vec!["now"]),
+        ],
+        "the critical alerts count against neither of a's server's entries"
+    );
 }
 
 #[test]

@@ -2130,9 +2130,30 @@ impl AlertCenter {
         let rows = self.tracker.recent().map(|alert| {
             let investigate = investigation_in(alert, model, &names).map(drop);
             let row = inbox::Row::of(alert, investigate, now, &zone);
-            (Arc::clone(&alert.notification.cluster), row)
+            let source = match &alert.event {
+                AlertEvent::FleetSummary(_) => inbox::Source::Fleet,
+                _ => inbox::Source::Cluster {
+                    context: Arc::clone(&alert.notification.cluster),
+                    server: alert.origin.pin.server.clone(),
+                },
+            };
+            (source, row)
         });
-        inbox::group(rows, &names)
+        inbox::group(rows, |source| match source {
+            inbox::Source::Fleet => inbox::FLEET_LABEL.to_owned(),
+            inbox::Source::Cluster { context, server } => {
+                let label = names.exact(context);
+                let now_on = (model.clusters.iter())
+                    .find(|c| *c.info.name == **context)
+                    .map(|c| c.info.server.as_ref());
+                match now_on {
+                    Some(current) if current != server.as_ref() => {
+                        format!("{label} (previous server)")
+                    }
+                    _ => label,
+                }
+            }
+        })
     }
 
     /// Copies `recent`'s prompt if the alert's identity still allows it.
