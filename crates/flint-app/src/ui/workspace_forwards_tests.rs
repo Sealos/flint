@@ -2024,6 +2024,8 @@ async fn a_recording_notification_that_cant_open_says_why(cx: &mut TestAppContex
     );
     assert_eq!(error(cx).as_deref(), Some(RECORDING_NOT_NAMED));
 
+    // Kept watching, so closing the last window leaves Flint running rather than quitting.
+    keep_alpha_watched(cx, &t);
     let model = t.model.clone();
     cx.update(|cx| {
         background::install(
