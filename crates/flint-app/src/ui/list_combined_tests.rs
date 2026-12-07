@@ -999,7 +999,7 @@ async fn a_key_steps_from_the_selection_in_the_new_view(cx: &mut TestAppContext)
     ])
     .unwrap();
     let query = list.read_with(cx, |list, _| list.query.clone());
-    let computed = super::compute_view(&reordered, &query, None, false, None, None, None, 0);
+    let computed = super::compute_view(&reordered, &query, None, None, None, None, None, 0);
     click(cx, window, "row-ctx-prod/uid-web");
 
     let expected = CombinedRowId {
@@ -1207,7 +1207,7 @@ async fn a_result_for_an_earlier_filter_or_membership_is_discarded(cx: &mut Test
         let source = list.latest.clone();
         let query = CombinedQuery::default();
         (
-            compute_view(&source, &query, None, false, None, None, None, 0),
+            compute_view(&source, &query, None, None, None, None, None, 0),
             source,
             list.filter_revision,
         )
@@ -1408,7 +1408,7 @@ fn usage_sorts_the_members_raw_values_and_keeps_unknown_last_within_groups() {
             group_by_cluster: grouped,
             ..Default::default()
         };
-        let computed = compute_view(&source, &query, None, false, None, None, None, 100);
+        let computed = compute_view(&source, &query, None, None, None, None, None, 100);
         computed
             .view
             .rows()
@@ -1561,4 +1561,61 @@ fn unchanged_members_keep_their_usage_values() {
     let read = CombinedSource::with_usage_after(members, &sources, Some(&next.usage)).unwrap();
     assert!(!Arc::ptr_eq(&values(&next, 0), &values(&read, 0)));
     assert!(Arc::ptr_eq(&values(&next, 1), &values(&read, 1)));
+}
+
+#[gpui_kit::test]
+async fn an_old_revision_asked_for_by_name_is_shown_and_selected(cx: &mut TestAppContext) {
+    let source = CombinedSource::new(vec![member(
+        replica_sets("ctx-prod", &[("web-new", 2, true), ("web-old", 0, true)]),
+        "prod",
+        None,
+    )])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    assert_eq!(state(cx, &list).rows.len(), 1);
+    window
+        .update(cx, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.select_object(
+                    ObjectIdentity {
+                        cluster: "ctx-prod".into(),
+                        namespace: Some("default".into()),
+                        name: "web-old".into(),
+                        uid: None,
+                    },
+                    window,
+                    cx,
+                );
+                list.recompute(cx);
+            });
+        })
+        .unwrap();
+    assert_eq!(state(cx, &list).rows.len(), 2);
+    assert_eq!(
+        list.read_with(cx, |list, _| list.selected().map(|id| id.uid.to_string())),
+        Some("uid-web-old".to_owned())
+    );
+}
+
+#[gpui_kit::test]
+async fn the_old_revision_toggle_is_only_on_replica_sets(cx: &mut TestAppContext) {
+    let source = CombinedSource::new(vec![member(
+        replica_sets("ctx-prod", &[("web-new", 2, true), ("web-old", 0, true)]),
+        "prod",
+        None,
+    )])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    state(cx, &list);
+    click(cx, window, "toggle-old-revisions");
+    assert!(list.read_with(cx, |list, _| list.has_old_revisions_toggle()));
+    list.update(cx, |list, cx| {
+        list.switch_kind("Pods".into(), fixture(), SavedColumnWidths::new(), cx)
+    });
+    state(cx, &list);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("toggle-old-revisions").is_none());
+    })
+    .unwrap();
 }

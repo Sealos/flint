@@ -125,6 +125,7 @@ pub struct CombinedObject {
 }
 
 /// An object to select, with its uid if already known.
+#[derive(Clone)]
 pub(in crate::ui) struct ObjectIdentity {
     pub cluster: String,
     pub namespace: Option<String>,
@@ -779,12 +780,17 @@ impl CombinedResourceList {
         // As on a single cluster: a search shows them, and so does a narrowing to named objects.
         let hide_old =
             !self.show_old_revisions && query.text.trim().is_empty() && query.objects.is_none();
+        // An object asked for by name is shown even if it is an old revision.
+        let pending = self
+            .pending_object
+            .as_ref()
+            .map(|(target, _)| target.clone());
         let job = cx.background_spawn(async move {
             compute_view(
                 &job_source,
                 &query,
                 keep.as_ref(),
-                hide_old,
+                hide_old.then_some(pending.as_ref()),
                 selected,
                 seen,
                 cached,
@@ -1586,10 +1592,9 @@ impl CombinedResourceList {
                     .child(self.count())
                     .test_support(),
             )
-            .when(
-                self.old_revisions_hidden > 0 || self.show_old_revisions,
-                |el| el.child(self.render_old_revisions(theme)),
-            )
+            .when(self.has_old_revisions_toggle(), |el| {
+                el.child(self.render_old_revisions(theme))
+            })
             .child(div().flex_1())
             .child(
                 Button::new("toggle-group-by-cluster")
@@ -1634,6 +1639,16 @@ impl CombinedResourceList {
                             .prefix(Icon::new(IconName::Search).small()),
                     ),
             )
+    }
+
+    /// Whether the toolbar offers to show or hide old revisions: on a ReplicaSets list, with some
+    /// hidden or shown at the user's ask.
+    fn has_old_revisions_toggle(&self) -> bool {
+        self.shown
+            .kind
+            .as_ref()
+            .is_some_and(|kind| kind.as_str() == list_model::OLD_REVISION_KIND)
+            && (self.old_revisions_hidden > 0 || self.show_old_revisions)
     }
 
     /// How many old ReplicaSet revisions are hidden, and the toggle that shows them, as on a
@@ -1879,13 +1894,13 @@ struct Computed {
 }
 
 /// `hide_old`: leave out old ReplicaSet revisions, as a single cluster's list does, all but the
-/// selected row.
+/// selected row and the object it names, which waits to be selected.
 #[expect(clippy::too_many_arguments, reason = "one background job's inputs")]
 fn compute_view(
     source: &CombinedSource,
     query: &CombinedQuery,
     keep: Option<&MemberFilter>,
-    hide_old: bool,
+    hide_old: Option<Option<&ObjectIdentity>>,
     selected: Option<CombinedRowId>,
     seen: Option<RowSeen>,
     cached: Option<MeasuredWidths>,
@@ -1894,7 +1909,8 @@ fn compute_view(
     let awaiting = AtomicUsize::new(0);
     let old_hidden = AtomicUsize::new(0);
     let members = source.list.members();
-    let old_columns: Vec<Option<OldRevisionColumns>> = if hide_old {
+    let pending = hide_old.flatten();
+    let old_columns: Vec<Option<OldRevisionColumns>> = if hide_old.is_some() {
         members
             .iter()
             .map(|m| {
@@ -1905,9 +1921,20 @@ fn compute_view(
         Vec::new()
     };
     let is_selected = |member: usize, row: &flint_core::table::Row| {
+        let cluster = members[member].cluster();
         selected
             .as_ref()
-            .is_some_and(|id| *id.uid == *row.uid && &*id.cluster == members[member].cluster())
+            .is_some_and(|id| *id.uid == *row.uid && &*id.cluster == cluster)
+            || pending.is_some_and(|target| {
+                target.cluster == cluster
+                    && match &target.uid {
+                        Some(uid) => **uid == *row.uid,
+                        None => {
+                            target.namespace.as_deref() == row.namespace.as_deref()
+                                && *target.name == *row.name
+                        }
+                    }
+            })
     };
     let view = source.list.compute_with_usage(
         query,
