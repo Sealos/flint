@@ -121,7 +121,7 @@ Tracked by [#25](https://github.com/Sealos/flint/issues/25). Releases today are 
 ## 4. Docs and website
 
 - [ ] README status, install steps, keys and the MCP removal reflect 1.0 (see
-  [RELEASING.md section 4](../RELEASING.md#4-readme-and-website)).
+  [RELEASING.md section 5](../RELEASING.md#5-readme-and-website)).
 - [ ] Website roadmap and install instructions match the published packages and point to `/releases/latest`
   (`site/index.html`, published by `.github/workflows/pages.yml`); the new logo ([#93](https://github.com/Sealos/flint/issues/93))
   is on it.
