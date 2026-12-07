@@ -3521,6 +3521,9 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
 #[path = "workspace_set_row_menu_tests.rs"]
 mod row_menu_tests;
 
+#[path = "workspace_set_home_problem_tests.rs"]
+mod home_problem_tests;
+
 /// Two clusters on fake APIs, connected by selecting each in turn with no set open, and Home
 /// showing `web`'s problem on both: a fleet action from Home's problem list.
 struct HomeProblem {
