@@ -126,6 +126,51 @@ fn cards_rank_by_worst_severity_before_the_count() {
     assert_eq!(order(&model), ["c-critical", "a-warnings", "b-one-warning"]);
 }
 
+// covers #1167: a card with a critical problem is drawn as Home's saved-set card draws one.
+#[test]
+fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {
+    use super::super::cluster_card::{CardTone, WORRY_CRITICAL, WORRY_WARNING};
+    let mut critical = card_with("c", CardState::Live, Some(1), "c");
+    critical.problems = Some(Arc::from([Problem {
+        id: ProblemId {
+            cluster: "c".into(),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Pod {
+                namespace: "demo".into(),
+                name: "web".into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    }]));
+    let healthy = card_with("h", CardState::Live, Some(0), "h");
+    let mut hot = card_with("m", CardState::Live, Some(0), "m");
+    hot.level = ThresholdLevel::Warning;
+    assert_eq!(critical.tone(), CardTone::Critical);
+    assert_eq!(healthy.tone(), CardTone::Plain);
+    assert_eq!(hot.tone(), CardTone::Warning);
+    // The saved-set card's tone, from its members' worst worry alone.
+    assert_eq!(
+        CardTone::of(WORRY_CRITICAL, ThresholdLevel::Healthy),
+        critical.tone()
+    );
+    assert_eq!(
+        CardTone::of(WORRY_WARNING, ThresholdLevel::Healthy),
+        CardTone::Warning
+    );
+    let state = assemble(vec![critical, healthy]).view_state();
+    let tones: Vec<_> = state
+        .cards
+        .iter()
+        .map(|c| (c.cluster.as_str(), c.tone))
+        .collect();
+    assert_eq!(tones, [("c", "critical"), ("h", "plain")]);
+}
+
 #[test]
 fn equal_cards_keep_a_stable_order_by_name() {
     let model = assemble(vec![

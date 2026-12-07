@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use crate::ClusterId;
 use crate::api_path::validate_names;
+use crate::blast_radius::BlastRadius;
 use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
 use crate::read::KindId;
 pub use crate::rollout_follow::{ROLLOUT_TIMEOUT, RolloutFailure, WaitCancel as FleetCancel};
@@ -218,6 +219,9 @@ impl FleetPlan {
 struct ReviewedMember {
     intent: WriteIntent,
     warnings: Vec<WriteWarning>,
+    /// What a delete takes with it on this member, read live by its review, as a delete of one
+    /// object reads it. Only for the confirmation to say.
+    blast: BlastRadius,
 }
 
 /// One cluster of a preview.
@@ -250,6 +254,16 @@ impl FleetPreviewEntry {
         self.review
             .as_ref()
             .map_or(&[], |reviewed| reviewed.warnings.as_slice())
+    }
+
+    /// What the action reaches beyond its object on this cluster, read live by its review: for
+    /// a delete, what [`CoreHandle::review_write_with_blast`] reads for a delete of one object,
+    /// gaps included. [`BlastRadius::None`] for any other action, or a refused review.
+    pub fn blast(&self) -> &BlastRadius {
+        static NONE: BlastRadius = BlastRadius::None;
+        self.review
+            .as_ref()
+            .map_or(&NONE, |reviewed| &reviewed.blast)
     }
 
     /// What the action changes on this cluster, if its review was accepted.
@@ -582,12 +596,25 @@ async fn review_member(
         uid,
         resource_version: None,
     };
-    let review = bound.review_write(target, action.proposal()).await?;
+    // A delete says what it takes with it on each member, as a delete of one object does.
+    let review = match action {
+        FleetAction::Delete => {
+            bound
+                .review_write_with_blast(target, action.proposal())
+                .await?
+        }
+        _ => bound.review_write(target, action.proposal()).await?,
+    };
     // An edit's review was its server dry run; an action's comes next, holding its object.
     let warnings = review.warnings().to_vec();
+    let blast = review.blast().clone();
     let intent = review.into_intent().holding_spec();
     bound.dry_run_write(intent.clone()).await?;
-    Ok(ReviewedMember { intent, warnings })
+    Ok(ReviewedMember {
+        intent,
+        warnings,
+        blast,
+    })
 }
 
 /// One cluster's turn in [`drive`].

@@ -40,6 +40,63 @@ pub(in crate::ui) const WORRY_WARNING: u8 = 2;
 pub(in crate::ui) const WORRY_UNKNOWN: u8 = 1;
 pub(in crate::ui) const WORRY_NONE: u8 = 0;
 
+/// How a card's border says how bad it looks: the cluster cards on Home and in a set, and Home's
+/// saved-set cards, all draw it from here (#1167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum CardTone {
+    /// A critical problem.
+    Critical,
+    /// A warning, a count not yet listed as a problem, or a CPU or memory threshold reached.
+    Warning,
+    Plain,
+}
+
+impl CardTone {
+    /// The tone of a card whose worst is `worry` ([`ClusterCard::worry`]) and whose counts, CPU
+    /// and memory are at `level`.
+    pub(in crate::ui) fn of(worry: u8, level: ThresholdLevel) -> Self {
+        if worry == WORRY_CRITICAL {
+            CardTone::Critical
+        } else if worry > WORRY_UNKNOWN || level == ThresholdLevel::Warning {
+            CardTone::Warning
+        } else {
+            CardTone::Plain
+        }
+    }
+
+    /// The worse of `self` and `other`.
+    pub(in crate::ui) fn worse(self, other: Self) -> Self {
+        let rank = |tone| match tone {
+            CardTone::Critical => 2,
+            CardTone::Warning => 1,
+            CardTone::Plain => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
+    pub(in crate::ui) fn border(self, theme: &Theme) -> Hsla {
+        match self {
+            CardTone::Critical => theme.danger,
+            CardTone::Warning => theme.warning,
+            CardTone::Plain => theme.border,
+        }
+    }
+
+    /// `critical`, `warning` or `plain`, for the view state.
+    #[cfg(any(test, feature = "automation"))]
+    pub(in crate::ui) fn name(self) -> &'static str {
+        match self {
+            CardTone::Critical => "critical",
+            CardTone::Warning => "warning",
+            CardTone::Plain => "plain",
+        }
+    }
+}
+
 /// The width of a card.
 pub(in crate::ui) const CARD_WIDTH: f32 = 300.;
 const SPARKLINE_HEIGHT: f32 = 24.;
@@ -201,6 +258,11 @@ impl ClusterCard {
             (None, Some(metrics)) => Some(metrics.clone()),
             (state, None) => state,
         }
+    }
+
+    /// How its border is drawn: [`CardTone::of`] its worry and level.
+    pub(in crate::ui) fn tone(&self) -> CardTone {
+        CardTone::of(self.worry(), self.level)
     }
 
     /// How bad its cluster looks, for ordering worst first: the worst problem's severity (a
@@ -601,10 +663,7 @@ pub(in crate::ui) fn render_card(
         .p_3()
         .rounded(theme.radius)
         .border_1()
-        .border_color(match card.level {
-            ThresholdLevel::Warning => theme.warning,
-            _ => theme.border,
-        })
+        .border_color(card.tone().border(theme))
         .child(header)
         .when_some(card.note(), |el, note| {
             el.child(

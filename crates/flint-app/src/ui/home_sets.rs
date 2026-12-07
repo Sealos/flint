@@ -12,12 +12,15 @@ use std::cmp::Reverse;
 use flint_core::cluster_sets::ClusterSet;
 use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterPin;
+use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{CARD_WIDTH, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
+use super::dashboard::cluster_card::{
+    CARD_WIDTH, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
+};
 use super::registry::{self, OpenClusterSet};
 
 /// One saved set as Home shows it.
@@ -28,6 +31,8 @@ pub(super) struct HomeSet {
     pub line: String,
     /// The worst [`ClusterCard::worry`] of its members.
     pub worry: u8,
+    /// How its border is drawn: as its worst member's card is ([`ClusterCard::tone`]).
+    pub tone: CardTone,
     /// The problems its members' cards list.
     pub problems: usize,
 }
@@ -63,6 +68,12 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
         .map(|card| card.map_or(WORRY_UNKNOWN, ClusterCard::worry))
         .max()
         .unwrap_or(WORRY_UNKNOWN);
+    // Critical before a warning, a warning (a member's usage past its threshold included)
+    // before none.
+    let tone = cards.iter().flatten().map(|card| card.tone()).fold(
+        CardTone::of(worry, ThresholdLevel::Healthy),
+        CardTone::worse,
+    );
     let listed = || {
         cards
             .iter()
@@ -95,6 +106,7 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
         name: set.name.clone(),
         line: parts.join(" · "),
         worry,
+        tone,
         problems,
     }
 }
@@ -116,13 +128,7 @@ pub(super) fn render(sets: &[HomeSet], theme: &Theme) -> impl IntoElement {
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
-                .border_color(if set.worry == WORRY_CRITICAL {
-                    theme.danger
-                } else if set.worry > WORRY_UNKNOWN {
-                    theme.warning
-                } else {
-                    theme.border
-                })
+                .border_color(set.tone.border(theme))
                 .child(
                     Button::new(SharedString::from(format!("home-open-set-{name}")))
                         .xsmall()

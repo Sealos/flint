@@ -149,3 +149,23 @@ fn a_live_member_not_judged_in_full_is_not_fully_checked() {
     assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
     assert_eq!(sets[0].worry, WORRY_UNKNOWN);
 }
+
+// covers #1167, UP-85: a saved set's card is drawn as its worst member's card: red for a critical
+// problem, amber for a member past its CPU or memory threshold, plain for none.
+#[test]
+fn a_saved_sets_card_is_drawn_as_its_worst_members_card() {
+    use super::super::dashboard::cluster_card::CardTone;
+    use flint_core::thresholds::ThresholdLevel;
+    let mut hot = card_of("hot", CardState::Live, &[]);
+    hot.level = ThresholdLevel::Warning;
+    let cards = [
+        card_of("ok", CardState::Live, &[]),
+        card_of("ok2", CardState::Live, &[]),
+        hot,
+        card_of("crash", CardState::Live, &[ProblemKind::CrashLoop]),
+    ];
+    let tone = |members: &[&str]| ranked(&[set("s", members)], &cards)[0].tone;
+    assert_eq!(tone(&["ok", "hot"]), CardTone::Warning);
+    assert_eq!(tone(&["hot", "crash"]), CardTone::Critical);
+    assert_eq!(tone(&["ok", "ok2"]), CardTone::Plain);
+}
