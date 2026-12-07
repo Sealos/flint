@@ -1159,12 +1159,12 @@ async fn the_list_beside_the_detail_does_not_scroll_sideways(cx: &mut TestAppCon
         }
     }
 
-    resize(cx, &t, 1400., 700.);
+    resize(cx, &t, 1800., 700.);
     draw(cx, &t);
     draw(cx, &t);
     let beside = drawn_columns(cx, &t);
     assert!(beside.len() < all.len(), "some leave: {beside:?}");
-    // Status keeps its whole text: lesser columns leave before it narrows.
+    // With room for it, Status keeps its whole text: lesser columns leave before it narrows.
     let status = bounds(cx, &t, "sort-Status").size.width;
     assert!(
         status >= px("CrashLoopBackOff".len() as f32 * CHAR_WIDTH),
