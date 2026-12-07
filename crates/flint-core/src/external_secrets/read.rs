@@ -25,6 +25,7 @@ use crate::SafeErrorText;
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path;
 use crate::cluster::ClusterError;
+use crate::paging::null_as_default;
 use crate::read::KindInfo;
 
 /// How long one request may take before what it reads counts as unknown.
@@ -303,19 +304,10 @@ struct Page<T> {
     metadata: ListMeta,
     #[serde(
         default = "Vec::new",
-        deserialize_with = "null_as_empty",
+        deserialize_with = "null_as_default",
         bound(deserialize = "T: Deserialize<'de>")
     )]
     items: Vec<T>,
-}
-
-/// An empty list when `items` is `null`.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
