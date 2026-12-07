@@ -8,9 +8,9 @@
 //! - The review shows the pod template, current against that revision's ([`UndoPlan::before`],
 //!   [`UndoPlan::after`]), and the server checks the change in a dry run before it is offered.
 //! - The review binds the Deployment's pod template, revision and `paused`, exactly as read
-//!   ([`binding`]): another value of any by the run is a conflict and a new review. The write is
+//!   (`binding`): another value of any by the run is a conflict and a new review. The write is
 //!   one JSON Patch that tests the Deployment's uid and the `resourceVersion` of the run's own
-//!   read and replaces `spec.template` whole ([`patch`]), so a change after that read is a 409,
+//!   read and replaces `spec.template` whole (`patch`), so a change after that read is a 409,
 //!   never overwritten. It is never retried.
 //! - Only the pod template changes. Unlike kubectl, the Deployment's annotations are not copied
 //!   from the ReplicaSet: what the confirmation shows is all that is written.
@@ -287,7 +287,7 @@ mod tests {
         })
     }
 
-    // covers #1073: the previous revision is the highest one below the Deployment's own, read
+    // covers UP-163: the previous revision is the highest one below the Deployment's own, read
     // from the ReplicaSets it controls (by number, not text), without the hash label the
     // controller added; another Deployment's ReplicaSet is not one of its revisions.
     #[test]
@@ -314,7 +314,7 @@ mod tests {
         assert!(!format!("{plan:?}").contains("web:9"), "{plan:?}");
     }
 
-    // covers #1073: an undo is refused, saying why, when nothing earlier is kept, the Deployment
+    // covers UP-163: an undo is refused, saying why, when nothing earlier is kept, the Deployment
     // never rolled out, is paused, or the earlier revision has the current template.
     #[test]
     fn an_undo_without_an_earlier_revision_is_refused_with_why() {
@@ -349,7 +349,7 @@ mod tests {
         assert!(plan(&live, &[not_controller]).is_err());
     }
 
-    // covers #1073: the binding is the template, revision and pause as read; a status update or
+    // covers UP-163: the binding is the template, revision and pause as read; a status update or
     // a scale does not move it.
     #[test]
     fn the_binding_holds_the_template_revision_and_pause() {
@@ -369,7 +369,7 @@ mod tests {
         }
     }
 
-    // covers #1073: the patch tests uid and version, then replaces the whole template; what the
+    // covers UP-163: the patch tests uid and version, then replaces the whole template; what the
     // cluster answered is kept unless it lost what was sent.
     #[test]
     fn the_patch_replaces_the_template_and_kept_checks_it() {
@@ -395,7 +395,7 @@ mod tests {
         assert!(!kept(&plan, &answer));
     }
 
-    // covers #1073: the ReplicaSets are listed by the Deployment's matchLabels, or all of them
+    // covers UP-163: the ReplicaSets are listed by the Deployment's matchLabels, or all of them
     // when it selects by expressions.
     #[test]
     fn replica_sets_are_listed_by_match_labels() {

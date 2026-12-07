@@ -102,14 +102,14 @@ pub enum RolloutEnd {
 }
 
 /// Whether `intent` changes a workload in a way its controller rolls out, as its review found:
-/// a scale to another count, a rollout restart, or an applied manifest that changes the spec,
+/// a scale to another count, a rollout restart or undo, or an applied manifest that changes the spec,
 /// of a kind with rollouts. A delete, a scale to the same count and an apply that changes only
 /// metadata have nothing to follow: an earlier rollout's failure is not theirs.
 pub fn rolls_out(intent: &WriteIntent) -> bool {
     let changes = match &intent.action {
         WriteAction::Resource(action) => match action.change() {
             ResourceChange::Scale { from, to } => from != to,
-            ResourceChange::RolloutRestart => true,
+            ResourceChange::RolloutRestart | ResourceChange::UndoRollout { .. } => true,
             _ => false,
         },
         WriteAction::ApplyYaml(edit) => edit.spec_change() != SpecChange::Nothing,
@@ -118,11 +118,15 @@ pub fn rolls_out(intent: &WriteIntent) -> bool {
 }
 
 /// Whether `intent` changes the pod template, which a paused Deployment or a workload updated
-/// `OnDelete` does not roll out by itself: a restart, or an apply that changes the template.
+/// `OnDelete` does not roll out by itself: a restart, a rollout's undo, or an apply that changes
+/// the template.
 fn changes_template(intent: &WriteIntent) -> bool {
     match &intent.action {
         WriteAction::Resource(action) => {
-            matches!(action.change(), ResourceChange::RolloutRestart)
+            matches!(
+                action.change(),
+                ResourceChange::RolloutRestart | ResourceChange::UndoRollout { .. }
+            )
         }
         WriteAction::ApplyYaml(edit) => edit.spec_change() == SpecChange::Template,
     }

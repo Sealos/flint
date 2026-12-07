@@ -1,18 +1,19 @@
 //! Undo a Deployment's rollout (#1073): put back its previous revision's pod template through
 //! `review_write` and `run_write`, against the fake API server. No cluster needed.
 
+use flint_core::rollout_follow::RolloutEnd;
 use flint_core::rollout_undo::REVISION;
 use flint_core::write::{
     ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
 };
 use flint_core::{KindId, Settings, WriteRefusal};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Rollouts, Verb};
 use serde_json::{Value, json};
 
 #[allow(dead_code, reason = "this binary uses only the started core")]
 mod core_support;
 
-use core_support::{Core, deployments};
+use core_support::{Core, WAIT, deployments};
 
 const NAMESPACE: &str = "demo";
 const NAME: &str = "shop";
@@ -68,7 +69,10 @@ fn replica_set(revision: u64, image: &str) -> Value {
 
 /// A server with the Deployment at revision 3 and the ReplicaSets of `kept` revisions.
 async fn server_keeping(kept: &[u64]) -> FakeApiServer {
-    let server = FakeApiServer::start().await.unwrap();
+    seeded(FakeApiServer::start().await.unwrap(), kept)
+}
+
+fn seeded(server: FakeApiServer, kept: &[u64]) -> FakeApiServer {
     server.set_object(&deployments(), deployment(3, "shop:3"));
     for revision in kept {
         server.set_object(
@@ -115,7 +119,7 @@ fn writes(server: &FakeApiServer) -> Vec<(bool, String, Value)> {
         .collect()
 }
 
-// covers #1073: an undo goes back to the highest revision below the current one, shows the pod
+// covers UP-163: an undo goes back to the highest revision below the current one, shows the pod
 // template, current against it, has the server check it in a dry run, and writes it once: a JSON
 // Patch that tests the uid and version and replaces the template whole, without the
 // ReplicaSet's hash label. The stored template is the one shown.
@@ -168,7 +172,7 @@ async fn an_undo_puts_back_the_previous_revisions_template() {
     );
 }
 
-// covers #1073: with no earlier revision kept, or the earlier one the same template, the review
+// covers UP-163: with no earlier revision kept, or the earlier one the same template, the review
 // refuses with a plain reason and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_without_an_earlier_revision_is_refused() {
@@ -196,7 +200,7 @@ async fn an_undo_without_an_earlier_revision_is_refused() {
     assert!(server.writes().is_empty());
 }
 
-// covers #1073: a paused Deployment is refused, as kubectl does, and so is any kind other than
+// covers UP-163: a paused Deployment is refused, as kubectl does, and so is any kind other than
 // Deployments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paused_deployment_or_another_kind_is_refused() {
@@ -231,7 +235,7 @@ async fn a_paused_deployment_or_another_kind_is_refused() {
     assert!(server.writes().is_empty());
 }
 
-// covers #1073: a Deployment whose template or revision changed after the review is a conflict
+// covers UP-163: a Deployment whose template or revision changed after the review is a conflict
 // before any write, and its new template is left as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_since_the_review_is_a_conflict() {
@@ -247,7 +251,7 @@ async fn a_change_since_the_review_is_a_conflict() {
     assert_eq!(live(&server)["spec"]["template"], template("shop:4", None));
 }
 
-// covers #1073: a protected cluster refuses the undo at review, before its ReplicaSets are read,
+// covers UP-163: a protected cluster refuses the undo at review, before its ReplicaSets are read,
 // and RBAC refusing the patch refuses it at the dry run; nothing is stored either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_undo() {
@@ -276,4 +280,45 @@ async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_undo() {
     assert!(matches!(result, Err(WriteError::Rejected(_))), "{result:?}");
     assert!(server.writes().iter().all(|w| w.is_dry_run()));
     assert_eq!(live(&server)["spec"]["template"], template("shop:3", None));
+}
+
+// covers UP-163: an undo is followed as its rollout runs, as a restart is, until the Deployment
+// reports it done; following it writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_is_followed_until_its_rollout_finishes() {
+    let server = FakeApiServer::start_with(Options {
+        rollouts: Rollouts::Started,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let server = seeded(server, &[2, 3]);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let intent = review(&core, &server)
+        .await
+        .expect("the review")
+        .into_intent();
+    let connection = core
+        .handle
+        .connection_identities()
+        .await
+        .get(CONTEXT)
+        .cloned()
+        .expect("the context is connected");
+    let follow = core
+        .handle
+        .rollout_follow(&intent, Some(connection))
+        .expect("an undo has a rollout to follow");
+    let outcome = core.handle.run_write(intent).await.expect("the write");
+    let following = tokio::spawn(follow.follow(&outcome, |_| {}));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!following.is_finished(), "the rollout is still running");
+    server.finish_rollout(&deployments(), Some(NAMESPACE), NAME);
+    let end = tokio::time::timeout(WAIT, following)
+        .await
+        .expect("the follow ends")
+        .unwrap();
+    assert_eq!(end, RolloutEnd::RolledOut);
+    let real = server.writes().iter().filter(|w| !w.is_dry_run()).count();
+    assert_eq!(real, 1, "following writes nothing");
 }
