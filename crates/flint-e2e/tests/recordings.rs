@@ -88,10 +88,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     let server = FakeApiServer::start().await.unwrap();
     let events = server.gvr("events");
     server.set_object(&events, event("e1", "Pod", A, "BackOff"));
-    server.set_object(
-        &events,
-        event("e2", "Deployment", "web", "ScalingReplicaSet"),
-    );
+    server.set_object(&events, event("e2", "Deployment", "web", "RecordedScale"));
     server.set_object(&events, event("e3", "Pod", "someone-else", "BackOff"));
     server.set_metrics(&MetricsTarget::pod("demo", A), "250m", "64Mi");
     let core = Core::start_with(&server, Some("demo"), Default::default()).await;
@@ -133,7 +130,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
             .count()
     };
     assert_eq!(ours("BackOff", A), 1);
-    assert_eq!(ours("ScalingReplicaSet", "web"), 1);
+    assert_eq!(ours("RecordedScale", "web"), 1);
     assert!(
         contents
             .events
@@ -142,10 +139,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
                 .contains(&(e.object_kind.as_str(), e.object_name.as_str()))),
         "only the workload's and its pods' events"
     );
-    let warning = contents
-        .events
-        .iter()
-        .find(|e| e.reason == "ScalingReplicaSet");
+    let warning = contents.events.iter().find(|e| e.reason == "RecordedScale");
     assert_eq!(warning.map(|e| e.kind), Some(EventKind::Warning));
     let sample = &contents.samples[0];
     assert_eq!((sample.pod.as_str(), sample.cpu_millicores), (A, 250));
